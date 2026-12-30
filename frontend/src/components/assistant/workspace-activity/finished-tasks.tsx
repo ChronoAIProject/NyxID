@@ -2,12 +2,11 @@ import { useState, type ReactNode } from "react";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/native-select";
-import { useWorkspaceSnapshot } from "@/hooks/use-assistant-workspaces";
 import { translateUi as t } from "@/i18n/use-ui-translation";
-import { workStats, type StatsGroup, type WorkStats } from "@/schemas/workspace-activity";
-import { AssistantButton as Button } from "../ui/button";
-import { type Context, More } from "./common";
-import { dateRange, statsProblem, taskTimes } from "./format";
+import type { StatsGroup, WorkStats } from "@/schemas/workspace-activity";
+import { type Context, Feedback, More } from "./common";
+import { dateRange, taskTimes } from "./format";
+import { useWorkStats } from "./use-work-stats";
 
 const select = "assistant-ui rounded-full border-none bg-quiet type-secondary-emphasis";
 const columns = "@3xl:grid-cols-[1.8fr_1fr_1.2fr_1.2fr_repeat(3,0.85fr)] gap-x-3 py-3 text-right";
@@ -52,9 +51,9 @@ export function FinishedTasks({ board, owners, problem }: Pick<Context, "board" 
   const ready = !custom || (!!from && !!to && from <= to);
   const dates = custom ? { from, to } : period === "all" ? { all: "true" } :
     period === "30" ? dateRange(period, new Date()) : {};
-  const query = useWorkspaceSnapshot({ ...board, view: "work_stats", filters: { by, ...dates } }, workStats(by), ready);
-  const rows = query.isSuccess ? query.data.pages.flatMap(page => page.items) : [];
-  const averages = rows.some(row => row.timed > 1);
+  const query = useWorkStats(board, { by, ...dates }, ready);
+  const { rows, message } = query;
+  const averages = rows?.some(row => row.timed > 1);
   return <section aria-labelledby="finished-heading" className="@container min-w-0 space-y-3 type-secondary">
     <div className="flex flex-wrap items-center justify-between gap-3">
       <h2 className="type-section-heading" id="finished-heading">{t("Finished tasks")}</h2>
@@ -78,14 +77,11 @@ export function FinishedTasks({ board, owners, problem }: Pick<Context, "board" 
       {from && to && !ready && <p role="alert">{t("Choose an end date on or after the start date.")}</p>}
     </div>}
     <p className="text-muted-foreground">{t("Only tasks without parts count. Time runs from the first agent’s start to the end, including waiting.")}</p>
-    {ready && query.isPending && <p role="status">{t("Loading…")}</p>}
-    {query.isError && <p role="status" className="flex flex-wrap items-center gap-2 text-muted-foreground">
-      {statsProblem(query.error, problem)}
-      <Button variant="quiet" onClick={() => void query.refetch()}>{t("Retry")}</Button>
-    </p>}
-    {query.isSuccess && !rows.length && !query.hasNextPage && !query.interrupted &&
+    {ready && <Feedback query={query} problem={problem} />}
+    {message && <p role="status" className="text-muted-foreground">{message}</p>}
+    {rows?.length === 0 && !query.hasNextPage && !query.interrupted &&
       <p role="status" className="text-muted-foreground">{t("No finished tasks in this period.")}</p>}
-    {!!rows.length && <div className="divide-y divide-hairline rounded-2xl border border-hairline px-4 [overflow-wrap:anywhere]">
+    {!!rows?.length && <div className="divide-y divide-hairline rounded-2xl border border-hairline px-4 [overflow-wrap:anywhere]">
       <div aria-hidden className={`hidden text-muted-foreground @3xl:grid ${columns}`}>
         <span className="text-left">{t("Name")}</span>
         <span>{t("Finished tasks")}</span>

@@ -33,7 +33,10 @@ export type StatsGroup = "agent" | "department";
 export function workStats(by: StatsGroup) {
   const item = stats.extend({ id: id(breakdowns[by]).or(z.literal("unattributed")) })
     .refine(r => r.timed <= r.completed && (r.timed > 0) === (r.mean_ms != null) && (r.timed > 0) === (r.median_ms != null));
-  return page(item).extend({ items: item.array().max(200) });
+  return z.discriminatedUnion("status", [
+    page(item).extend({ status: z.literal("ok"), items: item.array().max(200) }),
+    z.object({ status: z.enum(["unavailable", "range_too_large"]), next_cursor: z.null().optional() }),
+  ]);
 }
 
 const meter = z.object({

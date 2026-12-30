@@ -854,8 +854,9 @@ and shows agents and connection health. List, Board, Map, Activity
 and an individual work page share the same page width. A work page puts
 goal, result, questions and messages beside plan parts, costs and runs.
 The switch between them has a row of its own under the workspace name and
-keeps its place in every view. From 1280 px the buttons of a view sit beside
-the name, below that they follow the switch.
+keeps its place in every view. On narrow screens the switch hides its icons
+to keep labels readable. From 1280 px the buttons of a view sit beside the
+name, below that they follow the switch.
 The directory uses a narrower layout.
 The optional `item` opens the goal, result, runs, messages, comments,
 child work (plan parts) and questions. **Facts to report** lists the
@@ -1487,7 +1488,8 @@ Show the completed count beside the average and median. If only some
 tasks have times, show how many. For one timed task, show **Time taken**
 once. Without a recorded time, keep the count and omit the durations.
 Distinguish an empty report from one that is unavailable or too large.
-Keep the other sections usable in all three cases.
+If a later page reports either problem, clear the earlier figures. Keep
+the other sections usable in all three cases.
 
 ### Board
 
@@ -1587,6 +1589,10 @@ parent on the child box and its fold button. Keyboard order follows
 the parent, its agents and each child branch before the next sibling.
 Folding a department hides its entire branch. Counts cover distinct agents
 shown in the branch, including folded descendants.
+
+Team also shows each agent’s and department’s [finished tasks](#activity)
+and time over the last seven UTC days. A department keeps its own figures
+when folded.
 
 Show the first sentence of the agent description below its name, omitting
 a leading name and comma. A clipped role is readable on hover and focus.

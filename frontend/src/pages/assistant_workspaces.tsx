@@ -71,7 +71,7 @@ const route = "/assistant/workspaces";
 function BoardSwitch({ workspace, tasks = false, map = false, activity = false }: { workspace: string; tasks?: boolean; map?: boolean; activity?: boolean }) {
   const style = (active: boolean) => `flex items-center gap-1.5 rounded-full px-3 py-1.5 type-secondary-emphasis focus-visible:outline-2 focus-visible:outline-violet-deep ${active ? "bg-lilac-soft text-violet-deep" : "text-muted-foreground hover:bg-overlay"}`;
   // A row of its own right under the name: the buttons beside the name differ between the views and must not move the tabs.
-  return <div className="w-full xl:order-last"><nav aria-label={translateUi("Workspace view")} className="flex w-fit gap-1 rounded-full border border-hairline p-1">
+  return <div className="@container w-full xl:order-last"><nav aria-label={translateUi("Workspace view")} className="flex w-fit gap-1 rounded-full border border-hairline p-1 @max-xs:[&_svg]:hidden">
     <Link className={style(!tasks && !map && !activity)} to={route} search={{ workspace }} aria-current={!tasks && !map && !activity ? "page" : undefined}>
       <List className="size-4" />{translateUi("List")}
     </Link>
