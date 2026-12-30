@@ -4853,6 +4853,25 @@ it("times a closed item from the first agent across handoffs as the person loads
 });
 
 it.each([
+  ["10:15:30.903", [["09:00:00.347", "09:20:00.812"], ["09:45:00.109", "10:00:00.522"]], ["1h 15m 30s", "35m", "40m 30s"]],
+  ["09:20:00.501", [["09:00:00.500", "09:20:00.500"]], ["20m", "20m", "0s"]],
+  ["09:00:01.400", [["09:00:00.000", "09:00:00.600"], ["09:00:00.800", "09:00:01.400"]], ["1s", "1s", "0s"]],
+] as const)("shows whole seconds that add up when work closes at %s", async (end, intervals, expected) => {
+  location.item = item;
+  status = "completed";
+  const at = (time: string) => `2026-12-24T${time}Z`;
+  planning = { closed_at: at(end) };
+  const items = intervals.map(([from, to], i) => ({
+    ...firstRun, id: `run_0000000000000000000000000${i}`, started_at: at(from), ended_at: at(to),
+  }));
+  mapResponses(view => view === "runs" ? { items } : undefined);
+  show();
+  await screen.findByText("Working time");
+  expect(["Time taken", "Working time", "Waiting"].map(label => screen.getByText(label).nextElementSibling?.textContent))
+    .toEqual(expected);
+});
+
+it.each([
   ["missing end", [{ ...firstRun, ended_at: undefined }]],
   ["invalid end", [{ ...firstRun, ended_at: "invalid" }]],
   ["end before start", [{ ...firstRun, ended_at: "2026-12-24T08:59:59Z" }]],
