@@ -59,32 +59,38 @@ pub async fn enabled(db: &Database, person: &str) -> AppResult<bool> {
     .any(|key| key == super::feature_flag_service::SYSTEM_SKILLS_FLAG_KEY))
 }
 
-pub async fn guidance_flags(
+/// Default-off prompt candidates only. Never use this snapshot for tool dispatch.
+#[derive(Default)]
+pub(crate) struct GuidanceFlags {
+    pub(crate) keys: Vec<String>,
+}
+
+impl GuidanceFlags {
+    pub(crate) fn contains(&self, flag: &str) -> bool {
+        self.keys.iter().any(|key| key == flag)
+    }
+}
+
+pub(crate) async fn guidance_flags(
     db: &Database,
     person: &str,
     guest: bool,
-) -> AppResult<(bool, bool, bool)> {
+) -> AppResult<GuidanceFlags> {
+    use super::{assistant_platform_model::own, feature_flag_service as flags};
     if guest {
-        return Ok((false, false, false));
+        return Ok(GuidanceFlags::default());
     }
-    let keys = super::feature_flag_service::personal_flags_enabled(
-        db,
-        person,
-        &[
-            super::assistant_agent_learning::FLAG_KEY,
-            super::feature_flag_service::SYSTEM_SKILLS_FLAG_KEY,
-            super::platform_model_service::FLAG,
-        ],
-    )
-    .await?;
-    Ok((
-        keys.iter()
-            .any(|key| key == super::assistant_agent_learning::FLAG_KEY),
-        keys.iter()
-            .any(|key| key == super::feature_flag_service::SYSTEM_SKILLS_FLAG_KEY),
-        keys.iter()
-            .any(|key| key == super::platform_model_service::FLAG),
-    ))
+    let mut keys = vec![
+        super::assistant_agent_learning::FLAG_KEY,
+        flags::SYSTEM_SKILLS_FLAG_KEY,
+        flags::SKILL_RUNS_FLAG_KEY,
+        flags::ASSISTANT_GENERATED_ARTIFACTS_FLAG_KEY,
+        flags::ORG_INSTRUCTION_FLAG_KEY,
+    ];
+    keys.extend(own::REQUIRED_FLAGS);
+    Ok(GuidanceFlags {
+        keys: flags::personal_flags_enabled(db, person, &keys).await?,
+    })
 }
 
 /// One request's configuration and acting person's inheritance policy.

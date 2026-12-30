@@ -340,7 +340,7 @@ async fn actual_server_process(scenario: ProcessDrain) {
                     !line.starts_with("nyxid_product_") && !line.starts_with("nyxid_analytics_")
                 })
                 .count(),
-            58 + 20 * 20 + 2 * 16 + 2 + 8 * (14 + 16)
+            58 + crate::services::job_health::metrics::FIXED_PHASE_SAMPLES + 2 * 16 + 2
         );
         for family in [
             "requests_in_flight",
