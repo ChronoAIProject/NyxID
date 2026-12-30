@@ -6722,6 +6722,12 @@ async fn execute_resolved_proxy_inner<'a>(
     }
     // Billing and durable-grant admission carry their own database state.
     // Do not reserve it in every proxy poll, including early scope refusals.
+    crate::mw::request_trace::model::begin(
+        !is_pool_attempt
+            && model_request
+                .as_ref()
+                .is_some_and(|request| !request.is_setup()),
+    );
     let billing_timer = PhaseTimer::start(Phase::BillingAdmission);
     let metered = match box_proxy_future(|| state.billing.open(&billing_ctx)).await {
         Ok(metered) => metered,
@@ -8616,6 +8622,7 @@ async fn execute_resolved_proxy_inner<'a>(
             destination_audit.dispatch();
             let admission_usage = crate::mw::request_trace::admission_usage();
             let target_admission = ProxyTimings::snapshot(elapsed_ms(exchange_started_at));
+            crate::mw::request_trace::model::start_forwarding();
             let downstream_started_at = std::time::Instant::now();
             let egress_guard = HttpEgressGuard::with_skill_read(
                 HttpEgressGuard::for_proxy(
@@ -9006,9 +9013,9 @@ async fn execute_resolved_proxy_inner<'a>(
                     .is_some_and(|request| !request.is_setup())
             {
                 let metrics = &state.jobs.assistant;
-                metrics
-                    .model_headers
-                    .observe(downstream_started_at.elapsed());
+                let headers = downstream_started_at.elapsed();
+                metrics.model_headers.observe(headers);
+                crate::mw::request_trace::model::publish(&state.jobs, headers);
                 metrics
                     .model_admission
                     .observe(downstream_started_at.duration_since(exchange_started_at));

@@ -1035,3 +1035,96 @@ async fn mongo_admission_excludes_auth_and_forwarding_and_includes_nested_phases
         1.
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn model_details_accumulate_hops_and_skip_unreached_phases() {
+    use crate::mw::request_trace::{
+        model::{self, Billing, SendPhase},
+        proxy_phases,
+    };
+    let jobs = Jobs::new(&test_app_config());
+    let wait = |ms| tokio::time::sleep(Duration::from_millis(ms));
+    proxy_phases(async {
+        model::begin(true);
+        for _ in 0..2 {
+            Billing::Meter
+                .measure(async {
+                    jobs.mongodb.command(
+                        Some("usage_meter"),
+                        "find",
+                        false,
+                        Duration::from_millis(1),
+                    );
+                    wait(3).await;
+                })
+                .await;
+        }
+        Billing::Retry.measure(wait(5)).await;
+        model::start_forwarding();
+        SendPhase::Http.measure(wait(50)).await;
+        model::start_forwarding();
+        for _ in 0..2 {
+            SendPhase::Validation.measure(wait(7)).await;
+            SendPhase::Http.measure(wait(11)).await;
+        }
+        assert_eq!(model::send_times().unwrap().attempts, 2);
+        model::publish(&jobs, Duration::from_millis(41));
+    })
+    .await;
+    proxy_phases(async {
+        model::begin(false);
+        Billing::Wallet.measure(wait(1)).await;
+        assert!(model::send_times().is_none());
+        model::begin(true);
+        SendPhase::Permit.measure(wait(2)).await;
+        let failure = SendPhase::Http
+            .measure(async { Err::<(), _>("transport") })
+            .await;
+        assert!(failure.is_err());
+        // No successful response to publish.
+    })
+    .await;
+    // Cancellation before a successful direct SSE response cannot publish a sample.
+    proxy_phases(async {
+        model::begin(true);
+        Billing::Wallet.measure(wait(1)).await;
+        let timeout =
+            tokio::time::timeout(Duration::from_millis(1), SendPhase::Http.measure(wait(10)));
+        assert!(timeout.await.is_err());
+        assert_eq!(model::send_times().unwrap().attempts, 0);
+    })
+    .await;
+    let text = metrics::render(&jobs, false);
+    for (phase, ms) in [
+        ("billing_meter", 6),
+        ("billing_retry", 5),
+        ("model_final_revalidate", 14),
+        ("model_http_headers", 22),
+        ("model_send_other", 5),
+    ] {
+        let read = |suffix| {
+            sample(
+                &text,
+                &format!(r#"nyxid_assistant_phase_seconds_{suffix}{{phase="{phase}"}}"#),
+            )
+        };
+        assert_eq!(read("count"), 1.);
+        assert_eq!(read("sum"), f64::from(ms) / 1000.);
+    }
+    assert_eq!(
+        sample(
+            &text,
+            r#"nyxid_assistant_phase_mongodb_commands_sum{phase="billing_meter"}"#
+        ),
+        2.
+    );
+    for phase in ["billing_wallet", "model_dispatch_permit"] {
+        assert_eq!(
+            sample(
+                &text,
+                &format!(r#"nyxid_assistant_phase_seconds_count{{phase="{phase}"}}"#)
+            ),
+            0.
+        );
+    }
+}

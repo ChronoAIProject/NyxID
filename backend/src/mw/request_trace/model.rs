@@ -1,0 +1,162 @@
+//! Per-exchange detail. Allocate only for candidate assistant model calls.
+//! Publish with the existing successful direct SSE milestone.
+use super::{Jobs, PHASES, mongo};
+use std::time::Duration;
+use tokio::time::Instant;
+
+#[derive(Default)]
+struct Sample {
+    elapsed: Option<Duration>,
+    db: mongo::Usage,
+}
+
+impl Sample {
+    fn add(&mut self, elapsed: Duration, start: mongo::Usage) {
+        *self.elapsed.get_or_insert(Duration::ZERO) += elapsed;
+        self.db.add(start.since());
+    }
+}
+
+macro_rules! details {
+    ($($variant:ident => $name:ident),+ $(,)?) => {
+        #[derive(Default)]
+        pub(super) struct Details {
+            $( $name: Sample, )+
+            send: SendTimes,
+        }
+
+        #[derive(Clone, Copy)]
+        pub(crate) enum Billing { $( $variant, )+ }
+
+        impl Billing {
+            pub(crate) fn start(self) -> Option<Timer> {
+                active().then(|| Timer(self, Instant::now(), mongo::Usage::current()))
+            }
+
+            pub(crate) async fn measure<F: Future>(self, future: F) -> F::Output {
+                let _timer = self.start();
+                future.await
+            }
+        }
+
+        pub(crate) struct Timer(Billing, Instant, mongo::Usage);
+
+        impl Drop for Timer {
+            fn drop(&mut self) {
+                update(|d| {
+                    let sample = match self.0 { $(Billing::$variant => &mut d.$name,)+ };
+                    sample.add(self.1.elapsed(), self.2);
+                });
+            }
+        }
+
+        impl Details {
+            fn publish(&self, jobs: &Jobs, total: Duration) {
+                $(
+                    if let Some(t) = self.$name.elapsed {
+                        jobs.assistant.$name.observe(t);
+                        jobs.mongodb.phases.$name.observe(self.$name.db);
+                    }
+                )+
+                let m = &jobs.assistant;
+                let mut other = total;
+                for (time, timer) in [
+                    (self.send.validation, &m.model_final_revalidate),
+                    (self.send.permit, &m.model_dispatch_permit),
+                    (self.send.http, &m.model_http_headers),
+                ] {
+                    if let Some(t) = time {
+                        timer.observe(t);
+                        other = other.saturating_sub(t);
+                    }
+                }
+                // A cached response has no transport sample.
+                if self.send.http.is_some() {
+                    m.model_send_other.observe(other);
+                }
+            }
+        }
+    };
+}
+
+details! {
+    Rollout => billing_rollout,
+    Wallet => billing_wallet,
+    Meter => billing_meter,
+    Entitlements => billing_entitlements,
+    Rates => billing_rates,
+    Period => billing_period,
+    Tax => billing_tax,
+    WalletWait => billing_wallet_wait,
+    FundingPrepare => billing_funding_prepare,
+    Retry => billing_retry,
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct SendTimes {
+    pub(crate) validation: Option<Duration>,
+    pub(crate) permit: Option<Duration>,
+    pub(crate) http: Option<Duration>,
+    pub(crate) attempts: u32,
+}
+
+pub(crate) fn begin(candidate: bool) {
+    let _ = PHASES.try_with(|p| p.details.replace(candidate.then(Box::default)));
+}
+
+fn active() -> bool {
+    PHASES
+        .try_with(|p| p.details.borrow().is_some())
+        .unwrap_or(false)
+}
+
+fn update(f: impl FnOnce(&mut Details)) {
+    let _ = PHASES.try_with(|p| {
+        if let Some(d) = p.details.borrow_mut().as_deref_mut() {
+            f(d);
+        }
+    });
+}
+
+pub(crate) fn start_forwarding() {
+    update(|d| d.send = SendTimes::default());
+}
+
+pub(crate) fn send_times() -> Option<SendTimes> {
+    PHASES
+        .try_with(|p| p.details.borrow().as_ref().map(|d| d.send))
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn publish(jobs: &Jobs, total: Duration) {
+    update(|d| d.publish(jobs, total));
+}
+
+pub(crate) enum SendPhase {
+    Validation,
+    Permit,
+    Http,
+}
+
+impl SendPhase {
+    pub(crate) async fn measure<F: Future>(self, future: F) -> F::Output {
+        let start = active().then(Instant::now);
+        let result = future.await;
+        if let Some(start) = start {
+            let elapsed = start.elapsed();
+            update(|d| {
+                let target = match self {
+                    Self::Validation => &mut d.send.validation,
+                    Self::Permit => &mut d.send.permit,
+                    Self::Http => {
+                        d.send.attempts += 1;
+                        &mut d.send.http
+                    }
+                };
+                *target.get_or_insert(Duration::ZERO) += elapsed;
+            });
+        }
+        result
+    }
+}

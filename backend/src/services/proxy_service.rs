@@ -1,4 +1,5 @@
 use crate::models::default_request_header::SecretHeaders;
+use crate::mw::request_trace::model::SendPhase;
 use nyxid_service_adapters::SecretText;
 use std::sync::Arc;
 
@@ -5146,7 +5147,7 @@ async fn return_or_follow_same_origin(
         let method = request.method().clone();
         let response = {
             super::assistant_nyxagent_runtime::upstream_dispatched();
-            client.execute(request)
+            SendPhase::Http.measure(async { client.execute(request).await })
         }
         .await
         .map_err(|error| {
@@ -5209,7 +5210,10 @@ async fn return_or_follow_same_origin(
             .and_then(|clients| clients.ordinary())
             .map_err(redirect_error)?;
         if let Some(guard) = egress_guard {
-            Box::pin(guard.revalidate()).await.map_err(redirect_error)?;
+            SendPhase::Validation
+                .measure(Box::pin(guard.revalidate()))
+                .await
+                .map_err(redirect_error)?;
         }
         request = next;
     };
@@ -5464,7 +5468,7 @@ async fn forward_request_with_egress_guard_inner(
                     "cloud_response_cache hit"
                 );
                 if let Some(guard) = egress_guard {
-                    Box::pin(guard.revalidate())
+                    SendPhase::Validation.measure(Box::pin(guard.revalidate()))
                         .await
                         .map_err(ForwardRequestError::PreDispatchRejected)?;
                 }
@@ -5603,7 +5607,7 @@ async fn forward_request_with_egress_guard_inner(
     }
 
     if let Some(guard) = egress_guard {
-        Box::pin(guard.revalidate())
+        SendPhase::Validation.measure(Box::pin(guard.revalidate()))
             .await
             .map_err(ForwardRequestError::PreDispatchRejected)?;
     }
@@ -5644,7 +5648,7 @@ async fn forward_request_with_egress_guard_inner(
         guard.prepare_request(&mut request).await.map_err(ForwardRequestError::PreDispatchRejected)?;
     }
     if let Some(permit) = &target.execution_permission {
-        permit.before_send(target).await.map_err(ForwardRequestError::PreDispatchRejected)?;
+        SendPhase::Permit.measure(permit.before_send(target)).await.map_err(ForwardRequestError::PreDispatchRejected)?;
     }
     if let Some(context) = &target.execution_request {
         context.native_dispatched();
@@ -5661,7 +5665,7 @@ async fn forward_request_with_egress_guard_inner(
             redirects == Redirects::SameOriginChange).await
     } else {
         super::assistant_nyxagent_runtime::upstream_dispatched();
-        client.execute(request).await.map_err(ForwardRequestError::from)
+        SendPhase::Http.measure(async { client.execute(request).await }).await.map_err(ForwardRequestError::from)
 
     };
     if let Some(permit) = &target.execution_permission {
@@ -9063,22 +9067,31 @@ mod tests {
                 } else {
                     ProxyBody::Buffered(Some(bytes::Bytes::from_static(b"request")))
                 };
-                let response = forward_request(
-                    &Client::new(),
-                    &target,
-                    reqwest::Method::POST,
-                    "start",
-                    None,
-                    Default::default(),
-                    body,
-                    vec![],
-                    vec![],
-                    None,
-                    &empty_token_cache(),
-                    &empty_response_cache(),
-                )
-                .await
-                .unwrap();
+                let response = crate::mw::request_trace::proxy_phases(async {
+                    use crate::mw::request_trace::model;
+                    model::begin(true);
+                    let response = forward_request(
+                        &Client::new(),
+                        &target,
+                        reqwest::Method::POST,
+                        "start",
+                        None,
+                        Default::default(),
+                        body,
+                        vec![],
+                        vec![],
+                        None,
+                        &empty_token_cache(),
+                        &empty_response_cache(),
+                    )
+                    .await
+                    .unwrap();
+                    let times = model::send_times().unwrap();
+                    assert_eq!(times.attempts, if streaming { 1 } else { 2 });
+                    assert!(times.http.is_some());
+                    response
+                })
+                .await;
                 if streaming {
                     assert_eq!(response.status().as_u16(), status);
                     continue;

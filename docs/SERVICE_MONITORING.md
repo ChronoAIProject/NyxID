@@ -451,8 +451,8 @@ keeps for reuse. Read both beside the resident set size: growth in `retained`
 is not a leak. Other platforms export no such series.
 
 **NyxAgent phase timing.** The private listener exports the classic histogram
-`nyxid_assistant_phase_seconds{phase}` with the 20 fixed phases below. Each
-process starts at zero and exports 400 samples, including cumulative buckets
+`nyxid_assistant_phase_seconds{phase}` with the 34 fixed phases below. Each
+process starts at zero and exports 680 samples, including cumulative buckets
 with inclusive bounds of 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.2, 0.3, 0.5,
 1, 2, 3, 4, 5, 10, 30, 60 and `+Inf` seconds, plus `_sum` and `_count`.
 Labels carry no model, user, turn or content. Check scrape coverage per replica.
@@ -468,6 +468,12 @@ Labels carry no model, user, turn or content. Check scrape coverage per replica.
 | `model_admission` | Direct proxy exchange start after authentication to the forwarding marker. |
 | `assistant_check`, `billing_admission`, `funding_transaction`, `assistant_revalidation` | Time in each recorded proxy admission operation. Funding runs inside billing. Skipped operations contribute no sample. |
 | `model_headers` | Forwarding marker through downstream response headers, including final send checks. |
+| `model_final_revalidate`, `model_dispatch_permit` | Final egress guard revalidation and execution permit before-send check inside `model_headers`, when present. |
+| `model_http_headers` | Sum of HTTP client executions through response headers, including redirects. Includes transport and upstream waiting. This does not measure provider TTFT. |
+| `model_send_other` | Per-call remainder of `model_headers` after the three intervals above, including other local checks, redirect processing, scheduling and post-header bookkeeping. Omitted without an HTTP execution. |
+| `billing_rollout`, `billing_wallet`, `billing_meter` | Inside billing admission, rollout resolution, wallet load or provisioning, and idempotency lookups or unfunded meter open. |
+| `billing_entitlements`, `billing_rates`, `billing_period`, `billing_tax` | Lago entitlement call, layer estimation, enrolled usage period check and tax freshness check. Cache hits count when the check runs. |
+| `billing_wallet_wait`, `billing_funding_prepare`, `billing_retry` | Local wallet queue acquisition, benefit and session preparation before each transaction, and outer retry budget or driver backoff. Driver backoff also belongs to `funding_transaction`. |
 | `model_output`, `model_text` | Model response headers to receipt of the chunk completing the first semantic output (including supported reasoning or tool deltas) and first nonblank text delta, respectively. Includes local acceptance work and waits before reading the chunk. |
 | `model_output_write`, `model_text_relay` | Time awaiting the first semantic output write, and time from receipt of the first text chunk through successful enqueue to the relay. These overlap when the same chunk triggers both. |
 
@@ -481,6 +487,11 @@ Disconnected or failed turns contribute only milestones reached. Engine executio
 can continue after disconnect and covers other origins too. Proxy measurements
 cover successful assistant model SSE responses on the direct path, excluding
 setup, pool and node responses. One turn may trigger multiple calls.
+Each forwarding marker resets the send breakdown. Redirect hops within that
+attempt accumulate into one observation. Only a qualifying response publishes
+these details. Cancellation or failure before headers adds no sample. The
+existing exchange diagnostic includes completed execution count and optional
+HTTP, validation and permit microseconds for same-request comparisons.
 Compare counts and distributions separately. Adding or subtracting
 percentiles cannot isolate a stage.
 
@@ -533,15 +544,16 @@ only to the existing metrics. Scrapes read process counters from memory.
 The background family adds at most 704 series, with no collection or outcome
 label.
 
-For the original command families there are at most 440 command combinations (17 samples each) and 274 fixed
+For the original command families there are at most 440 command combinations (17 samples each) and 574 fixed
 samples. Time buckets in milliseconds are 1, 2, 5, 10, 15, 25, 50, 100, 200,
 500, 1000, 2500 and 5000, exported in seconds. Command count buckets are 0,
 1, 2, 4, 8, 16, 32, 64, 128, 256 and 512. All include `+Inf`.
 
 Phase samples use the turn, engine and successful direct model milestones
-above. The eight labels are `turn_admission`, `engine_prepare`,
+above. The 18 labels are `turn_admission`, `engine_prepare`,
 `model_admission`, `connection_resolution`, `assistant_check`,
-`billing_admission`, `funding_transaction` and `assistant_revalidation`.
+`billing_admission`, `funding_transaction`, `assistant_revalidation` and the ten
+additional billing breakdown labels in the table above.
 Connection resolution covers the proxy's recorded resolution intervals.
 An observed phase with no commands contributes zero. Skipped phases and
 attempts that fail before their milestone contribute no phase sample.
