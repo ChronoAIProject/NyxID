@@ -32,12 +32,21 @@ const plan = () => ({
   changes: [], confirmed_agents: [], can_approve: false, confirm_team: true, create_ready: true,
 });
 
+function newWorkspace() {
+  const member = { ref: "chief", id: "bot", kind: "nyxbot", job: "Coordinate" };
+  return {
+    ...plan(), audience: { id: account.id, name: "Only you" }, daily_starts: 39,
+    plan: { name: "Editorial", key_prefix: "ED", coordinator: member.ref, goal: "", departments: [], agents: [member] },
+    agents: [{ ...member, name: "Editor", ready: true, payer: account.id, assigners: [], added: empty, existing: empty }],
+  };
+}
+
 async function setup(page: Page) {
   const writes: unknown[] = [];
   const state = {
     signedIn: true, missing: false, error: 0, closes: 0, registered: true,
     request: { ...request(), return_to: undefined as string | undefined },
-    plan: plan(), writes, reads: [] as string[],
+    plan: plan(), team: undefined as ReturnType<typeof newWorkspace> | undefined, writes, reads: [] as string[],
   };
   await page.exposeFunction("recordClose", () => { state.closes++; });
   await page.addInitScript(() => {
@@ -47,6 +56,7 @@ async function setup(page: Page) {
     const path = new URL(route.request().url()).pathname;
     if (path === "/api/v1/users/me") return state.signedIn
       ? route.fulfill({ json: account }) : route.fulfill({ status: 401, json: {} });
+    if (path === "/api/v1/public/config") return route.fulfill({ json: { email_auth_enabled: true, social_providers: [] } });
     if (path === "/api/v1/auth/mfa/verify") {
       state.signedIn = true;
       return route.fulfill({ status: 204 });
@@ -60,14 +70,14 @@ async function setup(page: Page) {
     if (route.request().method() === "POST") {
       writes.push({ path, body: route.request().postDataJSON() });
       if (state.error) return route.fulfill({ status: state.error, json: {} });
-      if (isPlan) return route.fulfill({ json: { ...state.plan, status: "approved", confirm_team: false,
+      if (isPlan) return route.fulfill({ json: { ...(state.team ?? state.plan), status: "approved", confirm_team: false,
         create_ready: false, progress: { status: path.endsWith("/stop") ? "stopped" : "running",
           start_goal: false, workspace_id: null, steps: [] } } });
       state.request.status = route.request().postDataJSON().decision === "decline" ? "declined" : "sending";
     } else {
       state.reads.push(path);
     }
-    return route.fulfill({ json: isPlan ? state.plan :
+    return route.fulfill({ json: isPlan ? state.team ?? state.plan :
       { ...state.request, return_to: state.registered ? state.request.return_to : undefined } });
   });
   return state;
@@ -119,6 +129,53 @@ test("sign-in resumes only the local review and mode, without deciding", async (
   expect(state.writes).toEqual([]);
   expect(state.closes).toBe(0);
 });
+
+for (const [kind, method] of [
+  ["requests", "password"], ["plans", "MFA"], ["requests", "social MFA"], ["plans", "browser SSO"],
+] as const) {
+  test(kind + " full-page Back returns to the app after " + method, async ({ page }) => {
+    const state = await setup(page);
+    state.signedIn = false;
+    if (kind === "plans") state.team = newWorkspace();
+    await page.route("**/api/v1/auth/login", route => {
+      if (method === "MFA") return route.fulfill({ status: 401, json: { error_code: 2002, message: "MFA required" } });
+      state.signedIn = true;
+      return route.fulfill({ json: {} });
+    });
+    await page.route("**/api/v1/public/config", route => route.fulfill({ json: {
+      email_auth_enabled: true, social_providers: ["google"], browser_sso_enabled: true,
+    } }));
+    await page.route(/\/api\/v1\/auth\/(social\/google|browser-sso\/start)\?/, route => {
+      const target = new URL(route.request().url()).searchParams.get("return_to")!;
+      state.signedIn = method === "browser SSO";
+      const params = new URLSearchParams({ return_to: target });
+      if (!state.signedIn) params.set("mfa", "required");
+      return route.fulfill({ status: 302, headers: { location: "/login?" + params } });
+    });
+    await page.route("https://app.example/start", route => route.fulfill({ body: "Connected app" }));
+    await page.goto("https://app.example/start");
+    await page.goto(path(kind));
+    if (method === "social MFA") await page.getByRole("button", { name: "Continue with Google" }).click();
+    else if (method === "browser SSO") await page.getByRole("link", { name: /Continue with .* production/ }).click();
+    else {
+      await page.getByPlaceholder("you@example.com").fill(account.email);
+      await page.getByPlaceholder("Enter your password").fill("sign-in fixture");
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    }
+    if (method.endsWith("MFA")) {
+      await page.locator('input[name="code"]').fill("123456");
+      await page.getByRole("button", { name: "Verify", exact: true }).click();
+    }
+    await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+    const decline = page.getByRole("button", { name: "Decline", exact: true });
+    await expect(decline).toBeEnabled();
+    await decline.click();
+    await page.getByRole("button", { name: "Back", exact: true }).click();
+    await expect(page).toHaveURL("https://app.example/start");
+    expect(state.writes).toHaveLength(1);
+    expect(state.closes).toBe(0);
+  });
+}
 
 test("reviewing one card leaves unrelated pinned sessions alone", async ({ page }) => {
   await setup(page);
@@ -174,10 +231,12 @@ test("expired and already decided requests never close a popup or offer a decisi
   state.request.expires_at = new Date(Date.now() - 1).toISOString();
   await page.goto(path("requests") + "?popup=1");
   await expect(page.getByText("Expired", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button")).toHaveCount(0);
   state.request.status = "declined";
+  state.request.return_to = "https://app.example/back";
   await page.reload();
   await expect(page.getByText("Declined", { exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Approve" })).toHaveCount(0);
+  await expect(page.getByRole("button")).toHaveCount(0);
   expect(state.writes).toEqual([]);
   expect(state.closes).toBe(0);
 });
@@ -389,16 +448,91 @@ test("a plan decided in another tab or past its deadline stays open without cont
   await page.goto(path("plans") + "?popup=1");
   await expect(page.getByText(/This draft expired/)).toBeVisible();
   await expect(page.getByRole("button", { name: "Decline" })).toHaveCount(0);
-  await page.route("**" + base + "proposals/" + id, route => route.fulfill({ json: {
-    ...plan(), status: "approved", confirm_team: false, create_ready: false,
-    progress: { status: "running", start_goal: false, workspace_id: null, steps: [] },
-  } }));
-  await page.reload();
-  await expect(page.getByText("Approved", { exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Decline" })).toHaveCount(0);
+  for (const can_return of [false, true]) {
+    await page.route("**" + base + "proposals/" + id, route => route.fulfill({ json: {
+      ...plan(), status: "approved", confirm_team: false, create_ready: false, can_return,
+      progress: { status: "running", start_goal: false, workspace_id: null, steps: [] },
+    } }), { times: 1 });
+    await page.reload();
+    await expect(page.getByText("Approved", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button")).toHaveCount(0);
+  }
   expect(state.closes).toBe(0);
   expect(state.writes).toEqual([]);
 });
+
+for (const reason of ["needs_review", "refresh_required"]) {
+  test("new workspace refresh replaces a stale draft for " + reason, async ({ page }) => {
+    const state = await setup(page);
+    const team = newWorkspace();
+    const service = base + "proposals/" + id;
+    await page.route("**" + service, route => route.fulfill({ json: {
+      ...team, confirm_team: false, [reason]: true,
+    } }));
+    await page.route("**" + service + "/edit", route => {
+      state.writes.push(route.request().postDataJSON());
+      state.team = { ...team, version: 3, current_version: 3, digest: "third" };
+      return route.fulfill({ json: { ...state.team, agents: [{ ...team.agents[0], mode: "autopilot" }] } });
+    });
+    await page.goto(path("plans") + "?popup=1");
+    await page.getByRole("button", { name: "Refresh review" }).click();
+    await expect(page.getByText(/this agent can use its permissions/)).toBeVisible();
+    await expect(page.getByText(app, { exact: false })).toBeVisible();
+    await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+    const create = page.getByRole("button", { name: "Create workspace", exact: true });
+    await expect(create).toBeEnabled();
+    expect(state.writes).toEqual([expect.objectContaining({
+      version: 2, digest: "second", refresh_only: true, plan: expect.objectContaining({ name: "Editorial" }),
+    })]);
+    expect(state.closes).toBe(0);
+    await create.click();
+    await expect(page.getByText("Done. You can close this window.")).toBeVisible();
+    expect(state.writes[1]).toMatchObject({ path: service + "/create", body: { version: 3, digest: "third", confirm_team: true } });
+  });
+}
+
+test("an older server cannot turn a refresh into a private edit", async ({ page }) => {
+  const state = await setup(page);
+  const service = base + "proposals/" + id;
+  await page.route("**" + service, route => route.fulfill({ json: {
+    ...newWorkspace(), confirm_team: false, refresh_required: true,
+  } }));
+  await page.route("**" + service + "/edit", route => {
+    state.writes.push(route.request().postDataJSON());
+    return route.fulfill({ status: 400, json: { error: "invalid", path: "goal", reason: "invalid_value" } });
+  });
+  await page.goto(path("plans") + "?popup=1");
+  const refresh = page.getByRole("button", { name: "Refresh review" });
+  await refresh.click();
+  await expect(page.getByRole("alert")).toHaveText("We couldn’t refresh this plan. Try again in a moment.");
+  await expect(refresh).toBeEnabled();
+  expect(state.writes).toEqual([expect.objectContaining({ refresh_only: true })]);
+  expect(state.closes).toBe(0);
+});
+
+for (const target of ["hire", "new workspace"]) {
+  test(target + " decline keeps the draft for a guarded retry on an older server", async ({ page }) => {
+    const state = await setup(page);
+    if (target === "new workspace") state.team = newWorkspace();
+    state.error = 400;
+    await page.goto(path("plans") + "?popup=1");
+    const decline = page.getByRole("button", { name: "Decline", exact: true });
+    await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+    await expect(decline).toBeEnabled();
+    await decline.click();
+    await expect(page.getByRole("alert")).toHaveText("We couldn’t decline this plan. Try again in a moment.");
+    await expect(page.getByText(app, { exact: false })).toBeVisible();
+    expect(state.closes).toBe(0);
+    expect(state.writes).toHaveLength(1);
+    state.error = 0;
+    await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+    await expect(decline).toBeEnabled();
+    await decline.click();
+    await expect(page.getByText("Done. You can close this window.")).toBeVisible();
+    const stop = { path: base + "proposals/" + id + "/stop", body: { version: 2, digest: "second", draft_only: true } };
+    expect(state.writes).toEqual([stop, stop]);
+  });
+}
 
 test("a changed plan requires reloading the latest version before another decision", async ({ page }) => {
   const state = await setup(page);

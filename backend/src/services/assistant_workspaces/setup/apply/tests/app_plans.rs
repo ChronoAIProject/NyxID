@@ -197,6 +197,71 @@ fn decline_draft(card: &Value) -> Request {
     )
 }
 
+fn refresh(body: &Value) -> Request {
+    let raw = RawValue::from_string(body.to_string()).unwrap();
+    Request::Edit(Edit::parse(&raw).unwrap())
+}
+
+#[tokio::test]
+async fn app_plan_window_refreshes_access_without_replacing_the_plan() {
+    let (f, person) = fixture().await;
+    let auth = app(&f).await;
+    let receipt = send(&f, &auth, "refresh", &body()).await.unwrap();
+    let id = receipt["id"].as_str().unwrap();
+    let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    let confirmed = signed(&f, person, id, confirm(&card, "boss"))
+        .await
+        .unwrap();
+    assert_eq!(confirmed["confirmed_agents"], json!(["boss"]));
+    f.state
+        .db
+        .collection::<Document>(assistant_agent::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&f.chat.agent_id},
+            doc! {"$set":{"access_mode_override":"autopilot"}},
+        )
+        .await
+        .unwrap();
+    let stale = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    assert_eq!(stale["needs_review"], true);
+    assert_eq!(stale["confirm_team"], false);
+    let request = json!({
+        "version":card["version"], "digest":card["digest"], "plan":card["plan"], "refresh_only":true
+    });
+    let mut renamed = request.clone();
+    renamed["plan"]["name"] = json!("Private edit");
+    let mut changed_limit = request.clone();
+    changed_limit["daily_starts"] = json!(100);
+    for changed in [renamed, changed_limit] {
+        assert_eq!(
+            signed(&f, person, id, refresh(&changed)).await,
+            Err(Error::Invalid)
+        );
+    }
+    let next = signed(&f, person, id, refresh(&request)).await.unwrap();
+    assert_eq!(next["version"], 2);
+    assert_ne!(next["digest"], card["digest"]);
+    assert_eq!(next["prepared_by"], "Team planner");
+    assert_eq!(next["agents"][0]["mode"], "autopilot");
+    assert_eq!(next["confirmed_agents"], json!([]));
+    assert_eq!(next["confirm_team"], true);
+    assert_eq!(next["daily_starts"], 39);
+    assert_eq!(next["expires_at"], card["expires_at"]);
+    assert_eq!(
+        plans::get(&f.state, &auth, id).await.unwrap()["status"],
+        "waiting"
+    );
+    assert_eq!(
+        signed(&f, person, id, click(&stale, false)).await,
+        Err(Error::Changed)
+    );
+    signed(&f, person, id, decline_draft(&next)).await.unwrap();
+    assert_eq!(
+        plans::get(&f.state, &auth, id).await.unwrap()["status"],
+        "stopped"
+    );
+}
+
 #[tokio::test]
 async fn app_plan_window_declines_a_new_workspace_without_creating_it() {
     let (f, person) = fixture().await;
@@ -631,6 +696,13 @@ async fn workspace_plan_stale_keys_and_stopped_or_failed_setups_never_restart_on
     keys.update_one(doc! {"_id":&key}, doc! {"$set":{"scopes":"read"}})
         .await
         .unwrap();
+    let review = json!({
+        "version":card["version"], "digest":card["digest"], "plan":card["plan"], "refresh_only":true
+    });
+    assert_eq!(
+        signed(&f, person, id, refresh(&review)).await,
+        Err(schema::issue("agents[0].id", "unknown_agent"))
+    );
     assert_eq!(
         signed(&f, person, id, click(&card, false)).await,
         Err(Error::Changed)
