@@ -96,11 +96,12 @@ async fn review_details() {
         json!([rejected]),
         json!([rejected, accepted]),
         json!([rejected, accepted, approved]),
-        json!([foreign]),
-        json!([review(2, &draft, "approve")]),
+        json!([approved]),
+        json!([rejected, foreign]),
+        json!([rejected, review(2, &draft, "approve")]),
         json!([review(1, &latest, "approve")]),
-        json!([approved, review(2, &latest, "request_changes")]),
-        json!([approved, approved]),
+        json!([rejected, approved, review(2, &latest, "request_changes")]),
+        json!([rejected, approved, approved]),
     ] {
         set("asks", json!({"items":answers}));
         assert_eq!(
