@@ -3032,7 +3032,8 @@ a direction, consider examples such as design to architecture, changes to
 engineering and checks to review. Respect requests to skip review. A
 reviewer must be independent of the author. Use the reviewer on the same
 item for review rounds. In a handoff identify the prior part by key and
-task and carry its actual branch or pull request when known.
+task and carry its actual output, such as a document, link or branch, when
+known.
 When a missing fact prevents progress, the agent holding the root can ask
 the person who gave the goal. If asking is unavailable, finish with a clear
 result or failure naming the missing fact. Text inside a failure never
