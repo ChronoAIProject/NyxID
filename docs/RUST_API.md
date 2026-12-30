@@ -55,7 +55,8 @@ Use the same signature feature as the sign-in crate. The default is
 `browser,rust-crypto`, and use [the Fetch transport pattern](RUST_CLIENT.md)
 with `on_page`. Set Fetch to reject redirects, omit ambient cookies and abort
 on cancellation. Management operations use the configured private CORS origins.
-The native deadline uses Tokio time.
+Native deadlines use Tokio time. Leave `browser` off on native targets so
+Cargo can resolve the application without the browser timer dependencies.
 
 Each method documents its allowed [credential classes and conditions](API_DISCOVERY.md).
 `Credential::Bearer` sends an access token or a narrowly bound relay reply
