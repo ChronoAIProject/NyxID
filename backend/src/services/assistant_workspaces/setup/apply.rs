@@ -52,7 +52,7 @@ fn steps_for(
             index,
             key: step_key(head, &nonce, kind, index),
             attempted_at: None,
-            appointment_refused: false,
+            appointment_refused_epoch: None,
             send_external_id: false,
             retry: None,
             revision: None,
@@ -514,7 +514,6 @@ pub(super) async fn stop(
                 }
                 Box::pin(remove_created(db, tx, &current, &mut run, created)).await?;
             }
-            run.epoch += 1;
             run.session_id.clear();
             run.stopped = true;
             run.complete = true;
@@ -525,11 +524,12 @@ pub(super) async fn stop(
                 }
                 if s.reason.as_deref() == Some(WAIT) {
                     s.reason = None;
-                } else if unconfirmed_dispatch(s) {
+                } else if unconfirmed_dispatch(s, run.epoch) {
                     // An already dispatched request may still reach the receiver.
                     s.reason = Some("unknown".into());
                 }
             }
+            run.epoch += 1;
             plans::finished(db, tx, &current, &run).await?;
             let expiry = expire_version(db, tx, &current).await?;
             if !run.notified {
@@ -858,7 +858,7 @@ pub(crate) struct Ticket {
     filter: Document,
     observed: Option<String>,
     attempted_at: Option<bson::DateTime>,
-    appointment_refused: bool,
+    appointment_epoch: Option<i64>,
     slot: usize,
     person: Person,
 }
@@ -872,7 +872,7 @@ impl Ticket {
             filter,
             observed: None,
             attempted_at: run.steps[slot].attempted_at,
-            appointment_refused: run.steps[slot].appointment_refused,
+            appointment_epoch: (run.steps[slot].kind == "coordinator").then_some(run.epoch),
             slot,
             person,
         }
@@ -895,10 +895,11 @@ impl Ticket {
             format!("creation.steps.{}.attempted_at",self.slot):
                 self.attempted_at.unwrap_or_else(bson::DateTime::now)
         };
-        if self.appointment_refused {
+        // A retry within this claim also supersedes the previous refusal.
+        if self.appointment_epoch.is_some() {
             set.insert(
-                format!("creation.steps.{}.appointment_refused", self.slot),
-                false,
+                format!("creation.steps.{}.appointment_refused_epoch", self.slot),
+                bson::Bson::Null,
             );
         }
         self.update(state, set).await
@@ -992,10 +993,10 @@ impl Ticket {
         if let Some(attempt) = attempt {
             set.insert(format!("write_attempts.{}", step.key), attempt + 1);
         }
-        if step.kind == "coordinator" {
+        if let Some(epoch) = self.appointment_epoch {
             set.insert(
-                format!("creation.steps.{}.appointment_refused", self.slot),
-                true,
+                format!("creation.steps.{}.appointment_refused_epoch", self.slot),
+                epoch,
             );
         }
         self.update(state, set).await
@@ -1018,10 +1019,11 @@ fn local_step(s: &Step) -> bool {
     matches!(s.kind.as_str(), "agent" | "share" | "consent" | "limits")
 }
 
-fn unconfirmed_dispatch(s: &Step) -> bool {
+fn unconfirmed_dispatch(s: &Step, epoch: i64) -> bool {
     if s.kind == "coordinator" {
-        // The latest reason can describe a failed read after a lost PATCH.
-        return s.attempted_at.is_some() && !s.appointment_refused;
+        // All workers advance the epoch on claim, including older workers
+        // that leave a prior refusal untouched on dispatch.
+        return s.attempted_at.is_some() && s.appointment_refused_epoch != Some(epoch);
     }
     s.attempted_at.is_some()
         && !local_step(s)

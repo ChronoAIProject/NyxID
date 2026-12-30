@@ -1032,7 +1032,8 @@ async fn stop_distinguishes_a_lost_appointment_followed_by_a_denied_read_from_a_
             // A new dispatch supersedes the refusal without changing the key.
             let previous = sent.creation.as_ref().unwrap();
             let first = &previous.steps[slot];
-            assert!(first.appointment_refused && first.retry.is_some());
+            assert_eq!(first.appointment_refused_epoch, Some(previous.epoch));
+            assert!(first.retry.is_some());
             assert!(!sent.write_attempts.contains_key(&first.key));
             let retry = Work {
                 head: &sent,
@@ -1227,4 +1228,66 @@ async fn department_hire_removal_reviews_the_hires_from_this_pause() {
             "removed"
         );
     }
+}
+
+#[tokio::test]
+async fn stop_after_an_older_worker_retries_a_refused_appointment_is_uncertain() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    let db = &f.state.db;
+    guild::ensure_indexes(db).await.unwrap();
+    studio(&f, &records);
+    let card = review(&f, person, &appoint()).await;
+    let (head, plan, payload, slot) = Box::pin(advance_to(&f, person, &card, "coordinator")).await;
+    let run = head.creation.as_ref().unwrap();
+    records.lock().unwrap().refuse_appointment = Some(429);
+    let w = Work {
+        state: &f.state,
+        person,
+        head: &head,
+        payload: &payload,
+        plan: &plan,
+        run,
+    };
+    Box::pin(execute(&w, slot)).await.unwrap();
+    let sent = store::current(db, &f.owner, &head.id).await.unwrap();
+    let first = &sent.creation.as_ref().unwrap().steps[slot];
+    assert!(first.retry.is_some() && first.result.is_none());
+    let attempted = first.attempted_at.unwrap();
+    assert!(records.lock().unwrap().place["coordinator"].is_null());
+
+    // The previous release updates individual paths. Its claim advances
+    // the epoch, but its dispatch leaves unfamiliar refusal fields intact.
+    let rows = db.collection::<Document>(COLLECTION_NAME);
+    let prefix = format!("creation.steps.{slot}");
+    let claimed = rows
+        .update_one(
+            doc! {"_id":&head.id,"creation.epoch":run.epoch},
+            doc! {"$inc":{"creation.epoch":1_i64},"$set":{"creation.due_at":later(LEASE)}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(claimed.modified_count, 1);
+    rows.update_one(
+        doc! {"_id":&head.id},
+        doc! {"$set":{format!("{prefix}.reason"):null,format!("{prefix}.attempted_at"):attempted}},
+    )
+    .await
+    .unwrap();
+    // Guild saves the retry, but the worker loses the reply.
+    records.lock().unwrap().place["coordinator"] = json!(remote(run, 0));
+    rows.update_one(
+        doc! {"_id":&head.id},
+        doc! {"$set":{format!("{prefix}.reason"):"unavailable"}},
+    )
+    .await
+    .unwrap();
+    let stopped = signed(&f, person, &head.id, Request::Stop(decision(&card)))
+        .await
+        .unwrap();
+    assert_eq!(stopped["progress"]["status"], "stopped");
+    assert_eq!(
+        progress_step(&stopped, "coordinator", None)["reason"],
+        "unknown"
+    );
 }
