@@ -1393,6 +1393,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: backend-base-report
+          overwrite: true
           path: coverage-backend.base.json
           if-no-files-found: error
 
@@ -1429,6 +1430,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-backend
+          overwrite: true
           path: |
             coverage-backend.lcov
             coverage-backend.json
@@ -1515,6 +1517,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cli-coverage-head
+          overwrite: true
           path: |
             coverage-cli.lcov
             coverage-cli.json
@@ -1557,6 +1560,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cli-base-report
+          overwrite: true
           path: coverage-cli.base.json
           if-no-files-found: ignore
 
@@ -1591,6 +1595,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-cli
+          overwrite: true
           path: |
             coverage-cli.lcov
             coverage-cli.json
@@ -1681,6 +1686,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-frontend
+          overwrite: true
           path: |
             frontend/coverage/lcov.info
             frontend/coverage/coverage-summary.json
