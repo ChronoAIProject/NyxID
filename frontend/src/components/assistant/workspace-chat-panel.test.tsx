@@ -68,7 +68,7 @@ async function openPanel() {
 }
 
 it("keeps the same chat and sends the current selection across task and workspace links", async () => {
-  const { user, panel, turns } = await openPanel();
+  const { user, panel, turns, router } = await openPanel();
   const composer = await within(panel).findByRole("textbox");
   async function send(text: string) {
     expect(composer).toBeInTheDocument();
@@ -90,6 +90,9 @@ it("keeps the same chat and sends the current selection across task and workspac
     [],
     [`workspace_id=${second}`],
   ]);
+  await user.click(await screen.findByRole("link", { name: "List" }));
+  await user.click(within(panel).getByRole("button", { name: "Close chat" }));
+  await waitFor(() => expect(router.state.location.search).toEqual({ workspace: second }));
 });
 
 it.each(["Close", "Escape", "Back"])("%s dismisses chat without leaving the new view", async dismiss => {
