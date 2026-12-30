@@ -807,7 +807,7 @@ The directory counts distinct read and unread ask notices in the person's
 inbox plus these permissions for entered, active workspaces. Mark incomplete
 reads explicitly and keep the ordinary directory and waits pages usable.
 
-On the existing signed-in agent list, project only the string at
+On the existing signed-in agent list, project the string at
 `extensions["nyxid.ai/computer"]` as `computer`. Omit missing, blank,
 multiline or control-bearing labels and values longer than 60 Unicode
 characters. Reject direction controls, recognizable secrets, URLs, IP
@@ -819,6 +819,27 @@ lowercase hex digits) has the display hint `cma: true`. Both product
 labels take precedence over a computer label. Keep external IDs and the
 extensions object private. These labels are untrusted and convey no
 identity, connection, readiness or assignment authority.
+
+Connected apps can supply `extensions["nyxid.ai/runs_with"]` on an agent
+of another runtime. For example, `{"model":"GPT-6.3 Astra","effort":"xhigh","permission":"full_access"}`.
+All three strings are optional. Apply the computer label checks to each
+field independently. Limit `model` to 60 Unicode characters and `effort` to
+20. Effort values include `none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
+`max`, `ultra` and `persistent`. Accept only `ask`, `auto`, `full_access`
+and `read_only` for `permission`. Ignore unknown keys and invalid fields.
+On `view=agents`, return the valid fields as display-only `runs_with`.
+Omit the object when empty, when the extension is absent or for CMA.
+
+For the configured NyxID runtime, ignore this extension. Resolve the
+signed-in person's matching personal shares and read their live agents'
+settings in one batch per page. Only that owner sees `runs_with`. Omit it
+for organization agents and other viewers. Show the saved model choice and
+reasoning effort when known. For an automatic or default model, return
+`default_model: true` and omit `model`. Never disclose a backing route or
+connection ID. Use the agent's override or the person's access mode, mapping
+`ask_every_time` to `ask`, `nyxmode` to `auto` and `autopilot` to `full_access`.
+This read leaves the separately shared [model label](#personal-sharing-and-consent)
+and the model reported for a run unchanged.
 
 The team map and tree use `local_working` for a live NyxID job even when
 Guild omits the assignment. Only the personal agent's owner gets
