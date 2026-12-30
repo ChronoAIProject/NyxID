@@ -696,7 +696,10 @@ async fn edit_work_in_chat_reports_when_the_agent_cannot_hear() {
     let result = Box::pin(operations::change(&f.state, person, request))
         .await
         .unwrap();
-    assert_eq!(result, json!({"ok":true,"agent":"cannot_hear"}));
+    assert_eq!(
+        result,
+        json!({"ok":true,"agent":"not_told","reason":"cannot_hear"})
+    );
     assert_eq!(
         remote.lock().unwrap().writes,
         vec![json!({"goal":"New goal"})]

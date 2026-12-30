@@ -272,11 +272,12 @@ async fn edit_work_checks_the_active_run_once_before_telling_the_agent() {
     let auth = login(&state, false).await;
     flag(&state, &auth, true).await;
     let person = Person::authenticated(&auth).unwrap();
-    for (status, accepts, restart, outcome) in [
-        ("active", false, false, "cannot_hear"),
-        ("active", false, true, "told"),
-        ("active", true, false, "told"),
-        ("submitted", false, false, "none"),
+    let key = Uuid::new_v4();
+    for (status, accepts, restart, key, outcome) in [
+        ("active", false, false, key, "not_told"),
+        ("active", false, true, key, "told"),
+        ("active", true, false, Uuid::new_v4(), "told"),
+        ("submitted", false, false, Uuid::new_v4(), "none"),
     ] {
         server.reset().await;
         membership(&server, person.user, "member").await;
@@ -289,10 +290,14 @@ async fn edit_work_checks_the_active_run_once_before_telling_the_agent() {
             .await;
         let action = edit(json!({"goal":"New goal","restart":restart}));
         reads.store(0, Ordering::Relaxed);
-        let result = change(&state, person, request_change(action, Uuid::new_v4()))
+        let result = change(&state, person, request_change(action, key))
             .await
             .unwrap();
-        assert_eq!(result, json!({"ok":true,"agent":outcome}));
+        let mut expected = json!({"ok":true,"agent":outcome});
+        if outcome == "not_told" {
+            expected["reason"] = json!("cannot_hear");
+        }
+        assert_eq!(result, expected);
         assert_eq!(reads.load(Ordering::Relaxed), 1);
         let calls = server.received_requests().await.unwrap();
         assert_eq!(calls[0].method, "PATCH");

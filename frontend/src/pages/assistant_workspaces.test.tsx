@@ -161,7 +161,11 @@ beforeEach(() => {
       keys.push(sent.key);
       actions.push(sent.action);
       if (sent.action.kind === "edit_work" && response === 0) throw new TypeError("Lost reply");
-      if (sent.action.kind === "edit_work") return Response.json(response === 200 ? { ok: true, agent: delivery } : { error: refusal }, { status: response });
+      if (sent.action.kind === "edit_work") {
+        if (response !== 200) return Response.json({ error: refusal }, { status: response });
+        return Response.json(delivery === "cannot_hear"
+          ? { ok: true, agent: "not_told", reason: "cannot_hear" } : { ok: true, agent: delivery });
+      }
       if (sent.action.kind === "set_review" || (sent.action.kind === "copy" && response !== 200))
         return Response.json(response === 200 ? { ok: true } : { error: refusal }, { status: response });
       if (sent.action.kind === "create" && response === 0) throw new TypeError("Lost reply");
@@ -602,6 +606,17 @@ it("warns beside the restart choice when the active agent takes no messages", as
   await userEvent.click(restart);
   expect(dialog.queryByText(/If the agent can’t take messages/)).toBeNull();
   expect(restart).toHaveAccessibleDescription(/can’t take messages while it works/);
+  expect(dialog.queryByRole("button", { name: "Start again with the saved text" })).toBeNull();
+});
+
+it("restarts from the item linked in chat without changing the saved text", async () => {
+  status = "working";
+  planning = { revision: 8, goal: "Saved goal", guidance: undefined, accepts_guidance: false };
+  const dialog = await openEdit();
+  expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled();
+  await userEvent.click(dialog.getByRole("button", { name: "Start again with the saved text" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(actions).toEqual([{ kind: "edit_work", item, revision: 8, goal: "Saved goal", restart: true }]);
 });
 
 it.each(["close", "restart"])("lets the person %s after saving an edit the agent cannot hear", async choice => {
