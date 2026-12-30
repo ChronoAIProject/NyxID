@@ -2,16 +2,17 @@ use super::*;
 use crate::{
     handlers::mcp_transport::personal_catalog,
     models::{
+        nyxbot_channel,
         trigger::{self, TriggerDelivery, TriggerVerification},
         trigger_run,
-        trigger_schedule::{ScheduleKind, ScheduleSpec, TriggerSource},
+        trigger_schedule::{DeliverTo, ScheduleKind, ScheduleSpec, TriggerSource},
     },
     services::{
         assistant_workspaces::setup::answer, trigger_schedule as schedules, trigger_service,
     },
 };
 
-async fn schedule(c: &mut Case, enroll_v2: bool) -> (String, String) {
+async fn schedule(c: &mut Case, enroll_v2: bool, deliver_to: DeliverTo) -> (String, String) {
     c.settle().await;
     let db = &c.state.db;
     let keys = &c.state.encryption_keys;
@@ -42,7 +43,7 @@ async fn schedule(c: &mut Case, enroll_v2: bool) -> (String, String) {
                 instruction: "Summarize the workspace".into(),
                 confirmation_policy: Default::default(),
                 thread_policy: None,
-                deliver_to: Default::default(),
+                deliver_to,
             },
         },
     )
@@ -131,7 +132,7 @@ async fn scheduled_nyxbot_reads_as_the_person_without_a_share() {
             c.ok(LIST, &json!({})).await["workspaces"][0]["can_start_goal"],
             true
         );
-        schedule(c, true).await;
+        schedule(c, true, DeliverTo::Thread).await;
         report(c).await;
         c.share(doc! {"$set":{"desired":false}}).await;
         report(c).await;
@@ -144,7 +145,10 @@ async fn scheduled_specialist_requires_a_live_appointment_even_with_an_agent_gra
     scenario_with("Report", async |c| {
         let (_server, data) = specialist::appoint(c).await;
         data.lock().unwrap().departments = vec![review_department()];
-        schedule(c, false).await;
+        schedule(c, false, DeliverTo::Thread).await;
+        *c.remote.coordinator.lock().unwrap() = None;
+        assert!(c.call(LIST, &json!({})).await.1);
+        *c.remote.coordinator.lock().unwrap() = Some(id("agt"));
         let query = report(c).await;
         *c.remote.coordinator.lock().unwrap() = Some(other());
         assert!(c.call(LIST, &json!({})).await.1);
@@ -157,7 +161,7 @@ async fn scheduled_specialist_requires_a_live_appointment_even_with_an_agent_gra
 async fn scheduled_reads_recheck_the_trigger_run_and_private_thread() {
     scenario_with("Report", async |c| {
         let (_server, data) = service(c).await;
-        let (trigger, run) = schedule(c, true).await;
+        let (trigger, run) = schedule(c, true, DeliverTo::Thread).await;
         let db = &c.state.db;
         let list = c.ok(LIST, &json!({})).await;
         let args = json!({"workspace":list["workspaces"][0]["workspace"]});
@@ -169,6 +173,7 @@ async fn scheduled_reads_recheck_the_trigger_run_and_private_thread() {
                 vec![
                     doc! {"source":"webhook"},
                     doc! {"user_id":"other"},
+                    doc! {"status":"disabled"},
                     doc! {"delivery.agent_id":"other"},
                     doc! {"updated_at":DateTime::from_millis(0)},
                 ],
@@ -179,6 +184,8 @@ async fn scheduled_reads_recheck_the_trigger_run_and_private_thread() {
                 vec![
                     doc! {"source":"webhook"},
                     doc! {"outcome":"completed"},
+                    doc! {"user_id":"other"},
+                    doc! {"coordinator.closed":true},
                     doc! {"turn_id":"other"},
                     doc! {"thread_id":"other"},
                     doc! {"trigger_id":"other"},
@@ -190,6 +197,7 @@ async fn scheduled_reads_recheck_the_trigger_run_and_private_thread() {
                 &c.thread.id,
                 vec![
                     doc! {"guest_turn":true},
+                    doc! {"active_turn.automation_work.role":"direct"},
                     doc! {"group_id":"group"},
                     doc! {"shared_agent_thread":true},
                     doc! {"agent_owner_id":"org"},
@@ -214,6 +222,57 @@ async fn scheduled_reads_recheck_the_trigger_run_and_private_thread() {
             .unwrap();
         assert!(c.call(LIST, &json!({})).await.1);
         assert_eq!(data.lock().unwrap().calls, before);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn scheduled_report_withholds_an_item_if_delivery_stops_being_private() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        let chats = c
+            .state
+            .db
+            .collection::<Document>(nyxbot_channel::THREADS_COLLECTION_NAME);
+        chats
+            .insert_one(
+                doc! {"_id":"chat","user_id":&c.chat.user_id,"owner_chat":true,"kind":"private"},
+            )
+            .await
+            .unwrap();
+        schedule(
+            c,
+            true,
+            DeliverTo::Chat {
+                chat_id: "chat".into(),
+            },
+        )
+        .await;
+        let args = json!({"workspace":c.goal().await["workspace"],"item":"T-1"});
+        let (start, started) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        remote.lock().unwrap().hold = Some((start, wait));
+        let change = async {
+            tokio::time::timeout(Duration::from_secs(10), started)
+                .await
+                .unwrap()
+                .unwrap();
+            chats
+                .update_one(doc! {"_id":"chat"}, doc! {"$set":{"owner_chat":false}})
+                .await
+                .unwrap();
+            release.send(()).unwrap();
+        };
+        let ((data, failed), ()) = tokio::join!(Box::pin(c.call(GET, &args)), change);
+        assert!(failed && !data.to_string().contains("Untrusted test input"));
+        chats
+            .update_one(
+                doc! {"_id":"chat"},
+                doc! {"$set":{"owner_chat":true,"kind":"group"}},
+            )
+            .await
+            .unwrap();
+        assert!(c.call(LIST, &json!({})).await.1);
     })
     .await;
 }

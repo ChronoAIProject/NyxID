@@ -146,6 +146,20 @@ And a new **delivery**:
   dedup claims and payload limits. Event payloads are never persisted beyond
   what the turn transcript naturally stores (existing ADR-013 rules).
 
+#### Scheduled workspace reports
+
+Schedule NyxBot or the personal specialist that coordinates the workspace.
+Choose a new thread for each report and select your own private chat for
+delivery. For example, run this instruction every Friday afternoon.
+
+> Summarize this week's work in the Design workspace. Start with anything
+> that needs my attention. Explain what the team finished, what's in
+> progress and what will change next. Use plain language and omit task IDs.
+> Tell me if you couldn't check part of the report.
+
+The schedule has [read-only access to workspace reports](chat/14-guild.md#work-and-return-routing).
+To answer a question or change work, send a separate private message.
+
 #### Context across scheduled runs
 
 Use `new` for a recurring report that reads its sources afresh, such as a daily
