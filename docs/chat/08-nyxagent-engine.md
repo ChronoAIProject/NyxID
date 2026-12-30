@@ -2848,9 +2848,10 @@ control characters. Settings audit contains actor/change metadata only.
 configured platform route. Each admitted private turn makes at most one
 generation request, without personal fallback, tools or chat state. Its
 persisted ID identifies the answering owner's metered generation and
-associated model discovery. Apply the workspace input bound for the ask
-kind before dispatch. Missing access or an unavailable model passes
-the question on.
+associated model discovery. A review correction requires a second admission
+and its own turn ID under the same revision and payer. Apply the workspace
+input bound for the ask kind before dispatch. Missing access or an unavailable
+model passes the question on.
 
 Titles and learning use the configured service's catalog platform route, with
 live platform-key grants checked before decryption on every call. A personal
