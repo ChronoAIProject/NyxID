@@ -1,4 +1,6 @@
 use super::recovery_batch::{self, Failures};
+use crate::mw::request_trace::model::Billing as BillingPhase;
+use std::collections::HashMap;
 mod dead_letters;
 
 use crate::models::credits::Credits;
@@ -128,7 +130,9 @@ pub(super) async fn gate_and_reserve_with_wallet(
     let wallet = match charging_wallet {
         Some(wallet) => wallet,
         None => {
-            let Some(wallet) = super::provisioning::get_wallet(db, &ctx.billing_owner_id).await?
+            let Some(wallet) = BillingPhase::Wallet
+                .measure(super::provisioning::get_wallet(db, &ctx.billing_owner_id))
+                .await?
             else {
                 if ctx.workspace.is_some() {
                     let error =
@@ -181,37 +185,51 @@ pub(super) async fn gate_and_reserve_with_wallet(
         return Ok(None);
     };
     super::exact_migration::require_ready(db).await?;
-    let entitlements = lago.entitlements(subscription_id).await.map_err(|error| {
-        tracing::warn!(
-            owner_id = %ctx.billing_owner_id,
-            subscription_id,
-            error = %error,
-            "Billing entitlement lookup failed closed"
-        );
-        if ctx.workspace.is_some() || ctx.cleanup.is_some() {
-            AppError::BillingProviderUnavailable("Billing entitlement unavailable".into())
-        } else {
-            AppError::PlanEntitlementRequired(
-                "billing entitlement could not be verified".to_string(),
-            )
-        }
-    })?;
+    let entitlements = BillingPhase::Entitlements
+        .measure(lago.entitlements(subscription_id))
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                owner_id = %ctx.billing_owner_id,
+                subscription_id,
+                error = %error,
+                "Billing entitlement lookup failed closed"
+            );
+            if ctx.workspace.is_some() || ctx.cleanup.is_some() {
+                AppError::BillingProviderUnavailable("Billing entitlement unavailable".into())
+            } else {
+                AppError::PlanEntitlementRequired(
+                    "billing entitlement could not be verified".to_string(),
+                )
+            }
+        })?;
     if !is_entitled(ctx, &entitlements) {
         return Err(AppError::PlanEntitlementRequired(
             "owner plan does not include this service".to_string(),
         ));
     }
 
-    let mut layers = estimate_layer_reservations(db, ctx, rate_cache_ttl_secs).await?;
+    let mut layers = BillingPhase::Rates
+        .measure(estimate_layer_reservations(db, ctx, rate_cache_ttl_secs))
+        .await?;
     for layer in &mut layers {
         layer.country_tax_required = country_tax_required;
     }
     // Best effort before the transaction: benefit-only admissions must survive
     // tax provider outages. Wallet funding checks freshness in the transaction.
     if wallet.stripe_enrollment.is_some() {
-        let _ = super::purchases::ensure_usage_period(db, lago, &wallet).await;
+        let _ = BillingPhase::Period
+            .measure(super::purchases::ensure_usage_period(db, lago, &wallet))
+            .await;
     }
-    let _ = super::taxes::ensure_fresh(db, lago, &wallet, rate_cache_ttl_secs).await;
+    let _ = BillingPhase::Tax
+        .measure(super::taxes::ensure_fresh(
+            db,
+            lago,
+            &wallet,
+            rate_cache_ttl_secs,
+        ))
+        .await;
     let need = ctx
         .workspace
         .as_ref()
@@ -1229,13 +1247,29 @@ pub(crate) async fn estimate_layer_reservations(
             spec.lago_metric_code.as_str(),
         )
     });
-    for (layer, metric, code) in platform.chain(resale) {
-        let free = ctx.model_tariff.as_ref().is_some_and(|t| {
-            t.tariff()
-                .components
-                .iter()
-                .any(|c| c.lago_metric_code == code && c.explicit_free)
-        });
+    let model = ctx.public_admission.as_ref().map(|a| a.model_id.as_str());
+    let specs: Vec<_> = platform
+        .chain(resale)
+        .map(|(layer, metric, code)| {
+            let free = ctx.model_tariff.as_ref().is_some_and(|t| {
+                t.tariff()
+                    .components
+                    .iter()
+                    .any(|c| c.lago_metric_code == code && c.explicit_free)
+            });
+            (layer, metric, code, free)
+        })
+        .collect();
+    let paid: Vec<_> = specs
+        .iter()
+        .filter_map(|&(_, _, code, free)| (!free).then_some(code))
+        .collect();
+    let rates = if paid.len() > 1 {
+        Some(find_component_rates(db, &paid, model).await?)
+    } else {
+        None
+    };
+    for (layer, metric, code, free) in specs {
         let rate = if free {
             BillingRateCache {
                 id: BillingRateCache::cache_id(code, None),
@@ -1247,14 +1281,16 @@ pub(crate) async fn estimate_layer_reservations(
                 retired_at: None,
             }
         } else {
-            checked_rate(
-                db,
+            let rate = match &rates {
+                Some(rows) => rows.get(code).cloned(),
+                None => find_rate(db, code, model).await?,
+            };
+            validate_rate(
+                rate,
                 ctx.workspace.is_some() || ctx.cleanup.is_some(),
                 code,
-                ctx.public_admission.as_ref().map(|a| a.model_id.as_str()),
                 rate_cache_ttl_secs,
-            )
-            .await?
+            )?
         };
         let rate_pico =
             super::amounts::rate_pico(rate.credits_per_unit_pico, rate.credits_per_unit_micros);
@@ -1304,6 +1340,44 @@ pub(crate) async fn estimate_layer_reservations(
     Ok(reservations)
 }
 
+// Only fetch generic rows for missing model-specific prices. A stale or
+// retired model price must fail validation, even if the generic price is fresh.
+async fn find_component_rates(
+    db: &mongodb::Database,
+    codes: &[&str],
+    model: Option<&str>,
+) -> AppResult<HashMap<String, BillingRateCache>> {
+    let mut rates = HashMap::<String, BillingRateCache>::new();
+    // Map by the requested cache id, just like find_rate. A generic price
+    // must never shadow a selected model price, regardless of cursor order.
+    let mut scope = model;
+    loop {
+        let requested: HashMap<_, _> = codes
+            .iter()
+            .copied()
+            .filter(|code| !rates.contains_key(*code))
+            .map(|code| (BillingRateCache::cache_id(code, scope), code))
+            .collect();
+        if requested.is_empty() {
+            break;
+        }
+        let ids: Vec<_> = requested.keys().cloned().collect();
+        let mut rows = db
+            .collection::<BillingRateCache>(BILLING_RATE_CACHE)
+            .find(doc! {"_id": {"$in": ids}})
+            .await?;
+        while let Some(rate) = rows.try_next().await? {
+            if let Some(&code) = requested.get(&rate.id) {
+                rates.insert(code.to_owned(), rate);
+            }
+        }
+        if scope.take().is_none() {
+            break;
+        }
+    }
+    Ok(rates)
+}
+
 pub(super) async fn fresh_rate(
     db: &mongodb::Database,
     lago_metric_code: &str,
@@ -1320,13 +1394,25 @@ pub(crate) async fn checked_rate(
     model: Option<&str>,
     rate_cache_ttl_secs: u64,
 ) -> AppResult<BillingRateCache> {
-    let rate = find_rate(db, lago_metric_code, model)
-        .await?
-        .ok_or_else(|| {
-            AppError::BillingNotConfigured(format!(
-                "billing rate cache is missing for metric {lago_metric_code}"
-            ))
-        })?;
+    validate_rate(
+        find_rate(db, lago_metric_code, model).await?,
+        workspace,
+        lago_metric_code,
+        rate_cache_ttl_secs,
+    )
+}
+
+fn validate_rate(
+    rate: Option<BillingRateCache>,
+    workspace: bool,
+    lago_metric_code: &str,
+    rate_cache_ttl_secs: u64,
+) -> AppResult<BillingRateCache> {
+    let rate = rate.ok_or_else(|| {
+        AppError::BillingNotConfigured(format!(
+            "billing rate cache is missing for metric {lago_metric_code}"
+        ))
+    })?;
     if rate.retired_at.is_some() {
         return Err(AppError::BillingNotConfigured(format!(
             "billing rate is retired for metric {lago_metric_code}"
@@ -1685,6 +1771,61 @@ mod tests {
             false,
         )
         .with_platform_metering(true)
+    }
+
+    #[tokio::test]
+    async fn batch_prices_preserve_model_precedence_fallback_and_failure() {
+        use crate::models::service_billing::ResaleSpec;
+        use crate::services::billing::route_context::PublicBillingAdmission;
+        let db = connect_test_database("component_prices").await.unwrap();
+        let mut ctx = route_context("owner");
+        ctx.platform_components.push(ResaleSpec {
+            metric: BillingMetric::OutputTokens,
+            lago_metric_code: "output".into(),
+        });
+        ctx.public_admission = Some(PublicBillingAdmission {
+            call_id: "call".into(),
+            model_id: "model".into(),
+            expires_at: Utc::now() + chrono::Duration::minutes(1),
+        });
+        insert_platform_rate(&db, 3).await;
+        let mut selected = crate::billing_integration_tests::rate("platform_requests", Utc::now());
+        selected.model = Some("model".into());
+        selected.id = BillingRateCache::cache_id("platform_requests", selected.model.as_deref());
+        let rates = db.collection::<BillingRateCache>(super::BILLING_RATE_CACHE);
+        rates.insert_one(&selected).await.unwrap();
+        let estimate = || super::estimate_layer_reservations(&db, &ctx, 900);
+        assert!(
+            matches!(estimate().await, Err(crate::errors::AppError::BillingNotConfigured(message)) if message.contains("output"))
+        );
+        rates
+            .insert_one(crate::billing_integration_tests::rate("output", Utc::now()))
+            .await
+            .unwrap();
+        let layers = estimate().await.unwrap();
+        assert_eq!(layers.len(), 2);
+        assert_eq!(
+            layers[0].credits_per_unit_micros,
+            selected.credits_per_unit_micros
+        );
+        assert_eq!(layers[1].lago_metric_code, "output");
+        for field in ["synced_at", "retired_at"] {
+            let mut invalid = selected.clone();
+            if field == "synced_at" {
+                invalid.synced_at -= chrono::Duration::hours(1);
+            } else {
+                invalid.retired_at = Some(Utc::now());
+            }
+            rates
+                .replace_one(doc! {"_id":&selected.id}, invalid)
+                .await
+                .unwrap();
+            assert!(matches!(
+                estimate().await,
+                Err(crate::errors::AppError::BillingNotConfigured(_))
+            ));
+        }
+        db.drop().await.unwrap();
     }
 
     async fn machine_pending_fixture(

@@ -447,7 +447,7 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
     .await?;
     result["instructions"] = json!(match operation {
         Operation::EditWork =>
-            "Show the proposed changes for the signed-in person to confirm. Only their click edits the work.",
+            "Show the proposed changes for the signed-in person to confirm. Only their click edits the work. If the save reports agent=not_told with reason=cannot_hear, the text is saved. The person can restart from the notice. Do not propose the same edit again.",
         Operation::Repeat =>
             "Explain the card. Failed work restarts where allowed and can repeat actions. Otherwise choose a recipient and a new due date if needed. Only the signed-in click sends work. Do not create a second item or claim success.",
         Operation::Archive =>
@@ -601,6 +601,7 @@ pub(super) async fn copy(
 pub(super) struct NewWork {
     pub assignee: Assignment,
     pub due_at: Option<Timestamp>,
+    pub goal: Option<String>,
 }
 
 async fn create(
@@ -622,8 +623,12 @@ async fn create(
     {
         return Err(Error::Invalid);
     }
-    let mut body: CreateWorkItem = serde_json::from_value(json!({"title":w.title,"goal":w.goal}))
-        .map_err(|_| Error::Invalid)?;
+    let goal = match fields.goal {
+        Some(goal) => text(goal, 20000)?,
+        None => w.goal,
+    };
+    let mut body: CreateWorkItem =
+        serde_json::from_value(json!({"title":w.title,"goal":goal})).map_err(|_| Error::Invalid)?;
     body.acceptance_criteria = w.acceptance_criteria;
     body.expected_values = w.expected_values;
     body.review = match w.review {
@@ -743,6 +748,7 @@ pub(super) async fn review(
         let fields = NewWork {
             assignee: d.assignee.ok_or(Error::Invalid)?,
             due_at: d.due_at,
+            goal: None,
         };
         return Box::pin(create(state, person, w, fields, d.key, Some(&intent))).await;
     }

@@ -156,8 +156,12 @@ impl KeyProvider for GcpKmsProvider {
                         ciphertext: Zeroizing::new(response.ciphertext),
                     });
                 }
-                Err(_) => {
-                    tracing::warn!(attempt = attempt + 1, "GCP KMS encrypt transient failure");
+                Err(status) => {
+                    tracing::warn!(
+                        attempt = attempt + 1,
+                        code = ?status.code(),
+                        "GCP KMS encrypt transient failure"
+                    );
                 }
             }
         }
@@ -191,8 +195,12 @@ impl KeyProvider for GcpKmsProvider {
 
             match self.client.decrypt(request, None).await {
                 Ok(response) => return Ok(Zeroizing::new(response.plaintext)),
-                Err(_) => {
-                    tracing::warn!(attempt = attempt + 1, "GCP KMS decrypt transient failure");
+                Err(status) => {
+                    tracing::warn!(
+                        attempt = attempt + 1,
+                        code = ?status.code(),
+                        "GCP KMS decrypt transient failure"
+                    );
                 }
             }
         }

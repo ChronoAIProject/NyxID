@@ -23,11 +23,16 @@ pub(super) async fn membership(
     person: Person,
     ws: &WorkspaceId,
 ) -> Result<Option<Membership>> {
-    let me: Me = parse(
-        &call(state, "getMe", None, None)?
-            .send(state, person)
-            .await?,
-    )?;
+    membership_with(state, person, ws, person.bearer(state).await?).await
+}
+
+pub(super) async fn membership_with(
+    state: &AppState,
+    person: Person,
+    ws: &WorkspaceId,
+    bearer: header::HeaderValue,
+) -> Result<Option<Membership>> {
+    let me: Me = parse(&call(state, "getMe", None, None)?.send_with(bearer).await?)?;
     if !me.person_present || me.subject != person.user.to_string() {
         return Err(Error::Refused);
     }

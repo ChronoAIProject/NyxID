@@ -255,7 +255,7 @@ async fn contended_capability_read_waits_and_reuses_pinned_metadata() {
         CapabilityLookup::Admission,
     ] {
         let mut held = CAPABILITIES.lock().await;
-        let read = fetch_capabilities(&state, mode, |_| async {
+        let read = fetch_capabilities(&state, mode, "owner", |_| async {
             panic!("unexpected upstream GET")
         });
         tokio::pin!(read);
@@ -398,5 +398,53 @@ async fn image_planning_reuses_owner_model_metadata_on_transports_without_discov
         None
     );
     MODELS.lock().await.remove(&cache_key);
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn owner_capability_refresh_recovers_after_cancellation_and_skips_priced_warmup() {
+    let (state, key) = fixture().await;
+    let started = tokio::sync::Notify::new();
+    let mut first = Box::pin(fetch_capabilities(
+        &state,
+        CapabilityLookup::Warmup,
+        "owner",
+        |_| async {
+            started.notify_one();
+            std::future::pending().await
+        },
+    ));
+    tokio::select! {
+        _ = &mut first => panic!("cold lookup must wait"),
+        _ = started.notified() => {}
+    }
+    let retry = fetch_capabilities(&state, CapabilityLookup::Admission, "owner", |_| async {
+        success()
+    });
+    tokio::pin!(retry);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut retry)
+            .await
+            .is_err()
+    );
+    drop(first);
+    assert_eq!(retry.await.unwrap().1, capabilities());
+    CAPABILITIES.lock().await.remove(&key);
+    state
+        .db
+        .collection::<bson::Document>(downstream_service::COLLECTION_NAME)
+        .update_one(
+            bson::doc! {"_id":&key.1},
+            bson::doc! {"$set":{"billing":{"platform_billable":true}}},
+        )
+        .await
+        .unwrap();
+    assert!(
+        fetch_capabilities(&state, CapabilityLookup::Warmup, "owner", |_| async {
+            panic!("priced service cannot be warmed")
+        })
+        .await
+        .is_none()
+    );
     state.db.drop().await.unwrap();
 }

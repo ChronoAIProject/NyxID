@@ -4,9 +4,8 @@ import { CheckCircle2, CircleAlert, CircleDashed, CircleDot, CircleSlash2, Clock
 import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/native-select";
 import { useMediaQuery } from "@/hooks/use-media-query";
-import { useWorkspacePages, useWorkspaceSnapshot, type Board, type WorkspacePages } from "@/hooks/use-assistant-workspaces";
+import { retryWorkspaceRead, useReadRefused, useWorkspacePages, useWorkspaceSnapshot, type Board, type WorkspacePages } from "@/hooks/use-assistant-workspaces";
 import { translateUi as t } from "@/i18n/use-ui-translation";
-import { ApiError } from "@/lib/api-error";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { formatRelativeTime } from "@/lib/utils";
 import { workItem, type Actor, type Agent, type Department, type Item } from "@/schemas/assistant_workspaces";
@@ -15,7 +14,8 @@ import { AssistantButton as Button } from "../ui/button";
 import { Capacity, ServiceWait } from "../workspace-capacity";
 import { card, focus } from "../workspace-map/canvas";
 import { WorkReview } from "../workspace-reviews";
-import { myAsk, waiting } from "../workspace-map/model";
+import { WorkspaceRefusal, type RefusedRead } from "../workspace-refusal";
+import { canAnswer, myAsk, waiting, type WaitViewer } from "../workspace-map/model";
 import { Avatar } from "../workspace-map/team";
 import { asksByItem, claims, columnOf, columns, defaultPeriod, finishedIn, latest, openStatuses, periods, sorted, type Column, type Period } from "./model";
 
@@ -28,11 +28,11 @@ const doneAtFirst = 20;
 
 type Props = {
   board: Board;
+  refused: RefusedRead[];
   work: WorkspacePages & { rows: Item[] };
   agents: { rows: Agent[] };
   departments: { rows: Department[] };
-  me: string | null;
-  writable: boolean;
+  viewer: WaitViewer;
   who: (actor?: Actor | null) => string;
   label: (code: string) => string;
   /** What this work waits for, in words. */
@@ -64,7 +64,8 @@ function periodName(period: Period) {
 }
 
 function useWork(board: Board, status: string) {
-  return useWorkspacePages({ ...board, view: "work", filters: { status } }, workItem);
+  const query = useWorkspacePages({ ...board, view: "work", filters: { status } }, workItem);
+  return { ...query, refused: useReadRefused(query) };
 }
 
 function Filter({ title, all, choices, value, change }: {
@@ -79,7 +80,7 @@ function Filter({ title, all, choices, value, change }: {
   </NativeSelect>;
 }
 
-export default function WorkspaceBoard({ board, work, agents, departments, me, writable, who, label, reason, approves, problem }: Props) {
+export default function WorkspaceBoard({ board, refused, work, agents, departments, viewer, who, label, reason, approves, problem }: Props) {
   const desktop = useMediaQuery("(min-width: 768px)");
   const [filters, setFilters] = useState({ department: "", agent: "", goal: "", goals: false });
   const [chosen, choose] = useState<Column>();
@@ -96,21 +97,25 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
   const groups = useWorkspaceSnapshot({ ...board, view: "team" }, team, true, { staleTime: 0 });
   const open = [backlog, queued, working, paused, review];
   const limits = new Map<unknown, number>([...open.map(q => [q, openPages] as const), [waits, askPages], [groups, teamPages]]);
-  const queries = [...open, ...finished, waits, groups];
+  const queries = [
+    ...open, ...finished,
+    { ...waits, refused: useReadRefused(waits) },
+    { ...groups, refused: useReadRefused(groups) },
+  ];
   const errors = queries.filter(q => q.isError);
-  const denied = errors.find(q => q.error instanceof ApiError && [401, 403].includes(q.error.status));
+  const denied = [...refused, ...queries.filter(q => q.refused)];
   const continued = [...open, waits, groups].filter(q => q.hasNextPage && !q.isError &&
     (q.data?.pages.length ?? 0) < limits.get(q)!);
   // Each cursor needs the page before it. Limit concurrent continuations to three.
   useEffect(() => {
-    if (denied) return;
+    if (denied.length) return;
     const slots = Math.max(0, 3 - queries.filter(q => q.isFetching).length);
     for (const query of continued.filter(q => !q.isFetching).slice(0, slots)) {
       void query.fetchNextPage({ cancelRefetch: false });
     }
   });
 
-  if (denied) return <p role="alert">{problem(denied.error)}</p>;
+  if (denied.length) return <WorkspaceRefusal reads={denied} problem={problem} />;
   const items = latest([...work.rows, ...open.flatMap(q => q.rows), ...finished.flatMap(q => q.rows)]);
   const asks = asksByItem(waits.data?.pages.flatMap(p => p.items) ?? []);
   const teams = groups.data?.pages ?? [];
@@ -123,8 +128,8 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
     (item.assignee?.type === "agent" ? item.assignee.id : undefined);
   const group = (item: Item) => item.department_id ?? (item.assignee?.type === "department" ? item.assignee.id : undefined);
   const goal = (item: Item) => item.root_id ?? item.id;
-  const mine = (item: Item) => !!item.approval_review || approves(item) || item.local_wait?.reason === "review" ||
-    !!me && !!asks.get(item.id)?.some(ask => ask.to.type === "member" && ask.to.id === me);
+  const mine = (item: Item) => viewer.canRespond(item.approval_review) && !item.closed_at && (!!item.approval_review || approves(item) ||
+    item.local_wait?.reason === "review" || !!asks.get(item.id)?.some(ask => canAnswer(ask, viewer.member, item.unknown_review)));
 
   const every = [...items.values()];
   const visible = every.filter(item =>
@@ -169,8 +174,8 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
 
   function entry(item: Item, column: Column) {
     const parent = item.parent_id ? items.get(item.parent_id) : undefined;
-    const questions = asks.get(item.id) ?? [];
-    const answers = waiting(questions, me, actor => who(actor));
+    const questions = item.closed_at ? [] : asks.get(item.id) ?? [];
+    const answers = waiting(questions, viewer, who, item.unknown_review);
     const topics = [...new Set(questions.map(ask => label(ask.kind)))];
     const unfamiliar = !openStatuses.some(status => status === item.status);
     const lines = column === "done" ? [] : [...new Set([unfamiliar && label("unknown"), reason(item), answers, ...(answers ? topics : [])].filter(Boolean))];
@@ -191,8 +196,8 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
       </p>}
       {!!lines.length && <p className={`type-secondary ${column === "you" ? "text-warning" : "text-text-secondary"}`}>{lines.join(" · ")}</p>}
       {column !== "done" && <>{!item.approval_review && <Capacity wait={item.local_wait} />}<ServiceWait job={item.service_wait} /></>}
-      {column === "you" && writable && <WorkReview key={item.approval_review?.card} board={board} item={item.id}
-        approval={item.approval_review} ask={myAsk(questions, me, item.unknown_review)} fromBoard />}
+      {column === "you" && <WorkReview key={item.approval_review?.card} board={board} item={item.id}
+        approval={item.approval_review} ask={myAsk(questions, viewer.member, item.unknown_review)} fromBoard />}
       {time && <time dateTime={time} title={new Date(time).toLocaleString(getFormattingLocale())} className={`block ${secondary}`}>
         {column === "done" ? t("Finished {{time}}", { time: formatRelativeTime(time) }) : t("Updated {{time}}", { time: formatRelativeTime(time) })}
       </time>}
@@ -231,7 +236,7 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
   }
 
   if (queries.every(q => q.isError && !q.data)) return <p role="alert" className="flex flex-wrap items-center gap-2 type-secondary">
-    {problem(errors[0]!.error)}<Button variant="quiet" onClick={() => queries.forEach(q => void q.refetch())}>{t("Retry")}</Button>
+    {problem(errors[0]!.error)}<Button variant="quiet" onClick={() => queries.forEach(retryWorkspaceRead)}>{t("Retry")}</Button>
   </p>;
   const current = chosen ?? columns.find(c => c !== "todo" && lanes.get(c)!.length && c !== "done") ?? "todo";
   return <div className="min-w-0 space-y-4">
@@ -254,7 +259,7 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
     </div>
     {!!errors.length && <p role="alert" className="flex flex-wrap items-center gap-2 type-secondary">
       {t("Some work couldn’t be loaded.")}
-      <Button variant="quiet" onClick={() => errors.forEach(q => void (q.isFetchNextPageError ? q.fetchNextPage() : q.refetch()))}>{t("Retry")}</Button>
+      <Button variant="quiet" onClick={() => errors.forEach(retryWorkspaceRead)}>{t("Retry")}</Button>
     </p>}
     {!desktop && <nav aria-label={t("Columns")} className="flex gap-1 overflow-x-auto pb-1">
       {columns.map(column => <button key={column} type="button" aria-pressed={column === current} onClick={() => choose(column)}

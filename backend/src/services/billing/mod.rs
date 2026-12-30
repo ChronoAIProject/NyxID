@@ -61,6 +61,7 @@ pub mod usage_rollup;
 pub mod wallet_setup;
 pub mod webhook;
 
+use crate::mw::request_trace::model::Billing as BillingPhase;
 use std::sync::Arc;
 
 use crate::config::AppConfig;
@@ -1126,6 +1127,7 @@ impl BillingService {
             // Staged rollout: charging applies only to owners covered by the
             // billing feature flag. Everyone else is metered for
             // observability but never charged on either layer.
+            let rollout_timer = BillingPhase::Rollout.start();
             let rollout_enabled = if (required && !managed) || organization_paid {
                 // Autonomous channels have a persisted owner but no acting
                 // organization member. Use the owner's rollout baseline.
@@ -1151,12 +1153,13 @@ impl BillingService {
                 )
                 .await?
             };
+            drop(rollout_timer);
             // Platform charging is an admin opt-in per service: services
             // without billing.platform_billable stay free (metered only),
             // so BYOK and unconfigured services never draw from wallets.
             let platform_billable = if rollout_enabled && ctx.service_platform_billable {
-                charging_wallet = self
-                    .wallet_for_charging(&ctx.billing_owner_id, organization_paid)
+                charging_wallet = BillingPhase::Wallet
+                    .measure(self.wallet_for_charging(&ctx.billing_owner_id, organization_paid))
                     .await?;
                 let chargeable = charging_wallet.is_some();
                 if ctx.workspace.is_some() && !chargeable {
@@ -1206,7 +1209,9 @@ impl BillingService {
         // transaction-id index remains the concurrent-race backstop in
         // `meter::open`.
         if self.config.billing_enabled
-            && let Some(funded) = meter::complete_meter_funding(&self.db, &ctx).await?
+            && let Some(funded) = BillingPhase::Meter
+                .measure(meter::complete_meter_funding(&self.db, &ctx))
+                .await?
         {
             return Ok(MeteredProxyContext::from_route(&ctx).with_funding(funded));
         }
@@ -1223,7 +1228,9 @@ impl BillingService {
             )
             .await;
             if result.is_err()
-                && let Some(funded) = meter::complete_meter_funding(&self.db, &ctx).await?
+                && let Some(funded) = BillingPhase::Meter
+                    .measure(meter::complete_meter_funding(&self.db, &ctx))
+                    .await?
             {
                 return Ok(MeteredProxyContext::from_route(&ctx).with_funding(funded));
             }
@@ -1252,7 +1259,9 @@ impl BillingService {
                 .with_funding(true)
                 .with_fresh(reservation.as_ref().is_some_and(|r| !r.layers.is_empty())));
         }
-        meter::open(&self.db, &ctx, None).await
+        BillingPhase::Meter
+            .measure(meter::open(&self.db, &ctx, None))
+            .await
     }
 
     async fn wallet_for_charging(
@@ -2353,7 +2362,25 @@ mod tests {
         use crate::models::usage_allowance::AllowanceRecurrence;
         use crate::services::billing::{allowances, grants, ledger, meter, pricing};
         use futures::TryStreamExt;
-        let db = crate::test_utils::connect_transaction_test_database("component_precision").await;
+        use mongodb::event::{EventHandler, command::CommandEvent};
+        let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = reads.clone();
+        let db = crate::test_utils::connect_transaction_test_database_with_command_handler(
+            "component_precision",
+            EventHandler::callback(move |event| {
+                if let CommandEvent::Started(e) = event
+                    && let Ok(collection) = e.command.get_str(&e.command_name)
+                    && matches!(
+                        (e.command_name.as_str(), collection),
+                        ("find", "billing_rate_cache" | "usage_allowances")
+                            | ("aggregate", "users")
+                    )
+                {
+                    observed.lock().unwrap().push(collection.to_owned());
+                }
+            }),
+        )
+        .await;
         ledger::init_billing_ledger_hmac_key(zeroize::Zeroizing::new(
             ledger::TEST_BILLING_LEDGER_HMAC_KEY,
         ));
@@ -2479,7 +2506,12 @@ mod tests {
         .with_request_body(Some(br#"{"n":3}"#));
         let mut failed_ctx = ctx.clone();
         failed_ctx.billing_request_id = Uuid::new_v4().to_string();
+        reads.lock().unwrap().clear();
         let failed_meter = billing.open(&failed_ctx).await.unwrap();
+        assert_eq!(
+            *reads.lock().unwrap(),
+            ["billing_rate_cache", "users", "usage_allowances"]
+        );
         billing
             .fail(&failed_meter, "pre-dispatch failure")
             .await

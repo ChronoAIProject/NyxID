@@ -220,7 +220,8 @@ pub(super) async fn claim(
             (peer.work_item_id.to_string(), agent)
         })
         .collect();
-    let input = input::briefing(&briefing);
+    let mut input = input::briefing(&briefing);
+    input.owner_requested_at = requester::create::owner_request_time(db, row, w).await?;
     let sealed = store::seal(state, row, "briefing", &input).await?;
     let initial = row.sent_at.ok_or_else(invalid)?.to_chrono()
         + chrono::TimeDelta::seconds(lease_window() as i64);
@@ -499,7 +500,7 @@ const MODEL: &str = "The model could not finish its response.";
 const STOPPED: &str = "The agent was stopped before it finished the work.";
 const DISCONNECTED: &str = "The connection was lost before the agent finished responding.";
 const EMPTY: &str = "The agent returned an empty result.";
-const QUESTION: &str = "The coordinator could not ask the person who gave the goal.";
+const QUESTION: &str = "The agent could not ask the person who gave the goal.";
 const INPUT: &str = "The agent could not read the workspace input.";
 const CHILD: &str = "The agent could not read the results of the delegated work.";
 const UNSAFE: &str = "This work could not be completed safely.";
@@ -535,8 +536,8 @@ pub(in crate::services::guild) fn failure_text(
         (DISCONNECTED, Traditional) => "代理程式尚未完成回覆，連線就中斷了。",
         (EMPTY, Simplified) => "智能体返回了空结果。",
         (EMPTY, Traditional) => "代理程式傳回了空白結果。",
-        (QUESTION, Simplified) => "协调员无法向提出目标的人提问。",
-        (QUESTION, Traditional) => "協調員無法向提出目標的人提問。",
+        (QUESTION, Simplified) => "智能体无法向提出目标的人提问。",
+        (QUESTION, Traditional) => "代理程式無法向提出目標的人提問。",
         (INPUT, Simplified) => "智能体未能读取工作区输入。",
         (INPUT, Traditional) => "代理程式未能讀取工作區輸入。",
         (CHILD, Simplified) => "智能体未能读取委派工作的结果。",
@@ -821,7 +822,8 @@ pub(super) async fn finish(state: &AppState, db: &Database, row: &Run) -> AppRes
 }
 
 async fn send_finish(state: &AppState, db: &Database, row: &Run, first: bool) -> AppResult<()> {
-    if too_old(row) {
+    // Only a repeated send depends on how long Guild keeps its first answer.
+    if !first && too_old(row) {
         return end(db, row, "finish_unknown").await;
     }
     if store::revoked(db, row).await? {
@@ -953,11 +955,14 @@ async fn send_finish(state: &AppState, db: &Database, row: &Run, first: bool) ->
             {
                 // This key is definitively refused. Return to the held lease,
                 // without restarting the model or repeating that submission.
+                // Someone else added the open part, so this turn has no children
+                // of its own. Waiting for that part gets the same time as theirs.
                 let refused = change(
                     db,
                     row,
                     doc! {"phase":"settled","sealed":null,
-                    "open_children":null,"delivery_wait_at":null,"finish_attempt":i64::from(row.finish_attempt)+1},
+                    "open_children":null,"delivery_wait_at":null,"finish_attempt":i64::from(row.finish_attempt)+1,
+                    "deadline":DateTime::from_chrono(Utc::now()+limits::CHILD_WAIT)},
                 )
                 .await?;
                 return defer(db, &refused, Duration::ZERO).await;

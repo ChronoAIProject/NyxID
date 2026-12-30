@@ -2,7 +2,8 @@ import { Button } from "@/components/ui/button";
 import { useAppForm } from "@/components/ui/form";
 import { Input } from "@/components/ui/input";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
-import type { Item } from "@/schemas/assistant_workspaces";
+import { getFormattingLocale } from "@/lib/formatting-locale";
+import type { Item, Run } from "@/schemas/assistant_workspaces";
 import { creditHelp, creditNote, spend } from "./workspace-activity/format";
 
 export function WorkSearch({ value, search, comments }: { value: string; search: (q: string) => void; comments?: boolean }) {
@@ -20,6 +21,55 @@ export function WorkSearch({ value, search, comments }: { value: string; search:
       {t("Clear search")}
     </Button>}
   </form>;
+}
+
+function duration(totalSeconds: number) {
+  const format = (value: number, unit: string) =>
+    value.toLocaleString(getFormattingLocale(), { style: "unit", unit, unitDisplay: "narrow" });
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor(totalSeconds / 60) % 60;
+  const seconds = totalSeconds % 60;
+  return [
+    hours && format(hours, "hour"),
+    minutes && format(minutes, "minute"),
+    (seconds || totalSeconds === 0) && format(seconds, "second"),
+  ].filter(Boolean).join(" ");
+}
+
+function workingSeconds(runs: Run[], firstAgent: number, closed: number) {
+  let totalMs = 0;
+  let previousEnd = -Infinity;
+  for (const [index, run] of runs.entries()) {
+    const start = Date.parse(run.started_at ?? "");
+    const end = Date.parse(run.ended_at ?? "");
+    if (!(previousEnd <= start && start <= end && end <= closed)) return;
+    if (index >= firstAgent) totalMs += end - start;
+    previousEnd = end;
+  }
+  return Math.floor(totalMs / 1000);
+}
+
+export function WorkTime({ closedAt, runs, complete }: { closedAt: string; runs: Run[]; complete: boolean }) {
+  const { t } = useUiTranslation();
+  const firstAgent = runs.findIndex(run => run.holder.type === "agent");
+  const started = Date.parse(runs[firstAgent]?.started_at ?? "");
+  const closed = Date.parse(closedAt);
+  const elapsed = Math.floor((closed - started) / 1000);
+  if (!Number.isFinite(elapsed) || elapsed < 0) return null;
+  const working = complete ? workingSeconds(runs, firstAgent, closed) : undefined;
+  function row(label: string, seconds: number) {
+    return <div>
+      <dt className="text-text-secondary">{label}</dt>
+      <dd className="type-secondary-emphasis tabular-nums">{duration(seconds)}</dd>
+    </div>;
+  }
+  return <dl className="mt-3 flex flex-wrap gap-x-6 gap-y-2 type-secondary">
+    {row(t("Time taken"), elapsed)}
+    {working != null && <>
+      {row(t("Working time"), working)}
+      {row(t("Waiting time"), elapsed - working)}
+    </>}
+  </dl>;
 }
 
 export function WorkCost({ cost, unit }: { cost: Item["cost"]; unit?: string | null }) {

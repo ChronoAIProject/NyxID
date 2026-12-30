@@ -1798,14 +1798,28 @@ pub async fn personal_flag_enabled(
     user_id: &str,
     flag_key: &str,
 ) -> AppResult<bool> {
-    let enabled = resolve_personal_features(db, user_id)
-        .await?
-        .iter()
-        .any(|key| key == flag_key);
+    // The live-turn gate runs again at each dispatch boundary. Read its
+    // current overrides each time without loading the entire feature catalog.
+    let keys = if flag_key == ASSISTANT_LIVE_TURN_GATE_FLAG_KEY {
+        personal_flags_enabled(db, user_id, &[ASSISTANT_LIVE_TURN_GATE_FLAG_KEY]).await?
+    } else {
+        resolve_personal_features(db, user_id).await?
+    };
+    Ok(snapshot_flag_enabled(db, user_id, &keys, flag_key).await)
+}
+
+/// Keep the same readiness diagnostics for previously resolved prompt candidates.
+pub(super) async fn snapshot_flag_enabled(
+    db: &mongodb::Database,
+    user_id: &str,
+    keys: &[String],
+    flag_key: &str,
+) -> bool {
+    let enabled = keys.iter().any(|key| key == flag_key);
     if enabled && super::security_readiness_service::CAPABILITIES.contains(&flag_key) {
         warn_if_flag_in_effect_unready(db, user_id, flag_key).await;
     }
-    Ok(enabled)
+    enabled
 }
 
 const UNREADY_FLAG_EVENT: &str = "security_readiness_flag_in_effect_unready";
@@ -5216,6 +5230,55 @@ mod tests {
             );
             assert_eq!(observed[0].get_str("aggregate"), Ok(COLLECTION_NAME));
         }
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_turn_gate_targets_current_overrides_on_each_check() {
+        use mongodb::event::{EventHandler, command::CommandEvent};
+        use std::sync::{Arc, Mutex};
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let observed = commands.clone();
+        let db = crate::test_utils::connect_test_database_with_command_handler(
+            "live_turn_gate_reads",
+            EventHandler::callback(move |event| {
+                if let CommandEvent::Started(event) = event {
+                    observed.lock().unwrap().push(event.command);
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let person = Uuid::new_v4().to_string();
+        let key = ASSISTANT_LIVE_TURN_GATE_FLAG_KEY;
+        let overrides = db.collection::<FeatureFlagOverride>(COLLECTION_NAME);
+        overrides
+            .insert_one(override_row(None, key, FlagTargetKind::Global, None, true))
+            .await
+            .unwrap();
+        assert!(personal_flag_enabled(&db, &person, key).await.unwrap());
+        overrides
+            .insert_one(override_row(
+                None,
+                key,
+                FlagTargetKind::User,
+                Some(&person),
+                false,
+            ))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            commands.lock().unwrap().clear();
+            assert!(!personal_flag_enabled(&db, &person, key).await.unwrap());
+            let reads = std::mem::take(&mut *commands.lock().unwrap());
+            assert_eq!(reads.len(), 1);
+            assert_eq!(reads[0].get_str("aggregate"), Ok(COLLECTION_NAME));
+        }
+        overrides
+            .delete_many(doc! {"target_key":&person})
+            .await
+            .unwrap();
+        assert!(personal_flag_enabled(&db, &person, key).await.unwrap());
         db.drop().await.unwrap();
     }
 

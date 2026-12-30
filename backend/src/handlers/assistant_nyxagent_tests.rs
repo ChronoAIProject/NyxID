@@ -230,6 +230,7 @@ async fn new_user_nyxagent_chat_transport_completes_without_approval_preferences
             None,
             None,
             TurnOrigin::User,
+            None,
         )
         .await
         .unwrap();
@@ -279,6 +280,7 @@ async fn pinned_nyxagent_request_refuses_a_changed_destination_before_forwarding
             None,
             None,
             TurnOrigin::User,
+            None,
         )
         .await;
         if succeeds {

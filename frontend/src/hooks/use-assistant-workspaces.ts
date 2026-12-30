@@ -82,6 +82,20 @@ export function useShareReturn(session: Session, client_id?: string, return_to?:
 
 type ReadOptions = { enabled?: boolean; staleTime?: number };
 
+// A retry replaces the error but keeps the cached data, even after a refusal.
+export function useReadRefused(
+  { error, isSuccess, isEnabled }: { error: unknown; isSuccess: boolean; isEnabled: boolean },
+  { target = "", accessOnly = false }: { target?: string; accessOnly?: boolean } = {},
+) {
+  const [refused, setRefused] = useState<string>();
+  const denied = error instanceof ApiError && (accessOnly ? error.status === 401 || error.status === 403
+    : error.status >= 400 && error.status < 500 && error.status !== 429);
+  const hidden = denied || (refused === target && !isSuccess);
+  const next = hidden ? target : undefined;
+  if (next !== refused) setRefused(next);
+  return isEnabled && hidden;
+}
+
 export function useWorkspaceRead<T>(request: Request, schema: z.ZodType<T>, config?: ReadOptions) {
   return useQuery({ ...options, ...config, queryKey: key(request), queryFn: ({ signal }) => read(request, schema, signal) });
 }
@@ -113,6 +127,11 @@ export function useWorkspacePages<T>(request: Request, row: z.ZodType<T>, { enab
 export type WorkspacePages = Pick<ReturnType<typeof useWorkspacePages>,
   "isPending" | "isError" | "error" | "refetch" | "hasNextPage" |
   "isFetchingNextPage" | "isFetchNextPageError" | "fetchNextPage">;
+
+export function retryWorkspaceRead(query: WorkspacePages | { refetch: () => Promise<unknown> }) {
+  if ("isFetchNextPageError" in query && query.isFetchNextPageError) void query.fetchNextPage();
+  else void query.refetch();
+}
 
 // Invitation secrets stay out of query keys, mutation variables, retries
 // and cached results. Only non-secret projections may enter the list cache.
@@ -192,7 +211,7 @@ function reserveWork(digest: string) {
 // Keep only a non-secret action identity here, including for invitation acceptance.
 export function useWorkspaceKey() {
   const pending = useRef<{ payload: string; key: string; until?: number; retained?: boolean } | null>(null);
-  return async <T>(payload: string, send: (key: string) => Promise<T>, workDigest?: string, retain?: (result: T) => boolean) => {
+  return async <T>(payload: string, send: (key: string) => Promise<T>, workDigest?: string, retryPayload?: (result: T) => string | undefined) => {
     if (pending.current?.payload !== payload || (pending.current.until ?? Infinity) <= Date.now()) {
       const key = workDigest ? reserveWork(workDigest) : { key: crypto.randomUUID() };
       pending.current = { payload, ...key };
@@ -204,8 +223,11 @@ export function useWorkspaceKey() {
     }
     try {
       const result = await send(attempt.key);
-      attempt.retained = retain?.(result);
-      if (!attempt.retained) forget();
+      const retry = retryPayload?.(result);
+      if (retry) {
+        attempt.payload = retry;
+        attempt.retained = true;
+      } else forget();
       return result;
     } catch (error) {
       if (!attempt.retained && error instanceof ApiError && error.status >= 400 && error.status < 500 &&
@@ -230,8 +252,8 @@ function requestIdentity(action: Action) {
 
 type LeaveReview = { workspace: string; organization: boolean };
 
-export function useWorkspaceChange(board: Session & { workspace?: string }, { leave, onGuidance, onConfirmed, onWorkChanged, retryEdit }: {
-  retryEdit?: string;
+export function useWorkspaceChange(board: Session & { workspace?: string }, { leave, onGuidance, onConfirmed, onWorkChanged, editKey }: {
+  editKey?: string;
   onWorkChanged?: (current?: Item) => void;
   leave?: LeaveReview;
   onGuidance?: (row: WorkspaceMessage) => void;
@@ -239,22 +261,25 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
 } = {}) {
   const client = useQueryClient();
   const withKey = useWorkspaceKey();
+  const payload = (action: Action) => JSON.stringify([board, requestIdentity(action)]);
   const refresh = () => client.invalidateQueries({ queryKey: accountKey(board) });
   return useMutation({
     retry: false, gcTime: 0,
-    mutationFn: (action: Action) => withKey(JSON.stringify([board, requestIdentity(action)]), async key => {
+    mutationFn: (action: Action) => withKey(payload(action), async key => {
       const authorityGuard = guard(board);
+      const editing = action.kind === "edit_work" || (action.kind === "workspace_action" && action.expected === "edit_work");
       let response: unknown;
       try {
         response = await assistantJson(path, {
-          method: "POST", body: { workspace: board.workspace, key: action.kind === "edit_work" && retryEdit ? retryEdit : key, action },
+          method: "POST", body: { workspace: board.workspace, key: editing && editKey ? editKey : key, action },
           authorityGuard, reportErrors: false,
         });
         authorityGuard();
-        if (action.kind === "edit_work" || (action.kind === "workspace_action" && action.expected === "edit_work")) {
-          const { agent } = z.object({ ok: z.literal(true), agent: z.enum(["none", "told", "not_told"]) }).parse(response);
-          if (action.kind === "workspace_action") return agent === "not_told" ? key : undefined;
-          return agent;
+        if (editing) {
+          const { agent, reason } = z.object({
+            ok: z.literal(true), agent: z.enum(["none", "told", "not_told"]), reason: z.string().optional(),
+          }).parse(response);
+          return agent === "not_told" && reason === "cannot_hear" ? reason : agent;
         }
         if (action.kind === "guidance") {
           const sent = message.safeParse(response);
@@ -305,7 +330,12 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
       return action.kind === "create" || action.kind === "copy" || (action.kind === "workspace_action" && action.expected === "copy") ? z.object({ id: itemId }).parse(response).id
         : action.kind === "new_workspace" ? z.object({ id: workspaceId }).parse(response).id : undefined;
     }, action.kind === "create" || action.kind === "copy" ? createDigest(board, action) : undefined,
-      result => action.kind === "edit_work" && result === "not_told"),
+      result => {
+        if (action.kind !== "edit_work") return;
+        if (result === "not_told") return payload(action);
+        // The save is identical and no message used the delivery key.
+        if (result === "cannot_hear") return payload({ ...action, restart: true });
+      }),
     onSuccess: (value, action) => {
       onConfirmed?.(value);
       if (action.kind === "link_agent_key" || action.kind === "remove_agent_key") {

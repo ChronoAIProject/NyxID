@@ -15,13 +15,16 @@ type Props = {
   board: Board;
   item: Item;
   agent?: string;
+  closed: boolean;
+  hasAgent: boolean;
+  runningHere: boolean;
   recipients: { id: string; name: string }[];
   more: ReactNode;
   onGuidance: (message: WorkspaceMessage) => void;
   problem: (error: unknown) => string;
 };
 
-export function WorkspaceReply({ board, item, agent, onGuidance, problem, recipients, more }: Props) {
+export function WorkspaceReply({ board, item, agent, closed, hasAgent, runningHere, onGuidance, problem, recipients, more }: Props) {
   const { t } = useUiTranslation();
   const hint = useId();
   const submit = useWorkspaceChange(board, { onGuidance });
@@ -29,14 +32,14 @@ export function WorkspaceReply({ board, item, agent, onGuidance, problem, recipi
   const [dialog, setDialog] = useState(false);
   // Pin the choice when editing begins. A stream update must never retarget a draft.
   const [choice, choose] = useState<string>();
-  const run = item.status === "working" ? item.guidance?.run : undefined;
+  const run = !closed && item.status === "working" ? item.guidance?.run : undefined;
   const mode = choice ?? run ?? "comment";
   const comment = mode === "comment";
   const code = submit.error instanceof ApiError ? submit.error.errorResponse.error : undefined;
   const ended = !comment && (mode !== run || code === "guidance_ended" || code === "invalid_state");
-  const text = form.watch("text").trim();
+  const text = form.watch("text");
   const limit = comment ? 20000 : 8000;
-  const tooLong = Array.from(text).length > limit;
+  const tooLong = Array.from(closed ? text : text.trim()).length > limit;
   const busy = submit.isPending;
 
   function select(next: string) {
@@ -54,15 +57,16 @@ export function WorkspaceReply({ board, item, agent, onGuidance, problem, recipi
     selected.some(id => !recipients.some(a => a.id === id)));
   const send = form.handleSubmit(({ text }) => {
     if (!text.trim() || tooLong || ended || busy) return;
-    const draft = { item: item.id, text: text.trim() };
+    const draft = { item: item.id, text: closed ? text : text.trim() };
     if (unavailable) return;
     submit.mutate(comment ? { ...draft, kind: "comment", mentioned_agents: selected.length ? selected : undefined } : { ...draft, kind: "guidance", run: mode }, {
       onSuccess: close,
     });
   });
   const commentTitle = t("Add comment");
-  const commentHint = item.status === "working"
-    ? t("People can read this comment. The agent may see it before it finishes.")
+  const commentHint = closed ? t("This work is finished. Agents won't act on new comments.")
+    : runningHere ? t("The agent reads this before it hands in its result.")
+    : hasAgent ? t("The agent reads this when it continues.")
     : t("People and later runs can read this comment.");
   const content = <form className="space-y-3" onSubmit={send}>
     {run && !dialog && !ended && <fieldset className="flex min-w-0 flex-wrap gap-x-5 gap-y-2" disabled={busy}>
@@ -81,7 +85,7 @@ export function WorkspaceReply({ board, item, agent, onGuidance, problem, recipi
       {t("Check the selected agents before posting this comment.")}
     </p>}
     {comment && (item.can_mention_agents || selected.length > 0) && <details className="space-y-2">
-      <summary className="cursor-pointer type-secondary-emphasis">{t("For agents")} · {selected.length}</summary>
+      <summary className="cursor-pointer type-secondary-emphasis">{closed ? t("Mentions") : t("For agents")} · {selected.length}</summary>
       <p className="type-secondary text-muted-foreground">{t("Only agents with access to this work can be named. A comment does not start a reply or interrupt a run.")}</p>
       <div className="max-h-48 overflow-y-auto">
         {recipients.map(a => <Label key={a.id} className="flex min-h-9 items-center gap-2 text-foreground">
@@ -117,7 +121,7 @@ export function WorkspaceReply({ board, item, agent, onGuidance, problem, recipi
       {(dialog || ended) && <Button type="button" variant="ghost" disabled={busy} onClick={close}>{t("Back")}</Button>}
       {ended ? <AssistantButton key="switch" type="button" disabled={busy} onClick={() => select("comment")}>
         {t("Use as comment")}
-      </AssistantButton> : <AssistantButton type="submit" disabled={busy || !text || tooLong || unavailable} isLoading={busy}>
+      </AssistantButton> : <AssistantButton type="submit" disabled={busy || !text.trim() || tooLong || unavailable} isLoading={busy}>
         {comment ? commentTitle : t("Send message")}
       </AssistantButton>}
     </div>
@@ -125,6 +129,7 @@ export function WorkspaceReply({ board, item, agent, onGuidance, problem, recipi
 
   if (!dialog && (run || choice)) return <div className={`${ASSISTANT_BOX} p-4`}>{content}</div>;
   return <Dialog open={dialog} onOpenChange={open => { if (!open && !busy) close(); }}>
+    {closed && !dialog && <p className="type-secondary text-text-secondary">{commentHint}</p>}
     <Button onClick={() => { choose("comment"); setDialog(true); }}>{commentTitle}</Button>
     <DialogContent>
       <DialogHeader>

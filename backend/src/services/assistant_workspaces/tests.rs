@@ -2870,19 +2870,24 @@ async fn agent_list_projects_public_description_without_private_metadata() {
     let query = serde_json::from_value(json!({"workspace":WS,"view":"agents"})).unwrap();
     let result = operations::read(&state, person, query).await.unwrap();
     assert_eq!(result["items"][0], public);
-    let run = json!({"id":"run_00000000000000000000000001","state":"submitted",
+    let ended = "2026-12-24T00:05:00Z";
+    let run = json!({"id":"run_00000000000000000000000001","state":"submitted","ended_at":ended,
         "holder":{"type":"agent","id":AGENT},"model":"Chosen at admission",
         "started_at":"2026-12-24T00:00:00Z","spend_reporter":"private","usage":{"model":"private"}});
+    let active = json!({"id":"run_00000000000000000000000002","state":"active",
+        "holder":{"type":"agent","id":AGENT},"started_at":ended});
     Mock::given(method("GET"))
         .and(path(format!(
             "/api/v1/workspaces/{WS}/work-items/{ITEM}/runs"
         )))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[run]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[run,active]})))
         .mount(&server)
         .await;
     let query = serde_json::from_value(json!({"workspace":WS,"view":"runs","item":ITEM})).unwrap();
     let result = operations::read(&state, person, query).await.unwrap();
     assert_eq!(result["items"][0]["model"], "Chosen at admission");
+    assert_eq!(result["items"][0]["ended_at"], ended);
+    assert!(result["items"][1].get("ended_at").is_none());
     assert!(!result.to_string().contains("private"));
     state.db.drop().await.unwrap();
 }

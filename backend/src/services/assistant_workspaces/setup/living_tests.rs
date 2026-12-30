@@ -11,6 +11,7 @@ use wiremock::{Mock, ResponseTemplate, matchers::any};
 
 const ME: &str = "mem_00000000000000000000000001";
 const ITEM: &str = "wrk_00000000000000000000000001";
+const RUN: &str = "run_00000000000000000000000001";
 const AGENT: &str = "agt_00000000000000000000000001";
 const REVIEW: &str = "agt_00000000000000000000000002";
 const TOOL: &str = "nyxid__workspace_action";
@@ -104,9 +105,8 @@ impl Service {
                 assert_eq!(req.headers["if-match"], r#""7""#);
                 let body: Value = req.body_json().unwrap();
                 self.writes.push(body.clone());
-                return ok(
-                    json!({"id":ITEM,"goal":body["goal"],"revision":8,"updated_at":"2026-12-27T16:00:00Z"}),
-                );
+                return ok(json!({"id":ITEM,"goal":body["goal"],"revision":8,
+                    "updated_at":"2026-12-27T16:00:00Z","run_id":(self.status == "working").then_some(RUN)}));
             }
             if req.method == "PATCH" {
                 assert_eq!(suffix, "");
@@ -155,6 +155,10 @@ impl Service {
             } else {
                 row
             });
+        }
+        if suffix == format!("/runs/{RUN}") {
+            return ok(json!({"id":RUN,"work_item_id":ITEM,"state":"active",
+                "holder":{"type":"agent","id":AGENT},"accepts_guidance":false}));
         }
         if let Some(id) = suffix.strip_prefix("/work-items/") {
             let parent = format!("wrk_{:026}", 2);
@@ -420,6 +424,38 @@ async fn only_copy_reports_an_unavailable_inherited_reviewer() {
 }
 
 #[tokio::test]
+async fn page_copy_preserves_the_reviewed_goal_and_checks_create_limits() {
+    let (mut f, person) = tests::fixture().await;
+    let (_server, remote) = mock(&mut f, AccessMode::Nyxmode).await;
+    remote.lock().unwrap().status = "completed";
+    let copy = |revision: u32, goal: &str| {
+        let action =
+            json!({"kind":"copy","item":ITEM,"revision":revision,"assignee":AGENT,"goal":goal});
+        let change =
+            serde_json::from_value(json!({"workspace":WS,"key":Uuid::new_v4(),"action":action}))
+                .unwrap();
+        Box::pin(operations::change(&f.state, person, change))
+    };
+    let goal = "About ST-1\n  Keep  this\n\n原文  \n";
+    assert_eq!(copy(6, goal).await, Err(Error::Changed));
+    assert_eq!(copy(7, " \n ").await, Err(Error::Invalid));
+    assert_eq!(copy(7, &"文".repeat(20001)).await, Err(Error::Invalid));
+    copy(7, goal).await.unwrap();
+    copy(7, &"文".repeat(20000)).await.unwrap();
+    {
+        let service = remote.lock().unwrap();
+        assert_eq!(service.writes.len(), 2);
+        assert_eq!(service.writes[0]["goal"], goal);
+        assert_eq!(
+            service.writes[0]["extensions"]["nyxid.ai/started_from"],
+            ITEM
+        );
+        assert_eq!(service.writes[1]["goal"], "文".repeat(20000));
+    }
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn page_copy_checks_revision_recipient_and_new_date_and_resolves_the_source() {
     let (mut f, person) = tests::fixture().await;
     let (_server, remote) = mock(&mut f, AccessMode::Nyxmode).await;
@@ -449,6 +485,7 @@ async fn page_copy_checks_revision_recipient_and_new_date_and_resolves_the_sourc
         let mut service = remote.lock().unwrap();
         assert_eq!(service.writes.len(), 1);
         assert_eq!(service.writes[0]["due_at"], future);
+        assert_eq!(service.writes[0]["goal"], "完整".repeat(1001));
         assert_eq!(service.writes[0]["assignee"]["id"], AGENT);
         service.linked = true;
     }
@@ -672,6 +709,35 @@ async fn edit_work_seals_exact_text_until_one_signed_click_in_each_mode() {
         assert_eq!(remote.lock().unwrap().writes, vec![fields]);
         f.state.db.drop().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn edit_work_in_chat_reports_when_the_agent_cannot_hear() {
+    let (mut f, person) = tests::fixture().await;
+    let (_server, remote) = mock(&mut f, AccessMode::Autopilot).await;
+    remote.lock().unwrap().status = "working";
+    let args = json!({"workspace_id":WS,"operation":"edit_work","item":"ST-1","revision":7,"goal":"New goal"});
+    let (prepared, error) = Box::pin(crate::handlers::assistant_team::execute_tool(
+        &f.state, &f.chat, TOOL, &args,
+    ))
+    .await;
+    assert!(!error, "{prepared}");
+    let request = serde_json::from_value(json!({"key":Uuid::new_v4(),"action":{
+        "kind":"workspace_action","proposal":prepared["button_id"],"expected":"edit_work"
+    }}))
+    .unwrap();
+    let result = Box::pin(operations::change(&f.state, person, request))
+        .await
+        .unwrap();
+    assert_eq!(
+        result,
+        json!({"ok":true,"agent":"not_told","reason":"cannot_hear"})
+    );
+    assert_eq!(
+        remote.lock().unwrap().writes,
+        vec![json!({"goal":"New goal"})]
+    );
+    f.state.db.drop().await.unwrap();
 }
 
 #[tokio::test]

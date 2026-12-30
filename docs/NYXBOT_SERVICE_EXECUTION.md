@@ -126,7 +126,9 @@ Oracle pools are not organization resources. Platform/BYO credential-source
 labels do not prove org ownership. Existing guest grants remain authoritative;
 guests cannot raise/consume owner cards or widen their read/use permissions.
 
-The existing `assistant:live-turn-gate` rollout remains off by default. With it
+The `assistant:live-turn-gate` rollout remains off by default. Each gate check
+reads only applicable overrides for this flag and current memberships. The
+result is never cached across authorization or dispatch checks. With it
 off, personal requests first authenticated without a live turn retain ordinary
 automatic execution under the existing permission mode. A mode-required action
 card or any organization connection use requires a real live turn. Idle calls

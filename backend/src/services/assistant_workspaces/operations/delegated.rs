@@ -64,7 +64,10 @@ async fn check(
     purpose: &str,
 ) -> Result<String> {
     let binding = if purpose == FACTS {
-        report_source(&state.db, chat).await?
+        match report_source(&state.db, chat).await? {
+            Some(binding) => Some(binding),
+            None => Box::pin(goals::scheduled_source(&state.db, chat)).await?,
+        }
     } else {
         source(&state.db, chat).await?
     }

@@ -106,35 +106,59 @@ async fn empty_prompt_roster_keeps_discovery_and_skips_activity() {
 }
 
 #[tokio::test]
-async fn optional_guidance_overlaps_flags_and_excludes_guests() {
+async fn optional_guidance_reuses_one_snapshot_and_excludes_guests() {
+    use crate::models::feature_flag_override::{
+        COLLECTION_NAME, FeatureFlagOverride, FlagTargetKind,
+    };
+    use crate::services::assistant_system_skills_service::guidance_flags;
     let (mut f, commands) = observed().await;
-    let agent = team::agent_for_conversation(&f.state.db, &f.row)
+    let db = &f.state.db;
+    let owner = &f.row.user_id;
+    let agent = team::agent_for_conversation(db, &f.row).await.unwrap();
+    commands.take();
+    let snapshot = guidance_flags(db, owner, false).await.unwrap();
+    assert_eq!(
+        optional_guidance(&snapshot, db, &f.row, Some(&agent)).await,
+        (false, false, false)
+    );
+    assert_eq!(commands.take(), ["aggregate:feature_flag_overrides"]);
+
+    let key = crate::services::skill_outline::FLAG_KEY;
+    db.collection::<FeatureFlagOverride>(COLLECTION_NAME)
+        .insert_one(FeatureFlagOverride {
+            id: Uuid::new_v4().to_string(),
+            org_user_id: None,
+            flag_key: key.into(),
+            definition_id: None,
+            target_kind: FlagTargetKind::User,
+            target_key: Some(owner.clone()),
+            enabled: true,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            updated_by: owner.clone(),
+        })
         .await
         .unwrap();
-    commands.take();
-    commands.pair(
-        "find:feature_flag_overrides",
-        "find:feature_flag_definitions",
+    assert!(!snapshot.contains(key));
+    let next = guidance_flags(db, owner, false).await.unwrap();
+    assert!(optional_guidance(&next, db, &f.row, Some(&agent)).await.0);
+    assert!(
+        !guidance_flags(db, "another-person", false)
+            .await
+            .unwrap()
+            .contains(key)
     );
-    let flags = optional_guidance(&f.state.db, &f.row, Some(&agent)).await;
-    assert_eq!(flags, (false, false, false));
-    let mut reads = commands.take();
-    reads.sort();
-    assert_eq!(
-        reads,
-        [
-            "find:feature_flag_definitions",
-            "find:feature_flag_definitions",
-            "find:feature_flag_overrides",
-            "find:feature_flag_overrides",
-            "find:feature_flag_overrides",
-            "find:org_memberships",
-            "find:org_memberships",
-        ]
+    commands.take();
+    assert!(
+        guidance_flags(db, owner, true)
+            .await
+            .unwrap()
+            .keys
+            .is_empty()
     );
     f.row.guest_turn = true;
     assert_eq!(
-        optional_guidance(&f.state.db, &f.row, Some(&agent)).await,
+        optional_guidance(&next, db, &f.row, Some(&agent)).await,
         (false, false, false)
     );
     assert!(commands.take().is_empty());

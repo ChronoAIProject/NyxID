@@ -595,7 +595,7 @@ async fn admission_commands_batch_org_slug_candidates() {
 #[tokio::test]
 async fn admission_commands_chat() {
     // The organization has no matching connection, so admission skips its profile.
-    Box::pin(admission_case(Route::Chat, 217)).await;
+    Box::pin(admission_case(Route::Chat, 205)).await;
 }
 #[tokio::test]
 async fn admission_commands_mcp() {
@@ -723,6 +723,7 @@ async fn admission_commands_live_platform_model() {
     assert_eq!(status, StatusCode::OK, "{observed:?}");
     assert!(observed.sent && observed.pending.is_empty());
     for required in [
+        "aggregate feature_flag_overrides",
         "find approval_grants",
         "insert assistant_service_execution",
         "update billing_wallet",
@@ -739,7 +740,7 @@ async fn admission_commands_live_platform_model() {
     // Authentication through the final send guards, including both consent
     // and owner route persistence. Pool scheduling can vary the depth.
     // Two reads look for another connection to the same platform model.
-    assert!(observed.started.len() <= 232, "{observed:?}");
+    assert!(observed.started.len() <= 218, "{observed:?}");
     // Only persisted consent needs a mode. Budget both find and aggregate
     // commands so a return to repeated standalone reads is visible.
     for (name, budget) in [

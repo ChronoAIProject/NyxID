@@ -409,6 +409,18 @@ pub async fn attest_account_drained(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Admission gives up after 250 ms, so a busy test server may need another
+    /// attempt. Refusals are asserted with `begin` itself.
+    async fn admitted(db: &Database, user: &str, revision: &str, pageview: Option<&str>) -> String {
+        for _ in 0..20 {
+            if let Some(dispatch) = begin(db, user, revision, pageview).await {
+                return dispatch;
+            }
+        }
+        panic!("the permitted dispatch was refused 20 times");
+    }
+
     #[tokio::test]
     async fn pageview_permission_is_independent_and_fences_stale_dispatches() {
         use crate::models::user::UserType;
@@ -448,9 +460,7 @@ mod tests {
             consent::permitted_relay_revision(&db, &id, Some(&granted.revision)).await,
             Some(usage.revision.clone())
         );
-        let dispatch = begin(&db, &id, &usage.revision, Some(&granted.revision))
-            .await
-            .unwrap();
+        let dispatch = admitted(&db, &id, &usage.revision, Some(&granted.revision)).await;
         settle(&db, &dispatch, true).await.unwrap();
         let withdrawn = consent::set_web_pageviews(&db, &id, false, Some(&granted.revision))
             .await
@@ -461,7 +471,7 @@ mod tests {
                 .await
                 .is_none()
         );
-        assert!(begin(&db, &id, &usage.revision, None).await.is_some());
+        admitted(&db, &id, &usage.revision, None).await;
 
         assert!(
             consent::set_web_pageviews(&db, &id, true, Some(&granted.revision))

@@ -1,5 +1,6 @@
 use super::recovery_batch::{self, Failures};
 use crate::models::credits::Credits;
+use crate::mw::request_trace::model::Billing as BillingPhase;
 use std::cmp::Ordering;
 
 use chrono::{DateTime, Duration, Utc};
@@ -102,7 +103,9 @@ fn reserve_and_open_durable<'a>(
     layers: Vec<LayerReservation>,
 ) -> futures::future::BoxFuture<'a, AppResult<super::reservation::BillingReservation>> {
     Box::pin(async move {
-        let _turn = super::contention::wallet_turn(db, &wallet.id).await;
+        let _turn = BillingPhase::WalletWait
+            .measure(super::contention::wallet_turn(db, &wallet.id))
+            .await;
         let mut budget = super::contention::Budget::new();
         loop {
             let result = recovery_batch::annotate_waits(reserve_and_open_durable_once(
@@ -145,6 +148,7 @@ fn reserve_and_open_durable<'a>(
                         && super::contention::retryable(error) => {}
                 _ => return result,
             }
+            let _backoff = BillingPhase::Retry.start();
             if !(if helped {
                 budget.retry_immediately()
             } else {
@@ -166,48 +170,47 @@ fn reserve_and_open_durable_once<'a>(
     layers: Vec<LayerReservation>,
 ) -> futures::future::BoxFuture<'a, AppResult<super::reservation::BillingReservation>> {
     Box::pin(async move {
+        let preparation = BillingPhase::FundingPrepare.start();
         let service_id = ctx.catalog_service_id.as_deref().map(str::to_owned);
         let now = Utc::now();
         // Discover candidates before creating any periods or helping a settlement.
         // Reservation still checks live availability in the transaction below.
-        let allowances = async {
-            let mut definitions = Vec::with_capacity(layers.len());
-            for layer in &layers {
-                if layer.layer != BillingLayer::Platform
-                    || (ctx.model_tariff.is_some()
-                        && super::amounts::rate_pico(
-                            layer.credits_per_unit_pico,
-                            layer.credits_per_unit_micros,
-                        ) == 0)
-                {
-                    definitions.push(Vec::new());
-                    continue;
-                }
-                definitions.push(
-                    super::allowances::applicable_allowances(
-                        db,
-                        &ctx.billing_owner_id,
-                        service_id.as_deref(),
-                        ctx.service_slug.as_deref(),
-                        layer.metric,
-                    )
-                    .await?,
-                );
-            }
-            Ok::<_, AppError>(definitions)
+        let eligible = |layer: &LayerReservation| {
+            layer.layer == BillingLayer::Platform
+                && (ctx.model_tariff.is_none()
+                    || super::amounts::rate_pico(
+                        layer.credits_per_unit_pico,
+                        layer.credits_per_unit_micros,
+                    ) != 0)
         };
+        let metrics: Vec<_> = layers
+            .iter()
+            .filter(|layer| eligible(layer))
+            .map(|layer| layer.metric)
+            .collect();
         let (definitions, mut grants) = tokio::try_join!(
-            allowances,
+            super::allowances::applicable_for_metrics(
+                db,
+                &ctx.billing_owner_id,
+                service_id.as_deref(),
+                ctx.service_slug.as_deref(),
+                &metrics,
+            ),
             super::grants::list_active_for_user(db, &ctx.billing_owner_id, now),
         )?;
+        // Keep a slot for every layer, including free and resale layers with
+        // the same metric as an eligible platform component.
         let mut allowance_candidates = Vec::with_capacity(layers.len());
-        for layer in definitions {
-            let mut periods = Vec::with_capacity(layer.len());
-            for definition in layer {
+        for layer in &layers {
+            let mut periods = Vec::new();
+            for definition in definitions
+                .iter()
+                .filter(|row| eligible(layer) && row.metric == layer.metric)
+            {
                 periods.push(
                     super::allowances::ensure_current_period(
                         db,
-                        &definition,
+                        definition,
                         &ctx.billing_owner_id,
                         now,
                     )
@@ -266,9 +269,12 @@ fn reserve_and_open_durable_once<'a>(
         let failure_db = db.clone();
         let owner_id = ctx.billing_owner_id.clone();
         let mut transaction_attempt = 0;
+        drop(preparation);
         let transaction_timer = PhaseTimer::start(Phase::FundingTransaction);
         let result = session.start_transaction().and_run2(async move |session| {
+        let retry = if transaction_attempt > 0 { BillingPhase::Retry.start() } else { None };
         super::contention::transaction_retry(&mut transaction_attempt).await;
+        drop(retry);
         let result: AppResult<super::reservation::BillingReservation> = async {
             let now = Utc::now();
             if let Some(work)=&ctx.workspace {
@@ -468,7 +474,12 @@ fn reserve_and_open_durable_once<'a>(
     }).await.map_err(crate::services::api_key_mutation_service::map_transaction_error);
         transaction_timer.finish();
         if result.is_err()
-            && super::meter::has_complete_funded_meter(&failure_db, &winner_ctx).await?
+            && BillingPhase::Meter
+                .measure(super::meter::has_complete_funded_meter(
+                    &failure_db,
+                    &winner_ctx,
+                ))
+                .await?
         {
             // The winning duplicate owns all holds. Never compensate or suspend it.
             return Ok(duplicate_reservation);

@@ -19,7 +19,9 @@ pub(super) fn part(n: usize) -> requester::create::Request {
     }
 }
 
-pub(super) async fn coordinator_chat(state: &AppState) -> (Run, acks::ChatAuthority, Value) {
+pub(in crate::services::guild) async fn coordinator_chat(
+    state: &AppState,
+) -> (Run, acks::ChatAuthority, Value) {
     let db = &state.db;
     let (held, session) = ready(state).await;
     modes::mode(db, &held.agent_id, "autopilot").await;
@@ -707,7 +709,7 @@ async fn successive_parts(count: usize, switch_off: bool) {
                     n == 3 && !switch_off
                 );
             }
-            assert!(note.contains("prior part key, task and actual branch or pull request"));
+            assert!(note.contains("prior part key, task and actual output"));
             assert!(note.contains(&format!("Step {n}")) && note.contains("T-1"));
         }
         row = store::owned(db, &draft).await.unwrap();

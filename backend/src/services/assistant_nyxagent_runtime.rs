@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 
 use super::assistant_nyxagent::{RecoveryAction, ResponseStream};
 use super::assistant_service;
+use super::assistant_system_skills_service::GuidanceFlags;
 use super::{
     assistant_acknowledgement_service as acknowledgements,
     assistant_agent_credential_service::{self as credentials, AssistantCredential},
@@ -1301,8 +1302,11 @@ async fn prepare_manager_worker(
     let authority = owner_context(row)?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let deployment = tokio::time::timeout_at(deadline, async {
-        let (destination, value) =
-            fetch_capabilities(state, CapabilityLookup::Admission, |destination| {
+        let (destination, value) = fetch_capabilities(
+            state,
+            CapabilityLookup::Admission,
+            &row.user_id,
+            |destination| {
                 request(
                     state,
                     egress,
@@ -1315,8 +1319,9 @@ async fn prepare_manager_worker(
                     Some(destination),
                     policy,
                 )
-            })
-            .await?;
+            },
+        )
+        .await?;
         reattach_deployment(destination, &value)
     })
     .await
@@ -2595,8 +2600,8 @@ impl Drop for CapacityNotice {
     }
 }
 
-// Two branches at most. A personal flag lookup can itself issue two reads.
 async fn optional_guidance(
+    flags: &GuidanceFlags,
     db: &mongodb::Database,
     row: &AssistantConversation,
     agent: Option<&AssistantAgent>,
@@ -2623,18 +2628,24 @@ async fn optional_guidance(
                 && !t.with_nyxbot
                 && t.also_deliver.is_empty()
         });
-    let ((outlines, artifacts), instruction) = tokio::join!(
+    let outlines = flags.contains(super::skill_outline::FLAG_KEY);
+    let (artifacts, instruction) = tokio::join!(
         async {
-            let outlines = super::skill_outline::enabled(db, &row.user_id)
+            artifacts_eligible
+                && super::feature_flag_service::snapshot_flag_enabled(
+                    db,
+                    &row.user_id,
+                    &flags.keys,
+                    super::feature_flag_service::ASSISTANT_GENERATED_ARTIFACTS_FLAG_KEY,
+                )
                 .await
-                .unwrap_or(false);
-            let artifacts = artifacts_eligible
-                && super::generated_artifacts::enabled(db, &row.user_id)
-                    .await
-                    .unwrap_or(false);
-            (outlines, artifacts)
         },
-        super::assistant_service_execution::instruction::prompt_applies(db, &row.user_id, agent),
+        super::assistant_service_execution::instruction::prompt_applies(
+            db,
+            &row.user_id,
+            &flags.keys,
+            agent
+        ),
     );
     (outlines, artifacts, instruction.unwrap_or(false))
 }
@@ -2643,7 +2654,7 @@ async fn prompt_settings(
     db: &mongodb::Database,
     row: &AssistantConversation,
 ) -> AppResult<(
-    (bool, bool, bool),
+    GuidanceFlags,
     crate::models::assistant_settings::AssistantSettings,
 )> {
     let (flags, settings) = tokio::join!(
@@ -2656,7 +2667,7 @@ async fn prompt_settings(
     );
     let flags = flags.unwrap_or_else(|_| {
         tracing::debug!("Assistant guidance flag lookup failed; using disabled defaults");
-        (false, false, false)
+        GuidanceFlags::default()
     });
     Ok((flags, settings?))
 }
@@ -2854,10 +2865,12 @@ async fn execute_turn_inner(
     );
     // Rollout-gated authoring rules are instructions, so they belong in the
     // stable (fingerprinted) part rather than the per-turn quoted context.
-    let ((authoring, system_skills_enabled, platform_models), settings) =
-        Box::pin(prompt_settings(&state.db, row))
-            .await
-            .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?;
+    let (flags, settings) = Box::pin(prompt_settings(&state.db, row))
+        .await
+        .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?;
+    let authoring = flags.contains(super::assistant_agent_learning::FLAG_KEY);
+    let system_skills_enabled = flags.contains(super::feature_flag_service::SYSTEM_SKILLS_FLAG_KEY);
+    let platform_models = flags.contains(super::platform_model_service::FLAG);
     let guidance = if !authoring {
         ""
     } else if row.is_subagent() {
@@ -2878,21 +2891,25 @@ async fn execute_turn_inner(
     if super::assistant_everyday::private_owner_message(row, agent.as_ref()) {
         decisions.push_str(super::assistant_everyday::GUIDANCE);
     }
-    if Box::pin(super::assistant_workspaces::setup::guidance(state, row)).await {
+    if let Some(keys) = Box::pin(super::assistant_workspaces::setup::guidance_features(
+        state, row,
+    ))
+    .await
+    {
         guidance.push_str(super::assistant_workspaces::setup::GUIDANCE);
-        if super::assistant_workspaces::setup::templates::visible(&state.db, &row.user_id).await {
+        if super::assistant_workspaces::setup::templates::visible_in(&state.db, &keys).await {
             guidance.push_str(super::assistant_workspaces::setup::templates::GUIDANCE);
         }
         if super::assistant_workspaces::setup::runner_client(state).is_ok() {
             guidance.push_str("Use workspace_computer for runner settings or workspace_add_computer to add an agent.\n");
         }
-        if super::feature_flag_service::personal_flag_enabled(
+        if super::feature_flag_service::snapshot_flag_enabled(
             &state.db,
             &row.user_id,
+            &keys,
             super::feature_flag_service::WORKSPACE_CMA_FLAG_KEY,
         )
         .await
-        .unwrap_or(false)
             && super::security_readiness_service::require_serving(
                 &state.db,
                 super::assistant_workspaces::setup::cma::READY,
@@ -2923,9 +2940,13 @@ async fn execute_turn_inner(
         guidance.push_str("\nWhen the owner wants to add credits or asks for the link, give a nyxid__settings_link with area billing and section billing/topup. Never guess the balance or issue automatic credit reminders.\n");
     }
     if platform_models && !row.is_subagent() {
-        if super::assistant_platform_model::own::enabled(&state.db, &row.user_id)
-            .await
-            .unwrap_or(false)
+        if super::assistant_platform_model::own::prompt_enabled(
+            &state.db,
+            &row.user_id,
+            &flags.keys,
+        )
+        .await
+        .unwrap_or(false)
         {
             guidance.push_str("\nFor questions about personal model keys or alternatives to buying credits, explain that the owner can choose a connected inference provider or custom endpoint in Model > Use your own key. Auto never uses personal keys. Only for requested navigation or the private selection step, give a nyxid__settings_link with area agent_details, agent nyxbot and section overview. Use nyx__connect_service for a named provider setup request. Never request or accept a secret in chat. A specialist needs access to the selected connection.\n");
         }
@@ -2957,7 +2978,7 @@ async fn execute_turn_inner(
         ));
     }
     let (outlines, artifacts, service_instruction) =
-        Box::pin(optional_guidance(&state.db, row, agent.as_ref())).await;
+        Box::pin(optional_guidance(&flags, &state.db, row, agent.as_ref())).await;
     guidance.push_str(&crate::services::skill_outline::instructions(
         outlines, authoring,
     ));
@@ -4638,7 +4659,13 @@ static CAPABILITIES: LazyLock<Mutex<CapabilityCache>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 const CAPABILITY_TTL: Duration = Duration::from_secs(60);
 
+type CapabilityRefresh =
+    super::assistant_nyxagent_model_cache::Refreshes<(CapabilityKey, String), Value>;
+static CAPABILITY_REFRESHES: LazyLock<CapabilityRefresh> = LazyLock::new(CapabilityRefresh::new);
+
+#[derive(Clone, Copy)]
 pub(crate) enum CapabilityLookup {
+    Warmup,
     Admission,
     CurrentCatalog,
 }
@@ -4697,6 +4724,10 @@ pub(crate) async fn upstream_capabilities(
     fetch_capabilities(
         state,
         CapabilityLookup::CurrentCatalog,
+        match authority {
+            contract::NyxAgentExecutionContext::Owner { user_id, .. } => user_id,
+            contract::NyxAgentExecutionContext::Public(_) => &credential.api_key_id,
+        },
         |destination| async move {
             Box::pin(request(
                 state,
@@ -4720,9 +4751,10 @@ pub(crate) async fn upstream_capabilities(
 pub(crate) async fn fetch_capabilities<F: Future<Output = AppResult<axum::response::Response>>>(
     state: &AppState,
     lookup: CapabilityLookup,
+    scope: &str,
     fetch: impl FnOnce(contract::NyxAgentDestination) -> F,
 ) -> Option<(contract::NyxAgentDestination, Value)> {
-    if matches!(lookup, CapabilityLookup::Admission)
+    if !matches!(lookup, CapabilityLookup::CurrentCatalog)
         && let Some(cached) = unique_cached_destination(&*CAPABILITIES.lock().await, &state.db)
     {
         return Some(cached);
@@ -4741,6 +4773,10 @@ pub(crate) async fn fetch_capabilities<F: Future<Output = AppResult<axum::respon
                 return None;
             }
         };
+    // Speculative discovery must not initiate billable traffic.
+    if matches!(lookup, CapabilityLookup::Warmup) && service.billing.is_some() {
+        return None;
+    }
     let key = (
         state.db.name().to_owned(),
         service.id.clone(),
@@ -4752,10 +4788,34 @@ pub(crate) async fn fetch_capabilities<F: Future<Output = AppResult<axum::respon
     {
         return Some((destination, value.clone()));
     }
-    // Concurrent misses may fetch in parallel. Do not hold the cache lock over
-    // network/body reads, or one slow credential would block every image turn.
+    let cell = CAPABILITY_REFRESHES.join((key.clone(), scope.to_owned()));
+    // Failed authentication (including a speculative warmup) is private
+    // to its caller. A waiter can retry with its own credential and budget.
+    let read = cell.get_or_try_init(|| async {
+        if let Some((at, value)) = CAPABILITIES.lock().await.get(&key)
+            && at.elapsed() < CAPABILITY_TTL
+        {
+            return Ok(value.clone());
+        }
+        refresh_capabilities(key, fetch(destination.clone()))
+            .await
+            .ok_or(())
+    });
+    // Include time spent behind another caller in the existing lookup budget.
+    let value = tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .ok()?
+        .ok()?
+        .clone();
+    Some((destination, value))
+}
+
+async fn refresh_capabilities(
+    key: CapabilityKey,
+    fetch: impl Future<Output = AppResult<axum::response::Response>>,
+) -> Option<Value> {
     let lookup = async {
-        let response = fetch(destination.clone())
+        let response = fetch
             .await
             .map_err(|error| ("request", Some(error.status_code().as_u16())))?;
         let status = response.status();
@@ -4779,7 +4839,7 @@ pub(crate) async fn fetch_capabilities<F: Future<Output = AppResult<axum::respon
         Ok(value) => value,
         Err((failure_class, http_status)) => {
             tracing::warn!(
-                service_id = %service.id,
+                service_id = %key.1,
                 failure_class,
                 http_status,
                 "NyxAgent capability lookup failed"
@@ -4792,7 +4852,7 @@ pub(crate) async fn fetch_capabilities<F: Future<Output = AppResult<axum::respon
         cache.clear();
     }
     cache.insert(key, (Instant::now(), value.clone()));
-    Some((destination, value))
+    Some(value)
 }
 
 #[path = "assistant_nyxagent_runtime_images.rs"]

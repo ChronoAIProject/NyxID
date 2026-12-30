@@ -852,6 +852,7 @@ pub(crate) const ALLOWED_RESPONSE_HEADERS: &[&str] = &[
 #[derive(Clone)]
 pub(crate) struct ProxyExchangeDiagnostics {
     admission: ProxyTimings,
+    send: Option<crate::mw::request_trace::model::SendTimes>,
     started_at: std::time::Instant,
     headers_at: std::time::Instant,
     downstream_headers_ms: Option<u64>,
@@ -878,6 +879,7 @@ impl ProxyExchangeDiagnostics {
             started_at,
             headers_at: std::time::Instant::now(),
             admission: admission.into(),
+            send: crate::mw::request_trace::model::send_times(),
             downstream_headers_ms,
             method: method.as_str().to_string(),
             status: status.as_u16(),
@@ -920,6 +922,10 @@ impl ProxyExchangeDiagnostics {
             connect_send_ms = tracing::field::Empty,
             downstream_headers_ms,
             downstream_headers_available,
+            model_http_attempts = self.send.map(|s| s.attempts),
+            model_http_headers_us = self.send.and_then(|s| s.http).map(|d| d.as_micros() as u64),
+            model_final_revalidate_us = self.send.and_then(|s| s.validation).map(|d| d.as_micros() as u64),
+            model_dispatch_permit_us = self.send.and_then(|s| s.permit).map(|d| d.as_micros() as u64),
             body_ms,
             total_ms = elapsed_ms(self.started_at),
             method = %self.method,

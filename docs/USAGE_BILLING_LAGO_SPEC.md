@@ -172,6 +172,12 @@ Without provider-reported usage, input/output/cache token classes are zero while
 legacy `tokens` still uses the byte estimate, so per-class pricing requires
 providers that report usage.
 
+Multi-component admission reads paid rates together and requests generic
+fallbacks only for missing model prices. It evaluates current recipient
+membership once for all eligible allowance metrics per funding attempt.
+Each layer keeps its original order and price checks. The funding transaction
+still checks availability before reserving benefits.
+
 Each platform component has independent allowance -> grant -> wallet funding,
 settlement, ledger reference and Lago event. The primary transaction identity remains
 unchanged; additional rows append `:component:{metric_code}`. A durable primary-row

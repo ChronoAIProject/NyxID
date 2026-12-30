@@ -489,6 +489,11 @@ pub(super) struct WorkspaceEngine {
 #[derive(Clone)]
 pub(super) struct NyxAgentSubscriberControl;
 
+/// An optional discovery request may only proceed against an unpriced service.
+/// This marker can only reject work, never exempt a request from metering.
+#[derive(Clone, Copy)]
+pub(super) struct CapabilityWarmup;
+
 /// Only the permission engine's transport can construct this in-process ingress.
 #[derive(Clone)]
 struct PermissionIngress {
@@ -3740,6 +3745,11 @@ async fn execute_proxy_inner(
             .get::<crate::services::platform_manager_contract::NyxAgentDestination>(
         ) {
             destination.verify(&resolved.target.service.id, &resolved.target.base_url)?;
+            if request.extensions().get::<CapabilityWarmup>().is_some()
+                && resolved.target.service.billing.is_some()
+            {
+                return Err(AppError::AssistantModelUnavailable);
+            }
         }
         super::invocation_diagnostics::Target::record_request(
             &request,
@@ -4545,6 +4555,7 @@ async fn execute_resolved_proxy_inner<'a>(
         .extensions()
         .get::<crate::services::agent_skill_service::PublicationDispatch>()
         .cloned();
+    let capability_warmup = request.extensions().get::<CapabilityWarmup>().is_some();
     let ornn_preflight = request
         .extensions()
         .get::<super::agent_skills::OrnnSkillPreflight>()
@@ -5899,6 +5910,14 @@ async fn execute_resolved_proxy_inner<'a>(
                 "Operation denied by approval policy".to_string(),
             ));
         }
+        // Speculative discovery never asks the owner to approve a background
+        // request. A later foreground lookup still evaluates normal policy.
+        approval_service::ApprovalOutcome::NeedsApproval(_) if capability_warmup => {
+            request_audit.denied(403);
+            return Err(AppError::Forbidden(
+                "Capability warmup requires approval".into(),
+            ));
+        }
         approval_service::ApprovalOutcome::NeedsApproval(_) if durable_candidate => {}
         approval_service::ApprovalOutcome::NeedsApproval(_)
             if crate::services::credential_verification::checking() =>
@@ -6722,6 +6741,12 @@ async fn execute_resolved_proxy_inner<'a>(
     }
     // Billing and durable-grant admission carry their own database state.
     // Do not reserve it in every proxy poll, including early scope refusals.
+    crate::mw::request_trace::model::begin(
+        !is_pool_attempt
+            && model_request
+                .as_ref()
+                .is_some_and(|request| !request.is_setup()),
+    );
     let billing_timer = PhaseTimer::start(Phase::BillingAdmission);
     let metered = match box_proxy_future(|| state.billing.open(&billing_ctx)).await {
         Ok(metered) => metered,
@@ -8616,6 +8641,7 @@ async fn execute_resolved_proxy_inner<'a>(
             destination_audit.dispatch();
             let admission_usage = crate::mw::request_trace::admission_usage();
             let target_admission = ProxyTimings::snapshot(elapsed_ms(exchange_started_at));
+            crate::mw::request_trace::model::start_forwarding();
             let downstream_started_at = std::time::Instant::now();
             let egress_guard = HttpEgressGuard::with_skill_read(
                 HttpEgressGuard::for_proxy(
@@ -9006,9 +9032,9 @@ async fn execute_resolved_proxy_inner<'a>(
                     .is_some_and(|request| !request.is_setup())
             {
                 let metrics = &state.jobs.assistant;
-                metrics
-                    .model_headers
-                    .observe(downstream_started_at.elapsed());
+                let headers = downstream_started_at.elapsed();
+                metrics.model_headers.observe(headers);
+                crate::mw::request_trace::model::publish(&state.jobs, headers);
                 metrics
                     .model_admission
                     .observe(downstream_started_at.duration_since(exchange_started_at));

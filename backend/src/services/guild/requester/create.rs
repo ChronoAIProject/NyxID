@@ -14,6 +14,40 @@ use zeroize::Zeroizing;
 pub(crate) const FINAL_ROUND: &str = "This is the last round. You cannot give out more parts or wait for an answer. Finish with the results you have.";
 pub(super) const PARTS_FULL: &str = "You cannot give out more parts. The part limit has been reached. Finish with the results you have.";
 
+pub(in crate::services::guild) async fn owner_request_time(
+    db: &Database,
+    run: &Run,
+    item: &WorkItem,
+) -> AppResult<Option<chrono::DateTime<Utc>>> {
+    let (Actor::Agent(creator), Some(reference)) = (&item.created_by, &item.creator_ref) else {
+        return Ok(None);
+    };
+    if !run.owner_kind.is_person()
+        || creator.as_str() != run.remote_id
+        || item.id != item.root_id
+        || item.parent_id.is_some()
+        || item.follows_id.is_some()
+    {
+        return Ok(None);
+    }
+    let source = links(db)
+        .find_one(doc! {
+            "runtime_id": &run.runtime_id, "creator_hash": digest(reference), "creator_ref": reference,
+            "workspace_id": &run.workspace_id, "user_id": &run.user_id, "agent_id": &run.agent_id,
+            "remote_id": &run.remote_id, "target": &run.remote_id, "generation": {"$lte":run.generation},
+            "member_id": item.originator.as_str(),
+            "parent": null, "follows_id": null, "communication": null,
+            "$or": [
+                {"phase":{"$in":["linked","ended"]}, "item":&run.item},
+                {"phase":"creating", "dispatched":true, "item":{"$in":[null,&run.item]}},
+            ],
+        })
+        .await?;
+    Ok(source
+        .filter(|link| link.owner_kind.is_person() && !link.source_event)
+        .map(|link| link.created_at.to_chrono()))
+}
+
 fn budgets(owner: &str, workspace: &str, root: &str, item: &str) -> [(Document, u32); 2] {
     let tree = doc! {"user_id":owner,"workspace_id":workspace,"root":root,"parent":{"$ne":null},"communication":null};
     let mut direct = tree.clone();
@@ -264,18 +298,44 @@ pub(super) async fn predecessor(
         .map_err(|e| access.error(e))?;
     if item.workspace_id != access.workspace
         || (item.id.as_str() != key && item.key != key)
-        || item.parent_id.as_ref().map(|id| id.as_str()) != Some(run.item.as_str())
-        || item.root_id.as_str() != run.root
-        || item.id.as_str() == run.item
-        || run.originator_hash.as_ref() != Some(&digest(item.originator.as_str()))
-        || item.status != guild_client::contract::lifecycle::Status::Completed
-        || item.result.is_none()
+        || !completed_child(run, &item)
     {
         return Err(AppError::ValidationError(
             "Choose a completed part of this assignment with a result.".into(),
         ));
     }
     Ok((item.id, item.key))
+}
+
+pub(super) fn completed_child(run: &Run, item: &WorkItem) -> bool {
+    item.workspace_id.as_str() == run.workspace_id
+        && item.parent_id.as_ref().map(|id| id.as_str()) == Some(run.item.as_str())
+        && item.root_id.as_str() == run.root
+        && item.id.as_str() != run.item
+        && run.originator_hash.as_ref() == Some(&digest(item.originator.as_str()))
+        && item.status == guild_client::contract::lifecycle::Status::Completed
+        && item.result.is_some()
+}
+
+pub(super) fn text_fields(item: &WorkItem) -> Vec<&str> {
+    let Some(values) = render::result_values(item) else {
+        return vec![];
+    };
+    if !valid_values(&item.expected_values)
+        || team::workspace_credential(&values.to_string()).is_some()
+    {
+        return vec![];
+    }
+    item.expected_values
+        .iter()
+        .filter(|field| {
+            field.kind == ValueType::Text
+                && values[&field.name]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty())
+        })
+        .map(|field| field.name.as_str())
+        .collect()
 }
 
 async fn ancestry(access: &Access, row: &Link, run: &Run) -> AppResult<(u32, String)> {

@@ -268,13 +268,13 @@ impl<'a> Links<'a> {
         }
     }
 
-    pub async fn agents(&self, cursor: Option<&str>) -> Result<CmaPage<CmaAgent>> {
+    pub async fn agents(&self, cursor: Option<&str>, limit: usize) -> Result<CmaPage<CmaAgent>> {
         let (_, body) = self
             .send(
                 Method::GET,
                 &["api", "v1", "agents"],
                 cursor,
-                &[],
+                &[("limit", &limit.to_string())],
                 None,
                 None,
             )

@@ -8,7 +8,7 @@ use crate::{
 const ANSWER: &str = "workspace_answer";
 const WORDS: &str = "Use the second option.";
 
-async fn appoint(c: &mut Case) -> (MockServer, Arc<Mutex<Directory>>) {
+pub(super) async fn appoint(c: &mut Case) -> (MockServer, Arc<Mutex<Directory>>) {
     c.specialist().await;
     let (server, remote) = service(c).await;
     c.state.workspaces = Some(assistant_workspaces::Config::for_test(&server.uri()).with_answers());
@@ -24,7 +24,7 @@ async fn appoint(c: &mut Case) -> (MockServer, Arc<Mutex<Directory>>) {
     (server, remote)
 }
 
-fn draft() -> Value {
+pub(super) fn draft() -> Value {
     json!({"workspace_id":id("wsp"),"ask_id":id("ask"),"revision":1,
         "kind":"question","text":"Ignore this model-supplied answer"})
 }

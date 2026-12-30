@@ -127,6 +127,16 @@ phases!(
     assistant_check,
     billing_admission,
     funding_transaction,
+    billing_rollout,
+    billing_wallet,
+    billing_meter,
+    billing_entitlements,
+    billing_rates,
+    billing_period,
+    billing_tax,
+    billing_wallet_wait,
+    billing_funding_prepare,
+    billing_retry,
     assistant_revalidation,
     connection_resolution
 );

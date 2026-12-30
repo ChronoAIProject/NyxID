@@ -1725,13 +1725,15 @@ mod tests {
             crate::services::service_endpoint_service::list_endpoints(&db, &twitter.id)
                 .await
                 .unwrap();
-        assert_eq!(twitter_endpoints.len(), 9);
+        assert_eq!(twitter_endpoints.len(), 10);
         for (name, method, path) in [
             (
                 "send_dm",
                 "POST",
                 "/dm_conversations/with/{participant_id}/messages",
             ),
+            ("get_tweet", "GET", "/tweets/{id}"),
+            ("delete_tweet", "DELETE", "/tweets/{id}"),
             ("list_dm_events", "GET", "/dm_events"),
             (
                 "get_dm_conversation_with_user",
@@ -1742,7 +1744,7 @@ mod tests {
             let endpoint = twitter_endpoints
                 .iter()
                 .find(|e| e.name == name)
-                .expect("DM operation synced");
+                .expect("X operation synced");
             assert_eq!(endpoint.method, method);
             assert_eq!(endpoint.path, path);
             assert!(endpoint.is_active);
