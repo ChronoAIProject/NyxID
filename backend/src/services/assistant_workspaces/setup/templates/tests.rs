@@ -655,6 +655,7 @@ async fn template_organization_shares_require_live_membership_and_publisher_auth
     let state = &f.state;
     let (other, recipient) = Box::pin(super::super::tests::template_recipient(state)).await;
     let mut content = json!(Content::builtin().unwrap());
+    content["purpose"] = json!("Review copy");
     content["plan"]["agents"][1]["instructions"] = json!("   ");
     let preview = json!({"action":"preview","content":content});
     let preview = request(state, person, preview).await.unwrap();
