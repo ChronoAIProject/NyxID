@@ -1,4 +1,5 @@
 use super::*;
+use crate::models::guild_share::OwnerKind;
 use crate::services::guild::{
     sync,
     worker::tests::{Driver, Remote, complete_offer, id, notice, party, push, work},
@@ -7,16 +8,27 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, atomic::Ordering::SeqCst};
 use tokio::time::Instant;
 
+struct Request {
+    prompt: String,
+    input: Value,
+    payer: Option<String>,
+}
 pub(super) struct Model {
-    input: Mutex<Vec<Value>>,
+    requests: Mutex<Vec<Request>>,
     response: Mutex<Result<String, Reason>>,
 }
 impl Model {
-    pub(super) fn generate(&self, input: &str) -> Result<String, Reason> {
-        self.input
-            .lock()
-            .unwrap()
-            .push(serde_json::from_str::<Value>(input).unwrap()["facts"].clone());
+    pub(super) fn generate(
+        &self,
+        prompt: &str,
+        input: &str,
+        payer: Option<&str>,
+    ) -> Result<String, Reason> {
+        self.requests.lock().unwrap().push(Request {
+            prompt: prompt.to_owned(),
+            input: serde_json::from_str(input).unwrap(),
+            payer: payer.map(str::to_owned),
+        });
         self.response.lock().unwrap().clone()
     }
 }
@@ -42,12 +54,18 @@ fn other() -> String {
     format!("agt_{:026}", 2)
 }
 async fn scenario(f: impl AsyncFnOnce(Case)) {
+    scenario_for(OwnerKind::Person, f).await
+}
+async fn scenario_for(kind: OwnerKind, f: impl AsyncFnOnce(Case)) {
     let model = Model {
-        input: Default::default(),
+        requests: Default::default(),
         response: Mutex::new(Ok(json!({"kind":"routing","index":0}).to_string())),
     };
     registration::TEST_READY.scope((),MODEL.scope(model,async {
-        let (state,owner,stub,server)=sync::tests::fixture().await;
+        let (state,owner,stub,server)=match kind {
+            OwnerKind::Person => sync::tests::fixture().await,
+            OwnerKind::Organization => Box::pin(worker::tests::organization::fixture()).await,
+        };
         let event=json!({"id":id("ask"),"revision":1,"kind":"routing","from":{"type":"system"},
             "to":party(),"state":"open","work_item_id":id("wrk")});
         let case=Case{state,owner,stub,event,server};
@@ -147,7 +165,14 @@ impl Case {
     }
 }
 fn generated() -> Vec<Value> {
-    MODEL.with(|m| m.input.lock().unwrap().clone())
+    MODEL.with(|m| {
+        m.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.input["facts"].clone())
+            .collect()
+    })
 }
 fn answer(v: Value) {
     MODEL.with(|m| *m.response.lock().unwrap() = Ok(v.to_string()))
@@ -381,6 +406,154 @@ async fn review_passes_oversized_material_before_admission() {
 }
 
 #[tokio::test]
+async fn review_counts_multibyte_characters_in_the_whole_payload() {
+    scenario(async |mut c| {
+        c.review(json!({"draft":""}));
+        answer(
+            json!({"kind":"review","verdict":"approve","feedback":"The draft matches the source."}),
+        );
+        c.push(1).await;
+        c.run().await;
+        let overhead = MODEL.with(|m| {
+            m.requests.lock().unwrap()[0]
+                .input
+                .to_string()
+                .chars()
+                .count()
+        });
+        for (revision, size) in [(2, 48_000), (3, 48_001)] {
+            c.event["revision"] = json!(revision);
+            c.review(json!({"draft":"文".repeat(size - overhead)}));
+            c.push(revision).await;
+            c.run().await;
+        }
+        MODEL.with(|m| {
+            let requests = m.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1].input.to_string().chars().count(), 48_000);
+        });
+        let writes = sent(&c);
+        assert_eq!(writes[1]["answer"]["verdict"], "approve");
+        assert_eq!(writes[2]["reason"], "cannot_judge");
+        assert!(writes[2]["note"].as_str().unwrap().contains("too large"));
+        c.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn review_passes_are_readable_by_the_previous_worker() {
+    #[derive(Deserialize)]
+    enum PreviousReason {
+        CannotJudge,
+    }
+    #[derive(Deserialize)]
+    struct PreviousReply {
+        decision: Result<Answer, PreviousReason>,
+        usage: Option<Usage>,
+    }
+    for oversized in [true, false] {
+        scenario(async |mut c| {
+            let draft = if oversized {
+                "x".repeat(48_000)
+            } else {
+                "Five".to_owned()
+            };
+            c.review(json!({"draft":draft}));
+            c.push(1).await;
+            if !oversized {
+                answer(json!({"kind":"review","verdict":"approve"}));
+                c.run().await;
+            }
+            c.stub.ask_status.store(503, SeqCst);
+            c.run().await;
+            let row = store::jobs(&c.state.db)
+                .find_one(doc! {"phase":"sending"})
+                .await
+                .unwrap()
+                .unwrap();
+            let generation = row.record_generation.unwrap_or(row.generation).to_string();
+            let path = super::super::record::path("answer", &generation);
+            let context = crate::crypto::aes::RecordContext::new(
+                crate::models::guild_answer::COLLECTION_NAME,
+                &row.id,
+                &row.user_id,
+                &path,
+            )
+            .unwrap();
+            let bytes = c
+                .state
+                .encryption_keys
+                .decrypt_record(&row.sealed.as_ref().unwrap().bytes, &context)
+                .await
+                .unwrap();
+            let old: PreviousReply = serde_json::from_slice(&bytes).unwrap();
+            assert!(matches!(old.decision, Err(PreviousReason::CannotJudge)));
+            assert!(old.usage.is_none());
+            c.expire(&row).await;
+            c.run().await;
+            let writes = sent(&c);
+            assert_eq!(writes[0], writes[1]);
+            assert_eq!(writes[0]["note"].is_string(), oversized);
+            c.close().await;
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn review_retries_a_rejected_pass_note_once_without_it() {
+    scenario(async |mut c| {
+        c.review(json!({"draft":"x".repeat(48_000)}));
+        c.stub.ask_status.store(400, SeqCst);
+        c.push(1).await;
+        c.run().await;
+        let writes = sent(&c);
+        assert_eq!(writes.len(), 2);
+        assert!(writes[0]["note"].as_str().unwrap().contains("too large"));
+        assert!(writes[1].get("note").is_none());
+        assert_ne!(writes[0]["key"], writes[1]["key"]);
+        assert_eq!(writes[0]["revision"], writes[1]["revision"]);
+        assert_eq!(writes[1]["reason"], "cannot_judge");
+        assert!(generated().is_empty());
+        assert_eq!(
+            store::jobs(&c.state.db)
+                .count_documents(doc! {"phase":"ended"})
+                .await
+                .unwrap(),
+            1
+        );
+        c.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn review_does_not_publish_a_saved_approval_without_feedback() {
+    scenario(async |mut c| {
+        c.review(json!({"draft":"Five"}));
+        c.push(1).await;
+        let row = c.take().await.unwrap();
+        let reply = serde_json::from_value(json!({
+            "decision":{"Ok":{"kind":"review","verdict":"approve","feedback":""}},"usage":null
+        }))
+        .unwrap();
+        let saved = store::save(&c.state, &c.state.db, &row, &reply)
+            .await
+            .unwrap();
+        c.expire(&saved).await;
+        c.run().await;
+        assert!(generated().is_empty());
+        let writes = sent(&c);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0]["reason"], "cannot_judge");
+        assert!(writes[0].get("answer").is_none());
+        c.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn review_retries_an_approval_without_feedback_and_sends_the_reason() {
     scenario(async |mut c| {
         c.review(json!({"draft":"Five","source":5}));
@@ -396,6 +569,46 @@ async fn review_retries_an_approval_without_feedback_and_sends_the_reason() {
         assert_eq!(writes[0]["answer"]["verdict"], "approve");
         assert_eq!(writes[0]["answer"]["feedback"], reason);
         assert_eq!(generated().len(), 2);
+        MODEL.with(|m| {
+            assert!(
+                m.requests.lock().unwrap()[1]
+                    .prompt
+                    .contains("letter or digit")
+            )
+        });
+        let job = store::jobs(&c.state.db)
+            .find_one(doc! {})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.starts.len(), 1);
+        assert_eq!(job.turns.len(), 2);
+        assert_ne!(job.turns[0], job.turns[1]);
+        c.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn review_correction_keeps_the_organization_payer_and_explains_the_length_limit() {
+    scenario_for(OwnerKind::Organization, async |mut c| {
+        c.review(json!({"draft":"Five","source":5}));
+        answer(json!({"kind":"review","verdict":"approve","feedback":"文".repeat(501)}));
+        c.push(1).await;
+        c.run().await;
+        assert!(sent(&c).is_empty());
+        let reason = "The draft agrees with Fig. A and Fig. B on the count.";
+        answer(json!({"kind":"review","verdict":"approve","feedback":reason}));
+        c.run().await;
+        let writes = sent(&c);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0]["answer"]["feedback"], reason);
+        MODEL.with(|m| {
+            let requests = m.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests.iter().all(|r| r.payer.as_ref() == Some(&c.owner)));
+            assert!(requests[1].prompt.contains("exceeded 500"));
+        });
         let job = store::jobs(&c.state.db)
             .find_one(doc! {})
             .await
@@ -1041,7 +1254,7 @@ async fn eight_items_route_and_review_without_using_work_starts() {
 }
 
 #[test]
-fn review_approval_needs_one_or_two_short_sentences() {
+fn review_approval_accepts_abbreviations_and_requires_a_short_reason() {
     let input = context::Input {
         kind: context::Kind::Review,
         root: None,
@@ -1054,9 +1267,14 @@ fn review_approval_needs_one_or_two_short_sentences() {
         ),
         ("数字与来源一致。标题符合要求。", true),
         (
-            "The count matches. The title matches. The text matches.",
-            false,
+            "Compared the draft with the U.S. totals. Both give 5.",
+            true,
         ),
+        (
+            "Compared draft and source\n- Title matches\n- Count matches",
+            true,
+        ),
+        (&"文".repeat(500), true),
         ("...", false),
         (&"x".repeat(501), false),
     ] {
@@ -1748,7 +1966,7 @@ async fn workspace_question_stale_rate_delays_across_cutoff_and_never_passes_for
 #[tokio::test]
 async fn workspace_question_discovery_generation_reuses_decision_after_meter_read_failure() {
     let model = Model {
-        input: Default::default(),
+        requests: Default::default(),
         response: Mutex::new(Ok(json!({"kind":"routing","index":0}).to_string())),
     };
     let check = async {

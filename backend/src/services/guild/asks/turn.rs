@@ -108,7 +108,9 @@ pub(super) async fn decide(
     let turn = row.turns.last().ok_or(Reason::Other)?;
     let payload = input.payload.to_string();
     #[cfg(test)]
-    if let Ok(result) = super::tests::MODEL.try_with(|model| model.generate(&payload)) {
+    if let Ok(result) = super::tests::MODEL
+        .try_with(|model| model.generate(&prompt, &payload, payer.as_ref().map(|p| p.owner())))
+    {
         super::tests::hold_generation().await;
         return parse(input, &result?);
     }
