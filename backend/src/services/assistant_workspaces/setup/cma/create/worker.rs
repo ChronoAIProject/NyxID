@@ -179,6 +179,17 @@ pub(super) async fn create(
         Box::pin(ctx.links.submit(key, wire, ticket)).await?
     };
     let (operation, agent) = match receipt(&value, op, status) {
+        Err(error @ Error::Reason(_, "cma_creation_failed" | LIMIT)) if !value["id"].is_null() => {
+            // receipt checked the operation identity and terminal status. This
+            // ID can warn the owner, but can never authorize a permission.
+            if !value["agent_id"].is_null() {
+                set.insert(
+                    "cma.failed_agent",
+                    remote(value["agent_id"].as_str().ok_or(Error::Unavailable)?)?,
+                );
+            }
+            return Err(error);
+        }
         Err(Error::Reason(_, reason))
             if op.is_none()
                 && value["id"].is_null()

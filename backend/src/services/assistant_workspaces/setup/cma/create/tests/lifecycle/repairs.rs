@@ -22,6 +22,10 @@ impl Case {
         let mut body = form();
         body["parent"] = view["choices"][0]["parent"].clone();
         body["review"] = view["choices"][0]["review"].clone();
+        self.confirm_and_wait(body).await
+    }
+
+    async fn confirm_and_wait(&self, body: Value) -> String {
         let (_, v) = Box::pin(confirm(
             &self.state,
             self.p,
@@ -423,3 +427,4 @@ async fn a_rename_after_the_receipt_requires_fresh_permission() {
 
 mod capacity;
 mod readback;
+mod review2;

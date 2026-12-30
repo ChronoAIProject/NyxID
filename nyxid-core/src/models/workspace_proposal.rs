@@ -59,6 +59,8 @@ pub struct CmaSetup {
     pub operation: Option<String>,
     /// A successful receipt is durable before checking its parent or the journal.
     pub agent: Option<String>,
+    /// Display only. A failed operation may still have created this agent.
+    pub failed_agent: Option<String>,
     pub reviewed_facts: Option<String>,
     pub reviewed_connects: Option<bool>,
     pub reviewed_choice: Option<String>,

@@ -477,7 +477,11 @@ async fn describe(state: &AppState, h: &Proposal, payload: &Value) -> Result<Val
     let poll = (!run.complete && c.action.as_deref() != Some("review"))
         .then_some(step.retry.as_ref().map_or(3, |r| r.delay_seconds));
     let end = c.finished.map(|v| v.to_chrono()).unwrap_or_else(Utc::now);
-    let agent = run.steps[1].result.as_ref().or(c.agent.as_ref());
+    let agent = run.steps[1]
+        .result
+        .as_ref()
+        .or(c.agent.as_ref())
+        .or(c.failed_agent.as_ref());
     let slot_reason =
         if run.complete && status != "ready" && payload["form"]["parent"]["kind"] == "new" {
             slot(&state.db, &h.user_id, None, Some(&run.steps[1].key))
