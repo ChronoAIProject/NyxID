@@ -12,7 +12,12 @@ import { useFeature } from "@/hooks/use-feature-flag";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { assistantJson } from "@/lib/assistant/assistant-http";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
+import { CmaTerms } from "./workspace-cma-agent-terms";
+import { useCreation } from "./workspace-cma-creation";
+import { NewCmaAgent } from "./workspace-cma-agent-form";
 import { date, result, actions, connectionNotice, feedback, when, knownLink, ending } from "./workspace-cma-link";
+
+export { CmaTerms };
 
 const path = "/assistant/nyxagent/workspaces/cma-agents";
 const row = result.extend({
@@ -70,22 +75,6 @@ function status(agent: Agent) {
   return t("May start work until {{date}}", { date: when(grant.expires_at) });
 }
 
-export function CmaTerms({ preset, connects }: { preset: Agent["preset"]; connects?: boolean }) {
-  return <>
-    <div className="space-y-1">
-      <p>{preset === "guarded" ? t("Guarded · Starts read-only and asks when an action needs more.")
-        : preset === "autonomous" ? t("Full access · Never asks.") : t("CMA hasn’t reported this agent’s rules.")}</p>
-      <p className="type-secondary text-text-secondary">{t("Change these rules in the agent’s settings in CMA. Auto and Ask every time aren’t available for CMA agents.")}</p>
-    </div>
-    {connects && <p>{t("Confirming also connects CMA to this workspace.")}</p>}
-    <p>{t("Only you can give this agent work.")}</p>
-    <div className="space-y-2 rounded-xl border border-line p-3">
-      <p>{t("Earlier chats with this agent can influence its work. Later chats can see it. Consider using a separate agent.")}</p>
-      <p>{t("People in this workspace can read the agent’s final answers.")}</p>
-    </div>
-  </>;
-}
-
 function Review({ agent, now, action, send, pending, back, connects }: {
   connects: boolean;
   agent: Agent; now: string; action: Action; send: (body: object) => void; pending: boolean; back: () => void;
@@ -116,7 +105,7 @@ function Review({ agent, now, action, send, pending, back, connects }: {
             onCheckedChange={value => setValue("accept", value === true)} />
           <span>{t("Use these rules in this workspace.")}</span>
         </Label>
-      </> : <p>{action === "unlink" ? t("Unlinking stops current work and removes this agent from the workspace.")
+      </> : <p>{action === "unlink" ? t("Unlinking stops current work and removes the link to this workspace. The agent stays in CMA.")
         : t("This stops current work. The agent stays linked until you unlink it.")}</p>}
     <div className="flex flex-wrap justify-end gap-2">
       <Button type="button" variant="secondary" disabled={pending} onClick={back}>{t("Back")}</Button>
@@ -206,16 +195,28 @@ function Inventory({ board, stopped }: Props) {
 
 export function WorkspaceCmaAgents(props: Props) {
   const enabled = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_CMA_AGENTS);
-  const [open, setOpen] = useState(false);
+  const setup = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP);
+  const engine = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
   if (!enabled) return null;
-  return <Dialog open={open} onOpenChange={setOpen}>
+  const { board } = props;
+  return <CmaDialog key={JSON.stringify([accountKey(board), board.workspace])} {...props}
+    create={setup && engine && !props.stopped} />;
+}
+
+function CmaDialog({ create, ...props }: Props & { create: boolean }) {
+  const [open, setOpen] = useState(false);
+  const creation = useCreation(props.board);
+  return <Dialog open={open} onOpenChange={next => {
+    if (next) creation.reopen();
+    setOpen(next);
+  }}>
     <DialogTrigger asChild><Button className="mb-3" variant="secondary" size="sm">{t("CMA agent")}</Button></DialogTrigger>
     <DialogContent>
       <DialogHeader>
         <DialogTitle>{t("CMA agent")}</DialogTitle>
         <DialogDescription className="[overflow-wrap:anywhere]"><bdi>{props.name}</bdi></DialogDescription>
       </DialogHeader>
-      {open && <Inventory {...props} />}
+      {open && (create ? <NewCmaAgent {...creation}><Inventory {...props} /></NewCmaAgent> : <Inventory {...props} />)}
     </DialogContent>
   </Dialog>;
 }

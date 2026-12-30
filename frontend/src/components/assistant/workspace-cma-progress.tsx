@@ -1,0 +1,141 @@
+import { useEffect, type ReactNode } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Button } from "@/components/ui/button";
+import { accountKey, type Board } from "@/hooks/use-assistant-workspaces";
+import { translateUi as t } from "@/i18n/use-ui-translation";
+import { ApiError } from "@/lib/api-error";
+import { CreationTerms, StepTitle } from "./workspace-cma-agent-terms";
+import { creationKey, notice, options, progress, reason, request, review, statusLabel, useRetryAfter, type Progress, type Review } from "./workspace-cma-creation";
+import { when } from "./workspace-cma-link";
+
+function observed(row: Progress) {
+  switch (row.step) {
+    case "workspace": return t("Checking the CMA connection.");
+    case "cma_permission": return t("Checking workspace permission.");
+    case "cma_registration": return t("Waiting for the agent to appear in this workspace.");
+    case "cma_agent": return t("Creating your agent in CMA.");
+  }
+}
+
+function phaseLabel(phase: Progress["phase"]) {
+  switch (phase) {
+    case "sandbox_creation": return t("Creating the Sandbox.");
+    case "sandbox_startup": return t("Starting the Sandbox.");
+    case "sandbox_ready": return t("The Sandbox is ready.");
+    case "workspace_creation": return t("Preparing a place in the Sandbox.");
+    case "agent_creation": return t("Creating the agent.");
+    case "agent_startup": return t("Starting the agent.");
+    case "desktop_preparation": return t("Preparing the desktop.");
+  }
+}
+
+function Permission({ board, row, busy, confirm }: {
+  board: Board; row: Progress; busy: boolean; confirm: (details: Review) => void;
+}) {
+  const details = useQuery({
+    ...options, queryKey: [...creationKey(board), row.job, "review", row.revision],
+    queryFn: ({ signal }) => request(board, "/" + row.job + "/review", review, { signal }),
+  });
+  const limited = useRetryAfter(details.error);
+  const current = details.data;
+  if (details.error) return <div role="alert">
+    <p>{notice(details.error)}</p>
+    <Button disabled={limited} onClick={() => void details.refetch()}>{t("Refresh")}</Button>
+  </div>;
+  if (!current || details.isFetching) return <p role="status">{t("Loading…")}</p>;
+  return <>
+    <p>{row.reason === "permission_expired" ? t("Your confirmation expired after 30 minutes. Review the agent to give access.")
+      : t("Review the current details before giving access.")}</p>
+    <p className="type-body-strong"><bdi>{current.name}</bdi> · <bdi>{current.workspace_name}</bdi></p>
+    {!current.agent_id && <p>{t("Confirm to finish creating the agent. You’ll review access again when it’s ready.")}</p>}
+    <CreationTerms connects={current.connects} days={current.duration_days} until={current.active_until} preset={current.preset} />
+    {current.can_confirm ? <Button variant="primary" disabled={busy} onClick={() => confirm(current)}>
+      {current.active_until ? t("Use existing permission") : t("Confirm")}
+    </Button> : <div role="alert">
+      <p>{t("The agent or its permission changed. Refresh and check again.")}</p>
+      <Button disabled={limited} onClick={() => void details.refetch()}>{t("Refresh")}</Button>
+    </div>}
+  </>;
+}
+
+export function CreationProgress({ board, view, back, existing }: {
+  board: Board; view: string | Progress; back: (again: boolean) => void; existing: ReactNode;
+}) {
+  const client = useQueryClient();
+  const job = typeof view === "string" ? view : view.job;
+  const path = "/" + job;
+  const key = [...creationKey(board), job];
+  const schema = progress.refine(data => data.job === job);
+  const action = useMutation({
+    retry: false, gcTime: 0,
+    onMutate: () => client.cancelQueries({ queryKey: key, exact: true }),
+    mutationFn: (data: Review | null) => request(board, path + (data ? "/review" : "/cancel"), schema, {
+      method: "POST", body: data ? { review: data.review, ...(!data.active_until && { duration_days: data.duration_days }) } : {},
+    }),
+    onSuccess: data => { client.setQueryData(key, data); },
+    onError: () => client.invalidateQueries({ queryKey: key }),
+  });
+  const query = useQuery({
+    ...options, queryKey: key, staleTime: Infinity, enabled: !action.isPending,
+    initialData: typeof view === "string" ? undefined : view,
+    refetchOnMount: typeof view === "string" ? "always" : false,
+    queryFn: ({ signal }) => request(board, path, schema, { signal }),
+    refetchIntervalInBackground: true,
+    refetchInterval: ({ state }) => {
+      const delay = state.data?.poll_after_seconds;
+      if (delay == null) return false;
+      return Math.max(delay, state.error instanceof ApiError ? state.error.retryAfter ?? 0 : 0) * 1000;
+    },
+  });
+  const row = query.data;
+  const done = row && row.status !== "running" && row.status !== "waiting";
+  const again = row?.status === "failed" || row?.status === "cancelled";
+  const checkFirst = again && (row.agent_id || row.reason === "creation_cancellation_unavailable");
+  const { user, revision, workspace } = board;
+  useEffect(() => {
+    if (!done) return;
+    for (const list of ["agents", "connections", "cma-agents"])
+      void client.invalidateQueries({ queryKey: [...accountKey({ user, revision }), workspace, list] });
+  }, [client, done, user, revision, workspace]);
+  const refusedCancel = action.error instanceof ApiError && action.error.status === 409 && action.variables === null;
+  const error = query.error ?? action.error;
+  const limited = useRetryAfter(error);
+  const busy = query.isFetching || action.isPending || limited;
+  return <section className="space-y-3 type-body [overflow-wrap:anywhere]">
+    {row ? <>
+      <StepTitle key={[row.status, row.action, row.step].join()}>
+        {row.action === "review" ? t("Review permission") : row.action === "sign_in" ? t("Sign in to CMA") : statusLabel(row.status)}
+      </StepTitle>
+      <p className="type-body-strong"><bdi>{row.name}</bdi></p>
+      <div role="status" className="space-y-1">
+        {!done && <p>{observed(row)} {phaseLabel(row.phase)}</p>}
+        <p className="tabular-nums">{t("Time elapsed · {{seconds}} s", { seconds: row.elapsed_seconds })}</p>
+        {row.status === "ready" && <p className="text-done">{t("Your agent is ready to take work.")}</p>}
+        {row.status === "cancelled" && <p>{row.reason === "creation_cancellation_unavailable"
+          ? t("Linking stopped. Creation may still finish in CMA.") : t("Cancelled")}</p>}
+        {row.expires_at && row.permission === "granted" && <p>{t("Permission ends {{date}}.", { date: when(row.expires_at) })}</p>}
+      </div>
+      {row.status === "failed" && <p role="alert">{reason(row.reason) ?? t("Check CMA before trying again.")}</p>}
+      {(row.action === "sign_in" || (row.reason === "sandbox_credential_setup_required" && row.login_url)) && <div className="space-y-2">
+        {!done && <p>{t("CMA continues automatically after you sign in.")}</p>}
+        {row.login_url ? <Button asChild variant="primary">
+          <a href={row.login_url} target="_blank" rel="noreferrer">{t("Sign in to CMA")}</a>
+        </Button> : <div role="alert">
+          <p>{t("Couldn’t confirm the status with CMA. Refresh before trying again.")}</p>
+          <Button disabled={busy} onClick={() => void query.refetch()}>{t("Refresh")}</Button>
+        </div>}
+      </div>}
+      {row.action === "review" && <Permission board={board} row={row} busy={busy} confirm={action.mutate} />}
+    </> : !error && <p role="status">{t("Loading…")}</p>}
+    {error && <div role="alert">
+      <p>{notice(error)}</p>
+      <Button disabled={busy} onClick={() => { action.reset(); void query.refetch(); }}>{t("Refresh")}</Button>
+    </div>}
+    {checkFirst && <p className="text-ask">{t("An agent may already exist in CMA. Check “Use one I already have” before creating another.")}</p>}
+    <div className="flex flex-wrap justify-end gap-2">
+      {row?.can_cancel && <Button disabled={action.isPending || limited} variant="secondary" onClick={() => action.mutate(null)}>{t("Cancel")}</Button>}
+      <Button disabled={action.isPending} onClick={() => back(again)}>{again ? t("Create again") : t("Back")}</Button>
+    </div>
+    {(checkFirst || refusedCancel) && existing}
+  </section>;
+}

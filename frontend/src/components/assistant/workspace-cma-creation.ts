@@ -1,0 +1,201 @@
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
+import { useEffect, useRef, useState } from "react";
+import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { z } from "zod";
+import { useAppForm } from "@/components/ui/form";
+import { accountKey, guard, type Board } from "@/hooks/use-assistant-workspaces";
+import { translateUi as t } from "@/i18n/use-ui-translation";
+import { ApiError } from "@/lib/api-error";
+import { assistantJson, type AssistantHttpRequest } from "@/lib/assistant/assistant-http";
+import { safeCmaUrl } from "@/lib/assistant/cma-url";
+import { connectionNotice, date, feedback } from "./workspace-cma-link";
+
+const base = "/assistant/nyxagent/workspaces/cma-creations";
+const id = z.string().min(1).max(256);
+const label = z.string().max(256);
+const count = z.number().int().nonnegative();
+const cursor = z.string().max(2048).nullable();
+const destination = z.strictObject({
+  workspace: id, workspace_name: label, payer: z.literal("self"), connects: z.boolean(),
+});
+const choice = z.strictObject({
+  label, blocked_by: z.array(id), review: id.nullable(),
+  parent: z.strictObject({ kind: z.literal("new") }),
+});
+export const catalog = destination.extend({
+  choices: z.tuple([choice]), slot: z.strictObject({ used: count, limit: count }),
+  quota: z.strictObject({ used: count, limit: count, free: count }).nullable(),
+  manage_url: z.string().refine(url => !!safeCmaUrl(url)),
+  sandboxes: z.array(z.strictObject({
+    id, name: label.nullable(), status: z.enum(["paused", "suspended", "active", "running", "ready"]),
+  })), next_cursor: cursor,
+});
+export const places = destination.extend({
+  choices: z.array(choice.extend({
+    parent: z.strictObject({ kind: z.literal("workspace"), sandbox_id: id, workspace_id: id }),
+  })),
+});
+const preset = z.enum(["guarded", "autonomous"]);
+const duration = z.literal([1, 7, 14, 30]);
+export const submission = destination.omit({ workspace_name: true }).extend({
+  parent: z.union([choice.shape.parent, places.shape.choices.element.shape.parent]), review: id,
+  name: z.string().trim().min(1).max(120), system_prompt: z.string().max(8192).refine(text => !!text.trim()),
+  preset, duration_days: duration,
+});
+export const review = destination.extend({
+  access: z.literal("owner"), agent_id: id.nullable(), name: label, preset, duration_days: duration,
+  active_until: date.nullable(), can_confirm: z.boolean(), review: id,
+});
+const job = z.strictObject({
+  job: id.regex(/^[\w-]+$/), name: label, started_at: date,
+  status: z.enum(["running", "waiting", "failed", "cancelled", "ready"]),
+});
+export const history = z.strictObject({ jobs: z.array(job).max(20), next_cursor: cursor });
+export const progress = job.extend({
+  workspace: id, revision: count, elapsed_seconds: count, poll_after_seconds: count.nullable(),
+  step: z.enum(["workspace", "cma_agent", "cma_permission", "cma_registration"]),
+  phase: z.enum(["sandbox_creation", "sandbox_startup", "sandbox_ready", "workspace_creation",
+    "agent_creation", "agent_startup", "desktop_preparation"]).nullable(),
+  can_cancel: z.boolean(), action: z.enum(["sign_in", "review"]).nullable(), reason: label.nullable(),
+  login_url: z.string().refine(url => safeCmaUrl(url)?.endsWith("/auth/login")).nullable(),
+  agent_id: id.nullable(), registration_id: id.nullable(),
+  permission: z.enum(["none", "unknown", "granted"]), expires_at: date.nullable(),
+});
+export type Progress = z.infer<typeof progress>;
+export type Review = z.infer<typeof review>;
+
+export const options = { gcTime: 0, retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
+export const creationKey = (board: Board) => [...accountKey(board), board.workspace, "cma-creations"];
+
+export async function request<T>(board: Board, path: string, schema: z.ZodType<T>, init: AssistantHttpRequest) {
+  const authorityGuard = guard(board);
+  const raw = await assistantJson(base + path, { ...init, authorityGuard, reportErrors: false });
+  authorityGuard();
+  const data = schema.parse(raw);
+  if (data && typeof data === "object" && "workspace" in data && data.workspace !== board.workspace)
+    throw new Error("412");
+  return data;
+}
+
+export function usePages<T extends { next_cursor: string | null }>(board: Board, path: string, schema: z.ZodType<T>) {
+  return useInfiniteQuery({
+    ...options, queryKey: [...creationKey(board), path], initialPageParam: undefined as string | undefined,
+    queryFn: ({ signal, pageParam }) => {
+      const params = new URLSearchParams({ workspace: board.workspace });
+      if (pageParam) params.set("cursor", pageParam);
+      return request(board, path + "?" + params, schema, { signal });
+    },
+    getNextPageParam: (page, _all, _current, previous) =>
+      page.next_cursor && !previous.includes(page.next_cursor) ? page.next_cursor : undefined,
+  });
+}
+
+export function reason(code: string | null) {
+  switch (code) {
+    case "cma_sandbox_account_slot_occupied": return t("Your NyxID Sandbox place is taken. Choose an existing Sandbox.");
+    case "sandbox_limit_reached": return t("You’ve reached your CMA Sandbox limit.");
+    case "cma_quota_unavailable": return t("We couldn’t check your CMA Sandbox limit.");
+    case "cma_parent_unavailable": return t("This place is unavailable. Choose another place.");
+    case "sandbox_credential_setup_required": return t("Sign in to CMA once, then create the agent again.");
+    case "cma_refused": return t("CMA declined the request. Check your account in CMA.");
+    case "cma_creation_failed": return t("Creation failed. Check CMA before trying again.");
+    case "cma_permission_unknown": return t("We couldn’t verify permission. Check the agent’s link before trying again.");
+    case "cma_registration_failed": return t("The agent didn’t appear here. Check its link before trying again.");
+    case "expired": return t("The request expired. Check CMA before trying again.");
+    case "invalid": return t("Check the name and instructions and try again.");
+    case "cma_creation_idempotency_conflict": return t("This request already started. Check its progress below.");
+    default: return connectionNotice(code ?? "");
+  }
+}
+
+export function notice(error: unknown) {
+  return (error instanceof ApiError && reason(error.errorResponse.error)) || feedback(error);
+}
+
+export function statusLabel(status: Progress["status"]) {
+  switch (status) {
+    case "running": return t("Creating agent");
+    case "waiting": return t("Waiting");
+    case "ready": return t("Ready");
+    case "failed": return t("Failed");
+    case "cancelled": return t("Cancelled");
+  }
+}
+
+export function durationLabel(days: number) {
+  switch (days) {
+    case 1: return t("1 day");
+    case 7: return t("7 days");
+    case 14: return t("14 days");
+    case 30: return t("30 days");
+  }
+}
+
+// Only the server can advance a job. This timeout just releases the Retry-After lock on manual actions.
+export function useRetryAfter(error: unknown) {
+  const [released, release] = useState<unknown>();
+  useEffect(() => {
+    if (!(error instanceof ApiError && error.retryAfter)) return;
+    const timer = setTimeout(() => release(error), error.retryAfter * 1000);
+    return () => clearTimeout(timer);
+  }, [error]);
+  return error instanceof ApiError && !!error.retryAfter && released !== error;
+}
+
+export type Target = "new" | { sandbox: string; place?: string } | undefined;
+
+// A lost reply can outlive the component. Keep only a UUID under a digest of
+// the account and exact request, never the name, prompt or review in storage.
+function pendingKey(digest: string, fresh: boolean) {
+  try {
+    const saved = z.string().uuid().safeParse(sessionStorage.getItem(digest));
+    if (!fresh && saved.success) return saved.data;
+  } catch { /* Storage is optional. */ }
+  const key = crypto.randomUUID();
+  try { sessionStorage.setItem(digest, key); } catch { /* The dialog keeps the UUID in memory. */ }
+  return key;
+}
+
+// The dialog owns the draft and receipt. Closing unmounts its reads, never the submission.
+export function useCreation(board: Board) {
+  const client = useQueryClient();
+  const form = useAppForm({ defaultValues: { name: "", system_prompt: "", preset: "", days: "7" } });
+  const [target, select] = useState<Target>();
+  const [view, show] = useState<Progress | string | null>();
+  const fresh = useRef(false);
+  const last = useRef<{ digest: string; key: string } | null>(null);
+  const submit = useMutation({
+    retry: false, gcTime: 0,
+    mutationFn: (body: z.infer<typeof submission>) => {
+      const bytes = new TextEncoder().encode(JSON.stringify([board.user, body]));
+      const digest = "nyxid:cma-create:" + bytesToHex(sha256(bytes));
+      if (last.current?.digest !== digest) last.current = { digest, key: pendingKey(digest, fresh.current) };
+      fresh.current = false;
+      return request(board, "", progress, {
+        method: "POST", headers: { "Idempotency-Key": last.current.key }, body,
+      });
+    },
+    onSuccess: data => {
+      if (last.current) {
+        try { sessionStorage.removeItem(last.current.digest); } catch { /* Storage is optional. */ }
+      }
+      show(data);
+    },
+    onError: error => {
+      const changed = error instanceof ApiError && ["changed", "cma_parent_unavailable", "cma_quota_unavailable",
+        "sandbox_limit_reached", "cma_sandbox_account_slot_occupied"].includes(error.errorResponse.error);
+      void client.invalidateQueries({ queryKey: changed ? creationKey(board) : [...creationKey(board), "/jobs"] });
+    },
+  });
+  const back = (again: boolean) => {
+    if (again) {
+      fresh.current = true;
+      last.current = null;
+    }
+    submit.reset();
+    show(null);
+  };
+  const reopen = () => show(previous => previous && typeof previous !== "string" ? previous.job : previous);
+  return { board, form, target, select, submit, view, show, back, reopen, limited: useRetryAfter(submit.error) };
+}

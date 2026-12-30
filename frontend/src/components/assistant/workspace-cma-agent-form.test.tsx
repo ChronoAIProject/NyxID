@@ -1,0 +1,452 @@
+import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { z } from "zod";
+import { appI18n } from "@/i18n";
+import { getAssistantIdentityRevision, transitionAssistantIdentity } from "@/lib/assistant/identity";
+import { useAuthStore } from "@/stores/auth-store";
+import { WorkspaceCmaAgents } from "./workspace-cma-agents";
+import type { catalog, places, Progress, Review } from "./workspace-cma-creation";
+
+const base = "/assistant/nyxagent/workspaces/cma-creations";
+const workspace = "wsp_00000000000000000000000000";
+const destination = { workspace, workspace_name: "Studio", payer: "self", connects: true } as const;
+const started_at = "2030-01-01T10:00:00Z";
+const expiry = "2030-01-08T10:00:00Z";
+const running: Progress = {
+  workspace, name: "Writer", job: "job", revision: 1, started_at, elapsed_seconds: 18,
+  status: "running", step: "cma_agent", phase: "sandbox_startup", can_cancel: true, poll_after_seconds: 2,
+  permission: "none", login_url: null, action: null, reason: null, agent_id: null, registration_id: null, expires_at: null,
+};
+const ready: Progress = { ...running, status: "ready", step: "cma_registration", phase: null, elapsed_seconds: 30,
+  permission: "granted", agent_id: "agent", registration_id: "registration", expires_at: expiry, poll_after_seconds: null, can_cancel: false };
+const waiting: Progress = { ...running, status: "waiting", action: "review", agent_id: "agent", step: "cma_permission",
+  phase: null, poll_after_seconds: null, reason: "permission_expired" };
+const place = (name: string) => ({
+  parent: { kind: "workspace" as const, sandbox_id: "box", workspace_id: name },
+  label: name, blocked_by: [] as string[], review: "use-" + name,
+});
+const client = new QueryClient();
+let catalogData: z.infer<typeof catalog>;
+let choices: z.infer<typeof places>["choices"];
+let details: Review;
+let current: Progress;
+let jobs: Progress[];
+let reads: string[];
+let writes: { path: string; body: unknown; key: string | null }[];
+let post: () => Response;
+const button = (name: string) => screen.getByRole("button", { name });
+const create = () => button("Create and link agent");
+const radio = (name: RegExp) => screen.getByRole("radio", { name });
+
+function show() {
+  render(<QueryClientProvider client={client}>
+    <WorkspaceCmaAgents board={{ user: "owner", revision: getAssistantIdentityRevision(), workspace }} name="Studio" stopped={false} />
+  </QueryClientProvider>);
+  fireEvent.click(button("CMA agent"));
+}
+
+async function fill(rules = true) {
+  show();
+  await screen.findByText("Where should it work?");
+  await screen.findByText("In an existing Sandbox");
+  fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Writer" } });
+  fireEvent.change(screen.getByLabelText("What should it do?"), { target: { value: "Review changes." } });
+  if (rules) fireEvent.click(radio(/Guarded/));
+}
+
+beforeEach(() => {
+  transitionAssistantIdentity("owner");
+  useAuthStore.setState({ user: { id: "owner", capabilities: { enabled_features: [
+    "assistant:workspaces", "assistant:workspace-cma-agents", "assistant:workspace-setup", "assistant:nyxagent-engine",
+  ] } } as never });
+  catalogData = { ...destination, slot: { used: 0, limit: 1 }, quota: { used: 5, limit: 8, free: 3 },
+    choices: [{ parent: { kind: "new" }, label: "New Sandbox", blocked_by: [], review: "fresh" }],
+    manage_url: "https://cma.example/", sandboxes: [{ id: "box", name: "Build", status: "paused" }], next_cursor: null };
+  choices = [place("Tools")];
+  current = running;
+  details = { ...destination, agent_id: "agent", name: "Edited", preset: "autonomous", duration_days: 14,
+    access: "owner", connects: false, active_until: null, can_confirm: true, review: "current" };
+  jobs = [];
+  reads = [];
+  writes = [];
+  post = () => Response.json(current, { status: 202 });
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    if (init.method === "POST") {
+      writes.push({ path: endpoint, body: JSON.parse(String(init.body)), key: new Headers(init.headers).get("Idempotency-Key") });
+      return post();
+    }
+    reads.push(endpoint);
+    if (endpoint === base.replace("creations", "agents") + "?workspace=" + workspace)
+      return Response.json({ items: [], now: started_at, next_cursor: null });
+    switch (endpoint.slice(base.length)) {
+      case "?workspace=" + workspace: return Response.json(catalogData);
+      case "/places?workspace=" + workspace + "&sandbox=box": return Response.json({ ...destination, choices });
+      case "/jobs?workspace=" + workspace: return Response.json({
+        jobs: jobs.map(({ job, name, status, started_at }) => ({ job, name, status, started_at })), next_cursor: null,
+      });
+      case "/job": return Response.json(current);
+      case "/job/review": return Response.json(details);
+      default: throw new Error("Unexpected request");
+    }
+  };
+});
+
+afterEach(async () => {
+  cleanup();
+  client.clear();
+  vi.useRealTimers();
+  focusManager.setFocused(undefined);
+  sessionStorage.clear();
+  globalThis.__nyxidAssistantHttpMock = undefined;
+  useAuthStore.setState({ user: null });
+  await appI18n.changeLanguage("en");
+});
+
+it("requires an explicit rules choice and submits exactly the reviewed new Sandbox", async () => {
+  await fill(false);
+  expect(screen.getByRole("heading", { name: "New CMA agent" })).toHaveFocus();
+  expect(screen.getByText("Use one I already have")).toBeVisible();
+  expect(screen.getByText("No CMA agents found.")).toBeVisible();
+  expect(screen.getByText("You use 5 of 8 CMA Sandboxes. Paused ones count too.")).toBeVisible();
+  expect(screen.getByText("Your NyxID Sandbox place is free.")).toBeVisible();
+  expect(screen.getByText(/Your CMA account pays.*7 days/)).toBeVisible();
+  expect(screen.getByText(/Only you can give/)).toBeVisible();
+  expect(screen.getByText(/Confirming also connects/)).toBeVisible();
+  expect(screen.getByText(/Earlier chats/)).toBeVisible();
+  expect(screen.getByText(/final answers/)).toBeVisible();
+  fireEvent.click(radio(/New Sandbox/));
+  expect(radio(/Guarded/)).not.toBeChecked();
+  expect(radio(/Full access/)).not.toBeChecked();
+  expect(create()).toBeDisabled();
+  fireEvent.submit(create().closest("form")!);
+  await act(async () => {});
+  expect(writes).toHaveLength(0);
+  fireEvent.click(radio(/Full access/));
+  const days = screen.getByRole("combobox");
+  expect([...days.querySelectorAll("option")].map(o => o.value)).toEqual(["1", "7", "14", "30"]);
+  fireEvent.change(days, { target: { value: "14" } });
+  fireEvent.click(create());
+  expect(await screen.findByText(/Starting the Sandbox/)).toBeVisible();
+  expect(writes).toEqual([{ path: base, key: expect.stringMatching(/^[\da-f-]{36}$/), body: {
+    workspace, name: "Writer", system_prompt: "Review changes.", preset: "autonomous", duration_days: 14,
+    connects: true, payer: "self", parent: { kind: "new" }, review: "fresh",
+  } }]);
+  expect(reads.some(p => p.includes("/places"))).toBe(false);
+});
+
+it.each([
+  ["cma_sandbox_account_slot_occupied", "Your NyxID Sandbox place is taken."],
+  ["sandbox_limit_reached", "You’ve reached your CMA Sandbox limit."],
+  ["cma_quota_unavailable", "We couldn’t check your CMA Sandbox limit."],
+])("explains %s and opens a paused Sandbox with one place on demand", async (code, message) => {
+  catalogData.choices[0].blocked_by = [code];
+  catalogData.choices[0].review = null;
+  if (code === "cma_sandbox_account_slot_occupied") catalogData.slot.used = 1;
+  if (code === "sandbox_limit_reached") catalogData.quota = { used: 8, free: 0, limit: 8 };
+  if (code === "cma_quota_unavailable") catalogData.quota = null;
+  await fill();
+  expect(screen.getByText(message, { exact: false })).toBeVisible();
+  expect(screen.getByRole("link", { name: "Manage Sandboxes in CMA" })).toHaveAttribute("href", catalogData.manage_url);
+  expect(screen.queryByText("New Sandbox")).toBeNull();
+  expect(create()).toBeDisabled();
+  expect(reads.some(p => p.includes("/places"))).toBe(false);
+  fireEvent.click(radio(/Build.*Paused/));
+  await waitFor(() => expect(create()).toBeEnabled());
+  expect(screen.queryByText("Tools")).toBeNull();
+  fireEvent.click(create());
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]?.body).toEqual({ workspace, parent: place("Tools").parent, review: "use-Tools",
+    name: "Writer", system_prompt: "Review changes.", preset: "guarded", duration_days: 7, payer: "self", connects: true });
+});
+
+it("requires a named place when there are several and never changes it after a stale review", async () => {
+  choices = [place("Tools"), { ...place("Busy"), blocked_by: ["cma_parent_unavailable"], review: null }];
+  await fill();
+  fireEvent.click(radio(/Build/));
+  await screen.findByText("Tools");
+  expect(create()).toBeDisabled();
+  expect(radio(/Busy/)).toBeDisabled();
+  fireEvent.click(radio(/Tools/));
+  post = () => {
+    choices = [place("Other")];
+    return Response.json({ error: "changed" }, { status: 412 });
+  };
+  fireEvent.click(create());
+  await screen.findByText("Other");
+  expect(radio(/Other/)).not.toBeChecked();
+  expect(create()).toBeDisabled();
+  fireEvent.click(radio(/Other/));
+  expect(create()).toBeEnabled();
+});
+
+it("keeps the key across a lost reply and retry but changes it for an edited request", async () => {
+  await fill();
+  fireEvent.click(radio(/New Sandbox/));
+  post = () => { throw new Error("private failure"); };
+  for (let i = 0; i < 2; i++) {
+    fireEvent.click(create());
+    await screen.findByRole("alert");
+    await waitFor(() => expect(create()).toBeEnabled());
+    expect(screen.queryByText(/private failure/)).toBeNull();
+  }
+  expect(reads.filter(p => p.includes("/jobs"))).toHaveLength(3);
+  expect(writes[0]).toEqual(writes[1]);
+  post = () => Response.json(ready);
+  fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Editor" } });
+  fireEvent.click(create());
+  await screen.findByText("Your agent is ready to take work.");
+  expect(writes[2]?.key).not.toBe(writes[0]?.key);
+});
+
+it("polls at the observed delay, pauses on Escape and resumes through sign-in to ready", async () => {
+  const user = userEvent.setup();
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const tick = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+  const polls = () => reads.filter(p => p === base + "/job").length;
+  const open = vi.spyOn(window, "open").mockReturnValue(null);
+  await fill();
+  fireEvent.click(radio(/New Sandbox/));
+  fireEvent.click(create());
+  expect(await screen.findByText(/Time elapsed · 18 s/)).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Creating agent" })).toHaveFocus();
+  expect(screen.queryByRole("progressbar")).toBeNull();
+  await tick(1999);
+  expect(polls()).toBe(0);
+  current = { ...running, status: "waiting", action: "sign_in", reason: "sandbox_credential_setup_required",
+    login_url: "https://cma.example/auth/login", poll_after_seconds: 6, elapsed_seconds: 23 };
+  await tick(1);
+  const link = await screen.findByRole("link", { name: "Sign in to CMA" });
+  expect(link).toHaveAttribute("href", current.login_url);
+  expect(link).toHaveAttribute("target", "_blank");
+  expect(open).not.toHaveBeenCalled();
+  open.mockRestore();
+  expect(screen.getByRole("heading", { name: "Sign in to CMA" })).toHaveFocus();
+  expect(polls()).toBe(1);
+  focusManager.setFocused(false);
+  await tick(5999);
+  expect(polls()).toBe(1);
+  await tick(1);
+  expect(polls()).toBe(2);
+  focusManager.setFocused(true);
+  await user.keyboard("{Escape}");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await tick(60000);
+  expect(polls()).toBe(2);
+  fireEvent.click(button("CMA agent"));
+  await screen.findByRole("link", { name: "Sign in to CMA" });
+  expect(polls()).toBe(3);
+  current = ready;
+  await tick(6000);
+  await screen.findByText("Your agent is ready to take work.");
+  expect(screen.getByRole("heading", { name: "Ready" })).toHaveFocus();
+  expect(screen.getByText(/Permission ends/)).toBeVisible();
+  expect(screen.queryByText("Cancel")).toBeNull();
+  await tick(60000);
+  expect(polls()).toBe(4);
+  expect(writes).toHaveLength(1);
+});
+
+it.each([null, expiry])("recovers from history and confirms only signed review fields, active until %s", async until => {
+  current = waiting;
+  jobs = [current];
+  details.active_until = until;
+  post = () => Response.json(ready);
+  show();
+  await screen.findByText(/Your confirmation expired after 30 minutes/);
+  expect(screen.getByText("Edited")).toBeVisible();
+  expect(screen.getByText(/Full access/)).toBeVisible();
+  expect(screen.getByText(/CMA is already connected/)).toBeVisible();
+  expect(screen.getByText(until ? /Permission ends.*2030/ : /Permission ends 14 days/)).toBeVisible();
+  expect(writes).toHaveLength(0);
+  fireEvent.click(button(until ? "Use existing permission" : "Confirm"));
+  await screen.findByText("Your agent is ready to take work.");
+  expect(writes).toEqual([{ path: base + "/job/review", key: null, body: {
+    review: "current", ...(!until && { duration_days: 14 }),
+  } }]);
+});
+
+it("refreshes changed consent and withholds confirmation when the latest review forbids it", async () => {
+  current = { ...waiting, agent_id: null, reason: "permission_review_required" };
+  details.agent_id = null;
+  jobs = [current];
+  show();
+  await screen.findByText(/Confirm to finish creating/);
+  post = () => {
+    details = { ...details, name: "Changed", can_confirm: false, review: "different" };
+    return Response.json({ error: "changed" }, { status: 412 });
+  };
+  fireEvent.click(button("Confirm"));
+  expect(await screen.findByText("Changed")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Confirm" })).toBeNull();
+  expect(writes).toHaveLength(1);
+});
+
+it("cancels only while allowed and reports that creation may still finish", async () => {
+  jobs = [current];
+  show();
+  post = () => {
+    current = { ...running, status: "cancelled", reason: "creation_cancellation_unavailable",
+      can_cancel: false, poll_after_seconds: null };
+    return Response.json(current);
+  };
+  fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+  await screen.findByText("Linking stopped. Creation may still finish in CMA.");
+  expect(screen.getByRole("heading", { name: "Cancelled" })).toHaveFocus();
+  expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  expect(writes).toEqual([{ path: base + "/job/cancel", body: {}, key: null }]);
+});
+
+it.each([
+  ["sandbox_credential_setup_required", "Sign in to CMA once, then create the agent again."],
+  ["cma_permission_unknown", "We couldn’t verify permission. Check the agent’s link before trying again."],
+  ["untrusted_reason", "Check CMA before trying again."],
+])("keeps the draft after %s without printing the server reason", async (code, message) => {
+  current = { ...running, status: "failed", reason: code, can_cancel: false, poll_after_seconds: null };
+  await fill();
+  fireEvent.click(radio(/Build/));
+  await waitFor(() => expect(create()).toBeEnabled());
+  fireEvent.click(create());
+  expect(await screen.findByRole("alert")).toHaveTextContent(message);
+  expect(screen.getByRole("heading", { name: "Failed" })).toHaveFocus();
+  expect(screen.queryByText(code)).toBeNull();
+  fireEvent.click(button("Create again"));
+  await screen.findByText("In an existing Sandbox");
+  expect(screen.getByLabelText("Name")).toHaveValue("Writer");
+  expect(screen.getByLabelText("What should it do?")).toHaveValue("Review changes.");
+  expect(radio(/Guarded/)).toBeChecked();
+  expect(radio(/Build/)).toBeChecked();
+  expect(screen.getByRole("combobox")).toHaveValue("7");
+});
+
+it("rejects a foreign workspace and unsafe login destination", async () => {
+  jobs = [running];
+  current = { ...running, action: "sign_in", status: "waiting", login_url: "javascript:alert(1)" };
+  show();
+  await screen.findByRole("alert");
+  expect(screen.queryByRole("link")).toBeNull();
+  current = { ...ready, workspace: "different" };
+  fireEvent.click(button("Refresh"));
+  await waitFor(() => expect(reads.filter(p => p === base + "/job")).toHaveLength(2));
+  expect(screen.queryByText("Your agent is ready to take work.")).toBeNull();
+});
+
+it.each([
+  ["zh-CN", "CMA 智能体", "新 CMA 智能体", "使用已有的智能体", "新沙盒"],
+  ["zh-TW", "CMA 代理程式", "新 CMA 代理程式", "使用現有的代理程式", "新沙箱"],
+])("keeps the form before the existing link path in %s", async (lang, trigger, title, existing, box) => {
+  await appI18n.changeLanguage(lang);
+  render(<QueryClientProvider client={client}>
+    <WorkspaceCmaAgents board={{ user: "owner", revision: getAssistantIdentityRevision(), workspace }} name="Studio" stopped={false} />
+  </QueryClientProvider>);
+  fireEvent.click(button(trigger));
+  await screen.findByText(box);
+  const headings = screen.getAllByRole("heading").map(h => h.textContent);
+  expect(headings).toEqual([trigger, title, existing]);
+});
+
+it("reuses the exact request after a server error and page reload without storing the prompt", async () => {
+  await fill();
+  fireEvent.click(radio(/New Sandbox/));
+  post = () => Response.json({ error: "unavailable" }, { status: 503 });
+  fireEvent.click(create());
+  await screen.findByRole("alert");
+  expect(JSON.stringify(sessionStorage)).not.toContain("Review changes.");
+  cleanup();
+  client.clear();
+  await fill();
+  fireEvent.click(radio(/New Sandbox/));
+  post = () => Response.json(ready, { status: 200 });
+  fireEvent.click(create());
+  await screen.findByText("Your agent is ready to take work.");
+  expect(writes).toHaveLength(2);
+  expect(writes[0]).toEqual(writes[1]);
+});
+
+it.each(["failed", "cancelled"] as const)("reloads choices before a fresh confirmed submission after %s", async status => {
+  current = { ...running, status, can_cancel: false, poll_after_seconds: null,
+    agent_id: status === "failed" ? "agent" : null,
+    reason: status === "failed" ? "cma_registration_failed" : "creation_cancellation_unavailable" };
+  await fill();
+  fireEvent.click(radio(/New Sandbox/));
+  fireEvent.click(create());
+  const again = await screen.findByRole("button", { name: "Create again" });
+  expect(screen.getByText(/An agent may already exist in CMA/)).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Use one I already have" })).toBeVisible();
+  if (status === "cancelled") catalogData.choices[0].review = "updated";
+  fireEvent.click(again);
+  await screen.findByText("New Sandbox");
+  expect(reads.filter(p => p === base + "?workspace=" + workspace)).toHaveLength(2);
+  expect(writes).toHaveLength(1);
+  expect(radio(/New Sandbox/)).toBeChecked();
+  expect(screen.getByLabelText("Name")).toHaveValue("Writer");
+  current = ready;
+  await waitFor(() => expect(create()).toBeEnabled());
+  fireEvent.click(create());
+  await screen.findByText("Your agent is ready to take work.");
+  expect(writes[1]?.key).not.toBe(writes[0]?.key);
+  if (status === "cancelled") expect(writes[1]?.body).toMatchObject({ review: "updated" });
+  else expect(writes[1]?.body).toEqual(writes[0]?.body);
+});
+
+it("shows a supplied sign-in link on credential failure without promising automatic continuation", async () => {
+  current = { ...running, status: "failed", can_cancel: false, poll_after_seconds: null,
+    reason: "sandbox_credential_setup_required", login_url: "https://cma.example/auth/login" };
+  await fill();
+  fireEvent.click(radio(/New Sandbox/));
+  fireEvent.click(create());
+  expect(await screen.findByRole("link", { name: "Sign in to CMA" })).toHaveAttribute("href", current.login_url);
+  expect(screen.queryByText(/automatically/)).toBeNull();
+  expect(screen.getByRole("alert")).toHaveTextContent("Sign in to CMA once, then create the agent again.");
+});
+
+it("honors Retry-After and uses the same request on a manual retry", async () => {
+  await fill();
+  fireEvent.click(radio(/New Sandbox/));
+  post = () => Response.json({ error: "busy" }, { status: 429, headers: { "Retry-After": "1" } });
+  fireEvent.click(create());
+  await screen.findByRole("alert");
+  expect(create()).toBeDisabled();
+  await waitFor(() => expect(create()).toBeEnabled(), { timeout: 3000 });
+  expect(writes).toHaveLength(1);
+  post = () => Response.json(ready);
+  fireEvent.click(create());
+  await screen.findByText("Your agent is ready to take work.");
+  expect(writes[0]).toEqual(writes[1]);
+});
+
+it("recovers a failed job after losing the reply and starts fresh only on Create again", async () => {
+  await fill();
+  fireEvent.click(radio(/New Sandbox/));
+  post = () => {
+    current = { ...running, status: "failed", can_cancel: false, poll_after_seconds: null, reason: "cma_refused" };
+    jobs = [current];
+    throw new Error("lost");
+  };
+  fireEvent.click(create());
+  fireEvent.click(await screen.findByRole("button", { name: /Writer.*Failed/ }));
+  fireEvent.click(await screen.findByRole("button", { name: "Create again" }));
+  await screen.findByText("New Sandbox");
+  await waitFor(() => expect(create()).toBeEnabled());
+  expect(writes).toHaveLength(1);
+  post = () => Response.json({ ...ready, job: "second" });
+  fireEvent.click(create());
+  await screen.findByText("Your agent is ready to take work.");
+  expect(writes[1]?.key).not.toBe(writes[0]?.key);
+  expect(writes[1]?.body).toEqual(writes[0]?.body);
+});
+
+it("rechecks a refused cancellation and leaves existing agent controls available", async () => {
+  jobs = [current];
+  show();
+  post = () => {
+    current = ready;
+    return Response.json({ error: "conflict" }, { status: 409 });
+  };
+  fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+  await screen.findByText("Your agent is ready to take work.");
+  expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  expect(screen.getByText("Use one I already have")).toBeVisible();
+  expect(writes).toHaveLength(1);
+});

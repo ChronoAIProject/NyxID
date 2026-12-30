@@ -101,7 +101,7 @@ export function CmaDecision({ id, conversation, deny, disabled, onResult }: Prop
         <span>{t("Use these rules in this workspace.")}</span>
       </Label>}
       <p>{t("Permission ends {{date}}.", { date: when(row.expires_at) })}</p>
-    </> : !giving && deny && <p>{row.action === "unlink" ? t("Unlinking stops current work and removes this agent from the workspace.")
+    </> : !giving && deny && <p>{row.action === "unlink" ? t("Unlinking stops current work and removes the link to this workspace. The agent stays in CMA.")
         : t("This stops current work. The agent stays linked until you unlink it.")}</p>}
     {row.unavailable ? <p>{t("Unavailable")}</p> : !row.can_confirm && <p>{row.stopping ? t("Being stopped")
       : row.closed ? t("This agent can’t be linked to this workspace again. Choose another agent.")

@@ -1194,7 +1194,11 @@ Sandbox can start again. Never change the selection silently. Keep
 
 Explain who pays, owner-only assignment, the connection change if any, the
 rules and chat visibility below. Permission lasts from grant. Unlinking
-leaves the agent in CMA. Keep one request key per submission across retries.
+leaves the agent in CMA. Keep one request key for the same submission across
+retries and reloads while the result is uncertain. After a confirmed failure
+or cancellation, **Create again** reloads the options and keeps the draft.
+A new confirmation starts a new request. If the agent may already exist,
+point to **Use one I already have** before offering another creation.
 Keep progress in the workspace with elapsed time, observed phase and cancel.
 Use “Creation may still finish in CMA” when cancellation is uncertain.
 For sign-in open the supplied login link on a click and keep polling the same
