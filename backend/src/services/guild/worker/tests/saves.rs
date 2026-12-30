@@ -69,6 +69,8 @@ async fn workspace_description_save_keeps_every_running_goal() {
                 let (second, two) = start(&state, &driver, &held, &session).await;
                 assert_ne!(one.id, two.id);
                 save(&state, &first, "owner").await;
+                // The edited share is active again after its registration.
+                guild::sync::one(&state, &first.runtime_id).await.unwrap();
                 for (row, thread) in [(&first, &one), (&second, &two)] {
                     let current = store::owned(db, row).await.unwrap();
                     assert_eq!(current.generation, row.generation + 1);
