@@ -1754,6 +1754,16 @@ mod tests {
         // and that a remaining page means an incomplete check.
         for (name, declared) in [
             (
+                "get_tweet",
+                &[
+                    "tweet.fields",
+                    "post.fields",
+                    "expansions",
+                    "user.fields",
+                    "media.fields",
+                ][..],
+            ),
+            (
                 "search_recent_tweets",
                 &[
                     "start_time",
@@ -1839,8 +1849,15 @@ mod tests {
         let names = ["search_recent_tweets", "get_user_mentions"];
         let mut before = Vec::new();
         for mut input in hosted_endpoint_inputs(&service).unwrap() {
-            let changed = names.contains(&input.name.as_str());
-            if changed {
+            let changed = names.contains(&input.name.as_str()) || input.name == "get_tweet";
+            if input.name == "get_tweet" {
+                input
+                    .parameters
+                    .as_mut()
+                    .and_then(serde_json::Value::as_array_mut)
+                    .unwrap()
+                    .retain(|p| p["name"] != "post.fields" && p["name"] != "media.fields");
+            } else if changed {
                 input.description = Some("Written by hand.".into());
                 input
                     .parameters
@@ -1856,7 +1873,7 @@ mod tests {
             let mut row = endpoint_from_input(&service.id, input, PublicationState::Published);
             row.operation_generation = 3;
             // An operation that an operator has switched off stays off.
-            row.is_active = row.name != "get_user_mentions";
+            row.is_active = !matches!(row.name.as_str(), "get_user_mentions" | "get_tweet");
             rows.insert_one(&row).await.unwrap();
             before.push((row, changed));
         }

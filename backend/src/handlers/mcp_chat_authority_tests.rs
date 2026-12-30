@@ -2954,6 +2954,104 @@ async fn assistant_operation_scopes_native_input_rules_save_and_enforce_without_
 }
 
 #[tokio::test]
+async fn get_tweet_reads_media_on_the_granted_connection_after_sync() {
+    use crate::models::assistant_agent::AgentGrants;
+    use crate::services::{
+        agent_operation_scope_service as scopes, assistant_team_service as team, catalog_spec_sync,
+    };
+    use crate::test_utils;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path, query_param},
+    };
+
+    let f = boxed_chat_fixture("post_readback").await;
+    let db = &f.state.db;
+    let server = MockServer::start().await;
+    let other = MockServer::start().await;
+    let mut catalog = test_utils::test_auto_connected_catalog_service();
+    catalog.slug = "api-twitter".into();
+    catalog.base_url = server.uri();
+    catalog.requires_user_credential = true;
+    db.collection::<crate::models::downstream_service::DownstreamService>("downstream_services")
+        .insert_one(&catalog)
+        .await
+        .unwrap();
+    let first = connected(db, &f.owner, "other", &other.uri()).await;
+    let selected = connected(db, &f.owner, "selected", &server.uri()).await;
+    db.collection::<bson::Document>("user_services")
+        .update_many(
+            doc! {"_id":{"$in":[first, &selected]}},
+            doc! {"$set":{"catalog_service_id":&catalog.id}},
+        )
+        .await
+        .unwrap();
+    let read = test_utils::test_service_endpoint(&catalog.id, "get_tweet", "GET", "/tweets/{id}");
+    db.collection::<crate::models::service_endpoint::ServiceEndpoint>("service_endpoints")
+        .insert_one(&read)
+        .await
+        .unwrap();
+    test_utils::set_agent_operation_scopes_enabled(db, &f.owner, true).await;
+    team::set_grants(
+        db,
+        &f.owner,
+        &f.chat.agent_id,
+        team::GrantChange::Add(AgentGrants {
+            service_ids: vec![selected.clone()],
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let selection = serde_json::from_value(json!({
+        "expected_revision":0, "endpoint_ids":[read.id]
+    }))
+    .unwrap();
+    scopes::set(db, &f.owner, &f.chat.agent_id, &selected, &selection, true)
+        .await
+        .unwrap();
+    Box::pin(catalog_spec_sync::sync_seeded_service_endpoints(db))
+        .await
+        .unwrap();
+    let auth = authenticate(&f).await;
+    let services = load_all_services_for_meta_tools(&f.state, &auth)
+        .await
+        .unwrap();
+    let visible = services.iter().find(|s| s.service_id == selected).unwrap();
+    assert_eq!(visible.endpoints.len(), 1);
+    assert_eq!(visible.endpoints[0].endpoint_id, read.id);
+
+    let photo = json!({
+        "data":{"id":"42","author_id":"7","text":"Caption","attachments":{"media_keys":["3_9"]}},
+        "includes":{"media":[{"media_key":"3_9","type":"photo"}]}
+    });
+    let text = json!({"data":{"id":"43","author_id":"7","text":"Text only"}});
+    let partial = json!({"data":{"id":"44"},"errors":[{"title":"Unavailable"}]});
+    for (id, body) in [("42", photo), ("43", text), ("44", partial)] {
+        Mock::given(method("GET"))
+            .and(path(format!("/tweets/{id}")))
+            .and(query_param("post.fields", "attachments,text,entities"))
+            .and(query_param(
+                "expansions",
+                "author_id,attachments.media_keys",
+            ))
+            .and(query_param("media.fields", "media_key,type"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let args = json!({
+            "id":id, "post.fields":"attachments,text,entities",
+            "expansions":"author_id,attachments.media_keys", "media.fields":"media_key,type"
+        });
+        let returned = result(call(&f, &auth, "selected__get_tweet", args).await, false).await;
+        assert_eq!(returned, body);
+    }
+    assert!(other.received_requests().await.unwrap().is_empty());
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn assistant_operation_scopes_hide_typed_tools_and_preserve_guest_and_webhook_fences() {
     use crate::models::{
         agent_operation_scope::OperationSelection, assistant_agent::AgentGrants,
