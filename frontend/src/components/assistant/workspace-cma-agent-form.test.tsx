@@ -33,6 +33,7 @@ let catalogData: z.infer<typeof catalog>;
 let choices: z.infer<typeof places>["choices"];
 let details: Extract<Review, { session_only: false }>;
 let current: Progress;
+let deletedOnReview: boolean;
 let jobs: Progress[];
 let reads: string[];
 let writes: { path: string; body: unknown; key: string | null }[];
@@ -71,6 +72,7 @@ beforeEach(() => {
     manage_url: "https://cma.example/", sandboxes: [{ id: "box", name: "Build", status: "paused" }], next_cursor: null };
   choices = [place("Tools")];
   current = running;
+  deletedOnReview = false;
   details = { ...destination, session_only: false, owner: { type: "person", id: "owner" }, role: "member", place: "Tools", agent_id: "agent", name: "Edited", preset: "autonomous", duration_days: 14,
     access: "owner", connects: false, active_until: null, can_confirm: true, review: "current" };
   jobs = [];
@@ -94,8 +96,13 @@ beforeEach(() => {
       case "/jobs?open=true": return Response.json({ limit: 3, jobs: jobs.map(({ job, name, status, started_at, workspace, can_cancel }) =>
         ({ job, name, status, started_at, workspace, can_cancel, workspace_name: "Another team" })) });
       case "/job": return Response.json(current);
-      case "/job/review": return Response.json(current.reason === "session_review_required"
-        ? { workspace, review: "same", session_only: true } : details);
+      case "/job/review":
+        if (deletedOnReview) {
+          current = { ...current, status: "failed", reason: "cma_agent_deleted", action: null, check_first: true, can_cancel: false };
+          return Response.json({ error: "cma_agent_deleted" }, { status: 409 });
+        }
+        return Response.json(current.reason === "session_review_required"
+          ? { workspace, review: "same", session_only: true } : details);
       default: throw new Error("Unexpected request");
     }
   };
@@ -401,7 +408,7 @@ it("cancels only while allowed and reports that creation may still finish", asyn
 });
 
 it.each([
-  ["sandbox_credential_setup_required", "Sign in to CMA once, then create the agent again."],
+  ["cma_refused", "CMA declined the request. Check your account in CMA."],
   ["cma_permission_unknown", "We couldn’t verify permission. Check the agent’s link before trying again."],
   ["untrusted_reason", "Check CMA before trying again."],
 ])("keeps the draft after %s without printing the server reason", async (code, message) => {
@@ -547,15 +554,60 @@ it("opens and cancels a job in its own workspace at the limit and returns to the
   expect(writes.map(w => w.path)).toEqual([base, base + "/job/cancel"]);
 });
 
-it("shows a supplied sign-in link on credential failure without promising automatic continuation", async () => {
-  current = { ...running, status: "failed", can_cancel: false, poll_after_seconds: null,
+it("keeps a credential wait cancellable and polls the same job after sign-in", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  current = { ...running, status: "waiting", action: "sign_in", phase: null,
     reason: "sandbox_credential_setup_required", login_url: "https://cma.example/auth/login" };
   await fill();
   fireEvent.click(radio(/New Sandbox/));
   fireEvent.click(create());
   expect(await screen.findByRole("link", { name: "Sign in to CMA" })).toHaveAttribute("href", current.login_url);
-  expect(screen.queryByText(/automatically/)).toBeNull();
-  expect(screen.getByRole("alert")).toHaveTextContent("Sign in to CMA once, then create the agent again.");
+  expect(screen.getByText(/automatically/)).toBeVisible();
+  expect(button("Cancel")).toBeEnabled();
+  expect(screen.queryByText("Create again")).toBeNull();
+  current = ready;
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  await screen.findByText("Your agent is ready to take work.");
+  expect(writes).toHaveLength(1);
+});
+
+it("shows the ID from a failed operation before another creation", async () => {
+  current = { ...running, status: "failed", reason: "cma_creation_failed", agent_id: "agent-from-failure",
+    poll_after_seconds: null, can_cancel: false, check_first: true };
+  jobs = [current];
+  show();
+  expect(await screen.findByText("agent-from-failure")).toBeVisible();
+  expect(screen.getByText(/An agent may already exist in CMA/)).toBeVisible();
+  expect(screen.getByText("Use one I already have")).toBeVisible();
+  expect(screen.queryByText("Create again")).toBeNull();
+});
+
+it("refreshes progress when opening a review discovers a deleted agent", async () => {
+  current = waiting;
+  jobs = [current];
+  deletedOnReview = true;
+  show();
+  await screen.findByRole("heading", { name: "Failed" });
+  expect(screen.getByRole("alert")).toHaveTextContent("This agent was deleted in CMA.");
+  expect(screen.queryByText("Confirm")).toBeNull();
+  expect(reads.filter(p => p.endsWith("/review"))).toHaveLength(1);
+  expect(writes).toHaveLength(0);
+});
+
+it("shows just the terminal result if the agent is deleted while confirming a review", async () => {
+  current = waiting;
+  jobs = [current];
+  post = () => {
+    current = { ...waiting, status: "failed", action: null, reason: "cma_agent_deleted", can_cancel: false, check_first: true };
+    return Response.json({ error: "cma_agent_deleted" }, { status: 409 });
+  };
+  show();
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
+  await screen.findByRole("heading", { name: "Failed" });
+  expect(screen.getByRole("alert")).toHaveTextContent("This agent was deleted in CMA.");
+  expect(screen.queryByText("Confirm")).toBeNull();
+  expect(reads.filter(p => p.endsWith("/review"))).toHaveLength(1);
+  expect(writes).toHaveLength(1);
 });
 
 it("honors Retry-After and uses the same request on a manual retry", async () => {
@@ -711,10 +763,20 @@ it("checks character limits, hidden controls and credential markers before sendi
   const name = screen.getByLabelText("Name");
   const prompt = screen.getByLabelText("What should it do?");
   const change = (input: HTMLElement, value: string) => fireEvent.change(input, { target: { value } });
-  change(name, "📝".repeat(121));
-  expect(screen.getByRole("alert")).toHaveTextContent("Use at most 120 characters.");
-  expect(create()).toBeDisabled();
-  change(name, " " + "📝".repeat(120) + " ");
+  for (const value of ["x".repeat(65), "文".repeat(27), "📝".repeat(21)]) {
+    change(name, value);
+    expect(screen.getByRole("alert")).toHaveTextContent("Use a shorter name: up to 64 characters, about 26 in Chinese.");
+    expect(create()).toBeDisabled();
+  }
+  for (const value of ["Line\tbreak", "Line\u2028break"]) {
+    change(name, value);
+    expect(screen.getByRole("alert")).toHaveTextContent("Remove any secrets or hidden characters.");
+    expect(create()).toBeDisabled();
+  }
+  for (const value of ["x".repeat(64), "文".repeat(26) + "ab", "📝".repeat(20)]) {
+    change(name, " " + value + " ");
+    expect(create()).toBeEnabled();
+  }
   change(prompt, "文".repeat(8193));
   expect(create()).toBeDisabled();
   for (const value of ["Read\u202eonly", "\u200b", "password:"]) {
@@ -727,7 +789,7 @@ it("checks character limits, hidden controls and credential markers before sendi
   change(prompt, instructions);
   fireEvent.click(create());
   await screen.findByText(/Starting the Sandbox/);
-  expect(writes[0]?.body).toMatchObject({ name: "📝".repeat(120), system_prompt: instructions });
+  expect(writes[0]?.body).toMatchObject({ name: "📝".repeat(20), system_prompt: instructions });
 });
 
 it("checks the catalog cursor in bytes and rejects control characters", () => {

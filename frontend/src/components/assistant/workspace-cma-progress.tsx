@@ -29,14 +29,23 @@ function phaseLabel(phase: Progress["phase"]) {
   }
 }
 
+function deletedOnReview(error: unknown) {
+  return error instanceof ApiError && error.status === 409 && error.errorResponse.error === "cma_agent_deleted";
+}
+
 function Permission({ board, row, busy, confirm }: {
   board: Board; row: Progress; busy: boolean; confirm: (details: Review) => void;
 }) {
+  const client = useQueryClient();
   const details = useQuery({
     ...options, queryKey: [...creationKey(board), row.job, "review", row.revision],
     queryFn: ({ client, signal }) => request(client, board, "/" + row.job + "/review", review, { signal }),
   });
   const limited = useRetryAfter(details.error);
+  const deleted = deletedOnReview(details.error);
+  useEffect(() => {
+    if (deleted) void client.invalidateQueries({ queryKey: [...creationKey(board), row.job], exact: true });
+  }, [client, board, row.job, deleted]);
   const current = details.data;
   if (details.error) return <div role="alert">
     <p>{notice(details.error)}</p>
@@ -82,7 +91,8 @@ export function CreationProgress({ board, view, back, existing, fromList, releas
       method: "POST", body: data ? { review: data.review, ...(!data.session_only && !data.active_until && { duration_days: data.duration_days }) } : {},
     }),
     onSuccess: data => { client.setQueryData(key, data); },
-    onError: () => client.invalidateQueries({ queryKey: key }),
+    // A deleted agent has no review to refresh. Read the final job instead.
+    onError: error => client.invalidateQueries({ queryKey: key, exact: deletedOnReview(error) }),
   });
   const query = useQuery({
     ...options, queryKey: key, staleTime: Infinity, enabled: !action.isPending,
@@ -111,7 +121,7 @@ export function CreationProgress({ board, view, back, existing, fromList, releas
       void client.invalidateQueries({ queryKey: [...accountKey({ user, revision }), workspace, list] });
   }, [client, done, user, revision, workspace]);
   const refusedCancel = action.error instanceof ApiError && action.error.status === 409 && action.variables === null;
-  const error = query.error ?? action.error;
+  const error = query.error ?? (row?.reason === "cma_agent_deleted" && deletedOnReview(action.error) ? null : action.error);
   const limited = useRetryAfter(error);
   const busy = query.isFetching || action.isPending || limited;
   return <section className="space-y-3 type-body [overflow-wrap:anywhere]">
@@ -120,6 +130,7 @@ export function CreationProgress({ board, view, back, existing, fromList, releas
         {row.reason === "session_review_required" ? t("Continue") : row.action === "review" ? t("Review permission") : row.action === "sign_in" ? t("Sign in to CMA") : statusLabel(row.status)}
       </StepTitle>
       <p className="type-body-strong"><bdi>{row.name}</bdi></p>
+      {row.status === "failed" && row.agent_id && <p>{t("CMA agent ID")} · <bdi>{row.agent_id}</bdi></p>}
       <div role="status" className="space-y-1">
         {!done && <p>{observed(row)} {phaseLabel(row.phase)}</p>}
         {row.status === "ready" && <p className="text-done">{t("Your agent is ready to take work.")}</p>}
@@ -136,8 +147,8 @@ export function CreationProgress({ board, view, back, existing, fromList, releas
       {row.status === "failed" && <p role="alert">{row.reason === "expired" && row.agent_id
         ? t("{{name}} exists in CMA. Setup timed out.", { name: row.name })
         : reason(row.reason) ?? t("Check CMA before trying again.")}</p>}
-      {(row.action === "sign_in" || (row.reason === "sandbox_credential_setup_required" && row.login_url)) && <div className="space-y-2">
-        {!done && <p>{t("CMA continues automatically after you sign in.")}</p>}
+      {row.action === "sign_in" && <div className="space-y-2">
+        <p>{t("CMA continues automatically after you sign in.")}</p>
         {row.login_url ? <Button asChild variant="primary">
           <a href={row.login_url} target="_blank" rel="noreferrer">{t("Sign in to CMA")}</a>
         </Button> : <div role="alert">
@@ -151,7 +162,8 @@ export function CreationProgress({ board, view, back, existing, fromList, releas
       <p>{notice(error)}</p>
       <Button disabled={busy} onClick={() => { action.reset(); void query.refetch(); }}>{t("Refresh")}</Button>
     </div>}
-    {checkFirst && !row?.agent_id && <p className="text-ask">{t("An agent may already exist in CMA. Check “Use one I already have” before creating another.")}</p>}
+    {checkFirst && (!row?.agent_id || row.reason === "cma_creation_failed" || row.reason === "sandbox_limit_reached") &&
+      <p className="text-ask">{t("An agent may already exist in CMA. Check “Use one I already have” before creating another.")}</p>}
     <div className="flex flex-wrap justify-end gap-2">
       {row?.can_cancel && <Button disabled={action.isPending || limited} variant="secondary" onClick={() => action.mutate(null)}>{t("Cancel")}</Button>}
       <Button disabled={action.isPending} onClick={() => back(again, !again)}>{again ? t("Create again") : t("Back")}</Button>

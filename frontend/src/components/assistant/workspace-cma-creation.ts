@@ -41,9 +41,11 @@ const preset = z.enum(["guarded", "autonomous"]);
 const duration = z.literal([1, 7, 14, 30]);
 // Count Unicode characters like Form::wire. Keep obvious credentials and direction controls out of the request.
 export function textProblem(value: string, field: "name" | "system_prompt") {
-  const limit = field === "name" ? 120 : 8192;
-  if (value.length > limit * 2 || [...value].length > limit) return t("Use at most {{limit}} characters.", { limit });
-  if ((field === "name" && value.includes("whsec_")) ||
+  if (field === "name" && (value.length > 80 || [...value].length > 64 || new TextEncoder().encode(value).length > 80))
+    return t("Use a shorter name: up to 64 characters, about 26 in Chinese.");
+  if (field === "system_prompt" && (value.length > 8192 * 2 || [...value].length > 8192))
+    return t("Use at most {{limit}} characters.", { limit: 8192 });
+  if ((field === "name" && (value.includes("whsec_") || /[\u2028\u2029]/u.test(value))) ||
       (value.trim() && /^[\s\p{Default_Ignorable_Code_Point}\u2800]+$/u.test(value)) ||
       /[\p{Cc}\p{Bidi_Control}]/u.test(field === "name" ? value : value.replace(/[\t\r\n]/g, "")) ||
       /(?:^|[^a-z0-9])sk-[a-z0-9_-]{16}|nyxid_ag_|nyx_nauth_|nyx_owk_|ghp_|github_pat_|xoxb-|-----begin|password:|api_key=/i.test(value))
@@ -125,7 +127,6 @@ export function reason(code: string | null) {
     case "sandbox_limit_reached": return t("You’ve reached your CMA Sandbox limit.");
     case "cma_quota_unavailable": return t("We couldn’t check your CMA Sandbox limit.");
     case "cma_parent_unavailable": return t("This place is unavailable. Choose another place.");
-    case "sandbox_credential_setup_required": return t("Sign in to CMA once, then create the agent again.");
     case "cma_refused": return t("CMA declined the request. Check your account in CMA.");
     case "cma_creation_failed": return t("Creation failed. Check CMA before trying again.");
     case "cma_permission_unknown": return t("We couldn’t verify permission. Check the agent’s link before trying again.");
