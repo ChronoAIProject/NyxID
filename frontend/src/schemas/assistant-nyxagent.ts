@@ -613,6 +613,7 @@ export const nyxAgentSettingsSchema = z.object({
   specialist_access_requests: z.enum(["denied", "routed_to_nyxbot"]).default("denied"),
   /** Additive: per-kind push switches for the Notifications feed; absent on older servers. */
   notifications: notificationSettingsSchema.optional(),
+  workspace_ask_chat: z.boolean().optional(),
   system_skills_for_specialists: z.enum(["default", "override"]).optional(),
 });
 export type NyxAgentSettings = z.infer<typeof nyxAgentSettingsSchema>;
@@ -633,6 +634,7 @@ export type NyxAgentSettingsUpdate = Partial<
     | "max_group_handoffs_per_hour"
     | "specialist_access_requests"
     | "notifications"
+    | "workspace_ask_chat"
     | "system_skills_for_specialists"
   >
 >;

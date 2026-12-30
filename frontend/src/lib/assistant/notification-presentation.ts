@@ -122,7 +122,7 @@ export const NOTIFICATION_PUSH_ROWS: readonly {
   {
     name: "needs_decision",
     label: "Decisions waiting for you",
-    description: "An agent is waiting on one of your action cards.",
+    description: "An action card or workspace request needs your response.",
   },
   {
     name: "agent_update",

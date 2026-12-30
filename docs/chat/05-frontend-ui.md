@@ -1958,7 +1958,7 @@ disclosure in the same settings hierarchy.
 | `tasks` | Five limits in continuations and specialist/group hand-off groups; feature-gated Built-in skills for specialists |
 | `tasks/organizations` | [Organization specialist limits](../ORG_AGENTS.md#specialist-limits) |
 | `automations` | Capped automation list, Manage automations, timezone and budgets |
-| `notifications` | Push-kind switches and explanations |
+| `notifications` | Push-kind switches and the independent workspace request chat switch |
 | `channels` | Channel bot manager |
 | `channels/adapters` | Feature-gated adapter bindings list |
 | `channels/links` | Personal platform links list |
