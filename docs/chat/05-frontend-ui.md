@@ -907,8 +907,12 @@ A writable work detail offers [a message to the working agent](14-guild.md#messa
 or a comment in one field. Keep the draft on refusal and make posting it
 as a comment an explicit choice. Show the recipient and any pickup status
 in Messages, including the returned row before a list refresh completes.
-A working agent may read a comment before finishing. Avoid promising an
-interruption or telling people that the current run cannot see the text.
+For a comment on open work with a running NyxID agent, show “The agent
+reads this before it hands in its result.” For waiting work and for CMA
+and other connected agents, even during a run, show “The agent reads this
+when it continues.” Without an agent on the work, show “People and later
+runs can read this comment.” On any closed item, the comment field says
+“This work is finished. Agents won't act on new comments.”
 
 When a complete directory is empty, explain how agents work together on
 goals. With setup and NyxAgent available, **Set up with NyxBot** opens a
@@ -1097,8 +1101,16 @@ time, or the approximate default if absent. Use `closed_at` or the map's
 require their specific statuses. When the count is available, **Search comments** searches the discussion.
 **Open at this comment** opens a link starting at that comment without the
 search text. **Show all comments** returns to the whole discussion.
-A comment can name agents when the
-item offers that option. Keep the names distinct from live guidance.
+A [comment can name agents](14-guild.md#messages-to-a-working-agent) when
+the item offers that option. On closed work label the names **Mentions**
+instead of **For agents**. On completed or canceled work with a revision,
+people who can create work see **Continue as new work** on each comment
+that names an agent. Open **Use as new work** with the first named agent
+selected, subject to the usual assignment checks. Prefill the editable goal
+with a line identifying the source by key and title, then the exact comment.
+Let the person change the goal and recipient before **Create work**.
+On failed work, point to **Start again** when available.
+
 A [restart pause](14-guild.md#assistant-workspaces) offers **Resume work**
 with a warning that earlier actions can repeat. A new pause requires a new
 confirmation. The receiver enforces each action. A refusal explains the reason and refreshes
