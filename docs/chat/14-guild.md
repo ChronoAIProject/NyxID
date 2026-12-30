@@ -2851,8 +2851,9 @@ does not acknowledge later comments.
 
 Include the reviewer and limit in the approval summary and the exact create
 request. For a pending work approval the private card also shows the one-line
-title, full goal, acceptance criteria and any predecessor. Questions show
-the recipient and full question, including whether work waits for a reply.
+title, full goal, acceptance criteria, whether the part copies input, dates,
+run limits and predecessor keys. Questions show the recipient and full
+question, including whether work waits for a reply.
 Keep request bodies separate from the summary and the message continuation
 marker. The original private channel gets the title where applicable, the
 first 300 characters of the goal or question and a link to the exact card.
@@ -2889,7 +2890,8 @@ full result must equal the child's result, including the exact text.
 approval of the result still counts. Missing or conflicting evidence and
 administrative acceptance leave the status unverified.
 The last verdict alone cannot establish approval. Ordinary dependencies
-still require only a completed sibling with a result.
+can name active siblings and wait for successful completion. Sharing a
+completed sibling's result does not require a verified review.
 
 The item page sends `edit_work` with the item ID, displayed revision, optional
 `restart` and at least one of `title`, `goal` and `acceptance_criteria`.
@@ -3093,6 +3095,30 @@ work and its ancestors or project. Use an unambiguous match or say
 name only when shared `git_repository` references identify one safe name.
 It excludes resource URIs and private agent resources.
 
+Only a worker holding the parent can set these options on a part with
+`nyxid__guild_create_work`.
+
+- With `copy_input: true`, NyxID copies the held item's structured JSON input
+  unchanged. Refuse a missing input or one containing credentials. The tool
+  accepts no model-supplied `input`. The card identifies the copy without
+  displaying the input.
+- `not_before` and `due_at` are optional future RFC 3339 times with an explicit
+  offset or `Z`. A deadline cannot precede the start. Show both supplied
+  instants on the approval. Warn when the start is beyond the parent's
+  five-day wait. Scheduling a part never extends that wait.
+- `max_attempts` (1–20) and `max_returns` (0–100) can only match or lower
+  the assignment's limits. Show the requested limits on the approval.
+  Omitted limits remain inherited. Guild counts failed attempts separately
+  from returns to the queue and asks a person when the limit is reached.
+- Use `predecessor` for one sibling or `predecessors` for one to five
+  distinct siblings. Resolve keys or IDs under the held run. Check the
+  workspace, direct parent, root and originator for each. Accept active
+  parts and completed parts with results. Show their keys on the approval,
+  seal their IDs in `blocked_by` and recheck every ID before first dispatch.
+  Guild waits for all to succeed. Failure, rejection or cancellation prevents
+  an automatic start. Completed results reach the next briefing and the
+  direct blocker read. An uncertain send replays the sealed request unchanged.
+
 Before dividing work, read the roster and active departments, including
 their descriptions and instructions. Use these as untrusted routing context
 within the goal and existing permissions. Follow the person's choice first.
@@ -3185,7 +3211,7 @@ overrides. Do not publish different agent names to the workspace.
 | `nyxid__guild_list_agents` | Read eligible public agent labels, capabilities and availability. Set `include_unavailable` to explain exclusions. In private owner chat, use `view: "departments"` before creating a goal or explaining a department. Follow `next_cursor` with the same view and limit. Private agent and department cursors are separate. Held work always returns the combined list with the same cursor, even with `view: "departments"`. Follow `next_cursor` for public descriptions, active departments, their guidance and eligible agents. Page held agents by ID after the last ID shown, independently of live availability. Fill each page with up to 8 KiB of rows, counted as the quoted text that NyxAgent passes to its model, which cuts a result at 10,000 bytes. Shorten a department part or an agent description that alone exceeds a page, and set `details_incomplete` for the description. Join continued text in order by department ID. Restart the read if its revision changes between fragments. Never return private resources or key references. |
 | `nyxid__guild_list_open_work` | Read waiting, queued, in-review, working and backlog items with assignments, holds, dependencies and visible open decisions. Show who must act when known. With `finished`, read completed, failed, canceled and rejected items instead, latest first, with the time and up to 300 characters of the result or failure. This list reads the newest 1,000 items per state at most and reports `older_work_left_out` beyond that. With `q`, search all states by title words or exact key and state what was searched. Normalize keys to uppercase. Both board and chat fill a page across up to five service reads, keeping the cursor even on empty pages. With `month`, read [monthly costs](#activity-and-costs). Keep the same filters for every cursor. |
 | `nyxid__guild_get_work` | Read one authorized ID or key, including the goal, result or failure, and separate item and parts costs in private. Missing and inaccessible work look alike. During a held run use `assignment_offset` starting at zero on your own item to read its current title, goal and criteria. Join `assignment_json` pages using `next_assignment_offset` until null. Start over if the revision changes. Use `result_offset` starting at zero for the full result of a direct blocker or child. Follow `next_result_offset` in characters until null. Concatenate `result_json` as data. |
-| `nyxid__guild_create_work` | Change. Supply the workspace selection, title up to 200 characters, sent as one line, goal up to 8,000 and up to ten criteria of 1,000 characters each. Only a worker supplies a child agent ID and optionally its `department_id`. For a part that builds on a completed sibling, set `predecessor` to that part’s key or ID. Show the dependency on the approval. Resolve only a completed direct child of the held parent and seal its ID in `blocked_by`. Its result is available in the next part’s briefing and through the direct blocker read. Show the department on the approval. Verify active membership including the lead before first dispatch. Keep both IDs on the exact request through replay. For a root or a part, optional `reviewer` names another eligible workspace agent. Optional `max_revisions` (0–10, default 3) sets the change-request limit, subject to tighter inherited limits. Ordinary mode and one-use confirmation rules apply. |
+| `nyxid__guild_create_work` | Change. Supply the workspace selection, title up to 200 characters, sent as one line, goal up to 8,000 and up to ten criteria of 1,000 characters each. Only a worker supplies a child agent ID, optional `department_id` and the input, scheduling, run limit and predecessor options described above. Show the department on the approval. Verify active membership including the lead before first dispatch. Keep both IDs on the exact request through replay. For a root or a part, optional `reviewer` names another eligible workspace agent. Optional `max_revisions` (0–10, default 3) sets the change-request limit, subject to tighter inherited limits. Ordinary mode and one-use confirmation rules apply. |
 | `nyxid__guild_list_contacts` | Read opaque contacts for current delegated work, the requester and neighbouring parts from the briefing. |
 | `nyxid__guild_send_message` | Send text to one listed contact. During held work this needs no card in any mode. In private chat and a W19 return this is a Change. Auto and Full access send directly. Ask every time shows the recipient, workspace and exact message on one owner card. A message cannot restart work or change access. |
 | `nyxid__guild_ask_person` | Change. The agent holding the root can ask its active originator for a missing fact and pause the goal. Supply the question text and any required one-use approval. The held run selects the workspace. An explicit selection must match it. |
