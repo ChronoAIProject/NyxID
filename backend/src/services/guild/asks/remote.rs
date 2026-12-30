@@ -14,7 +14,10 @@ fn code(reason: Reason) -> PassReason {
         Reason::Timeout => PassReason::TookTooLong,
         Reason::NoCredit => PassReason::NoCredit,
         Reason::NoModel => PassReason::NoModel,
-        Reason::CannotJudge | Reason::NoCandidate => PassReason::CannotJudge,
+        Reason::CannotJudge
+        | Reason::NoCandidate
+        | Reason::ReviewTooLarge
+        | Reason::InvalidApproval => PassReason::CannotJudge,
         Reason::NeedsApproval => PassReason::NeedsPerson,
         Reason::Other => PassReason::Other,
     }
@@ -53,7 +56,8 @@ pub(super) async fn send(access: &Access, row: &Job, reply: Reply) -> AppResult<
                     &access.id,
                     revision,
                     &PassAsk {
-                        note: None,
+                        note: (why == Reason::ReviewTooLarge)
+                            .then(|| "The review material was too large to assess in full.".into()),
                         reason: code(why),
                         usage,
                     },

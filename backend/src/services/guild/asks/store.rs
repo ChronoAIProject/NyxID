@@ -252,6 +252,10 @@ pub(super) async fn unchanged(db: &Database, row: &Job) -> AppResult<()> {
 /// turn and any sealed decision. A resume notice advances the due time.
 pub(super) async fn wait_for_resume(db: &Database, row: &Job) -> AppResult<Option<DateTime>> {
     let at = DateTime::from_chrono(Utc::now() + limits::SYNC_RETRY);
+    requeue(db, row, at).await
+}
+
+pub(super) async fn requeue(db: &Database, row: &Job, at: DateTime) -> AppResult<Option<DateTime>> {
     if jobs(db)
         .update_one(
             owned(row),
@@ -436,7 +440,7 @@ async fn admit_in_session(
     {
         return Err(invalid());
     }
-    if row.turns.len().saturating_sub(row.unfunded_turns.len()) >= limits::ANSWER_ATTEMPTS {
+    if attempts(row) >= limits::ANSWER_ATTEMPTS {
         return Ok(Admission::Pass(Reason::Other));
     }
     let mut filter = owned(row);
@@ -446,8 +450,7 @@ async fn admit_in_session(
     // Only the current epoch can advance its previous turn count.
     filter.insert(format!("turns.{}", row.turns.len()), doc! {"$exists":false});
     let queue = jobs(db);
-    // A lost answer gets at most one replacement for this exact revision.
-    // Keep its turn receipt without charging the question a second time.
+    // A replacement or correction has its own turn receipt but shares the first start.
     let windows = if row.starts.is_empty() || (row.credit_wait && !row.owner_kind.is_person()) {
         let goal = root.map(|id| (row.workspace_id.as_str(), id));
         Some(

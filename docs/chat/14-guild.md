@@ -1747,8 +1747,9 @@ follows the escalation. A human answer or cancellation ends the job.
 For a paused question target, including a refusal with conflict status
 `paused`, name the agent and suggest giving work or asking someone else.
 Do not retry the refusal. All other later revisions revoke older work.
-An expiring database lease fences every transition. An interrupted generation or lost lease
-can admit a second tool-free attempt, at most two per revision. Persist the
+An expiring database lease fences every transition. Allow at most two
+tool-free attempts per revision. The second attempt can replace an interrupted
+generation, recover from a lost lease or correct an approval. Persist the
 answer or escalation and cumulative usage in an encrypted envelope before
 sending. Both `answerAsk` and `passAsk` require the exact revision in
 `If-Match` and a stable key per operation. Retry transient reads and writes
@@ -1780,8 +1781,8 @@ Count the first model admission for each question revision under the same
 owner fence, separately from work starts. Allow 4,000 per person in the
 preceding hour and 40,000 in the preceding 24 hours. For an organization
 allow 16,000 and 160,000 respectively. Of those, at most 1,000 may be for the
-same workspace root in 24 hours. One replacement after interruption
-keeps the same start and has its own turn receipt.
+same workspace root in 24 hours. A replacement or review correction keeps
+the same start and has its own turn receipt.
 Wait for a rolling slot only if it opens before the deadline. Otherwise
 pass the question on with the limit reason. A direct answer consumes no
 model start. The answering agent's owner pays.
@@ -1813,12 +1814,22 @@ Use work keys and public names, omitting internal IDs and private resources.
 Mark missing names, shortened text, incomplete pages or omitted rows partial.
 Keep the question and agent role intact when shortening the lists.
 
-A review uses the exact submitted run, goal, criteria, result and evidence.
-Include the summary, structured output and artifact metadata for that run.
-Never open an artifact URL. If the artifact list is incomplete or the
-whole input exceeds 48,000 characters, pass on with `cannot_judge` before
-admission, without spending or returning a verdict. If the agent cannot
-judge, needs authorization, is stopped, lacks credit or a model,
+A review includes the item's complete structured `input` as untrusted data
+alongside its title, goal, criteria, labels and expected values. Questions
+and routing omit `input`. Include the summary, structured output and artifact
+metadata for the exact submitted run. Never open an artifact URL. If the
+artifact list is incomplete or the serialized review exceeds 48,000 characters,
+pass on with `cannot_judge` before admission, without spending or returning a
+verdict. For an oversized review, say in the pass note that the material was
+too large. Never shorten the material to fit.
+
+An approval must include `feedback` explaining what the reviewer compared
+with the criteria in one or two sentences of at most 500 characters total.
+If the reason is missing, blank or too long, ask once more within the
+revision's attempt limit. Pass on with `cannot_judge` if the second approval
+still lacks a valid reason.
+
+If the agent cannot judge, needs authorization, is stopped, lacks credit or a model,
 or runs out of time or capacity, pass the ask on with a bounded reason.
 The service chooses the next independent recipient or cancels the ask.
 Show who passed it on, the confirmed recipient and the reason. Canceled

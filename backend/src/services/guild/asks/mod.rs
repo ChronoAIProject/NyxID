@@ -52,8 +52,14 @@ enum Reason {
     NoCredit,
     NoModel,
     CannotJudge,
+    ReviewTooLarge,
+    InvalidApproval,
     NoCandidate,
     NeedsApproval,
+}
+
+fn attempts(row: &Job) -> usize {
+    row.turns.len().saturating_sub(row.unfunded_turns.len())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -369,12 +375,7 @@ async fn drive(
             }
             Err(Reason::NoCredit)
         }
-        Some(_)
-            if row.turns.len().saturating_sub(row.unfunded_turns.len())
-                >= limits::ANSWER_ATTEMPTS =>
-        {
-            Err(Reason::Other)
-        }
+        Some(_) if attempts(row) >= limits::ANSWER_ATTEMPTS => Err(Reason::Other),
         Some((profile, workspace)) => {
             context::load(db, row, &access, &ask, &profile, &workspace, deadline).await
         }
@@ -435,6 +436,11 @@ async fn drive(
         }
         Err(reason) => Err(reason),
     };
+    if matches!(decision, Err(Reason::InvalidApproval))
+        && attempts(&current) < limits::ANSWER_ATTEMPTS
+    {
+        return store::requeue(db, &current, DateTime::now()).await;
+    }
     let mut decision = decision;
     if current.phase == store::ORG_ANSWER && decision.is_err() {
         current = store::check(db, &current).await?;
