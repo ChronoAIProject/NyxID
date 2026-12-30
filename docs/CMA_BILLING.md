@@ -90,6 +90,61 @@ charge per metric, the accepted exact price, no charge filters/minimums/proratio
 and nonrecurring `sum_agg(quantity)` definitions. Missing proof, stale cache,
 partial sync and provider failures deny new admission.
 
+## Standing and notifications
+
+The [standing read](API.md#sandbox-credit-standing) and a worker use the same
+settled credit calculation. On the CMA service edit page, a platform admin
+can select an active OAuth client with an identity event URL under **Sandbox
+billing → Credit standing receiver** and set **Low credit limit (credits)**.
+Both fields start empty. Clearing the receiver disables standing and leaves
+the saved limit in place. Upgrade all readers, writers and outbox senders
+before configuring either field. Older readers ignore them, older PUT handlers
+reject them and replacing settings can drop them.
+Require raw ingest and exact accounting. Rerun the one-shot raw usage
+migration before activation, even on a database that already accepts receipts.
+It indexes recent validated arrivals, watched wallets and hourly spend and
+records index readiness separately from ingest. While the raw debit
+uses only the wallet, turning it on makes standing unavailable and suppresses
+publication. To disable, stop enforcement and clear the receiver. Preserve
+wallet history and retire pending hints before downgrading.
+
+Only active people in both personal billing and Sandbox billing rollouts can
+be restricted. Unknown, organizational and excluded owners get the same
+`normal/not_billed` answer with low false. The initial revision is zero.
+A missing or incomplete billed wallet, suspension, past due, a future sync or
+a failed refresh gives unknown. Automatic wallet setup runs independently.
+At 300 seconds refresh from the provider outside the publication transaction
+and reread. A deferred refresh cannot justify a restriction.
+
+Count active, journaled, unreclaimed grants valid for this service, earliest
+expiry first, up to each applicable service limit less settled consumption.
+Add positive wallet credit after pending debits, expiry and outgoing transfers.
+Ignore reservations, overdraft and prepaid buffers. A matching Sandbox unit
+allowance yields unknown until unit funding is supported. Other metrics have
+no bearing on eligibility. Positive credit gives `normal/ok`, otherwise
+`restricted/credits_exhausted`. The answer expires in at most five minutes,
+by wallet sync plus five minutes and by loss of the last supporting grant.
+A positive wallet alone survives all grant expiries.
+
+Enter low at or below the larger of the configured limit and the last hour
+of settled spend across services (including signed corrections and wallet
+tax), or when the last supporting grant expires within ten minutes. Store the
+entry threshold. Clear only when credit reaches at least twice that value
+and neither entry condition still applies. Size the limit for peak allowed
+Sandbox and Agent usage over 300 seconds plus notification and read latency.
+Recheck after price or quota changes.
+
+Every five seconds the elected worker checks owners with validated usage
+accepted in the last ten minutes and owners last restricted or low, including
+silent owners until recovery or rollout exit. It caches hourly spend in memory
+for up to 60 seconds. GET always recomputes. A change of reason, state or low
+increments the retained wallet revision and enqueues one
+[identity event](SECURITY.md#identity-events) in the same transaction.
+Time renewal alone leaves the revision unchanged. Revisions survive rollout
+exit and re-entry. Record the highest revision before acknowledging delivery.
+Reread before pausing, using an unexpired answer at most ten seconds old and
+at least as new as that revision. A hint alone never authorizes a pause.
+
 ## Raw usage evidence
 
 Raw evidence capture uses the same authorized General-purpose producer account.

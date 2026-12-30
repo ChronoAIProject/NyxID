@@ -555,6 +555,12 @@ receiver's last observed fingerprint.
 | `organization.deleted` | `organization_id` |
 | `signing_keys.changed` | Empty object |
 
+The separate `billing.standing_changed` hint goes only to the active OAuth
+receiver selected in [Sandbox settings](API.md#sandbox-billing-settings).
+Its data contains only `user_id`, `service_id` and decimal-string
+`standing_revision`. Delivery checks the service binding and the original
+receiver generation. No broadcast or redirection occurs.
+
 The leased sender validates and pins the destination and posts JSON with
 `X-NyxID-Delivery-Id` equal to the event ID, `X-NyxID-Timestamp` in Unix
 seconds and `X-NyxID-Signature` equal to `sha256=` followed by the hex
