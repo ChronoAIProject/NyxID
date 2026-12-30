@@ -31,9 +31,14 @@ fn library_enabled(features: &[String]) -> bool {
 }
 
 pub(crate) async fn visible(db: &mongodb::Database, owner: &str) -> bool {
-    flags::personal_feature_snapshot(db, owner)
-        .await
-        .is_ok_and(|features| library_enabled(&features.enabled))
+    let Ok(features) = flags::personal_feature_snapshot(db, owner).await else {
+        return false;
+    };
+    visible_in(db, &features.enabled).await
+}
+
+pub(crate) async fn visible_in(db: &mongodb::Database, keys: &[String]) -> bool {
+    library_enabled(keys)
         && security_readiness_service::require_serving(db, READY)
             .await
             .is_ok()

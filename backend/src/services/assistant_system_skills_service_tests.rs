@@ -2979,7 +2979,9 @@ async fn guidance_snapshot_adds_no_flag_off_turn_reads_and_empty_config_is_one_r
         "main authoring gate performs one bounded find"
     );
     commands.lock().unwrap().clear();
-    let (authoring, system_skills, _) = guidance_flags(&db, &agent.user_id, false).await.unwrap();
+    let snapshot = guidance_flags(&db, &agent.user_id, false).await.unwrap();
+    let authoring = snapshot.contains(super::super::assistant_agent_learning::FLAG_KEY);
+    let system_skills = snapshot.contains(flags::SYSTEM_SKILLS_FLAG_KEY);
     assert!(!authoring && !system_skills);
     assert!(
         guidance(
@@ -3005,8 +3007,8 @@ async fn guidance_snapshot_adds_no_flag_off_turn_reads_and_empty_config_is_one_r
         .await
         .unwrap();
     commands.lock().unwrap().clear();
-    let (_, eligible, _) = guidance_flags(&db, &agent.user_id, false).await.unwrap();
-    assert!(eligible);
+    let snapshot = guidance_flags(&db, &agent.user_id, false).await.unwrap();
+    assert!(snapshot.contains(flags::SYSTEM_SKILLS_FLAG_KEY));
     assert_eq!(commands.lock().unwrap().len(), 1, "one shared flag lookup");
     commands.lock().unwrap().clear();
     assert!(

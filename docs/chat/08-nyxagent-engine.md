@@ -1695,6 +1695,13 @@ collaboration and controlled invocations omit the map. Specialists keep
 their own instructions. The [external call adapters](../NYXBOT_SERVICE_ADAPTERS.md)
 admit guest turns on specialists. Caller ID grants no owner authority.
 
+Prompt preparation resolves the acting person's default-off guidance flags in
+one batch alongside settings. Guests and guest setup skip the batch. A failed
+batch omits this optional guidance. Eligible workspace prompts share a separate
+personal snapshot for setup, templates and CMA because the engine defaults on.
+These results live only for this prompt build. Readiness, tool authorization
+and model dispatch still check current authority independently.
+
 [Voice tasks](11-voice.md#quick-path) can use existing grants and automatic
 permissions. They cannot initiate approval requests, list private action
 cards or recover saved files through `nyx__artifact_delivery`.

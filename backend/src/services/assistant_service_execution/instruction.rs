@@ -19,9 +19,17 @@ pub(crate) const PROMPT_GUIDANCE: &str = "\nOrganization connections need this t
 pub(crate) async fn prompt_applies(
     db: &Database,
     owner: &str,
+    keys: &[String],
     agent: Option<&crate::models::assistant_agent::AssistantAgent>,
 ) -> AppResult<bool> {
-    if !active(db, owner).await? {
+    if !super::super::feature_flag_service::snapshot_flag_enabled(
+        db,
+        owner,
+        keys,
+        super::super::feature_flag_service::ORG_INSTRUCTION_FLAG_KEY,
+    )
+    .await
+    {
         return Ok(false);
     }
     let Some(agent) = agent else {
