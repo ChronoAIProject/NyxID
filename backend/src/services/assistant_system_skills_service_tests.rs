@@ -3008,7 +3008,8 @@ async fn guidance_snapshot_adds_no_flag_off_turn_reads_and_empty_config_is_one_r
         .unwrap();
     commands.lock().unwrap().clear();
     let snapshot = guidance_flags(&db, &agent.user_id, false).await.unwrap();
-    assert!(snapshot.contains(flags::SYSTEM_SKILLS_FLAG_KEY));
+    let eligible = snapshot.contains(flags::SYSTEM_SKILLS_FLAG_KEY);
+    assert!(eligible);
     assert_eq!(commands.lock().unwrap().len(), 1, "one shared flag lookup");
     commands.lock().unwrap().clear();
     assert!(
