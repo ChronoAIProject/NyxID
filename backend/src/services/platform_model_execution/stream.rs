@@ -78,18 +78,18 @@ impl Decoder {
         }
         self.evidence().ok()
     }
-    pub fn checkpoint(&self) -> Option<(Protocol, Evidence)> {
+    // No report leaves the checkpoint alone. A rejected replacement must
+    // still reach the recorder so it can withdraw a previous final report.
+    pub fn checkpoint(&self) -> Option<(Protocol, AppResult<Evidence>)> {
         match self.native {
-            Native::Responses if self.terminal => {
-                Some((Protocol::Responses, self.partial_evidence()?))
-            }
+            Native::Responses if self.terminal => Some((Protocol::Responses, self.evidence())),
             // A later frame cannot replace the validated message_delta.
             Native::Claude => Some((
                 Protocol::Messages,
-                self.claude_final_usage.as_deref()?.clone(),
+                Ok(self.claude_final_usage.as_deref()?.clone()),
             )),
             Native::GptOss if self.chat_final_usage => {
-                Some((Protocol::ChatCompletions, self.partial_evidence()?))
+                Some((Protocol::ChatCompletions, self.evidence()))
             }
             // Gemini may send its final counters after finishReason. Without
             // EOF, a received snapshot has no established finality contract.
@@ -235,7 +235,7 @@ impl Decoder {
                             }
                             Some("tool_use") => parts.push(json!({
                                 "type":"tool_use","id":block["id"],"name":block["name"],
-                                "input":block["input"],"partial":""
+                                "initial_input":block["input"],"partial":""
                             })),
                             _ => return Err(invalid_response()),
                         }
@@ -301,13 +301,14 @@ impl Decoder {
                             .as_array_mut()
                             .and_then(|p| p.get_mut(index))
                             .ok_or_else(invalid_response)?;
-                        if part["type"] == "tool_use"
-                            && part["partial"].as_str().is_some_and(|s| !s.is_empty())
-                        {
-                            // A terminal refusal, truncation or schema failure can
-                            // discard a partial call. Only tool_use requires an object.
-                            let raw = part["partial"].as_str().unwrap();
-                            part["input"] = if self.contract.is_some() {
+                        if part["type"] == "tool_use" {
+                            // Only this block's stop makes its input available for delivery.
+                            // Missing input fails output validation independently of usage.
+                            let partial = part["partial"].take();
+                            let raw = partial.as_str().ok_or_else(invalid_response)?;
+                            part["input"] = if raw.is_empty() {
+                                part["initial_input"].take()
+                            } else if self.contract.is_some() {
                                 super::contract_usage::parse(raw.as_bytes()).unwrap_or(Value::Null)
                             } else {
                                 serde_json::from_str(raw).map_err(|_| invalid_response())?

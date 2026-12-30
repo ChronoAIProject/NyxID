@@ -135,11 +135,11 @@ impl StreamCheckpoints {
     pub(crate) async fn model_observation(
         &mut self,
         protocol: Protocol,
-        evidence: NativeUsageEvidence,
         charges: Option<Box<ModelChargeVector>>,
     ) {
-        if charges.is_some() {
-            self.publish(protocol, evidence, true, charges).await;
+        if let Some(charges) = charges {
+            self.publish(protocol, charges.native_usage.clone(), true, Some(charges))
+                .await;
         } else if self.recorder.as_ref().is_some_and(|r| r.last.is_some()) {
             self.invalidate().await;
         }

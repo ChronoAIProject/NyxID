@@ -861,7 +861,9 @@ private ChatGPT, Gemini, individual image and unknown reports add no writes.
 Anthropic interim counters merge in memory. Duplicate final reports are skipped.
 A later ambiguous relay report can withdraw a prior eligible checkpoint once.
 Platform models checkpoint only usage validated by their selected contract and
-tariff. A contradictory Claude frame leaves an earlier valid checkpoint intact.
+tariff. A later incomplete GPT-OSS usage report supersedes the previous totals
+and withdraws any earlier eligible checkpoint, regardless of read boundaries.
+A contradictory Claude frame leaves an earlier valid checkpoint intact.
 Without one, the reservation follows normal pending review.
 
 The optional meter `usage_checkpoint` remains separate from final quantities.

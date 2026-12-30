@@ -840,7 +840,9 @@ cumulative-floor residue. No native routing identity enters those records.
 
 Streaming uses bounded SSE framing, cumulative snapshots (never sums snapshots),
 sequence duplicate checks where the protocol provides them, and final-usage
-validation. Function arguments are released only when complete. Claude streams
+validation. Function arguments are released only when complete. Each Claude
+`tool_use` block requires its own `content_block_stop`. An unclosed call prevents
+delivery of the calls while valid final usage still settles. Claude streams
 ordinary text immediately. A later refusal ends the stream with `content_filter`.
 The executor holds text until the terminal reason and settlement only for
 [JSON schema output or strict tools](https://platform.claude.com/docs/en/build-with-claude/structured-outputs)
@@ -857,8 +859,10 @@ acceptance stops delivery. The executor continues decoding and checkpointing
 within the original dispatch deadline, byte and lease limits. It discards output
 and settles final evidence normally. Authority loss, lease loss and shutdown
 still stop transport. Without readiness, cancellation drops transport.
-Authoritative final usage already received still settles. Absent, malformed, truncated or
-out-of-contract evidence leaves a hold with `model_usage_pending`.
+Authoritative final usage already received still settles. For Responses v1 and
+GPT-OSS, invalid UTF-8 after the terminal event fails delivery but preserves
+that settlement even when both arrive in the same read. Absent, malformed,
+truncated or out-of-contract evidence leaves a hold with `model_usage_pending`.
 
 `platform_model_attempts` retains the immutable routing revision, route reference
 and credential-version digest privately. Dispatch also records the public model
@@ -1442,8 +1446,9 @@ next history prefix, the Claude adapter omits empty or whitespace-only text
 blocks only when the message also contains other content. Both Messages contracts
 omit blank text inside tool results and omit `content` from empty results.
 Storage and replay omit empty text blocks, including empty boundaries in older
-records. Comparison sorts object keys recursively and preserves array order and the
-spelling of numbers in tool arguments.
+records. Comparison sorts object keys recursively and preserves array order.
+The saved call also requires the original number spellings in its arguments.
+Earlier unsigned calls contribute their translated Messages values to the prefix.
 The adapter restores native call and result IDs and
 the original block order only when the route, credential reference, system,
 tools, preceding messages and visible answer match. If the same person copies

@@ -625,6 +625,36 @@ fn claude_tool_results_omit_blank_text_before_hashing() {
 }
 
 #[test]
+fn claude_earlier_unsigned_arguments_use_translated_numbers() {
+    let (mut plan, mut req) = configuration(Native::Claude, true);
+    contract_tests::upgrade(&mut plan, "claude-sonnet-5-6");
+    req.body["model"] = json!(plan.model.public_id);
+    let mut prepare = |args: &str| {
+        req.body["messages"] = json!([
+            {"role":"user","content":"check"},
+            {"role":"assistant","content":null,"tool_calls":[
+                {"id":"call_a","type":"function","function":{"name":"check","arguments":args}}
+            ]},
+            {"role":"tool","tool_call_id":"call_a","content":"ok"}
+        ]);
+        let prepared =
+            adapters::prepare(&plan.model, &plan.routes[0], plan.tariff.tariff(), &req).unwrap();
+        (
+            serde_json::to_vec(&prepared.body).unwrap(),
+            prepared.claude_prefix.unwrap(),
+        )
+    };
+    let original = prepare(r#"{"a":1.0,"b":2}"#);
+    assert_eq!(original, prepare(r#"{"a":1e0,"b":2}"#));
+    let integer = prepare(r#"{"a":1,"b":2}"#);
+    assert_ne!(original.0, integer.0);
+    assert_ne!(original.1, integer.1);
+    let reordered = prepare(r#"{"b":2,"a":1.0}"#);
+    assert_ne!(original.0, reordered.0);
+    assert_eq!(original.1, reordered.1);
+}
+
+#[test]
 fn claude_replay_sorts_nested_keys_and_preserves_arrays_and_number_text() {
     let (mut plan, mut req) = configuration(Native::Claude, false);
     contract_tests::upgrade(&mut plan, "claude-sonnet-5-6");
@@ -733,6 +763,111 @@ fn blank_text_beside_a_call_is_omitted_before_hashing_without_a_record() {
             only_blank
         );
     }
+}
+
+#[test]
+fn claude_unclosed_tool_block_is_incomplete_even_without_deltas() {
+    for v2 in [false, true] {
+        let (mut plan, _) = configuration(Native::Claude, false);
+        if v2 {
+            contract_tests::upgrade(&mut plan, "claude-sonnet-5-6");
+        }
+        for closed in [false, true] {
+            let mut decoder =
+                stream::Decoder::new(Native::Claude).with_contract(&plan.tariff.tariff().contract);
+            let mut frames = vec![
+                json!({"type":"message_start","message":{"usage":usage()}}),
+                json!({"type":"content_block_start","index":0,
+                       "content_block":{"type":"tool_use","id":"native","name":"check","input":{}}}),
+            ];
+            if closed {
+                frames.push(json!({"type":"content_block_stop","index":0}));
+            }
+            frames.extend([
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}),
+                json!({"type":"message_stop"}),
+            ]);
+            for frame in frames {
+                decoder
+                    .push(format!("data: {frame}\n\n").as_bytes())
+                    .unwrap();
+            }
+            let (output, evidence) = decoder.finish(true, "test").unwrap();
+            assert_eq!(evidence.output, Some(3));
+            if closed {
+                assert_eq!(output.unwrap().calls[0]["function"]["arguments"], "{}");
+            } else {
+                assert!(output.is_err());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn claude_unclosed_tool_block_withholds_calls_and_retains_final_usage() {
+    let (state, plan, mut request) = setup("claude-sonnet-5-6", false).await;
+    request.streaming = true;
+    request.body["stream"] = json!(true);
+    request.body["tools"] = json!([{"type":"function","function":{"name":"check"}}]);
+    let body = message(
+        "tool_use",
+        json!([
+            {"type":"thinking","thinking":"private","signature":"signed"},
+            {"type":"tool_use","name":"check","id":"native","input":{"city":"Oslo"}}
+        ]),
+    );
+    let server = MockServer::start().await;
+    let stop = json!({"type":"content_block_stop","index":1});
+    let frames = stream_message(&body).replace(&format!("data: {stop}\n\n"), "");
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(frames, "text/event-stream"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let runtime = Runtime::mocked(&server.uri());
+    let ctx = context(&state, &runtime, &Allowed);
+    let accepted = dispatch(&ctx, &plan, &request).await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let result = consume(&ctx, &plan, accepted, Some(&tx)).await;
+    drop(tx);
+    assert!(
+        matches!(result, Err(AppError::BillingProviderUnavailable(reason)) if reason == "model_response_unavailable")
+    );
+    assert!(rx.recv().await.is_none());
+    assert_eq!(
+        state
+            .db
+            .collection::<Document>(SIGNATURES)
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        state
+            .db
+            .collection::<Document>(ATTEMPTS)
+            .count_documents(doc! {"state":"evidence_saved"})
+            .await
+            .unwrap(),
+        1
+    );
+    let evidence = doc! {
+        "model_tariff.evidence.native_usage.input":8,
+        "model_tariff.evidence.native_usage.output":3,
+    };
+    assert_eq!(
+        state
+            .db
+            .collection::<Document>("usage_meter")
+            .count_documents(evidence)
+            .await
+            .unwrap(),
+        1
+    );
+    server.verify().await;
+    state.db.drop().await.unwrap();
 }
 
 #[tokio::test]

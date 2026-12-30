@@ -4,6 +4,7 @@ pub(crate) mod images_tests;
 mod resolution;
 mod review;
 mod signed_calls;
+mod stream_usage;
 use super::adapters::Native;
 use super::*;
 use crate::{

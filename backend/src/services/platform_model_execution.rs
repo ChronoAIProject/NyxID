@@ -827,21 +827,17 @@ pub(crate) async fn consume(
                 }
                 // A later frame can fail in the same read as a valid Messages report.
                 if checkpoints.is_enabled()
-                    && let Some((protocol, mut evidence)) = decoder.checkpoint()
+                    && let Some((protocol, report)) = decoder.checkpoint()
                 {
-                    if evidence.cache_write == Some(0) {
-                        for ttl in &plan.tariff.tariff().contract.cache_write_ttls {
-                            evidence.writes.entry(*ttl).or_insert(0);
+                    let charges = report.ok().and_then(|mut evidence| {
+                        if evidence.cache_write == Some(0) {
+                            for ttl in &plan.tariff.tariff().contract.cache_write_ttls {
+                                evidence.writes.entry(*ttl).or_insert(0);
+                            }
                         }
-                    }
-                    let charges = plan
-                        .tariff
-                        .usage(&evidence)
-                        .ok()
-                        .and_then(|u| u.model_charges);
-                    checkpoints
-                        .model_observation(protocol, evidence, charges)
-                        .await;
+                        plan.tariff.usage(&evidence).ok()?.model_charges
+                    });
+                    checkpoints.model_observation(protocol, charges).await;
                 }
                 let texts = texts?;
                 if overflow && !decoder.terminal {
