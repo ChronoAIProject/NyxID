@@ -885,10 +885,17 @@ each run separate.
 
 **Chat** opens a right-hand panel over the current workspace. The workspace
 keeps its selection, filters, scroll, map position and live updates. The map
-remains interactive beside the panel on desktop. On phones the panel fills
-the available height and traps focus. Close, Escape and Back dismiss it and
-restore focus to the last opener when it still exists. **Open in full page**
-opens the same chat in the assistant.
+remains interactive beside the panel on desktop. Links between the directory,
+workspaces, tasks and views keep the same chat open. On phones the panel fills
+the available height and traps focus. Close, Escape and Back dismiss the panel
+without leaving the current view and restore focus to the last opener when it
+still exists. **Open in full page** opens the same chat in the assistant.
+
+Each panel send or retry uses the current route's `workspace` and, when
+open, `item` for the [private turn](14-guild.md#assistant-workspaces).
+If you switch workspaces while a reply is running, guidance sent to that
+reply omits the new selection. The next message in the same chat uses
+the new workspace. The directory and full-page chat send neither identifier.
 
 The optional `chat` parameter addresses `agent:<local agent ID>`, an exact
 `nyxa-…` conversation or the private `setup` draft. Opening adds one

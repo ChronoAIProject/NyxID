@@ -2,6 +2,7 @@ import { showPreloadDrops } from "@/lib/assistant/skill-preload";
 import { ApiError } from "@/lib/api-client";
 import { historyErrorMessage, HISTORY_UNSUPPORTED } from "@/schemas/assistant-history-compat";
 import type { UploadedMessage } from "@/lib/assistant/uploads";
+import type { OpenWorkspace } from "@/lib/assistant/workspace-chat";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { nyxAgentTransport } from "@/lib/assistant/nyxagent-transport";
@@ -93,6 +94,7 @@ const deleteConversation = (id: string) => nyxAgentTransport.delete(id);
 const renameConversation = (id: string, title: string) => nyxAgentTransport.rename(id, title);
 
 export function useNyxAgentAssistantChat({
+  openWorkspace,
   selectedConversationId,
   onConversationAdopted,
   enabled = true,
@@ -101,6 +103,7 @@ export function useNyxAgentAssistantChat({
   reviewCardId,
   runId,
 }: {
+  readonly openWorkspace?: OpenWorkspace;
   readonly selectedConversationId?: string;
   readonly reviewCardId?: string;
   readonly runId?: string;
@@ -229,7 +232,7 @@ export function useNyxAgentAssistantChat({
         await liveSend(
           id, text, onConversationAdopted, draftAgent,
           uploads?.attachmentIds, uploads?.attachments, Boolean(id && !selectedConversationId),
-          undefined, model,
+          undefined, model, openWorkspace,
         );
       } finally {
         if (draft) setSendingDraft((current) => (current === draft ? undefined : current));
@@ -241,7 +244,7 @@ export function useNyxAgentAssistantChat({
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [selectedConversationId, onConversationAdopted, queryClient, userId, draftAgent?.id],
+    [selectedConversationId, onConversationAdopted, queryClient, userId, draftAgent?.id, openWorkspace],
   );
   const stop = useCallback(async () => {
     if (selectedConversationId) await nyxAgentTransport.stop(selectedConversationId);
@@ -384,7 +387,7 @@ export function useNyxAgentAssistantChat({
       ?? (nyxAgentTransport.getHistory(selectedConversationId)?.unsupported_history_items ? HISTORY_UNSUPPORTED : undefined),
     send,
     retry: (id: string, messageId: string) =>
-      nyxAgentTransport.retry(id, messageId, onConversationAdopted),
+      nyxAgentTransport.retry(id, messageId, onConversationAdopted, openWorkspace),
     checkRecovery: (id: string, messageId: string) =>
       nyxAgentTransport.checkRecovery(id, messageId),
     /** Reload the selected thread's transcript (after a context reset). */

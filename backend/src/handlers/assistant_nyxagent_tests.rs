@@ -9,6 +9,8 @@ use super::*;
 mod first_byte_outcome_tests;
 #[path = "assistant_guest_turn_tests.rs"]
 mod guest_turn_tests;
+#[path = "assistant_workspace_panel_tests.rs"]
+mod workspace_panel_tests;
 use crate::services::assistant_engine_policy as engine_policy;
 use crate::services::assistant_nyxagent::TurnResult;
 use crate::{

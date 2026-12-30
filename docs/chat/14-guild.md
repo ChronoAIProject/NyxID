@@ -86,6 +86,20 @@ The receiver verifies each candidate and returns accessible workspaces,
 effective roles, entry state and organizations eligible for creation. NyxID
 supplies organization names. No browser input selects the subject or candidates.
 
+The [workspace chat panel](05-frontend-ui.md#workspaces) can identify the
+open workspace and work item for one private, first-party owner message.
+The server uses the page's [live personal session](../OIDC.md#first-party-workspaces-token)
+to match the exact workspace ID in `getMe`, even when names coincide.
+Use the membership's name. Include a task key and title only when
+`getWorkItem` returns the requested item in that workspace. A missing or
+mismatched task leaves the workspace alone. Check the private turn and
+membership again before release. If verification fails or takes more than
+three seconds, omit the line and continue the chat. This also applies to
+the person's own specialists. Their [delegated read limits](#work-and-return-routing)
+stay in force.
+The [turn context](08-nyxagent-engine.md#session-instructions-and-per-turn-context)
+grants no tool access, supplies no tool selection and approves no change.
+
 The [first visit](05-frontend-ui.md#workspaces) offers private setup or
 name-only creation. A name suggests a prefix locally. Creating a personal
 workspace needs no agent and starts no work by itself.

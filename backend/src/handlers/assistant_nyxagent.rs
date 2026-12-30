@@ -45,6 +45,7 @@ use crate::{
         assistant_acknowledgement_service as acknowledgements,
         assistant_agent_credential_service::{self as credentials, AssistantCredential},
         assistant_nyxagent as engine, assistant_service,
+        assistant_workspaces::operations::panel,
         billing::route_inventory::BillingRoutePolicy,
     },
 };
@@ -3717,7 +3718,7 @@ async fn turns_inner(
     start.execution_enrollment = auth.execution_enrolled;
     start.org_access = org_access;
     let first_party = super::login_client_context::require_first_party_human(&auth).is_ok();
-    let mut browser_zone = None;
+    let mut context = TurnContext::default();
     if first_party {
         start.owner_instruction_source = Some(engine::OwnerInstructionSource::FirstPartyOwner);
         if let Some(capabilities) = parts
@@ -3729,7 +3730,11 @@ async fn turns_inner(
                 if part == "nyxbot-handoff-v1" {
                     start.note = Some(engine::HANDOFF_UI_NOTE.into());
                 } else if let Some(zone) = part.strip_prefix("timezone=") {
-                    browser_zone = zone.parse().ok();
+                    context.browser_zone = zone.parse().ok();
+                } else if let Some(id) = part.strip_prefix("workspace_id=") {
+                    context.workspace_id = Some(id);
+                } else if let Some(id) = part.strip_prefix("work_item_id=") {
+                    context.work_item_id = Some(id);
                 }
             }
         }
@@ -3754,19 +3759,7 @@ async fn turns_inner(
     let (row, receiver) = policies::with_request_cohort(
         user_id,
         policy_enabled,
-        box_nyxagent_future(|| {
-            start_turn_inner(
-                &state,
-                auth,
-                &start,
-                policy,
-                permit,
-                TurnContext {
-                    browser_zone,
-                    ..Default::default()
-                },
-            )
-        }),
+        box_nyxagent_future(|| start_turn_inner(&state, auth, &start, policy, permit, context)),
     )
     .await?;
     state
@@ -3880,7 +3873,7 @@ pub(crate) async fn start_turn_with_handoff(
         TurnContext {
             voice_request_id,
             handoff,
-            browser_zone: None,
+            ..Default::default()
         },
     ))
     .await
@@ -3888,6 +3881,8 @@ pub(crate) async fn start_turn_with_handoff(
 
 #[derive(Default)]
 struct TurnContext<'a> {
+    workspace_id: Option<&'a str>,
+    work_item_id: Option<&'a str>,
     voice_request_id: Option<&'a str>,
     handoff: Option<crate::services::machine_desktop_service::handoff::Continuation>,
     browser_zone: Option<chrono_tz::Tz>,
@@ -3900,6 +3895,8 @@ async fn start_turn_inner(
     policy: Option<BillingRoutePolicy>,
     permit: DirectChatPermit,
     TurnContext {
+        workspace_id,
+        work_item_id,
         voice_request_id,
         handoff,
         browser_zone,
@@ -4023,6 +4020,8 @@ async fn start_turn_inner(
             sender.subscribe(),
         );
     }
+    let selection =
+        workspace_id.and_then(|id| panel::Selection::new(&auth, &row, id, work_item_id));
     let driver = box_turn_driver(
         state.clone(),
         auth,
@@ -4039,7 +4038,13 @@ async fn start_turn_inner(
             reset_notified: false,
         },
     );
-    state.shutdown.spawn(driver);
+    if let Some(selection) = selection {
+        state
+            .shutdown
+            .spawn(panel::CURRENT.scope(selection, driver));
+    } else {
+        state.shutdown.spawn(driver);
+    }
     Ok((row, receiver))
 }
 

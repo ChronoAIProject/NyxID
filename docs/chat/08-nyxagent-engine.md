@@ -2358,6 +2358,7 @@ separate stable session instructions from volatile turn facts:
 | Published voice results since the previous user message | Input context; omitted for guests |
 | `turn.note`, sender identity, chat-app/asked-from/reply-channel location | Input context |
 | Current setup-handoff client capability | Input context |
+| [Open workspace and task](14-guild.md#assistant-workspaces) | One line of quoted data for the current private owner message |
 | Everyday account tools and Sandbox lookup guidance | Input context for a live private owner message to personal NyxBot |
 | Current upload listing, expired uploads and image fallback notices | Input context |
 | Event-turn payload and automatic continuation request | Input, as before |
@@ -2386,6 +2387,17 @@ a first-party human's admitted personal turn can initialize their own
 empty timezone preference. A malformed or missing hint leaves chat usable.
 Earlier replicas ignore this extra token. The raw header stays on NyxID.
 See [same-chat reminders](../NYXBOT_SCHEDULES.md#one-time-reminders-in-the-current-chat).
+
+The workspace panel may append `workspace_id=<id>` and `work_item_id=<id>`
+to the same header. Older servers ignore unknown entries. The strict
+turn body stays unchanged. Missing or invalid IDs carry no context of
+their own. Only a first-party human in a private chat with their own
+agent can supply these hints. Guest, shared, group, channel, invocation,
+automation and workspace execution turns receive none. The server quotes
+the verified workspace name and ID and optional task key and title as
+untrusted data. Limit the name, key and title to 80, 32 and 200 characters
+respectively, with an ellipsis for truncated text. Keep these hints out
+of history and stable instructions.
 
 The handler records the capability in the admitted turn. An eligible direct
 user turn supplies the exact fact `NyxID client capability: nyxbot-handoff-v1.`
