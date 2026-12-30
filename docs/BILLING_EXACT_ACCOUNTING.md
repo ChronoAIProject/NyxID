@@ -858,8 +858,11 @@ JSON parsing. A write waits at most one second. A database error, timeout or
 lost row predicate logs one metadata-only reason and disables checkpointing for
 that stream; bytes and normal finalization continue unchanged. Text, interim,
 private ChatGPT, Gemini, individual image and unknown reports add no writes.
-Anthropic interim counters merge in memory. Duplicate final reports are skipped;
-a later ambiguous report can withdraw a prior eligible checkpoint once.
+Anthropic interim counters merge in memory. Duplicate final reports are skipped.
+A later ambiguous relay report can withdraw a prior eligible checkpoint once.
+Platform models checkpoint only usage validated by their selected contract and
+tariff. A contradictory Claude frame leaves an earlier valid checkpoint intact.
+Without one, the reservation follows normal pending review.
 
 The optional meter `usage_checkpoint` remains separate from final quantities.
 Recovery promotes only a usable final report, atomically with its meter

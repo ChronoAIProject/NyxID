@@ -606,7 +606,12 @@ pub(super) fn prepare_with_signatures(
             let mut body = crate::services::pool_ai_service::anthropic_request(&request.body)?;
             super::claude::prepare_request(&native_model, &mut body)?;
             if super::certification::family_contract(&tariff.contract) {
-                claude_prefix = Some(super::claude::restore(&mut body, route, signatures)?);
+                claude_prefix = Some(super::claude::restore(
+                    &mut body,
+                    &request.body,
+                    route,
+                    signatures,
+                )?);
             } else {
                 for message in body["messages"].as_array_mut().ok_or_else(unsupported)? {
                     super::claude::omit_blank_text(&mut message["content"])?;

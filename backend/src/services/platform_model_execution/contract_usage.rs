@@ -147,6 +147,13 @@ pub(super) fn validate(native: Native, usage: &Value) -> AppResult<()> {
             }
             if let Some(details) = usage.get("output_tokens_details").filter(|v| !v.is_null()) {
                 counters(details, &["thinking_tokens"])?;
+                if let (Some(thinking), Some(output)) = (
+                    details["thinking_tokens"].as_i64(),
+                    usage["output_tokens"].as_i64(),
+                ) && thinking > output
+                {
+                    return Err(invalid_response());
+                }
             }
             if let Some(tools) = usage.get("server_tool_use").filter(|v| !v.is_null()) {
                 zero_counters(tools, &["web_search_requests", "web_fetch_requests"])?;
@@ -351,14 +358,8 @@ pub(super) fn evidence(
         }
         Native::Claude => {
             e.cache_write = usage["cache_creation_input_tokens"].as_i64();
-            if let Some(n) = usage.pointer("/output_tokens_details/thinking_tokens") {
-                let n = n.as_i64().ok_or_else(invalid_response)?;
-                if e.output.is_none_or(|output| n > output) {
-                    return Err(invalid_response());
-                }
-                // Aggregate billing only; this observability counter is inclusive.
-                e.reasoning = Some(n);
-            }
+            // Aggregate billing only. The inclusive counter was checked above.
+            e.reasoning = usage["output_tokens_details"]["thinking_tokens"].as_i64();
         }
         Native::Gemini => {
             if !c.bill_tool_input && e.tool_input != Some(0) {

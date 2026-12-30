@@ -795,14 +795,13 @@ pub(crate) async fn consume(
         .ok_or_else(adapters::invalid_response)?
         .billing_request_id
         .clone();
-    let maximum = plan.tariff.tariff().bounds.max_response_bytes as usize;
+    let mut remaining = plan.tariff.tariff().bounds.max_response_bytes as usize;
     let mut decoder = stream::Decoder::new(native).with_contract(&plan.tariff.tariff().contract);
     let mut checkpoints = ctx.billing.stream_checkpoints(
         &metered,
         sender.is_some() && native != adapters::Native::Gemini,
     );
     let mut buffer = Zeroizing::new(Vec::new());
-    let mut size = 0usize;
     let mut clean = false;
     let mut delivery = sender;
     let mut marked = false;
@@ -814,20 +813,21 @@ pub(crate) async fn consume(
             && let Some(chunk) = upstream.next().await
         {
             let chunk = chunk.map_err(|_| adapters::invalid_response())?;
-            size = size
-                .checked_add(chunk.len())
-                .filter(|n| *n <= maximum)
-                .ok_or_else(adapters::invalid_response)?;
+            let len = chunk.len().min(remaining);
+            remaining -= len;
+            let overflow = len < chunk.len();
+            if overflow && (sender.is_none() || native != adapters::Native::Claude) {
+                return Err(adapters::invalid_response());
+            }
             if sender.is_some() {
-                let texts = match decoder.push(&chunk) {
-                    Ok(texts) => texts,
-                    Err(error) => {
-                        checkpoints.invalidate().await;
-                        return Err(error);
-                    }
-                };
+                // Only the bytes through message_stop count against the response bound.
+                let texts = decoder.push(&chunk[..len]);
+                if texts.is_err() && native != adapters::Native::Claude {
+                    checkpoints.invalidate().await;
+                }
+                // A later frame can fail in the same read as a valid Messages report.
                 if checkpoints.is_enabled()
-                    && let Some((protocol, mut evidence, final_report)) = decoder.checkpoint()
+                    && let Some((protocol, mut evidence)) = decoder.checkpoint()
                 {
                     if evidence.cache_write == Some(0) {
                         for ttl in &plan.tariff.tariff().contract.cache_write_ttls {
@@ -840,8 +840,12 @@ pub(crate) async fn consume(
                         .ok()
                         .and_then(|u| u.model_charges);
                     checkpoints
-                        .model_observation(protocol, evidence, final_report, charges)
+                        .model_observation(protocol, evidence, charges)
                         .await;
+                }
+                let texts = texts?;
+                if overflow && !decoder.terminal {
+                    return Err(adapters::invalid_response());
                 }
                 if defer_text {
                     continue;

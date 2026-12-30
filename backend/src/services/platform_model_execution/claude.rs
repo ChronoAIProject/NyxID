@@ -9,7 +9,7 @@ use crate::{
     models::platform_model::ModelRoute,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use zeroize::Zeroizing;
@@ -36,6 +36,25 @@ pub(super) fn omit_blank_text(content: &mut Value) -> AppResult<()> {
     };
     if parts.len() > 1 && !parts.iter().all(blank) {
         parts.retain(|part| !blank(part));
+    }
+    for result in parts
+        .iter_mut()
+        .filter(|part| part["type"] == "tool_result")
+    {
+        let empty = match result.get_mut("content") {
+            Some(Value::Array(blocks)) => {
+                blocks.retain(|block| !blank(block));
+                blocks.is_empty()
+            }
+            Some(Value::String(text)) => text.trim().is_empty(),
+            _ => false,
+        };
+        if empty {
+            result
+                .as_object_mut()
+                .ok_or_else(unsupported)?
+                .remove("content");
+        }
     }
     Ok(())
 }
@@ -84,8 +103,36 @@ pub(super) fn server_block(kind: &str) -> bool {
 pub(super) type Prefix = [u8; 32];
 
 fn digest(value: impl Serialize) -> AppResult<Prefix> {
-    let bytes = Zeroizing::new(serde_json::to_vec(&value).map_err(|_| unsupported())?);
+    let mut canonical = serde_json::to_value(value).map_err(|_| unsupported())?;
+    canonical.sort_all_objects();
+    let bytes = Zeroizing::new(serde_json::to_vec(&canonical).map_err(|_| unsupported())?);
     Ok(Sha256::digest(bytes.as_slice()).into())
+}
+
+// Chat exposes the serialized input as a string. Parsing it into a Messages
+// object can erase edits such as 1.0 to 1e0. Compare each original token with
+// the spelling the Chat adapter emits, only for a candidate replay.
+fn same_number_text(input: &Value, raw: &str) -> bool {
+    match input {
+        Value::Number(n) => raw == n.to_string(),
+        Value::Array(items) => serde_json::from_str::<Vec<&RawValue>>(raw).is_ok_and(|values| {
+            items.len() == values.len()
+                && items
+                    .iter()
+                    .zip(values)
+                    .all(|(item, value)| same_number_text(item, value.get()))
+        }),
+        Value::Object(fields) => {
+            serde_json::from_str::<HashMap<String, &RawValue>>(raw).is_ok_and(|values| {
+                fields.iter().all(|(key, item)| {
+                    values
+                        .get(key)
+                        .is_some_and(|value| same_number_text(item, value.get()))
+                })
+            })
+        }
+        _ => true,
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -165,7 +212,12 @@ impl Turn {
         Ok(())
     }
 
-    fn replay(self, content: &mut Value, ids: &mut HashMap<String, String>) -> AppResult<()> {
+    fn replay(
+        self,
+        content: &mut Value,
+        ids: &mut HashMap<String, String>,
+        arguments: &HashMap<&str, &str>,
+    ) -> AppResult<()> {
         let parts = content.as_array().ok_or_else(unsupported)?;
         let mut text = String::new();
         let mut calls = Vec::new();
@@ -176,7 +228,13 @@ impl Turn {
                 _ => return Err(unsupported()),
             }
         }
-        if digest((&text, &calls))? != self.visible {
+        if digest((&text, &calls))? != self.visible
+            || calls.iter().any(|(id, _, input)| {
+                id.as_str()
+                    .and_then(|id| arguments.get(id))
+                    .is_none_or(|raw| !same_number_text(input, raw))
+            })
+        {
             return Ok(());
         }
         let mut calls = calls.into_iter();
@@ -209,6 +267,7 @@ impl Turn {
 // An edited, compacted or expired history must not inherit stale reasoning.
 pub(super) fn restore(
     body: &mut Value,
+    chat: &Value,
     route: &ModelRoute,
     signatures: &Signatures,
 ) -> AppResult<Prefix> {
@@ -219,6 +278,19 @@ pub(super) fn restore(
         &body["system"],
         &body["tools"],
     ))?;
+    let arguments: HashMap<_, _> = chat["messages"]
+        .as_array()
+        .ok_or_else(unsupported)?
+        .iter()
+        .filter_map(|message| message["tool_calls"].as_array())
+        .flatten()
+        .filter_map(|call| {
+            Some((
+                call["id"].as_str()?,
+                call["function"]["arguments"].as_str()?,
+            ))
+        })
+        .collect();
     let mut ids = HashMap::<String, String>::new();
     for message in body["messages"].as_array_mut().ok_or_else(unsupported)? {
         let content = &mut message["content"];
@@ -239,7 +311,7 @@ pub(super) fn restore(
             let (expected, turn): (Prefix, Turn) =
                 serde_json::from_str(saved).map_err(|_| unsupported())?;
             if prefix == expected {
-                turn.replay(content, &mut ids)?;
+                turn.replay(content, &mut ids, &arguments)?;
             }
         }
         // Replay compares the original visible text. The next prefix covers

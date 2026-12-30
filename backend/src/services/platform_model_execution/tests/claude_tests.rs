@@ -312,6 +312,186 @@ fn null_message_delta_counters_preserve_the_start_snapshot() {
 }
 
 #[test]
+fn claude_checkpoint_requires_consistent_usage() {
+    let (mut plan, _) = configuration(Native::Claude, false);
+    contract_tests::upgrade(&mut plan, "claude-sonnet-5-6");
+    let mut initial = usage();
+    initial["cache_read_input_tokens"] = Value::Null;
+    initial["cache_creation_input_tokens"] = Value::Null;
+    for (start, end, thinking) in [(3, 3, 4), (3, 6, 4), (5, 3, 4)] {
+        initial["output_tokens"] = json!(start);
+        initial["output_tokens_details"] = json!({"thinking_tokens":thinking});
+        let mut decoder =
+            stream::Decoder::new(Native::Claude).with_contract(&plan.tariff.tariff().contract);
+        for event in [
+            json!({"type":"message_start","message":{"usage":initial}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":end}}),
+            json!({"type":"message_stop"}),
+        ] {
+            if decoder
+                .push(format!("data: {event}\n\n").as_bytes())
+                .is_err()
+            {
+                break;
+            }
+        }
+        assert!(decoder.checkpoint().is_none());
+        assert!(decoder.finish(true, "test").is_err());
+    }
+}
+
+#[tokio::test]
+async fn claude_checkpoint_recovery_skips_contradictory_usage() {
+    funded_claude_recovery(None).await;
+}
+
+#[tokio::test]
+async fn claude_checkpoint_recovery_preserves_an_earlier_valid_report() {
+    for same_chunk in [false, true] {
+        funded_claude_recovery(Some(same_chunk)).await;
+    }
+}
+
+async fn funded_claude_recovery(prior_in_same_chunk: Option<bool>) {
+    let prior = prior_in_same_chunk.is_some();
+    test_utils::init_test_audit_chain_hmac_key();
+    let (state, mut plan, mut request) = setup("claude-sonnet-5-6", false).await;
+    let db = &state.db;
+    let server = MockServer::start().await;
+    let config = fund_plan(&state, &mut plan, &server).await;
+    let billing = BillingService::new(db.clone(), Arc::new(config));
+    let runtime = Runtime::mocked(&server.uri());
+    let mut ctx = context(&state, &runtime, &Allowed);
+    ctx.billing = &billing;
+    request.streaming = true;
+    request.body["stream"] = json!(true);
+    let mut body = message("end_turn", json!([{"type":"text","text":"answer"}]));
+    body["usage"]["cache_read_input_tokens"] = Value::Null;
+    body["usage"]["cache_creation_input_tokens"] = Value::Null;
+    body["usage"]["output_tokens_details"] = json!({"thinking_tokens":if prior {2} else {4}});
+    serve(&server, &body, true).await;
+    let mut accepted = dispatch(&ctx, &plan, &request).await.unwrap();
+    let id = accepted
+        .metered
+        .route
+        .as_ref()
+        .unwrap()
+        .billing_request_id
+        .clone();
+    if let Some(same_chunk) = prior_in_same_chunk {
+        let frames = stream_message(&body);
+        let (start, stop) = frames.split_at(frames.rfind("data: ").unwrap());
+        let bad = json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},
+            "usage":{"output_tokens":3,"output_tokens_details":{"thinking_tokens":4}}});
+        let tail = format!("data: {bad}\n\n{stop}");
+        let frames = if same_chunk {
+            vec![format!("{start}{tail}")]
+        } else {
+            vec![start.to_owned(), tail]
+        };
+        let chunks = frames
+            .into_iter()
+            .map(|s| Ok::<_, std::io::Error>(bytes::Bytes::from(s)));
+        accepted.response =
+            http::Response::new(reqwest::Body::wrap_stream(tokio_stream::iter(chunks))).into();
+    }
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    assert!(consume(&ctx, &plan, accepted, Some(&tx)).await.is_err());
+    let attempts = db.collection::<Document>(ATTEMPTS);
+    let meters = db.collection::<Document>("usage_meter");
+    assert_eq!(
+        attempts
+            .count_documents(doc! {"_id":&id,"state":"pending_review",
+            "reason":"missing_or_invalid_final_evidence"})
+            .await
+            .unwrap(),
+        1
+    );
+    let components = plan.tariff.tariff().components.len() as u64;
+    assert_eq!(
+        meters
+            .count_documents(doc! {"billing_request_id":&id,
+            "funding":{"$type":"object"},"forwarded":true,"released":false,"quantity":null})
+            .await
+            .unwrap(),
+        components
+    );
+    let checkpoints = meters
+        .count_documents(doc! {"usage_checkpoint.model_charges":{"$type":"object"}})
+        .await
+        .unwrap();
+    // The normal resolution sweep attempts checkpoint recovery before reviewing the hold.
+    billing::model_resolution::sweep(db).await.unwrap();
+    let attempt = attempts
+        .find_one(doc! {"_id":&id,"last_review_at":{"$exists":true}})
+        .await
+        .unwrap()
+        .unwrap();
+    if prior {
+        assert_eq!(attempt.get_str("state"), Ok("evidence_saved"));
+        let recovered = doc! {
+            "usage_checkpoint.recovered":true,
+            "model_tariff.evidence.native_usage.reasoning":2,
+            "model_tariff.evidence.native_usage.output":3,
+        };
+        assert_eq!(meters.count_documents(recovered).await.unwrap(), 1);
+    } else {
+        // This fixture's hold is within the normal daily write-off budget.
+        assert_eq!(attempt.get_str("state"), Ok("written_off"));
+        assert_eq!(
+            meters
+                .count_documents(doc! {"quantity":null,"model_tariff.evidence":null,
+                "pending_platform_usage":null,"usage_checkpoint.recovered":{"$ne":true}})
+                .await
+                .unwrap(),
+            components
+        );
+        assert_eq!(
+            db.collection::<Document>("billing_ledger")
+                .count_documents(doc! {"movement":"usage_settled"})
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    assert_eq!(checkpoints, u64::from(prior));
+    assert_eq!(
+        billing::usage_checkpoint::recover_request(db, &id, None)
+            .await
+            .unwrap(),
+        0
+    );
+    state.db.drop().await.unwrap();
+}
+
+#[test]
+fn claude_message_stop_is_independent_of_chunk_boundaries() {
+    let (mut plan, _) = configuration(Native::Claude, true);
+    contract_tests::upgrade(&mut plan, "claude-sonnet-5-6");
+    let decoder =
+        || stream::Decoder::new(Native::Claude).with_contract(&plan.tariff.tariff().contract);
+    let body = message("end_turn", json!([{"type":"text","text":"café"}]));
+    let frames = stream_message(&body);
+    let mut incomplete = decoder();
+    incomplete
+        .push(&frames.as_bytes()[..frames.rfind("data: ").unwrap()])
+        .unwrap();
+    assert!(incomplete.finish(true, "test").is_err());
+    for tail in [&b": partial"[..], b"data: {}\n\n", b"data: \xff\n\n"] {
+        let wire = [frames.as_bytes(), tail].concat();
+        for cut in 0..=wire.len() {
+            let mut d = decoder();
+            let mut text = d.push(&wire[..cut]).unwrap();
+            text.extend(d.push(&wire[cut..]).unwrap());
+            let (out, evidence) = d.finish(true, "test").unwrap();
+            assert_eq!(text.concat(), "café");
+            assert_eq!(out.unwrap().text, "café");
+            assert_eq!(evidence.output, Some(3));
+        }
+    }
+}
+
+#[test]
 fn unknown_usage_logs_safe_names_only() {
     let (capture, _guard) = super::review::capture_warnings();
     for u in [
@@ -402,6 +582,100 @@ async fn claude_final_stops_settle_without_replaying_or_exposing_failed_tools() 
     );
     server.verify().await;
     state.db.drop().await.unwrap();
+}
+
+#[test]
+fn claude_tool_results_omit_blank_text_before_hashing() {
+    for v2 in [false, true] {
+        let (mut plan, mut request) = configuration(Native::Claude, true);
+        if v2 {
+            contract_tests::upgrade(&mut plan, "claude-sonnet-5-6");
+        }
+        request.body["model"] = json!(plan.model.public_id);
+        request.body["messages"] = json!([
+            {"role":"user","content":"check"},
+            {"role":"assistant","content":null,"tool_calls":[
+                {"id":"call_a","type":"function","function":{"name":"check","arguments":"{}"}},
+                {"id":"call_b","type":"function","function":{"name":"check","arguments":"{}"}}
+            ]},
+            {"role":"tool","tool_call_id":"call_a","content":[
+                {"type":"text","text":"\n\n"},{"type":"text","text":" one "},{"type":"text","text":""},
+                {"type":"text","text":"two"}]},
+            {"role":"tool","tool_call_id":"call_b","content":[
+                {"type":"text","text":""},{"type":"text","text":" \t\n"}]}
+        ]);
+        let prepare = |req: &Request| {
+            adapters::prepare(&plan.model, &plan.routes[0], plan.tariff.tariff(), req).unwrap()
+        };
+        let actual = prepare(&request);
+        let kept = json!([{"type":"text","text":" one "},{"type":"text","text":"two"}]);
+        assert_eq!(
+            actual.body["messages"][2]["content"],
+            json!([
+                {"type":"tool_result","tool_use_id":"call_a","content":kept},
+                {"type":"tool_result","tool_use_id":"call_b"}
+            ])
+        );
+        request.body["messages"][2]["content"] = kept;
+        request.body["messages"][3]["content"] = json!("\n\n");
+        let cleaned = prepare(&request);
+        assert_eq!(actual.body, cleaned.body);
+        assert_eq!(actual.claude_prefix, cleaned.claude_prefix);
+    }
+}
+
+#[test]
+fn claude_replay_sorts_nested_keys_and_preserves_arrays_and_number_text() {
+    let (mut plan, mut req) = configuration(Native::Claude, false);
+    contract_tests::upgrade(&mut plan, "claude-sonnet-5-6");
+    req.body["model"] = json!(plan.model.public_id);
+    let tariff = plan.tariff.tariff();
+    let route = &plan.routes[0];
+    let first = adapters::prepare(&plan.model, route, tariff, &req).unwrap();
+    let reply = message(
+        "tool_use",
+        json!([
+            {"type":"thinking","thinking":"private","signature":"signed"},
+            {"type":"tool_use","id":"native","name":"check","input":{"a":[{"x":1.0,"y":2},3],"b":true}}
+        ]),
+    );
+    let mut out =
+        adapters::output_contract(Native::Claude, &reply, "turn", &tariff.contract).unwrap();
+    let mut saved = signatures::Signatures::default();
+    out.claude_turn
+        .take()
+        .unwrap()
+        .bind(first.claude_prefix.unwrap(), &mut saved)
+        .unwrap();
+    req.body["messages"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant","content":null,"tool_calls":out.calls}),
+        json!({"role":"tool","tool_call_id":out.calls[0]["id"],"content":"ok"}),
+    ]);
+    let prepare = |req: &Request| {
+        adapters::prepare_with_signatures(&plan.model, route, tariff, req, &saved).unwrap()
+    };
+    let original = prepare(&req);
+    assert_eq!(original.body["messages"][1]["content"], reply["content"]);
+    for (args, matches) in [
+        (r#"{"b":true, "a":[{"y":2,"x":1.0},3]}"#, true),
+        (r#"{"a":[3,{"x":1.0,"y":2}],"b":true}"#, false),
+        (r#"{"a":[{"x":1,"y":2},3],"b":true}"#, false),
+        (r#"{"a":[{"x":1.00,"y":2},3],"b":true}"#, false),
+        (r#"{"a":[{"x":1e0,"y":2},3],"b":true}"#, false),
+    ] {
+        req.body["messages"][1]["tool_calls"][0]["function"]["arguments"] = json!(args);
+        let prepared = prepare(&req);
+        assert_eq!(
+            prepared.body["messages"][1]["content"][0]["type"] == "thinking",
+            matches,
+            "{args}"
+        );
+        assert_eq!(
+            prepared.body["messages"][2]["content"][0]["tool_use_id"] == "native",
+            matches
+        );
+        assert_eq!(prepared.claude_prefix == original.claude_prefix, matches);
+    }
 }
 
 #[test]
@@ -961,6 +1235,7 @@ async fn claude_stream_finishes_at_message_stop_and_rejects_unknown_stops_after_
         ("refusal", false, true),
         ("end_turn", false, false),
         ("end_turn", true, false),
+        ("oversize", false, false),
         ("future_stop", false, false),
         ("interrupted", false, true),
         ("interrupted", true, true),
@@ -969,7 +1244,12 @@ async fn claude_stream_finishes_at_message_stop_and_rejects_unknown_stops_after_
         request.streaming = true;
         request.body["stream"] = json!(true);
         let server = MockServer::start().await;
-        let body = message(reason, json!([{"type":"text","text":"first"}]));
+        let stop = if reason == "oversize" {
+            "end_turn"
+        } else {
+            reason
+        };
+        let body = message(stop, json!([{"type":"text","text":"first"}]));
         serve(&server, &body, true).await;
         let runtime = Runtime::mocked(&server.uri());
         let ctx = context(&state, &runtime, &Allowed);
@@ -1011,10 +1291,17 @@ async fn claude_stream_finishes_at_message_stop_and_rejects_unknown_stops_after_
                 );
             }
             if reason != "interrupted" {
-                upstream
-                    .send(Ok(bytes::Bytes::copy_from_slice(end.as_bytes())))
-                    .await
-                    .unwrap();
+                let mut chunk = end.as_bytes().to_vec();
+                if !enforced && stop == "end_turn" {
+                    let limit = plan.tariff.tariff().bounds.max_response_bytes as usize;
+                    let comment = format!(": {}\n\n", " ".repeat(limit));
+                    chunk = if reason == "oversize" {
+                        format!("{comment}{end}").into_bytes()
+                    } else {
+                        format!("{end}{comment}").into_bytes()
+                    };
+                }
+                upstream.send(Ok(bytes::Bytes::from(chunk))).await.unwrap();
             }
             if reset {
                 upstream

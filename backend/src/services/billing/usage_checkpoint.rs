@@ -22,13 +22,6 @@ use crate::{
 const VERSION: i32 = 1;
 const MAX_COMPONENTS: usize = 128;
 
-pub(crate) fn partial_evidence(
-    value: &serde_json::Value,
-    protocol: Protocol,
-) -> Option<NativeUsageEvidence> {
-    parser::evidence(value, protocol).ok()
-}
-
 // A checkpoint is a best-effort crash bridge, not a condition of delivery. One
 // second bounds the added wait even when server selection or a write hangs.
 pub(crate) const CHECKPOINT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
@@ -143,10 +136,9 @@ impl StreamCheckpoints {
         &mut self,
         protocol: Protocol,
         evidence: NativeUsageEvidence,
-        final_report: bool,
         charges: Option<Box<ModelChargeVector>>,
     ) {
-        if final_report && charges.is_some() {
+        if charges.is_some() {
             self.publish(protocol, evidence, true, charges).await;
         } else if self.recorder.as_ref().is_some_and(|r| r.last.is_some()) {
             self.invalidate().await;

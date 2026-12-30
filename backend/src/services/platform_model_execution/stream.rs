@@ -1,5 +1,8 @@
 use super::adapters::{self, Native, Output, invalid_response};
-use crate::errors::AppResult;
+use crate::{
+    errors::AppResult, models::usage_checkpoint::UsageCheckpointProtocol as Protocol,
+    services::billing::model_usage::Evidence,
+};
 use serde_json::{Value, json};
 
 /// Bounded cumulative usage; no addition of repeated provider usage snapshots.
@@ -14,7 +17,7 @@ pub(super) struct Decoder {
     usage: Option<Value>,
     pub terminal: bool,
     sequence: Option<(i64, Value)>,
-    claude_final_usage: bool,
+    claude_final_usage: Option<Box<Evidence>>,
     gemini_final_usage: bool,
     chat_final_usage: bool,
 }
@@ -38,7 +41,7 @@ impl Decoder {
             usage: None,
             terminal: false,
             sequence: None,
-            claude_final_usage: false,
+            claude_final_usage: None,
             gemini_final_usage: false,
             chat_final_usage: false,
         }
@@ -52,21 +55,19 @@ impl Decoder {
         }
         self
     }
-    fn evidence(
-        &self,
-        usage: &Value,
-    ) -> AppResult<crate::services::billing::model_usage::Evidence> {
+    fn evidence(&self) -> AppResult<Evidence> {
         if self.invalid_usage {
             return Err(invalid_response());
         }
+        let usage = self.usage.as_ref().ok_or_else(invalid_response)?;
         match &self.contract {
             Some(c) => super::contract_usage::evidence(self.native, usage, c),
             None => adapters::evidence(self.native, usage),
         }
     }
-    pub fn partial_evidence(&self) -> Option<crate::services::billing::model_usage::Evidence> {
-        let usage = self.usage.as_ref()?;
+    pub fn partial_evidence(&self) -> Option<Evidence> {
         if self.native == Native::Gemini {
+            let usage = self.usage.as_ref()?;
             if self.invalid_usage || !usage.is_object() {
                 return None;
             }
@@ -75,46 +76,37 @@ impl Decoder {
             return crate::services::billing::model_usage::parse_usage(self.native.family(), usage)
                 .ok();
         }
-        self.evidence(usage).ok()
+        self.evidence().ok()
     }
-    pub fn checkpoint(
-        &self,
-    ) -> Option<(
-        crate::models::usage_checkpoint::UsageCheckpointProtocol,
-        crate::services::billing::model_usage::Evidence,
-        bool,
-    )> {
-        use crate::models::usage_checkpoint::UsageCheckpointProtocol as Protocol;
-        let (protocol, final_report) = match self.native {
-            Native::Responses => (Protocol::Responses, self.terminal),
-            Native::Claude => (Protocol::Messages, self.claude_final_usage),
-            Native::GptOss => (Protocol::ChatCompletions, self.chat_final_usage),
+    pub fn checkpoint(&self) -> Option<(Protocol, Evidence)> {
+        match self.native {
+            Native::Responses if self.terminal => {
+                Some((Protocol::Responses, self.partial_evidence()?))
+            }
+            // A later frame cannot replace the validated message_delta.
+            Native::Claude => Some((
+                Protocol::Messages,
+                self.claude_final_usage.as_deref()?.clone(),
+            )),
+            Native::GptOss if self.chat_final_usage => {
+                Some((Protocol::ChatCompletions, self.partial_evidence()?))
+            }
             // Gemini may send its final counters after finishReason. Without
             // EOF, a received snapshot has no established finality contract.
-            Native::Gemini => (Protocol::Gemini, false),
-        };
-        if !final_report {
-            return None;
+            _ => None,
         }
-        let evidence = self.partial_evidence().or_else(|| {
-            crate::services::billing::usage_checkpoint::partial_evidence(
-                self.usage.as_ref()?,
-                protocol,
-            )
-        })?;
-        Some((protocol, evidence, final_report))
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> AppResult<Vec<String>> {
         let mut texts = vec![];
-        let events = match self.decoder.push(bytes) {
-            Ok(events) => events,
-            Err(error) => {
-                self.invalid_usage |= self.contract.is_some();
-                return Err(error);
-            }
-        };
-        for event in events {
+        if self.native == Native::Claude && self.terminal {
+            return Ok(texts);
+        }
+        for &byte in bytes {
+            let Some(event) = self.decoder.push_byte(byte) else {
+                continue;
+            };
+            let event = event.inspect_err(|_| self.invalid_usage |= self.contract.is_some())?;
             if event.data == "[DONE]" {
                 if self.terminal
                     || self.native != Native::GptOss
@@ -323,7 +315,7 @@ impl Decoder {
                         }
                     }
                     Some("message_delta") => {
-                        if self.claude_final_usage
+                        if self.claude_final_usage.is_some()
                             || data["usage"]["output_tokens"]
                                 .as_i64()
                                 .is_none_or(|n| n < 0)
@@ -331,7 +323,6 @@ impl Decoder {
                             return Err(invalid_response());
                         }
                         super::claude::finish(&data["delta"]["stop_reason"])?;
-                        self.claude_final_usage = true;
                         self.body["stop_reason"] = data["delta"]["stop_reason"].clone();
                         let usage = self
                             .usage
@@ -344,12 +335,14 @@ impl Decoder {
                                 usage.insert(k.clone(), v.clone());
                             }
                         }
+                        self.claude_final_usage = Some(Box::new(self.evidence()?));
                     }
                     Some("message_stop") => {
-                        if !self.claude_final_usage {
+                        if self.claude_final_usage.is_none() {
                             return Err(invalid_response());
                         }
                         self.terminal = true;
+                        break;
                     }
                     Some("ping") => {}
                     _ => return Err(invalid_response()),
@@ -470,10 +463,7 @@ impl Decoder {
         &mut self,
         clean_eof: bool,
         id: &str,
-    ) -> AppResult<(
-        AppResult<Output>,
-        crate::services::billing::model_usage::Evidence,
-    )> {
+    ) -> AppResult<(AppResult<Output>, Evidence)> {
         if (self.contract.is_some() || self.native == Native::Gemini)
             && self.decoder.has_incomplete_event()
         {
@@ -490,13 +480,16 @@ impl Decoder {
         if !self.terminal || self.invalid_usage {
             return Err(invalid_response());
         }
-        let usage = self.usage.as_ref().ok_or_else(invalid_response)?;
+        let evidence = match &self.claude_final_usage {
+            Some(evidence) => evidence.as_ref().clone(),
+            None => self.evidence()?,
+        };
         Ok((
             match &self.contract {
                 Some(c) => adapters::output_contract(self.native, &self.body, id, c),
                 None => adapters::output(self.native, &self.body, id, false),
             },
-            self.evidence(usage)?,
+            evidence,
         ))
     }
 }

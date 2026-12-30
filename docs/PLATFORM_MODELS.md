@@ -846,7 +846,8 @@ The executor holds text until the terminal reason and settlement only for
 [JSON schema output or strict tools](https://platform.claude.com/docs/en/build-with-claude/structured-outputs)
 on the native request. The Chat gateway currently admits neither option for
 Claude. A valid Claude `message_stop` ends the read immediately, even on an open
-connection. An earlier break or an unknown stop reason ends delivery with a
+connection. The decoder ignores any following bytes in the same chunk.
+An earlier break or an unknown stop reason ends delivery with a
 stream error and no completion marker.
 Gemini and Claude v2 commit private function-call state before sending the
 tool-calls chunk. Public chunks omit native identifiers, headers, reasoning
@@ -1383,7 +1384,8 @@ the exact configured TTL breakdown.
   unchanged. The final
   [MessageDeltaUsage](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/message_delta_usage.py)
   supplies a numeric `output_tokens`. The merged evidence requires nonnegative
-  integers for input, output and both cache totals.
+  integers for input, output and both cache totals. Each frame and the merged
+  report must keep thinking tokens within the reported output count.
   A known five-minute or one-hour counter outside the tariff is allowed
   only at zero. Positive writes need a complete priced partition.
   [Stop reasons](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons)
@@ -1437,12 +1439,18 @@ and public model. It retains signed and redacted blocks, text boundaries, call
 ID mappings and comparison digests. It excludes visible text, tool arguments,
 results and prompts. After checking any saved turn and before computing the
 next history prefix, the Claude adapter omits empty or whitespace-only text
-blocks only when the message also contains other content. Storage and replay omit
-empty text blocks, including empty boundaries in older records.
+blocks only when the message also contains other content. Both Messages contracts
+omit blank text inside tool results and omit `content` from empty results.
+Storage and replay omit empty text blocks, including empty boundaries in older
+records. Comparison sorts object keys recursively and preserves array order and the
+spelling of numbers in tool arguments.
 The adapter restores native call and result IDs and
 the original block order only when the route, credential reference, system,
-tools, preceding messages and visible answer match. Changed or expired
-history omits the reasoning. See [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking).
+tools, preceding messages and visible answer match. If the same person copies
+matching history and the original public call IDs into another conversation on
+the same model, the adapter restores the private blocks for Claude and keeps
+them out of public answers. Changed or expired history omits the reasoning.
+See [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking).
 Older replicas ignore Claude state. Upgrade all serving replicas before
 enabling these models. Failure to retain private state withholds the call. Valid final usage settles and missing final
 evidence leaves the hold pending.
