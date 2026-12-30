@@ -167,7 +167,7 @@ impl AssistantPage<'_> {
                 }
                 "/assistant".into()
             }
-            Self::Offer { id } => format!("/billing/offers/{id}"),
+            Self::Offer { id } => format!("/credits/offers/{id}"),
             Self::Billing { tab, section } => {
                 query
                     .append_pair("panel", "billing")
@@ -313,7 +313,7 @@ mod tests {
                 Offer {
                     id: uuid::Uuid::nil(),
                 },
-                "/billing/offers/00000000-0000-0000-0000-000000000000",
+                "/credits/offers/00000000-0000-0000-0000-000000000000",
             ),
             (
                 Billing {

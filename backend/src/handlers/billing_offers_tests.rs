@@ -182,16 +182,17 @@ async fn offers_are_closed_until_enabled_and_ready() {
             .default_enabled
     );
     let id = Uuid::new_v4();
-    for (method, path) in [
+    let gated = [
         ("GET", format!("{PUBLIC}/{id}")),
         ("POST", format!("{PUBLIC}/{id}/claim")),
         ("GET", ADMIN.into()),
         ("POST", ADMIN.into()),
         ("PATCH", format!("{ADMIN}/{id}")),
         ("GET", format!("{ADMIN}/{id}/claims")),
-    ] {
+    ];
+    for (method, path) in &gated {
         assert_eq!(
-            f.request(method, &path, "", json!({})).await.0,
+            f.request(method, path, "", json!({})).await.0,
             StatusCode::NOT_FOUND
         );
     }
@@ -200,7 +201,7 @@ async fn offers_are_closed_until_enabled_and_ready() {
             .await
             .is_err()
     );
-    f.enable().await;
+    let active = f.active(1).await;
     assert_eq!(
         f.ok("GET", PUBLIC, "", Value::Null).await,
         json!({"enabled":true,"refills":false,"items":[]})
@@ -213,6 +214,29 @@ async fn offers_are_closed_until_enabled_and_ready() {
     )
     .await;
     assert_eq!(f.ok("GET", PUBLIC, "", Value::Null).await, off);
+    for (method, path) in gated {
+        let (status, body) = f.request(method, &path, &f.admin, json!({})).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method} {path}");
+        assert_eq!(body["error_code"], 12900);
+    }
+    let offers = f.db.collection::<Document>("credit_offers");
+    offers
+        .update_one(
+            doc! {"_id":&active},
+            doc! {"$set":{"ends_at":bson::DateTime::from_millis(0)}},
+        )
+        .await
+        .unwrap();
+    crate::services::billing::offers::end_due(&f.db, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        offers
+            .count_documents(doc! {"_id":active,"state":"active"})
+            .await
+            .unwrap(),
+        1
+    );
 }
 
 fn fields(value: &Value, expected: &str) {
@@ -250,7 +274,7 @@ async fn one_claim_survives_retries_and_end() {
         links[0]["link"]
             .as_str()
             .unwrap()
-            .ends_with(&format!("/billing/offers/{id}"))
+            .ends_with(&format!("/credits/offers/{id}"))
     );
     let rows = f.db.collection::<Document>("credit_grants");
     assert_eq!(rows.count_documents(doc! {}).await.unwrap(), 0);

@@ -897,7 +897,7 @@ Request a fresh password-account verification email. This public recovery route
 accepts `email` (a valid address, at most 254 characters) and optional
 `from_mobile` (boolean, default false) and `offer_id` (UUID). As at registration,
 the verification page receives `#token=…&offer_id=…` and can construct
-`/billing/offers/{id}` using only this ID. Verification does not create a
+`/credits/offers/{id}` using only this ID. Verification does not create a
 session. A browser without a session can open the offer and sign in there.
 Social registration uses the existing trusted `return_to` for the same page.
 The resend route is available independently of the
