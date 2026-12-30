@@ -6,6 +6,7 @@ import {
 } from "@tanstack/react-query";
 import {
   act,
+  cleanup,
   fireEvent,
   render,
   screen,
@@ -32,7 +33,6 @@ vi.mock("@/lib/api-client", async () => ({
 const path = `/billing/offers/${view.id}`;
 const claimed = { ...view, state: "claimed", receipt };
 const busy = "Many people are claiming right now. Try again in a moment.";
-const list = { enabled: true, refills: false, items: [] };
 const error = (status: number, reason?: string) =>
   new ApiError(
     status,
@@ -45,12 +45,12 @@ const error = (status: number, reason?: string) =>
     new Headers({ "Retry-After": "1" }),
   );
 
-function open() {
+function open(id: string = view.id) {
   const client = new QueryClient();
   render(
     <StrictMode>
       <QueryClientProvider client={client}>
-        <BillingOfferPage id={view.id} />
+        <BillingOfferPage id={id} />
       </QueryClientProvider>
     </StrictMode>,
   );
@@ -59,7 +59,7 @@ function open() {
 
 beforeEach(() => {
   useAuthStore.setState({ isLoading: false });
-  get.mockReset().mockResolvedValueOnce(list);
+  get.mockReset();
   post.mockReset();
 });
 afterEach(() => {
@@ -94,23 +94,39 @@ it("builds a sign-in link back to the same offer", async () => {
   expect(post).not.toHaveBeenCalled();
 });
 
-it.each(["off", "old"])(
-  "hides offers and skips the detail read when %s",
-  async (mode) => {
-    get.mockReset();
-    if (mode === "off") get.mockResolvedValue({ ...list, enabled: false });
-    else get.mockRejectedValue(error(404));
-    open();
-    expect(await screen.findByText("Page not found")).toBeVisible();
-    expect(get.mock.calls.map(([url]) => url)).toEqual(["/billing/offers"]);
-    expect(screen.queryByRole("alert")).toBeNull();
-  },
-);
+it("shows a 404 for an invalid offer ID without making a request", () => {
+  open("not-a-uuid");
+  expect(screen.getByText("404")).toBeVisible();
+  expect(screen.getByText("Offer not found")).toBeVisible();
+  expect(get).not.toHaveBeenCalled();
+  expect(post).not.toHaveBeenCalled();
+});
 
-it("explains an unknown offer", async () => {
+it("shows a 404 when the requested offer is unavailable", async () => {
   get.mockRejectedValueOnce(error(404));
   open();
   expect(await screen.findByText("Offer not found")).toBeVisible();
+  expect(get.mock.calls).toEqual([[path]]);
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("reads only the linked offer when reopening a receipt", async () => {
+  get.mockResolvedValue(claimed);
+  open();
+  expect(
+    await screen.findByText("You’ve claimed these credits."),
+  ).toBeVisible();
+  expect(get.mock.calls).toEqual([[path]]);
+  cleanup();
+  useAuthStore.setState({ isLoading: true });
+  open();
+  expect(get.mock.calls).toEqual([[path]]);
+  act(() => useAuthStore.setState({ isLoading: false }));
+  expect(
+    await screen.findByText("You’ve claimed these credits."),
+  ).toBeVisible();
+  expect(get.mock.calls).toEqual([[path], [path]]);
+  expect(post).not.toHaveBeenCalled();
 });
 
 it("reads once, ignores focus and sends a single versioned claim even on a double press", async () => {
@@ -128,7 +144,7 @@ it("reads once, ignores focus and sends a single versioned claim even on a doubl
     focusManager.setFocused(false);
     focusManager.setFocused(true);
   });
-  expect(get.mock.calls.map(([url]) => url)).toEqual(["/billing/offers", path]);
+  expect(get.mock.calls).toEqual([[path]]);
   expect(post).not.toHaveBeenCalled();
   fireEvent.click(button);
   fireEvent.click(button);
@@ -146,6 +162,7 @@ it("reads once, ignores focus and sends a single versioned claim even on a doubl
   expect(
     client.getQueryState(["billing", "credits", "benefits"])?.isInvalidated,
   ).toBe(true);
+  expect(get.mock.calls).toEqual([[path]]);
 });
 
 it("keeps the receipt visible until credits arrive and refreshes balances", async () => {
@@ -209,7 +226,7 @@ it.each([
     expect(button).toBeDisabled();
     await waitFor(() => expect(button).toBeEnabled(), { timeout: 2500 });
     expect(post).toHaveBeenCalledTimes(1);
-    expect(get).toHaveBeenCalledTimes(2);
+    expect(get.mock.calls).toEqual([[path]]);
   },
 );
 

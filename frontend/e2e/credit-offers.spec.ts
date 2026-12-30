@@ -3,6 +3,7 @@ import { mockDashboard } from "./managed-onboarding-fixtures";
 
 const id = crypto.randomUUID();
 const path = `/credits/offers/${id}`;
+const detail = `/billing/offers/${id}`;
 const email = "user@example.test";
 const password = crypto.randomUUID() + "Aa1";
 const person = {
@@ -33,7 +34,7 @@ async function fixture(page: Page, mfa = false) {
   };
   const calls = {
     claims: [] as unknown[],
-    reads: 0,
+    reads: [] as string[],
     registration: "",
     resend: "",
   };
@@ -41,6 +42,8 @@ async function fixture(page: Page, mfa = false) {
     const request = route.request();
     const url = new URL(request.url());
     const endpoint = url.pathname.slice("/api/v1".length);
+    if (request.method() === "GET" && endpoint.startsWith("/billing/offers"))
+      calls.reads.push(endpoint);
     if (endpoint === "/users/me")
       return route.fulfill(
         signedIn
@@ -60,8 +63,8 @@ async function fixture(page: Page, mfa = false) {
         json: { enabled: true, refills: false, items: [] },
       });
     if (
-      endpoint === `/billing/offers/${id}` ||
-      endpoint === `/billing/offers/${id}/claim`
+      (endpoint === detail && request.method() === "GET") ||
+      (endpoint === `${detail}/claim` && request.method() === "POST")
     ) {
       if (request.method() === "POST") {
         calls.claims.push(request.postDataJSON());
@@ -70,7 +73,7 @@ async function fixture(page: Page, mfa = false) {
           pending: false,
           expires_at: view.ends_at,
         };
-      } else calls.reads++;
+      }
       return route.fulfill({
         json: {
           ...view,
@@ -133,15 +136,33 @@ async function claimOnce(
   await expect(button).toBeEnabled();
   await expect(page).toHaveURL((url) => url.pathname === path);
   expect((await button.boundingBox())?.height).toBeGreaterThanOrEqual(44);
-  expect(calls.reads).toBe(2);
+  expect(calls.reads).toEqual([detail, detail]);
   await page.reload();
   await expect(button).toBeEnabled();
-  expect(calls.reads).toBe(3);
+  expect(calls.reads).toEqual([detail, detail, detail]);
   expect(calls.claims).toEqual([]);
   await button.click();
-  await expect(page.getByText("You’ve claimed these credits.")).toBeVisible();
+  const receipt = page.getByText("You’ve claimed these credits.");
+  await expect(receipt).toBeVisible();
+  expect(calls.reads).toEqual([detail, detail, detail]);
+  await page.reload();
+  await expect(receipt).toBeVisible();
+  expect(calls.reads).toEqual([detail, detail, detail, detail]);
   expect(calls.claims).toEqual([{ version: view.version }]);
 }
+
+test("an invalid offer link shows a 404 without reading offers", async ({
+  page,
+}) => {
+  const calls = await fixture(page);
+  await page.goto("/credits/offers/not-a-uuid");
+  await expect(
+    page.getByRole("heading", { name: "Offer not found" }),
+  ).toBeVisible();
+  await expect(page.getByText("404", { exact: true })).toBeVisible();
+  expect(calls.reads).toEqual([]);
+  expect(calls.claims).toEqual([]);
+});
 
 test("social sign-up returns directly to the offer", async ({ page }) => {
   const calls = await fixture(page);
@@ -166,6 +187,7 @@ test("an email link on a fresh device preserves the offer through sign-in and ve
   await expect.poll(() => original.registration).toBe(id);
   await page.getByRole("button", { name: "Resend verification email" }).click();
   await expect.poll(() => original.resend).toBe(id);
+  expect(original.reads).toEqual([detail]);
   expect(original.claims).toEqual([]);
 
   const device = await browser.newPage({
