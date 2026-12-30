@@ -194,7 +194,7 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
     else if (request) tasks.set(agent.id, request.oldest.item);
     const more = agent.active_runs > 1 ? " +" + (agent.active_runs - 1) : "";
     rows.push({
-      id: agent.id, name: agent.name, kind: agent.chat?.kind, role, computer: row?.computer, product,
+      id: agent.id, name: agent.name, kind: agent.chat?.kind, role, computer: row?.computer, product, runsWith: row?.runs_with,
       task: task && (jobItem ? task.key + " · " : "") + task.title + more, activity, job,
       request: request && agentAskLine(request.oldest, askedItem?.key, contact, now) +
         (request.count > 1 ? " +" + (request.count - 1) : ""),

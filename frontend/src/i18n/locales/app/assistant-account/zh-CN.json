@@ -292,6 +292,7 @@
   "Manage permissions, tasks, automations, notifications, and chats for your agents.": "管理智能体的权限、任务、自动化、通知和聊天。",
   "Manage sharing": "管理共享",
   "Manage sharing in Workspaces. You can stop sharing here even when a workspace is unavailable.": "在工作区中管理共享。即使工作区暂时不可用，你也可以在这里停止共享。",
+  "Maximum": "最高",
   "Maximum events per batch": "每批事件数上限",
   "Maximum for this period is {{amount}} credits.": "本周期最多可用 {{amount}} 额度。",
   "Maximum simultaneous runs": "最多可同时运行的任务数",

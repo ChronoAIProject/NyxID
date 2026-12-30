@@ -2,6 +2,7 @@ mod asks;
 pub(crate) mod assignment;
 pub(crate) mod capacity;
 mod card;
+pub(crate) use card::profile_label;
 mod config;
 pub(crate) mod credit;
 mod directory;

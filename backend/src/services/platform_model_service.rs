@@ -21,6 +21,8 @@ use crate::{
     },
 };
 
+pub(super) mod selection_names;
+
 pub const FLAG: &str = "inference:platform-models";
 /// Independent fleet gates; assistant activation has a separate paired contract.
 pub const REGISTRY_READINESS: &str = "inference:platform-model-registry-v1";
@@ -670,25 +672,36 @@ impl EntitlementSnapshot {
         self.policy_reason(&model.entitlements)
     }
     pub fn policy_reason(&self, policy: &Entitlements) -> &'static str {
-        let mut allowed = policy.all_people;
-        for rule in &policy.rules {
-            let matches = match rule.subject_kind {
-                SubjectKind::Person => rule.subject_id == self.person_id,
-                SubjectKind::Org => {
-                    rule.subject_id != self.person_id
-                        && self.grants.active_owner_ids().contains(&rule.subject_id)
-                }
-                SubjectKind::Group => self.groups.contains(&rule.subject_id),
-            };
-            if matches {
-                if rule.effect == Effect::Deny {
-                    return "explicit_deny";
-                }
-                allowed = true;
-            }
-        }
-        if allowed { "allowed" } else { "no_entitlement" }
+        policy_reason(
+            &self.person_id,
+            self.grants.active_owner_ids(),
+            &self.groups,
+            policy,
+        )
     }
+}
+
+fn policy_reason(
+    person: &str,
+    owners: &HashSet<String>,
+    groups: &HashSet<String>,
+    policy: &Entitlements,
+) -> &'static str {
+    let mut allowed = policy.all_people;
+    for rule in &policy.rules {
+        let matches = match rule.subject_kind {
+            SubjectKind::Person => rule.subject_id == person,
+            SubjectKind::Org => rule.subject_id != person && owners.contains(&rule.subject_id),
+            SubjectKind::Group => groups.contains(&rule.subject_id),
+        };
+        if matches {
+            if rule.effect == Effect::Deny {
+                return "explicit_deny";
+            }
+            allowed = true;
+        }
+    }
+    if allowed { "allowed" } else { "no_entitlement" }
 }
 
 /// Project the platform selections on one conversation page under the same

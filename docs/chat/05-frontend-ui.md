@@ -874,6 +874,14 @@ no choice selected. A link with `workspace` and `ask` alone opens a workspace-wi
 question under the same checks. Opening a link sends no answer. Links work at phone widths. This page
 is separate from Sandbox storage.
 
+In the Agents list, agent details, Map and Activity, match the agent ID
+to the [agent directory](14-guild.md#map-reads). Show the current
+`runs_with` model, effort and permission on one tertiary line separated
+by middle dots. Truncate with the full text in the title. On Team, place
+it below the computer label. Omit missing parts and empty lines. Use
+**Default model** for `default_model` and keep the historical model on
+each run separate.
+
 **Chat** opens a right-hand panel over the current workspace. The workspace
 keeps its selection, filters, scroll, map position and live updates. The map
 remains interactive beside the panel on desktop. On phones the panel fills
