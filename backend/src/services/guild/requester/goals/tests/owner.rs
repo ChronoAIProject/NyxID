@@ -840,4 +840,5 @@ async fn owner_decision_has_the_same_target_on_and_off_the_work_page() {
     .await;
 }
 
+mod schedule;
 mod specialist;
