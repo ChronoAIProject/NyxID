@@ -1,4 +1,5 @@
 use super::*;
+mod delegation;
 mod discussion;
 pub(in crate::services::guild) mod execution;
 mod modes;
