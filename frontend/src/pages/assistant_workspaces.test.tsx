@@ -5963,6 +5963,54 @@ it.each(["Board", "Team map", "Work map"])("retries all refused reads on the %s 
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
+it.each(["Board", "Team map", "Board lookups"])("offers one retry for all refused %s reads and waits for identity", async source => {
+  enableReviews();
+  const title = source === "Team map" ? "Atlas" : "Task 1";
+  if (source === "Team map") {
+    location.map = "team";
+    mapResponses(view => view === "team" ? mapTeam : undefined);
+    show();
+  } else {
+    boardResponses(() => [boardWork(1)]);
+    await showBoard(true);
+  }
+  expect(await screen.findByText(title)).toBeVisible();
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  let release!: () => void;
+  const identity = new Promise<void>(resolve => { release = resolve; });
+  const refused = new Set<string>();
+  const retried = new Set<string>();
+  let failure = 403;
+  globalThis.__nyxidAssistantHttpMock = args => {
+    const params = new URL(args.endpoint, "http://localhost").searchParams;
+    const view = params.get("view");
+    if (!view || (params.get("workspace") !== workspace && !(source === "Team map" && view === "mine"))) return request(args);
+    if (source === "Board lookups" && (view === "workspace" || (view === "work" && !params.has("status")))) return request(args);
+    if (failure) {
+      if (failure === 403) refused.add(args.endpoint);
+      return Response.json({ error: "unavailable" }, { status: failure });
+    }
+    retried.add(args.endpoint);
+    return view === "identity" ? identity.then(() => request(args)) : request(args);
+  };
+  event("gap", next);
+  await screen.findAllByText(/don’t have access to this workspace/);
+  expect(screen.getAllByRole("alert")).toHaveLength(1);
+  expect(screen.queryByText(title)).toBeNull();
+  failure = 503;
+  await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await screen.findByText(/Workspaces cannot be reached right now/);
+  expect(screen.queryByText(title)).toBeNull();
+  failure = 0;
+  await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(retried).toEqual(refused));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByText(title)).toBeNull();
+  release();
+  expect(await screen.findByText(title)).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
 it.each(["waits", "team"])("keeps refused %s data off the board until that read succeeds", async view => {
   enableReviews();
   const row = boardWork(2, { status: "working", assignee: { type: "department", id: department.id } });
