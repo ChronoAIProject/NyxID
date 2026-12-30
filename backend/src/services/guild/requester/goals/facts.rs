@@ -181,6 +181,12 @@ fn routing_text(value: &str, limit: usize) -> String {
     text(&value.replace(['\n', '\r', '\t'], " "), limit)
 }
 
+/// What a row costs in an answer. NyxAgent passes 10,000 bytes of a result to
+/// its model, written as a JSON string, so each quote counts more than once.
+fn weight(row: &Value) -> usize {
+    json!(row.to_string()).to_string().len()
+}
+
 async fn routing(
     a: &Access,
     agents: &[Agent],
@@ -207,7 +213,9 @@ async fn routing(
     if let Some((id, revision, start)) = at.fragment.take() {
         let d = page.items.get(at.skip).ok_or_else(unavailable)?;
         if d.id.as_str() != id || d.revision.0 != revision || d.state != Lifecycle::Active {
-            return Err(unavailable());
+            return Err(AppError::ValidationError(
+                "A department changed. Read the list again without a cursor.".into(),
+            ));
         }
         offset = start;
     }
@@ -224,29 +232,40 @@ async fn routing(
             .map(|v| &v.id)
             .collect();
         // Redact each field in full before splitting it across pages.
-        // Leave room even for the largest roster and four-byte characters.
         const CHUNK: usize = 1400;
         let description = routing_text(&d.description, 2000);
         let instructions = routing_text(&d.instructions, 20000);
         let boundary = description.chars().count();
-        let continued = boundary + instructions.chars().count() > offset + CHUNK;
-        let description_chars = boundary.saturating_sub(offset).min(CHUNK);
-        let row = json!({"id":d.id,"name":text(&d.name,100),"eligible_agents":members,
-            "description":description.chars().skip(offset).take(CHUNK).collect::<String>(),
-            "instructions":instructions.chars().skip(offset.saturating_sub(boundary))
-                .take(CHUNK - description_chars).collect::<String>(),
-            "offset":offset,"continued":continued});
-        let Some(remaining) = budget.checked_sub(row.to_string().len() + 1) else {
-            if rows.is_empty() {
-                return Err(unavailable());
+        let total = boundary + instructions.chars().count();
+        let mut chunk = CHUNK;
+        loop {
+            let continued = total > offset + chunk;
+            let description_chars = boundary.saturating_sub(offset).min(chunk);
+            let row = json!({"id":d.id,"name":text(&d.name,100),"eligible_agents":members,
+                "description":description.chars().skip(offset).take(chunk).collect::<String>(),
+                "instructions":instructions.chars().skip(offset.saturating_sub(boundary))
+                    .take(chunk - description_chars).collect::<String>(),
+                "offset":offset,"continued":continued});
+            let size = weight(&row);
+            if size > *budget {
+                if !rows.is_empty() {
+                    if offset > 0 {
+                        at.fragment = Some((d.id.to_string(), d.revision.0, offset));
+                    }
+                    return Ok(rows);
+                }
+                // A page needs one part to make progress, so make it shorter.
+                if chunk > 100 {
+                    chunk /= 2;
+                    continue;
+                }
             }
-            return Ok(rows);
-        };
-        *budget = remaining;
-        rows.push(row);
-        if continued {
-            at.fragment = Some((d.id.to_string(), d.revision.0, offset + CHUNK));
-            return Ok(rows);
+            *budget = budget.saturating_sub(size);
+            rows.push(row);
+            if !continued {
+                break;
+            }
+            offset += chunk;
         }
         offset = 0;
         at.skip += 1;
@@ -575,7 +594,8 @@ pub(super) async fn read(
                 page.items
             }
         };
-        let mut budget = MAX_BYTES - 2048;
+        // The rest of what NyxAgent passes on is for the cursor and the frame.
+        let mut budget = 8 * 1024;
         let departments = match view {
             View::Agent(a) if matches!(c.guild, Some(Authority::Worker(_))) => {
                 // A change in availability must not move a worker across the cursor.
@@ -631,16 +651,23 @@ pub(super) async fn read(
             }
             view.attach(&mut row, &v.owner);
             if let Some(departments) = &departments {
-                let Some(remaining) = budget.checked_sub(row.to_string().len() + 1) else {
-                    // A department fragment can fill the page. Otherwise a
-                    // cursor with no progress would repeat the same agent.
-                    if rows.is_empty() && departments.is_empty() {
-                        return Err(unavailable());
-                    }
+                let mut size = weight(&row);
+                if size > budget && !(rows.is_empty() && departments.is_empty()) {
                     more = true;
                     break;
-                };
-                budget = remaining;
+                }
+                // A page needs one agent to make progress, so cut its text.
+                while size > budget {
+                    let kept = row["description"].as_str().unwrap_or_default();
+                    let kept: String = kept.chars().take(kept.chars().count() / 2).collect();
+                    if kept.is_empty() {
+                        break;
+                    }
+                    row["description"] = json!(kept);
+                    incomplete = true;
+                    size = weight(&row);
+                }
+                budget = budget.saturating_sub(size);
                 pos.after_agent = Some(v.id.to_string());
             }
             rows.push(row);
