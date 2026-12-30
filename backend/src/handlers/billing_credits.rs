@@ -499,8 +499,12 @@ pub async fn user_list_grants(
         .resolve_for_benefit_read(&actor_id, query.owner_id.as_deref())
         .await?;
     super::billing::ensure_billing_rollout(&state, &owner.owner_id, &actor_id).await?;
-    let grants =
-        billing::grants::list_active_for_user(&state.db, &owner.owner_id, Utc::now()).await?;
+    let grants = billing::grants::list_active_for_user(
+        &state.db,
+        &owner.owner_id,
+        billing::offers::app_now(),
+    )
+    .await?;
     let total = grants.len() as u64;
     Ok(Json(CreditGrantListResponse {
         grants: grants
@@ -779,7 +783,9 @@ pub(super) fn grant_response(
     let available = if grant.status == CreditGrantStatus::Active
         && grant.issued_ledgered_at.is_some()
         && grant.revoke_requested_at.is_none()
-        && grant.expires_at.is_none_or(|expiry| expiry > Utc::now())
+        && grant
+            .expires_at
+            .is_none_or(|expiry| expiry > billing::offers::app_now())
     {
         billing::service_limits::realizable(&grant)?
     } else {

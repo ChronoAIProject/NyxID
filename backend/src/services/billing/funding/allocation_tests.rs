@@ -1247,3 +1247,30 @@ async fn managed_cap_funding_commits_authority_and_preserves_duplicate_boundarie
     assert_eq!(grant(&db, &id).await.reserved, pico(3));
     db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn credit_offer_reservation_and_extra_usage_ignore_a_fast_clock() {
+    let (db, ctx, wallet, mut layers, id) = fixture("offer_grant_funding").await;
+    db.collection::<Document>(CREDIT_GRANTS)
+        .update_one(
+            doc! {"_id":&id},
+            vec![doc! {"$set":{"offer_id":"offer", "expires_at":{"$add":["$$NOW",60_000]}}}],
+        )
+        .await
+        .unwrap();
+    layers[0].estimated_quantity = 1;
+    layers[0].reserved_credits = pico(2);
+    super::super::offers::TEST_APP_NOW
+        .scope(Utc::now() + Duration::minutes(2), async {
+            let hold = reserve_and_open_ordinary(&db, &ctx, &wallet, layers)
+                .await
+                .unwrap();
+            assert_eq!(hold.total_reserved_credits, Credits::ZERO);
+            assert_eq!(grant(&db, &id).await.reserved, pico(2));
+            let row = finalize(&db, &ctx.billing_request_id, 2).await;
+            let result = settle_usage_funding(&db, &row).await.unwrap();
+            assert_eq!(result.wallet_charge_credits, pico(1));
+            assert_eq!(grant(&db, &id).await.remaining, pico(7));
+        })
+        .await;
+}

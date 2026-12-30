@@ -10,7 +10,6 @@ use axum::{
     Json,
     extract::{Query, State},
 };
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
@@ -48,7 +47,7 @@ pub async fn get(
             "page must be between 1 and 100000".into(),
         ));
     }
-    let now = Utc::now();
+    let now = billing::offers::app_now();
     let result = tokio::time::timeout(std::time::Duration::from_secs(12), async {
         let summary =
             billing::summaries::allocations(&state.db, Some(&owner.owner_id), now).await?;

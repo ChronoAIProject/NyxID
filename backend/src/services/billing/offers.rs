@@ -31,7 +31,7 @@ tokio::task_local! {
     pub(crate) static TEST_APP_NOW: DateTime<Utc>;
 }
 
-fn app_now() -> DateTime<Utc> {
+pub(crate) fn app_now() -> DateTime<Utc> {
     #[cfg(test)]
     if let Ok(now) = TEST_APP_NOW.try_with(|at| *at) {
         return now;

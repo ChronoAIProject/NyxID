@@ -32,7 +32,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, patch, post},
 };
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, time::Duration};
 use utoipa::ToSchema;
@@ -134,7 +133,7 @@ async fn admit(state: &AppState, namespace: &str, key: &str, limit: u64) -> AppR
     let window =
         RateWindowStore::admit(&state.db, namespace, key, limit, Duration::from_secs(60)).await?;
     if !window.allowed {
-        let retry_after = (window.reset_at - Utc::now()).num_seconds().max(0) as u64 + 1;
+        let retry_after = (window.reset_at - offers::app_now()).num_seconds().max(0) as u64 + 1;
         return Err(AppError::RateLimitedWithRetry { retry_after });
     }
     Ok(())

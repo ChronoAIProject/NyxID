@@ -172,7 +172,7 @@ fn reserve_and_open_durable_once<'a>(
     Box::pin(async move {
         let preparation = BillingPhase::FundingPrepare.start();
         let service_id = ctx.catalog_service_id.as_deref().map(str::to_owned);
-        let now = Utc::now();
+        let now = super::offers::app_now();
         // Discover candidates before creating any periods or helping a settlement.
         // Reservation still checks live availability in the transaction below.
         let eligible = |layer: &LayerReservation| {
@@ -276,7 +276,7 @@ fn reserve_and_open_durable_once<'a>(
         super::contention::transaction_retry(&mut transaction_attempt).await;
         drop(retry);
         let result: AppResult<super::reservation::BillingReservation> = async {
-            let now = Utc::now();
+            let now = super::offers::app_now();
             if let Some(work)=&ctx.workspace {
                 if work.owner()!=ctx.billing_owner_id || work.owner()!=ctx.actor_user_id {return Err(AppError::AssistantTurnRequired)}
                 work.check_snapshot(&db,session).await?;
@@ -1050,7 +1050,7 @@ pub fn settle_usage_funding<'a>(
         }
 
         if !reserved_only && !wallet_only && grant_covered < charge_after_allowance {
-            let now = Utc::now();
+            let now = super::offers::app_now();
             let mut grants =
                 super::grants::list_active_for_user(db, &claimed.billing_owner_id, now).await?;
             grants.retain(|grant| {
@@ -1646,7 +1646,9 @@ async fn settle_grant_resource(
         if !honor_reservation {
             if grant.revoke_requested_at.is_some()
                 || grant.issued_ledgered_at.is_none()
-                || grant.expires_at.is_some_and(|end| end <= Utc::now())
+                || grant
+                    .expires_at
+                    .is_some_and(|end| end <= super::offers::app_now())
             {
                 return Ok(false);
             }
@@ -1689,7 +1691,7 @@ async fn settle_grant_resource(
                 vec![doc! { "$or": [
                     { "expires_at": Bson::Null },
                     { "expires_at": { "$exists": false } },
-                    { "expires_at": { "$gt": bson::DateTime::from_chrono(Utc::now()) } },
+                    { "expires_at": { "$gt": bson::DateTime::from_chrono(super::offers::app_now()) } },
                 ] }],
             );
         }

@@ -1197,15 +1197,18 @@ tokio::task_local! {
     pub(crate) static TEST_RATE_WINDOW_NOW: std::cell::Cell<DateTime>;
 }
 
-fn rate_window_start(window_ms: i64) -> Document {
-    let now = Bson::String("$$NOW".into());
+fn rate_window_now() -> Bson {
     #[cfg(test)]
-    let now = TEST_RATE_WINDOW_NOW
-        .try_with(|clock| Bson::DateTime(clock.get()))
-        .unwrap_or(now);
+    if let Ok(now) = TEST_RATE_WINDOW_NOW.try_with(|clock| clock.get()) {
+        return Bson::DateTime(now);
+    }
+    Bson::String("$$NOW".into())
+}
+
+fn rate_window_start(window_ms: i64) -> Document {
     doc! {
         "$dateTrunc": {
-            "date": now,
+            "date": rate_window_now(),
             "unit": "millisecond",
             "binSize": window_ms,
         }
@@ -1263,7 +1266,7 @@ fn rate_window_pipeline(
                         { "$ifNull": ["$last_admission_id", Bson::Null] },
                     ]
                 },
-                "updated_at": "$$NOW",
+                "updated_at": rate_window_now(),
                 "expires_at": {
                     "$dateAdd": {
                         "startDate": "$__current_window",

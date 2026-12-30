@@ -114,13 +114,13 @@ impl Fixture {
         .unwrap();
     }
 
-    async fn request(
+    async fn response(
         &self,
         method: &str,
         path: &str,
         session: &str,
         body: Value,
-    ) -> (StatusCode, Value) {
+    ) -> axum::response::Response {
         let req = Request::builder()
             .method(method)
             .uri(path)
@@ -130,7 +130,17 @@ impl Fixture {
             .header("cookie", session)
             .body(Body::from(body.to_string()))
             .unwrap();
-        let res = self.app.clone().oneshot(req).await.unwrap();
+        self.app.clone().oneshot(req).await.unwrap()
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        session: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let res = self.response(method, path, session, body).await;
         let status = res.status();
         if status == StatusCode::OK {
             let cache = res.headers()["cache-control"].to_str().unwrap();
@@ -1249,4 +1259,185 @@ async fn offer_capacity_must_be_a_safe_positive_integer() {
     assert_eq!(body["error"], "validation_error");
     let page = f.ok("GET", ADMIN, &f.admin, Value::Null).await;
     assert_eq!(page["items"][0]["max_claims"], 9_007_199_254_740_991_i64);
+}
+
+#[tokio::test]
+async fn credit_offer_grant_survives_a_fast_reconciler_and_api() {
+    let f = Fixture::new().await;
+    let id = f.active(1).await;
+    let (_, session) = f.person().await;
+    feature_flag_service::set_platform_override(
+        &f.db,
+        feature_flag_service::BILLING_FLAG_KEY,
+        &FlagTarget::Global,
+        true,
+        "admin",
+    )
+    .await
+    .unwrap();
+    let (status, claimed) = f.claim(&id, &session).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(claimed["receipt"]["pending"], false);
+    let expires = claimed["receipt"]["expires_at"]
+        .as_str()
+        .unwrap()
+        .parse::<chrono::DateTime<Utc>>()
+        .unwrap();
+    let reconciler = crate::services::billing::reconcile::BillingReconciler::new(
+        f.db.clone(),
+        None,
+        crate::test_utils::test_app_config().into(),
+    );
+    let fast = expires + Duration::minutes(2);
+    for now in [Utc::now(), fast] {
+        offers::TEST_APP_NOW
+            .scope(now, async {
+                for path in ["/api/v1/billing/grants", "/api/v1/billing/benefits"] {
+                    let res = f.response("GET", path, &session, Value::Null).await;
+                    assert_eq!(res.status(), StatusCode::OK, "{path}");
+                    let body: Value =
+                        serde_json::from_slice(&to_bytes(res.into_body(), 1 << 20).await.unwrap())
+                            .unwrap();
+                    assert_eq!(body["grants"][0]["id"], claimed["receipt"]["id"]);
+                    assert_eq!(body["grants"][0]["available"], claimed["amount"]);
+                    if path.ends_with("benefits") {
+                        assert_eq!(body["summary"]["unreserved"], claimed["amount"]);
+                    }
+                }
+            })
+            .await;
+    }
+    let stats = offers::TEST_APP_NOW
+        .scope(fast, reconciler.run_once())
+        .await
+        .unwrap();
+    assert_eq!(stats.grants_expired, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detail_overlapping_the_final_claim_returns_the_receipt_even_after_closure() {
+    let writer = std::sync::Arc::new(Fixture::new().await);
+    for end in [false, true] {
+        let id = writer.active(1).await;
+        let (user, session) = writer.person().await;
+        let claim = (writer.clone(), id.clone(), session.clone());
+        let reader = crate::test_utils::connect_replica_test_database_with_command_handler(
+            "offer_read",
+            EventHandler::callback(move |event| {
+                if let CommandEvent::Started(e) = event
+                    && e.command.get_str("find") == Ok("credit_offers")
+                {
+                    let (f, id, session) = &claim;
+                    tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(async {
+                            assert_eq!(f.claim(id, session).await.0, StatusCode::OK);
+                            if end {
+                                f.ok(
+                                    "PATCH",
+                                    &format!("{ADMIN}/{id}"),
+                                    &f.admin,
+                                    json!({"version":2,"state":"ended"}),
+                                )
+                                .await;
+                            }
+                        })
+                    });
+                }
+            }),
+        )
+        .await;
+        let f = Fixture::with_db(reader.client().database(writer.db.name())).await;
+        let detail = f
+            .ok("GET", &format!("{PUBLIC}/{id}"), &session, Value::Null)
+            .await;
+        let grant = offers::receipt(&writer.db, &id, &user)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail["state"], "claimed");
+        assert_eq!(detail["receipt"]["id"], grant.id);
+    }
+}
+
+#[tokio::test]
+async fn expired_offer_reports_ended_before_stale_without_a_sweep() {
+    let f = Fixture::new().await;
+    let id = f.active(1).await;
+    let path = format!("{ADMIN}/{id}");
+    assert_eq!(f.claim(&id, &f.admin).await.0, StatusCode::OK);
+    let edit = f
+        .ok(
+            "PATCH",
+            &path,
+            &f.admin,
+            json!({"version":2,"title":"Updated"}),
+        )
+        .await;
+    assert_eq!(edit["version"], 3);
+    let change = json!({"version":2,"amount":"2"});
+    let stale = f.request("PATCH", &path, &f.admin, change.clone()).await;
+    assert_eq!(stale.1["details"]["reason"], "stale");
+    f.db.collection::<Document>("credit_offers")
+        .update_one(
+            doc! {"_id":id,"state":"active","version":3},
+            vec![doc! {"$set":{"ends_at":"$$NOW"}}],
+        )
+        .await
+        .unwrap();
+    let (status, body) = f.request("PATCH", &path, &f.admin, change).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["details"]["reason"], "ended");
+}
+
+#[tokio::test]
+async fn offer_retry_after_uses_the_database_minute_with_a_slow_api_clock() {
+    use crate::services::coordination_service::TEST_RATE_WINDOW_NOW;
+    let f = Fixture::new().await;
+    let id = f.draft(1).await;
+    let path = format!("{PUBLIC}/{id}/claim");
+    let minute = Utc::now().timestamp_millis().div_euclid(60_000) * 60_000;
+    let at = bson::DateTime::from_millis(minute);
+    TEST_RATE_WINDOW_NOW
+        .scope(std::cell::Cell::new(at), async {
+            for _ in 0..5 {
+                assert_eq!(f.claim(&id, &f.admin).await.0, StatusCode::NOT_FOUND);
+            }
+            for (elapsed, seconds) in [(0, "60"), (29_500, "31"), (30_000, "30"), (59_999, "1")] {
+                let now = bson::DateTime::from_millis(minute + elapsed);
+                TEST_RATE_WINDOW_NOW.with(|clock| clock.set(now));
+                let res = offers::TEST_APP_NOW
+                    .scope(
+                        now.to_chrono() - Duration::minutes(2),
+                        f.response("POST", &path, &f.admin, json!({"version":2})),
+                    )
+                    .await;
+                assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(res.headers()["retry-after"], seconds);
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn offer_label_counts_utf16_units_but_title_counts_unicode_scalars() {
+    let f = Fixture::new().await;
+    let path = format!("{ADMIN}/{}", f.draft(1).await);
+    let service = crate::test_utils::test_auto_connected_catalog_service();
+    let service_id = service.id.clone();
+    f.db.collection("downstream_services")
+        .insert_one(service)
+        .await
+        .unwrap();
+    let terms = |n| {
+        json!({
+            "version":1, "title":"🪐".repeat(120),
+            "service_limits":[{"service_refs":[service_id],"amount":"0.5","label":format!(" {} ", "🪐".repeat(n))}]
+        })
+    };
+    let (status, body) = f.request("PATCH", &path, &f.admin, terms(61)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "validation_error");
+    let saved = f.ok("PATCH", &path, &f.admin, terms(60)).await;
+    assert_eq!(saved["service_limits"][0]["label"], "🪐".repeat(60));
+    assert_eq!(saved["title"], "🪐".repeat(120));
 }

@@ -456,7 +456,7 @@ impl BillingReconciler {
         stats.grants_expired += report
             .record(
                 "grant_expiry",
-                super::grants::expire_due_grants(&self.db, Utc::now()).await,
+                super::grants::expire_due_grants(&self.db, super::offers::app_now()).await,
             )
             .unwrap_or_default();
         if !continue_reconcile() {
