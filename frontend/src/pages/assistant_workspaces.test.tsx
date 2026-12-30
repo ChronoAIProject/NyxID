@@ -6129,3 +6129,117 @@ it.each([false, true])("requires the workspace capability and guild feature for 
   await screen.findByText("Page agent");
   expect(screen.queryByText("Remove from workspace")).toBeNull();
 });
+
+const connectedSetup = { model: "GPT-6.3 Astra", effort: "xhigh", permission: "full_access", future: "ignored" };
+const connectedLine = "GPT-6.3 Astra · Extra high · Full access";
+
+it.each([true, false])("shows the agent setup below its computer in the Team map and tree (%s)", async tree => {
+  location.map = "team";
+  if (tree) location.tree = true;
+  mapResponses(view => {
+    if (view === "team") return { ...mapTeam, departments: [], agents: [
+      chief, { ...mapLead, department_ids: [], department_count: 0 },
+    ] };
+    if (view === "agents") return { items: [
+      { ...chief, computer: "Studio", runs_with: connectedSetup },
+      { ...pixel, extensions: { "nyxid.ai/runs_with": connectedSetup } },
+    ] };
+  });
+  show();
+  const card = (await screen.findByText("Atlas")).closest("article")!;
+  const line = within(card).getByTitle(connectedLine);
+  expect(line).toHaveClass("truncate", "text-text-tertiary");
+  expect(line).toHaveTextContent(connectedLine);
+  expect(card).toHaveTextContent(/Studio.*GPT-6.3 Astra/);
+  expect(screen.getAllByTitle(connectedLine)).toHaveLength(1);
+  expect(screen.queryByText(/ignored/)).toBeNull();
+});
+
+it("joins Work map workers and question recipients to their own setup by ID", async () => {
+  location.map = "work";
+  location.item = item;
+  mapResponses(view => {
+    if (view === "agents") return { items: [
+      { ...pixel, runs_with: { permission: "read_only" } },
+      { ...agent, runs_with: connectedSetup },
+    ] };
+    if (view === "work_tree") return {
+      as_of: position, partial: false, left_out: 0, root_id: item, agents: [mapAgent, mapLead], outside: [],
+      items: [{ ...entry, assignee: editor, asks: [{ kind: "review", to: lead }], handoffs: 0 }],
+    };
+  });
+  show();
+  expect((await screen.findByTitle(connectedLine)).closest("article")).toHaveTextContent(entry.title);
+  expect(screen.getByTitle("Read only").closest("article")).toHaveTextContent(pixel.name);
+});
+
+it("shows current setup for agent costs, event actors and recipients in Activity", async () => {
+  activityPage((view, params) => {
+    if (view === "agents") return Response.json({ items: [
+      { ...agent, runs_with: connectedSetup }, { ...pixel, runs_with: { effort: "persistent" } },
+    ] });
+    if (view === "usage" && params.get("by") === "agent") return Response.json({
+      counted_since: "2026-01-01T00:00:00Z",
+      items: [{ id: agent.id, name: "Editor", runs: "1", runs_of_unknown_cost: "0" }],
+    });
+    if (view === "activity") return Response.json({ items: [
+      { position, time: "2026-12-24T00:00:00Z", kind: "started", actor: editor },
+      { position: next, time: "2026-12-24T00:01:00Z", kind: "assigned", actor: person, target: lead },
+    ] });
+  });
+  await waitFor(() => expect(screen.getAllByTitle(connectedLine)).toHaveLength(2));
+  const events = screen.getByRole("list");
+  expect(within(events).getByTitle(connectedLine).closest("li")).toHaveTextContent("Editor");
+  expect(within(events).getByTitle("persistent").closest("li")).toHaveTextContent("Pixel");
+});
+
+it("shows setup in the agent list and selected agent details without repeating the shared model", async () => {
+  mapResponses(view => view === "agents" ? { items: [
+    { ...agent, runs_with: connectedSetup, model: connectedSetup.model }, pixel,
+  ] } : undefined);
+  show();
+  expect(await screen.findByTitle(connectedLine)).toBeVisible();
+  expect(screen.queryByText(connectedSetup.model)).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Create work" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await userEvent.selectOptions(dialog.getByLabelText("Assign to"), agent.id);
+  expect(dialog.getByTitle(connectedLine)).toBeVisible();
+  await userEvent.selectOptions(dialog.getByLabelText("Assign to"), pixel.id);
+  expect(dialog.queryByTitle(connectedLine)).toBeNull();
+});
+
+it("keeps unknown efforts, ignores bad and extra fields and omits empty agent setups", async () => {
+  const efforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "future"];
+  const labels = ["none", "minimal", "Low", "Medium", "High", "Extra high", "Maximum", "ultra", "persistent", "future"];
+  const setups = [...efforts.map(effort => ({ effort, model: 42, permission: "root", extra: "private" })),
+    undefined, {}, { extra: "private" }, { model: " ", effort: false }, "bad"];
+  mapResponses(view => view === "agents" ? { items: setups.map((runs_with, i) => ({
+    ...agent, id: "agt_" + String(i).padStart(26, "0"), name: "Agent " + i, runs_with,
+  })) } : undefined);
+  show();
+  expect(await screen.findByText("Agent 14")).toBeVisible();
+  for (const label of labels) expect(screen.getByTitle(label)).toHaveTextContent(label);
+  expect(screen.queryByText(/private|root|undefined|·\s+·/)).toBeNull();
+  expect(document.querySelectorAll("bdi.truncate[title]")).toHaveLength(labels.length);
+});
+
+it.each([
+  ["en", "Default model · Maximum · Ask every time", "Extra high · Read only"],
+  ["zh-CN", "默认模型 · 最高 · 每次询问", "超高 · 只读"],
+  ["zh-TW", "預設模型 · 最高 · 每次詢問", "超高 · 唯讀"],
+])("localizes setup without revealing a default model in %s", async (language, first, second) => {
+  await appI18n.changeLanguage(language);
+  try {
+    mapResponses(view => view === "agents" ? { items: [
+      { ...agent, runs_with: { model: "private", default_model: true, effort: "max", permission: "ask" } },
+      { ...pixel, runs_with: { effort: "xhigh", permission: "read_only" } },
+    ] } : undefined);
+    show();
+    expect(await screen.findByTitle(first)).toHaveTextContent(first);
+    expect(screen.getByTitle(second)).toHaveTextContent(second);
+    expect(screen.queryByText(/private/)).toBeNull();
+  } finally {
+    cleanup();
+    await appI18n.changeLanguage("en");
+  }
+});

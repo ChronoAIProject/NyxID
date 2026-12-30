@@ -289,6 +289,7 @@
   "Manage permissions, tasks, automations, notifications, and chats for your agents.": "Manage permissions, tasks, automations, notifications, and chats for your agents.",
   "Manage sharing": "Manage sharing",
   "Manage sharing in Workspaces. You can stop sharing here even when a workspace is unavailable.": "Manage sharing in Workspaces. You can stop sharing here even when a workspace is unavailable.",
+  "Maximum": "Maximum",
   "Maximum events per batch": "Maximum events per batch",
   "Maximum for this period is {{amount}} credits.": "Maximum for this period is {{amount}} credits.",
   "Maximum simultaneous runs": "Maximum simultaneous runs",

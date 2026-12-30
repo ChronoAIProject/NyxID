@@ -832,7 +832,9 @@ Omit the object when empty, when the extension is absent or for CMA.
 
 For the configured NyxID runtime, ignore this extension. Resolve the
 signed-in person's matching personal shares and read their live agents'
-settings in one batch per page. Only that owner sees `runs_with`. Omit it
+settings in one batch per page. If the batch cannot be read, keep the
+list available without the personal settings and log one warning with no
+identifiers. Only that owner sees `runs_with`. Omit it
 for organization agents and other viewers. Show the saved model choice and
 reasoning effort when known. For an automatic or default model, return
 `default_model: true` and omit `model`. Never disclose a backing route or

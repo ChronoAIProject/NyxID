@@ -159,6 +159,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   }
   const editable = !workspace.stopped && workspace.state === "active" && (role === "owner" || role === "admin");
   const writable = editable || (!workspace.stopped && workspace.state === "active" && role === "member");
+  const directoryById = new Map(directory.rows.map(row => [row.id, row]));
   function hierarchy() {
     let remaining = teamLimit;
     const visible = teamPages.map(page => {
@@ -171,7 +172,6 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
     const model = teamModel(visible, directory.rows.slice(0, teamLimit), work.rows, questions, identity.data, who, label,
       workspace.nyxid_runtime, needs?.rows, contact ? { id: contact, name: labels.people.get(contact) } : undefined, now);
     const { agents, tasks } = model;
-    const directoryById = new Map(directory.rows.map(row => [row.id, row]));
     for (const card of model.data.agents) {
       const row = directoryById.get(card.id);
       if (row && !row.enabled && !agents.get(card.id)?.enabled) card.activity = { tone: "paused", text: offMessage(row) };
@@ -228,7 +228,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
       {!ready || (main?.isError && !main.isFetchNextPageError) ? <div className="flex flex-wrap items-center gap-3 p-4">
         {toolbar}{!ready && <span role="status">{t("Loading…")}</span>}
       </div> : isTeam ? hierarchy() :
-        <WorkDiagram writable={writable} owners={labels.lines} key={item} board={board} workspace={id} who={who} me={identity.data} label={label} pages={pages} chat={chat}
+        <WorkDiagram directory={directoryById} writable={writable} owners={labels.lines} key={item} board={board} workspace={id} who={who} me={identity.data} label={label} pages={pages} chat={chat}
           outline={outline} toolbar={toolbar} actions={actions} incomplete={incomplete || loading} />}
       {!!more.length && <div className="flex justify-center py-3">
         <Button variant="quiet" disabled={more.some(q => q.isFetching)}

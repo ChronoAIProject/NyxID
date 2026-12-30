@@ -246,7 +246,7 @@ pub(super) async fn agents(
         .try_collect()
         .await
         .map_err(|_| Error::Unavailable)?;
-    Box::pin(runs_with::personal(
+    if Box::pin(runs_with::personal(
         &state.db,
         &person.user.to_string(),
         &cfg.runtime_id,
@@ -254,7 +254,11 @@ pub(super) async fn agents(
         &shares,
         &mut output["items"],
     ))
-    .await?;
+    .await
+    .is_err()
+    {
+        tracing::warn!("Workspace agent list could not load personal run settings");
+    }
     // Share the caller's flag lookup within this request only. Organizational
     // policy is specific to each specialist. Keep up to four checks in flight.
     let personal = OnceCell::new();

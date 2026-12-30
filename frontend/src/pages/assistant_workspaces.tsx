@@ -1,3 +1,4 @@
+import { AgentSetup } from "@/components/assistant/workspace-agent-setup";
 import { WorkspaceText } from "@/components/assistant/workspace-text";
 import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
 import { workspaceDraftKey } from "@/lib/assistant/search";
@@ -99,7 +100,8 @@ function ModelLabel({ model }: { model?: string }) {
 function PublicDetails({ agent }: { agent: Agent }) {
   return <div className="type-secondary text-text-secondary [overflow-wrap:anywhere]">
     {agent.description && <p className="whitespace-pre-wrap">{agent.description}</p>}
-    <ModelLabel model={agent.model} />
+    <AgentSetup setup={agent.runs_with} />
+    {!agent.runs_with?.model && !agent.runs_with?.default_model && <ModelLabel model={agent.model} />}
     <Capacity wait={agent.local_wait} />
     {!!agent.skills?.length && <p>{translateUi("Skills")} · <bdi>{agent.skills.map(s => s.name).join(" · ")}</bdi></p>}
   </div>;
@@ -657,6 +659,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
             <summary className="cursor-pointer py-3 type-section-heading">{translateUi("Removed agents")}</summary>
             {removed.map(a => <div key={a.id} className="space-y-1 border-t border-hairline py-3 [overflow-wrap:anywhere]">
               <p className="type-secondary-emphasis"><bdi>{a.name}</bdi></p>
+              <AgentSetup setup={a.runs_with} />
               <p className={secondary}>{translateUi("Removed by {{name}} on {{date}}", {
                 name: who({ type: "member", id: a.removed?.by ?? undefined }), date: date(a.removed!.at),
               })}</p>

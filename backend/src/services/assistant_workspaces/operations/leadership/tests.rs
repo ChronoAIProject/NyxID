@@ -288,3 +288,57 @@ async fn runs_with_batches_live_personal_choices_and_inherited_modes() {
     assert_eq!(out["items"][2]["runs_with"]["permission"], "auto");
     db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn unreadable_agent_settings_leave_the_workspace_list_available() {
+    use mongodb::bson::{DateTime, Document};
+    let db = crate::test_utils::connect_transaction_test_database("workspace_missing_model").await;
+    let mut state = test_app_state(db.clone());
+    let cfg = Arc::new(guild::configured());
+    state.guild = Some(cfg.clone());
+    let person = Person {
+        user: Uuid::new_v4(),
+        sid: Uuid::new_v4(),
+    };
+    let owner = person.user.to_string();
+    let member = "mem_00000000000000000000000000";
+    let remote = "agt_00000000000000000000000000";
+    let local = Uuid::new_v4().to_string();
+    let now = DateTime::now();
+    db.collection::<Document>(guild_share::COLLECTION_NAME)
+        .insert_one(
+            doc! {"_id":&local,"agent_id":&local,"remote_id":remote,"user_id":&owner,
+            "member_id":member,"workspace_id":WS,"runtime_id":&cfg.runtime_id,"generation":1_i64,
+            "desired":true,"status":"active","may_be_live":true,"created_at":now,"updated_at":now},
+        )
+        .await
+        .unwrap();
+    let agents_db = db.collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME);
+    agents_db
+        .insert_one(doc! {"_id":&local,"user_id":owner,"kind":"specialist","model":"nyxagent/chat"})
+        .await
+        .unwrap();
+    let bytes = serde_json::to_vec(&json!({"items":[{
+        "id":remote,"runtime_id":cfg.runtime_id,"external_id":local,"owner":{"type":"member","id":member},
+        "state":"active","enabled":true,"access":"owner","name":"Editor",
+        "extensions":{"nyxid.ai/runs_with":{"model":"spoof"}}
+    }]})).unwrap();
+    let ws = WS.to_string().try_into().unwrap();
+    let before = agents(&state, person, &ws, &bytes).await.unwrap();
+    assert_eq!(
+        before["items"][0]["runs_with"],
+        json!({"default_model":true,"permission":"auto"})
+    );
+    agents_db
+        .update_one(doc! {"_id":local}, doc! {"$unset":{"model":""}})
+        .await
+        .unwrap();
+    let after = agents(&state, person, &ws, &bytes).await.unwrap();
+    assert_eq!(after["items"][0]["name"], "Editor");
+    assert!(after["items"][0].get("runs_with").is_none());
+    assert_eq!(
+        after["items"][0]["leadership"],
+        before["items"][0]["leadership"]
+    );
+    db.drop().await.unwrap();
+}
