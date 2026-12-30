@@ -1048,10 +1048,12 @@ uses the run history it already loads, oldest first. It shows no durations
 on open work or when either endpoint is missing, invalid or out of order.
 
 Once all pages are loaded, **Working time** adds up the runs held by
-agents and people within that interval. **Waiting** is the remaining
-time, including gaps between runs and review after submission. Omit both
-if any run lacks a valid start or end, ends before it starts, overlaps
-the next run or ends after closure.
+agents and people within that interval. The page rounds down elapsed
+time and the sum of run durations to whole seconds. **Waiting** is the
+difference between those displayed values, including gaps between runs
+and review after submission. Omit both parts of the breakdown if any run
+lacks a valid start or end, ends before it starts, overlaps the next run
+or ends after closure.
 
 On open work, show **Edit** to a planner in a writable workspace when the
 item has a revision and the server reports `edit_work`. The dialog keeps

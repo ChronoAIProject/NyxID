@@ -23,43 +23,44 @@ export function WorkSearch({ value, search, comments }: { value: string; search:
   </form>;
 }
 
-function duration(ms: number) {
+function duration(totalSeconds: number) {
   const format = (value: number, unit: string) =>
     value.toLocaleString(getFormattingLocale(), { style: "unit", unit, unitDisplay: "narrow" });
-  const hours = Math.floor(ms / 3_600_000);
-  const minutes = Math.floor(ms / 60_000) % 60;
-  const seconds = (ms % 60_000) / 1000;
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor(totalSeconds / 60) % 60;
+  const seconds = totalSeconds % 60;
   return [
     hours && format(hours, "hour"),
     minutes && format(minutes, "minute"),
-    (seconds || ms === 0) && format(seconds, "second"),
+    (seconds || totalSeconds === 0) && format(seconds, "second"),
   ].filter(Boolean).join(" ");
 }
 
-function workingTime(runs: Run[], firstAgent: number, closed: number) {
-  let total = 0;
+function workingSeconds(runs: Run[], firstAgent: number, closed: number) {
+  let totalMs = 0;
   let previousEnd = -Infinity;
   for (const [index, run] of runs.entries()) {
     const start = Date.parse(run.started_at ?? "");
     const end = Date.parse(run.ended_at ?? "");
     if (!(previousEnd <= start && start <= end && end <= closed)) return;
-    if (index >= firstAgent) total += end - start;
+    if (index >= firstAgent) totalMs += end - start;
     previousEnd = end;
   }
-  return total;
+  return Math.floor(totalMs / 1000);
 }
 
 export function WorkTime({ closedAt, runs, complete }: { closedAt: string; runs: Run[]; complete: boolean }) {
   const { t } = useUiTranslation();
   const firstAgent = runs.findIndex(run => run.holder.type === "agent");
+  const started = Date.parse(runs[firstAgent]?.started_at ?? "");
   const closed = Date.parse(closedAt);
-  const elapsed = closed - Date.parse(runs[firstAgent]?.started_at ?? "");
+  const elapsed = Math.floor((closed - started) / 1000);
   if (!Number.isFinite(elapsed) || elapsed < 0) return null;
-  const working = complete ? workingTime(runs, firstAgent, closed) : undefined;
-  function row(label: string, ms: number) {
+  const working = complete ? workingSeconds(runs, firstAgent, closed) : undefined;
+  function row(label: string, seconds: number) {
     return <div>
       <dt className="text-text-secondary">{label}</dt>
-      <dd className="type-secondary-emphasis tabular-nums">{duration(ms)}</dd>
+      <dd className="type-secondary-emphasis tabular-nums">{duration(seconds)}</dd>
     </div>;
   }
   return <dl className="mt-3 flex flex-wrap gap-x-6 gap-y-2 type-secondary">
