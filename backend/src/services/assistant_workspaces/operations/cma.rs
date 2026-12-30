@@ -612,7 +612,7 @@ pub(crate) async fn change(state: &AppState, auth: &AuthUser, decision: Decision
 pub(in crate::services::assistant_workspaces) type Permit<'a> = super::super::setup::cma::create::Permit<'a>;
 pub(in crate::services::assistant_workspaces) enum Caller<'a> {
     Browser(&'a AuthUser),
-    Setup(Context<'a>, &'a Permit<'a>),
+    Setup(Box<Context<'a>>, &'a Permit<'a>),
 }
 pub(in crate::services::assistant_workspaces) async fn change_from(
     state: &AppState,
@@ -675,7 +675,7 @@ pub(in crate::services::assistant_workspaces) async fn change_from(
             let intent = if grant.is_none() { Intent::End } else { Intent::Give };
             (Context::open(state, auth, ws, intent).await?, None)
         }
-        Caller::Setup(ctx, a) if matches!(decision, Link { .. }) && ctx.workspace == ws => (ctx, Some(a)),
+        Caller::Setup(ctx, a) if matches!(decision, Link { .. }) && ctx.workspace == ws => (*ctx, Some(a)),
         _ => return Err(Error::Refused),
     };
     let (share, last, current) = ctx.current(agent).await?;

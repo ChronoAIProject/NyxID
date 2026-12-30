@@ -240,7 +240,7 @@ pub(super) async fn execute(
             preset: serde_json::from_value(view["preset"].clone()).map_err(|_| Error::Changed)?,
             expires_at: Utc::now() + chrono::Duration::days(form.duration_days),
         };
-        let reply = links::change_from(state, links::Caller::Setup(ctx, &permit), decision, Some(&h.id)).await?;
+        let reply = links::change_from(state, links::Caller::Setup(Box::new(ctx), &permit), decision, Some(&h.id)).await?;
         (
             reply["share"]["share_id"].as_str().ok_or(Error::Unavailable)?.into(),
             reply["grant"]["grant_id"].as_str().ok_or(Error::Unavailable)?.into(),
