@@ -19,6 +19,7 @@ use crate::{
         downstream_service::{DownstreamService, PlatformKeyPurpose},
         platform_model::*,
         service_billing::BillingMetric,
+        usage_checkpoint::UsageCheckpointProtocol,
         usage_meter::CredentialClass,
     },
     services::{
@@ -769,6 +770,29 @@ fn public_usage(e: &billing::model_usage::Evidence, native: adapters::Native) ->
     )
 }
 
+async fn decode_gpt_oss(
+    decoder: &mut stream::Decoder,
+    bytes: &[u8],
+    tariff: &billing::model_tariffs::SelectedTariff,
+    checkpoints: &mut billing::usage_checkpoint::StreamCheckpoints,
+) -> AppResult<Vec<String>> {
+    let mut bytes = bytes.iter();
+    let mut texts = Vec::new();
+    while decoder.decode_until_chat_usage(&mut bytes, &mut texts)? {
+        if checkpoints.is_enabled() {
+            // Every report supersedes the previous one, even when validation fails.
+            let charges = decoder
+                .evidence()
+                .ok()
+                .and_then(|e| tariff.usage(&e).ok()?.model_charges);
+            checkpoints
+                .model_observation(UsageCheckpointProtocol::ChatCompletions, charges)
+                .await;
+        }
+    }
+    Ok(texts)
+}
+
 /// Runs in the response-owning task. Cancellation drops HTTP immediately but
 /// leaves known terminal evidence available for durable settlement.
 pub(crate) async fn consume(
@@ -816,12 +840,19 @@ pub(crate) async fn consume(
             let len = chunk.len().min(remaining);
             remaining -= len;
             let overflow = len < chunk.len();
-            if overflow && (sender.is_none() || native != adapters::Native::Claude) {
+            if overflow
+                && (sender.is_none()
+                    || !matches!(native, adapters::Native::Claude | adapters::Native::GptOss))
+            {
                 return Err(adapters::invalid_response());
             }
             if sender.is_some() {
-                // Only the bytes through message_stop count against the response bound.
-                let texts = decoder.push(&chunk[..len]);
+                let texts = if native == adapters::Native::GptOss {
+                    decode_gpt_oss(&mut decoder, &chunk[..len], &plan.tariff, &mut checkpoints)
+                        .await
+                } else {
+                    decoder.push(&chunk[..len])
+                };
                 if texts.is_err() && native != adapters::Native::Claude {
                     checkpoints.invalidate().await;
                 }
@@ -840,7 +871,9 @@ pub(crate) async fn consume(
                     checkpoints.model_observation(protocol, charges).await;
                 }
                 let texts = texts?;
-                if overflow && !decoder.terminal {
+                // Complete GPT-OSS reports inside the bound still count on overflow.
+                // Only Claude message_stop lets delivery ignore the trailing bytes.
+                if overflow && !(native == adapters::Native::Claude && decoder.terminal) {
                     return Err(adapters::invalid_response());
                 }
                 if defer_text {

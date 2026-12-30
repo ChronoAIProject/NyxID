@@ -19,7 +19,6 @@ pub(super) struct Decoder {
     sequence: Option<(i64, Value)>,
     claude_final_usage: Option<Box<Evidence>>,
     gemini_final_usage: bool,
-    chat_final_usage: bool,
 }
 impl Decoder {
     pub fn new(native: Native) -> Self {
@@ -43,7 +42,6 @@ impl Decoder {
             sequence: None,
             claude_final_usage: None,
             gemini_final_usage: false,
-            chat_final_usage: false,
         }
     }
     pub fn with_contract(
@@ -55,7 +53,7 @@ impl Decoder {
         }
         self
     }
-    fn evidence(&self) -> AppResult<Evidence> {
+    pub(super) fn evidence(&self) -> AppResult<Evidence> {
         if self.invalid_usage {
             return Err(invalid_response());
         }
@@ -78,8 +76,8 @@ impl Decoder {
         }
         self.evidence().ok()
     }
-    // No report leaves the checkpoint alone. A rejected replacement must
-    // still reach the recorder so it can withdraw a previous final report.
+    // GPT-OSS yields each report during decoding because a later report can
+    // replace it. These protocols have at most one terminal report.
     pub fn checkpoint(&self) -> Option<(Protocol, AppResult<Evidence>)> {
         match self.native {
             Native::Responses if self.terminal => Some((Protocol::Responses, self.evidence())),
@@ -88,9 +86,6 @@ impl Decoder {
                 Protocol::Messages,
                 Ok(self.claude_final_usage.as_deref()?.clone()),
             )),
-            Native::GptOss if self.chat_final_usage => {
-                Some((Protocol::ChatCompletions, self.evidence()))
-            }
             // Gemini may send its final counters after finishReason. Without
             // EOF, a received snapshot has no established finality contract.
             _ => None,
@@ -99,8 +94,20 @@ impl Decoder {
 
     pub fn push(&mut self, bytes: &[u8]) -> AppResult<Vec<String>> {
         let mut texts = vec![];
+        let mut bytes = bytes.iter();
+        while self.decode_until_chat_usage(&mut bytes, &mut texts)? {}
+        Ok(texts)
+    }
+
+    /// Pause at each replaceable Chat usage event so the caller can persist
+    /// it before decoding more bytes. False means this read is finished.
+    pub fn decode_until_chat_usage(
+        &mut self,
+        bytes: &mut std::slice::Iter<'_, u8>,
+        texts: &mut Vec<String>,
+    ) -> AppResult<bool> {
         if self.native == Native::Claude && self.terminal {
-            return Ok(texts);
+            return Ok(false);
         }
         for &byte in bytes {
             let Some(event) = self.decoder.push_byte(byte) else {
@@ -396,16 +403,7 @@ impl Decoder {
                     // Gemini's final usage may follow finishReason. EOF is its terminal marker.
                 }
                 Native::GptOss => {
-                    if let Some(u) = data.get("usage").filter(|u| !u.is_null()) {
-                        self.usage = Some(u.clone());
-                    }
                     let choices = data["choices"].as_array().ok_or_else(invalid_response)?;
-                    if choices.is_empty()
-                        && data.get("usage").is_some_and(Value::is_object)
-                        && !self.body["choices"][0]["finish_reason"].is_null()
-                    {
-                        self.chat_final_usage = true;
-                    }
                     if choices.len() > 1 {
                         return Err(invalid_response());
                     }
@@ -452,13 +450,18 @@ impl Decoder {
                         }
                         if let Some(reason) = c.get("finish_reason").filter(|r| !r.is_null()) {
                             self.body["choices"][0]["finish_reason"] = reason.clone();
-                            self.chat_final_usage = data.get("usage").is_some_and(Value::is_object);
+                        }
+                    }
+                    if let Some(usage) = data.get("usage").filter(|u| !u.is_null()) {
+                        self.usage = Some(usage.clone());
+                        if !self.body["choices"][0]["finish_reason"].is_null() {
+                            return Ok(true);
                         }
                     }
                 }
             }
         }
-        Ok(texts)
+        Ok(false)
     }
     pub fn finish(
         &mut self,

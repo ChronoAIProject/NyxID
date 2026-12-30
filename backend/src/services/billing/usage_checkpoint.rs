@@ -124,12 +124,16 @@ impl StreamCheckpoints {
     /// A later ambiguous report can withdraw the prior final report once.
     /// After withdrawal (or its failure), this stream does no further work.
     pub(crate) async fn invalidate(&mut self) {
+        self.withdraw().await;
+        self.recorder = None;
+    }
+
+    async fn withdraw(&mut self) {
         let last = self.recorder.as_ref().and_then(|r| r.last.clone());
         if let Some(last) = last {
             self.publish(last.protocol, last.evidence, false, None)
                 .await;
         }
-        self.recorder = None;
     }
 
     pub(crate) async fn model_observation(
@@ -140,6 +144,10 @@ impl StreamCheckpoints {
         if let Some(charges) = charges {
             self.publish(protocol, charges.native_usage.clone(), true, Some(charges))
                 .await;
+        } else if protocol == Protocol::ChatCompletions {
+            // A later cumulative model report can still correct this one.
+            // A failed write disables the recorder in publish as usual.
+            self.withdraw().await;
         } else if self.recorder.as_ref().is_some_and(|r| r.last.is_some()) {
             self.invalidate().await;
         }

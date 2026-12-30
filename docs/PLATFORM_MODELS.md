@@ -774,6 +774,9 @@ The `gpt-oss-120b-maas` native ID is an exact reviewed equivalent of public
 `max_tokens` bound and final SSE usage are used without assuming OpenAI-only
 options or cache/reasoning counters. Other MaaS models need reviewed fixture
 certification before they can execute.
+GPT-OSS checkpoints follow [usage events](BILLING_EXACT_ACCOUNTING.md#stream-usage-checkpoints)
+at or after the finish reason. If a read exceeds the response limit, complete
+events within the limit still count for recovery and delivery fails.
 Each tariff's `fixture_sha256` must equal a certified digest of its checked-in fixture in
 `backend/src/services/platform_model_execution/fixtures/`. Admins must certify the
 real model's native context/output limits; admission reserves the entire declared
