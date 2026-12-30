@@ -847,7 +847,7 @@ async fn covered_reply(f: &Fixture, c: &AssistantCmaCreation, result: Value) {
         .and(path(OUTCOME_LOOKUP))
         .and(wiremock::matchers::body_partial_json(json!({
             "version": 1,
-            "deployment": c.deployment_fingerprint,
+            "deployment": creation_outcome::fixture_deployment(c),
             "method": "POST",
             "path": c.path,
             "idempotency_key": c.covered_key,
@@ -1086,6 +1086,87 @@ async fn covered_cancellation_detail_keeps_eligibility_when_observation_is_unava
     assert_eq!(dto.observation_state, SandboxObservationState::Unknown);
     assert_cancellation_availability(&dto, &creation, true);
     f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn covered_outcome_survives_an_identity_change_but_not_a_new_address() {
+    async fn change(f: &Fixture, values: bson::Document) {
+        let changed =
+            f.db.collection::<bson::Document>(crate::models::downstream_service::COLLECTION_NAME)
+                .update_one(doc! {"_id": &f.catalog.id}, doc! {"$set": values})
+                .await
+                .unwrap();
+        assert_eq!(changed.modified_count, 1);
+    }
+    // A row saved before the deployment value existed keeps the complete comparison.
+    for legacy in [false, true] {
+        let (f, mut c) = covered_setup(SANDBOX_CREATE, Some(ResponseTemplate::new(503))).await;
+        assert_eq!(
+            c.covered_target.as_deref(),
+            Some(
+                creation_outcome::creation_target(&f.catalog.id, &f.catalog.base_url).as_str()
+            )
+        );
+        assert_ne!(
+            c.covered_target.as_deref(),
+            Some(c.deployment_fingerprint.as_str())
+        );
+        if legacy {
+            let key = creation_outcome::new_key(
+                &"e".repeat(32),
+                &c.user_id,
+                &c.deployment_fingerprint,
+                &c.path,
+                &c.request_hash,
+            )
+            .unwrap();
+            f.db.collection::<AssistantCmaCreation>(COLLECTION_NAME)
+                .update_one(
+                    doc! {"_id": &c.id},
+                    doc! {"$set": {"covered_key": key}, "$unset": {"covered_target": ""}},
+                )
+                .await
+                .unwrap();
+            c = f.saved(&c.id).await;
+            assert!(c.covered_target.is_none());
+        }
+        covered_reply(&f, &c, creation_outcome::fixture_never_received(&c)).await;
+        let before = parent(&f, &c).await;
+
+        change(&f, doc! {"base_url": "http://127.0.0.1:9/other"}).await;
+        assert!(
+            recovery::recover_one(&f.db, &f.gateway(), &before)
+                .await
+                .is_err()
+        );
+        assert!(parent(&f, &c).await.occupies_account_slot);
+
+        change(
+            &f,
+            doc! {"base_url": &f.catalog.base_url, "identity_include_email": true},
+        )
+        .await;
+        // The saved request itself is still fenced against the changed policy.
+        assert!(
+            f.gateway()
+                .verify_creation_deployment(
+                    &c.user_id,
+                    &c.cma_service_id,
+                    &c.deployment_fingerprint
+                )
+                .await
+                .is_err()
+        );
+        let recovered = recovery::recover_one(&f.db, &f.gateway(), &before).await;
+        if legacy {
+            assert!(recovered.is_err());
+            assert!(parent(&f, &c).await.occupies_account_slot);
+        } else {
+            assert_eq!(recovered.unwrap(), "creation_confirmed_not_created");
+            assert!(!parent(&f, &c).await.occupies_account_slot);
+        }
+        f.db.drop().await.unwrap();
+    }
 }
 
 #[tokio::test]

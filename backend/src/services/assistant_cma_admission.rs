@@ -392,6 +392,9 @@ fn creation_filter(row: &AssistantCmaCreation) -> bson::Document {
         "sandbox_ref_id":&row.sandbox_ref_id,"sandbox_generation":row.sandbox_generation};
     if let Some(covered_key) = &row.covered_key {
         filter.insert("covered_key", covered_key);
+        if let Some(target) = &row.covered_target {
+            filter.insert("covered_target", target);
+        }
     }
     filter.insert(
         "submission_generation",
@@ -1009,24 +1012,21 @@ pub async fn admit(
     };
     if creates_sandbox || creates_agent {
         let normalized = sandboxes::prepare_creation_request(body)?;
-        let covered_key = if let Some(previous) = &pending_creation {
-            previous.covered_key.clone()
-        } else if creates_sandbox {
-            config
-                .cma_creation_outcome_epoch
-                .as_deref()
-                .map(|epoch| {
-                    creation_outcome::new_key(
-                        epoch,
-                        owner,
-                        &deployment_fingerprint,
-                        path,
-                        &normalized.hash,
-                    )
-                })
-                .transpose()?
+        let (covered_key, covered_target) = if let Some(previous) = &pending_creation {
+            (
+                previous.covered_key.clone(),
+                previous.covered_target.clone(),
+            )
+        } else if let Some(epoch) = config
+            .cma_creation_outcome_epoch
+            .as_deref()
+            .filter(|_| creates_sandbox)
+        {
+            let cma = creation_outcome::creation_target(&target.service.id, &target.base_url);
+            let key = creation_outcome::new_key(epoch, owner, &cma, path, &normalized.hash)?;
+            (Some(key), Some(cma))
         } else {
-            None
+            (None, None)
         };
         let id = pending_creation
             .as_ref()
@@ -1051,6 +1051,7 @@ pub async fn admit(
             path: path.into(),
             idempotency_key: idempotency_key.into(),
             covered_key: covered_key.clone(),
+            covered_target: covered_target.clone(),
             request_hash: normalized.hash.clone(),
             sandbox_ref_id: sandbox.id.clone(),
             sandbox_generation: sandbox.generation,
@@ -1113,6 +1114,7 @@ pub async fn admit(
                     return Err(drift());
                 }
                 candidate.covered_key = None;
+                candidate.covered_target = None;
                 store_creation(&db, &candidate).await?
             }
         } else {
@@ -2262,6 +2264,7 @@ mod tests {
             path: "/api/v1/agents".into(),
             idempotency_key: "original-key".into(),
             covered_key: None,
+            covered_target: None,
             request_hash: "original-hash".into(),
             sandbox_ref_id: "slot".into(),
             sandbox_generation: 1,

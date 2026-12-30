@@ -17,6 +17,10 @@ pub struct AssistantCmaCreation {
     /// Immutable CMA-side covered key, distinct from the caller key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub covered_key: Option<String>,
+    /// CMA deployment the covered key belongs to. Its identity policy may
+    /// change without losing the original outcome. Absent on uncovered rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covered_target: Option<String>,
     pub request_hash: String,
     pub sandbox_ref_id: String,
     pub sandbox_generation: i64,
@@ -75,6 +79,7 @@ mod tests {
             path: "/api/v1/agents".into(),
             idempotency_key: "private-key".into(),
             covered_key: Some("private-covered-key".into()),
+            covered_target: None,
             request_hash: "hash".into(),
             sandbox_ref_id: "slot".into(),
             sandbox_generation: 1,

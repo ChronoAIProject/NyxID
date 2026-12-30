@@ -235,13 +235,13 @@ pub(super) async fn verify(
     creation: Option<&AssistantCmaCreation>,
 ) -> Result<(), CmaGatewayError> {
     if let Some(creation) = creation {
-        gateway
-            .verify_creation_deployment(
-                &parent.user_id,
-                &parent.cma_service_id,
-                &creation.deployment_fingerprint,
-            )
-            .await
+        super::assistant_cma_admission::creation_outcome::verify_deployment(
+            gateway,
+            &parent.user_id,
+            &parent.cma_service_id,
+            creation,
+        )
+        .await
     } else if gateway.service_id(&parent.user_id).await? == parent.cma_service_id {
         Ok(())
     } else {
@@ -836,6 +836,7 @@ mod tests {
             path: "/api/v1/sandboxes".into(),
             idempotency_key: "secret-idempotency-key".into(),
             covered_key: None,
+            covered_target: None,
             request_hash: "private-request-hash".into(),
             sandbox_ref_id: "reservation".into(),
             sandbox_generation: 1,
