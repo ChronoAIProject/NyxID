@@ -490,6 +490,7 @@ pub trait LagoApi: Send + Sync {
 #[derive(Default)]
 pub struct TaxBatch {
     epoch: Option<i64>,
+    max_age: chrono::Duration,
     entities: std::collections::HashMap<String, (chrono::DateTime<chrono::Utc>, Value)>,
     pub(super) entity_read_at: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -500,7 +501,8 @@ impl TaxBatch {
         if self.epoch.replace(epoch) != Some(epoch) {
             self.entities.clear();
         }
-        let cutoff = chrono::Utc::now() - chrono::Duration::seconds((ttl / 3).min(20) as i64);
+        self.max_age = chrono::Duration::seconds((ttl / 3).min(20) as i64);
+        let cutoff = chrono::Utc::now() - self.max_age;
         self.entities.retain(|_, (at, _)| *at > cutoff);
     }
 }
@@ -1869,7 +1871,11 @@ impl LagoApi for LagoClient {
             .ok_or_else(|| {
                 AppError::BillingProviderUnavailable("Lago subscription plan is missing".into())
             })?;
-        let (read_at, billing_entity) = if let Some(hit) = batch.entities.get(entity_code) {
+        let (read_at, billing_entity) = if let Some(hit) = batch
+            .entities
+            .get(entity_code)
+            .filter(|(at, _)| *at > chrono::Utc::now() - batch.max_age)
+        {
             hit.clone()
         } else {
             let entity = self
@@ -3298,6 +3304,7 @@ mod tests {
                 let barrier = customer.clone();
                 async move {
                     barrier.wait().await;
+                    if owner=="slow" {tokio::time::sleep(std::time::Duration::from_millis(80)).await;}
                     axum::Json(json!({"customer":{"external_id":owner,"billing_entity_code":if owner=="c"{"other"}else{"one"},"taxes":[]}}))
                 }
             }))
@@ -3332,8 +3339,17 @@ mod tests {
                 .await
                 .is_err()
         );
-        client.tax_config("a", "a").await.unwrap();
+        batch.prepare(2, 900);
+        // Still valid at selection, expired by the time the customer arrives.
+        batch.entities.get_mut("one").unwrap().0 =
+            chrono::Utc::now() - chrono::Duration::milliseconds(19_960);
+        client
+            .tax_config_in_batch("slow", "slow", &mut batch)
+            .await
+            .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 4);
+        client.tax_config("a", "a").await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
     }
 
     #[tokio::test]
@@ -3352,11 +3368,19 @@ mod tests {
                 async move {
                     assert_eq!(
                         headers.contains_key("if-none-match"),
-                        matches!(n, 1 | 4 | 6)
+                        matches!(n, 1 | 4 | 6 | 9)
                     );
                     match n {
                         1 => (StatusCode::NOT_MODIFIED, [("etag", "\"v1\"")]).into_response(),
                         4 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                        9 => {
+                            let mut response =
+                                (StatusCode::NOT_MODIFIED, [("etag", "\"v1\"")]).into_response();
+                            response
+                                .headers_mut()
+                                .append("etag", "\"v2\"".parse().unwrap());
+                            response
+                        }
                         6 => axum::Json(json!({"entitlements":[]})).into_response(),
                         _ => (
                             [("etag", "\"v1\"")],
@@ -3382,7 +3406,49 @@ mod tests {
         assert_eq!(first().await.unwrap()[0].code, "model");
         assert!(first().await.unwrap().is_empty());
         client.entitlements("sub").await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 8);
+        first().await.unwrap();
+        assert!(first().await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 10);
+    }
+
+    #[tokio::test]
+    async fn late_admissions_wait_for_a_new_entitlement_read() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        let server_gate = gate.clone();
+        let app = axum::Router::new().route(
+            "/api/v1/subscriptions/sub/entitlements",
+            axum::routing::get(move || {
+                let gate = server_gate.clone();
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        gate.0.notify_one();
+                        gate.1.notified().await;
+                        axum::Json(json!({"entitlements":[{"code":"model"}]}))
+                    } else {
+                        axum::Json(json!({"entitlements":[]}))
+                    }
+                }
+            }),
+        );
+        let client = LagoClient::new(spawn_lago_mock(app).await, "test-key".into()).unwrap();
+        let read = || client.admission_entitlements("owner", "sub");
+        let (first, (second, third)) = tokio::join!(read(), async {
+            gate.0.notified().await;
+            let mut late = Box::pin(async { tokio::join!(read(), read()) });
+            assert!(futures::poll!(&mut late).is_pending());
+            gate.1.notify_one();
+            late.await
+        });
+        assert_eq!(first.unwrap()[0].code, "model");
+        assert!(second.unwrap().is_empty() && third.unwrap().is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

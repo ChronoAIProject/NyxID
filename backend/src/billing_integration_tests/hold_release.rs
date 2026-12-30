@@ -9,6 +9,7 @@ use tokio::sync::Notify;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
+    LayerTaxRead,
     BeforeTransaction,
     AfterMeter,
     AfterWallet,
@@ -236,20 +237,127 @@ async fn hold_release_crash_after_meter_claim_returns_wallet_hold() {
     );
 }
 
+impl Fixture {
+    async fn two_metrics(&self) -> BillingRouteContext {
+        let mut ctx = self.request();
+        ctx.platform_components
+            .push(crate::models::service_billing::ResaleSpec {
+                metric: BillingMetric::Images,
+                lago_metric_code: "hold_images".into(),
+            });
+        ctx.requested_images = 3;
+        self.db
+            .collection::<BillingRateCache>(BILLING_RATE_CACHE)
+            .insert_one(rate("hold_images", Utc::now()))
+            .await
+            .unwrap();
+        ctx
+    }
+}
+
+#[tokio::test]
+async fn later_layer_rejects_expired_transaction_profile() {
+    let f = Fixture::new().await;
+    let ctx = f.two_metrics().await.with_platform_metering(true);
+    let gate = Gate::new(Phase::LayerTaxRead);
+    let provider = FakeLago::default();
+    let (result, ()) = tokio::join!(
+        GATE.scope(
+            gate.clone(),
+            reservation::gate_and_reserve(&f.db, Some(&provider), &ctx, false, 5)
+        ),
+        async {
+            gate.entered().await;
+            // Freshness uses wall time, even inside a MongoDB snapshot.
+            tokio::time::sleep(std::time::Duration::from_millis(5100)).await;
+            gate.resume.notify_one();
+        }
+    );
+    assert!(
+        matches!(result,Err(AppError::BillingNotConfigured(reason)) if reason.contains("Fresh Lago tax"))
+    );
+    assert_eq!(
+        wallet(&f.db, &f.owner).await.reserved_credits,
+        Credits::ZERO
+    );
+    assert_eq!(
+        f.db.collection::<UsageMeterRow>(USAGE_METER)
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        0
+    );
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn funding_retry_reloads_tax_profile_after_write_conflict() {
+    use crate::services::billing::taxes;
+    let f = Fixture::new().await;
+    let ctx = f.two_metrics().await;
+    let gate = Gate::new(Phase::LayerTaxRead);
+    f.commands.lock().unwrap().clear();
+    let (meter, ()) = tokio::join!(GATE.scope(gate.clone(), f.service.open(&ctx)), async {
+        gate.entered().await;
+        let current = wallet(&f.db, &f.owner).await;
+        let mut config = taxes::zero_config();
+        config.customer["taxes"] = serde_json::json!([{"code":"gst","name":"GST","rate":"5"}]);
+        let profile = taxes::resolve_config(
+            &f.owner,
+            current.lago_subscription_id.as_deref().unwrap(),
+            &config,
+        )
+        .unwrap();
+        let mut fields = bson::to_document(&profile).unwrap();
+        fields.remove("_id");
+        fields.remove("revision");
+        let changed =
+            f.db.collection::<bson::Document>("billing_tax_profiles")
+                .update_one(
+                    doc! {"owner_id":&f.owner},
+                    doc! {"$set":fields,"$inc":{"revision":1}},
+                )
+                .await
+                .unwrap();
+        assert_eq!(changed.modified_count, 1);
+        // The first attempt already read this wallet. Its hold must now
+        // conflict, forcing a new snapshot and a new tax read.
+        let changed =
+            f.db.collection::<bson::Document>(BILLING_WALLET)
+                .update_one(
+                    doc! {"_id":current.id},
+                    doc! {"$inc":{"snapshot_generation":1}},
+                )
+                .await
+                .unwrap();
+        assert_eq!(changed.modified_count, 1);
+        gate.resume.notify_one();
+    });
+    let meter = meter.unwrap();
+    let commands = std::mem::take(&mut *f.commands.lock().unwrap());
+    assert!(
+        commands
+            .iter()
+            .filter(|c| c.as_str() == "find:billing_tax_profiles")
+            .count()
+            >= 3
+    );
+    assert_eq!(
+        wallet(&f.db, &f.owner).await.reserved_credits,
+        "4.20".parse::<Credits>().unwrap()
+    );
+    f.service.fail(&meter, "release").await.unwrap();
+    assert_eq!(
+        wallet(&f.db, &f.owner).await.reserved_credits,
+        Credits::ZERO
+    );
+    f.db.drop().await.unwrap();
+}
+
 #[tokio::test]
 async fn multi_metric_hold_reads_tax_once_per_transaction() {
     let f = Fixture::new().await;
-    let mut ctx = f.request();
-    ctx.platform_components
-        .push(crate::models::service_billing::ResaleSpec {
-            metric: BillingMetric::Images,
-            lago_metric_code: "hold_images".into(),
-        });
-    ctx.requested_images = 3;
-    f.db.collection::<BillingRateCache>(BILLING_RATE_CACHE)
-        .insert_one(rate("hold_images", Utc::now()))
-        .await
-        .unwrap();
+    let ctx = f.two_metrics().await;
     f.commands.lock().unwrap().clear();
     let meter = f.service.open(&ctx).await.unwrap();
     let commands = std::mem::take(&mut *f.commands.lock().unwrap());

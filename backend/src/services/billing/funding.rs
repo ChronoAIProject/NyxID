@@ -380,6 +380,10 @@ fn reserve_and_open_durable_once<'a>(
                 let gross = super::taxes::reserve_gross_in_session(
                     &db, session, &wallet, layer, remaining_cost,ctx.cleanup.is_some(), &mut tax_profile,
                 ).await?;
+                #[cfg(test)]
+                crate::billing_integration_tests::hold_release::point(
+                    crate::billing_integration_tests::hold_release::Phase::LayerTaxRead,
+                ).await;
                 layer.reserved_credits = if ctx.cleanup.is_some() { Credits::ZERO } else { gross };
             }
             let total = layers.iter().map(|layer| layer.reserved_credits)

@@ -2,16 +2,25 @@
 //! cannot authorize a later request without a fresh provider confirmation.
 use super::*;
 use reqwest::header::{CACHE_CONTROL, ETAG, HeaderValue, IF_NONE_MATCH};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, Weak},
 };
-use tokio::sync::OnceCell;
 
 const MAX_KEYS: usize = 256;
 const MAX_AGE: Duration = Duration::from_secs(30);
 
-type Flight = OnceCell<Result<Vec<Entitlement>, LagoError>>;
+#[derive(Default)]
+struct Flight {
+    arrivals: AtomicU64,
+    last: tokio::sync::Mutex<Option<Batch>>,
+}
+
+struct Batch {
+    through: u64,
+    result: Result<Vec<Entitlement>, LagoError>,
+}
 type Key = (String, String);
 
 #[derive(Default)]
@@ -61,7 +70,7 @@ impl LagoClient {
             } else {
                 let slot = slots.entry(key.clone()).or_default();
                 Some(slot.flight.upgrade().unwrap_or_else(|| {
-                    let flight = Arc::new(OnceCell::new());
+                    let flight = Arc::new(Flight::default());
                     slot.flight = Arc::downgrade(&flight);
                     flight
                 }))
@@ -70,37 +79,41 @@ impl LagoClient {
         let Some(flight) = flight else {
             return self.entitlements(subscription).await;
         };
-        flight
-            .get_or_init(|| async {
-                // Only the fetcher consumes the old value. Cancellation drops it
-                // and a waiting caller can retry without a validator.
-                let prior = self
-                    .admissions
-                    .0
-                    .lock()
-                    .unwrap()
-                    .get_mut(&key)
-                    .and_then(|s| s.cached.take())
-                    .filter(|c| c.at.elapsed() < MAX_AGE);
-                let result = self.conditional_entitlements(subscription, prior).await;
-                let mut slots = self.admissions.0.lock().unwrap();
-                slots.remove(&key);
-                result.map(|(items, cached)| {
-                    if let Some(cached) = cached {
-                        slots.insert(
-                            key,
-                            Slot {
-                                cached: Some(cached),
-                                ..Default::default()
-                            },
-                        );
-                    }
-                    items
-                })
-            })
+        // Register before waiting. Each provider read covers exactly the
+        // callers already registered at its start. Later arrivals queue for
+        // the next read, including when a response is still in transit.
+        let ticket = flight.arrivals.fetch_add(1, Ordering::SeqCst);
+        let mut last = flight.last.lock().await;
+        if let Some(batch) = last.as_ref().filter(|b| ticket < b.through) {
+            return batch.result.clone().map_err(lago_error_to_app);
+        }
+        // Give callers scheduled together a chance to register before send.
+        tokio::task::yield_now().await;
+        let through = flight.arrivals.load(Ordering::SeqCst);
+        // An active flight pins its slot. Cancellation releases the lock
+        // without publishing a result or retaining the old validator.
+        let prior = self
+            .admissions
+            .0
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .and_then(|s| s.cached.take())
+            .filter(|c| c.at.elapsed() < MAX_AGE);
+        let result = self
+            .conditional_entitlements(subscription, prior)
             .await
-            .clone()
-            .map_err(lago_error_to_app)
+            .map(|(items, cached)| {
+                if let Some(slot) = self.admissions.0.lock().unwrap().get_mut(&key) {
+                    slot.cached = cached;
+                }
+                items
+            });
+        *last = Some(Batch {
+            through,
+            result: result.clone(),
+        });
+        result.map_err(lago_error_to_app)
     }
 
     async fn conditional_entitlements(
@@ -118,7 +131,12 @@ impl LagoClient {
         }
         let response = request.send().await.map_err(LagoError::from_reqwest)?;
         let status = response.status();
-        let tag = response.headers().get(ETAG).cloned();
+        let values = response.headers().get_all(ETAG);
+        let mut tags = values.iter();
+        let tag = tags
+            .next()
+            .filter(|t| tags.next().is_none() && valid_tag(t))
+            .cloned();
         let store = !response.headers().get_all(CACHE_CONTROL).iter().any(|h| {
             h.to_str()
                 .map_or(true, |s| s.to_ascii_lowercase().contains("no-store"))
@@ -138,7 +156,7 @@ impl LagoClient {
         }
         let items = parse_entitlements(&value);
         let cached = tag
-            .filter(|t| valid_tag(t) && store && !items.is_empty() && text.len() <= 16 * 1024)
+            .filter(|_| store && !items.is_empty() && text.len() <= 16 * 1024)
             .map(|tag| Cached {
                 tag,
                 at: Instant::now(),
@@ -155,5 +173,5 @@ fn valid_tag(tag: &HeaderValue) -> bool {
         && value
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
-            .is_some_and(|s| !s.contains('"'))
+            .is_some_and(|s| s.bytes().all(|b| b == b'!' || (b'#'..=b'~').contains(&b)))
 }
