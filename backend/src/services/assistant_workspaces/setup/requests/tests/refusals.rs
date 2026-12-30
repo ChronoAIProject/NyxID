@@ -1,7 +1,7 @@
 use super::*;
 use guild_client::contract::{
     org::{CreateDepartment, UpdateDepartment},
-    runtime::CreateRuntime,
+    runtime::{CreateRuntime, RotateSecret},
 };
 use std::collections::BTreeSet;
 
@@ -219,6 +219,38 @@ async fn null_department_limit() {
             .await;
         assert_eq!(expected["type"], limit["type"][0]);
     }
+}
+
+#[tokio::test]
+async fn null_overlap_does_not_hide_an_unknown_field() {
+    let c = Case::new().await;
+    let mut request = json!({"operation":"rotateRuntimeSecret","runtime_id":RT,
+        "body":{"overlap_seconds":null,"private-key":"private-value"}});
+    let reply = c.reject(json!([request]), "requests[0].body").await;
+    assert!(!reply.to_string().contains("private-"));
+    let problem = &reply["problems"][0];
+    assert_eq!(problem["reason"], "unknown_field");
+    check_fields(
+        &problem["expected"],
+        &[schemars::schema_for!(RotateSecret).into()],
+    );
+
+    request["body"] = json!({"overlap_seconds":null});
+    c.start(json!([request])).await;
+}
+
+#[tokio::test]
+async fn null_department_extension() {
+    let mut request = department();
+    request["body"]["extensions"] = json!({"example.org/private-key":null});
+    let expected = Case::new()
+        .await
+        .refusal(request, "extensions", "invalid_value")
+        .await;
+    assert_eq!(
+        expected["type"],
+        properties::<CreateDepartment>()["extensions"]["type"]
+    );
 }
 
 #[tokio::test]
