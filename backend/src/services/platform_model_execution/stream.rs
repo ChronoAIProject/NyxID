@@ -126,7 +126,7 @@ impl Decoder {
                 self.terminal = true;
                 continue;
             }
-            let data: Value = if self.contract.is_some() {
+            let mut data: Value = if self.contract.is_some() {
                 match super::contract_usage::parse(event.data.as_bytes()) {
                     Ok(value) => value,
                     Err(error) => {
@@ -138,6 +138,9 @@ impl Decoder {
                 serde_json::from_str(&event.data).map_err(|_| invalid_response())?
             };
             if self.contract.is_some() {
+                if self.native == Native::Claude {
+                    super::contract_usage::claude_stream_update(&mut data);
+                }
                 // Inspect every snapshot, including fields on ignored lifecycle
                 // events; a later valid snapshot cannot erase an unknown charge.
                 let checked = (|| {

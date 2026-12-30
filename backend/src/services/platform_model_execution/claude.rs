@@ -17,6 +17,15 @@ use zeroize::Zeroizing;
 pub(super) const FORCED_TOOL_ERROR: &str =
     "This model does not support forced tool calls. Use tool_choice auto or none.";
 
+/// Only schema-constrained Messages requests can end in schema_enforcement_failed.
+/// Inspect the native payload so ordinary function tools still stream text.
+pub(super) fn enforces_schema(body: &Value) -> bool {
+    body["output_config"]["format"]["type"] == "json_schema"
+        || body["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|tool| tool["strict"] == true))
+}
+
 pub(super) fn options(native_model: &str, body: &mut Value) -> AppResult<()> {
     let forced_tools = match native_model {
         "claude-opus-5-5" | "claude-opus-5-6" | "claude-sonnet-5-5" | "claude-sonnet-5-6"
@@ -98,7 +107,11 @@ impl Turn {
                     Block::Thinking(part.clone())
                 }
                 Some("text") => {
-                    Block::Text(part["text"].as_str().ok_or_else(invalid_response)?.len())
+                    let text = part["text"].as_str().ok_or_else(invalid_response)?;
+                    if text.is_empty() {
+                        continue;
+                    }
+                    Block::Text(text.len())
                 }
                 Some("tool_use") => {
                     let public = &out.calls.get(tools.len()).ok_or_else(invalid_response)?["id"];
@@ -158,6 +171,8 @@ impl Turn {
         for block in self.blocks {
             restored.push(match block {
                 Block::Thinking(block) => block,
+                // Older records may still contain empty text boundaries.
+                Block::Text(0) => continue,
                 Block::Text(len) => {
                     let (part, tail) = rest.split_at_checked(len).ok_or_else(unsupported)?;
                     rest = tail;

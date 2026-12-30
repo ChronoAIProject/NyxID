@@ -9,11 +9,29 @@ pub(super) struct Refusal<'a> {
     pub zero_consumption: bool,
 }
 
+fn vertex_not_found(body: &Value, allow_list: bool) -> bool {
+    let envelope = match body.as_array().map(Vec::as_slice) {
+        Some([only]) if allow_list => only,
+        Some(_) => return false,
+        None => body,
+    };
+    envelope.as_object().is_some_and(|o| o.len() == 1)
+        && envelope["error"].as_object().is_some_and(|e| {
+            e.keys()
+                .all(|k| matches!(k.as_str(), "code" | "status" | "message" | "details"))
+                && e.get("code").and_then(Value::as_u64) == Some(404)
+                && e.get("message").is_none_or(Value::is_string)
+                && e.get("details").is_none_or(Value::is_array)
+                && envelope["error"]["status"] == "NOT_FOUND"
+        })
+}
+
 pub(super) async fn read<'a>(
     response: reqwest::Response,
     route: &'a ModelRoute,
     native: adapters::Native,
     family_contract: bool,
+    streaming: bool,
 ) -> Refusal<'a> {
     let status = response.status().as_u16();
     let partner_not_found = status == 404
@@ -24,9 +42,16 @@ pub(super) async fn read<'a>(
                 ..
             }
         );
-    let eligible = matches!(status, 401 | 403 | 429) || partner_not_found;
+    let allow_list = streaming
+        && response
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+    let eligible = matches!(status, 401 | 403 | 429);
     let read = bounded_body(response, 16_384);
-    let body = if eligible {
+    let body = if eligible || partner_not_found {
         read.await.ok()
     } else {
         // A diagnostic-only read must not stall the pending transition.
@@ -36,19 +61,21 @@ pub(super) async fn read<'a>(
             .and_then(Result::ok)
     };
     let parsed = body.as_ref().and_then(|b| contract_usage::parse(b).ok());
-    // Only the pre-output Vertex publisher envelope proves an unavailable
-    // partner model. A proxy 404, native publisher error or extra evidence cannot.
-    let unavailable = partner_not_found
-        && parsed.as_ref().is_some_and(|v| {
-            v.as_object().is_some_and(|o| o.len() == 1)
-                && v["error"].as_object().is_some_and(|e| {
-                    e.keys()
-                        .all(|k| matches!(k.as_str(), "code" | "status" | "message"))
-                        && e.get("code").and_then(Value::as_u64) == Some(404)
-                        && e.get("message").is_none_or(Value::is_string)
-                        && v["error"]["status"] == "NOT_FOUND"
-                })
-        });
+    if partner_not_found {
+        let unavailable = parsed
+            .as_ref()
+            .is_some_and(|v| vertex_not_found(v, allow_list));
+        // This envelope's details are opaque, including typed ErrorInfo entries.
+        return Refusal {
+            route_id: &route.id,
+            codes: if unavailable {
+                doc! {"status":"NOT_FOUND"}
+            } else {
+                Document::new()
+            },
+            zero_consumption: unavailable,
+        };
+    }
     let zero_consumption = eligible
         && body.as_ref().is_some_and(|body| {
             (!family_contract || parsed.is_some())
@@ -76,7 +103,7 @@ pub(super) async fn read<'a>(
     Refusal {
         route_id: &route.id,
         codes,
-        zero_consumption: zero_consumption || exact_denial || unavailable,
+        zero_consumption: zero_consumption || exact_denial,
     }
 }
 

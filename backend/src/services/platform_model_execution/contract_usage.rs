@@ -8,6 +8,25 @@ pub(super) fn parse(bytes: &[u8]) -> AppResult<Value> {
     crate::unique_json::from_slice(bytes).map_err(|_| invalid_response())
 }
 
+const CLAUDE_CACHE_COUNTERS: [&str; 2] = ["cache_read_input_tokens", "cache_creation_input_tokens"];
+
+/// A null update leaves the cumulative value unchanged. Remove only the
+/// nullable counters before validating the individual snapshot.
+pub(super) fn claude_stream_update(event: &mut Value) {
+    let usage = match event["type"].as_str() {
+        Some("message_start") => event.pointer_mut("/message/usage"),
+        Some("message_delta") => event.get_mut("usage"),
+        _ => None,
+    };
+    if let Some(fields) = usage.and_then(Value::as_object_mut) {
+        for key in CLAUDE_CACHE_COUNTERS.into_iter().chain(["input_tokens"]) {
+            if fields.get(key).is_some_and(Value::is_null) {
+                fields.remove(key);
+            }
+        }
+    }
+}
+
 fn object<'a>(v: &'a Value, allowed: &[&str]) -> AppResult<&'a serde_json::Map<String, Value>> {
     let o = v.as_object().ok_or_else(invalid_response)?;
     if let Some(key) = o.keys().find(|k| !allowed.contains(&k.as_str())) {
@@ -303,6 +322,17 @@ pub(super) fn evidence(
     if !super::certification::family_contract(c) {
         return adapters::evidence(native, usage);
     }
+    // Stream updates have already omitted null counters. In a complete JSON
+    // response only explicit cache nulls denote zero. Missing keys stay absent.
+    let mut normalized = std::borrow::Cow::Borrowed(usage);
+    if native == Native::Claude {
+        for key in CLAUDE_CACHE_COUNTERS {
+            if usage.get(key).is_some_and(Value::is_null) {
+                normalized.to_mut()[key] = Value::from(0);
+            }
+        }
+    }
+    let usage = normalized.as_ref();
     validate(native, usage)?;
     let mut e = adapters::evidence(native, usage).map_err(|_| invalid_response())?;
     match native {

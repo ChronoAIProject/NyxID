@@ -309,6 +309,7 @@ pub(crate) struct Accepted {
     response: reqwest::Response,
     native: adapters::Native,
     claude_prefix: Option<claude::Prefix>,
+    defer_text: bool,
     metered: billing::MeteredProxyContext,
     deadline: Instant,
     _slot: tokio::sync::OwnedSemaphorePermit,
@@ -561,6 +562,7 @@ pub(crate) async fn dispatch(
                         route,
                         prepared.native,
                         certification::family_contract(&plan.tariff.tariff().contract),
+                        request.streaming,
                     )
                     .await;
                     if !refusal.zero_consumption {
@@ -628,6 +630,8 @@ pub(crate) async fn dispatch(
                         response,
                         native: prepared.native,
                         claude_prefix: prepared.claude_prefix,
+                        defer_text: prepared.native == adapters::Native::Claude
+                            && claude::enforces_schema(&prepared.body),
                         metered,
                         deadline,
                         _slot: slot,
@@ -779,6 +783,7 @@ pub(crate) async fn consume(
         response,
         native,
         claude_prefix,
+        defer_text,
         metered,
         deadline,
         _slot,
@@ -792,9 +797,6 @@ pub(crate) async fn consume(
         .clone();
     let maximum = plan.tariff.tariff().bounds.max_response_bytes as usize;
     let mut decoder = stream::Decoder::new(native).with_contract(&plan.tariff.tariff().contract);
-    // Messages can invalidate the entire output in the terminal delta. Keep
-    // the bounded text private until the stop reason and usage are known.
-    let defer_text = native == adapters::Native::Claude && claude_prefix.is_some();
     let mut checkpoints = ctx.billing.stream_checkpoints(
         &metered,
         sender.is_some() && native != adapters::Native::Gemini,
@@ -808,7 +810,12 @@ pub(crate) async fn consume(
     let mut upstream = response.bytes_stream();
     let read = async {
         while let Some(chunk) = upstream.next().await {
-            let chunk = chunk.map_err(|_| adapters::invalid_response())?;
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                // message_stop completes Messages independently of transport EOF.
+                Err(_) if native == adapters::Native::Claude && decoder.terminal => break,
+                Err(_) => return Err(adapters::invalid_response()),
+            };
             size = size
                 .checked_add(chunk.len())
                 .filter(|n| *n <= maximum)

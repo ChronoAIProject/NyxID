@@ -812,10 +812,12 @@ A certified zero-consumption refusal releases that attempt and cools its
 route. The planner tries the next eligible route without resending to the
 same route. On exhaustion, if the last attempted route returned a certified
 Vertex Claude 404, the gateway returns HTTP 404 (`not_found`, 1003) with
-“This model is not available yet.” This requires a duplicate-free JSON object
-with only `error`, numeric `code: 404`, `status: NOT_FOUND` and an optional string
-`message`. Extra fields, a direct Anthropic 404, and errors after successful
-headers do not qualify. If the last attempted route returned a certified
+“Not found: This model is not available yet.” Cooling routes are skipped.
+The duplicate-free JSON envelope contains only `error`, with numeric `code: 404`,
+`status: NOT_FOUND`, an optional string `message` and an optional `details` array.
+Only `streamRawPredict` also accepts an `application/json` array containing
+exactly one such envelope. Extra fields, a direct Anthropic 404, and errors
+after successful headers do not qualify. If the last attempted route returned a certified
 403, the gateway returns HTTP 403 (`forbidden`, 1002) with “The model
 provider refused access to this model.” A final 401 or 429, or a request
 with only cooling routes, returns `service_pool_cooling_down` (11405).
@@ -835,9 +837,13 @@ cumulative-floor residue. No native routing identity enters those records.
 
 Streaming uses bounded SSE framing, cumulative snapshots (never sums snapshots),
 sequence duplicate checks where the protocol provides them, and final-usage
-validation. Text may be delivered incrementally; function arguments are released
-only when complete. Claude v2 holds text until the terminal stop reason and
-settlement so a schema failure cannot expose invalid output.
+validation. Function arguments are released only when complete. Claude streams
+ordinary text immediately. A later refusal ends the stream with `content_filter`.
+The executor holds text until the terminal reason and settlement only for
+[JSON schema output or strict tools](https://platform.claude.com/docs/en/build-with-claude/structured-outputs)
+on the native request. The Chat gateway currently admits neither option for
+Claude. A transport error after a complete `message_stop` preserves the final
+response. A break before that event cannot complete the public stream.
 Gemini and Claude v2 commit private function-call state before sending the
 tool-calls chunk. Public chunks omit native identifiers, headers, reasoning
 state, signatures and error bodies. With serving readiness for
@@ -868,7 +874,8 @@ route UUID stay out of public responses and operator review summaries.
 
 The executor reads at most 16 KiB of error JSON. For Vertex it keeps
 `error.status` and up to four `reason` and `domain` pairs in `error_info`
-from typed `google.rpc.ErrorInfo` details. A Gemini 403 with
+from typed `google.rpc.ErrorInfo` details. Vertex Claude 404s ignore all
+details and retain only the certified status. A Gemini 403 with
 `PERMISSION_DENIED` and Google's exact paid-account and supported-region
 eligibility message sets `reason: billing_account_ineligible`. No message
 text is stored or logged. Other messages add no reason.
@@ -1365,13 +1372,21 @@ the exact configured TTL breakdown.
   fast/priority service and paid hosted web-search/fetch counts are not certified.
   Null `cache_creation`, `output_tokens_details`, `server_tool_use`, `service_tier`,
   `inference_geo` and `speed` mean absent and do not erase earlier stream data.
-  Input, output, cache read and aggregate cache creation still require integer
-  counts. A known five-minute or one-hour counter outside the tariff is allowed
+  In a complete JSON [Usage](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/usage.py)
+  object, explicit null `cache_read_input_tokens` and `cache_creation_input_tokens`
+  count as zero. Missing keys remain unknown. In a stream, null input and cache
+  counters leave prior numbers unchanged. The final
+  [MessageDeltaUsage](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/message_delta_usage.py)
+  supplies a numeric `output_tokens`. The merged evidence requires nonnegative
+  integers for input, output and both cache totals.
+  A known five-minute or one-hour counter outside the tariff is allowed
   only at zero. Positive writes need a complete priced partition.
   [Stop reasons](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons)
   map to Chat `stop` for end turn or stop sequence, `tool_calls` for tool use,
   `length` for token or context limits and paused turns, and `content_filter`
-  for refusals and schema failures. Schema failure discards all output. Only
+  for refusals and schema failures. On
+  [schema enforcement failure](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/troubleshooting#schema-enforcement-failed),
+  the executor discards all held text and calls. Only
   a tool-use stop delivers calls. Each final report settles once on valid
   evidence. The gateway never resumes a paused loop or retries a billed refusal.
 - **Gemini:** Final [UsageMetadata](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/rest/v1/GenerateContentResponse)
@@ -1415,7 +1430,8 @@ The same one-hour encrypted store holds one record per assistant message
 with reasoning and tool calls, keyed by the first public call ID, acting person
 and public model. It retains signed and redacted blocks, text boundaries, call
 ID mappings and comparison digests. It excludes visible text, tool arguments,
-results and prompts. The adapter restores native call and result IDs and
+results and prompts. Storage and replay both omit empty text blocks, including
+empty boundaries in older records. The adapter restores native call and result IDs and
 the original block order only when the route, credential reference, system,
 tools, preceding messages and visible answer match. Changed or expired
 history omits the reasoning. See [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking).
