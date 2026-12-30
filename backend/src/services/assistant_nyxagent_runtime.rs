@@ -1302,8 +1302,11 @@ async fn prepare_manager_worker(
     let authority = owner_context(row)?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let deployment = tokio::time::timeout_at(deadline, async {
-        let (destination, value) =
-            fetch_capabilities(state, CapabilityLookup::Admission, |destination| {
+        let (destination, value) = fetch_capabilities(
+            state,
+            CapabilityLookup::Admission,
+            &row.user_id,
+            |destination| {
                 request(
                     state,
                     egress,
@@ -1316,8 +1319,9 @@ async fn prepare_manager_worker(
                     Some(destination),
                     policy,
                 )
-            })
-            .await?;
+            },
+        )
+        .await?;
         reattach_deployment(destination, &value)
     })
     .await
@@ -4655,7 +4659,13 @@ static CAPABILITIES: LazyLock<Mutex<CapabilityCache>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 const CAPABILITY_TTL: Duration = Duration::from_secs(60);
 
+type CapabilityRefresh =
+    super::assistant_nyxagent_model_cache::Refreshes<(CapabilityKey, String), Value>;
+static CAPABILITY_REFRESHES: LazyLock<CapabilityRefresh> = LazyLock::new(CapabilityRefresh::new);
+
+#[derive(Clone, Copy)]
 pub(crate) enum CapabilityLookup {
+    Warmup,
     Admission,
     CurrentCatalog,
 }
@@ -4714,6 +4724,10 @@ pub(crate) async fn upstream_capabilities(
     fetch_capabilities(
         state,
         CapabilityLookup::CurrentCatalog,
+        match authority {
+            contract::NyxAgentExecutionContext::Owner { user_id, .. } => user_id,
+            contract::NyxAgentExecutionContext::Public(_) => &credential.api_key_id,
+        },
         |destination| async move {
             Box::pin(request(
                 state,
@@ -4737,9 +4751,10 @@ pub(crate) async fn upstream_capabilities(
 pub(crate) async fn fetch_capabilities<F: Future<Output = AppResult<axum::response::Response>>>(
     state: &AppState,
     lookup: CapabilityLookup,
+    scope: &str,
     fetch: impl FnOnce(contract::NyxAgentDestination) -> F,
 ) -> Option<(contract::NyxAgentDestination, Value)> {
-    if matches!(lookup, CapabilityLookup::Admission)
+    if !matches!(lookup, CapabilityLookup::CurrentCatalog)
         && let Some(cached) = unique_cached_destination(&*CAPABILITIES.lock().await, &state.db)
     {
         return Some(cached);
@@ -4758,6 +4773,10 @@ pub(crate) async fn fetch_capabilities<F: Future<Output = AppResult<axum::respon
                 return None;
             }
         };
+    // Speculative discovery must not initiate billable traffic.
+    if matches!(lookup, CapabilityLookup::Warmup) && service.billing.is_some() {
+        return None;
+    }
     let key = (
         state.db.name().to_owned(),
         service.id.clone(),
@@ -4769,10 +4788,34 @@ pub(crate) async fn fetch_capabilities<F: Future<Output = AppResult<axum::respon
     {
         return Some((destination, value.clone()));
     }
-    // Concurrent misses may fetch in parallel. Do not hold the cache lock over
-    // network/body reads, or one slow credential would block every image turn.
+    let cell = CAPABILITY_REFRESHES.join((key.clone(), scope.to_owned()));
+    // Failed authentication (including a speculative warmup) is private
+    // to its caller. A waiter can retry with its own credential and budget.
+    let read = cell.get_or_try_init(|| async {
+        if let Some((at, value)) = CAPABILITIES.lock().await.get(&key)
+            && at.elapsed() < CAPABILITY_TTL
+        {
+            return Ok(value.clone());
+        }
+        refresh_capabilities(key, fetch(destination.clone()))
+            .await
+            .ok_or(())
+    });
+    // Include time spent behind another caller in the existing lookup budget.
+    let value = tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .ok()?
+        .ok()?
+        .clone();
+    Some((destination, value))
+}
+
+async fn refresh_capabilities(
+    key: CapabilityKey,
+    fetch: impl Future<Output = AppResult<axum::response::Response>>,
+) -> Option<Value> {
     let lookup = async {
-        let response = fetch(destination.clone())
+        let response = fetch
             .await
             .map_err(|error| ("request", Some(error.status_code().as_u16())))?;
         let status = response.status();
@@ -4796,7 +4839,7 @@ pub(crate) async fn fetch_capabilities<F: Future<Output = AppResult<axum::respon
         Ok(value) => value,
         Err((failure_class, http_status)) => {
             tracing::warn!(
-                service_id = %service.id,
+                service_id = %key.1,
                 failure_class,
                 http_status,
                 "NyxAgent capability lookup failed"
@@ -4809,7 +4852,7 @@ pub(crate) async fn fetch_capabilities<F: Future<Output = AppResult<axum::respon
         cache.clear();
     }
     cache.insert(key, (Instant::now(), value.clone()));
-    Some((destination, value))
+    Some(value)
 }
 
 #[path = "assistant_nyxagent_runtime_images.rs"]

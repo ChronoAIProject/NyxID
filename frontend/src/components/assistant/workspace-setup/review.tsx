@@ -154,7 +154,9 @@ export function TeamAccess({ card, owner }: { card: Proposal; owner: string }) {
         <div className="flex flex-wrap gap-x-4 gap-y-1">
           <p>{t("Who pays")} · {payerName(card, owner, agent)}</p>
           {agent.mode && <p>{t("Permission mode")} · {ACCESS_MODE_LABEL[agent.mode]}</p>}
-          {agent.model && <p>{t("Model")} · {agent.model}</p>}
+          {(agent.model || kind === "new_specialist") && <p>{t("Model")} · {
+            !agent.model || agent.model === "nyxagent/chat" || agent.model === "Default model" ? t("Default model") : agent.model
+          }</p>}
         </div>
         {agent.mode === "autopilot" && <p className="text-ask">
           {t("For incoming workspace work, this agent can use its permissions and spend credits without asking you first, even when another agent assigns the work. Protected connections can still require approval.")}

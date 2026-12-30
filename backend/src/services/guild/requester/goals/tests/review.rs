@@ -116,8 +116,6 @@ async fn review_details() {
         ("root_id", json!(child)),
         ("originator", json!(format!("mem_{:026}", 2))),
         ("result", draft["result"].clone()),
-        ("expected_values", json!([{"name":"empty","type":"text"}])),
-        ("expected_values", json!([{"name":"post","type":"number"}])),
         ("review", json!({"type":"none"})),
     ] {
         let mut changed = item.clone();
@@ -127,6 +125,20 @@ async fn review_details() {
             read().await["items"][0]["review_approval"],
             unverified,
             "{key}"
+        );
+    }
+    for values in [
+        json!([]),
+        json!([{"name":"empty","type":"text"}]),
+        json!([{"name":"post","type":"number"}]),
+    ] {
+        let mut changed = item.clone();
+        changed["expected_values"] = values;
+        set("work-items/T-8", changed);
+        assert_eq!(
+            read().await["items"][0]["review_approval"],
+            json!({"status":"verified","run_id":latest["id"],
+            "round":2,"ask_id":approved["id"],"text_fields":[]})
         );
     }
     set("work-items/T-8", item.clone());

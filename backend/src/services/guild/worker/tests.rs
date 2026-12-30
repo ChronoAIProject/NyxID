@@ -40,7 +40,7 @@ use uuid::Uuid;
 pub(in crate::services::guild) struct Remote {
     pub agent: Mutex<String>,
     pub max_concurrent_runs: AtomicUsize,
-    goals: Mutex<Vec<Value>>,
+    pub(in crate::services::guild) goals: Mutex<Vec<Value>>,
     pub departed: std::sync::atomic::AtomicBool,
     pub new_member: std::sync::atomic::AtomicBool,
     pub archived_agent: std::sync::atomic::AtomicBool,
@@ -113,7 +113,7 @@ pub(in crate::services::guild) struct Remote {
     briefing: Mutex<Vec<Value>>,
     briefing_asks: Mutex<Vec<Value>>,
     live: Mutex<Vec<Value>>,
-    creator: Mutex<Option<Value>>,
+    pub(in crate::services::guild) creator: Mutex<Option<Value>>,
     parent: Mutex<Option<String>>,
     checkpoint: Mutex<Option<Value>>,
     resumes: Mutex<Vec<Value>>,
@@ -1934,7 +1934,7 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             assert_eq!(part.item,child.item.clone().unwrap());
             let part=store::reserve(db,&part).await.unwrap().unwrap();
             store::end(db,&part,"submitted").await.unwrap();
-            assert_eq!((draft.deadline.unwrap().to_chrono()-Utc::now()).num_minutes(),1439);
+            assert_eq!((draft.deadline.unwrap().to_chrono()-Utc::now()).num_minutes(),guild::limits::CHILD_WAIT.num_minutes()-1);
             // Upgrade a parent that settled under the previous deadline rule.
             let earlier=DateTime::from_chrono(Utc::now()-chrono::TimeDelta::hours(2));
             jobs(db).update_one(store::local(&draft),doc!{"$set":{"sent_at":earlier,"deadline":earlier}}).await.unwrap();
@@ -2274,6 +2274,13 @@ async fn open_children_reconciles_once_and_advances_key_after_signed_closure() {
             remote::settle(&state, db, &row, None).await.unwrap();
             let row = acquire(&state).await;
             assert_eq!(row.finish_attempt, 1);
+            // The part can take longer than the turn that found it.
+            let wait = row.deadline.unwrap().to_chrono() - Utc::now();
+            assert!(
+                wait > limits::CHILD_WAIT - chrono::TimeDelta::minutes(5),
+                "{wait}"
+            );
+            assert_eq!(expired(&row), None);
             let current = remote::Session::resume(&state, db, &row)
                 .await
                 .unwrap()
@@ -2298,6 +2305,21 @@ async fn open_children_reconciles_once_and_advances_key_after_signed_closure() {
             )
             .await;
             assert!(remote::children_closed(db, &row, &current).await.unwrap());
+            // A goal can take longer than an answer can be repeated.
+            jobs(db)
+                .update_one(
+                    store::local(&row),
+                    doc! {"$set":{"sent_at":DateTime::from_chrono(
+                        Utc::now() - chrono::TimeDelta::days(limits::REPLAY_DAYS + 1),
+                    )}},
+                )
+                .await
+                .unwrap();
+            let row = jobs(db)
+                .find_one(store::local(&row))
+                .await
+                .unwrap()
+                .unwrap();
             remote::settle(&state, db, &row, None).await.unwrap();
             assert_eq!(stub.lists.load(SeqCst), 2);
             assert_eq!(driver.starts.load(SeqCst), 1);

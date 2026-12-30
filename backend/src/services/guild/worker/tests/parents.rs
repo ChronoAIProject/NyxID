@@ -364,7 +364,9 @@ async fn workspace_parked_parent_obeys_stop_withdraw_disable_removal_revoke_and_
                         "deadline" => {
                             stub.finish_unavailable.store(true, SeqCst);
                             let old =
-                                DateTime::from_chrono(Utc::now() - chrono::Duration::hours(25));
+                                DateTime::from_chrono(
+                                    Utc::now() - guild::limits::CHILD_WAIT - chrono::Duration::hours(1),
+                                );
                             jobs(db)
                                 .update_one(
                                     store::local(&draft),

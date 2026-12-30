@@ -2425,7 +2425,7 @@ async fn settled_after_deadline_result_organization() {
     settled_after_deadline(false, false, 31).await;
     settled_after_deadline(false, false, 29).await;
     settled_after_deadline(false, false, 1441).await;
-    settled_after_deadline(false, true, 1441).await;
+    settled_after_deadline(false, true, guild::limits::CHILD_WAIT.num_minutes() + 1).await;
 }
 
 #[tokio::test]
@@ -2436,7 +2436,7 @@ async fn settled_after_deadline_result_personal() {
 
 #[tokio::test]
 async fn settled_after_deadline_result_personal_with_children() {
-    settled_after_deadline(true, true, 1441).await;
+    settled_after_deadline(true, true, guild::limits::CHILD_WAIT.num_minutes() + 1).await;
 }
 
 #[tokio::test]

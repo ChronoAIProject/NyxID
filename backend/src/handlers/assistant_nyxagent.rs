@@ -2483,7 +2483,7 @@ pub(super) async fn reasoning_patch(
     let models = if model.is_some_and(engine::valid_legacy_model)
         || (model.is_none() && matches!(effort, Some(Some(_))))
     {
-        live_model_info(state, auth, Some(SERVER_TURN_POLICY), None)
+        live_model_info(state, auth, Some(SERVER_TURN_POLICY), &mut None)
             .await
             .unwrap_or_default()
     } else {
@@ -2839,7 +2839,7 @@ pub(crate) async fn live_models(
     auth: &AuthUser,
     policy: Option<BillingRoutePolicy>,
 ) -> Option<Vec<ModelResponse>> {
-    live_model_info(state, auth, policy, None)
+    live_model_info(state, auth, policy, &mut None)
         .await
         .map(|rows| rows.into_iter().map(ModelResponse::from).collect())
 }
@@ -2854,17 +2854,13 @@ async fn live_model_info(
     state: &AppState,
     auth: &AuthUser,
     policy: Option<BillingRoutePolicy>,
-    credential: Option<&AssistantCredential>,
+    slot: &mut Option<AssistantCredential>,
 ) -> Option<Vec<ModelInfo>> {
     let user_id = auth.user_id.to_string();
     crate::services::assistant_nyxagent_model_cache::load(&state.db, &user_id, async {
-        let loaded;
-        let credential = match credential {
+        let credential = match slot {
             Some(credential) => credential,
-            None => {
-                loaded = metadata_credential(state, auth).await?;
-                &loaded
-            }
+            None => slot.insert(metadata_credential(state, auth).await?),
         };
         proxy(
             state,
@@ -3021,18 +3017,48 @@ pub async fn models(
     } else {
         None
     };
-    let mut models = live_models(&state, &auth, policy).await.unwrap_or_else(|| {
-        vec![ModelResponse {
-            reasoning: None,
-            policy_order: None,
-            id: engine::DEFAULT_MODEL.into(),
-            label: "Default model".into(),
-            available: true,
-            inference_credential: None,
-            description: None,
-            input_modalities: None,
-        }]
-    });
+    // Only the caller that actually refreshed the list has a credential.
+    // Cache hits and concurrent followers schedule no background work.
+    let mut credential = None;
+    let live = live_model_info(&state, &auth, policy, &mut credential).await;
+    if credential.is_some()
+        && live.is_some()
+        && engine::restart_enabled(&state.db, &user_id)
+        && super::login_client_context::require_first_party_human(&auth).is_ok()
+        && policy == Some(crate::services::assistant_platform_model::CAPABILITY_POLICY)
+    {
+        // Discovery is optional. Never delay the model list on capability I/O.
+        let background = state.clone();
+        state.shutdown.spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                box_nyxagent_future(|| {
+                    discover_deployment(
+                        &background,
+                        &auth,
+                        policy,
+                        crate::services::assistant_nyxagent_runtime::CapabilityLookup::Warmup,
+                        &mut credential,
+                    )
+                }),
+            )
+            .await;
+        });
+    }
+    let mut models: Vec<_> = live
+        .map(|rows| rows.into_iter().map(ModelResponse::from).collect())
+        .unwrap_or_else(|| {
+            vec![ModelResponse {
+                reasoning: None,
+                policy_order: None,
+                id: engine::DEFAULT_MODEL.into(),
+                label: "Default model".into(),
+                available: true,
+                inference_credential: None,
+                description: None,
+                input_modalities: None,
+            }]
+        });
     if let Some(rows) = rows {
         models.retain(|row| policies::allowed(&rows, &row.id));
         if let Some(list) = rows.iter().find_map(|row| row.allowed_models.as_ref()) {
@@ -3084,6 +3110,7 @@ async fn proxy(
         None,
         None,
         TurnOrigin::User,
+        None,
     )
     .await
 }
@@ -3126,6 +3153,7 @@ async fn proxy_raw(
     turn_usage: Option<&crate::models::usage_meter::TurnUsageIdentity>,
     workspace: Option<super::proxy::WorkspaceEngine>,
     origin: TurnOrigin,
+    warmup: Option<super::proxy::CapabilityWarmup>,
 ) -> AppResult<Response> {
     #[cfg(test)]
     if method == "GET"
@@ -3196,6 +3224,9 @@ async fn proxy_raw(
         .map_err(|_| AppError::Internal("Assistant request encoding failed".into()))?;
     if let Some(policy) = policy {
         request.extensions_mut().insert(policy);
+    }
+    if let Some(warmup) = warmup {
+        request.extensions_mut().insert(warmup);
     }
     if let Some(access) = workspace {
         request.extensions_mut().insert(access);
@@ -3609,6 +3640,7 @@ impl crate::services::platform_manager_contract::NyxAgentEgress for HttpNyxAgent
                         usage,
                         workspace,
                         self.origin,
+                        None,
                     )
                 })
                 .await
@@ -4101,6 +4133,48 @@ pub(super) async fn model_policy_snapshot(
     }))
 }
 
+async fn discover_deployment(
+    state: &AppState,
+    auth: &AuthUser,
+    policy: Option<BillingRoutePolicy>,
+    lookup: crate::services::assistant_nyxagent_runtime::CapabilityLookup,
+    slot: &mut Option<AssistantCredential>,
+) -> Option<crate::models::assistant_conversation::ReattachDeployment> {
+    use crate::services::assistant_nyxagent_runtime as runtime;
+    let (destination, value) = runtime::fetch_capabilities(
+        state,
+        lookup,
+        &auth.user_id.to_string(),
+        |destination| async move {
+            let credential = match slot {
+                Some(credential) => credential,
+                None => slot.insert(metadata_credential(state, auth).await?),
+            };
+            box_nyxagent_future(|| {
+                proxy_raw(
+                    state,
+                    auth,
+                    credential.raw_key.as_str(),
+                    "GET",
+                    "v1/capabilities",
+                    None,
+                    None,
+                    Some(destination),
+                    policy,
+                    None,
+                    None,
+                    TurnOrigin::User,
+                    matches!(lookup, runtime::CapabilityLookup::Warmup)
+                        .then_some(super::proxy::CapabilityWarmup),
+                )
+            })
+            .await
+        },
+    )
+    .await?;
+    runtime::reattach_deployment(destination, &value)
+}
+
 pub(super) async fn restart_metadata(
     state: &AppState,
     auth: &AuthUser,
@@ -4109,42 +4183,23 @@ pub(super) async fn restart_metadata(
     use crate::services::assistant_nyxagent_runtime as runtime;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let mut credential = None;
-    let deployment = tokio::time::timeout_at(deadline, async {
-        let slot = &mut credential;
-        let (destination, value) = runtime::fetch_capabilities(
+    let deployment = tokio::time::timeout_at(
+        deadline,
+        discover_deployment(
             state,
+            auth,
+            policy,
             runtime::CapabilityLookup::Admission,
-            |destination| async move {
-                let credential = slot.insert(metadata_credential(state, auth).await?);
-                box_nyxagent_future(|| {
-                    proxy_raw(
-                        state,
-                        auth,
-                        credential.raw_key.as_str(),
-                        "GET",
-                        "v1/capabilities",
-                        None,
-                        None,
-                        Some(destination),
-                        policy,
-                        None,
-                        None,
-                        TurnOrigin::User,
-                    )
-                })
-                .await
-            },
-        )
-        .await?;
-        runtime::reattach_deployment(destination, &value)
-    })
+            &mut credential,
+        ),
+    )
     .await
     .ok()
     .flatten();
     let models = if deployment.is_some() {
         tokio::time::timeout_at(
             deadline,
-            box_nyxagent_future(|| live_model_info(state, auth, policy, credential.as_ref())),
+            box_nyxagent_future(|| live_model_info(state, auth, policy, &mut credential)),
         )
         .await
         .ok()

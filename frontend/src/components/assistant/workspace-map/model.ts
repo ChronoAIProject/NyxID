@@ -15,16 +15,31 @@ export function offlineLabel(lastSeen?: string | null) {
   return t("Offline · Last seen {{time}}", { time });
 }
 
-export function myAsk(asks: Ask[], me?: string | null, unknownReview?: boolean) {
-  return asks.find(a => a.id && me && a.to.type === "member" && a.to.id === me &&
-    (a.kind === "question" || a.kind === "routing" || a.kind === "decision" || (a.kind === "review" && !unknownReview)))?.id;
+export function canAnswer(a: Ask, me?: string | null, unknownReview?: boolean) {
+  return !!me && a.to.type === "member" && a.to.id === me &&
+    (a.kind === "question" || a.kind === "routing" || a.kind === "decision" || (a.kind === "review" && !unknownReview));
 }
 
-export function waiting(asks: Ask[], me: string | null | undefined, who: (a: Actor) => string) {
+export function myAsk(asks: Ask[], me?: string | null, unknownReview?: boolean) {
+  return asks.find(a => a.id && canAnswer(a, me, unknownReview))?.id;
+}
+
+export type WaitViewer = {
+  member: string | null;
+  people: ReadonlyMap<string, string>;
+  canRespond: (approval?: Item["approval_review"]) => boolean;
+};
+
+export function waiting(asks: Ask[], viewer: WaitViewer, who: (a: Actor) => string, unknownReview?: boolean) {
   if (!asks.length) return undefined;
-  const mine = asks.filter(a => me && a.to.type === "member" && a.to.id === me);
-  const names = [...new Set(asks.map(a => who(a.to)))];
-  const person = mine.length ? t("Waiting for you") : t("Waiting for {{name}}", { name: names.join(", ") });
+  const { member, people } = viewer;
+  const writable = viewer.canRespond();
+  const mine = asks.filter(a => writable && canAnswer(a, member, unknownReview));
+  const names = [...new Set(asks.map(({ to }) => to.type === "member" ? people.get(to.id ?? "") : who(to)).filter(Boolean))];
+  const person = mine.length ? t("Waiting for you")
+    : !names.length || asks.some(a => a.to.type === "member" && (!writable || a.to.id === member))
+      ? [t("Waiting for a person"), ...names].join(" · ")
+      : t("Waiting for {{name}}", { name: names.join(", ") });
   const reasons = new Set((mine.length ? mine : asks).map(a => passReason(a.pass_reason)).filter(Boolean));
   return [person, ...reasons].join(" · ");
 }
@@ -83,7 +98,7 @@ function roleFromDescription(name: string, description?: string) {
   return text.split(/[。！？]|[.!?](?=\s|$)|[\r\n]/u, 1)[0]!.trim();
 }
 
-export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits: Wait[], me: string | null | undefined,
+export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits: Wait[], viewer: WaitViewer,
   who: (actor: Actor) => string, label: (code: string) => string, nyxidRuntime?: string | null, needs: Need[] = [],
   contact?: EscalationContact, now = Date.now()) {
   const coordinator = pages[0]?.coordinator;
@@ -114,11 +129,12 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
   for (const need of needs) {
     const item = need.item && items.get(need.item);
     if (item && (legacyDone.has(item.status) || item.status === "failed" || item.closed_at)) continue;
+    if (item && item.unknown_review && need.kind === "review") continue;
     if (need.item) shown.add(need.item);
     place({ item: need.item, key: need.key, text: t("Waiting for you"), ask: need.ask_id, card: need.approval_review?.card },
       need.department_id);
   }
-  const mine = new Set(waits.filter(a => me && a.to.type === "member" && a.to.id === me).map(a => a.item));
+  const mine = new Set(waits.filter(a => viewer.canRespond() && canAnswer(a, viewer.member, items.get(a.item)?.unknown_review)).map(a => a.item));
   // Keep the viewer's items first, preserving service order within each group.
   for (const id of new Set([...mine, ...asks.keys(), ...items.keys()])) {
     if (shown.has(id)) continue;
@@ -127,10 +143,10 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
     const members = open.filter(a => a.to.type === "member");
     const decision = item?.status === "waiting" && item.waiting_for?.type === "decision" &&
       !open.some(a => a.kind === "decision" && a.to.type === "agent");
-    const permission = item?.status === "waiting" && (item.approval_review ? t("Waiting for you") :
+    const permission = item?.status === "waiting" && (item.approval_review ? (viewer.canRespond(item.approval_review) ? t("Waiting for you") : t("Waiting for a person")) :
       item.approval_owner && t("Waiting for {{name}}", { name: item.approval_owner }));
     if (!members.length && !decision && !permission) continue;
-    const text = permission || waiting(members, me, who) || t("Decision needed");
+    const text = permission || waiting(members, viewer, who, item?.unknown_review) || t("Decision needed");
     const request = { item: id, key: item?.key, text };
     const department = item?.department_id ?? (item?.assignee?.type === "department" ? item.assignee.id : undefined);
     place(request, department);
@@ -164,7 +180,7 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
     const task = assigned ?? askedItem;
     const item = assigned && items.get(assigned.id);
     const open = assigned && asks.get(assigned.id);
-    const pending = open && waiting(open.filter(a => a.to.type !== "member"), me, who);
+    const pending = open && waiting(open.filter(a => a.to.type !== "member"), viewer, who);
     const personWait = (assigned && shown.has(assigned.id)) || (item?.status === "waiting" &&
       (item.approval_review || item.approval_owner || item.waiting_for?.type === "decision" ||
         (open?.length && (!item.waiting_for || item.waiting_for.type === "asks"))));

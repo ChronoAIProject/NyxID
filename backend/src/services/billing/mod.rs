@@ -2362,7 +2362,25 @@ mod tests {
         use crate::models::usage_allowance::AllowanceRecurrence;
         use crate::services::billing::{allowances, grants, ledger, meter, pricing};
         use futures::TryStreamExt;
-        let db = crate::test_utils::connect_transaction_test_database("component_precision").await;
+        use mongodb::event::{EventHandler, command::CommandEvent};
+        let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = reads.clone();
+        let db = crate::test_utils::connect_transaction_test_database_with_command_handler(
+            "component_precision",
+            EventHandler::callback(move |event| {
+                if let CommandEvent::Started(e) = event
+                    && let Ok(collection) = e.command.get_str(&e.command_name)
+                    && matches!(
+                        (e.command_name.as_str(), collection),
+                        ("find", "billing_rate_cache" | "usage_allowances")
+                            | ("aggregate", "users")
+                    )
+                {
+                    observed.lock().unwrap().push(collection.to_owned());
+                }
+            }),
+        )
+        .await;
         ledger::init_billing_ledger_hmac_key(zeroize::Zeroizing::new(
             ledger::TEST_BILLING_LEDGER_HMAC_KEY,
         ));
@@ -2488,7 +2506,12 @@ mod tests {
         .with_request_body(Some(br#"{"n":3}"#));
         let mut failed_ctx = ctx.clone();
         failed_ctx.billing_request_id = Uuid::new_v4().to_string();
+        reads.lock().unwrap().clear();
         let failed_meter = billing.open(&failed_ctx).await.unwrap();
+        assert_eq!(
+            *reads.lock().unwrap(),
+            ["billing_rate_cache", "users", "usage_allowances"]
+        );
         billing
             .fail(&failed_meter, "pre-dispatch failure")
             .await

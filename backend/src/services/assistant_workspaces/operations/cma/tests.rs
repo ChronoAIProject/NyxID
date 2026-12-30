@@ -32,6 +32,9 @@ struct Stub {
     lost: bool,
     lost_mapping: bool,
     compact: bool,
+    // One letter for each agent CMA lists: "x" was deleted.
+    agents: Option<String>,
+    reads: Vec<String>,
     calls: usize,
     puts: Vec<Value>,
     grants: usize,
@@ -57,6 +60,28 @@ impl Stub {
         let method = req.method.as_str();
         match (method, route) {
             ("GET", "agents") => {
+                let query: HashMap<_, _> = req.url.query_pairs().into_owned().collect();
+                self.reads.push(req.url.query().unwrap().to_owned());
+                if let Some(agents) = &self.agents {
+                    let from: usize = query.get("cursor").map_or(0, |c| c.parse().unwrap());
+                    let to = agents
+                        .len()
+                        .min(from + query["limit"].parse::<usize>().unwrap());
+                    let items: Vec<Value> = agents[from..to]
+                        .bytes()
+                        .enumerate()
+                        .map(|(i, kind)| {
+                            let mut entry = agent.clone();
+                            entry["id"] = json!(format!("agt_{}", from + i));
+                            if kind == b'x' {
+                                entry["status"] = json!("deleted");
+                            }
+                            entry
+                        })
+                        .collect();
+                    let next = (to < agents.len()).then(|| to.to_string());
+                    return ok(json!({"items":items,"next":next}));
+                }
                 assert_eq!(req.url.query(), Some("limit=8"));
                 let mut entry = agent;
                 if self.compact {
@@ -486,6 +511,80 @@ async fn two_confirmations_and_a_lost_reply_create_one_grant() {
     assert_eq!(row["registration"]["name"], "CMA Agent 111111");
     assert_eq!(row["name"], "Writer");
     assert_eq!(row["renewable"], false);
+}
+
+#[tokio::test]
+async fn deleted_agents_are_left_out_and_the_page_is_filled_from_later_reads() {
+    let t = Test::new(true, true).await;
+    let ids = |page: &Value| -> Vec<String> {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["agent"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let page = async |agents: &str, cursor: Option<&str>| {
+        {
+            let mut stub = t.stub.lock().unwrap();
+            stub.agents = Some(agents.to_owned());
+            stub.reads.clear();
+        }
+        let query = json!({"workspace":WS,"cursor":cursor});
+        let page = list(&t.state, &t.auth, serde_json::from_value(query).unwrap())
+            .await
+            .unwrap();
+        (page, t.stub.lock().unwrap().reads.clone())
+    };
+
+    let (first, reads) = page("xxxxoxxxxxxxooxxxoxxoxxooooo", None).await;
+    assert_eq!(
+        ids(&first),
+        [
+            "agt_4", "agt_12", "agt_13", "agt_17", "agt_20", "agt_23", "agt_24", "agt_25"
+        ]
+    );
+    assert_eq!(first["next_cursor"], "26");
+    assert_eq!(reads[0], "limit=8");
+    assert_eq!(reads[1], "cursor=8&limit=7");
+    // The next page starts right after the last agent shown.
+    let (second, _) = page("xxxxoxxxxxxxooxxxoxxoxxooooo", Some("26")).await;
+    assert_eq!(ids(&second), ["agt_26", "agt_27"]);
+    assert!(second["next_cursor"].is_null());
+
+    // A long run of deleted agents ends at the bound and can be read on.
+    let many = "x".repeat(81) + "o";
+    let (empty, reads) = page(&many, None).await;
+    assert!(ids(&empty).is_empty());
+    assert_eq!(reads.len(), 10);
+    assert_eq!(empty["next_cursor"], "80");
+    assert_eq!(ids(&page(&many, Some("80")).await.0), ["agt_81"]);
+}
+
+#[tokio::test]
+async fn a_deleted_agent_stays_listed_only_while_its_link_stands() {
+    let t = Test::new(true, true).await;
+    t.stub.lock().unwrap().agents = Some("x".into());
+    let set = |state: &str| {
+        let mut share = mapping("guild-share-create");
+        share["current_agent_id"] = json!("agt_0");
+        share["agent_lineage"] = json!(["agt_0"]);
+        share["state"] = json!(state);
+        t.stub.lock().unwrap().share = Some(share);
+    };
+    for state in ["active", "future"] {
+        set(state);
+        let row = t.read().await.unwrap();
+        assert_eq!(row["agent"], "agt_0");
+        assert_eq!(row["deleted"], true);
+        assert_eq!(row["renewable"], false);
+    }
+    for state in ["cancelled", "closed"] {
+        set(state);
+        assert!(t.read().await.unwrap().is_null());
+    }
+    t.stub.lock().unwrap().share = None;
+    assert!(t.read().await.unwrap().is_null());
 }
 
 #[tokio::test]

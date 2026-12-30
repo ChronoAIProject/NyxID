@@ -682,7 +682,14 @@ pub(super) async fn admit(
         child_turns.push(prior.turn_id.ok_or_else(invalid)?);
     }
     reconfirm.retain(|call| pending.as_ref() != Some(call) && !refused.contains(call));
-    let mut fields = doc! {"approved_generation":prior.card_generation.or(prior.record_generation).unwrap_or(prior.generation),"refused_calls":&refused,"approved_call":&pending,
+    let approved_generation = if credit {
+        prior.approved_generation
+    } else {
+        prior.card_generation
+    }
+    .or(prior.record_generation)
+    .unwrap_or(prior.generation);
+    let mut fields = doc! {"approved_generation":approved_generation,"refused_calls":&refused,"approved_call":&pending,
     "approval_receipt":receipt,"reconfirm_calls":reconfirm,"child_turns":child_turns};
     if !prior.service_jobs.is_empty() {
         fields.extend(doc! {"service_jobs":watches,"wait_signal":&row.workspace_id});
@@ -941,10 +948,7 @@ pub(crate) async fn dispatch(
         ));
     }
     Ok(Call {
-        selection_generation: row
-            .get_i64("approved_generation")
-            .ok()
-            .filter(|_| m.owner_kind.is_person()),
+        selection_generation: row.get_i64("approved_generation").ok(),
         retry,
         fresh: reconfirm || row.get_str("fresh_card_call").ok() == Some(identity.as_str()),
         arguments: None,

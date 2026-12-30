@@ -19,7 +19,7 @@ pub(super) fn synthesis(
         concat!(
             "Synthesize all child outcomes for the original assignment. Explicitly report any failed child. ",
             "If a part failed for lack of a fact, use nyxid__guild_ask_person if available and needed. Otherwise finish by naming the missing fact. ",
-            "For the next stage give the chosen department the prior part key, task and actual branch or pull request if known. Set predecessor to the completed part’s key to share its result. ",
+            "For the next stage give the chosen department the prior part key, task and actual output (such as a document, link or branch) if known. Set predecessor to the completed part’s key to share its result. ",
             "Keep the person's limits. Never ask authors to check their own work. Return a final answer of at most 15,000 characters."
         )
     };

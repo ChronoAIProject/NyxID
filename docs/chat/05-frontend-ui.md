@@ -907,8 +907,12 @@ A writable work detail offers [a message to the working agent](14-guild.md#messa
 or a comment in one field. Keep the draft on refusal and make posting it
 as a comment an explicit choice. Show the recipient and any pickup status
 in Messages, including the returned row before a list refresh completes.
-A working agent may read a comment before finishing. Avoid promising an
-interruption or telling people that the current run cannot see the text.
+For a comment on open work with a running NyxID agent, show “The agent
+reads this before it hands in its result.” For waiting work and for CMA
+and other connected agents, even during a run, show “The agent reads this
+when it continues.” Without an agent on the work, show “People and later
+runs can read this comment.” On any closed item, the comment field says
+“This work is finished. Agents won't act on new comments.”
 
 When a complete directory is empty, explain how agents work together on
 goals. With setup and NyxAgent available, **Set up with NyxBot** opens a
@@ -1058,22 +1062,59 @@ or ends after closure.
 On open work, show **Edit** to a planner in a writable workspace when the
 item has a revision and the server reports `edit_work`. The dialog keeps
 the title, goal and individual acceptance criteria at the opened revision.
+If the identity check for a planner fails, the dialog keeps the draft and
+offers **Retry**. **Save** stays disabled until the page confirms permission.
 On a conflict show the latest text alongside the draft. Let the person
 keep their changes against the new revision before saving again. Closing
 the dialog with Escape or a click beside it keeps the draft while the item
 stays open; **Back** drops it. If a later read of the item, the workspace
 or the work list fails, show the problem with **Retry** and keep the page
-and the draft. A refused read closes them. If the work ends meanwhile, say
-so and disable **Save**.
+and the draft. A refusal closes both. The page keeps cached content hidden
+until the refused read succeeds, even if a retry fails for another reason.
+The same rule applies to each Board status, the Board’s open requests
+(`waits`) and claimants (`team`), search results and [Map reads](#map).
+A successful work list alone cannot restore them. **Retry** resumes a
+failed next page at its cursor. The Board and Map show one alert for
+access refusals across the workspace, work list, identity, directory and
+current view. One click retries all refused reads together, including
+the Board's shared chat directory. Show **Loading…** until the retries
+finish, then show the remaining failure or restore the view.
+If the work ends meanwhile, the dialog says so and disables **Save**.
 
-**Start again with the new text** is available, and chosen at first, during an active
-run of an agent. Without it the agent gets the change as a message and
-continues. If the agent takes no messages, say that it gets the new text on
-its next run. Offer no new start when a person holds the run.
-A newer revision with the same text needs no review.
-For a paused run explain that the agent gets the change on its next run.
-If delivery fails after saving, say the text was saved and offer **Tell
-the agent again** with the original request and key. See
+**Start again with the new text** is selected by default during an active
+agent run. If the agent takes no messages, a warning appears beside the
+choice. Without a restart, the page saves the text and asks the service
+to tell the agent. When the page cannot confirm that the agent accepts
+messages, it explains that the next run gets the text if the agent cannot
+receive it now. Offer no new start when a person holds the run.
+For a paused run the agent gets the change on its next run.
+A live update with unchanged text advances the revision without a review.
+A 412 always shows the latest text beside the draft and ends any retry.
+
+When a save returns `agent: "not_told"` with `reason: "cannot_hear"`, the
+dialog stays open. It confirms the save, explains why the agent continues
+with the old text and offers **Start again with the new text**. A private
+chat edit shows the same warning and restart button beside **Open work**.
+When an approval card disappears on confirmation, a notification keeps
+the restart button available. Restart reuses the original edit and key.
+Closing the notice sends nothing.
+
+When a planner opens **Edit** for an active agent that takes no messages,
+**Start again with the saved text** is available while the text is unchanged
+and restart is selected. **Save** stays disabled until the text changes.
+
+Only a successful reply to the edit confirms the save. If the reply is
+lost and a newer revision matches the submitted title, goal and criteria,
+the dialog says that the save and delivery are unconfirmed. Another
+planner can save the same text. If the person clicks **Save** again before
+the live update, a 409 `idempotency_in_flight` or a 429 leaves that same
+edit unconfirmed. When the save succeeds but delivery fails, the dialog
+confirms only the save.
+
+In both cases the retry uses the original request and key. Its description
+and button reflect the original choice to **Tell the agent again** or
+**Start again with the new text**. If the text changes again, the dialog
+shows the latest version for review before another submission. See
 [Messages to a working agent](14-guild.md#messages-to-a-working-agent).
 
 A private chat edit shows the work key, revision, exact proposed text and
@@ -1097,8 +1138,16 @@ time, or the approximate default if absent. Use `closed_at` or the map's
 require their specific statuses. When the count is available, **Search comments** searches the discussion.
 **Open at this comment** opens a link starting at that comment without the
 search text. **Show all comments** returns to the whole discussion.
-A comment can name agents when the
-item offers that option. Keep the names distinct from live guidance.
+A [comment can name agents](14-guild.md#messages-to-a-working-agent) when
+the item offers that option. On closed work label the names **Mentions**
+instead of **For agents**. On completed or canceled work with a revision,
+people who can create work see **Continue as new work** on each comment
+that names an agent. Open **Use as new work** with the first named agent
+selected, subject to the usual assignment checks. Prefill the editable goal
+with a line identifying the source by key and title, then the exact comment.
+Let the person change the goal and recipient before **Create work**.
+On failed work, point to **Start again** when available.
+
 A [restart pause](14-guild.md#assistant-workspaces) offers **Resume work**
 with a warning that earlier actions can repeat. A new pause requires a new
 confirmation. The receiver enforces each action. A refusal explains the reason and refreshes
@@ -1145,6 +1194,8 @@ end reason, stopping progress and separate stop and unlink controls. Explain
  While stopping, an active link can still be unlinked. A cancelled link presents as Not linked with
  Link agent even if an earlier grant exists. A replaced agent cannot be linked
  again. A permanently closed link directs the person to choose another agent.
+ An agent deleted in CMA appears only while its link is active, says that it was
+ deleted and offers no link or renewal.
 If the agent was removed from the workspace, explain how to share it again.
 Show **Ended** for an unknown end reason. Allow renewal when an owner-only
 grant has ended and stopping is done. For other unknown values show **Unavailable**.
@@ -1291,8 +1342,9 @@ Hide **Start the goal now** when no goal was supplied. After creation,
 show **Open workspace** without a computer connection step for the app's agents.
 
 When the plan names an existing workspace, keep one card visible throughout.
-Show the destination and each new specialist's name, duty, department,
-access, assignment rules and payer. **Edit access** opens the person's
+The card shows the destination and each new specialist's name, duty,
+department, access, assignment rules, payer and model. It shows **Default
+model** when no model was chosen. **Edit access** opens the person's
 choices. **Create and share** authorizes the displayed team in one click.
 For a coordinator show the specialist, who they replace, visibility of all
 work and permission to create and assign work. **Share and appoint** confirms
@@ -1444,8 +1496,17 @@ The decision dialog shows the reason, including a spending limit, and any
 details before the person chooses an option.
 The List shares the Board's open question read and automatic page limit.
 Everyone who can read the workspace sees open requests to agents in List,
-including viewers and readers of stopped workspaces. Only people who can
-act see **Needs you**, **Waiting for you** and the response controls.
+including viewers and readers of stopped workspaces. Only someone who
+can answer, decide or approve sees the work in **Needs you** with
+**Waiting for you** and the response controls. On the Board and Map,
+read-only requests say **Waiting for a person** and include the recipient's
+name or role when available.
+
+When a partial directory omits the workspace, a successful identity read
+still lets a member review questions, routing requests, decisions, reviews
+and permissions addressed to them. Other workspace actions still require
+the corresponding role. During a stop, the owner can still review a
+personal permission. Organization permissions and answers stay on hold.
 
 At the top of List, **Needs you** shows each request once, oldest first.
 It closes when empty. Each row gives the request, when it arrived, any
@@ -1489,6 +1550,12 @@ The workspace opens in **List**. **Map** opens Team (`map=team`).
 selected `item`. The [Map reads](14-guild.md#map-reads) refresh through the
 board stream. Item links open the usual details. **Review** opens the
 same request as on the [Board](#board).
+
+If a required read is refused, the Map stays hidden until every refused
+read for the current view succeeds.
+A refusal for one goal’s tree or item details applies only to that goal.
+When another goal loads or is temporarily unavailable, the Map header,
+view switcher and goal selector stay available.
 
 Team places the appointed coordinator above one column per top-level
 department. Columns wrap on narrow screens. The graph, phone tree and

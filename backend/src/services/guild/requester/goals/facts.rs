@@ -1190,7 +1190,7 @@ async fn review_approval(
         return Ok(None);
     };
     let fields = create::text_fields(item);
-    if fields.is_empty() || rounds.len() != round as usize {
+    if rounds.len() != round as usize {
         return Ok(None);
     }
     let mut query = PageQuery {

@@ -3,6 +3,7 @@ import { billingBenefitPreview, billingReadiness, billingWallet } from "@/test/b
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { Toaster } from "sonner";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { getAssistantIdentityRevision, transitionAssistantIdentity } from "@/lib/assistant/identity";
 import { useAuthStore } from "@/stores/auth-store";
@@ -15,6 +16,7 @@ import { proposal, type Plan, type Proposal } from "@/schemas/workspace-setup";
 import WorkspaceProposals from ".";
 import { WorkspaceTemplates } from "./template-library";
 import { WorkspaceChats } from "../workspace-chat";
+import { WorkspaceDecision } from "../workspace-action";
 import { PendingSetups } from "./progress";
 
 const navigate = vi.hoisted(() => vi.fn());
@@ -1088,6 +1090,50 @@ it("keeps the confirmed result when the list retires the button during submissio
   expect(details).toBeVisible();
 });
 
+it.each(["save", "retry", "approval"])("restarts with the saved chat edit the agent cannot hear after %s", async step => {
+  const retry = step === "retry";
+  const approval = step === "approval";
+  const proposal = "action-" + id;
+  const workspace = "wsp_00000000000000000000000000";
+  const edit = { item: "wrk_00000000000000000000000001", revision: 7, goal: "New goal", acceptance_criteria: [], restart: false };
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    if (init.method === "POST") {
+      const data = JSON.parse(String(init.body));
+      writes.push({ path: endpoint, data });
+      if (retry && (writes.length === 1 || writes.length === 3)) return Response.json({ ok: true, agent: "not_told" });
+      if (data.action.restart) return Response.json({ ok: true, agent: "told" });
+      return Response.json({ ok: true, agent: "not_told", reason: "cannot_hear" });
+    }
+    if (endpoint.startsWith(base)) return Response.json({ proposals: [], action_button: proposal });
+    return Response.json({ workspace, name: "Studio", conversation,
+      button: !approval, operation: "edit_work", edit, key: "ST-1", member: "mem_00000000000000000000000000" });
+  };
+  const card = approval && render(<QueryClientProvider client={client}>
+    <WorkspaceDecision proposal={proposal} deny={vi.fn()} />
+  </QueryClientProvider>);
+  if (approval) render(<QueryClientProvider client={client}><Toaster /></QueryClientProvider>);
+  const actor = approval ? userEvent.setup() : mount();
+  await actor.click(await screen.findByRole("button", { name: "Save changes" }));
+  if (retry) await actor.click(await screen.findByRole("button", { name: "Tell the agent again" }));
+  if (card) card.unmount();
+  expect(await screen.findByText("The new text was saved. This agent can’t take messages while it works. It will keep using the old text unless you start again.")).toBeVisible();
+  expect(screen.queryByText("Tell the agent again")).toBeNull();
+  if (!approval) expect(screen.getByRole("link", { name: "Open work" })).toBeVisible();
+  expect(writes).toHaveLength(retry ? 2 : 1);
+  const restart = click("Start again with the new text");
+  await actor.click(restart);
+  if (retry) {
+    expect(await screen.findByText("The text was saved, but the agent wasn’t told.")).toBeVisible();
+    await actor.click(click("Start again with the new text"));
+  }
+  await waitFor(() => expect(restart).not.toBeInTheDocument());
+  expect(writes).toHaveLength(retry ? 4 : 2);
+  if (retry) expect(writes[3]!.data).toEqual(writes[2]!.data);
+  expect(writes.at(-1)!.data).toEqual({
+    workspace, key: writes[0]!.data.key, action: { kind: "edit_work", ...edit, restart: true },
+  });
+});
+
 it("shows the entire sealed edit before sending only the signed decision", async () => {
   const proposal = "action-" + id;
   const edit = { item: "wrk_00000000000000000000000001", revision: 7, title: "Revised assignment",
@@ -1113,11 +1159,11 @@ it("shows the entire sealed edit before sending only the signed decision", async
   await waitFor(() => expect(writes).toHaveLength(1));
   expect(writes[0]!.data.action).toEqual({ kind: "workspace_action", proposal, expected: "edit_work" });
   expect(await screen.findByText("The text was saved, but the agent wasn’t told.")).toBeVisible();
-  await actor.click(click("Tell the agent again"));
+  await actor.click(click("Start again with the new text"));
   await waitFor(() => expect(writes).toHaveLength(2));
   expect(writes[1]!.data.key).toEqual(writes[0]!.data.key);
   expect(writes[1]!.data.action).toEqual({ kind: "edit_work", ...edit });
-  await waitFor(() => expect(screen.queryByText("Tell the agent again")).toBeNull());
+  await waitFor(() => expect(screen.queryByText("Start again with the new text")).toBeNull());
 });
 
 it.each(["archive", "restore", "remove_agent", "restore_agent"] as const)("applies %s once in the private chat with a signed click", async operation => {
@@ -1403,6 +1449,17 @@ function hiring() {
     create_ready: true, confirm_team: true,
   });
 }
+
+it.each([["nyxagent/chat", "Default model"], [null, "Default model"], ["Mini", "Mini"]] as const)(
+  "labels the hiring card model %s without exposing the default route", async (model, label) => {
+    current = hiring();
+    current.agents[0]!.model = model;
+    mount();
+    const card = within(await screen.findByRole("article", { name: "Add specialists" }));
+    expect(card.getByText("Model · " + label)).toBeVisible();
+    expect(card.queryByText(/nyxagent\/chat/)).toBeNull();
+  },
+);
 
 it("reviews an existing department and billing before one create and share decision", async () => {
   current = hiring();

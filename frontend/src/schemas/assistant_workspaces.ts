@@ -153,6 +153,7 @@ export const workItem = z.object({
   acceptance_criteria: z.array(z.string()), blocked_by: z.array(itemId),
   holds: z.array(z.string()), resume_run: id("run").nullish(),
   edit_work: z.enum(["active", "paused", "idle"]).optional(),
+  accepts_guidance: z.boolean().optional(),
   guidance: z.object({ run: id("run"), agent: id("agt") }).optional(),
   waiting_for: z.object({ type: z.string(), reason: z.string().nullish(), until: z.string().nullish() }).nullish(),
 });
@@ -260,7 +261,7 @@ type RecurringCommand = {
   assignee?: string; expected_lead?: string; cron?: string; time_zone?: string; missed?: string; overlap?: string;
 };
 export type Action =
-  | { kind: "copy"; item: string; revision: number; assignee: string; due_at?: string }
+  | { kind: "copy"; item: string; revision: number; assignee: string; due_at?: string; goal?: string }
   | { kind: "archive" | "restore"; revision: number }
   | { kind: "workspace_action"; proposal: string; expected: "archive" | "restore" | "edit_work" | "restart" | "copy" | "remove_agent" | "restore_agent"; assignee?: string; due_at?: string }
   | { kind: "remove_agent" | "restore_agent"; agent: string; revision: number }

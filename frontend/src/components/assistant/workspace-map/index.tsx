@@ -4,12 +4,12 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { MessageCircleOff } from "lucide-react";
 import { WorkspaceAgentChat } from "../workspace-chat";
+import { WorkspaceRefusal, type RefusedRead } from "../workspace-refusal";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { useOpenWorkspaceChat } from "../workspace-chat-context";
-import { ApiError } from "@/lib/api-error";
 import {
-  useWorkspacePages, useWorkspaceRead, useWorkspaceSnapshot, useWorkspaceStream,
+  retryWorkspaceRead, useReadRefused, useWorkspacePages, useWorkspaceRead, useWorkspaceSnapshot, useWorkspaceStream,
   type Board,
 } from "@/hooks/use-assistant-workspaces";
 import { translateUi as t } from "@/i18n/use-ui-translation";
@@ -20,7 +20,7 @@ import { AssistantButton as Button } from "../ui/button";
 import { DepartmentDialog } from "../workspace-departments";
 import { focus } from "./canvas";
 import { WorkReview } from "../workspace-reviews";
-import { myAsk, teamModel } from "./model";
+import { myAsk, teamModel, type WaitViewer } from "./model";
 import { WorkspaceStop } from "../workspace-stop";
 import { WorkCost } from "../workspace-work";
 import { TeamDiagram } from "./team";
@@ -29,9 +29,12 @@ import { WorkDiagram } from "./work";
 
 type Props = {
   board: Board;
+  refused: RefusedRead[];
   workspace: Pick<ReturnType<typeof schema.workspace.parse>, "name" | "state" | "stopped" | "spend_unit" | "nyxid_runtime" | "escalation_contact">;
   work: ReturnType<typeof useWorkspacePages<schema.Item>>;
   role?: string;
+  identity: ReturnType<typeof useWorkspaceRead<string | null>>;
+  canRespond: WaitViewer["canRespond"];
   organization?: string;
   mode: "team" | "work";
   tree: boolean;
@@ -51,7 +54,7 @@ function CreateDepartment({ board, ...props }: Omit<React.ComponentProps<typeof 
   return <DepartmentDialog board={board} departments={departments} editable {...props} />;
 }
 
-export default function WorkspaceMap({ board, workspace, organization, work, role, mode, tree, selected, header, back, problem, label }: Props) {
+export default function WorkspaceMap({ board, refused, workspace, organization, work, role, identity, canRespond, mode, tree, selected, header, back, problem, label }: Props) {
   const id = board.workspace;
   const navigate = useNavigate();
   const { outline, toggle } = useMapView(tree);
@@ -60,7 +63,6 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   const isTeam = mode === "team";
   const first = work.rows[0];
   const item = selected ?? first?.root_id ?? first?.id;
-  const identity = useWorkspaceRead({ ...board, view: "identity" }, schema.memberId.nullable());
   const directory = useWorkspacePages({ ...board, view: "agents" }, schema.agent);
   const members = useWorkspacePages({ ...board, view: "members" }, schema.member);
   const groups = useWorkspaceSnapshot({ ...board, view: "team" }, team, isTeam, { staleTime: 0 });
@@ -83,20 +85,26 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   const teamPages = isTeam ? groups.data?.pages ?? [] : [];
   const count = teamPages.reduce((n, page) => n + page.agents.length, 0);
   const errors = [...queries, identity, ...(showCost ? [detail] : [])].filter(q => q.isError);
-  const denied = errors.find(q => q.error instanceof ApiError && [401, 403].includes(q.error.status));
+  const denied = [
+    ...refused,
+    useReadRefused(detail, { target: item }) && detail, useReadRefused(plans, { target: item }) && plans,
+    useReadRefused(groups) && groups, useReadRefused(waits) && waits,
+    useReadRefused(directory) && directory, useReadRefused(members) && members,
+    useReadRefused(departments) && departments,
+  ].filter(q => q !== false);
   const pending = queries.filter(q => q.hasNextPage);
   const continuations = pending.filter(q => !q.isError &&
     (q.data?.pages.length ?? 0) < (q === work || q === waits ? recentPages : teamLimit) &&
     (q !== groups || count < teamLimit) && (q !== directory || directory.rows.length < teamLimit));
   useEffect(() => {
-    if (!isTeam || denied || live === "refused") return;
+    if (!isTeam || denied.length || live === "refused") return;
     const slots = Math.max(0, 3 - queries.filter(q => q.isFetching).length);
     for (const query of continuations.filter(q => !q.isFetching).slice(0, slots)) {
       void query.fetchNextPage({ cancelRefetch: false });
     }
   });
   if (live === "refused") return <>{back}<p role="alert">{t("You don’t have access to this workspace or action.")}</p></>;
-  if (denied) return <>{back}<p role="alert">{problem(denied.error)}</p></>;
+  if (denied.length) return <>{back}<WorkspaceRefusal reads={denied} problem={problem} /></>;
   const more = isTeam ? [] : pending;
   const loading = queries.some(q => q.isPending) || identity.isPending || (isTeam && !!continuations.length);
   // Older work can all be finished, and the work map loads a goal's parts by
@@ -113,7 +121,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
     ...labels.people,
     ...snapshot,
     ...labels.names,
-    ...(departments.data?.pages ?? []).flatMap(p => p.items).map(d => [d.id, d.name] as const),
+    ...(departments.isEnabled ? departments.data?.pages ?? [] : []).flatMap(p => p.items).map(d => [d.id, d.name] as const),
   ]);
   const who = (actor: schema.Actor) => names.get(actor.id ?? "") || (actor.type === "member" ? t("A person") : label(actor.type));
   const chat = (agent: Named) => canChat && agent.chat
@@ -151,14 +159,8 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   </Button>;
   const main = isTeam ? groups : item ? plans : null;
   const ready = !main?.isPending && (!isTeam || !loading);
-  function retry() {
-    for (const query of errors) {
-      if ("isFetchNextPageError" in query && query.isFetchNextPageError) void query.fetchNextPage();
-      else void query.refetch();
-    }
-  }
   const editable = !workspace.stopped && workspace.state === "active" && (role === "owner" || role === "admin");
-  const writable = editable || (!workspace.stopped && workspace.state === "active" && role === "member");
+  const viewer = { member: identity.isSuccess ? identity.data : null, people: labels.people, canRespond };
   const directoryById = new Map(directory.rows.map(row => [row.id, row]));
   function hierarchy() {
     let remaining = teamLimit;
@@ -167,9 +169,9 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
       remaining -= agents.length;
       return { ...page, agents };
     });
-    const needs = guild && writable && identity.isSuccess ? personalNeeds(waits.data?.pages[0]?.needs_you, identity.data) : undefined;
+    const needs = guild ? personalNeeds(waits.data?.pages[0]?.needs_you, viewer.member, canRespond) : undefined;
     const contact = workspace.escalation_contact;
-    const model = teamModel(visible, directory.rows.slice(0, teamLimit), work.rows, questions, identity.data, who, label,
+    const model = teamModel(visible, directory.rows.slice(0, teamLimit), work.rows, questions, viewer, who, label,
       workspace.nyxid_runtime, needs?.rows, contact ? { id: contact, name: labels.people.get(contact) } : undefined, now);
     const { agents, tasks } = model;
     for (const card of model.data.agents) {
@@ -191,8 +193,8 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
         const row = work.rows.find(w => w.id === item);
         return <div className="flex flex-wrap items-center gap-1">
           <Link to={route} className={`${focus} block hover:underline`} search={{ workspace: id, item }}>{title}</Link>
-          {writable && <WorkReview key={row?.approval_review?.card} board={board} item={item}
-            approval={row?.approval_review} ask={myAsk(questions.filter(q => q.item === item), identity.data, row?.unknown_review)} />}
+          {canRespond(row?.approval_review) && <WorkReview key={row?.approval_review?.card} board={board} item={item}
+            approval={row?.approval_review} ask={myAsk(questions.filter(q => q.item === item), viewer.member, row?.unknown_review)} />}
         </div>;
       }}
       open={(key, title) => tasks.has(key) ? <Link to={route} className={`${focus} min-w-0 hover:text-violet-deep`}
@@ -222,13 +224,13 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
     <header className="flex flex-wrap items-center justify-between gap-3">{header}</header>
     {!!errors.length && <div role="alert" className="flex items-center gap-2 type-secondary">
       {problem(errors[0]!.error)}
-      <Button variant="quiet" onClick={retry}>{t("Retry")}</Button>
+      <Button variant="quiet" onClick={() => errors.forEach(retryWorkspaceRead)}>{t("Retry")}</Button>
     </div>}
     <section className="min-w-0 md:overflow-hidden md:rounded-[18px] md:border md:border-line md:bg-background/75">
       {!ready || (main?.isError && !main.isFetchNextPageError) ? <div className="flex flex-wrap items-center gap-3 p-4">
         {toolbar}{!ready && <span role="status">{t("Loading…")}</span>}
       </div> : isTeam ? hierarchy() :
-        <WorkDiagram directory={directoryById} writable={writable} owners={labels.lines} key={item} board={board} workspace={id} who={who} me={identity.data} label={label} pages={pages} chat={chat}
+        <WorkDiagram directory={directoryById} viewer={viewer} owners={labels.lines} key={item} board={board} workspace={id} who={who} label={label} pages={pages} chat={chat}
           outline={outline} toolbar={toolbar} actions={actions} incomplete={incomplete || loading} />}
       {!!more.length && <div className="flex justify-center py-3">
         <Button variant="quiet" disabled={more.some(q => q.isFetching)}

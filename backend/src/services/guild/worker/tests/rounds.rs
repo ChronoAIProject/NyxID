@@ -709,7 +709,7 @@ async fn successive_parts(count: usize, switch_off: bool) {
                     n == 3 && !switch_off
                 );
             }
-            assert!(note.contains("prior part key, task and actual branch or pull request"));
+            assert!(note.contains("prior part key, task and actual output"));
             assert!(note.contains(&format!("Step {n}")) && note.contains("T-1"));
         }
         row = store::owned(db, &draft).await.unwrap();
