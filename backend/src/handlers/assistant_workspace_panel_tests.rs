@@ -33,10 +33,19 @@ async fn memberships(server: &MockServer, owner: &str, ids: &[&str]) {
         .collect();
     Mock::given(path("/v1/me"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "subject":owner,"person_present":false,"memberships":rows
+            "subject":owner,"person_present":true,"memberships":rows
         })))
         .mount(server)
         .await;
+}
+
+async fn browser(state: &AppState, owner: &str) -> AuthUser {
+    let mut auth = test_auth_user(owner);
+    let session = crate::services::token_service::create_session(&state.db, owner, None, None)
+        .await
+        .unwrap();
+    auth.session_id = Some(session.session_id.parse().unwrap());
+    auth
 }
 
 async fn panel_turn(
@@ -45,15 +54,9 @@ async fn panel_turn(
     id: &mut Option<String>,
     hint: &str,
 ) -> String {
-    let mut req = turn_request(id.as_deref());
-    req.headers_mut().insert(
-        "x-nyxid-chat-capabilities",
-        format!("nyxbot-handoff-v1, timezone=UTC{hint}")
-            .parse()
-            .unwrap(),
-    );
+    let req = browser_turn(id.as_deref(), &format!("UTC{hint}"));
     let count = calls.lock().await.len();
-    let response = turns(State(state.clone()), test_auth_user(OWNER), req)
+    let response = turns(State(state.clone()), browser(state, OWNER).await, req)
         .await
         .unwrap();
     axum::body::to_bytes(response.into_body(), 100_000)
@@ -141,4 +144,50 @@ async fn workspace_panel_ignores_other_workspaces_tasks_and_lost_membership() {
             .all(|r| r.url.path() == "/v1/me")
     );
     upstream.abort();
+}
+
+#[tokio::test]
+async fn workspace_panel_only_reaches_the_private_first_party_turn() {
+    use crate::services::{
+        assistant_authority_tests::direct_fixture, assistant_nyxagent_runtime::turn_notes,
+    };
+
+    let mut fixture = direct_fixture("workspace_panel").await;
+    let server = panel_service(&mut fixture.state, &fixture.owner).await;
+    memberships(&server, &fixture.owner, &[FIRST]).await;
+    fixture.row.active_turn.as_mut().unwrap().first_party_owner = true;
+    let auth = browser(&fixture.state, &fixture.owner).await;
+    let selection = panel::Selection::new(&auth, &fixture.row, FIRST, None).unwrap();
+    let notes = async |row: &AssistantConversation| {
+        panel::CURRENT
+            .scope(
+                selection.clone(),
+                turn_notes(&fixture.state, row, None, None),
+            )
+            .await
+    };
+    assert!(notes(&fixture.row).await.contains(FIRST));
+    assert!(
+        !turn_notes(&fixture.state, &fixture.row, None, None)
+            .await
+            .contains(FIRST)
+    );
+    server.reset().await;
+    memberships(&server, &fixture.owner, &[FIRST]).await;
+    let changes: [fn(&mut AssistantConversation); 8] = [
+        |row| row.guest_turn = true,
+        |row| row.guild_run_id = Some("run".into()),
+        |row| row.shared_agent_thread = true,
+        |row| row.automation_thread = true,
+        |row| row.group_id = Some("group".into()),
+        |row| row.active_turn.as_mut().unwrap().origin = TurnOrigin::Channel,
+        |row| row.active_turn.as_mut().unwrap().first_party_owner = false,
+        |row| row.active_turn.as_mut().unwrap().turn_id = "later".into(),
+    ];
+    for change in changes {
+        let mut row = fixture.row.clone();
+        change(&mut row);
+        assert!(!notes(&row).await.contains(FIRST));
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
 }

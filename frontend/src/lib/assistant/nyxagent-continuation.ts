@@ -1,5 +1,6 @@
 import allowedCardContinuation from "../../../../shared/allowed-card-continuation.json";
 import { nyxAgentTransport } from "./nyxagent-transport";
+import type { OpenWorkspace } from "./workspace-chat";
 import type { NyxAgentAcknowledgement, NyxAgentConversationAgent } from "@/schemas/assistant-nyxagent";
 import { currentCreditsActor, isInsufficientCreditsCode, notifyCreditsDenied } from "@/lib/credits-denial";
 
@@ -31,11 +32,12 @@ export function liveSend(
   adoptExisting?: boolean,
   acknowledgementId?: string,
   model?: string,
+  openWorkspace?: OpenWorkspace,
 ) {
   const actorId = currentCreditsActor();
   const onFailed = (id: string, turnId: string, code: string) =>
     notifyTurnCredits(id, turnId, code, actorId);
-  if (attachmentIds?.length || acknowledgementId) {
+  if (attachmentIds?.length || acknowledgementId || openWorkspace) {
     return nyxAgentTransport.send(conversationId, text, onAdopt, onFailed, {
       ...(!conversationId && agent ? { agent } : {}),
       attachmentIds,
@@ -43,6 +45,7 @@ export function liveSend(
       adoptExisting,
       acknowledgementId,
       model,
+      openWorkspace,
     });
   }
   if (!model && (conversationId || !agent)) {

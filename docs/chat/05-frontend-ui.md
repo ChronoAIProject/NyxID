@@ -889,6 +889,11 @@ the available height and traps focus. Close, Escape and Back dismiss it and
 restore focus to the last opener when it still exists. **Open in full page**
 opens the same chat in the assistant.
 
+Each panel send or retry uses the current route's `workspace` and, when
+open, `item` for the [private turn](14-guild.md#assistant-workspaces).
+Switching workspaces updates the next message in the same chat. The
+directory and full-page chat send neither identifier.
+
 The optional `chat` parameter addresses `agent:<local agent ID>`, an exact
 `nyxa-…` conversation or the private `setup` draft. Opening adds one
 history entry. Switching agents, selecting their latest thread and adopting
