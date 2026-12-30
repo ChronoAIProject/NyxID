@@ -291,7 +291,7 @@ pub(crate) async fn lookup(
 
 /// The value the fixture's key was made for: the catalog's target or the row's fingerprint.
 #[cfg(test)]
-pub(super) fn fixture_deployment(
+pub(in crate::services) fn fixture_deployment(
     row: &AssistantCmaCreation,
     catalog: &crate::models::downstream_service::DownstreamService,
 ) -> String {
@@ -304,7 +304,7 @@ pub(super) fn fixture_deployment(
 }
 
 #[cfg(test)]
-pub(super) fn fixture_response(
+pub(in crate::services) fn fixture_response(
     row: &AssistantCmaCreation,
     deployment: &str,
     result: Value,
