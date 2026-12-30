@@ -97,14 +97,15 @@ impl From<AppError> for Error {
 }
 
 #[derive(Clone, Copy)]
-enum ReviewSource {
+enum ResponseContext {
+    WorkStats,
     SetReview,
     Copy,
 }
 
 impl Error {
     // The remote detail is developer text. Only public problem codes may reach the UI.
-    fn problem(status: StatusCode, bytes: &[u8], review: Option<ReviewSource>) -> Self {
+    fn problem(status: StatusCode, bytes: &[u8], context: Option<ResponseContext>) -> Self {
         #[derive(Deserialize)]
         struct Problem {
             code: String,
@@ -138,15 +139,16 @@ impl Error {
             return Self::SpendCeiling(maximum);
         }
         if matches!(status.as_u16(), 400 | 422)
-            && let Some(source) = review
+            && let Some(source) = context
             && problem
                 .errors
                 .iter()
                 .any(|e| e.field == "/review" || e.field.starts_with("/review/"))
         {
             return match source {
-                ReviewSource::SetReview => Self::Reason(status, "reviewer_unavailable"),
-                ReviewSource::Copy => {
+                ResponseContext::WorkStats => fallback,
+                ResponseContext::SetReview => Self::Reason(status, "reviewer_unavailable"),
+                ResponseContext::Copy => {
                     Self::Reason(StatusCode::BAD_REQUEST, "copy_reviewer_unavailable")
                 }
             };
@@ -162,6 +164,9 @@ impl Error {
                     .any(|e| e.field == "/source/time_zone") =>
             {
                 "schedule_zone"
+            }
+            (422, "range_too_large") if matches!(context, Some(ResponseContext::WorkStats)) => {
+                "range_too_large"
             }
             (409, "already_answered") => "already_answered",
             (409, "open_children") => "open_children",
@@ -225,6 +230,7 @@ enum View {
     Leave,
     Activity,
     Usage,
+    WorkStats,
     PeriodUse,
     Mine,
     Workspace,
@@ -265,6 +271,8 @@ pub(crate) struct Read {
     by: Option<guild_client::contract::usage::UsageBy>,
     from: Option<guild_client::contract::usage::Date>,
     to: Option<guild_client::contract::usage::Date>,
+    all: Option<bool>,
+    limit: Option<u32>,
     department: Option<DepartmentId>,
 }
 
@@ -735,6 +743,8 @@ struct Item {
     due_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     updated_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_agent_started_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     closed_at: Option<Timestamp>,
     #[serde(default, skip_serializing)]
@@ -1271,7 +1281,7 @@ impl Call {
         self,
         bearer: header::HeaderValue,
         invalid: Option<&std::sync::atomic::AtomicBool>,
-        review: Option<ReviewSource>,
+        context: Option<ResponseContext>,
     ) -> Result<Vec<u8>> {
         let (client, request) = self
             .request
@@ -1292,7 +1302,7 @@ impl Call {
                     .await
                     .map_err(|_| Error::Unavailable)?;
                 if let Some(bytes) =
-                    Self::bounded(response, self.success, &bearer, invalid, review).await?
+                    Self::bounded(response, self.success, &bearer, invalid, context).await?
                 {
                     return Ok(bytes);
                 }
@@ -1323,9 +1333,14 @@ impl Call {
         success: u16,
         bearer: &header::HeaderValue,
         invalid: Option<&std::sync::atomic::AtomicBool>,
-        review: Option<ReviewSource>,
+        context: Option<ResponseContext>,
     ) -> Result<Option<Vec<u8>>> {
         let status = response.status();
+        if matches!(context, Some(ResponseContext::WorkStats))
+            && matches!(status.as_u16(), 404 | 503)
+        {
+            return Err(Error::Reason(status, "unavailable"));
+        }
         if status == StatusCode::UNAUTHORIZED
             && let Some(invalid) = invalid
         {
@@ -1351,7 +1366,7 @@ impl Call {
             bytes.extend_from_slice(&chunk);
         }
         if failure {
-            let error = Error::problem(status, &bytes, review);
+            let error = Error::problem(status, &bytes, context);
             if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
                 let delay = crate::services::pool_failover::parse_retry_after(
                     response.headers(),
@@ -1652,7 +1667,10 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     if query.may_start_for.is_some() && !matches!(query.view, View::Agents) {
         return Err(Error::Invalid);
     }
-    if matches!(query.view, View::Activity | View::Usage | View::PeriodUse) {
+    if matches!(
+        query.view,
+        View::Activity | View::Usage | View::WorkStats | View::PeriodUse
+    ) {
         return Box::pin(activity::read(state, person, query)).await;
     }
     let Read {
@@ -1672,6 +1690,8 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         by: None,
         from: None,
         to: None,
+        all: None,
+        limit: None,
         kind: None,
     } = query
     else {
@@ -1785,7 +1805,12 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             }
             return Box::pin(leave::review(state, person, workspace, proposal, None)).await;
         }
-        View::Computer | View::AgentKeys | View::Activity | View::Usage | View::PeriodUse => {
+        View::Computer
+        | View::AgentKeys
+        | View::Activity
+        | View::Usage
+        | View::WorkStats
+        | View::PeriodUse => {
             return Err(Error::Invalid);
         }
         View::Invitations => {
@@ -1875,6 +1900,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         | View::AgentKeys
         | View::Activity
         | View::Usage
+        | View::WorkStats
         | View::PeriodUse
         | View::Mine
         | View::Invitations
@@ -2200,7 +2226,7 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
     let directed =
         matches!(&action,Action::Comment{mentioned_agents,..} if !mentioned_agents.is_empty());
     let creating = matches!(action, Action::Create { .. });
-    let review = matches!(action, Action::SetReview { .. }).then_some(ReviewSource::SetReview);
+    let review = matches!(action, Action::SetReview { .. }).then_some(ResponseContext::SetReview);
     let restore = matches!(action, Action::RestoreAgent { .. });
     let coordinator = matches!(
         action,

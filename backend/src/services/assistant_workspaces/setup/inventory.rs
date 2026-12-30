@@ -1178,10 +1178,10 @@ async fn resolve_inner(
             ));
         }
         if !describe
-            && matches!(agent.kind, Kind::NewSpecialist | Kind::Specialist)
-            && plan.directs(&agent.reference)
+            && (agent.tools.is_some()
+                || matches!(agent.kind, Kind::NewSpecialist | Kind::Specialist)
+                    && plan.directs(&agent.reference))
         {
-            // Never present a review that omits the creation grant.
             return Err(Error::Busy);
         }
         if describe
@@ -1197,6 +1197,8 @@ async fn resolve_inner(
             // review shows this. Every NyxBot has it.
             if agent.kind != Kind::Nyxbot && plan.directs(&agent.reference) {
                 resolved["sharing"]["tools"] = json!(guild_share::Tools::ReadAndCreate);
+            } else if let Some(tools) = agent.tools {
+                resolved["sharing"]["tools"] = json!(tools);
             }
         }
         if target.is_object() && resolved.is_object() {
@@ -1422,6 +1424,9 @@ pub(super) async fn check_step(
         let old = &approved["agents"][i];
         let previous = &approved["revisions"][i];
         let directs = plan.directs(&plan.agents[i].reference);
+        if !plan.agents[i].matches_hire_access(old) {
+            return Err(Error::Changed);
+        }
         if directs
             && matches!(plan.agents[i].kind, Kind::NewSpecialist | Kind::Specialist)
             && old["sharing"]["tools"] != "read_and_create"
@@ -1497,6 +1502,8 @@ pub(super) async fn check_step(
                 let share = current.ok_or(Error::Changed)?;
                 if share.generation.to_string() != generation
                     || directs && share.tools != guild_share::Tools::ReadAndCreate
+                    || plan.agents[i].department_id.is_some()
+                        && share.tools != plan.agents[i].tools.unwrap_or_default()
                     || share.access != plan.agents[i].access.unwrap_or_default()
                     || !share.desired
                     || Some(share.workspace_id.as_str()) != result(run, "workspace", None)

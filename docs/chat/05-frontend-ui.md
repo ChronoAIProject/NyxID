@@ -1047,9 +1047,11 @@ If the contact made the request, the line says when it ends without an answer.
 The line updates at both deadlines without a reload.
 
 On closed work, **Time taken** measures the interval from the first
-agent’s start to `closed_at`, even after a handoff or restart. The page
-uses the run history it already loads, oldest first. It shows no durations
-on open work or when either endpoint is missing, invalid or out of order.
+agent’s start to `closed_at`, even after a handoff or restart. The List,
+Board and task page can use the optional `first_agent_started_at` on the
+work item without fetching runs. When it is absent, the task page uses
+the run history it already loads, oldest first. It shows no durations on
+open work or when either endpoint is missing, invalid or out of order.
 
 Once all pages are loaded, **Working time** adds up the runs held by
 agents and people within that interval. The page rounds down elapsed
@@ -1385,6 +1387,14 @@ The card shows the destination and each new specialist's name, duty,
 department, access, assignment rules, payer and model. It shows **Default
 model** when no model was chosen. **Edit access** opens the person's
 choices. **Create and share** authorizes the displayed team in one click.
+For each department specialist, show the proposed assignment and workspace
+tools and start the editor with those choices. Offer **Only me** and
+**Everyone in this workspace** even when department assignment is unavailable.
+Let the owner choose whether the specialist can only receive work, look up
+work and agents, or also create work. Show the revised choices before confirmation.
+When the plan omits `tools`, leave the field out of the edit unless the owner
+changes the workspace tools.
+
 For a coordinator show the specialist, who they replace, visibility of all
 work and permission to create and assign work. **Share and appoint** confirms
 the team and replacement together. When the incumbent's name is unavailable,
@@ -1572,6 +1582,13 @@ workspace waits for its result, so the count and pages of **In progress**
 include waiting items. Only its owner sees the service details. For approval,
 use `approval_agent` first, then the job's agent and then the assignee.
 **Needs you** takes precedence over **In progress**.
+
+A goal is in **Waiting** while its agent has handed out the parts and no turn
+of it is running, also when Guild still reports it as working (see
+`waits_for_parts` in [Guild](14-guild.md)). The card names up to three open
+parts with their agents and counts the rest. When no part is loaded, it says
+**Waiting for plan parts**. List, work page and Map use the same status.
+**Waiting** therefore also reads the pages of working items.
 
 The stream refreshes the Board after the first 200 ms. During continuous
 changes, start at most one refresh every three seconds and include the

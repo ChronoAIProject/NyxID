@@ -3,7 +3,7 @@ use crate::services::{
     assistant_service_execution,
     guild::{registration, sync, worker::tests::id},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 async fn deliver_once(state: &crate::AppState, notice: &Document) -> AppResult<()> {
     deliver(state, notice, &mut false).await
@@ -65,6 +65,75 @@ async fn wait_details_are_private_and_only_annotate_visible_rows_in_the_same_wor
                 .await
                 .unwrap();
             assert!(page.get("local_wait").is_none());
+            server.abort();
+            state.db.drop().await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_goal_is_marked_while_its_hosted_agent_only_waits_for_the_parts() {
+    registration::TEST_READY
+        .scope((), async {
+            let (state, owner, _, server) = sync::tests::fixture().await;
+            let ws = id("wsp");
+            let runs = state.db.collection::<Document>(guild_run::COLLECTION_NAME);
+            runs.insert_one(
+                doc! {"workspace_id":&ws,"item":id("wrk"),"remote_id":id("agt"),
+                "user_id":&owner,"runtime_id":&state.guild.as_ref().unwrap().runtime_id,
+                "active":true,"phase":"settled","has_children":true},
+            )
+            .await
+            .unwrap();
+            let marked = async |workspace: &str, viewer: Option<&str>, row: Value| {
+                let mut results = Vec::new();
+                for (surface, mut page) in [
+                    (Surface::Item, row.clone()),
+                    (Surface::Items, json!({"items":[row]})),
+                ] {
+                    annotate(&state, workspace, viewer, surface, &mut page)
+                        .await
+                        .unwrap();
+                    results.push(surface.rows(&mut page)[0]["waits_for_parts"] == true);
+                }
+                assert_eq!(results[0], results[1]);
+                results[0]
+            };
+            let agent = json!({"type":"agent","id":id("agt")});
+            let goal = json!({"id":id("wrk"),"status":"working","assignee":&agent});
+            for viewer in [Some(owner.as_str()), Some("other"), None] {
+                assert!(marked(&ws, viewer, goal.clone()).await);
+            }
+            let with = |key: &str, value: Value| {
+                let mut row = goal.clone();
+                row[key] = value;
+                row
+            };
+            let department = json!({"type":"department","id":id("dep")});
+            assert!(marked(&ws, None, with("assignee", department)).await);
+            for row in [
+                with("status", json!("waiting")),
+                with("status", json!("completed")),
+                with(
+                    "holder",
+                    json!({"type":"agent","id":format!("agt_{:026}", 2)}),
+                ),
+                with("holder", json!({"type":"member","id":id("mem")})),
+            ] {
+                assert!(!marked(&ws, None, row).await);
+            }
+            assert!(!marked("other", None, goal.clone()).await);
+            for change in [
+                doc! {"phase":"running"},
+                doc! {"phase":"settled","reason":"Waiting for you"},
+                doc! {"reason":null,"has_children":false},
+                doc! {"has_children":true,"active":false},
+            ] {
+                runs.update_one(doc! {}, doc! {"$set":change})
+                    .await
+                    .unwrap();
+                assert!(!marked(&ws, None, goal.clone()).await);
+            }
             server.abort();
             state.db.drop().await.unwrap();
         })

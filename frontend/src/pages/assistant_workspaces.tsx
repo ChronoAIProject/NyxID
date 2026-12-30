@@ -110,7 +110,8 @@ function PublicDetails({ agent }: { agent: Agent }) {
 
 const finished = ["completed", "failed", "canceled", "rejected", "closed"];
 function workStatus(item: Item) {
-  return item.closed_at && !finished.includes(item.status) ? "closed" : item.status;
+  if (item.closed_at && !finished.includes(item.status)) return "closed";
+  return item.waits_for_parts && item.status === "working" ? "waiting" : item.status;
 }
 
 /** Each status once. What is still open comes before everything that is finished. */
@@ -811,7 +812,8 @@ function waitFor(item: Item, picker: Picker) {
       ? approval
       : translateUi("Waiting for {{value1}}", { value1: picker.who(owner) });
   }
-  return [wait && label(wait.type), wait?.reason && stopReason(wait.reason), wait?.until && date(wait.until), ...item.holds.map(label)].filter(Boolean).join(" · ");
+  const parts = workStatus(item) === "waiting" && item.waits_for_parts && !wait && label("children");
+  return [parts, wait && label(wait.type), wait?.reason && stopReason(wait.reason), wait?.until && date(wait.until), ...item.holds.map(label)].filter(Boolean).join(" · ");
 }
 
 function Unassigned() {

@@ -17,11 +17,13 @@ import { WorkReview } from "../workspace-reviews";
 import { WorkspaceRefusal, type RefusedRead } from "../workspace-refusal";
 import { canAnswer, myAsk, waiting, type WaitViewer } from "../workspace-map/model";
 import { Avatar } from "../workspace-map/team";
-import { asksByItem, claims, columnOf, columns, defaultPeriod, finishedIn, latest, openStatuses, periods, sorted, type Column, type Period } from "./model";
+import { asksByItem, claims, columnOf, columns, defaultPeriod, finishedIn, latest, openParts, openStatuses, periods, sorted, type Column, type Period } from "./model";
 
 const route = "/assistant/workspaces";
 const secondary = "type-secondary text-text-tertiary";
 const openPages = 4;
+/** The card names this many open parts, then only counts. */
+const partsNamed = 3;
 const askPages = 5;
 const teamPages = 7;
 const doneAtFirst = 20;
@@ -132,6 +134,7 @@ export default function WorkspaceBoard({ board, refused, work, agents, departmen
     item.local_wait?.reason === "review" || !!asks.get(item.id)?.some(ask => canAnswer(ask, viewer.member, item.unknown_review)));
 
   const every = [...items.values()];
+  const parts = openParts(every);
   const visible = every.filter(item =>
     (!filters.department || group(item) === filters.department) &&
     (!filters.agent || holder(item) === filters.agent) &&
@@ -154,9 +157,10 @@ export default function WorkspaceBoard({ board, refused, work, agents, departmen
   }
   const goalChoices = [...goals].sort(([a], [b]) => a < b ? 1 : -1);
 
-  // Waiting items with live jobs can appear in progress. A question or
+  // Waiting items with live jobs can appear in progress, and a goal that only
+  // waits for its parts can still be working in Guild. A question or
   // approval can refer to work beyond any open list’s last loaded page.
-  const more = { todo: [backlog, queued], working: [working, paused], waiting: [paused], you: [waits, ...open], review: [review], done: finished };
+  const more = { todo: [backlog, queued], working: [working, paused], waiting: [paused, working], you: [waits, ...open], review: [review], done: finished };
   const unread = (column: Column) => more[column].some(q => q.hasNextPage || q.isError || q.interrupted);
 
   function person(item: Item) {
@@ -172,13 +176,26 @@ export default function WorkspaceBoard({ board, refused, work, agents, departmen
     </div>;
   }
 
+  /** The open parts by name. Without them, only that the goal waits for parts. */
+  function awaited(item: Item) {
+    const open = item.waits_for_parts || item.waiting_for?.type === "children" ? parts.get(item.id) ?? [] : [];
+    if (!open.length) return reason(item);
+    const named = open.slice(0, partsNamed).map(part => {
+      const agent = holder(part);
+      const name = agent && agentNames.get(agent);
+      return name ? `${part.key} (${name})` : part.key;
+    });
+    if (open.length > named.length) named.push("+" + (open.length - named.length));
+    return t("Waiting for {{name}}", { name: named.join(", ") });
+  }
+
   function entry(item: Item, column: Column) {
     const parent = item.parent_id ? items.get(item.parent_id) : undefined;
     const questions = item.closed_at ? [] : asks.get(item.id) ?? [];
     const answers = waiting(questions, viewer, who, item.unknown_review);
     const topics = [...new Set(questions.map(ask => label(ask.kind)))];
     const unfamiliar = !openStatuses.some(status => status === item.status);
-    const lines = column === "done" ? [] : [...new Set([unfamiliar && label("unknown"), reason(item), answers, ...(answers ? topics : [])].filter(Boolean))];
+    const lines = column === "done" ? [] : [...new Set([unfamiliar && label("unknown"), column === "waiting" ? awaited(item) : reason(item), answers, ...(answers ? topics : [])].filter(Boolean))];
     const ended = column === "done" && item.status !== "completed";
     const time = item.closed_at ?? item.updated_at;
     return <li key={item.id} className={`${card} min-w-0 space-y-2 p-3`}>

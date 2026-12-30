@@ -53,6 +53,7 @@
       "get": {
         "operationId": "search_recent_tweets",
         "summary": "Search recent posts",
+        "description": "To cover one interval, set start_time and end_time and follow meta.next_token until it is absent. An error on any page or a remaining next_token means that the interval is not covered completely. Only when every page came without an error and result_count is 0 say that X's recent search found no matching post. It covers the last 7 days and may leave out posts.",
         "x-aevatar-tool": {
           "name": "search_recent_tweets",
           "description": "Search X posts from the last 7 days.",
@@ -76,7 +77,8 @@
             "required": false,
             "schema": {
               "type": "integer"
-            }
+            },
+            "description": "Posts per page, 10 to 100."
           },
           {
             "name": "next_token",
@@ -84,7 +86,8 @@
             "required": false,
             "schema": {
               "type": "string"
-            }
+            },
+            "description": "meta.next_token of the page before."
           },
           {
             "name": "tweet.fields",
@@ -94,6 +97,73 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "start_time",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Oldest post time, within the last 7 days, for example 2026-12-30T08:00:00Z. RFC 3339, UTC."
+          },
+          {
+            "name": "end_time",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Newest post time, at least 10 seconds ago, for example 2026-12-30T10:00:00Z. RFC 3339, UTC."
+          },
+          {
+            "name": "since_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Only posts newer than this post ID."
+          },
+          {
+            "name": "until_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Only posts older than this post ID."
+          },
+          {
+            "name": "sort_order",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "recency",
+                "relevancy"
+              ]
+            },
+            "description": "recency for the newest first, relevancy for X's own ranking."
+          },
+          {
+            "name": "expansions",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated related objects to include, for example author_id."
+          },
+          {
+            "name": "user.fields",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated extra fields of included users, for example username,created_at,public_metrics."
           }
         ],
         "responses": {
@@ -268,7 +338,188 @@
         }
       }
     },
+    "/users/{id}/mentions": {
+      "get": {
+        "operationId": "get_user_mentions",
+        "summary": "Get public posts that mention a user",
+        "description": "Newest first, by user ID. get_me returns the ID of the connected account. To read what is new, pass since_id and follow meta.next_token as pagination_token until it is absent. An error on any page or a remaining next_token means that the check is incomplete. Keep the old since_id then: the newest post ID seen becomes the next since_id only after every page came without an error, otherwise the posts between are lost. X keeps only the newest 800 mentions here, so reaching 800 may also hide older ones. result_count 0 on a complete check means that there are no new mentions.",
+        "x-aevatar-tool": {
+          "name": "get_user_mentions",
+          "description": "Read public X posts that mention a user, newest first.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "X user ID, digits only."
+          },
+          {
+            "name": "since_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Only posts newer than this post ID."
+          },
+          {
+            "name": "until_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Only posts older than this post ID."
+          },
+          {
+            "name": "start_time",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Oldest post time, for example 2026-12-30T08:00:00Z. RFC 3339, UTC."
+          },
+          {
+            "name": "end_time",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Newest post time, for example 2026-12-30T10:00:00Z. RFC 3339, UTC."
+          },
+          {
+            "name": "max_results",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Posts per page, 5 to 100."
+          },
+          {
+            "name": "pagination_token",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "meta.next_token of the page before."
+          },
+          {
+            "name": "tweet.fields",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated extra tweet fields, for example author_id,created_at,conversation_id."
+          },
+          {
+            "name": "expansions",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated related objects to include, for example author_id."
+          },
+          {
+            "name": "user.fields",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated extra fields of included users."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/tweets/{id}": {
+      "get": {
+        "operationId": "get_tweet",
+        "summary": "Get one post by its ID",
+        "description": "A post that X does not show has no data and an entry in errors, also with status 200. That does not prove that a post was never published.",
+        "x-aevatar-tool": {
+          "name": "get_tweet",
+          "description": "Read one X post by its exact ID.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tweet.fields",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated extra tweet fields, for example author_id,created_at,public_metrics."
+          },
+          {
+            "name": "expansions",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated related objects to include, for example author_id."
+          },
+          {
+            "name": "user.fields",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated extra fields of included users."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      },
       "delete": {
         "operationId": "delete_tweet",
         "summary": "Delete a post",

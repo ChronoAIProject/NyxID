@@ -19,6 +19,9 @@ pub async fn assistant_trace(mut request: Request, next: Next) -> Response {
     request.extensions_mut().insert(ingress.clone());
     let span =
         tracing::info_span!("assistant_request", trace_id = %trace_id, method = %request.method());
+    // The template never holds an identifier of a person, chat or workspace.
+    let route = super::request_trace::route_label(request.extensions()).to_owned();
+    let started = std::time::Instant::now();
     async move {
         let mut response = ingress.scope(next.run(request)).await;
         ingress.finish(response.status().as_u16());
@@ -40,9 +43,13 @@ pub async fn assistant_trace(mut request: Request, next: Next) -> Response {
             crate::turn_trace::REQUEST_HEADER,
             HeaderValue::from_str(&trace_id).expect("UUID header"),
         );
+        // Time until the response headers, not until a stream has ended.
+        let duration_ms = started.elapsed().as_millis() as u64;
         if response.status().is_client_error() || response.status().is_server_error() {
             tracing::warn!(
                 status = response.status().as_u16(),
+                route,
+                duration_ms,
                 "Assistant request failed"
             );
         } else {
@@ -50,6 +57,8 @@ pub async fn assistant_trace(mut request: Request, next: Next) -> Response {
             // Keep its returned ID searchable in that case too.
             tracing::info!(
                 status = response.status().as_u16(),
+                route,
+                duration_ms,
                 "Assistant response started"
             );
         }

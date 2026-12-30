@@ -109,7 +109,7 @@ export function Progress({ card, scope, onStopped, refresh }: { card: Proposal; 
     const tools = { off: t("Receive work only"), read: t("Read work and agents"), read_and_create: t("Read and create work") };
     const title = {
       running: card.plan.coordinator && !appointed ? t("Appointing coordinator…") : t("Adding specialists…"),
-      complete: card.plan.coordinator ? t("Coordinator appointed") : t("The team can assign work now."),
+      complete: card.plan.coordinator ? t("Coordinator appointed") : t("You can assign work now."),
       paused: t("Setup needs your attention"), stopped: t("Setup stopped"),
     }[status];
     return <section className="space-y-3">
