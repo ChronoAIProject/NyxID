@@ -16,7 +16,7 @@ import { useGroupsLive } from "../groups/useGroupsLive";
 import {
   notificationFilterKinds,
   type NotificationFilter,
-  type NotificationPushPreferences,
+  type PreferenceUpdate,
   type NotificationReadScope,
 } from "./notificationContracts";
 import {
@@ -42,7 +42,7 @@ const PROFILE_KEY = ["account", "profile"] as const;
  * engine flag, read from the profile the rest of the workspace already
  * caches; no extra request when it is fresh. With either flag off the bell,
  * feed, settings switches and their requests stay away, as on the web. */
-export function useNotificationsEnabled(active = true): boolean {
+export function useNotificationsEnabled(active = true, workspace = false): boolean {
   const profile = useQuery({
     queryKey: PROFILE_KEY,
     queryFn: ({ signal }) => getCurrentUserProfileRequest(signal),
@@ -54,6 +54,7 @@ export function useNotificationsEnabled(active = true): boolean {
   return (
     !!features &&
     features.includes(NOTIFICATIONS_FLAG) &&
+    (!workspace || (features.includes("assistant:guild") && features.includes("assistant:workspaces"))) &&
     features.includes(NYXAGENT_ENGINE_FLAG)
   );
 }
@@ -181,7 +182,7 @@ export function useUpdateNotificationPushPreferences() {
   const client = useQueryClient();
   const epoch = getAuthEpoch();
   return useMutation({
-    mutationFn: (push: NotificationPushPreferences) =>
+    mutationFn: (push: PreferenceUpdate) =>
       notificationsApi.updatePushPreferences(push),
     onSuccess: (saved) => {
       client.setQueryData(notificationKeys.preferences(epoch), saved);

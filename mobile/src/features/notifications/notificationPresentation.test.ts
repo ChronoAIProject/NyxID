@@ -139,6 +139,16 @@ const ORIGIN = "https://app.nyxid.test";
 const ORIGINS = [`${ORIGIN}/`, "https://app.nyxid.dev"];
 const AGENT = "7c0f6a8e-2b2e-4a1a-9f1f-0d2c5a6b7c8d";
 
+test("workspace asks only open typed IDs on the trusted frontend", () => {
+  const suffix = "0".repeat(25) + "1";
+  const url = `${ORIGIN}/assistant/workspaces?workspace=wsp_${suffix}&ask=ask_${suffix}`;
+  const target = notificationLinkTarget(url + "&ignore=extra", ORIGINS);
+  assert.deepEqual(target, { kind: "workspaceAsk", url });
+  for (const bad of [url.replace(ORIGIN, "https://example.net"), url + "&ask=other", url + "&item=!", url.replace("ask_", "wrk_")]) {
+    assert.equal(notificationLinkTarget(bad, ORIGINS), null);
+  }
+});
+
 test("canonical links on a first-party origin select the exact page; other origins, fragments and unknown pages yield nothing", () => {
   assert.deepEqual(notificationLinkTarget(`${ORIGIN}/assistant?c=${C}`, ORIGINS), { kind: "chat", conversationId: C });
   assert.deepEqual(notificationLinkTarget(`${ORIGIN}/assistant?c=${C}&card=card-1`, ORIGINS), {

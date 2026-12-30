@@ -90,8 +90,11 @@ link only when the run has one. Otherwise a notification follows the server's ca
 link first (`/assistant?c=<thread|crew>`, `?card=` focuses a decision,
 `?agent=<id>&details=<section>` opens the agent's details, where an
 organization bot's public transcript lives, `/assistant/automations` the
-list) and falls back to its own references; links on other origins open
-nothing. The same parser serves `?g=<crew>`, `?agent=` chats and
+list) and falls back to its own references. Personal workspace asks open
+the web answer page on the configured frontend with only the workspace,
+optional item and ask IDs. The account-bound push queue uses the same link.
+The chat reminder switch beside push preferences is independent of push.
+Links on untrusted origins open nothing. The same parser serves `?g=<crew>`, `?agent=` chats and
 `?panel=notifications` above them. All push taps use the single account-bound
 queue in `useNotificationNavigation`, including cold starts and the foreground
 toast's Open action. NyxBot taps carry their `notification_id` through that queue;

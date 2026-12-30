@@ -18,7 +18,8 @@ import { useTheme } from "../../theme/ThemeContext";
 import {
   DEFAULT_NOTIFICATION_PUSH,
   type NotificationKind,
-  type NotificationPushPreferences,
+  type NotificationPreferences,
+  type PreferenceUpdate,
 } from "../notifications/notificationContracts";
 
 /** One switch per closed notification kind (SPEC D9); all default off. */
@@ -54,7 +55,7 @@ export const NYXBOT_PUSH_ROWS: {
       return translateApp("Decisions needed");
     },
     get detail() {
-      return translateApp("An action card is waiting for you");
+      return translateApp("An action card or workspace request needs your response");
     },
     Icon: CircleHelp,
   },
@@ -103,16 +104,18 @@ export const NYXBOT_PUSH_FOOTER_NO_DEVICE =
  */
 export function NyxBotPushSwitches({
   preferences,
+  workspaceNotices,
   saving,
   pushReady,
   onSave,
 }: {
   /** Saved switches; undefined while they load. */
-  preferences: NotificationPushPreferences | undefined;
+  preferences: NotificationPreferences | undefined;
+  workspaceNotices?: boolean;
   saving: boolean;
   /** This device is registered and push delivery is on. */
   pushReady: boolean;
-  onSave: (next: NotificationPushPreferences) => void;
+  onSave: (next: PreferenceUpdate) => void;
 }) {
   useAppLanguage();
   const { colors } = useTheme();
@@ -149,6 +152,24 @@ export function NyxBotPushSwitches({
           }
         />
       ))}
+      {workspaceNotices && preferences?.workspace_ask_chat !== undefined && (
+        <SettingsRow
+          icon={MessageSquare}
+          label={translateApp("Workspace requests in chat")}
+          detail={translateApp("Send a private reminder after one minute, at most once every ten minutes per workspace")}
+          accessory={
+            <Switch
+              accessibilityLabel={translateApp("Workspace requests in chat")}
+              value={preferences.workspace_ask_chat}
+              onValueChange={(value) => {
+                if (!disabled) onSave({ workspace_ask_chat: value });
+              }}
+              disabled={disabled}
+              trackColor={switchTrack}
+            />
+          }
+        />
+      )}
     </SettingsGroup>
   );
 }

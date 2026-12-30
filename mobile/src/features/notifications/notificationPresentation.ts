@@ -1,6 +1,6 @@
 import { translateApp } from "../../i18n/appTranslation";
 import { formatRelativeTimeFromMs } from "../../lib/time";
-import { notificationRunTarget } from "../../lib/notifications/notificationDestination";
+import { notificationRunTarget, workspaceAskUrl } from "../../lib/notifications/notificationDestination";
 import {
   isNotificationKind,
   type AssistantNotification,
@@ -105,6 +105,9 @@ export function notificationTitle(
 
 /** Completed runs can carry an empty-result marker in their stored reply. */
 export function notificationPreview(item: AssistantNotification): string {
+  if (item.reason === "workspace_review") return translateApp("Review the result");
+  if (item.reason === "workspace_routing") return translateApp("Choose a worker");
+  if (item.reason === "workspace_decision") return translateApp("Decision needed");
   if (item.kind === "automation_result") {
     const preview = item.preview.trim();
     if (!preview || preview === "无（建设中，未发送）") return "";
@@ -165,6 +168,7 @@ export type NotificationTarget =
   | { kind: "automation"; triggerId: string }
   | { kind: "automationRun"; triggerId: string; runId: string }
   | { kind: "automations"; agentId?: string }
+  | { kind: "workspaceAsk"; url: string }
   | { kind: "none" };
 
 /**
@@ -213,6 +217,8 @@ export function notificationLinkTarget(
   )
     return null;
   const search = url.searchParams;
+  const ask = workspaceAskUrl(url.pathname, search, origins[0] ?? url.origin);
+  if (ask) return { kind: "workspaceAsk", url: ask };
   if (/^\/(?:assistant\/)?automations\/?$/.test(url.pathname)) {
     const agentId = search.get("agent") ?? search.get("agentId");
     return agentId && AGENT_ID.test(agentId)
