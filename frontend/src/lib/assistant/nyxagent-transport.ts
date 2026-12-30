@@ -994,6 +994,7 @@ export class NyxAgentTransport {
         turnId: message.turn_id,
         status: failed ? "error" : message.error_code === "cancelled" ? "stopped" : message.status === "completed" ? "complete" : "unknown",
         error: failed ? storedError(message.error_code, message.error_detail?.capacity_wait_ms, message.turn_metadata?.failure_reason?.model_route?.reason) : undefined,
+        workspaceAsk: message.turn_metadata?.workspace_ask,
         channelBotNotices: message.turn_metadata?.channel_bot_notices,
         connectLinks: message.turn_metadata?.connect_links,
         channelDelivery: message.turn_metadata?.channel_delivery,

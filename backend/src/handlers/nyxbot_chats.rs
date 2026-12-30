@@ -2392,19 +2392,14 @@ async fn send_post_planned_impl(
     }
     .url(&state.config.frontend_url);
     let key = post_key(target, request);
-    let (delivery, parts) = journal::assistant_plan(
-        &state.db,
-        &key,
-        &target.channel.user_id,
-        request,
-        &target.bot.platform,
-        notice,
-        |version, notice| {
+    let build =
+        |version, notice: Option<&crate::models::channel_text_delivery::TextDeliveryNotice>| {
             let mut text = outbound.text.clone().unwrap_or_default();
             if let Some(context) = notice {
                 text.push_str(&render_notice(context));
             }
-            let mut parts = plan::recorded_assistant_parts(&text, &target.bot.platform, &url, version)?;
+            let mut parts =
+                plan::recorded_assistant_parts(&text, &target.bot.platform, &url, version)?;
             for part in &mut parts {
                 target.adapter.reply_context(
                     crate::services::channel_image_audience::chat_thread(&target.thread),
@@ -2420,9 +2415,14 @@ async fn send_post_planned_impl(
                 "transport":target.channel.transport,"gateway_version":target.channel.gateway_version,
             }));
             Ok((parts, fingerprint))
-        },
-    )
-    .await?;
+        };
+    let owner = &target.channel.user_id;
+    let platform = &target.bot.platform;
+    let (delivery, parts) = if target.private_notice {
+        journal::workspace_plan(&state.db, &key, owner, request, platform, build).await?
+    } else {
+        journal::assistant_plan(&state.db, &key, owner, request, platform, notice, build).await?
+    };
     let mut last = None;
     for (index, part) in parts.into_iter().enumerate() {
         let attempt =

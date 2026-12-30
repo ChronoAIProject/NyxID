@@ -43,6 +43,8 @@ export const notificationSourceSchema = z.object({
   id: z.string().min(1),
   label: z.string().nullable().default(null),
   ask_id: z.string().optional(),
+  sender_fallback: z.boolean().optional(),
+  title_fallback: z.boolean().optional(),
   work_item_id: z.string().optional(),
   conversation_id: optionalIdSchema,
   group_id: optionalIdSchema,

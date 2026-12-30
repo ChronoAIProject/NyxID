@@ -51,6 +51,11 @@ struct Remote {
     organization: AtomicBool,
     coordinator: AtomicBool,
     scopes: AtomicUsize,
+    fail_first: AtomicBool,
+    stall_first: AtomicBool,
+    slow_places: AtomicBool,
+    slow_members: AtomicBool,
+    third: String,
 }
 
 async fn respond(State(s): State<Arc<Remote>>, r: Request) -> Response {
@@ -73,10 +78,21 @@ async fn respond(State(s): State<Arc<Remote>>, r: Request) -> Response {
         other("mem")
     };
     if delegated {
-        assert!(person == s.owner || person == s.second);
+        assert!(person == s.owner || person == s.second || person == s.third);
         assert!(claims["sid"].is_null() && claims["delegated"] == true);
         assert!(r.headers().get("acting-as").is_none());
         assert_eq!(r.method(), "GET");
+    }
+    if (s.stall_first.load(SeqCst) && path.ends_with(&id("ask")))
+        || (s.slow_members.load(SeqCst) && delegated && person != s.owner)
+        || (s.slow_places.load(SeqCst)
+            && (path.ends_with(&other("wsp")) || path.ends_with(&format!("wsp_{:026}", 3))))
+    {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if s.fail_first.load(SeqCst) && path.ends_with(&id("ask")) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let value = if path == "/v1/me" && delegated {
         let memberships = if s.left.load(SeqCst) {
@@ -93,15 +109,30 @@ async fn respond(State(s): State<Arc<Remote>>, r: Request) -> Response {
             "created_at":NOW,"updated_at":NOW})
     } else if path.ends_with("/connections") {
         assert_eq!(r.headers()["acting-as"].to_str().unwrap(), runtime);
-        json!({"items":[{"workspace_id":ws,"runtime_id":runtime,"revision":1,"scopes":["agents_manage","work_perform","work_create"],
-        "delivery_state":"healthy","acknowledged":"0000000000000000000","created_at":NOW}]})
+        let mut places = vec![ws];
+        if s.slow_places.load(SeqCst) {
+            places = vec![other("wsp"), format!("wsp_{:026}", 3), id("wsp")];
+        }
+        json!({"items":places.into_iter().map(|place|json!({"workspace_id":place,"runtime_id":runtime,"revision":1,"scopes":["agents_manage","work_perform","work_create"],
+        "delivery_state":"healthy","acknowledged":"0000000000000000000","created_at":NOW})).collect::<Vec<_>>()})
     } else if path.ends_with("/members") {
-        let entries = [(&s.owner, member), (&s.second, other("mem"))].map(|(user, id)| {
-            json!({
-                "id":id,"revision":1,"subject":user,"display_name":"Same name","role":"member",
-                "effective_role":"member","active":true,"created_at":NOW
+        let mut people = vec![(&s.owner, member), (&s.second, other("mem"))];
+        if s.slow_members.load(SeqCst) {
+            people = vec![
+                (&s.second, other("mem")),
+                (&s.third, format!("mem_{:026}", 3)),
+                (&s.owner, id("mem")),
+            ];
+        }
+        let entries = people
+            .into_iter()
+            .map(|(user, id)| {
+                json!({
+                    "id":id,"revision":1,"subject":user,"display_name":"Same name","role":"member",
+                    "effective_role":"member","active":true,"created_at":NOW
+                })
             })
-        });
+            .collect::<Vec<_>>();
         json!({"items":entries})
     } else if path.ends_with(&ws) {
         if s.disconnected.load(SeqCst) {
@@ -210,6 +241,7 @@ impl Fixture {
         let remote = Arc::new(Remote {
             owner,
             second,
+            third: Uuid::new_v4().to_string(),
             principal: sa.id,
             runtime: cfg.runtime_id.clone(),
             local: bot.id,
@@ -660,6 +692,424 @@ async fn switch_off_keeps_feed_and_flags_revoke_visibility() {
                     .unwrap();
                 assert!(f.list(user).await.is_empty());
                 db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[derive(Default)]
+struct Capture {
+    attempts: Mutex<Vec<(String, String)>>,
+    refuse: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl Transport for Capture {
+    async fn destination(&self, _: &AppState, _: &str, _: &str) -> AppResult<Option<Destination>> {
+        Ok(Some(Destination {
+            chat: "dm".into(),
+            binding: "bound".into(),
+            language: NoticeLanguage::English,
+        }))
+    }
+    async fn send(&self, _: &AppState, post: Post<'_>) -> AppResult<()> {
+        self.attempts
+            .lock()
+            .unwrap()
+            .push((post.occurrence.into(), post.text.into()));
+        if self.refuse.load(SeqCst) {
+            Err(AppError::RateLimitedWithRetry { retry_after: 5 })
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Fixture {
+    async fn open_rows(&self) -> Vec<Row> {
+        self.state
+            .db
+            .collection(COLLECTION)
+            .find(open_filter())
+            .sort(doc! {"source.workspace_ask.ask":1})
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap()
+    }
+    async fn reserved(posts: &Capture) -> Self {
+        let mut second = ask(2);
+        second["body"]["text"] = json!("Which size?");
+        let f = Self::new(vec![ask(1), second]).await;
+        f.local().await;
+        f.observe().await;
+        f.due().await;
+        chat::reserve(&f.state, &f.dir().await, posts, &f.open_rows().await)
+            .await
+            .unwrap();
+        assert_eq!(f.messages().await.len(), 1);
+        f
+    }
+    async fn pending(&self) -> Option<Document> {
+        self.queue()
+            .find_one(doc! {"kind":"workspace_ask_chat","pending_at":{"$exists":true}})
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn notice_review_slow_workspace_does_not_block_another_persons_push() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let f = Fixture::new(vec![ask(1)]).await;
+                f.observe().await;
+                let other = &f.remote.second;
+                let mut preferences =
+                    crate::models::assistant_settings::NotificationPreferences::default();
+                preferences.push.needs_decision = true;
+                preferences.push.agent_update = true;
+                for owner in [&f.remote.owner, other] {
+                    settings::update(
+                        &f.state.db,
+                        owner,
+                        settings::Update {
+                            notifications: Some(preferences),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+                f.queue()
+                    .update_many(open_filter(), doc! {"$set":{"push.state":"pending"}})
+                    .await
+                    .unwrap();
+                let mut ordinary = f.open_rows().await.remove(0);
+                let thread = Uuid::new_v4().to_string();
+                f.state
+                    .db
+                    .collection::<Document>(assistant_conversation::COLLECTION_NAME)
+                    .insert_one(doc! {"_id":&thread,"user_id":other,"title":"Personal"})
+                    .await
+                    .unwrap();
+                ordinary.id = Uuid::new_v4().to_string();
+                ordinary.user_id = other.clone();
+                ordinary.source = NotificationSource {
+                    id: thread.clone(),
+                    conversation_id: Some(thread),
+                    ..Default::default()
+                };
+                ordinary.kind =
+                    crate::models::assistant_notification::NotificationKind::AgentUpdate;
+                ordinary.push.as_mut().unwrap().kind = Some(ordinary.kind);
+                ordinary.source_key = feed::source_key(&ordinary.source);
+                ordinary.created_at += TimeDelta::seconds(1);
+                f.state
+                    .db
+                    .collection(crate::models::assistant_notification::COLLECTION_NAME)
+                    .insert_one(ordinary)
+                    .await
+                    .unwrap();
+                f.remote.stall_first.store(true, SeqCst);
+                let sent = AtomicBool::new(false);
+                let send = feed::sweep_with(&f.state, |recipient, _, _, _| {
+                    if recipient == *other {
+                        sent.store(true, SeqCst);
+                    }
+                    std::future::ready(Ok(automation::Outcome::Accepted))
+                });
+                let _ = tokio::time::timeout(Duration::from_secs(2), Box::pin(send)).await;
+                assert!(
+                    sent.load(SeqCst),
+                    "ordinary push blocked by an unrelated stalled ask"
+                );
+                f.state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn notice_review_new_revision_survives_stale_close_and_reopens() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let f = Fixture::new(vec![ask(1)]).await;
+                f.observe().await;
+                let old = f.open_rows().await;
+                let dir = f.dir().await;
+                let change = |rev| {
+                    let mut asks = f.remote.asks.lock().unwrap();
+                    asks[0]["revision"] = json!(rev);
+                    asks[0]["body"]["text"] = json!(format!("Edited {rev}"));
+                };
+                change(3);
+                assert!(
+                    f.list(&f.remote.owner)
+                        .await
+                        .iter()
+                        .all(|v| !v.preview.contains("colour"))
+                );
+                discovery::scan(&f.state, &dir).await.unwrap();
+                let items = f.list(&f.remote.owner).await;
+                assert_eq!(items.len(), 1, "closed older receipt hid the edit");
+                assert!(items[0].preview.contains("Edited 3") && !items[0].read);
+                change(4);
+                discovery::scan(&f.state, &dir).await.unwrap();
+                join(&f.state, &dir, &old).await.unwrap();
+                let live = f.list(&f.remote.owner).await;
+                assert_eq!(live.len(), 1);
+                assert!(live[0].preview.contains("Edited 4"));
+                change(3);
+                discovery::scan(&f.state, &dir).await.unwrap();
+                assert!(f.list(&f.remote.owner).await.is_empty());
+                change(4);
+                assert_eq!(f.list(&f.remote.owner).await.len(), 1);
+                assert_eq!(f.open_rows().await.len(), 1);
+                f.state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+async fn interrupted_page(places: bool) {
+    let f = Fixture::new(vec![ask(1)]).await;
+    f.state
+        .db
+        .collection(user::COLLECTION_NAME)
+        .insert_one(test_user(&f.remote.third, user::UserType::Person))
+        .await
+        .unwrap();
+    if places {
+        f.remote.slow_places.store(true, SeqCst);
+    } else {
+        f.remote.slow_members.store(true, SeqCst);
+    }
+    for _ in 0..2 {
+        let dir = f.dir().await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            Box::pin(discovery::scan(&f.state, &dir)),
+        )
+        .await;
+    }
+    assert_eq!(
+        f.open_rows().await.len(),
+        1,
+        "the third entry never ran after cancellation"
+    );
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn notice_review_unfinished_connections_resume_inside_page() {
+    registration::TEST_READY
+        .scope((), Box::pin(interrupted_page(true)))
+        .await;
+}
+
+#[tokio::test]
+async fn notice_review_unfinished_members_resume_inside_page() {
+    registration::TEST_READY
+        .scope((), Box::pin(interrupted_page(false)))
+        .await;
+}
+
+#[tokio::test]
+async fn notice_review_one_unavailable_ask_does_not_delay_healthy_chat() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let mut second = ask(2);
+                second["body"]["text"] = json!("Which size?");
+                let f = Fixture::new(vec![ask(1), second]).await;
+                f.observe().await;
+                f.due().await;
+                f.remote.fail_first.store(true, SeqCst);
+                let _ = chat::sweep(&f.state, &f.dir().await, &Capture::default()).await;
+                let messages = f.messages().await;
+                assert_eq!(messages.len(), 1);
+                let text = messages[0].get_str("text").unwrap();
+                assert!(text.contains("Which size?") && !text.contains("2 requests"));
+                assert_eq!(
+                    f.queue()
+                        .count_documents(doc! {"chat_due":{"$type":"date"}})
+                        .await
+                        .unwrap(),
+                    1
+                );
+                f.state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn notice_review_restart_rechecks_both_positions_in_a_group() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                for closed in [0, 1] {
+                    let posts = Capture::default();
+                    let f = Fixture::reserved(&posts).await;
+                    f.remote.asks.lock().unwrap()[closed]["state"] = json!("answered");
+                    let dir = f.dir().await;
+                    chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                    chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                    {
+                        let calls = posts.attempts.lock().unwrap();
+                        assert_eq!(calls.len(), 1);
+                        assert!(!calls[0].1.contains("2 requests"));
+                        assert!(calls[0].1.contains(if closed == 0 {
+                            "Which size?"
+                        } else {
+                            "Which colour?"
+                        }));
+                    }
+                    assert_eq!(f.messages().await.len(), 1);
+                    f.state.db.drop().await.unwrap();
+                }
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn notice_review_slow_recovery_yields_to_new_chat_and_backs_off() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let posts = Capture::default();
+                let f = Fixture::reserved(&posts).await;
+                let mut another = ask(3);
+                another["to"]["id"] = json!(other("mem"));
+                f.remote.asks.lock().unwrap().push(another);
+                let dir = f.dir().await;
+                discovery::scan(&f.state, &dir).await.unwrap();
+                f.due().await;
+                f.remote.stall_first.store(true, SeqCst);
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    Box::pin(chat::sweep(&f.state, &dir, &posts)),
+                )
+                .await;
+                assert!(
+                    f.messages()
+                        .await
+                        .iter()
+                        .any(|m| m.get_str("user_id").unwrap() == f.remote.second)
+                );
+                assert!(
+                    *f.pending()
+                        .await
+                        .unwrap()
+                        .get_datetime("pending_at")
+                        .unwrap()
+                        > DateTime::now()
+                );
+                f.state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn notice_review_confirmed_refusal_backs_off_same_occurrence() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let posts = Capture::default();
+                let f = Fixture::reserved(&posts).await;
+                posts.refuse.store(true, SeqCst);
+                let dir = f.dir().await;
+                let mut previous = 0;
+                for _ in 0..2 {
+                    let now = Utc::now();
+                    let _ = chat::sweep(&f.state, &dir, &posts).await;
+                    let pending = f
+                        .pending()
+                        .await
+                        .expect("retryable refusal lost the delivery");
+                    let delay = (pending.get_datetime("pending_at").unwrap().to_chrono() - now)
+                        .num_seconds();
+                    assert!(delay >= 5 && delay > previous);
+                    previous = delay;
+                    let _ = chat::sweep(&f.state, &dir, &posts).await;
+                    f.queue()
+                        .update_one(
+                            doc! {"kind":"workspace_ask_chat"},
+                            doc! {"$set":{"pending_at":DateTime::from_millis(0)}},
+                        )
+                        .await
+                        .unwrap();
+                }
+                posts.refuse.store(false, SeqCst);
+                chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                assert!(f.pending().await.is_none());
+                let calls = posts.attempts.lock().unwrap().clone();
+                assert_eq!(calls.len(), 3);
+                assert!(calls.iter().all(|c| c == &calls[0]));
+                assert_eq!(f.messages().await.len(), 1);
+                f.state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn notice_review_private_event_exposes_structured_request_and_legacy_text() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let f = Fixture::reserved(&Capture::default()).await;
+                let message: assistant_message::AssistantMessage =
+                    bson::from_document(f.messages().await.remove(0)).unwrap();
+                let response = crate::handlers::assistant_nyxagent::MessageResponse::from(message);
+                let json = serde_json::to_value(response).unwrap();
+                assert!(json["text"].as_str().unwrap().contains("Which colour?"));
+                let notice = &json["turn_metadata"]["workspace_ask"];
+                assert_eq!(notice["workspace"], id("wsp"));
+                assert_eq!(notice["ask"], id("ask"));
+                assert_eq!(notice["item"], id("wrk"));
+                assert_eq!(notice["count"], 2);
+                assert_eq!(notice["kind"], "question");
+                assert_eq!(notice["question"], "Which colour?");
+                assert_eq!(notice["sender"], "Other computer");
+                assert!(notice["title"].as_str().unwrap().contains("Studio"));
+                f.state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn notice_review_fallback_speakers_use_workspace_terms() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let mut system = ask(1);
+                system["from"] = json!({"type":"system"});
+                let mut member = ask(2);
+                member["from"] = json!({"type":"member","id":format!("mem_{:026}",3)});
+                let f = Fixture::new(vec![system, member]).await;
+                f.observe().await;
+                let list = f.list(&f.remote.owner).await;
+                assert_eq!(list.len(), 2);
+                for role in ["The workspace", "A workspace member"] {
+                    assert!(list.iter().any(|v| v.actor.name == role));
+                }
+                f.state.db.drop().await.unwrap();
             }),
         )
         .await;

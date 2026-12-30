@@ -54,6 +54,7 @@ export interface ChatMessage {
   readonly capacityWaitStartedAt?: string | null;
   readonly capacityWaitDeadline?: string | null;
   readonly channelDelivery?: { readonly status: string; readonly heard_prefix_chars?: number | null; readonly heard_prefix_matches_sent: boolean } | null;
+  readonly workspaceAsk?: import("@/schemas/assistant-nyxagent").WorkspaceAskNotice;
   readonly channelBotNotices?: readonly (import("@/schemas/assistant-nyxagent").ChannelBotNotice | null)[];
   readonly connectLinks?: readonly import("@/schemas/assistant-nyxagent").HostedConnect[];
   readonly turnMetadata?: { readonly attempts?: number | null; readonly capacityWaitMs?: number | null } | null;

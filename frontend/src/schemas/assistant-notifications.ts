@@ -39,6 +39,8 @@ export const notificationSourceSchema = z.object({
   id: z.string(),
   label: z.string().default(""),
   ask_id: z.string().optional(),
+  sender_fallback: z.boolean().optional(),
+  title_fallback: z.boolean().optional(),
   work_item_id: z.string().optional(),
   /** Set for threads and channel chats (which are conversations too). */
   conversation_id: optionalId,

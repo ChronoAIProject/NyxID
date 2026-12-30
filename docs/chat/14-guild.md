@@ -1762,8 +1762,13 @@ connected workspaces, effective members and recipient-filtered pages of
 both item and workspace asks. A pass has 25 seconds for up to eight
 connections, eight members per workspace and 24 asks per member per
 scope. An empty connection or member page allows one more page.
-A pass also rechecks up to 64 existing rows, groups up to 64 due rows
-and recovers up to 64 pending posts. The service account supplies only
+The worker saves the next offset or page before starting the first pair
+so even a stalled pair yields to later entries. It advances after each
+subsequent pair completes. A later pair cut short by the deadline starts
+first on the next visit.
+New rows on each ask page commit together with its cursor. A pass also
+rechecks up to 64 existing rows, groups up to 64 due rows and recovers up
+to 64 pending posts with a shared budget of 64 question checks for recovery. The service account supplies only
 directory facts. Match the active member's subject to a live personal account and
 verify the member again with the [delegated reader](../OIDC.md). Require
 the person's engine, notifications, Guild and Workspaces flags.
@@ -1781,9 +1786,19 @@ verified private chat on an active personal bot of the person's own
 coordinator requires posting permission and listening mode off. Otherwise
 use that coordinator’s private home, or the person's NyxBot home when
 the coordinator is not theirs. Never post to an organization or group.
-The home event and delivery reservation commit together. A restart
-reuses the bound destination and channel planner receipts. An uncertain
-part never sends again. No notice starts a turn.
+A temporary failure checking one question postpones that question while
+the others proceed. The home event and delivery reservation commit together. The private
+transcript retains readable text and [structured request fields](../API.md)
+for web and mobile. When a label is unavailable the sender is **The workspace**,
+**A workspace agent** or **A workspace member**, and the title starts with
+**Workspace** if the workspace name is unavailable.
+New reservations and recovery run concurrently. A restart rechecks each
+reserved question and uses the first still eligible question and the current
+count. It reuses the bound destination, occurrence and channel planner
+receipts. Before each attempt the worker schedules recovery after 30 seconds,
+doubling the delay to a maximum of 16 minutes. A confirmed rate limit or
+deferred send respects any longer provider delay. A sent or uncertain part
+never sends again. No notice starts a turn.
 
 An open ask of an unfamiliar kind addressed to a local agent passes on
 at its current revision with `other`. It consumes no model turn, slot or usage.

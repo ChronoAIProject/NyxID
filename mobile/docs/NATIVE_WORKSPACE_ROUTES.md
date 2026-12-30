@@ -92,8 +92,12 @@ link first (`/assistant?c=<thread|crew>`, `?card=` focuses a decision,
 organization bot's public transcript lives, `/assistant/automations` the
 list) and falls back to its own references. Personal workspace asks open
 the web answer page on the configured frontend with only the workspace,
-optional item and ask IDs. The account-bound push queue uses the same link.
-The chat reminder switch beside push preferences is independent of push.
+optional item and ask IDs. If the feed link is missing or untrusted,
+the app validates those IDs from the row and rebuilds the link on the active
+frontend. The account-bound push queue uses the same link. In private chat,
+a workspace request has a dedicated row with localized labels and an
+**Open request** link built from its structured IDs.
+The chat reminder switch follows the push group and is independent of push.
 Links on untrusted origins open nothing. The same parser serves `?g=<crew>`, `?agent=` chats and
 `?panel=notifications` above them. All push taps use the single account-bound
 queue in `useNotificationNavigation`, including cold starts and the foreground

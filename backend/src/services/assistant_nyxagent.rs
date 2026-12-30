@@ -5560,6 +5560,7 @@ async fn begin_owner_turn_with_handoff(
                     .group_task_source
                     .as_ref()
                     .map(|s| s.message_id.clone()),
+                workspace_ask: None,
                 workspace_labels: returning
                     .map(|a| a.notice.labels.clone())
                     .unwrap_or_default(),
@@ -6991,6 +6992,7 @@ pub(crate) async fn finish_turn_inner(
                             error.metadata = Some(Box::new(crate::models::assistant_message::TurnMetadata {
                                 group_source_id: None,
                                 desktop_handoff_turn_id: None,
+                                workspace_ask: None,
                                 workspace_labels: vec![],
                                 connect_links: Vec::new(),
                                 channel_credit_notice: saved.turn_metadata.as_ref().and_then(|m| m.channel_credit_notice.clone()),

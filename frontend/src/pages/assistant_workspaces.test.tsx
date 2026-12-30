@@ -2510,6 +2510,14 @@ it.each([
   await waitFor(() => expect(actions).toEqual([action]));
 });
 
+it("identifies a missing linked question on a loaded workspace", async () => {
+  location.ask = "ask_00000000000000000000000000";
+  failing.questions = 404;
+  show();
+  expect(await screen.findByText("This question could not be found.")).toBeVisible();
+  expect(screen.queryByText("This workspace or work item could not be found.")).toBeNull();
+});
+
 it.each(["mine", "other", "answered", "workspace"])("opens the linked answer field only for an open question to me (%s)", async mode => {
   const user = userEvent.setup();
   if (mode !== "workspace") location.item = item;

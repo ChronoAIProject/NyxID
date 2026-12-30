@@ -4361,7 +4361,7 @@ async fn workspace_notice_rechecks_owner_post_permission_and_never_replays_uncer
         .mount(&server)
         .await;
     let occurrence = Uuid::new_v4().to_string();
-    for _ in 0..2 {
+    for text in ["Workspace question", "Workspace question", "Smaller group"] {
         assert!(
             posts
                 .send(
@@ -4370,7 +4370,7 @@ async fn workspace_notice_rechecks_owner_post_permission_and_never_replays_uncer
                         user: OWNER,
                         agent: &agent.id,
                         destination: &destination,
-                        text: "Workspace question",
+                        text,
                         occurrence: &occurrence
                     }
                 )
@@ -4390,5 +4390,59 @@ async fn workspace_notice_rechecks_owner_post_permission_and_never_replays_uncer
             .unwrap(),
         1
     );
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn notice_review_only_a_fully_deferred_workspace_plan_can_change_after_closure() {
+    use crate::services::guild::notices::{Post, Transport};
+    let (f, server) = image_fixture("telegram", "direct").await;
+    let posts = chats::WorkspacePosts;
+    let agent = crate::services::assistant_team_service::ensure_nyxbot(&f.state.db, OWNER)
+        .await
+        .unwrap();
+    let destination = posts
+        .destination(&f.state, OWNER, &agent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let occurrence = Uuid::new_v4().to_string();
+    let send = |text| {
+        posts.send(
+            &f.state,
+            Post {
+                user: OWNER,
+                agent: &agent.id,
+                destination: &destination,
+                text,
+                occurrence: &occurrence,
+            },
+        )
+    };
+    Mock::given(path("/bottoken/sendMessage"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .set_body_json(json!({"ok":false,"error_code":429,"parameters":{"retry_after":1}})),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/bottoken/sendMessage"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"ok":true,"result":{"message_id":43}})),
+        )
+        .mount(&server)
+        .await;
+    assert!(
+        send("Two questions")
+            .await
+            .unwrap_err()
+            .retry_after_seconds()
+            .is_some()
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    send("One question").await.unwrap();
+    assert!(send("Changed again").await.is_err());
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
     f.state.db.drop().await.unwrap();
 }

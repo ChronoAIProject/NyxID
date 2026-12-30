@@ -318,6 +318,69 @@ pub async fn assistant_plan(
     Err(AppError::Conflict("Multipart delivery plan changed".into()))
 }
 
+/// Only private workspace reminders may lose group members while deferred.
+/// Retire a completely unsent plan before admitting its sole successor.
+/// An old replica sees a terminal refusal. No receipt or hash is rewritten.
+pub(crate) async fn workspace_plan(
+    db: &Database,
+    key: &str,
+    owner: &str,
+    source: &str,
+    platform: &str,
+    build: impl Fn(
+        Option<u32>,
+        Option<&crate::models::channel_text_delivery::TextDeliveryNotice>,
+    ) -> AppResult<(Vec<super::channel_platform::OutboundReply>, String)>,
+) -> AppResult<(
+    ChannelTextDelivery,
+    Vec<super::channel_platform::OutboundReply>,
+)> {
+    let mut key = key.to_owned();
+    // A group has at most 64 questions. Never follow an unbounded chain.
+    for _ in 0..64 {
+        let result = assistant_plan(db, &key, owner, source, platform, None, &build).await;
+        match &result {
+            Ok((row, _))
+                if row
+                    .parts
+                    .first()
+                    .is_some_and(|p| p.state == TextPartState::Refused) => {}
+            Err(AppError::Conflict(_)) => {}
+            _ => return result,
+        }
+        let plans = db.collection::<bson::Document>(COLLECTION_NAME);
+        let mut filter = doc! {"logical_key":&key,"user_id":owner,"source_id":source,
+        "meta_grant":null,"channel_bot_id":null};
+        // The first part is the only one that can be attempted before a
+        // confirmed prefix. Retiring it fences every pending suffix claim.
+        let Some(row) = plans.find_one(filter.clone()).await? else {
+            return Err(unconfirmed());
+        };
+        if let Ok(next) = row.get_str("workspace_successor") {
+            key = next.to_owned();
+            continue;
+        }
+        let next = uuid::Uuid::new_v4().to_string();
+        filter.extend(doc! {"_id":row.get_str("_id").map_err(|_|unconfirmed())?,
+            "workspace_successor":null,"parts.0.state":"pending",
+            "parts":{"$not":{"$elemMatch":{"$or":[{"state":{"$ne":"pending"}},{"preparation":{"$ne":null}}]}}},
+            "$or":[{"retry_at":null},{"retry_at":{"$lte":bson::DateTime::now()}}]});
+        if plans
+            .update_one(
+                filter,
+                doc! {"$set":{"parts.0.state":"refused","workspace_successor":&next}},
+            )
+            .await?
+            .matched_count
+            != 1
+        {
+            return result;
+        }
+        key = next;
+    }
+    Err(unconfirmed())
+}
+
 pub fn recoverable(row: &ChannelTextDelivery) -> bool {
     row.parts
         .iter()

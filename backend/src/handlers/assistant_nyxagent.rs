@@ -658,7 +658,24 @@ pub struct MachineHandoffResponse {
 }
 
 #[derive(Serialize)]
+struct WorkspaceAskResponse {
+    workspace: String,
+    item: Option<String>,
+    ask: String,
+    count: u32,
+    kind: String,
+    sender: String,
+    title: String,
+    question: String,
+    shortened: bool,
+    sender_fallback: bool,
+    title_fallback: bool,
+}
+
+#[derive(Serialize)]
 pub struct TurnMetadataResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_ask: Option<Box<WorkspaceAskResponse>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     connect_links: Vec<HostedConnectResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -914,6 +931,21 @@ impl From<AssistantMessage> for MessageResponse {
             upstream_error_code: row.upstream_error_code,
             error_detail: row.error_detail.map(ErrorDetailResponse::from),
             turn_metadata: row.turn_metadata.map(|data| TurnMetadataResponse {
+                workspace_ask: data.workspace_ask.map(|ask| {
+                    Box::new(WorkspaceAskResponse {
+                        workspace: ask.workspace,
+                        item: ask.item,
+                        ask: ask.ask,
+                        count: ask.count,
+                        kind: ask.kind,
+                        sender: ask.sender,
+                        title: ask.title,
+                        question: ask.question,
+                        shortened: ask.shortened,
+                        sender_fallback: ask.sender_fallback,
+                        title_fallback: ask.title_fallback,
+                    })
+                }),
                 connect_links: data
                     .connect_links
                     .into_iter()

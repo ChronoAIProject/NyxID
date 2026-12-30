@@ -289,3 +289,32 @@ test("completed automation results localize the action and omit only empty-resul
     assert.equal(notificationPreview({ ...item, kind: "chat_update", preview: "Completed." }), "Completed.");
   }
 });
+
+test("workspace requests fall back to validated references on the active frontend", () => {
+  const id = "0".repeat(26);
+  const source = { type: "workspace_ask", id: `wsp_${id}`, ask_id: `ask_${id}` };
+  const origins = ["https://nyx.example", "https://other.example"];
+  for (const url of ["", "https://outside.test/assistant/workspaces"]) {
+    for (const work_item_id of [undefined, `wrk_${id}`]) {
+      const target = notificationTarget(row({ url, source: { ...source, work_item_id } }), origins);
+      assert.deepEqual(target, {
+        kind: "workspaceAsk",
+        url: `https://nyx.example/assistant/workspaces?workspace=${source.id}${work_item_id ? "&item=" + work_item_id : ""}&ask=${source.ask_id}`,
+      });
+    }
+  }
+  assert.equal(notificationTarget(row({ source: { ...source, ask_id: "bad" } }), origins).kind, "none");
+});
+
+test("workspace request sender and title fallbacks use the current language", () => {
+  const item = row({ kind: "needs_decision", actor: { type: "system", name: "A workspace member" },
+    source: { type: "workspace_ask", id: "w", label: "Workspace · Test", sender_fallback: true, title_fallback: true } });
+  try {
+    setAppTranslationLanguage("zh-CN");
+    const sentence = notificationSentence(item);
+    assert.equal(sentence.actor, "一位工作区成员");
+    assert.equal(sentence.target, "工作区 · Test");
+  } finally {
+    setAppTranslationLanguage("en");
+  }
+});

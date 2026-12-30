@@ -122,54 +122,58 @@ export function NyxBotPushSwitches({
   const switchTrack = { false: colors.borderSoft, true: colors.success };
   const disabled = !preferences || saving;
   return (
-    <SettingsGroup
-      title={translateApp("NyxBot notifications")}
-      footer={pushReady ? translateApp(NYXBOT_PUSH_FOOTER_READY)
-          : translateApp(NYXBOT_PUSH_FOOTER_NO_DEVICE)
-      }
-    >
-      {NYXBOT_PUSH_ROWS.map((row) => (
-        <SettingsRow
-          key={row.kind}
-          icon={row.Icon}
-          label={row.label}
-          detail={row.detail}
-          accessory={
-            <Switch
-              accessibilityLabel={row.label}
-              value={preferences?.[row.kind] ?? false}
-              onValueChange={(value) => {
-                // Never save from an unknown baseline or over a save in flight.
-                if (disabled) return;
-                onSave({
-                  ...(preferences ?? DEFAULT_NOTIFICATION_PUSH),
-                  [row.kind]: value,
-                });
-              }}
-              disabled={disabled}
-              trackColor={switchTrack}
-            />
-          }
-        />
-      ))}
+    <>
+      <SettingsGroup
+        title={translateApp("NyxBot notifications")}
+        footer={pushReady ? translateApp(NYXBOT_PUSH_FOOTER_READY)
+            : translateApp(NYXBOT_PUSH_FOOTER_NO_DEVICE)
+        }
+      >
+        {NYXBOT_PUSH_ROWS.map((row) => (
+          <SettingsRow
+            key={row.kind}
+            icon={row.Icon}
+            label={row.label}
+            detail={row.detail}
+            accessory={
+              <Switch
+                accessibilityLabel={row.label}
+                value={preferences?.[row.kind] ?? false}
+                onValueChange={(value) => {
+                  // Never save from an unknown baseline or over a save in flight.
+                  if (disabled) return;
+                  onSave({
+                    ...(preferences ?? DEFAULT_NOTIFICATION_PUSH),
+                    [row.kind]: value,
+                  });
+                }}
+                disabled={disabled}
+                trackColor={switchTrack}
+              />
+            }
+          />
+        ))}
+      </SettingsGroup>
       {workspaceNotices && preferences?.workspace_ask_chat !== undefined && (
-        <SettingsRow
-          icon={MessageSquare}
-          label={translateApp("Workspace requests in chat")}
-          detail={translateApp("Send a private reminder after one minute, at most once every ten minutes per workspace")}
-          accessory={
-            <Switch
-              accessibilityLabel={translateApp("Workspace requests in chat")}
-              value={preferences.workspace_ask_chat}
-              onValueChange={(value) => {
-                if (!disabled) onSave({ workspace_ask_chat: value });
-              }}
-              disabled={disabled}
-              trackColor={switchTrack}
-            />
-          }
-        />
+        <SettingsGroup>
+          <SettingsRow
+            icon={MessageSquare}
+            label={translateApp("Workspace requests in chat")}
+            detail={translateApp("Send a private reminder after one minute, at most once every ten minutes per workspace")}
+            accessory={
+              <Switch
+                accessibilityLabel={translateApp("Workspace requests in chat")}
+                value={preferences.workspace_ask_chat}
+                onValueChange={(value) => {
+                  if (!disabled) onSave({ workspace_ask_chat: value });
+                }}
+                disabled={disabled}
+                trackColor={switchTrack}
+              />
+            }
+          />
+        </SettingsGroup>
       )}
-    </SettingsGroup>
+    </>
   );
 }

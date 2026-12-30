@@ -41,8 +41,11 @@ tool receives no delegated workspace content. Seeing a request leaves it
 pending. A closed or inaccessible ask disappears from the feed.
 
 The assistant notice queue (`assistant_service_execution`) holds these
-rows separately from older readers. Each uses the same deterministic
-identity, push, read and retention rules, with no saved title or preview.
+rows separately from older readers. A newer revision replaces the previous
+receipt for that recipient and ask as one unread row. Its deterministic ID
+includes the revision, so an older visibility check or read cannot close it.
+Reading or closing a revision prevents rediscovery of that same revision.
+The queue stores no title or preview.
 Open asks have no card deadline. The worker renews their retention while
 they remain open. List, summary, push and chat recheck the current
 recipient and source. The activity window does not limit ask counts.
@@ -194,7 +197,10 @@ With `workspace-asks-v1`, a live workspace request has `source.type`
 of `workspace_ask`, the workspace in `source.id`, `source.ask_id` and
 optional `source.work_item_id`. Its reason is `workspace_question`,
 `workspace_review`, `workspace_routing`, `workspace_decision` or
-`workspace_detail` for a decision with free text.
+`workspace_detail` for a decision with free text. Optional
+`source.sender_fallback` and `source.title_fallback` identify generic
+workspace labels for localization. The accessible row name includes
+the question or localized request preview.
 
 Each item also includes a live `actor` identity (`agent`, `automation`, `person`,
 or `system`), the channel `platform` when present, and up to three live agent
@@ -428,15 +434,19 @@ A dedicated notification task runs every 15 seconds, including decision-expiry
 resolution. It does not run inline with the shared assistant sweep, so provider
 latency cannot delay watches, connect-link resumes, or execution recovery. A
 45-second database lease admits one worker across replicas before it reads the
-oldest 64 due rows. Acquisition recreates the singleton if it is missing, even
+oldest due rows within each of the local and workspace queues. Each queue
+gets up to half of the 64 places plus unused places from the other. Acquisition recreates the singleton if it is missing, even
 when startup initialization was skipped or a restore omitted it. Row claims
 retain their separate attempt-token fences. At the fixed 15-second cadence, the
 64-row batch caps selection at about four opted-in pushes per second across the
 platform; four concurrent calls and the 20-second budget can lower throughput
 when providers are slow. Preference-off traffic never consumes that capacity.
 
-A sweep checks flags and preferences, then prepares previews in one batch per
-person before claiming any sends. It polls at most four delivery futures at once,
+A sweep checks flags and preferences, then prepares local and workspace
+previews separately per person. Local batches enter first. Up to four batches
+prepare concurrently and ready rows proceed immediately. Workspace preparation
+times out after ten seconds and missing previews follow the bounded retry
+window. The worker polls at most four delivery futures at once,
 including multiple sources for one person. The transport budget is 20 seconds
 for the whole sweep, with each provider call bounded to ten seconds and the
 remaining sweep time. Rows not started by the deadline stay pending; claims

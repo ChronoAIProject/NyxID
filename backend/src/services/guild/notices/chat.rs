@@ -37,7 +37,9 @@ pub(crate) struct Post<'a> {
 }
 
 #[derive(Deserialize)]
-struct Pending {
+pub(super) struct Pending {
+    #[serde(default)]
+    attempts: u32,
     user_id: String,
     workspace: String,
     agent: String,
@@ -144,10 +146,23 @@ impl Preview {
             Traditional if count > 1 => format!("有 {count} 個請求等你處理\n"),
             _ => String::new(),
         };
+        let sender = match (self.sender_fallback, self.sender.as_str(), language) {
+            (true, owners::MEMBER_SPEAKER, _) => owners::member_role(language),
+            (true, "A workspace agent", Simplified) => "一位工作区智能体",
+            (true, "A workspace agent", Traditional) => "一位工作區代理程式",
+            (true, _, Simplified) => "工作区",
+            (true, _, Traditional) => "工作區",
+            _ => &self.sender,
+        };
+        let title = match (self.title_fallback, language) {
+            (true, Simplified) => self.title.replacen("Workspace", "工作区", 1),
+            (true, Traditional) => self.title.replacen("Workspace", "工作區", 1),
+            _ => self.title.clone(),
+        };
         format!(
             "{heading}{} · {}\n{}\n{}",
-            plain(&self.sender),
-            plain(&self.title),
+            plain(sender),
+            plain(&title),
             plain(&self.localized(language)),
             self.url
         )
@@ -160,12 +175,74 @@ fn due() -> Document {
     q
 }
 
+// Revalidate each question independently. A failed lookup can postpone
+// that row, but cannot suppress a healthy sibling or inflate the count.
+async fn eligible(
+    audience: &Audience<'_>,
+    rows: &[Row],
+    recovering: bool,
+) -> AppResult<Option<(Preview, Vec<String>)>> {
+    let db = &audience.state.db;
+    let mut ids = Vec::new();
+    let mut primary = None;
+    let mut deferred = Vec::new();
+    for row in rows {
+        let source = row.source.workspace_ask.as_ref().ok_or_else(unavailable)?;
+        if source.member != audience.member.as_str()
+            || audience
+                .state
+                .guild
+                .as_ref()
+                .is_none_or(|cfg| cfg.runtime_id != source.runtime)
+        {
+            continue;
+        }
+        match audience.preview(source).await {
+            Ok(None) => close(db, doc! {"_id":&row.id}).await?,
+            Err(_) => deferred.push(&row.id),
+            Ok(Some(view)) => match linked(db, row, &view).await {
+                Ok(true) => {
+                    db.collection::<Document>(COLLECTION)
+                        .update_one(doc! {"_id":&row.id}, doc! {"$unset":{"chat_due":1}})
+                        .await?;
+                }
+                Ok(false) => {
+                    ids.push(row.id.clone());
+                    primary.get_or_insert(view);
+                }
+                Err(_) => deferred.push(&row.id),
+            },
+        }
+    }
+    if !deferred.is_empty() {
+        if !recovering {
+            postpone(db, deferred).await?;
+        }
+        if primary.is_none() {
+            return Err(unavailable());
+        }
+    }
+    Ok(primary.map(|view| (view, ids)))
+}
+
+async fn postpone(db: &Database, ids: Vec<&String>) -> AppResult<()> {
+    let mut filter = due();
+    filter.insert("_id", doc! {"$in":ids});
+    db.collection::<Document>(COLLECTION)
+        .update_many(
+            filter,
+            doc! {"$set":{"chat_due":DateTime::from_chrono(Utc::now()+TimeDelta::seconds(30))}},
+        )
+        .await?;
+    Ok(())
+}
+
 pub(super) async fn reserve(
     state: &AppState,
     dir: &Directory,
     posts: &dyn Transport,
     rows: &[Row],
-) -> AppResult<()> {
+) -> AppResult<Option<(Pending, String)>> {
     let db = &state.db;
     let first = &rows[0];
     let user = &first.user_id;
@@ -179,33 +256,41 @@ pub(super) async fn reserve(
         queue
             .update_many(filter, doc! {"$unset":{"chat_due":1}})
             .await?;
-        return Ok(());
+        return Ok(None);
     }
     if let Some(held) = queue
-        .find_one(doc! {"_id":&gate,"next_at":{"$gt":DateTime::now()}})
+        .find_one(doc! {"_id":&gate,"$or":[{"next_at":{"$gt":DateTime::now()}},{"pending_at":{"$exists":true}}]})
         .await?
     {
+        // A pending recovery still owns this gate after ten minutes.
+        // Rotate new arrivals without repeating the workspace lookups.
+        let next = *held.get_datetime("next_at").map_err(|_|unavailable())?;
+        let when = if let Ok(at) = held.get_datetime("pending_at") {
+            next.max(*at).max(DateTime::from_chrono(Utc::now() + TimeDelta::seconds(30)))
+        } else {
+            next
+        };
         queue
             .update_many(
                 filter,
-                doc! {"$set":{"chat_due":held.get_datetime("next_at").map_err(|_|unavailable())?}},
+                doc! {"$set":{"chat_due":when}},
             )
             .await?;
-        return Ok(());
+        return Ok(None);
     }
     // If the rest of the first minute's burst is still young, wait for
     // its last member. Never include a question that might close in 60s.
     let mut young = open_filter();
     young.extend(doc! {
         "user_id":user,"source.id":workspace,"chat_due":{"$gt":DateTime::now()},
-        "created_at":{"$lt":DateTime::from_chrono(first.created_at+TimeDelta::minutes(1))}
+        "created_at":{"$gt":DateTime::from_chrono(Utc::now()-TimeDelta::minutes(1)),"$lt":DateTime::from_chrono(first.created_at+TimeDelta::minutes(1))}
     });
     if let Some(last) = queue.find_one(young).sort(doc! {"chat_due":-1}).await? {
         let when = last.get_datetime("chat_due").map_err(|_| unavailable())?;
         queue
             .update_many(filter, doc! {"$set":{"chat_due":when}})
             .await?;
-        return Ok(());
+        return Ok(None);
     }
     let source = first
         .source
@@ -213,28 +298,12 @@ pub(super) async fn reserve(
         .as_ref()
         .ok_or_else(unavailable)?;
     let Some(audience) = Audience::open(state, dir, user, workspace, source).await? else {
-        return close(db, doc! {"_id":{"$in":candidates}}).await;
+        close(db, doc! {"_id":{"$in":candidates}}).await?;
+        return Ok(None);
     };
-    let mut ids = Vec::new();
-    let mut primary = None;
-    for row in rows {
-        let Some(view) = audience
-            .preview(row.source.workspace_ask.as_ref().ok_or_else(unavailable)?)
-            .await?
-        else {
-            close(db, doc! {"_id":&row.id}).await?;
-            continue;
-        };
-        if linked(db, row, &view).await? {
-            queue
-                .update_one(doc! {"_id":&row.id}, doc! {"$unset":{"chat_due":1}})
-                .await?;
-            continue;
-        }
-        ids.push(row.id.clone());
-        primary.get_or_insert(view);
-    }
-    let Some(view) = primary else { return Ok(()) };
+    let Some((view, ids)) = eligible(&audience, rows, false).await? else {
+        return Ok(None);
+    };
     let (agent, destination) = if let Some(id) = audience.coordinator().await? {
         (
             team::agent(db, user, &id).await?,
@@ -259,6 +328,24 @@ pub(super) async fn reserve(
         .or(home.workspace_notice_language)
         .unwrap_or_default();
     let text = view.message(ids.len(), language);
+    let source = rows
+        .iter()
+        .find(|row| row.id == ids[0])
+        .and_then(|row| row.source.workspace_ask.as_ref())
+        .ok_or_else(unavailable)?;
+    let notice = assistant_message::WorkspaceAskNotice {
+        workspace: workspace.clone(),
+        item: source.item.clone(),
+        ask: source.ask.clone(),
+        count: ids.len() as u32,
+        kind: view.kind.into(),
+        sender: view.sender,
+        title: view.title,
+        question: view.question,
+        shortened: view.shortened,
+        sender_fallback: view.sender_fallback,
+        title_fallback: view.title_fallback,
+    };
     let occurrence = Uuid::new_v4().to_string();
     let now = Utc::now();
     let mut claim = doc! {"_id":&gate,"kind":GATE,"user_id":user,"workspace":workspace,
@@ -283,12 +370,18 @@ pub(super) async fn reserve(
         agent_filter,
         text,
         occurrence,
-        count: ids.len() as u64,
+        notice,
     };
-    transaction_service::run_db_only(db, &(db, reservation), |tx, (db, notice)| {
-        Box::pin(notice.commit(db, tx))
-    })
-    .await
+    let committed =
+        transaction_service::run_db_only(db, &(db, &reservation), |tx, (db, notice)| {
+            Box::pin(notice.commit(db, tx))
+        })
+        .await?;
+    if committed && reservation.claim.contains_key("destination") {
+        let pending = bson::from_document(reservation.claim).map_err(|_| unavailable())?;
+        return Ok(Some((pending, reservation.text)));
+    }
+    Ok(None)
 }
 
 struct Reservation<'a> {
@@ -299,11 +392,11 @@ struct Reservation<'a> {
     agent_filter: Document,
     text: String,
     occurrence: String,
-    count: u64,
+    notice: assistant_message::WorkspaceAskNotice,
 }
 
 impl Reservation<'_> {
-    async fn commit(&self, db: &Database, tx: &mut mongodb::ClientSession) -> AppResult<()> {
+    async fn commit(&self, db: &Database, tx: &mut mongodb::ClientSession) -> AppResult<bool> {
         let user = self.user;
         erasure_admission::fence_in_session(db, user, tx).await?;
         let disabled = db
@@ -312,7 +405,7 @@ impl Reservation<'_> {
             .session(&mut *tx)
             .await?;
         if disabled.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         let agent = db
             .collection::<Document>(assistant_agent::COLLECTION_NAME)
@@ -331,7 +424,7 @@ impl Reservation<'_> {
             .session(&mut *tx)
             .await?;
         if held.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         queue
             .replace_one(doc! {"_id":id}, &self.claim)
@@ -342,7 +435,7 @@ impl Reservation<'_> {
             .update_many(self.selected.clone(), doc! {"$unset":{"chat_due":1}})
             .session(&mut *tx)
             .await?;
-        if consumed.matched_count != self.count {
+        if consumed.matched_count != u64::from(self.notice.count) {
             return Err(unavailable());
         }
 
@@ -365,68 +458,97 @@ impl Reservation<'_> {
                 "_id":&self.occurrence,"user_id":user,"conversation_id":home.id,
                 "turn_id":&self.occurrence,"seq":home.message_count+1,
                 "role":"event","origin":"event","status":"completed","created_at":DateTime::now(),
+                "turn_metadata":{"workspace_ask":bson::to_document(&self.notice).map_err(|_|unavailable())?},
                 "text":&self.text,"activities":[],"activity_total":0_i64,"attachments":[]
             })
             .session(tx)
             .await?;
-        Ok(())
+        Ok(true)
     }
 }
 
-async fn resume(
+async fn recover_text(state: &AppState, dir: &Directory, p: &Pending) -> AppResult<Option<String>> {
+    let mut filter = open_filter();
+    filter.extend(doc! {"user_id":&p.user_id,"source.id":&p.workspace,"_id":{"$in":&p.rows}});
+    let mut rows: Vec<Row> = state
+        .db
+        .collection(COLLECTION)
+        .find(filter)
+        .await?
+        .try_collect()
+        .await?;
+    rows.sort_by_key(|row| p.rows.iter().position(|id| *id == row.id));
+    let Some(first) = rows.first() else {
+        return Ok(None);
+    };
+    let source = first
+        .source
+        .workspace_ask
+        .as_ref()
+        .ok_or_else(unavailable)?;
+    let Some(audience) = Audience::open(state, dir, &p.user_id, &p.workspace, source).await? else {
+        return Ok(None);
+    };
+    if audience.coordinator().await?.as_ref() != Some(&p.agent) {
+        return Ok(None);
+    }
+    Ok(eligible(&audience, &rows, true)
+        .await?
+        .map(|(view, ids)| view.message(ids.len(), p.destination.language)))
+}
+
+async fn deliver(
     state: &AppState,
     dir: &Directory,
     posts: &dyn Transport,
-    p: &Pending,
+    p: Pending,
+    fresh: Option<String>,
 ) -> AppResult<()> {
     let db = &state.db;
-    let user = &p.user_id;
-    if !settings::get(db, user).await?.workspace_ask_chat {
-        return Ok(());
-    }
-    let mut filter = open_filter();
-    filter.extend(doc!{"user_id":user,"source.id":&p.workspace,"_id":p.rows.first().ok_or_else(unavailable)?});
-    let Some(row) = db.collection::<Row>(COLLECTION).find_one(filter).await? else {
-        return Ok(());
-    };
-    let source = row.source.workspace_ask.as_ref().ok_or_else(unavailable)?;
-    let Some(audience) = Audience::open(state, dir, user, &p.workspace, source).await? else {
-        return Ok(());
-    };
-    if audience.coordinator().await?.as_ref() != Some(&p.agent) {
-        return Ok(());
-    }
-    let Some(view) = audience.preview(source).await? else {
-        return Ok(());
-    };
-    let text = view.message(p.rows.len(), p.destination.language);
-    let saved = db
-        .collection::<Document>(assistant_message::COLLECTION_NAME)
-        .find_one(doc! {"_id":&p.occurrence,"user_id":user,"conversation_id":&p.home})
-        .projection(doc! {"text":1})
-        .await?;
-    if saved.as_ref().and_then(|d| d.get_str("text").ok()) != Some(text.as_str()) {
-        return Ok(());
-    }
-    // A late recovery must also leave ten minutes before the next post.
-    if db
-        .collection::<Document>(COLLECTION)
+    let queue = db.collection::<Document>(COLLECTION);
+    let mut gate = doc! {"_id":key(&format!("chat:{}:{}",p.user_id,p.workspace)),
+    "occurrence":&p.occurrence,"pending_at":p.pending_at};
+    // Rotate before slow I/O, even if the whole sweep is cancelled.
+    let delay = TimeDelta::seconds(30 << p.attempts.min(5));
+    let retry = DateTime::from_chrono(Utc::now() + delay);
+    if queue
         .update_one(
-            doc! {"_id":key(&format!("chat:{user}:{}",p.workspace)),
-            "occurrence":&p.occurrence,"pending_at":p.pending_at},
-            doc! {"$max":{"next_at":DateTime::from_chrono(Utc::now()+TimeDelta::minutes(10))}},
+            gate.clone(),
+            doc! {"$set":{"pending_at":retry},"$inc":{"attempts":1}},
         )
         .await?
         .matched_count
-        == 1
+        == 0
     {
-        // A lost result cannot select a second chat or repeat an uncertain
-        // part. A crash here can only resume this exact planner occurrence.
-        let _ = posts
+        return Ok(());
+    }
+    gate.insert("pending_at", retry);
+    let saved = db.collection::<Document>(assistant_message::COLLECTION_NAME)
+        .find_one(doc! {"_id":&p.occurrence,"user_id":&p.user_id,"conversation_id":&p.home,"role":"event"})
+        .projection(doc! {"_id":1}).await?;
+    let text = if saved.is_none() || !settings::get(db, &p.user_id).await?.workspace_ask_chat {
+        None
+    } else if fresh.is_some() {
+        // The just-committed reservation already checked every source.
+        fresh
+    } else {
+        Box::pin(recover_text(state, dir, &p)).await?
+    };
+    if let Some(text) = text
+        && queue
+            .update_one(
+                gate.clone(),
+                doc! {"$max":{"next_at":DateTime::from_chrono(Utc::now()+TimeDelta::minutes(10))}},
+            )
+            .await?
+            .matched_count
+            == 1
+    {
+        let result = posts
             .send(
                 state,
                 Post {
-                    user,
+                    user: &p.user_id,
                     agent: &p.agent,
                     destination: &p.destination,
                     text: &text,
@@ -434,7 +556,22 @@ async fn resume(
                 },
             )
             .await;
+        // Only a definite refusal can retry. The same occurrence keeps
+        // per-part planner receipts authoritative even after a crash.
+        if let Err(error) = result
+            && let Some(seconds) = error.retry_after_seconds()
+        {
+            let after =
+                DateTime::from_chrono(Utc::now() + delay.max(TimeDelta::seconds(seconds as i64)));
+            queue
+                .update_one(gate, doc! {"$max":{"pending_at":after}})
+                .await?;
+            return Ok(());
+        }
     }
+    queue.update_one(gate,
+        doc! {"$unset":{"pending_at":1,"attempts":1,"destination":1,"rows":1,"home":1,"agent":1,"occurrence":1}}
+    ).await?;
     Ok(())
 }
 
@@ -443,11 +580,39 @@ pub(super) async fn sweep(
     dir: &Directory,
     posts: &dyn Transport,
 ) -> AppResult<()> {
+    // Snapshot before creating new reservations. Never recover a post
+    // twice in the same pass. Each check spends one of the 64 ask slots.
+    let mut pending = state
+        .db
+        .collection::<Pending>(COLLECTION)
+        .find(doc! {"kind":GATE,"pending_at":{"$lte":DateTime::now()}})
+        .sort(doc! {"pending_at":1})
+        .limit(BATCH)
+        .await?;
+    let mut budget = BATCH as usize;
+    let mut jobs = Vec::new();
+    while let Some(p) = pending.try_next().await? {
+        if p.rows.len() > budget {
+            break;
+        }
+        budget -= p.rows.len();
+        jobs.push(Box::pin(deliver(state, dir, posts, p, None)));
+    }
+    let recover = async {
+        let mut result = Ok(());
+        let mut work = stream::iter(jobs).buffer_unordered(2);
+        while let Some(done) = work.next().await {
+            result = result.and(done);
+        }
+        result
+    };
+    let (old, new) = tokio::join!(recover, Box::pin(reserve_due(state, dir, posts)));
+    old.and(new)
+}
+
+async fn reserve_due(state: &AppState, dir: &Directory, posts: &dyn Transport) -> AppResult<()> {
     let db = &state.db;
-    // Recover a previously reserved post before another burst can replace
-    // its gate, including when the outage lasted longer than ten minutes.
-    let started = DateTime::now();
-    let mut result = deliver(state, dir, posts, doc! {"$lt":started}).await;
+    let mut result = Ok(());
     let rows: Vec<Row> = db
         .collection(COLLECTION)
         .find(due())
@@ -471,59 +636,16 @@ pub(super) async fn sweep(
         }
     }
     for rows in groups.into_values() {
-        if let Err(error) = Box::pin(reserve(state, dir, posts, &rows)).await {
-            // A broken workspace must not occupy the oldest batch forever.
-            let mut filter = due();
-            filter.insert(
-                "_id",
-                doc! {"$in":rows.iter().map(|r|&r.id).collect::<Vec<_>>()},
-            );
-            db.collection::<Document>(COLLECTION)
-                .update_many(
-                    filter,
-                    doc! {
-                        "$set":{"chat_due":DateTime::from_chrono(Utc::now()+TimeDelta::seconds(30))}
-                    },
-                )
-                .await?;
-            result = Err(error);
-        }
-    }
-    // The second pass handles only newly reserved posts.
-    result.and(
-        deliver(
-            state,
-            dir,
-            posts,
-            doc! {"$gte":started,"$lte":DateTime::now()},
-        )
-        .await,
-    )
-}
-
-async fn deliver(
-    state: &AppState,
-    dir: &Directory,
-    posts: &dyn Transport,
-    window: Document,
-) -> AppResult<()> {
-    let db = &state.db;
-    let mut result = Ok(());
-    let mut pending = db
-        .collection::<Pending>(COLLECTION)
-        .find(doc! {"kind":GATE,"pending_at":window})
-        .sort(doc! {"pending_at":1})
-        .limit(BATCH)
-        .await?;
-    while let Some(p) = pending.try_next().await? {
-        match Box::pin(resume(state, dir, posts, &p)).await {
-            Ok(()) => {
-                db.collection::<Document>(COLLECTION).update_one(
-                    doc!{"_id":key(&format!("chat:{}:{}",p.user_id,p.workspace)),"occurrence":&p.occurrence},
-                    doc!{"$unset":{"pending_at":1,"destination":1,"rows":1,"home":1,"agent":1,"occurrence":1}}
-                ).await?;
+        match Box::pin(reserve(state, dir, posts, &rows)).await {
+            Ok(Some((pending, text))) => {
+                result =
+                    result.and(Box::pin(deliver(state, dir, posts, pending, Some(text))).await);
             }
-            Err(e) => result = Err(e),
+            Ok(None) => {}
+            Err(error) => {
+                postpone(db, rows.iter().map(|r| &r.id).collect()).await?;
+                result = Err(error);
+            }
         }
     }
     result

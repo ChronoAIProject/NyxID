@@ -239,6 +239,8 @@ async fn agent(dir: &Directory, ws: &WorkspaceId, id: &AgentId) -> AppResult<Opt
 // No Debug or Serialize. These fields live only during an authorized read.
 pub(crate) struct Preview {
     pub sender: String,
+    pub sender_fallback: bool,
+    pub title_fallback: bool,
     pub title: String,
     pub question: String,
     pub url: String,
@@ -370,12 +372,17 @@ impl<'a> Audience<'a> {
         if ask.id != id || ask.work_item_id.as_ref().map(|i| i.as_str()) != source.item.as_deref() {
             return Err(unavailable());
         }
-        if !addressed(&ask, &self.member)
-            || i64::try_from(ask.revision.0).ok() != Some(source.revision)
-        {
+        let revision = i64::try_from(ask.revision.0).map_err(|_| unavailable())?;
+        if revision < source.revision {
+            // A stale remote read cannot close a newer local receipt.
+            return Err(unavailable());
+        }
+        if revision > source.revision || !addressed(&ask, &self.member) {
             return Ok(None);
         }
-        let mut title = owners::plain(&self.ws.name).unwrap_or_else(|| "Guild".into());
+        let name = owners::plain(&self.ws.name);
+        let title_fallback = name.is_none();
+        let mut title = name.unwrap_or_else(|| "Workspace".into());
         let mut root = None;
         if let Some(item) = &ask.work_item_id {
             let Some(work) = read(self.reader.item(item).await)? else {
@@ -424,8 +431,13 @@ impl<'a> Audience<'a> {
                     .and_then(|m| owners::plain(&m.display_name))
             }
             _ => None,
-        }
-        .unwrap_or_else(|| "Guild".into());
+        };
+        let sender_fallback = sender.is_none();
+        let sender = sender.unwrap_or_else(|| match ask.from {
+            Actor::Agent(_) => "A workspace agent".into(),
+            Actor::Member(_) => owners::MEMBER_SPEAKER.into(),
+            _ => "The workspace".into(),
+        });
         let (kind, raw) = match &ask.body {
             AskBody::Question { text, .. } => ("question", text.as_str()),
             AskBody::Review { .. } => ("review", "Review the result"),
@@ -447,6 +459,8 @@ impl<'a> Audience<'a> {
             &id,
         );
         Ok(Some(Preview {
+            title_fallback,
+            sender_fallback,
             title,
             question,
             sender,

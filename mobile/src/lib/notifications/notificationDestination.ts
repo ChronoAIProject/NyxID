@@ -36,6 +36,18 @@ export function workspaceAskUrl(path: string, query: URLSearchParams, frontend: 
   return target.href;
 }
 
+export function workspaceAskFromRefs(
+  workspace: string, ask: string, item: string | null | undefined, frontend: string,
+): string | null {
+  const query = new URLSearchParams({ workspace, ask });
+  if (item != null) query.set("item", item);
+  try {
+    return workspaceAskUrl("/assistant/workspaces", query, frontend);
+  } catch {
+    return null;
+  }
+}
+
 /** Normalize server browser destinations before passing them to the native router. */
 export function nativeNotificationUrl(
   value: string | null | undefined,

@@ -406,6 +406,14 @@ on refusal or uncertainty. Proactive tool results include `text_delivery` counts
 for sent, uncertain, refused and unattempted parts. A fully delivered status
 requires a confirmed receipt for every text part.
 
+A [private workspace reminder](chat/14-guild.md#answering-workspace-asks)
+can lose questions while a post waits. Only when every part remains
+pending without a preparation claim and any retry delay has elapsed can
+the worker atomically refuse the first part and record a single successor
+plan for the same owner, occurrence and bound chat. The original key, hash
+and receipts stay intact. Older workers see a refused first part. A sent,
+sending or uncertain part prevents replacement.
+
 Saved manager replies (personal, public and FAQ) and scheduled chat results keep
 text parts `pending` while preparing. An additive preparation holds an exact
 attempt and a 180-second MongoDB-time lease. Immediately before the first provider

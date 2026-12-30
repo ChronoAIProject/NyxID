@@ -505,34 +505,21 @@ fn push_state(plan: &PushPlan, kind: NotificationKind) -> PushState {
     }
 }
 
-/// Record one row with exactly one row write inside the caller's
-/// transaction. Coalesced kinds upsert on the unique partial index
-/// (person, visible source, unread): a concurrent producer conflicts
-/// transiently and retries, never duplicates. Deterministic rows are an
-/// insert-if-absent upsert, so retries and recovery never duplicate.
-async fn record_in_session(
-    db: &Database,
-    session: &mut ClientSession,
-    new: NewRow<'_>,
-) -> AppResult<()> {
+fn notification_row(new: NewRow<'_>) -> AssistantNotification {
     let now = Utc::now();
     let mut expires_at = now + Duration::days(RETENTION_DAYS);
     if let Some(card_expires_at) = new.card_expires_at {
         // A pending decision never expires before its card does.
         expires_at = expires_at.max(card_expires_at);
     }
-    let push = match new.push {
-        PushPlan::Pending => creation_push_plan(db, new.user_id, new.kind).await?,
-        skipped => skipped,
-    };
     let key = source_key(&new.source);
     let coalesced = new.kind.coalesced();
-    let row = AssistantNotification {
-        id: new.id.clone().unwrap_or_else(|| Uuid::new_v4().to_string()),
+    AssistantNotification {
+        id: new.id.unwrap_or_else(|| Uuid::new_v4().to_string()),
         user_id: new.user_id.to_owned(),
         kind: new.kind,
         source: new.source,
-        source_key: key.clone(),
+        source_key: key,
         coalesced,
         unread: true,
         read_at: None,
@@ -542,15 +529,35 @@ async fn record_in_session(
         count: 1,
         outcome: new.outcome,
         reason: new.reason,
-        push: Some(push_state(&push, new.kind)),
+        push: Some(push_state(&new.push, new.kind)),
         created_at: now,
         updated_at: now,
         expires_at,
-    };
-    let mut document = bson::to_document(&row)
-        .map_err(|_| AppError::Internal("Notification serialization failed".into()))?;
+    }
+}
+
+fn notification_document(row: &AssistantNotification) -> AppResult<Document> {
+    bson::to_document(row)
+        .map_err(|_| AppError::Internal("Notification serialization failed".into()))
+}
+
+/// Record one row with exactly one row write inside the caller's
+/// transaction. Coalesced kinds upsert on the unique partial index
+/// (person, visible source, unread): a concurrent producer conflicts
+/// transiently and retries, never duplicates. Deterministic rows are an
+/// insert-if-absent upsert, so retries and recovery never duplicate.
+async fn record_in_session(
+    db: &Database,
+    session: &mut ClientSession,
+    mut new: NewRow<'_>,
+) -> AppResult<()> {
+    if matches!(new.push, PushPlan::Pending) {
+        new.push = creation_push_plan(db, new.user_id, new.kind).await?;
+    }
+    let row = notification_row(new);
+    let mut document = notification_document(&row)?;
     let collection = db.collection::<Document>(feed_collection(&row.source));
-    if !coalesced {
+    if !row.coalesced {
         collection
             .update_one(doc! {"_id": &row.id}, doc! {"$setOnInsert": document})
             .upsert(true)
@@ -582,7 +589,7 @@ async fn record_in_session(
     }
     collection
         .update_one(
-            doc! {"user_id": new.user_id, "source_key": &key, "coalesced": true, "unread": true},
+            doc! {"user_id": &row.user_id, "source_key": &row.source_key, "coalesced": true, "unread": true},
             doc! {"$setOnInsert": on_insert, "$set": set, "$inc": {"count": 1_i64}},
         )
         .upsert(true)
@@ -591,28 +598,27 @@ async fn record_in_session(
     Ok(())
 }
 
-pub(super) async fn record_ask(
-    db: &Database,
-    tx: &mut ClientSession,
+pub(super) fn ask_document(
     user: &str,
-    id: &str,
+    id: String,
     source: NotificationSource,
-) -> AppResult<()> {
-    record_in_session(
-        db,
-        tx,
-        NewRow {
-            user_id: user,
-            id: Some(id.into()),
-            kind: NotificationKind::NeedsDecision,
-            reason: Some("workspace_ask".into()),
-            outcome: None,
-            source,
-            card_expires_at: None,
-            push: PushPlan::Pending,
+    preferences: &NotificationPushPreferences,
+) -> AppResult<Document> {
+    let kind = NotificationKind::NeedsDecision;
+    notification_document(&notification_row(NewRow {
+        user_id: user,
+        id: Some(id),
+        kind,
+        reason: Some("workspace_ask".into()),
+        outcome: None,
+        source,
+        card_expires_at: None,
+        push: if push_preferred(preferences, kind) {
+            PushPlan::Pending
+        } else {
+            PushPlan::Skipped("preference_off")
         },
-    )
-    .await
+    }))
 }
 
 pub(crate) async fn record_workspace_limit(
@@ -1578,6 +1584,10 @@ pub struct SourceDto {
     pub label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_id: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sender_fallback: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub title_fallback: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work_item_id: Option<String>,
     pub conversation_id: Option<String>,
@@ -2363,6 +2373,8 @@ fn item(
             source_type: row.source.source_type.as_str(),
             id: row.source.id.clone(),
             label: label_text,
+            sender_fallback: false,
+            title_fallback: false,
             ask_id: row.source.workspace_ask.as_ref().map(|a| a.ask.clone()),
             work_item_id: row
                 .source
@@ -3025,6 +3037,8 @@ pub async fn resolve_items(
                 );
                 built.reason = Some(format!("workspace_{}", view.kind));
                 built.actor.name = view.sender;
+                built.source.sender_fallback = view.sender_fallback;
+                built.source.title_fallback = view.title_fallback;
                 items.push(built);
             }
             continue;
@@ -4092,7 +4106,7 @@ fn note(first_error: &mut Option<AppError>, result: AppResult<()>) {
 ///
 /// Order per sweep: cheap snapshot checks settle rows that need no claim
 /// (seen, feed off, preference off: the frozen push kind never changes);
-/// then one batched lookup per person prepares every due row. A leased worker
+/// then local and workspace lookups run independently per person. A leased worker
 /// runs at most four row futures, each taking its `sending` barrier immediately
 /// before its own provider call within the sweep deadline, so
 /// a claim never waits behind other sends and an unsent row can never age
@@ -4219,9 +4233,16 @@ async fn due_pushes(db: &Database, now: DateTime<Utc>) -> AppResult<Vec<Assistan
             .await?;
         pending.extend(rows);
     }
+    // Share the batch when both queues are full. A backlog of slow
+    // workspaces must not displace every local recipient on each sweep.
     pending.sort_by_key(|row| row.created_at);
-    pending.truncate(PUSH_BATCH as usize);
-    Ok(pending)
+    let (remote, mut local): (Vec<_>, Vec<_>) = pending
+        .into_iter()
+        .partition(|row| row.source.source_type == SourceType::WorkspaceAsk);
+    let limit = PUSH_BATCH as usize;
+    local.truncate(limit - remote.len().min(limit / 2));
+    local.extend(remote.into_iter().take(limit - local.len()));
+    Ok(local)
 }
 
 async fn sweep_batch<F, Fut>(state: &AppState, concurrency: usize, send: F) -> AppResult<()>
@@ -4242,7 +4263,7 @@ where
     let pending = due_pushes(db, now).boxed().await?;
     let mut flags: HashMap<String, bool> = HashMap::new();
     let mut preferences: HashMap<String, NotificationPushPreferences> = HashMap::new();
-    let mut due: Vec<(String, Vec<AssistantNotification>)> = Vec::new();
+    let mut due: Vec<((String, bool), Vec<AssistantNotification>)> = Vec::new();
     let mut first_error: Option<AppError> = None;
     for row in pending {
         // Snapshot checks that need no claim; the claim re-reads the row
@@ -4296,30 +4317,34 @@ where
             );
             continue;
         }
-        match due.iter().position(|(owner, _)| *owner == user) {
+        let batch = (user, row.source.source_type == SourceType::WorkspaceAsk);
+        match due.iter().position(|(key, _)| *key == batch) {
             Some(index) => due[index].1.push(row),
-            None => due.push((user, vec![row])),
+            None => due.push((batch, vec![row])),
         }
     }
-    let mut prepared = Vec::new();
-    for (user, rows) in due {
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        match prepare_for_person(state, &user, rows).boxed().await {
-            Ok(rows) => prepared.extend(rows),
-            Err(error) => {
-                tracing::warn!(target: "nyxid::assistant_notifications", user_id = %user,
-                    "Notification push preparation interrupted");
-                first_error.get_or_insert(error);
-            }
-        }
-    }
-    let jobs: Vec<_> = prepared
+    // Local batches enter first. Deliver ready rows while other recipients
+    // are still preparing, with one shared limit for provider calls.
+    let jobs = due
         .into_iter()
-        .map(|(row, built)| deliver_one(state, &send, row, built, deadline))
-        .collect();
-    let mut deliveries = futures::stream::iter(jobs).buffer_unordered(concurrency);
+        .map(|((user, _), rows)| async move {
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(Vec::new());
+            }
+            prepare_for_person(state, &user, rows).boxed().await
+        })
+        .collect::<Vec<_>>();
+    let ready = futures::stream::iter(jobs)
+        .buffer_unordered(PUSH_CONCURRENCY)
+        .map_ok(|items| futures::stream::iter(items.into_iter().map(Ok::<_, AppError>)))
+        .try_flatten();
+    let send = &send;
+    let mut deliveries = ready
+        .map(|item| async move {
+            let (row, built) = item?;
+            deliver_one(state, send, row, built, deadline).await
+        })
+        .buffer_unordered(concurrency);
     while let Some(result) = deliveries.next().await {
         note(&mut first_error, result);
     }
@@ -4329,7 +4354,7 @@ where
     }
 }
 
-/// One batched lookup per person; preparation never takes a sending claim.
+/// A local or workspace batch for one person. Preparation never claims a send.
 async fn prepare_for_person(
     state: &AppState,
     user: &str,
@@ -4347,12 +4372,18 @@ async fn prepare_for_person(
         }
         view
     };
-    let mut prepared: HashMap<String, NotificationItem> =
-        resolve_items(state, user, rows.iter().map(view_of).collect())
-            .await?
-            .into_iter()
-            .map(|item| (item.id.clone(), item))
-            .collect();
+    let lookup = resolve_items(state, user, rows.iter().map(view_of).collect());
+    let items = if rows[0].source.source_type == SourceType::WorkspaceAsk {
+        tokio::time::timeout(PUSH_SEND_TIMEOUT, lookup)
+            .await
+            .unwrap_or_else(|_| Ok(Vec::new()))?
+    } else {
+        lookup.await?
+    };
+    let mut prepared: HashMap<String, NotificationItem> = items
+        .into_iter()
+        .map(|item| (item.id.clone(), item))
+        .collect();
     let mut ready = Vec::new();
     for row in rows {
         let Some(built) = prepared.remove(&row.id) else {
