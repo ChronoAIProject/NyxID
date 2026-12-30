@@ -211,6 +211,7 @@ fn allowed(operation: &str) -> bool {
             | "getRuntime"
             | "getPeriodUse"
             | "getUsage"
+            | activity::WORK_STATS
             | "getAsk"
             | "listMembers"
             | "listAgents"
@@ -455,6 +456,15 @@ impl WorkspaceFacts<'_> {
     }
     pub(super) async fn cost_agents(&self, q: &AgentQuery) -> Result<Page<cost::AgentRuntime>> {
         self.page("listAgents", q).await
+    }
+    pub(crate) async fn work_stats(
+        &self,
+        q: &guild_client::contract::usage::WorkStatsQuery,
+    ) -> Result<Value> {
+        if !allowed(activity::WORK_STATS) {
+            return Err(Error::Refused);
+        }
+        activity::work_stats(self.state, &self.info.id, self.token.clone(), q).await
     }
     pub(crate) async fn usage(
         &self,

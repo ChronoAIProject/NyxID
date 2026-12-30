@@ -1505,6 +1505,7 @@ async fn planning_facts_are_loaded_from_the_item_not_from_user_input_or_extra_fi
         let result = operations::read(&state, person, read()).await.unwrap();
         assert_eq!(result["leader"], leader);
         assert_eq!(result["parent_open"], open);
+        assert!(result.get("first_agent_started_at").is_none());
         assert!(!result.to_string().contains("private"));
     }
 }
@@ -2464,6 +2465,123 @@ async fn activity_keeps_hidden_spend_absent_and_uses_current_room_only() {
 }
 
 #[tokio::test]
+async fn work_stats_pages_keep_ids_counts_and_fractional_times_under_the_persons_session() {
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let endpoint = format!("/v1/workspaces/{WS}/work-stats");
+    let row = json!({"id":DEP,"name":"Research","completed":3,"timed":2,"failed":1,
+        "canceled":0,"rejected":1,"mean_ms":12.5,"median_ms":12.5});
+    let mut second = row.clone();
+    second["id"] = json!("dep_00000000000000000000000001");
+    second["private"] = json!("hidden");
+    Mock::given(method("GET"))
+        .and(path(endpoint.as_str()))
+        .and(query_param("by", "department"))
+        .and(query_param("from", "2026-04-01"))
+        .and(query_param("to", "2026-04-30"))
+        .and(query_param("limit", "200"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"items":[row,second],"next_cursor":"a+b"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let last = json!({"id":"unattributed","name":"","completed":1,"timed":0,"failed":0,
+        "canceled":0,"rejected":0,"mean_ms":null,"median_ms":null});
+    Mock::given(method("GET"))
+        .and(path(endpoint.as_str()))
+        .and(query_param("cursor", "a+b"))
+        .and(query_param("by", "department"))
+        .and(query_param("from", "2026-04-01"))
+        .and(query_param("to", "2026-04-30"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[last]})))
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let read = async |suffix: &str| {
+        let query = serde_urlencoded::from_str(&format!("view=work_stats&workspace={WS}&by=department&from=2026-04-01&to=2026-04-30&limit=200{suffix}")).unwrap();
+        operations::read(&state, person, query).await.unwrap()
+    };
+    let first = read("").await;
+    assert_eq!(first["status"], "ok");
+    assert_eq!(first["items"][0], row);
+    assert_eq!(first["items"][1]["id"], second["id"]);
+    assert_eq!(first["items"][1]["name"], row["name"]);
+    assert!(first["items"][1].get("private").is_none());
+    assert_eq!(first["next_cursor"], "a+b");
+    assert_eq!(
+        read("&cursor=a%2Bb").await,
+        json!({"status":"ok","items":[last],"next_cursor":null})
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        assert!(is_profile(
+            &request.headers["authorization"].to_str().unwrap()[7..]
+        ));
+    }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn work_stats_distinguish_unavailable_and_too_large_from_failed_or_empty_reports() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    use operations::Error;
+    for (status, body, expected) in [
+        (404, json!(null), Ok(json!({"status":"unavailable"}))),
+        (
+            503,
+            json!({"code":"unavailable"}),
+            Ok(json!({"status":"unavailable"})),
+        ),
+        (
+            422,
+            json!({"code":"range_too_large","items":[1]}),
+            Ok(json!({"status":"range_too_large"})),
+        ),
+        (422, json!({"code":"invalid"}), Err(Error::Invalid)),
+        (403, json!({}), Err(Error::Refused)),
+        (500, json!({}), Err(Error::Unavailable)),
+        (
+            200,
+            json!({"items":[{"id":AGENT,"name":"Research","completed":1,"timed":1,"failed":0,"canceled":0,"rejected":0,"mean_ms":null,"median_ms":null}]}),
+            Err(Error::Unavailable),
+        ),
+        (
+            200,
+            json!({"items":[]}),
+            Ok(json!({"status":"ok","items":[],"next_cursor":null})),
+        ),
+        (
+            200,
+            json!({"items":[],"next_cursor":"same"}),
+            Err(Error::Unavailable),
+        ),
+    ] {
+        server.reset().await;
+        Mock::given(path(format!("/v1/workspaces/{WS}/work-stats")))
+            .and(wiremock::matchers::query_param("by", "agent"))
+            .and(wiremock::matchers::query_param("all", "true"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let query = serde_json::from_value(
+            json!({"view":"work_stats","workspace":WS,"by":"agent","all":true,"cursor":"same"}),
+        )
+        .unwrap();
+        assert_eq!(operations::read(&state, person, query).await, expected);
+    }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn activity_rejects_unbounded_or_cross_view_queries_before_sending() {
     let server = MockServer::start().await;
     let (state, auth) = fixture(&server.uri()).await;
@@ -2475,6 +2593,13 @@ async fn activity_rejects_unbounded_or_cross_view_queries_before_sending() {
         "view=usage&from=2026-10-01&to=2027-01-01&by=root",
         "view=usage&from=2026-12-02&to=2026-12-01&by=agent",
         "view=usage&by=workspace",
+        "view=work_stats&by=root",
+        "view=work_stats&by=agent&from=2026-12-01",
+        "view=work_stats&by=agent&from=2026-12-01&to=2026-11-30",
+        "view=work_stats&by=department&from=2026-12-01&to=2026-12-30&all=true",
+        "view=work_stats&by=agent&limit=201",
+        "view=work_stats&by=agent&limit=0",
+        "view=usage&by=agent&from=2026-12-01&to=2026-12-30&all=true",
         "view=period_use&cursor=abc",
         "view=workspace&kind=started",
     ] {
@@ -2734,7 +2859,7 @@ async fn the_board_reads_one_status_and_the_times_of_each_work_item() {
     let person = Person::authenticated(&auth).unwrap();
     let (updated, closed) = ("2026-12-28T10:00:00Z", "2026-12-28T11:00:00Z");
     let row = json!({"id":ITEM,"workspace_id":WS,"key":"EX-4","title":"Work","goal":"Goal","status":"completed",
-        "originator":MEMBER,"holds":[],"blocked_by":[],"acceptance_criteria":[],"updated_at":updated,"closed_at":closed});
+        "originator":MEMBER,"holds":[],"blocked_by":[],"acceptance_criteria":[],"updated_at":updated,"first_agent_started_at":updated,"closed_at":closed});
     Mock::given(method("GET"))
         .and(path(format!("/api/v1/workspaces/{WS}/work-items")))
         .and(wiremock::matchers::query_param("status", "completed"))
@@ -2752,6 +2877,7 @@ async fn the_board_reads_one_status_and_the_times_of_each_work_item() {
         .unwrap();
     assert_eq!(page["items"][0]["updated_at"], updated);
     assert_eq!(page["items"][0]["closed_at"], closed);
+    assert_eq!(page["items"][0]["first_agent_started_at"], updated);
     for query in [
         json!({"workspace":WS,"view":"work","status":"unheard_of"}),
         json!({"workspace":WS,"view":"work","status":"queued","q":"EX-4"}),
@@ -2991,7 +3117,8 @@ async fn board_costs_exclude_siblings_and_do_not_total_a_hidden_part() {
     let (state, auth) = fixture(&server.uri()).await;
     let person = Person::authenticated(&auth).unwrap();
     let root = "wrk_00000000000000000000000001";
-    let item = json!({"id":ITEM,"workspace_id":WS,"root_id":root,"parent_id":root,"key":"EX-4","title":"Work","goal":"Goal","status":"completed",
+    let start = "2026-12-24T10:00:00Z";
+    let item = json!({"id":ITEM,"workspace_id":WS,"first_agent_started_at":start,"root_id":root,"parent_id":root,"key":"EX-4","title":"Work","goal":"Goal","status":"completed",
         "originator":MEMBER,"holds":[],"blocked_by":[],"acceptance_criteria":[],"usage":{"spend_micros":1,"runs_of_unknown_cost":0}});
     Mock::given(path(format!("/v1/workspaces/{WS}/work-items/{ITEM}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(item.clone()))
@@ -3031,6 +3158,7 @@ async fn board_costs_exclude_siblings_and_do_not_total_a_hidden_part() {
         let query =
             serde_json::from_value(json!({"view":"item","workspace":WS,"item":ITEM})).unwrap();
         let detail = operations::read(&state, person, query).await.unwrap();
+        assert_eq!(detail["first_agent_started_at"], start);
         let cost = &detail["cost"];
         assert_eq!(cost["item"]["spend_micros"], "1");
         if hidden {

@@ -7,7 +7,10 @@ use guild_client::contract::{
     lifecycle::{Cause, Status},
     operation::{EventOrder, EventQuery},
     org::{PeriodUse, PeriodUseQuery},
-    usage::{MOST_USAGE_DAYS, UsageBy, UsageQuery, UsageReport},
+    usage::{
+        MOST_USAGE_DAYS, MOST_WORK_STATS_ITEMS, UsageBy, UsageQuery, UsageReport, WorkStatsBy,
+        WorkStatsQuery, WorkStatsReport,
+    },
 };
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
@@ -77,7 +80,9 @@ pub(super) async fn read(state: &AppState, person: Person, q: Read) -> Result<Va
     let ws = q.workspace.ok_or(Error::Invalid)?;
     let dates = (q.by, q.from, q.to);
     let history = q.agent.is_some() || q.root.is_some() || q.kind.is_some();
-    if q.item.is_some() {
+    if q.item.is_some()
+        || (!matches!(q.view, View::WorkStats) && (q.all.is_some() || q.limit.is_some()))
+    {
         return Err(Error::Invalid);
     }
     match q.view {
@@ -119,6 +124,25 @@ pub(super) async fn read(state: &AppState, person: Person, q: Read) -> Result<Va
                 &mut page,
             ))
             .await?;
+            Ok(page)
+        }
+        View::WorkStats if !history && q.department.is_none() => {
+            let by = match q.by {
+                Some(UsageBy::Agent) => WorkStatsBy::Agent,
+                Some(UsageBy::Department) => WorkStatsBy::Department,
+                _ => return Err(Error::Invalid),
+            };
+            let query = WorkStatsQuery {
+                by,
+                from: q.from,
+                to: q.to,
+                all: q.all,
+                id: None,
+                limit: Some(q.limit.unwrap_or(PAGE_SIZE as u32)),
+                cursor: q.cursor,
+            };
+            let page = work_stats(state, &ws, person.bearer(state).await?, &query).await?;
+            person.check(state).await?;
             Ok(page)
         }
         View::Usage if !history && q.department.is_none() => {
@@ -166,6 +190,75 @@ pub(super) async fn read(state: &AppState, person: Person, q: Read) -> Result<Va
         }
         _ => Err(Error::Invalid),
     }
+}
+
+pub(super) const WORK_STATS: &str = "getWorkStats";
+
+pub(super) async fn work_stats(
+    state: &AppState,
+    ws: &WorkspaceId,
+    bearer: reqwest::header::HeaderValue,
+    query: &WorkStatsQuery,
+) -> Result<Value> {
+    let limit = query
+        .limit
+        .filter(|n| (1..=200).contains(n))
+        .ok_or(Error::Invalid)?;
+    match (query.from, query.to) {
+        (None, None) => {}
+        (Some(from), Some(to)) if from <= to && query.all != Some(true) => {}
+        _ => return Err(Error::Invalid),
+    }
+    let mut request = call(state, WORK_STATS, Some(ws), None)?;
+    request.request = request.request.query(query);
+    let page: WorkStatsReport = match request
+        .send_checked(bearer, None, Some(super::ResponseContext::WorkStats))
+        .await
+    {
+        Ok(bytes) => parse(&bytes)?,
+        Err(Error::Reason(_, status @ ("unavailable" | "range_too_large"))) => {
+            return Ok(json!({"status":status}));
+        }
+        Err(error) => return Err(error),
+    };
+    if page.items.len() > limit as usize
+        || page
+            .next_cursor
+            .as_ref()
+            .is_some_and(|s| s.is_empty() || s.len() > 512 || Some(s) == query.cursor.as_ref())
+        || page.items.windows(2).any(|pair| pair[0].id >= pair[1].id)
+    {
+        return Err(Error::Unavailable);
+    }
+    let mut count = 0_u64;
+    let mut rows = Vec::with_capacity(page.items.len());
+    for row in page.items {
+        let valid = row.id == "unattributed"
+            || match query.by {
+                WorkStatsBy::Agent => AgentId::try_from(row.id.clone()).is_ok(),
+                WorkStatsBy::Department => DepartmentId::try_from(row.id.clone()).is_ok(),
+            };
+        count += [row.completed, row.failed, row.canceled, row.rejected]
+            .into_iter()
+            .map(u64::from)
+            .sum::<u64>();
+        if !valid
+            || count > MOST_WORK_STATS_ITEMS as u64
+            || row.timed > row.completed
+            || [row.mean_ms, row.median_ms].iter().any(|ms| match ms {
+                Some(ms) => *ms < 0.0 || row.timed == 0,
+                None => row.timed != 0,
+            })
+        {
+            return Err(Error::Unavailable);
+        }
+        rows.push(
+            json!({"id":row.id,"name":row.name,"completed":row.completed,"timed":row.timed,
+            "failed":row.failed,"canceled":row.canceled,"rejected":row.rejected,
+            "mean_ms":row.mean_ms,"median_ms":row.median_ms}),
+        );
+    }
+    Ok(json!({"status":"ok","items":rows,"next_cursor":page.next_cursor}))
 }
 
 pub(super) fn usage(ws: &WorkspaceId, query: &UsageQuery, page: &UsageReport) -> Result<Value> {

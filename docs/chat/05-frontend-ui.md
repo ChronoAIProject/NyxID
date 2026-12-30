@@ -1047,9 +1047,11 @@ If the contact made the request, the line says when it ends without an answer.
 The line updates at both deadlines without a reload.
 
 On closed work, **Time taken** measures the interval from the first
-agent’s start to `closed_at`, even after a handoff or restart. The page
-uses the run history it already loads, oldest first. It shows no durations
-on open work or when either endpoint is missing, invalid or out of order.
+agent’s start to `closed_at`, even after a handoff or restart. The List,
+Board and task page can use the optional `first_agent_started_at` on the
+work item without fetching runs. When it is absent, the task page uses
+the run history it already loads, oldest first. It shows no durations on
+open work or when either endpoint is missing, invalid or out of order.
 
 Once all pages are loaded, **Working time** adds up the runs held by
 agents and people within that interval. The page rounds down elapsed
