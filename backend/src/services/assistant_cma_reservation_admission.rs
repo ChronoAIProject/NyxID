@@ -395,7 +395,7 @@ pub(crate) async fn cancel_covered(
         return Err(drift());
     }
     let operation = creation.operation_id.as_deref().ok_or_else(drift)?;
-    verify_creation(gateway, &creation).await?;
+    verify_effect(gateway, &creation).await?;
     let result = gateway.cancel_creation(owner, operation).await;
     // Even an uncertain HTTP reply may have committed cancellation. The lookup
     // remains the authority, and both original revisions fence settlement.
