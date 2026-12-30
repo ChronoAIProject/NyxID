@@ -42,6 +42,43 @@ async fn review(c: &Case) -> String {
 }
 
 #[tokio::test]
+async fn department_rules_require_a_live_appointment_and_private_owner_chat() {
+    scenario_with("Who leads Review?", async |c| {
+        let (_server, remote) = appoint(c).await;
+        remote.lock().unwrap().departments = vec![review_department()];
+        let args = json!({"workspace":c.goal().await["workspace"],"view":"departments"});
+        check_department(c, &args).await;
+        c.chat.guest = true;
+        assert!(c.call(AGENTS, &args).await.1);
+        c.chat.guest = false;
+        let threads = c
+            .state
+            .db
+            .collection::<Document>(assistant_conversation::COLLECTION_NAME);
+        threads
+            .update_one(
+                doc! {"_id":&c.thread.id},
+                doc! {"$set":{"shared_agent_thread":true}},
+            )
+            .await
+            .unwrap();
+        assert!(c.call(AGENTS, &args).await.1);
+        threads
+            .replace_one(
+                doc! {"_id":&c.thread.id},
+                bson::to_document(&c.thread).unwrap(),
+            )
+            .await
+            .unwrap();
+        *c.remote.coordinator.lock().unwrap() = Some(other());
+        let ordinary = c.goal().await;
+        let query = json!({"workspace":ordinary["workspace"],"view":"departments"});
+        assert!(c.call(AGENTS, &query).await.1);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn private_specialist_reports_the_whole_appointed_workspace_and_confirms_the_owners_words() {
     scenario_with(WORDS, async |c| {
         let (_server, remote) = appoint(c).await;
