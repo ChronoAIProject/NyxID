@@ -732,6 +732,7 @@
   "{{name}} will coordinate the team and can read all work in this workspace.": "{{name}} 将协调团队，并可查看此工作区的所有工作。",
   "{{name}}’s computer": "{{name}} 的电脑",
   "{{organization}} pays for this agent’s work.": "此智能体的工作费用由 {{organization}} 承担。",
+  "{{seconds}} s": "{{seconds}} 秒",
   "{{total}} runs not charged yet": "{{total}} 次运行尚未扣费",
   "{{total}} runs used no NyxID credits": "{{total}} 次运行未使用 NyxID 额度",
   "{{value1}} credits ({{value2}} reserved)": "{{value1}} 额度（已预留 {{value2}}）",

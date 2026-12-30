@@ -851,6 +851,7 @@ function ItemLink({ board, item, picker, writable }: { board: Board; item: Item;
       <div className="min-w-0 flex-1 [&>*]:max-w-[80ch]">
         <div className="flex flex-wrap items-baseline gap-x-2"><span className={secondary}>{item.key}</span><span className="type-secondary-emphasis">{item.title}</span></div>
         <p className={secondary}>{[picker.who(item.assignee), waitFor(item, picker)].filter(Boolean).join(" · ")}</p>
+        <WorkTime item={item} />
         {away && <OfflineWork label={away} until={item.unclaimed_until} />}
         {!item.assignee && ["backlog", "queued"].includes(item.status) && <Unassigned />}
         {!item.approval_review && <Capacity wait={item.local_wait} />}
@@ -1098,8 +1099,7 @@ function Detail({ board, id, picker, writable, identity }: { board: Board; id: s
         to={route} search={{ workspace: board.workspace, item: item.started_from.id }}>
         {translateUi("Started from {{key}}", { key: item.started_from.key })}
       </Link>}
-      {item.closed_at && <WorkTime closedAt={item.closed_at} runs={runs.rows}
-        complete={runs.isSuccess && !runs.hasNextPage && !runs.interrupted} />}
+      <WorkTime item={item} runs={runs.rows} complete={runs.isSuccess && !runs.hasNextPage && !runs.interrupted} />
       {waiting && <p className="mt-2 type-secondary text-primary-text">{waiting}</p>}
       {picker.canRespond(item.approval_review) && open && (item.approval_review || pending) && <div className="mt-2">
         <WorkReview key={item.approval_review?.card} board={board} item={id} approval={item.approval_review}

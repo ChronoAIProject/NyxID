@@ -732,6 +732,7 @@
   "{{name}} will coordinate the team and can read all work in this workspace.": "{{name}} will coordinate the team and can read all work in this workspace.",
   "{{name}}’s computer": "{{name}}’s computer",
   "{{organization}} pays for this agent’s work.": "{{organization}} pays for this agent’s work.",
+  "{{seconds}} s": "{{seconds}} s",
   "{{total}} runs not charged yet": "{{total}} runs not charged yet",
   "{{total}} runs used no NyxID credits": "{{total}} runs used no NyxID credits",
   "{{value1}} credits ({{value2}} reserved)": "{{value1}} credits ({{value2}} reserved)",

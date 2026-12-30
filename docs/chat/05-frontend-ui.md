@@ -1048,7 +1048,7 @@ The line updates at both deadlines without a reload.
 
 On closed work, **Time taken** measures the interval from the first
 agent’s start to `closed_at`, even after a handoff or restart. The List,
-Board and task page can use the optional `first_agent_started_at` on the
+Board and task page use the optional `first_agent_started_at` on the
 work item without fetching runs. When it is absent, the task page uses
 the run history it already loads, oldest first. It shows no durations on
 open work or when either endpoint is missing, invalid or out of order.
@@ -1057,9 +1057,9 @@ Once all pages are loaded, **Working time** adds up the runs held by
 agents and people within that interval. The page rounds down elapsed
 time and the sum of run durations to whole seconds. **Waiting** is the
 difference between those displayed values, including gaps between runs
-and review after submission. Omit both parts of the breakdown if any run
-lacks a valid start or end, ends before it starts, overlaps the next run
-or ends after closure.
+and review after submission. Omit both parts of the breakdown if the first
+agent run does not match the start, or any run lacks a valid start or end,
+ends before it starts, overlaps the next run or ends after closure.
 
 On open work, show **Edit** to a planner in a writable workspace when the
 item has a revision and the server reports `edit_work`. The dialog keeps

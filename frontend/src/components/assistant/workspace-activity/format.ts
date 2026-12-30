@@ -47,6 +47,19 @@ export function localTime(value: string) {
   return new Date(value).toLocaleString(getFormattingLocale(), { dateStyle: "medium", timeStyle: "short" });
 }
 
+export function duration(totalSeconds: number) {
+  const days = Math.floor(totalSeconds / 86400);
+  const hours = Math.floor(totalSeconds / 3600) % 24;
+  const minutes = Math.floor(totalSeconds / 60) % 60;
+  const seconds = totalSeconds % 60;
+  return [
+    days && t("{{days}} d", { days }),
+    hours && t("{{hours}} h", { hours }),
+    minutes && t("{{minutes}} min", { minutes }),
+    (seconds || totalSeconds === 0) && t("{{seconds}} s", { seconds }),
+  ].filter(Boolean).join(" ");
+}
+
 export function dateRange(preset: string, now: Date) {
   const last = new Date(now);
   if (preset === "previous") last.setUTCDate(0);

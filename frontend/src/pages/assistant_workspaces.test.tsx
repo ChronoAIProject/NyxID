@@ -5156,6 +5156,27 @@ const closedAt = "2026-12-24T10:15:30Z";
 const firstRun = { id: "run_00000000000000000000000001", state: "submitted", holder: editor,
   started_at: "2026-12-24T09:00:00Z", ended_at: "2026-12-24T09:20:00Z" };
 
+it.each(["Board", "List", "detail"])("uses the recorded first agent start on %s without extra reads", async view => {
+  const end = new Date(Date.now() - 60_000);
+  const timing = { closed_at: end.toISOString(), first_agent_started_at: new Date(end.getTime() - 28 * 3600_000).toISOString() };
+  const task = boardWork(1, { ...timing, status: "completed" });
+  if (view === "Board") {
+    boardResponses(() => [task]);
+    await showBoard(true);
+  } else {
+    if (view === "detail") {
+      location.item = item;
+      status = "completed";
+      planning = timing;
+    }
+    mapResponses(name => name === "work" ? { items: [task] } : name === "runs" ? { items: [firstRun] } : undefined);
+    show();
+  }
+  expect((await screen.findByText("Time taken")).parentElement).toHaveTextContent("1 d 4 h");
+  expect(screen.queryByText("Working time")).toBeNull();
+  expect(seen.filter(url => /view=(item|runs)&/.test(url))).toHaveLength(view === "detail" ? 2 : 0);
+});
+
 it("times a closed item from the first agent across handoffs as the person loads the run history", async () => {
   location.item = item;
   status = "completed";
@@ -5179,20 +5200,20 @@ it("times a closed item from the first agent across handoffs as the person loads
   expect(screen.queryByText("Time taken")).toBeNull();
   expect(reads()).toHaveLength(1);
   await userEvent.click(button);
-  expect((await screen.findByText("Time taken")).parentElement).toHaveTextContent("1h 15m 30s");
+  expect((await screen.findByText("Time taken")).parentElement).toHaveTextContent("1 h 15 min 30 s");
   expect(screen.queryByText("Working time")).toBeNull();
   expect(screen.queryByText("Waiting")).toBeNull();
   expect(reads()).toHaveLength(2);
   await userEvent.click(screen.getByRole("button", more));
-  expect((await screen.findByText("Working time")).parentElement).toHaveTextContent("40m");
-  expect(screen.getByText("Waiting").parentElement).toHaveTextContent("35m 30s");
+  expect((await screen.findByText("Working time")).parentElement).toHaveTextContent("40 min");
+  expect(screen.getByText("Waiting").parentElement).toHaveTextContent("35 min 30 s");
   expect(reads()).toHaveLength(3);
 });
 
 it.each([
-  ["10:15:30.903", [["09:00:00.347", "09:20:00.812"], ["09:45:00.109", "10:00:00.522"]], ["1h 15m 30s", "35m", "40m 30s"]],
-  ["09:20:00.501", [["09:00:00.500", "09:20:00.500"]], ["20m", "20m", "0s"]],
-  ["09:00:01.400", [["09:00:00.000", "09:00:00.600"], ["09:00:00.800", "09:00:01.400"]], ["1s", "1s", "0s"]],
+  ["10:15:30.903", [["09:00:00.347", "09:20:00.812"], ["09:45:00.109", "10:00:00.522"]], ["1 h 15 min 30 s", "35 min", "40 min 30 s"]],
+  ["09:20:00.501", [["09:00:00.500", "09:20:00.500"]], ["20 min", "20 min", "0 s"]],
+  ["09:00:01.400", [["09:00:00.000", "09:00:00.600"], ["09:00:00.800", "09:00:01.400"]], ["1 s", "1 s", "0 s"]],
 ] as const)("shows whole seconds that add up when work closes at %s", async (end, intervals, expected) => {
   location.item = item;
   status = "completed";
@@ -5220,7 +5241,7 @@ it.each([
   planning = { closed_at: closedAt };
   mapResponses(view => view === "runs" ? { items } : undefined);
   show();
-  expect((await screen.findByText("Time taken")).parentElement).toHaveTextContent("1h 15m 30s");
+  expect((await screen.findByText("Time taken")).parentElement).toHaveTextContent("1 h 15 min 30 s");
   expect(screen.queryByText("Working time")).toBeNull();
   expect(screen.queryByText("Waiting")).toBeNull();
 });
