@@ -225,13 +225,16 @@ function Card({ card, scope, view, refresh }: {
           <p dir="auto" className="max-h-72 overflow-y-auto whitespace-pre-wrap type-body">{d.instructions}</p>
         </>}
       </details>)}
-      {team && <TeamAccess card={card} owner={scope.owner} />}
-      {!team && card.daily_starts && <p>{t("Daily limit")} · {card.daily_starts < unlimitedStarts ? t("{{count}} starts in 24 hours", { count: card.daily_starts }) : t("No limit")}</p>}
+      {!approved && <p className="type-body text-foreground">{chief.open ? t("The workspace will have no coordinator.")
+        : t("{{name}} will coordinate the team and can read all work in this workspace.", { name: chief.name })}</p>}
+      {card.create_ready && panel?.type !== "approve" && <SetupCosts card={card} owner={scope.owner} checks={setChecks} />}
+      {!card.create_ready && card.daily_starts && <p>{t("Daily limit")} · {card.daily_starts < unlimitedStarts ? t("{{count}} starts in 24 hours", { count: card.daily_starts }) : t("No limit")}</p>}
       {card.needs_review && <div className="space-y-2 text-ask" role="alert">
         <p>{t("Review changes to access or settings for these agents.")} {card.agents.filter(a => card.changed_agents?.includes(a.ref)).map(a => a.name).join(", ")}</p>
         {editable && <Button variant="quiet" disabled={pending} onClick={() => submit({ plan })}>{t("Refresh review")}</Button>}
       </div>}
-      {!team && card.agents.filter(a => a.kind === "connected" && a.ready).map(a => <p key={a.ref}>{a.name} · {t("Starts when its runner is connected")}</p>)}
+      {!approved && <TeamAccess card={card} owner={scope.owner} />}
+      {approved && card.agents.filter(a => a.kind === "connected" && a.ready).map(a => <p key={a.ref}>{a.name} · {t("Starts when its runner is connected")}</p>)}
       {blocked.map(a => <div className="flex flex-wrap items-center gap-3" key={a.ref}>
         <Blocked agent={a} />
         {editable && <Button variant="quiet" onClick={() => open({ type: "edit", ref: a.ref })}>{t("Replace agent")}</Button>}
@@ -253,8 +256,6 @@ function Card({ card, scope, view, refresh }: {
         {t("Approval recorded. Nothing has been created and no work has started.")}
       </p>}
       {team && <>
-        <SetupCosts card={card} owner={scope.owner} checks={setChecks} />
-        <p className="type-body text-foreground">{t("{{name}} will coordinate the team and can read all work in this workspace.", { name: chief.name })}</p>
         {startGoal}
         <Button disabled={pending || (start && checks > 0)} onClick={() => submit({ confirm_team: true, confirm_coordinator: true, start_goal: start })}>
           <ShieldCheck />{t("Create workspace")}
