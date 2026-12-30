@@ -11488,7 +11488,10 @@ The global `billing:claims-refills` flag defaults off. It requires allocation
 authoring, exact accounting and [fleet readiness](SECURITY_ROLLOUT_READINESS.md).
 The list returns both flags false and no items when unavailable. Other routes
 return 404 when disabled, 503 for missing serving readiness or 402 during
-accounting cutover.
+accounting cutover. On the public detail and claim routes, both 503
+(`security_readiness_unavailable`, 12900) and 402
+(`billing_provider_unavailable`, 11302) use the message
+"Credit offers are temporarily unavailable".
 
 A public view has `id`, `version`, `title`, `amount`, `starts_at`, `ends_at`,
 `expiry`, `restricted`, `state` and `receipt`. Service selection or a service
@@ -11524,7 +11527,9 @@ these terms.
   in 24-hour intervals from the claim.
 * `audience` is `both`, `before` or `after`. Account creation at `join_at`
   belongs to `after`. The default boundary is `starts_at`.
-* `max_claims` is a positive integer at least as large as `count`.
+* `max_claims` is an integer from 1 through 9,007,199,254,740,991 and
+  must be at least `count`. The product of `amount` and `max_claims`
+  must fit the exact credit range.
   `service_refs` is empty exactly when `all_services` is true.
   `service_limits` follows [allocation rules](#credit-allocations).
 
@@ -11533,9 +11538,11 @@ at or after the deadline returns 409 with reason `ended`. An administrator
 can set a new future deadline on an expired draft. An active offer can pause.
 Active and paused offers end permanently by hand or at the end time.
 Edits advance the version. A claim advances only the count and locks
-the amount and expiry. Invalid input returns 400. A missing session returns
-401. A 403 may require MFA or include `details.reason` of `verify_email`
-or `not_eligible`. A 409 identifies `paused`, `ended`, `not_started`,
+the amount and expiry. Once the deadline passes, edits to those terms
+return `ended` even if a claim already locked them. Invalid input returns
+400. A missing session returns 401. A 403 may require MFA or include
+`details.reason` of `verify_email` or `not_eligible`. A 409 identifies
+`paused`, `ended`, `not_started`,
 `all_claimed`, `locked`, `stale`, `invalid_state`, `key_reused` or `busy`
 in the same field. Refresh before retrying a stale version.
 

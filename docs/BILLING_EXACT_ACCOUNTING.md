@@ -285,9 +285,13 @@ and audit intent, then increments the offer count only if the active version,
 time window and available places still match. A conflict retries the whole
 transaction with fresh time. Receipt lookups and the accompanying offer reads
 use majority read concern on the primary, including after an uncertain commit.
-The database clock governs the deadline for activation, edits, claims and
-automatic closure. Expiry and revocation never return places. Amount and expiry edits
-require a zero count at write time. Reducing capacity checks the current count.
+The database clock governs offer views, activation, edits, claims and
+automatic closure. Claims open at `starts_at` and close at `ends_at`.
+The transaction uses the database time from the offer read for `claimed_at`,
+grant creation and any expiry measured in days. The counter update checks
+the window again at write time. Expiry and revocation never return places.
+Amount and expiry edits require a zero count at write time. Reducing
+capacity checks the current count.
 
 The offer ID identifies the grant batch. The grant carries no schedule
 origin or organization transfer permission. After commit, issuance uses the

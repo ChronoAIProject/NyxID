@@ -152,7 +152,8 @@ async fn validate(
     if !(1..=120).contains(&offer.title.chars().count())
         || offer.starts_at >= offer.ends_at
         || matches!(offer.expiry, OfferExpiry::At { at } if at < offer.ends_at)
-        || offer.max_claims < 1
+        || !(1..=9_007_199_254_740_991).contains(&offer.max_claims)
+        || offer.amount.checked_mul(offer.max_claims).is_err()
         || offer.max_claims < offer.count
         || all != refs.is_empty()
         || refs.len() > grants::MAX_SCOPED_SERVICES
@@ -175,11 +176,19 @@ async fn validate(
     Ok(())
 }
 
-fn replay(offer: CreditOffer, hash: &str) -> AppResult<CreditOffer> {
-    if offer.request_hash != hash {
+fn effective_offer(snapshot: OfferSnapshot) -> CreditOffer {
+    let mut offer = snapshot.offer;
+    if offer.state != OfferState::Draft && offer.ends_at <= snapshot.now.to_chrono() {
+        offer.state = OfferState::Ended;
+    }
+    offer
+}
+
+fn replay(saved: OfferSnapshot, hash: &str) -> AppResult<CreditOffer> {
+    if saved.offer.request_hash != hash {
         return Err(AppError::CreditOfferConflict("key_reused"));
     }
-    Ok(offer)
+    Ok(effective_offer(saved))
 }
 
 pub async fn create(
@@ -192,13 +201,25 @@ pub async fn create(
     let hash = hex::encode(Sha256::digest(
         serde_json::to_vec(&body).map_err(|_| invalid())?,
     ));
-    let rows = db.collection::<CreditOffer>(OFFERS);
-    if let Some(saved) = rows.find_one(doc! {"_id":&id}).await? {
+    let rows = db.collection::<OfferSnapshot>(OFFERS);
+    let saved = |id: &str| {
+        rows.find_one(doc! {"_id":id})
+            .projection(OfferSnapshot::projection())
+    };
+    if let Some(saved) = saved(&id).await? {
         return replay(saved, &hash);
     }
     let starts_at = parse_time(&body.starts_at)?;
     let ends_at = parse_time(&body.ends_at)?;
-    if ends_at <= app_now() {
+    let now = db
+        .aggregate([doc! {"$documents":[{}]}, doc! {"$project":{"now":"$$NOW"}}])
+        .await?
+        .try_next()
+        .await?
+        .and_then(|row| row.get_datetime("now").ok().copied())
+        .ok_or_else(|| AppError::Internal("Missing database time".into()))?
+        .to_chrono();
+    if ends_at <= now {
         return Err(invalid());
     }
     let mut offer = CreditOffer {
@@ -207,7 +228,7 @@ pub async fn create(
         count: 0,
         state: OfferState::Draft,
         created_by: actor.user_id.clone(),
-        created_at: app_now(),
+        created_at: now,
         request_hash: hash,
         title: body.title.trim().into(),
         amount: amount(&body.amount)?,
@@ -245,18 +266,10 @@ pub async fn create(
         })
         .await;
     if let Err(error) = result {
-        let saved = rows.find_one(doc! {"_id":&offer.id}).await?.ok_or(error)?;
+        let saved = saved(&offer.id).await?.ok_or(error)?;
         return replay(saved, &offer.request_hash);
     }
     Ok(offer)
-}
-
-pub fn effective_state(offer: &CreditOffer) -> OfferState {
-    if offer.state != OfferState::Draft && offer.ends_at <= app_now() {
-        OfferState::Ended
-    } else {
-        offer.state
-    }
 }
 
 pub async fn edit(
@@ -335,9 +348,6 @@ pub async fn edit(
             filter.insert("count", doc! {"$lte":v});
         }
         if original != (offer.amount, offer.expiry) {
-            if offer.count > 0 {
-                return Err(AppError::CreditOfferConflict("locked"));
-            }
             filter.insert("count", 0_i64);
         }
         let all = body.all_services.unwrap_or(offer.scope.all_services);
@@ -446,11 +456,13 @@ pub async fn offers(db: &Database, page: &Page) -> AppResult<Vec<CreditOffer>> {
     let n = page.size()?;
     let filter = page.filter(db, OFFERS, "created_at", doc! {}).await?;
     Ok(db
-        .collection::<CreditOffer>(OFFERS)
+        .collection::<OfferSnapshot>(OFFERS)
         .find(filter)
+        .projection(OfferSnapshot::projection())
         .sort(doc! {"created_at":-1,"_id":-1})
         .limit(n + 1)
         .await?
+        .map_ok(effective_offer)
         .try_collect()
         .await?)
 }

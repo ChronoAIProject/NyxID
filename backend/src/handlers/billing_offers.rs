@@ -29,7 +29,7 @@ use axum::{
         rejection::{JsonRejection, QueryRejection},
     },
     http::{HeaderMap, HeaderValue, header, request::Parts},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{get, patch, post},
 };
 use chrono::Utc;
@@ -65,12 +65,22 @@ pub fn admin_routes() -> Router<AppState> {
         .layer(axum::middleware::map_response(private))
 }
 
-pub(crate) struct Enabled;
-impl FromRequestParts<AppState> for Enabled {
-    type Rejection = AppError;
-    async fn from_request_parts(_: &mut Parts, state: &AppState) -> AppResult<Self> {
-        offers::require_enabled(&state.db, state.config.billing_allocations_enabled).await?;
-        Ok(Self)
+pub(crate) struct PublicOfferEnabled;
+impl FromRequestParts<AppState> for PublicOfferEnabled {
+    type Rejection = Response;
+    async fn from_request_parts(_: &mut Parts, state: &AppState) -> Result<Self, Response> {
+        match offers::require_enabled(&state.db, state.config.billing_allocations_enabled).await {
+            Ok(()) => Ok(Self),
+            Err(
+                error @ (AppError::SecurityReadinessUnavailable
+                | AppError::BillingProviderUnavailable(_)),
+            ) => {
+                let mut body = error.response_body();
+                body.message = "Credit offers are temporarily unavailable".into();
+                Err((error.status_code(), Json(body)).into_response())
+            }
+            Err(error) => Err(error.into_response()),
+        }
     }
 }
 
@@ -95,7 +105,7 @@ pub(crate) struct Admin(AuditActor);
 impl FromRequestParts<AppState> for Admin {
     type Rejection = AppError;
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> AppResult<Self> {
-        Enabled::from_request_parts(parts, state).await?;
+        offers::require_enabled(&state.db, state.config.billing_allocations_enabled).await?;
         let auth = AuthUser::from_request_parts(parts, state).await?;
         browser(&auth, &parts.headers)?;
         if parts.method != axum::http::Method::GET {
@@ -233,7 +243,7 @@ pub(crate) async fn list_credit_offers(
     security((), ("session_cookie" = []))
 )]
 pub(crate) async fn get_credit_offer(
-    _: Enabled,
+    _: PublicOfferEnabled,
     State(state): State<AppState>,
     Path(raw): Path<String>,
     OptionalAuthUser(auth): OptionalAuthUser,
@@ -254,8 +264,7 @@ pub(crate) async fn get_credit_offer(
         )?));
     }
     admit_address(&state, &headers, peer).await?;
-    let offer = offers::published(&state.db, &id).await?;
-    let status = offers::viewer_state(&state.db, &offer, user_id.as_deref()).await?;
+    let (offer, status) = offers::viewer_state(&state.db, &id, user_id.as_deref()).await?;
     Ok(Json(view(offer, status, None)?))
 }
 
@@ -273,7 +282,7 @@ pub struct ClaimCreditOffer {
     security(("session_cookie" = []))
 )]
 pub(crate) async fn claim_credit_offer(
-    _: Enabled,
+    _: PublicOfferEnabled,
     State(state): State<AppState>,
     Path(raw): Path<String>,
     auth: AuthUser,
@@ -325,7 +334,7 @@ pub struct AdminCreditOffer {
 impl From<CreditOffer> for AdminCreditOffer {
     fn from(o: CreditOffer) -> Self {
         Self {
-            state: admin::effective_state(&o),
+            state: o.state,
             service_limits: admin::limits(&o),
             id: o.id,
             version: o.version,

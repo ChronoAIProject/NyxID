@@ -76,48 +76,88 @@ pub enum ClaimState {
     Claimable,
 }
 
-fn state(offer: &CreditOffer, user: Option<&User>, now: DateTime<Utc>) -> ClaimState {
-    use ClaimState::*;
-    if offer.state == OfferState::Ended || offer.ends_at <= now {
-        return Ended;
+#[derive(serde::Deserialize)]
+struct OfferSnapshot {
+    offer: CreditOffer,
+    now: bson::DateTime,
+}
+
+impl OfferSnapshot {
+    fn projection() -> Document {
+        doc! {"_id":0, "offer":"$$ROOT", "now":"$$NOW"}
     }
-    if offer.state != OfferState::Active {
-        return Paused;
+
+    async fn published(db: &Database, id: &str, tx: Option<&mut ClientSession>) -> AppResult<Self> {
+        let rows = db.collection::<Self>(OFFERS);
+        let read = rows
+            .find_one(doc! {"_id":id,"state":{"$ne":"draft"}})
+            .projection(Self::projection());
+        match tx {
+            Some(tx) => read.session(tx).await?,
+            None => read.await?,
+        }
+        .ok_or_else(missing)
     }
-    if offer.starts_at > now {
-        return NotStarted;
+
+    fn state(&self, user: Option<&User>) -> ClaimState {
+        use ClaimState::*;
+        let offer = &self.offer;
+        let now = self.now.to_chrono();
+        if offer.state == OfferState::Ended || offer.ends_at <= now {
+            return Ended;
+        }
+        if offer.state != OfferState::Active {
+            return Paused;
+        }
+        if offer.starts_at > now {
+            return NotStarted;
+        }
+        if offer.count >= offer.max_claims {
+            return AllClaimed;
+        }
+        let Some(user) = user else { return SignedOut };
+        if !user.email_verified {
+            return VerifyEmail;
+        }
+        if !eligible(offer, user) {
+            return NotEligible;
+        }
+        Claimable
     }
-    if offer.count >= offer.max_claims {
-        return AllClaimed;
+
+    fn check_claim(&self, user: &User, version: i64) -> AppResult<()> {
+        use ClaimState::*;
+        match self.state(Some(user)) {
+            Ended => Err(AppError::CreditOfferConflict("ended")),
+            Paused => Err(AppError::CreditOfferConflict("paused")),
+            NotStarted => Err(AppError::CreditOfferConflict("not_started")),
+            AllClaimed => Err(AppError::CreditOfferConflict("all_claimed")),
+            VerifyEmail => Err(AppError::CreditOfferForbidden("verify_email")),
+            NotEligible | SignedOut => Err(AppError::CreditOfferForbidden("not_eligible")),
+            Claimable if self.offer.version != version => {
+                Err(AppError::CreditOfferConflict("stale"))
+            }
+            Claimable | Claimed => Ok(()),
+        }
     }
-    let Some(user) = user else { return SignedOut };
-    if !user.email_verified {
-        return VerifyEmail;
-    }
-    let eligible = match offer.audience {
-        OfferAudience::Both => true,
-        OfferAudience::After => user.created_at >= offer.join_at,
-        OfferAudience::Before => user.created_at < offer.join_at,
-    };
-    if !eligible || !user.is_active || !user.user_type.is_person() {
-        return NotEligible;
-    }
-    Claimable
 }
 
 pub async fn viewer_state(
     db: &Database,
-    offer: &CreditOffer,
+    id: &str,
     user_id: Option<&str>,
-) -> AppResult<ClaimState> {
+) -> AppResult<(CreditOffer, ClaimState)> {
+    let snapshot =
+        OfferSnapshot::published(&transaction_service::durable_database(db), id, None).await?;
     let user = match user_id {
         Some(id) => person(db, id).await?,
         None => None,
     };
-    Ok(match state(offer, user.as_ref(), app_now()) {
+    let status = match snapshot.state(user.as_ref()) {
         ClaimState::SignedOut if user_id.is_some() => ClaimState::NotEligible,
         status => status,
-    })
+    };
+    Ok((snapshot.offer, status))
 }
 
 async fn person(db: &Database, id: &str) -> AppResult<Option<User>> {
@@ -133,6 +173,27 @@ async fn person(db: &Database, id: &str) -> AppResult<Option<User>> {
         .await?)
 }
 
+fn eligible(offer: &CreditOffer, user: &User) -> bool {
+    user.is_active
+        && user.user_type.is_person()
+        && match offer.audience {
+            OfferAudience::Both => true,
+            OfferAudience::After => user.created_at >= offer.join_at,
+            OfferAudience::Before => user.created_at < offer.join_at,
+        }
+}
+
+fn claim_filter() -> Document {
+    doc! {
+        "state": "active",
+        "$expr": {"$and": [
+            {"$lte": ["$starts_at", "$$NOW"]},
+            {"$gt": ["$ends_at", "$$NOW"]},
+            {"$lt": ["$count", "$max_claims"]},
+        ]},
+    }
+}
+
 pub async fn claimable(db: &Database, user_id: &str) -> AppResult<Vec<CreditOffer>> {
     let Some(user) = person(db, user_id).await? else {
         return Ok(vec![]);
@@ -140,24 +201,14 @@ pub async fn claimable(db: &Database, user_id: &str) -> AppResult<Vec<CreditOffe
     if !user.email_verified {
         return Ok(vec![]);
     }
-    let now = app_now();
-    let at = bson::DateTime::from_chrono(now);
-    let offers: Vec<CreditOffer> = db
+    let mut available: Vec<_> = db
         .collection::<CreditOffer>(OFFERS)
-        .find(doc! {
-            "state": "active",
-            "starts_at": {"$lte": at},
-            "ends_at": {"$gt": at},
-            "$expr": {"$lt": ["$count", "$max_claims"]},
-        })
+        .find(claim_filter())
         .sort(doc! {"ends_at": 1, "_id": 1})
         .await?
+        .try_filter(|offer| std::future::ready(eligible(offer, &user)))
         .try_collect()
         .await?;
-    let mut available: Vec<_> = offers
-        .into_iter()
-        .filter(|o| state(o, Some(&user), now) == ClaimState::Claimable)
-        .collect();
     if !available.is_empty() {
         let ids: Vec<_> = available.iter().map(|o| claim_id(&o.id, user_id)).collect();
         let claimed: std::collections::HashSet<String> = db
@@ -173,11 +224,11 @@ pub async fn claimable(db: &Database, user_id: &str) -> AppResult<Vec<CreditOffe
 }
 
 pub async fn published(db: &Database, id: &str) -> AppResult<CreditOffer> {
-    transaction_service::durable_database(db)
-        .collection::<CreditOffer>(OFFERS)
-        .find_one(doc! {"_id":id,"state":{"$ne":"draft"}})
-        .await?
-        .ok_or_else(missing)
+    Ok(
+        OfferSnapshot::published(&transaction_service::durable_database(db), id, None)
+            .await?
+            .offer,
+    )
 }
 
 pub async fn receipt(db: &Database, id: &str, user: &str) -> AppResult<Option<CreditGrant>> {
@@ -213,12 +264,7 @@ impl Claim<'_> {
     async fn save(&self, tx: &mut ClientSession) -> AppResult<CreditOffer> {
         let db = self.db;
         let user_id = &self.actor.user_id;
-        let rows = db.collection::<CreditOffer>(OFFERS);
-        let offer = rows
-            .find_one(doc! {"_id":self.id,"state":{"$ne":"draft"}})
-            .session(&mut *tx)
-            .await?
-            .ok_or_else(missing)?;
+        let snapshot = OfferSnapshot::published(db, self.id, Some(tx)).await?;
         let id = claim_id(self.id, user_id);
         let claims = db.collection::<CreditOfferClaim>(CLAIMS);
         if claims
@@ -227,7 +273,7 @@ impl Claim<'_> {
             .await?
             .is_some()
         {
-            return Ok(offer);
+            return Ok(snapshot.offer);
         }
         let user = db
             .collection::<User>(USERS)
@@ -235,21 +281,9 @@ impl Claim<'_> {
             .session(&mut *tx)
             .await?
             .ok_or(AppError::CreditOfferForbidden("not_eligible"))?;
-        let now = app_now();
-        use ClaimState::*;
-        match state(&offer, Some(&user), now) {
-            Ended => return Err(AppError::CreditOfferConflict("ended")),
-            Paused => return Err(AppError::CreditOfferConflict("paused")),
-            NotStarted => return Err(AppError::CreditOfferConflict("not_started")),
-            AllClaimed => return Err(AppError::CreditOfferConflict("all_claimed")),
-            VerifyEmail => return Err(AppError::CreditOfferForbidden("verify_email")),
-            NotEligible | SignedOut => return Err(AppError::CreditOfferForbidden("not_eligible")),
-            Claimable => {}
-            Claimed => return Ok(offer),
-        }
-        if offer.version != self.version {
-            return Err(AppError::CreditOfferConflict("stale"));
-        }
+        snapshot.check_claim(&user, self.version)?;
+        let now = snapshot.now.to_chrono();
+        let offer = snapshot.offer;
         org_membership_authority::fence_live_member(db, user_id, tx)
             .await
             .map_err(ineligible_on_conflict)?;
@@ -282,20 +316,18 @@ impl Claim<'_> {
             .await?;
         grants::insert_grants(db, &[grant], Some(tx)).await?;
         audit(db, tx, self.actor, "billing.offer.claimed", &offer).await?;
-        let filter = doc! {
-            "_id": self.id, "version": self.version, "state": "active",
-            "$expr": {"$and": [
-                {"$lte": ["$starts_at", "$$NOW"]},
-                {"$gt": ["$ends_at", "$$NOW"]},
-                {"$lt": ["$count", "$max_claims"]},
-            ]},
-        };
-        let result = rows
+        let mut filter = claim_filter();
+        filter.insert("_id", self.id);
+        filter.insert("version", self.version);
+        let result = db
+            .collection::<CreditOffer>(OFFERS)
             .update_one(filter, doc! {"$inc": {"count": 1_i64}})
-            .session(tx)
+            .session(&mut *tx)
             .await?;
         if result.matched_count == 0 {
-            return Err(AppError::CreditOfferConflict("ended"));
+            let current = OfferSnapshot::published(db, self.id, Some(tx)).await?;
+            current.check_claim(&user, self.version)?;
+            return Err(AppError::CreditOfferConflict("stale"));
         }
         Ok(offer)
     }
