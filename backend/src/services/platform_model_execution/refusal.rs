@@ -9,21 +9,26 @@ pub(super) struct Refusal<'a> {
     pub zero_consumption: bool,
 }
 
-fn vertex_not_found(body: &Value, allow_list: bool) -> bool {
+fn vertex_claude_status(body: &Value, status: u16, allow_list: bool) -> Option<&'static str> {
+    let expected = match status {
+        404 => "NOT_FOUND",
+        _ => adapters::google_refusal_status(status)?,
+    };
     let envelope = match body.as_array().map(Vec::as_slice) {
         Some([only]) if allow_list => only,
-        Some(_) => return false,
-        None => body,
+        None if status == 404 => body,
+        _ => return None,
     };
-    envelope.as_object().is_some_and(|o| o.len() == 1)
-        && envelope["error"].as_object().is_some_and(|e| {
-            e.keys()
-                .all(|k| matches!(k.as_str(), "code" | "status" | "message" | "details"))
-                && e.get("code").and_then(Value::as_u64) == Some(404)
-                && e.get("message").is_none_or(Value::is_string)
-                && e.get("details").is_none_or(Value::is_array)
-                && envelope["error"]["status"] == "NOT_FOUND"
-        })
+    let error = envelope.get("error")?.as_object()?;
+    (envelope.as_object()?.len() == 1
+        && error
+            .keys()
+            .all(|k| matches!(k.as_str(), "code" | "status" | "message" | "details"))
+        && error.get("code")?.as_u64() == Some(u64::from(status))
+        && error.get("message").is_none_or(Value::is_string)
+        && error.get("details").is_none_or(Value::is_array)
+        && error.get("status")? == expected)
+        .then_some(expected)
 }
 
 pub(super) async fn read<'a>(
@@ -34,15 +39,16 @@ pub(super) async fn read<'a>(
     streaming: bool,
 ) -> Refusal<'a> {
     let status = response.status().as_u16();
-    let partner_not_found = status == 404
-        && matches!(
-            route.target,
-            RouteTarget::VertexPublisher {
-                publisher: VertexPublisher::Anthropic,
-                ..
-            }
-        );
-    let allow_list = streaming
+    let vertex_claude = matches!(
+        route.target,
+        RouteTarget::VertexPublisher {
+            publisher: VertexPublisher::Anthropic,
+            ..
+        }
+    );
+    let partner_not_found = status == 404 && vertex_claude;
+    let allow_list = vertex_claude
+        && streaming
         && response
             .headers()
             .get(http::header::CONTENT_TYPE)
@@ -61,19 +67,15 @@ pub(super) async fn read<'a>(
             .and_then(Result::ok)
     };
     let parsed = body.as_ref().and_then(|b| contract_usage::parse(b).ok());
-    if partner_not_found {
-        let unavailable = parsed
+    if partner_not_found || allow_list && parsed.as_ref().is_some_and(Value::is_array) {
+        let certified = parsed
             .as_ref()
-            .is_some_and(|v| vertex_not_found(v, allow_list));
+            .and_then(|v| vertex_claude_status(v, status, allow_list));
         // This envelope's details are opaque, including typed ErrorInfo entries.
         return Refusal {
             route_id: &route.id,
-            codes: if unavailable {
-                doc! {"status":"NOT_FOUND"}
-            } else {
-                Document::new()
-            },
-            zero_consumption: unavailable,
+            codes: certified.map(|s| doc! {"status":s}).unwrap_or_default(),
+            zero_consumption: certified.is_some(),
         };
     }
     let zero_consumption = eligible

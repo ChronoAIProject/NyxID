@@ -10,17 +10,22 @@ pub(super) fn parse(bytes: &[u8]) -> AppResult<Value> {
 
 const CLAUDE_CACHE_COUNTERS: [&str; 2] = ["cache_read_input_tokens", "cache_creation_input_tokens"];
 
-/// A null update leaves the cumulative value unchanged. Remove only the
-/// nullable counters before validating the individual snapshot.
+/// Initial cache totals follow JSON Usage. A null delta leaves the
+/// cumulative value unchanged. Missing counters remain unknown.
 pub(super) fn claude_stream_update(event: &mut Value) {
-    let usage = match event["type"].as_str() {
-        Some("message_start") => event.pointer_mut("/message/usage"),
-        Some("message_delta") => event.get_mut("usage"),
-        _ => None,
+    let (usage, initial) = match event["type"].as_str() {
+        Some("message_start") => (event.pointer_mut("/message/usage"), true),
+        Some("message_delta") => (event.get_mut("usage"), false),
+        _ => return,
     };
     if let Some(fields) = usage.and_then(Value::as_object_mut) {
         for key in CLAUDE_CACHE_COUNTERS.into_iter().chain(["input_tokens"]) {
-            if fields.get(key).is_some_and(Value::is_null) {
+            if !fields.get(key).is_some_and(Value::is_null) {
+                continue;
+            }
+            if initial && key != "input_tokens" {
+                fields.insert(key.into(), Value::from(0));
+            } else {
                 fields.remove(key);
             }
         }
@@ -322,7 +327,7 @@ pub(super) fn evidence(
     if !super::certification::family_contract(c) {
         return adapters::evidence(native, usage);
     }
-    // Stream updates have already omitted null counters. In a complete JSON
+    // Stream counters have already been normalized. In a complete JSON
     // response only explicit cache nulls denote zero. Missing keys stay absent.
     let mut normalized = std::borrow::Cow::Borrowed(usage);
     if native == Native::Claude {

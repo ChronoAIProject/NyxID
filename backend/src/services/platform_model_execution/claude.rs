@@ -26,7 +26,16 @@ pub(super) fn enforces_schema(body: &Value) -> bool {
             .is_some_and(|tools| tools.iter().any(|tool| tool["strict"] == true))
 }
 
-pub(super) fn options(native_model: &str, body: &mut Value) -> AppResult<()> {
+pub(super) fn prepare_request(native_model: &str, body: &mut Value) -> AppResult<()> {
+    // Chat can send an empty string beside tool calls even without a saved turn.
+    // Normalize before comparing history, preserving messages with only empty text.
+    for message in body["messages"].as_array_mut().ok_or_else(unsupported)? {
+        let parts = message["content"].as_array_mut().ok_or_else(unsupported)?;
+        let keep = |part: &Value| part["type"] != "text" || part["text"] != "";
+        if parts.len() > 1 && parts.iter().any(keep) {
+            parts.retain(keep);
+        }
+    }
     let forced_tools = match native_model {
         "claude-opus-5-5" | "claude-opus-5-6" | "claude-sonnet-5-5" | "claude-sonnet-5-6"
         | "claude-fable-5-2" => false,

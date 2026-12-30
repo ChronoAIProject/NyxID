@@ -272,13 +272,30 @@ fn null_message_delta_counters_preserve_the_start_snapshot() {
     assert_eq!(e.writes[&CacheTtl::FiveMinutes], 4);
     assert_eq!(e.writes[&CacheTtl::OneHour], 1);
     assert!(plan.tariff.usage(&e).is_ok());
-    for key in [
-        "input_tokens",
-        "cache_read_input_tokens",
-        "cache_creation_input_tokens",
-    ] {
+    let mut initial = usage();
+    initial["cache_read_input_tokens"] = Value::Null;
+    initial["cache_creation_input_tokens"] = Value::Null;
+    let zero = decode(&initial, &update).unwrap();
+    assert_eq!((zero.cache_read, zero.cache_write), (Some(0), Some(0)));
+    assert!(plan.tariff.usage(&zero).is_ok());
+    let replaced = decode(&initial, &start).unwrap();
+    assert_eq!(
+        (replaced.cache_read, replaced.cache_write),
+        (Some(2), Some(5))
+    );
+    let mut conflicting = start.clone();
+    conflicting["cache_creation_input_tokens"] = Value::Null;
+    assert!(
+        plan.tariff
+            .usage(&decode(&conflicting, &update).unwrap())
+            .is_err()
+    );
+    initial["input_tokens"] = Value::Null;
+    assert!(decode(&initial, &update).is_err());
+    assert!(decode(&initial, &start).is_ok());
+    for key in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
         let mut absent = start.clone();
-        absent[key] = Value::Null;
+        absent.as_object_mut().unwrap().remove(key);
         assert!(decode(&absent, &update).is_err());
         assert!(decode(&absent, &start).is_ok());
     }
@@ -385,6 +402,45 @@ async fn claude_final_stops_settle_without_replaying_or_exposing_failed_tools() 
     );
     server.verify().await;
     state.db.drop().await.unwrap();
+}
+
+#[test]
+fn empty_text_beside_a_call_is_omitted_before_hashing_without_a_record() {
+    for vertex in [true, false] {
+        let (mut plan, mut request) = configuration(Native::Claude, vertex);
+        contract_tests::upgrade(&mut plan, "claude-haiku-5-5");
+        request.body["model"] = json!(plan.model.public_id);
+        request.body["messages"] = json!([
+            {"role":"user","content":""},
+            {"role":"assistant","content":"","tool_calls":[
+                {"id":"call_a","type":"function","function":{"name":"check","arguments":"{}"}}
+            ]},
+            {"role":"tool","tool_call_id":"call_a","content":"ok"}
+        ]);
+        let prepare = |body| {
+            let request = Request::parse(&http::Method::POST, "chat/completions", body).unwrap();
+            adapters::prepare(&plan.model, &plan.routes[0], plan.tariff.tariff(), &request).unwrap()
+        };
+        let empty = prepare(request.body.clone());
+        let messages = &empty.body["messages"];
+        assert_eq!(messages[0]["content"], json!([{"type":"text","text":""}]));
+        assert_eq!(
+            messages[1]["content"],
+            json!([{"type":"tool_use","id":"call_a","name":"check","input":{}}])
+        );
+        assert_eq!(messages[2]["content"][0]["tool_use_id"], "call_a");
+        request.body["messages"][1]["content"] = Value::Null;
+        let omitted = prepare(request.body.clone());
+        assert!(empty.claude_prefix.is_some() && empty.claude_prefix == omitted.claude_prefix);
+        request.body["messages"][1]["content"] = json!([
+            {"type":"text","text":""}, {"type":"text","text":" \n"}, {"type":"text","text":""}
+        ]);
+        let mixed = prepare(request.body);
+        let parts = mixed.body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["text"], " \n");
+        assert_eq!(parts[1]["type"], "tool_use");
+    }
 }
 
 #[tokio::test]
@@ -667,7 +723,7 @@ async fn vertex_partner_not_found_releases_only_exact_pre_output_refusals() {
 }
 
 #[tokio::test]
-async fn vertex_stream_accepts_only_a_single_json_not_found_and_omits_details() {
+async fn vertex_claude_stream_accepts_only_a_single_json_refusal_and_omits_details() {
     let (capture, _guard) = super::review::capture_warnings();
     let (state, plan, mut request) = setup("claude-sonnet-5-6", true).await;
     let server = MockServer::start().await;
@@ -680,23 +736,43 @@ async fn vertex_stream_accepts_only_a_single_json_not_found_and_omits_details() 
     bad_details["error"]["details"] = json!({});
     let mut extra = denial.clone();
     extra["error"]["usage"] = json!({});
-    for (streaming, mime, body, valid) in [
-        (false, "application/json", denial.clone(), true),
-        (true, "application/json", denial.clone(), true),
-        (true, "application/json; charset=utf-8", list.clone(), true),
-        (false, "application/json", list.clone(), false),
-        (true, "text/event-stream", list.clone(), false),
-        (true, "application/json", json!([]), false),
-        (true, "application/json", json!([denial, denial]), false),
-        (true, "application/json", json!([list]), false),
-        (true, "application/json", json!([bad_details]), false),
-        (true, "application/json", json!([extra]), false),
+    let refusal = |code: u16, status: &str| {
+        let mut body = list.clone();
+        body[0]["error"]["code"] = json!(code);
+        body[0]["error"]["status"] = json!(status);
+        body
+    };
+    let json = "application/json";
+    for (http_status, streaming, mime, body, valid) in [
+        (404, false, json, denial.clone(), true),
+        (404, true, json, denial.clone(), true),
+        (
+            404,
+            true,
+            "application/json; charset=utf-8",
+            list.clone(),
+            true,
+        ),
+        (401, true, json, refusal(401, "UNAUTHENTICATED"), true),
+        (403, true, json, refusal(403, "PERMISSION_DENIED"), true),
+        (429, true, json, refusal(429, "RESOURCE_EXHAUSTED"), true),
+        (429, false, json, refusal(429, "RESOURCE_EXHAUSTED"), false),
+        (429, true, json, refusal(429, "PERMISSION_DENIED"), false),
+        (403, true, json, refusal(401, "PERMISSION_DENIED"), false),
+        (500, true, json, refusal(500, "INTERNAL"), false),
+        (404, false, json, list.clone(), false),
+        (404, true, "text/event-stream", list.clone(), false),
+        (404, true, json, json!([]), false),
+        (404, true, json, json!([denial, denial]), false),
+        (404, true, json, json!([list]), false),
+        (404, true, json, json!([bad_details]), false),
+        (404, true, json, json!([extra]), false),
     ] {
         request.streaming = streaming;
         request.body["stream"] = json!(streaming);
         let mock = Mock::given(method("POST"))
             .and(path_regex("^/v1/"))
-            .respond_with(ResponseTemplate::new(404).set_body_raw(body.to_string(), mime))
+            .respond_with(ResponseTemplate::new(http_status).set_body_raw(body.to_string(), mime))
             .expect(1)
             .mount_as_scoped(&server)
             .await;
@@ -712,11 +788,17 @@ async fn vertex_stream_accepts_only_a_single_json_not_found_and_omits_details() 
             .unwrap()
             .unwrap();
         if valid {
-            assert!(matches!(error, AppError::NotFound(_)));
+            match http_status {
+                404 => assert!(matches!(error, AppError::NotFound(_))),
+                403 => assert!(matches!(error, AppError::Forbidden(_))),
+                401 | 429 => assert!(matches!(error, AppError::ServicePoolCoolingDown)),
+                _ => unreachable!(),
+            }
             assert_eq!(row.get_str("state").unwrap(), "zero_consumption");
+            let envelope = body.get(0).unwrap_or(&body);
             assert_eq!(
                 row.get_document("provider_refusal").unwrap(),
-                &doc! {"status":"NOT_FOUND"}
+                &doc! {"status":envelope["error"]["status"].as_str().unwrap()}
             );
         } else {
             assert!(matches!(error, AppError::BillingProviderUnavailable(_)));
@@ -733,6 +815,48 @@ async fn vertex_stream_accepts_only_a_single_json_not_found_and_omits_details() 
         }
     }
     state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn refusal_lists_require_the_vertex_claude_transport_and_unique_keys() {
+    for (native, vertex) in [
+        (Native::Claude, true),
+        (Native::Claude, false),
+        (Native::Gemini, true),
+        (Native::GptOss, true),
+        (Native::Responses, false),
+    ] {
+        let (plan, _) = configuration(native, vertex);
+        for (raw, valid) in [
+            (
+                r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}]"#,
+                true,
+            ),
+            (
+                r#"[{"error":{"code":429,"code":429,"status":"RESOURCE_EXHAUSTED"}}]"#,
+                false,
+            ),
+            (
+                r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":{}}}]"#,
+                false,
+            ),
+            (
+                r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","other":1}}]"#,
+                false,
+            ),
+        ] {
+            let response = http::Response::builder()
+                .status(429)
+                .header("content-type", "application/json")
+                .body(reqwest::Body::from(raw))
+                .unwrap();
+            let result = refusal::read(response.into(), &plan.routes[0], native, false, true).await;
+            assert_eq!(
+                result.zero_consumption,
+                valid && vertex && native == Native::Claude
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -791,18 +915,20 @@ async fn vertex_stream_not_found_uses_the_next_route_once() {
 }
 
 #[tokio::test]
-async fn claude_text_streams_before_refusal_and_only_message_stop_completes_a_broken_connection() {
+async fn claude_stream_finishes_at_message_stop_and_rejects_unknown_stops_after_text() {
     use tokio::sync::mpsc;
     use tokio_stream::wrappers::ReceiverStream;
 
     assert!(!claude::enforces_schema(
         &json!({"tools":[{"input_schema":{}},{"strict":false}]})
     ));
-    for (reason, enforced, complete) in [
+    for (reason, enforced, reset) in [
         ("refusal", false, true),
         ("end_turn", false, false),
-        ("end_turn", true, true),
         ("end_turn", true, false),
+        ("future_stop", false, false),
+        ("interrupted", false, true),
+        ("interrupted", true, true),
     ] {
         let (state, plan, mut request) = setup("claude-sonnet-5-6", false).await;
         request.streaming = true;
@@ -849,24 +975,32 @@ async fn claude_text_streams_before_refusal_and_only_message_stop_completes_a_br
                     1
                 );
             }
-            if complete {
+            if reason != "interrupted" {
                 upstream
                     .send(Ok(bytes::Bytes::copy_from_slice(end.as_bytes())))
                     .await
                     .unwrap();
             }
-            upstream
-                .send(Err(std::io::ErrorKind::ConnectionReset.into()))
-                .await
-                .unwrap();
+            if reset {
+                upstream
+                    .send(Err(std::io::ErrorKind::ConnectionReset.into()))
+                    .await
+                    .unwrap();
+            }
         };
-        let (result, ()) = tokio::join!(consume(&ctx, &plan, accepted, Some(&tx)), send);
+        // Keep the sender alive past message_stop to detect any extra read.
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(consume(&ctx, &plan, accepted, Some(&tx)), send)
+        })
+        .await
+        .expect("Claude stream must finish without waiting for EOF");
+        drop(upstream);
         drop(tx);
         let mut rest = String::new();
         while let Some(frame) = rx.recv().await {
             rest.push_str(std::str::from_utf8(&frame.unwrap()).unwrap());
         }
-        if complete {
+        if matches!(reason, "end_turn" | "refusal") {
             result.unwrap();
             assert_eq!(rest.matches("first").count(), usize::from(enforced));
             assert!(rest.contains(if reason == "refusal" {
@@ -893,8 +1027,19 @@ async fn claude_text_streams_before_refusal_and_only_message_stop_completes_a_br
                 1
             );
         } else {
-            assert!(result.is_err());
+            assert!(
+                matches!(result, Err(AppError::BillingProviderUnavailable(reason)) if reason == "model_usage_pending")
+            );
             assert!(rest.is_empty());
+            assert_eq!(
+                state
+                    .db
+                    .collection::<Document>("usage_meter")
+                    .count_documents(doc! {"model_tariff.evidence_digest":{"$type":"string"}})
+                    .await
+                    .unwrap(),
+                0
+            );
             assert_eq!(
                 attempts
                     .count_documents(doc! {"state":"pending_review","output_possible":!enforced})

@@ -815,8 +815,11 @@ Vertex Claude 404, the gateway returns HTTP 404 (`not_found`, 1003) with
 “Not found: This model is not available yet.” Cooling routes are skipped.
 The duplicate-free JSON envelope contains only `error`, with numeric `code: 404`,
 `status: NOT_FOUND`, an optional string `message` and an optional `details` array.
-Only `streamRawPredict` also accepts an `application/json` array containing
-exactly one such envelope. Extra fields, a direct Anthropic 404, and errors
+Only Vertex Claude `streamRawPredict` also accepts an `application/json` array
+containing exactly one such envelope. The numeric code must match the HTTP
+status and the corresponding status name must be `UNAUTHENTICATED` (401),
+`PERMISSION_DENIED` (403), `NOT_FOUND` (404) or `RESOURCE_EXHAUSTED` (429).
+Extra fields, a direct Anthropic 404, and errors
 after successful headers do not qualify. If the last attempted route returned a certified
 403, the gateway returns HTTP 403 (`forbidden`, 1002) with “The model
 provider refused access to this model.” A final 401 or 429, or a request
@@ -842,8 +845,9 @@ ordinary text immediately. A later refusal ends the stream with `content_filter`
 The executor holds text until the terminal reason and settlement only for
 [JSON schema output or strict tools](https://platform.claude.com/docs/en/build-with-claude/structured-outputs)
 on the native request. The Chat gateway currently admits neither option for
-Claude. A transport error after a complete `message_stop` preserves the final
-response. A break before that event cannot complete the public stream.
+Claude. A valid Claude `message_stop` ends the read immediately, even on an open
+connection. An earlier break or an unknown stop reason ends delivery with a
+stream error and no completion marker.
 Gemini and Claude v2 commit private function-call state before sending the
 tool-calls chunk. Public chunks omit native identifiers, headers, reasoning
 state, signatures and error bodies. With serving readiness for
@@ -874,7 +878,7 @@ route UUID stay out of public responses and operator review summaries.
 
 The executor reads at most 16 KiB of error JSON. For Vertex it keeps
 `error.status` and up to four `reason` and `domain` pairs in `error_info`
-from typed `google.rpc.ErrorInfo` details. Vertex Claude 404s ignore all
+from typed `google.rpc.ErrorInfo` details. Vertex Claude 404s and refusal arrays ignore all
 details and retain only the certified status. A Gemini 403 with
 `PERMISSION_DENIED` and Google's exact paid-account and supported-region
 eligibility message sets `reason: billing_account_ineligible`. No message
@@ -1374,8 +1378,9 @@ the exact configured TTL breakdown.
   `inference_geo` and `speed` mean absent and do not erase earlier stream data.
   In a complete JSON [Usage](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/usage.py)
   object, explicit null `cache_read_input_tokens` and `cache_creation_input_tokens`
-  count as zero. Missing keys remain unknown. In a stream, null input and cache
-  counters leave prior numbers unchanged. The final
+  count as zero. The same rule applies to `message_start`. Missing keys remain
+  unknown. Null input and cache counters in a stream delta leave prior numbers
+  unchanged. The final
   [MessageDeltaUsage](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/message_delta_usage.py)
   supplies a numeric `output_tokens`. The merged evidence requires nonnegative
   integers for input, output and both cache totals.
@@ -1430,8 +1435,11 @@ The same one-hour encrypted store holds one record per assistant message
 with reasoning and tool calls, keyed by the first public call ID, acting person
 and public model. It retains signed and redacted blocks, text boundaries, call
 ID mappings and comparison digests. It excludes visible text, tool arguments,
-results and prompts. Storage and replay both omit empty text blocks, including
-empty boundaries in older records. The adapter restores native call and result IDs and
+results and prompts. Before computing the history prefix, the Claude adapter
+removes empty text blocks beside other content, even without a matching record.
+Messages containing only empty text stay unchanged. Storage and replay omit
+empty text blocks, including empty boundaries in older records.
+The adapter restores native call and result IDs and
 the original block order only when the route, credential reference, system,
 tools, preceding messages and visible answer match. Changed or expired
 history omits the reasoning. See [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking).

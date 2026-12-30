@@ -49,6 +49,15 @@ pub(super) fn invalid_response() -> AppError {
     AppError::BillingProviderUnavailable("model_usage_pending".into())
 }
 
+pub(super) fn google_refusal_status(status: u16) -> Option<&'static str> {
+    match status {
+        401 => Some("UNAUTHENTICATED"),
+        403 => Some("PERMISSION_DENIED"),
+        429 => Some("RESOURCE_EXHAUSTED"),
+        _ => None,
+    }
+}
+
 /// Only documented pre-inference error envelopes certify zero consumption.
 /// A status alone (including 429 from an intermediary) is not such evidence.
 pub(super) fn zero_consumption(native: Native, status: u16, body: &[u8]) -> bool {
@@ -79,12 +88,7 @@ pub(super) fn zero_consumption(native: Native, status: u16, body: &[u8]) -> bool
     let kind = value["error"]["type"].as_str();
     let code = value["error"]["code"].as_str();
     let google = value["error"]["code"].as_u64() == Some(u64::from(status))
-        && matches!(
-            (status, value["error"]["status"].as_str()),
-            (401, Some("UNAUTHENTICATED"))
-                | (403, Some("PERMISSION_DENIED"))
-                | (429, Some("RESOURCE_EXHAUSTED"))
-        );
+        && google_refusal_status(status).is_some_and(|s| value["error"]["status"] == s);
     match native {
         Native::Gemini | Native::GptOss => google,
         Native::Claude => {
@@ -600,7 +604,7 @@ pub(super) fn prepare_with_signatures(
         Native::Gemini => gemini_request(request, signatures)?,
         Native::Claude => {
             let mut body = crate::services::pool_ai_service::anthropic_request(&request.body)?;
-            super::claude::options(&native_model, &mut body)?;
+            super::claude::prepare_request(&native_model, &mut body)?;
             if super::certification::family_contract(&tariff.contract) {
                 claude_prefix = Some(super::claude::restore(&mut body, route, signatures)?);
             }

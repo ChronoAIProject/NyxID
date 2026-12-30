@@ -809,13 +809,11 @@ pub(crate) async fn consume(
     let status = response.status().as_u16();
     let mut upstream = response.bytes_stream();
     let read = async {
-        while let Some(chunk) = upstream.next().await {
-            let chunk = match chunk {
-                Ok(chunk) => chunk,
-                // message_stop completes Messages independently of transport EOF.
-                Err(_) if native == adapters::Native::Claude && decoder.terminal => break,
-                Err(_) => return Err(adapters::invalid_response()),
-            };
+        // Claude message_stop completes the stream even if the connection stays open.
+        while !(native == adapters::Native::Claude && decoder.terminal)
+            && let Some(chunk) = upstream.next().await
+        {
+            let chunk = chunk.map_err(|_| adapters::invalid_response())?;
             size = size
                 .checked_add(chunk.len())
                 .filter(|n| *n <= maximum)
