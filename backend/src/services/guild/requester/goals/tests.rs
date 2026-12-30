@@ -1300,6 +1300,58 @@ async fn an_endless_history_says_that_older_work_was_left_out() {
 }
 
 #[tokio::test]
+async fn private_workspace_search_finds_everyday_requests() {
+    scenario_with("What can I do in my workspace?", async |c| {
+        reconnect::directory(c).await;
+        let services = [crate::handlers::mcp_transport::personal_catalog(&c.state, &c.chat).await];
+        let create = "nyxid__guild_create_work";
+        let draft = "nyxid__draft_workspace";
+        let mut misses = Vec::new();
+        for (query, expected) in [
+            ("hand work to", create),
+            ("give work to", create),
+            ("assign", create),
+            ("delegate", create),
+            ("ask an agent to do", create),
+            ("new task", create),
+            ("new goal", create),
+            ("new work", create),
+            ("issue", create),
+            ("ticket", create),
+            ("start a new goal", create),
+            ("start a goal", create),
+            ("start workspace work", create),
+            (
+                "Which tools can you use to hand work to an agent in a workspace?",
+                create,
+            ),
+            ("who is working on what", "nyxid__guild_list_open_work"),
+            ("what is waiting for me", "nyxid__workspace_answer"),
+            ("what needs me", "nyxid__workspace_answer"),
+            ("list workspaces", "nyxid__guild_list_workspaces"),
+            ("list agents", "nyxid__guild_list_agents"),
+            ("add an agent", draft),
+            ("add a department", draft),
+            ("change the coordinator", draft),
+            ("make a schedule", "nyxid__workspace_recurring"),
+        ] {
+            let found = mcp_service::search_all_tools(&services, query);
+            let top: Vec<_> = found
+                .matches
+                .iter()
+                .take(3)
+                .map(|t| t.name.as_str())
+                .collect();
+            if !top.contains(&expected) {
+                misses.push(format!("{query:?} expected {expected}, got {top:?}"));
+            }
+        }
+        assert!(misses.is_empty(), "{}", misses.join("\n"));
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn discovery_and_calls_reject_revocation_foreign_assignment_and_other_threads() {
     scenario(async |c| {
         let args = c.goal().await;
