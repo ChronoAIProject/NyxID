@@ -668,7 +668,14 @@ async fn inactive_gate_stops_automatic_closure_and_claims_stop_at_end_time() {
     );
     assert_eq!(f.claim(&id, &f.admin).await.0, StatusCode::NOT_FOUND);
     f.enable().await;
-    offers::end_due(&f.db, true).await.unwrap();
+    let mut config = crate::test_utils::test_app_config();
+    config.billing_allocations_enabled = true;
+    let reconciler = crate::services::billing::reconcile::BillingReconciler::new(
+        f.db.clone(),
+        None,
+        std::sync::Arc::new(config),
+    );
+    reconciler.run_once().await.unwrap();
     assert_eq!(
         row.find_one(filter)
             .await

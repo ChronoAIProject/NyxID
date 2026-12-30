@@ -466,6 +466,9 @@ impl BillingReconciler {
             "credit_offers",
             super::offers::end_due(&self.db, self.config.billing_allocations_enabled).await,
         );
+        if !continue_reconcile() {
+            return Ok(stats);
+        }
         if let Some(schedule_stats) = report.record(
             "schedules",
             super::schedules::disburse_due(
