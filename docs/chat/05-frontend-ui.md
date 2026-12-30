@@ -1214,13 +1214,31 @@ setup card opens in graph view for teams of any size. Each sub-department
 has its own box connected to its parent, as on the [Map](#map). Use
 **Tree view** and **Graph view** to switch within the card. Pan and zoom
 stay inside the graph. Phones show the tree list without a toolbar.
-Both views show agents only. Audience and payer appear separately. Each
-supported agent’s job supplies the proposed workspace description in access
-review. A separate private sharing draft keeps its named destination and
-consent generation.
-Only an unbound draft offers a destination picker. The owner reviews the
-same sharing dialog as the board and explicitly saves it. Chat text cannot open
-this dialog or change sharing by itself.
+Both views show agents only. Below the diagram, the draft shows the audience,
+payers and what the coordinator can read. A create-ready draft also shows
+costs, daily starts and spending limits before the first confirmation.
+
+Each filled role has a row in proposal order. The row shows who can
+assign work, whether the specialist can create work for others, the
+payer, permission mode and model. The card and individual review show
+the public description from the sharing proposal. For connected agents,
+the job is the public description. Existing and requested access stay
+visible without expanding the row. Existing access includes the current
+model and permission mode when available. An empty section says **None**.
+The review distinguishes selected skills from those a new specialist
+inherits.
+
+Both views show each connection's name and ID and every operation's
+name, ID, method and path. A limited selection states that no other
+operations are included. Unrestricted access says
+**All operations**. Long names, IDs and paths wrap on phones. See the
+same ten specialists on a [wide screen](img/workspace-proposal-wide.webp)
+and a [phone](img/workspace-proposal-narrow.webp).
+
+A separate private sharing draft keeps its named destination and consent
+generation. Only an unbound draft offers a destination picker. The owner
+reviews the same sharing dialog as the board and explicitly saves it.
+Chat text cannot open this dialog or change sharing by itself.
 
 With the additional Guild and `assistant:workspace-templates` flags,
 **Start from a template** opens the [library](14-guild.md#workspace-templates)
@@ -1241,14 +1259,13 @@ Redemption opens the preview without saving a copy or creating a draft.
 A connected app's proposal identifies the app and explains which setup
 results it can read. Show the selected key IDs, also in the review of one
 agent. Name the own AI plan as payer of a connected agent and leave it out
-of credit checks. Expand broad service or
-machine grants. Keep department text in folded details. If a selection
-becomes unavailable before review, offer a reload alongside any other cards. Render the registration name, jobs, descriptions and
-instructions literally. When the server offers `confirm_team` for a ready
-team of NyxBot and keyed connected agents, show access, costs, payer,
-assignment rules, coordinator visibility and the daily limit inline.
-**Create workspace** is the single decision for that team. Any specialist
-or linked agent requiring separate consent keeps the existing reviews.
+of credit checks. Keep department text in folded details. If a selection
+becomes unavailable before review, offer a reload alongside any other cards.
+Render the registration name, jobs, descriptions and instructions literally.
+When the server offers `confirm_team` for a ready team of NyxBot and keyed
+connected agents, **Create workspace** is the single decision for that team.
+Any specialist or linked agent requiring separate consent keeps the existing
+reviews.
 Hide **Start the goal now** when no goal was supplied. After creation,
 show **Open workspace** without a computer connection step for the app's agents.
 
