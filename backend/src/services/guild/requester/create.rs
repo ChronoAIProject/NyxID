@@ -32,12 +32,15 @@ pub(in crate::services::guild) async fn owner_request_time(
     }
     let source = links(db)
         .find_one(doc! {
-            "workspace_id": &run.workspace_id, "item": &run.item, "root": &run.item,
-            "runtime_id": &run.runtime_id, "user_id": &run.user_id, "agent_id": &run.agent_id,
-            "remote_id": &run.remote_id, "target": &run.remote_id, "generation": run.generation,
-            "creator_ref": reference, "member_id": item.originator.as_str(), "phase": "linked",
-            "source_event": false, "destination": null, "parent": null, "follows_id": null,
-            "communication": null,
+            "runtime_id": &run.runtime_id, "creator_hash": digest(reference), "creator_ref": reference,
+            "workspace_id": &run.workspace_id, "user_id": &run.user_id, "agent_id": &run.agent_id,
+            "remote_id": &run.remote_id, "target": &run.remote_id, "generation": {"$lte":run.generation},
+            "member_id": item.originator.as_str(), "source_event": false,
+            "parent": null, "follows_id": null, "communication": null,
+            "$or": [
+                {"phase":{"$in":["linked","ended"]}, "item":&run.item},
+                {"phase":"creating", "dispatched":true, "item":{"$in":[null,&run.item]}},
+            ],
         })
         .await?;
     Ok(source

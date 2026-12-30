@@ -198,6 +198,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::assistant_workspaces::setup::reconnect::READY,
     super::guild::REQUESTER_READINESS,
     super::guild::PERSON_QUESTION_READINESS,
+    super::guild::HOLDER_QUESTION_READINESS,
     super::guild::RECOVERY_READINESS,
     super::guild::OPEN_GOALS_READINESS,
     super::guild::MODES_READINESS,

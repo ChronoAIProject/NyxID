@@ -1897,6 +1897,8 @@ in the consent transaction. Keep the claim, worker epoch, original encryption
 context and turn. A change of member or runtime never carries work across.
 When assignment access narrows, check both the giver and the beneficiary.
 A reduction in tools invalidates approvals that require the removed grant.
+On an otherwise eligible root, keep pending questions to the person and
+their pending or allowed approvals when read or creation access is removed.
 Only the exact one-use request can use its original workspace selection,
 subject to the current route and permissions. Publish promptly.
 Honor a revoked lease immediately. Department changes affect future starts.
@@ -2667,11 +2669,14 @@ fences and retry bodies.
 
 When a personal agent holds a root goal it created from its owner's private
 chat, the briefing says where the owner requested it and gives the time
-NyxID recorded the request in UTC. Match the claim to the agent's own
-creation link, including the creator reference, workspace, member and
-share generation. Omit the note for channel and event turns, follow-ups,
-parts and other creators. Goal text never supplies this fact. The note
-grants no permissions and does not replace an approval.
+NyxID recorded the request in UTC. This includes verified private owner
+channels. Match the creator reference, workspace, member and personal
+agent binding to the server's creation record from the same or an earlier
+share generation. A claim can arrive after dispatch but before the create
+reply. Once the item is recorded it must match, even after chat delivery
+ends. Omit the note for event turns, follow-ups, parts and other creators.
+Goal text never supplies this fact. The note grants no permissions and
+does not replace an approval.
 
 From the claim briefing, include answered questions, reviews, routing and
 decisions for the held item in answer order, newest last. Quote the answer
@@ -3003,7 +3008,7 @@ engineering and checks to review. Respect requests to skip review. A
 reviewer must be independent of the author. Use the reviewer on the same
 item for review rounds. In a handoff identify the prior part by key and
 task and carry its actual branch or pull request when known.
-When a missing fact prevents progress, the coordinator can explicitly ask
+When a missing fact prevents progress, the agent holding the root can ask
 the person who gave the goal. If asking is unavailable, finish with a clear
 result or failure naming the missing fact. Text inside a failure never
 creates a question.
@@ -3086,7 +3091,7 @@ overrides. Do not publish different agent names to the workspace.
 | `nyxid__guild_create_work` | Change. Supply the workspace selection, title up to 200 characters, sent as one line, goal up to 8,000 and up to ten criteria of 1,000 characters each. Only a worker supplies a child agent ID and optionally its `department_id`. For a part that builds on a completed sibling, set `predecessor` to that part’s key or ID. Show the dependency on the approval. Resolve only a completed direct child of the held parent and seal its ID in `blocked_by`. Its result is available in the next part’s briefing and through the direct blocker read. Show the department on the approval. Verify active membership including the lead before first dispatch. Keep both IDs on the exact request through replay. For a root or a part, optional `reviewer` names another eligible workspace agent. Optional `max_revisions` (0–10, default 3) sets the change-request limit, subject to tighter inherited limits. Ordinary mode and one-use confirmation rules apply. |
 | `nyxid__guild_list_contacts` | Read opaque contacts for current delegated work, the requester and neighbouring parts from the briefing. |
 | `nyxid__guild_send_message` | Send text to one listed contact. During held work this needs no card in any mode. In private chat and a W19 return this is a Change. Auto and Full access send directly. Ask every time shows the recipient, workspace and exact message on one owner card. A message cannot restart work or change access. |
-| `nyxid__guild_ask_person` | Change. The coordinator holding the root can ask its active originator for a missing fact and pause the goal. Supply the question text and any required one-use approval. The held run selects the workspace. An explicit selection must match it. |
+| `nyxid__guild_ask_person` | Change. The agent holding the root can ask its active originator for a missing fact and pause the goal. Supply the question text and any required one-use approval. The held run selects the workspace. An explicit selection must match it. |
 | `nyxid__guild_ask_agent` | Change. On a held item ask an eligible agent. Set wait only if blocked. |
 | `nyxid__guild_ask_coordinator` | Change. One outstanding question per workspace and conversation. NyxID connections omit `workspace_read`, so discovery and workspace lists omit this tool. A direct call denied for missing scope points to the assigning agent through workspace contacts. |
 
@@ -3392,12 +3397,12 @@ the service-selected run or next briefing, taking the message as its agent
 without a run. No message conveys private context or a permission. The Map and Activity show
 the two parties and load text only through the authorized item view.
 
-Asking the person requires no workspace read or creation grant. With
-workspace tools off, this is the only workspace tool available to the
-coordinator on the held root. It cannot list workspaces or choose a recipient.
+Asking the person requires no coordinator appointment or workspace read
+or creation grant. With workspace tools off, the root holder can only ask
+the person. It cannot list workspaces or choose a recipient.
 For a question to the person, use the ordinary Change policy. Auto needs no
 card. Ask every time shows the full question and the wait. Check the held
-root, coordinator, original member and current membership. Persist one
+root, current assignee, run, fence, original member and current membership. Persist one
 encrypted request on the run and fence further calls. Send under Acting-Run
 with a stable key and no escalation. Seal the returned ask ID into the
 pause and release the lease. Guild reoffers the goal when the ask closes,
@@ -3409,7 +3414,10 @@ A canceled or mismatched answer triggers the interruption guard. A refused
 offer cannot consume the question. Withdrawal, reassignment or closure
 revokes the checkpoint. The wait uses the work receipt lifetime independently
 of any earlier approval deadline. The answer grants no permission.
-Require fleet support before writing the checkpoint.
+Require fleet support before writing the checkpoint. Until all serving
+replicas support `assistant:guild-person-question-v2`, offer the tool only
+with read and creation access. Require the coordinator and an explicit
+workspace selection before showing an approval or staging a question.
 
 Reserve encrypted communication intents on `guild_links`. Coalesce the
 same turn, destination and payload under a single operation key. Retry

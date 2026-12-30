@@ -182,7 +182,7 @@ pub(crate) fn description(name: &str) -> &'static str {
             "Pass the person's instruction to one contact from guild_list_contacts. A live worker can hear it now. It grants no access and starts no work. Never include credentials, private conversation or notes. Do not resend a pending message. After acceptance say in one sentence whom you told and what you said."
         }
         PERSON => {
-            "As coordinator, ask the person who gave this goal for one missing fact. Supply only text. End the turn and wait for the answer."
+            "Ask the person who gave this goal for one missing fact. Include workspace if available. End the turn and wait."
         }
         ASK => {
             "Ask an eligible workspace agent a question about the current assignment. An answer arrives automatically. Use wait only when blocked."
@@ -446,10 +446,14 @@ pub(crate) async fn catalog(
     let answer = s.coordinator_hint && delegated::active(db, &c.user_id).await?;
     let enabled = live(db).await?;
     let owner = s.shares.is_empty() && Box::pin(delegated::visible(db, c)).await?;
-    let person = if let Some(Authority::Worker(m)) = &c.guild {
-        enabled
+    let person =
+        if let Some(Authority::Worker(m)) = &c.guild {
+            enabled
             && m.round < limits::SYNTHESIS_ROUNDS
-            && registration::capability_ready(db, super::super::PERSON_QUESTION_READINESS).await?
+            && worker::question::available(
+                db,
+                s.shares.iter().any(|share| share.tools == Tools::ReadAndCreate),
+            ).await?
             && db
                 .collection::<Document>(guild_run::COLLECTION_NAME)
                 .find_one(
@@ -459,9 +463,9 @@ pub(crate) async fn catalog(
                 .projection(doc! {"_id":1})
                 .await?
                 .is_some()
-    } else {
-        false
-    };
+        } else {
+            false
+        };
     Ok((
         TOOLS
             .iter()
@@ -748,7 +752,7 @@ pub(crate) struct Prepared {
     selected: Option<(usize, Access)>,
     private_source: Option<String>,
     request: Option<create::Request>,
-    person: Option<guild_client::contract::ids::MemberId>,
+    person: Option<(guild_client::contract::ids::MemberId, bool)>,
     pub summary: Option<String>,
     pub label: Option<crate::models::assistant_message::WorkspaceAgentLabel>,
     waiting_for_agent: Option<&'static str>,
@@ -899,26 +903,22 @@ pub(crate) async fn prepare(
             let run = contacts::held(&state.db, &prepared.scope.thread, share)
                 .await?
                 .ok_or_else(invalid)?;
-            if !registration::capability_ready(&state.db, super::super::PERSON_QUESTION_READINESS)
-                .await?
-            {
+            // A v1 replica can resume only an explicit coordinator selection with create access.
+            let legacy = key.is_some()
+                && share.tools == Tools::ReadAndCreate
+                && a.info
+                    .coordinator
+                    .as_ref()
+                    .map_or_else(|| c.is_orchestrator(), |id| id == &a.creator);
+            if !worker::question::available(&state.db, legacy).await? {
                 return Err(AppError::ValidationError(
                     "Questions to the person are not ready. Try again later.".into(),
                 ));
             }
-            if !a
-                .info
-                .coordinator
-                .as_ref()
-                .map_or_else(|| c.is_orchestrator(), |id| id == &a.creator)
-            {
-                return Err(AppError::ValidationError("Only the coordinator holding the goal can ask the person. Tell the requester what is missing.".into()));
-            }
-            prepared.person = Some(
-                Box::pin(worker::question::originator(&a.directory, &run))
-                    .await?
-                    .ok_or_else(|| AppError::ValidationError("The person who gave the goal could not be verified. Tell the requester what is missing.".into()))?,
-            );
+            let person = Box::pin(worker::question::originator(&a.directory, &run))
+                .await?
+                .ok_or_else(|| AppError::ValidationError("The person who gave the goal could not be verified. Tell the requester what is missing.".into()))?;
+            prepared.person = Some((person, legacy));
             prepared.summary = Some(format!(
                 "Ask the person who gave the goal in {}. People with access can read the question. Work will wait for their answer.",
                 facts::text(&a.info.name, 100)
@@ -1158,12 +1158,14 @@ impl Prepared {
                 let run = contacts::held(&state.db, &self.scope.thread, share)
                     .await?
                     .ok_or_else(invalid)?;
+                let (person, legacy) = self.person.ok_or_else(invalid)?;
                 Box::pin(worker::question::request(
                     state,
                     &run,
-                    self.person.ok_or_else(invalid)?,
+                    person,
                     outgoing::message_text(args)?,
                     a.info.coordinator.is_some(),
+                    legacy,
                 ))
                 .await?;
                 return Ok((
