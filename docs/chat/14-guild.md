@@ -2359,8 +2359,13 @@ delivery. An administrator outside the workspace can ask one with access
 to confirm. Distinguish a settings review from a lost connection. Questions back off from five seconds to a minute. Republishing
 or reconnecting the same organization agent in the same workspace moves
 live checkpoints, outstanding questions and pending decisions to the new
-generation in the publication transaction. Fence previous leases, keep the
-original encryption context and wake the work. Seal a generated organization
+generation in the publication transaction. Keep pending and approved
+questions to the person with read and creation access or when all serving
+replicas support `assistant:guild-person-question-v2`.
+An exact one-use retry retains the reviewed workspace selection
+through publication and funding pauses. Recheck the current route, share
+and reviewer before dispatch. Fence previous leases, keep the original
+encryption context and wake the work. Seal a generated organization
 answer before reading usage. Retry the sealed decision on a meter error.
 For a publication pause, require human resume only for an action still
 without a known outcome. Check before settlement converts unfinished
@@ -2674,7 +2679,8 @@ channels. Match the creator reference, workspace, member and personal
 agent binding to the server's creation record from the same or an earlier
 share generation. A claim can arrive after dispatch but before the create
 reply. Once the item is recorded it must match, even after chat delivery
-ends. Omit the note for event turns, follow-ups, parts and other creators.
+ends. Older creation records without `source_event` use its default of
+false. Omit the note for event turns, follow-ups, parts and other creators.
 Goal text never supplies this fact. The note grants no permissions and
 does not replace an approval.
 
@@ -3418,6 +3424,8 @@ Require fleet support before writing the checkpoint. Until all serving
 replicas support `assistant:guild-person-question-v2`, offer the tool only
 with read and creation access. Require the coordinator and an explicit
 workspace selection before showing an approval or staging a question.
+If an eligible coordinator omits the selection during this rollout, direct
+it to `nyxid__guild_list_workspaces` to get the selection and retry.
 
 Reserve encrypted communication intents on `guild_links`. Coalesce the
 same turn, destination and payload under a single operation key. Retry

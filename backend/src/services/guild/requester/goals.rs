@@ -903,22 +903,30 @@ pub(crate) async fn prepare(
             let run = contacts::held(&state.db, &prepared.scope.thread, share)
                 .await?
                 .ok_or_else(invalid)?;
-            // A v1 replica can resume only an explicit coordinator selection with create access.
-            let legacy = key.is_some()
-                && share.tools == Tools::ReadAndCreate
+            let legacy_coordinator = share.tools == Tools::ReadAndCreate
                 && a.info
                     .coordinator
                     .as_ref()
                     .map_or_else(|| c.is_orchestrator(), |id| id == &a.creator);
-            if !worker::question::available(&state.db, legacy).await? {
+            if !worker::question::available(&state.db, legacy_coordinator).await? {
                 return Err(AppError::ValidationError(
                     "Questions to the person are not ready. Try again later.".into(),
                 ));
             }
+            if legacy_coordinator
+                && key.is_none()
+                && !registration::capability_ready(
+                    &state.db,
+                    super::super::HOLDER_QUESTION_READINESS,
+                )
+                .await?
+            {
+                return Err(unavailable());
+            }
             let person = Box::pin(worker::question::originator(&a.directory, &run))
                 .await?
                 .ok_or_else(|| AppError::ValidationError("The person who gave the goal could not be verified. Tell the requester what is missing.".into()))?;
-            prepared.person = Some((person, legacy));
+            prepared.person = Some((person, legacy_coordinator && key.is_some()));
             prepared.summary = Some(format!(
                 "Ask the person who gave the goal in {}. People with access can read the question. Work will wait for their answer.",
                 facts::text(&a.info.name, 100)

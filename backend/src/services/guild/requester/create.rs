@@ -35,7 +35,7 @@ pub(in crate::services::guild) async fn owner_request_time(
             "runtime_id": &run.runtime_id, "creator_hash": digest(reference), "creator_ref": reference,
             "workspace_id": &run.workspace_id, "user_id": &run.user_id, "agent_id": &run.agent_id,
             "remote_id": &run.remote_id, "target": &run.remote_id, "generation": {"$lte":run.generation},
-            "member_id": item.originator.as_str(), "source_event": false,
+            "member_id": item.originator.as_str(),
             "parent": null, "follows_id": null, "communication": null,
             "$or": [
                 {"phase":{"$in":["linked","ended"]}, "item":&run.item},
@@ -44,7 +44,7 @@ pub(in crate::services::guild) async fn owner_request_time(
         })
         .await?;
     Ok(source
-        .filter(|link| link.owner_kind.is_person())
+        .filter(|link| link.owner_kind.is_person() && !link.source_event)
         .map(|link| link.created_at.to_chrono()))
 }
 
