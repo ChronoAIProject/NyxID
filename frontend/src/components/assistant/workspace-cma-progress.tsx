@@ -55,7 +55,7 @@ function Permission({ board, row, busy, confirm }: {
     <p>{t("Owner")} · <bdi>{current.owner.id === board.user ? t("You") : current.owner.id}</bdi></p>
     <p>{t("Your role")} · {role}</p>
     {current.place && <p>{t("Where should it work?")} <bdi>{current.place}</bdi></p>}
-    {!current.agent_id && <p>{t("Confirm to finish creating the agent. You’ll review access again when it’s ready.")}</p>}
+    {!current.agent_id && <p>{t("Confirm to finish creating the agent and give it access. Your confirmation is valid for 30 minutes if these details stay the same.")}</p>}
     <CreationTerms connects={current.connects} days={current.duration_days} until={current.active_until} preset={current.preset} />
     {current.can_confirm ? <Button variant="primary" disabled={busy} onClick={() => confirm(current)}>
       {current.active_until ? t("Use existing permission") : t("Confirm")}
@@ -66,7 +66,8 @@ function Permission({ board, row, busy, confirm }: {
   </>;
 }
 
-export function CreationProgress({ board, view, back, existing, fromList }: {
+export function CreationProgress({ board, view, back, existing, fromList, releaseReady }: {
+  releaseReady: (job: string) => void;
   board: Board; fromList: boolean; view: string | Progress; back: (again: boolean, clear: boolean) => void; existing: ReactNode;
 }) {
   const client = useQueryClient();
@@ -96,6 +97,9 @@ export function CreationProgress({ board, view, back, existing, fromList }: {
     },
   });
   const row = query.data;
+  useEffect(() => {
+    if (row?.status === "ready") releaseReady(job);
+  }, [job, row?.status, releaseReady]);
   const done = row && row.status !== "running" && row.status !== "waiting";
   const checkFirst = !!(row?.check_first || row?.slot_reason || row?.reason === "creation_cancellation_unavailable" ||
     (row?.agent_id && row.status !== "ready" && done));
@@ -124,7 +128,8 @@ export function CreationProgress({ board, view, back, existing, fromList }: {
         {row.expires_at && row.permission === "granted" && <p>{row.reason === "expired"
           ? t("Access was granted until {{date}}.", { date: when(row.expires_at) })
           : t("Permission ends {{date}}.", { date: when(row.expires_at) })}</p>}
-        {done && row.permission === "unknown" && <p>{t("We couldn’t verify access. Check the agent’s link.")}</p>}
+        {done && row.permission === "unknown" && row.reason !== "cma_link_changed" && row.reason !== "cma_agent_deleted"
+          && <p>{t("We couldn’t verify access. Check the agent’s link.")}</p>}
         {row.slot_reason && <p>{reason(row.slot_reason)}</p>}
       </div>
       <p className="tabular-nums">{t("Time elapsed · {{seconds}} s", { seconds: row.elapsed_seconds })}</p>

@@ -1198,10 +1198,13 @@ Sandbox can start again. Never change the selection silently. Keep
 Explain who pays, owner-only assignment, the connection change if any, the
 rules and chat visibility below. Permission lasts from grant. Unlinking
 leaves the agent in CMA. Keep one request key for the same submission across
-retries and reloads. Offer **Create again** with the draft only after a
-definite failure or cancellation with no possible agent. If the agent may
-already exist, open the job first, warn the person and show **Use one I
-already have**. At the 24-hour deadline name the known agent and show the
+retries and reloads. Release the matching key when progress or history reports
+that job ready. Offer **Create again** with the draft only after a definite
+failure or cancellation with no possible agent. Resume running and waiting
+jobs. Automatically open a finished job marked `check_first` only when it is
+the newest request. Older results remain in **Recent requests**. When an
+agent may already exist, warn the person and show **Use one I already have**.
+At the 24-hour deadline name the known agent and show the
 granted expiry or unverified access. A key conflict opens **Recent requests**.
 At the creation limit show jobs in progress across this person's workspaces.
 Identify each workspace and open the selected job in its own workspace,

@@ -39,22 +39,20 @@ impl Case {
         id.into()
     }
 
-    async fn directory(&self, endpoint: &str, body: Value) -> wiremock::MockGuard {
-        Mock::given(path(format!("/v1/workspaces/{WS}{endpoint}")))
+    async fn registration(&self, obstacles: Value, partial: bool) {
+        let body = json!({"partial":partial,"items":[{"id":format!("agt_{:026}",1),"runtime_id":RUNTIME,
+        "external_id":"share","owner":{"type":"member","id":format!("mem_{:026}",1)},"access":"owner","state":"active","enabled":true,
+        "may_start":{"allowed":true,"obstacles":obstacles}}]});
+        Mock::given(path(format!("/v1/workspaces/{WS}/agents")))
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
             .with_priority(1)
-            .mount_as_scoped(&self._ws)
-            .await
+            .up_to_n_times(1)
+            .mount(&self._ws)
+            .await;
     }
 
-    async fn registration(&self, obstacles: Value, partial: bool) -> wiremock::MockGuard {
-        self.directory("/agents",json!({"partial":partial,"items":[{"id":format!("agt_{:026}",1),"runtime_id":RUNTIME,
-        "external_id":"share","owner":{"type":"member","id":format!("mem_{:026}",1)},"access":"owner","state":"active","enabled":true,
-        "may_start":{"allowed":true,"obstacles":obstacles}}]})).await
-    }
-
-    async fn renamed(&self, name: &str) -> wiremock::MockGuard {
-        self.directory("",json!({"id":WS,"name":name,"state":"active","revision":2,"owner":{"type":"person","id":self.p.user}})).await
+    fn rename(&self, name: &str) {
+        self.remote.lock().unwrap().workspace_name = Some(name.to_owned());
     }
 }
 
@@ -62,16 +60,16 @@ impl Case {
 async fn agent_read_503_preserves_success_and_one_creation() {
     let t = Box::pin(Case::new()).await;
     let id = Box::pin(t.start()).await;
-    let guard = Mock::given(path("/api/v1/agents/writer"))
+    Mock::given(path("/api/v1/agents/writer"))
         .respond_with(ResponseTemplate::new(503))
         .with_priority(1)
-        .mount_as_scoped(&t.server)
+        .up_to_n_times(1)
+        .mount(&t.server)
         .await;
     let v = t.tick(&id).await;
     assert_eq!(v["agent_id"], "writer");
     assert_eq!(v["status"], "running");
     assert_eq!(t.remote.lock().unwrap().grant_calls, 0);
-    drop(guard);
     t.tick(&id).await;
     assert_eq!(t.settled(&id).await["status"], "ready");
     let remote = t.remote.lock().unwrap();
@@ -99,7 +97,7 @@ async fn stored_grant_503_reads_back_once() {
 async fn offline_is_registered() {
     let t = Box::pin(Case::new()).await;
     let id = Box::pin(t.start()).await;
-    let _guard = t.registration(json!(["offline"]), false).await;
+    t.registration(json!(["offline"]), false).await;
     t.receipt(&id).await;
     t.tick(&id).await;
     assert_eq!(t.settled(&id).await["status"], "ready");
@@ -109,7 +107,7 @@ async fn offline_is_registered() {
 async fn partial_registration_waits_and_session_review_preserves_grant() {
     let t = Box::pin(Case::new()).await;
     let id = Box::pin(t.start()).await;
-    let guard = t.registration(json!([]), true).await;
+    t.registration(json!([]), true).await;
     t.receipt(&id).await;
     t.tick(&id).await;
     let saved = t
@@ -121,7 +119,6 @@ async fn partial_registration_waits_and_session_review_preserves_grant() {
     let (r, c) = parts(&saved).unwrap();
     assert!(!r.complete);
     assert!(c.grant.is_some());
-    drop(guard);
     t.state
         .db
         .collection::<Document>(crate::models::session::COLLECTION_NAME)
@@ -168,7 +165,7 @@ async fn lost_answer_settles_same_key_before_rename_review() {
     let t = Box::pin(Case::new()).await;
     t.remote.lock().unwrap().lose_creation = true;
     let id = Box::pin(t.start()).await;
-    let _guard = t.renamed("Renamed").await;
+    t.rename("Renamed");
     t.tick(&id).await;
     {
         let remote = t.remote.lock().unwrap();
@@ -339,17 +336,17 @@ async fn throttle_and_marked_503_retry_the_same_new_sandbox_key() {
         } else {
             json!({"type":"https://spec.chrono-ai.fun/cma/1.0/problems/store-failed","code":"store_failed","status":503})
         };
-        let guard = Mock::given(path("/api/v1/agents"))
+        Mock::given(path("/api/v1/agents"))
             .respond_with(
                 ResponseTemplate::new(status)
                     .insert_header("cma-create-attempt", "not-admitted-v1")
                     .set_body_json(problem),
             )
             .with_priority(1)
-            .mount_as_scoped(&t.server)
+            .up_to_n_times(1)
+            .mount(&t.server)
             .await;
         let id = t.new_box().await;
-        drop(guard);
         assert_eq!(t.tick(&id).await["status"], "running");
         let requests = t.server.received_requests().await.unwrap();
         let posts: Vec<_> = requests
@@ -367,21 +364,18 @@ async fn throttle_and_marked_503_retry_the_same_new_sandbox_key() {
     }
 }
 
-#[tokio::test]
-async fn second_change_needs_a_second_review_before_first_dispatch() {
-    let t = Box::pin(Case::new()).await;
+async fn review_before_dispatch(t: &Case) -> String {
     // Reconstruct the pre-dispatch boundary with the same sealed version and lease.
     let id = Box::pin(t.start()).await;
     let before=t.leased(&id,doc!{"cma.operation":null,"creation.steps.1.attempted_at":null,"creation.steps.1.retry":null}).await;
-    let first = t.renamed("First").await;
+    t.rename("First");
     Box::pin(drive(&t.state, &before)).await.unwrap();
     assert_eq!(t.settled(&id).await["action"], "review");
     let view = Box::pin(review(&t.state, t.p, &id, None)).await.unwrap();
     assert_eq!(view["workspace_name"], "First");
     assert_eq!(view["role"], "member");
     assert_eq!(view["place"], "Tools");
-    drop(first);
-    let _second = t.renamed("Second").await;
+    t.rename("Second");
     let accept =
         serde_json::from_value(json!({"review":view["review"],"duration_days":7})).unwrap();
     assert_eq!(
@@ -404,9 +398,28 @@ async fn second_change_needs_a_second_review_before_first_dispatch() {
         get(&t.state, t.p, &id, false).await.unwrap()["status"],
         "running"
     );
+    id
+}
+
+#[tokio::test]
+async fn second_change_needs_a_second_review_before_first_dispatch() {
+    let t = Box::pin(Case::new()).await;
+    let id = Box::pin(review_before_dispatch(&t)).await;
+    t.tick(&id).await;
+    assert_eq!(t.settled(&id).await["status"], "ready");
+    assert_eq!(t.remote.lock().unwrap().grant_calls, 1);
+}
+
+#[tokio::test]
+async fn a_rename_after_the_receipt_requires_fresh_permission() {
+    let t = Box::pin(Case::new()).await;
+    let id = Box::pin(review_before_dispatch(&t)).await;
+    t.receipt(&id).await;
+    t.rename("Third");
     t.tick(&id).await;
     assert_eq!(t.settled(&id).await["action"], "review");
     assert_eq!(t.remote.lock().unwrap().grant_calls, 0);
 }
 
 mod capacity;
+mod readback;

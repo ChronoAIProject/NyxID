@@ -21,7 +21,7 @@ export function NewCmaAgent({ children, ...state }: Creation & { children: React
     <h3 className="type-section-heading">{t("Use one I already have")}</h3>
     {children}
   </section>;
-  if (view) return <CreationProgress fromList={!!focus} board={active} view={view} back={back} existing={existing} />;
+  if (view) return <CreationProgress fromList={!!focus} board={active} view={view} back={back} releaseReady={state.releaseReady} existing={existing} />;
   return <><Start {...state} />{existing}</>;
 }
 
@@ -50,13 +50,17 @@ function OpenCreations({ board, show, focusJob }: Creation) {
 }
 
 function Start(state: Creation) {
-  const { board, show, view, submit, conflict } = state;
+  const { board, show, view, submit, conflict, releaseReady } = state;
   const jobs = usePages(board, "/jobs", history);
   const limited = useRetryAfter(jobs.error);
   const recent = jobs.data?.pages.flatMap(p => p.jobs);
+  useEffect(() => {
+    for (const page of jobs.data?.pages ?? [])
+      for (const job of page.jobs) if (job.status === "ready") releaseReady(job.job);
+  }, [jobs.data, releaseReady]);
   // A conflicting key names no job. Let the person choose instead of opening an unrelated request.
   const resume = !conflict && !state.atLimit && !submit.isPending && (view === undefined || submit.isError)
-    && recent?.find(j => j.status === "running" || j.status === "waiting" || j.check_first);
+    && recent?.find((j, i) => j.status === "running" || j.status === "waiting" || (i === 0 && j.check_first));
   useEffect(() => { if (resume) show(resume.job); }, [resume, show]);
   if (resume || (view === undefined && jobs.isPending)) return <p role="status">{t("Loading…")}</p>;
   return <>

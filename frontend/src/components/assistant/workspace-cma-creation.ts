@@ -1,6 +1,6 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useInfiniteQuery, useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { z } from "zod";
 import { useAppForm } from "@/components/ui/form";
@@ -119,6 +119,8 @@ export function reason(code: string | null) {
   switch (code) {
     case "cma_sandbox_slot_held": return t("An earlier creation still holds your Sandbox place. Choose an existing Sandbox, or check CMA.");
     case "cma_permission_absent": return t("The agent exists in CMA and has no active permission. Check its link in this workspace.");
+    case "cma_agent_deleted": return t("This agent was deleted in CMA. Check your agents in CMA before creating another.");
+    case "cma_link_changed": return t("The link changed after you confirmed. Check the agent’s link in this workspace.");
     case "cma_sandbox_account_slot_occupied": return t("NyxID has already created a Sandbox for you. Choose an existing Sandbox.");
     case "sandbox_limit_reached": return t("You’ve reached your CMA Sandbox limit.");
     case "cma_quota_unavailable": return t("We couldn’t check your CMA Sandbox limit.");
@@ -172,8 +174,11 @@ export function useRetryAfter(error: unknown) {
 
 export type Target = "new" | { sandbox: string; place?: string } | undefined;
 
-// A lost reply can outlive the component. Keep only a UUID under a digest of
-// the account and exact request, never the name, prompt or review in storage.
+// Store only UUIDs and account-scoped digests, never the name, prompt or review.
+function fingerprint(user: string, value: unknown) {
+  return bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([user, value]))));
+}
+
 function pendingKey(digest: string, fresh: boolean) {
   try {
     const saved = z.string().uuid().safeParse(sessionStorage.getItem(digest));
@@ -192,22 +197,39 @@ export function useCreation(board: Board) {
   const [view, show] = useState<Progress | string | null>();
   const [focus, focusJob] = useState<OpenJob>();
   const fresh = useRef(false);
-  const last = useRef<{ digest: string; key: string } | null>(null);
+  const last = useRef<{ digest: string; key: string; job?: string } | null>(null);
+  const releaseReady = useCallback((job: string) => {
+    if (last.current?.job === job) last.current = null;
+    try {
+      const receipt = "nyxid:cma-job:" + fingerprint(board.user, job);
+      const saved = sessionStorage.getItem(receipt);
+      if (!saved) return;
+      const [digest, key] = saved.split("|");
+      // A later submission of the same text can already own a different key.
+      if (digest && /^nyxid:cma-create:[a-f0-9]{64}$/.test(digest) && sessionStorage.getItem(digest) === key)
+        sessionStorage.removeItem(digest);
+      sessionStorage.removeItem(receipt);
+    } catch { /* Storage is optional. */ }
+  }, [board.user]);
   const submit = useMutation({
     retry: false, gcTime: 0,
-    mutationFn: (body: z.infer<typeof submission>) => {
-      const bytes = new TextEncoder().encode(JSON.stringify([board.user, body]));
-      const digest = "nyxid:cma-create:" + bytesToHex(sha256(bytes));
+    mutationFn: async (body: z.infer<typeof submission>) => {
+      const digest = "nyxid:cma-create:" + fingerprint(board.user, body);
       if (last.current?.digest !== digest) last.current = { digest, key: pendingKey(digest, fresh.current) };
       fresh.current = false;
-      return request(client, board, "", progress, {
-        method: "POST", headers: { "Idempotency-Key": last.current.key }, body,
+      const pending = last.current;
+      const data = await request(client, board, "", progress, {
+        method: "POST", headers: { "Idempotency-Key": pending.key }, body,
       });
+      pending.job = data.job;
+      try {
+        const receipt = "nyxid:cma-job:" + fingerprint(board.user, data.job);
+        sessionStorage.setItem(receipt, digest + "|" + pending.key);
+      } catch { /* The dialog still has the pending job. */ }
+      if (data.status === "ready") releaseReady(data.job);
+      return data;
     },
-    onSuccess: data => {
-      // Keep the exact key across reloads until a definite failure permits a fresh attempt.
-      show(data);
-    },
+    onSuccess: data => show(data),
     onError: error => {
       const changed = error instanceof ApiError && ["changed", "partial", "cma_not_available", "cma_parent_unavailable", "cma_quota_unavailable",
         "sandbox_limit_reached", "cma_sandbox_slot_held", "cma_sandbox_account_slot_occupied"].includes(error.errorResponse.error);
@@ -234,5 +256,5 @@ export function useCreation(board: Board) {
   const reopen = () => show(previous => previous && typeof previous !== "string" ? previous.job : previous);
   const conflict = submit.error instanceof ApiError && submit.error.errorResponse.error === "cma_creation_idempotency_conflict";
   const atLimit = submit.error instanceof ApiError && submit.error.errorResponse.error === "cma_creation_limit_reached";
-  return { board, form, target, select, submit, view, show, back, reopen, focus, focusJob, conflict, atLimit, limited: useRetryAfter(submit.error) };
+  return { board, form, target, select, submit, view, show, back, reopen, releaseReady, focus, focusJob, conflict, atLimit, limited: useRetryAfter(submit.error) };
 }

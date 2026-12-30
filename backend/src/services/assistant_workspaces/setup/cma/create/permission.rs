@@ -19,6 +19,48 @@ struct Snapshot<'a> {
     review: String,
 }
 
+// After dispatch, find the saved share even when it no longer points to
+// this agent. Only a complete inventory can prove a version change.
+async fn pinned_share(
+    ctx: &Context<'_>,
+    run: &Creation,
+    c: &CmaSetup,
+    agent: &str,
+) -> Result<Share> {
+    let (id, version) = match &c.spent {
+        Some(spent) => (spent.get_str("share").ok(), spent.get_i64("version").ok()),
+        None => (run.steps[2].result.as_deref(), c.grant_version),
+    };
+    let (Some(id), Some(version @ 1..)) = (id, version) else {
+        return Err(Error::Unavailable);
+    };
+    let rows = ctx.links.shares(&c.workspace).await?;
+    if rows.iter().any(|s| {
+        s.share_id != id
+            && (s.current_agent_id == agent || s.agent_lineage.iter().any(|a| a == agent))
+    }) {
+        return Err(Error::Unavailable);
+    }
+    let mut matches = rows.into_iter().filter(|s| s.share_id == id);
+    let share = matches.next().ok_or(Error::Unavailable)?;
+    if matches.next().is_some() || share.state == State::Unknown {
+        return Err(Error::Unavailable);
+    }
+    let same_agent = share.current_agent_id == agent;
+    if share.mapping_version > version as u64 {
+        let reason = if same_agent && matches!(share.state, State::Cancelled | State::Closed) {
+            LINK_ENDED
+        } else {
+            LINK_CHANGED
+        };
+        return Err(Error::Reason(StatusCode::CONFLICT, reason));
+    }
+    if share.mapping_version != version as u64 || !same_agent || share.state != State::Active {
+        return Err(Error::Unavailable);
+    }
+    Ok(share)
+}
+
 async fn snapshot<'a>(
     state: &'a AppState,
     p: Person,
@@ -55,7 +97,15 @@ async fn snapshot<'a>(
         {
             return Err(Error::Changed);
         }
-        let agent = ctx.links.agent(id).await?;
+        let agent = ctx.links.agent(id).await;
+        if c.spent.is_some() || c.grant.is_some() {
+            if agent.as_ref().is_ok_and(|a| a.status == "deleted") {
+                return Err(Error::Reason(StatusCode::CONFLICT, AGENT_DELETED));
+            }
+            // A missing agent alone proves nothing. Its share may have closed.
+            share = Some(pinned_share(&ctx, run, c, id).await?);
+        }
+        let agent = agent?;
         if c.parent.as_ref() != Some(&worker::parent(&agent))
             || !worker::parent_matches(form, &h.user_id, id, &agent)
             || matches!(agent.status.as_str(), "deleted" | "deleting" | "unknown")
@@ -66,7 +116,11 @@ async fn snapshot<'a>(
         view["agent_id"] = json!(id);
         view["name"] = json!(agent.name.as_deref().ok_or(Error::Changed)?);
         view["preset"] = json!(links::preset(&agent).ok_or(Error::Changed)?);
-        (share, grant, review) = ctx.current(id).await?;
+        if let Some(saved) = &share {
+            grant = ctx.links.latest(saved).await?;
+        } else {
+            (share, grant, review) = ctx.current(id).await?;
+        }
         if let (Some(s), Some(g)) = (&share, &grant)
             && g.permits_start(s)
             && g.expires_at > Utc::now()
@@ -152,7 +206,14 @@ pub(crate) async fn review(
             return Err(Error::Changed);
         }
         filter.extend(doc! {"cma.spent":null,"cma.grant":null});
-        set.extend(doc!{"approved_at":bson::DateTime::now(),"cma.review":digest.as_str().ok_or(Error::Changed)?,
+        // Only a review of an existing agent can acknowledge a particular
+        // share. Earlier approvals bind the form, destination and chosen place.
+        let agent_review = run.steps[1]
+            .result
+            .as_ref()
+            .map(|_| digest.as_str().ok_or(Error::Changed))
+            .transpose()?;
+        set.extend(doc!{"approved_at":bson::DateTime::now(),"cma.review":agent_review,
             "cma.reviewed_facts":canonical_digest(&facts),"cma.reviewed_connects":view["connects"].as_bool(),"cma.reviewed_choice":choice});
     }
     let saved = transaction_service::durable_database(&state.db)
@@ -209,14 +270,15 @@ impl Permit<'_> {
                 store::recheck(tx, db, &a.h.user_id, Actor::Human(a.p)).await?;
                 let err = || AppError::Conflict("Permission changed".into());
                 let confirmed = a.h.approved_at.ok_or_else(err)?;
-                let until = expiry(confirmed, Utc::now(), a.form.duration_days).ok_or_else(err)?;
+                let at = Utc::now();
+                let until = expiry(confirmed, at, a.form.duration_days).ok_or_else(err)?;
                 let mut filter = a.ticket.live();
                 let Some(saved) = &a.h.cma else { return Err(err()) };
                 filter.extend(doc! {"cma.spent":null,"cma.action":null,"cma.operation":&saved.operation,
                 "cma.parent":&saved.parent,"creation.steps.1.result":&s.current_agent_id,
                 "approved_at":{"$gt":apply::later(-1800),"$eq":bson::DateTime::from_chrono(confirmed)}});
                 let spent = doc! {"share":&s.share_id,"version":s.mapping_version as i64,"review":review,
-                "previous":null,"until":bson::DateTime::from_chrono(until)};
+                "previous":null,"at":bson::DateTime::from_chrono(at),"until":bson::DateTime::from_chrono(until)};
                 if db
                     .collection::<Proposal>(COLLECTION_NAME)
                     .update_one(filter, doc! {"$set":{"cma.spent":spent}})
@@ -236,6 +298,12 @@ impl Permit<'_> {
             _ => e.into(),
         })
     }
+}
+
+pub(super) fn absence_final(spent: &Document, now: bson::DateTime) -> bool {
+    spent
+        .get_datetime("at")
+        .is_ok_and(|at| now.timestamp_millis().saturating_sub(at.timestamp_millis()) >= 120_000)
 }
 
 fn recovered(spent: &Document, s: &Share, g: &Grant) -> bool {
@@ -268,17 +336,19 @@ pub(super) async fn execute(
     } = snapshot(state, p, h, form, original).await?;
     if (c.spent.is_some() || c.grant.is_some())
         && let Some(s) = &share
+        && grant.as_ref().is_none_or(|g| g.ended_for(s))
     {
-        let exact = if let Some(spent) = &c.spent {
-            spent.get_str("share").ok() == Some(s.share_id.as_str())
-                && spent.get_i64("version").ok() == Some(s.mapping_version as i64)
-        } else {
-            run.steps[2].result.as_ref() == Some(&s.share_id)
-                && c.grant_version == Some(s.mapping_version as i64)
-        };
-        if exact && s.state == State::Active && grant.as_ref().is_none_or(|g| g.ended_for(s)) {
-            return Err(Error::Reason(StatusCode::CONFLICT, "cma_permission_absent"));
+        // CMA may still be committing a request whose reply timed out.
+        if c.spent
+            .as_ref()
+            .is_some_and(|spent| !absence_final(spent, bson::DateTime::now()))
+        {
+            if c.grant.is_some() {
+                set.insert("creation.steps.3.reason", "cma_permission_unknown");
+            }
+            return Err(Error::Unavailable);
         }
+        return Err(Error::Reason(StatusCode::CONFLICT, "cma_permission_absent"));
     }
     let (share_id, grant_id, until, version) = if let (Some(s), Some(g)) = (&share, &grant) {
         if view["active_until"].is_null() {
@@ -322,8 +392,8 @@ pub(super) async fn execute(
         }
         let approved = match &c.review {
             None => {
-                h.approved_at.is_some_and(|t| t <= h.created_at)
-                    && facts == *original
+                (c.reviewed_facts.is_some() || h.approved_at.is_some_and(|t| t <= h.created_at))
+                    && reviewed(c, &facts, original)
                     && view["preset"] == json!(form.preset)
                     && view["name"] == form.name
                     && share.is_none()

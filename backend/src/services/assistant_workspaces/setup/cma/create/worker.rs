@@ -48,6 +48,16 @@ fn receipt(
         if status == 429 && admission::agent_limit_refusal(value) {
             return Err(failed(LIMIT));
         }
+        if status == 429
+            && value["status"] == 429
+            && value["code"] == "agent_limit_reached"
+            && value["type"] == "https://spec.chrono-ai.fun/cma/1.0/problems/agent-limit-reached"
+            && ["operation_id", "agent_id", "sandbox_id"]
+                .iter()
+                .all(|&key| value[key].is_null())
+        {
+            return Err(failed(PARENT));
+        }
         if status == 409 && value["code"] == SIGN_IN {
             return Err(failed(SIGN_IN));
         }
@@ -173,7 +183,8 @@ pub(super) async fn create(
             if op.is_none()
                 && value["id"].is_null()
                 && (run.steps[1].attempted_at.is_some()
-                    || (reason == LIMIT && !matches!(form.parent, Parent::New {}))) =>
+                    || (reason == LIMIT && !matches!(form.parent, Parent::New {}))
+                    || (reason == PARENT && !matches!(form.parent, Parent::Workspace { .. }))) =>
         {
             return Err(Error::Unavailable);
         }

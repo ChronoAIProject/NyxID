@@ -24,6 +24,9 @@ const PARENT: &str = "cma_parent_unavailable";
 const LIMIT: &str = "sandbox_limit_reached";
 const SIGN_IN: &str = "sandbox_credential_setup_required";
 const REVIEW: &str = "permission_review_required";
+const AGENT_DELETED: &str = "cma_agent_deleted";
+const LINK_CHANGED: &str = "cma_link_changed";
+const LINK_ENDED: &str = "cma_link_ended";
 
 pub(crate) struct Session(Person);
 impl Session {
@@ -491,21 +494,28 @@ async fn describe(state: &AppState, h: &Proposal, payload: &Value) -> Result<Val
                     step.reason.as_deref(),
                     Some("expired" | "creation_cancellation_unavailable")
                 ) || (!run.complete && c.operation.is_none()))));
-    let permission = if step.reason.as_deref() == Some("cma_permission_absent") {
-        "none"
-    } else if c.grant.is_some() {
-        "granted"
-    } else if c.spent.is_some() {
-        "unknown"
-    } else {
-        "none"
+    let reason = step.reason.as_deref();
+    let permission = match reason {
+        Some("cma_permission_absent" | LINK_ENDED) => "none",
+        Some(AGENT_DELETED | LINK_CHANGED | "cma_permission_unknown") => "unknown",
+        _ if c.grant.is_some() => "granted",
+        _ if c.spent.is_some() => "unknown",
+        _ => "none",
     };
+    // A newer mapping has one public explanation. Only the ended state
+    // proves that the same agent no longer has access through this link.
+    let reason = if reason == Some(LINK_ENDED) {
+        Some(LINK_CHANGED)
+    } else {
+        reason
+    };
+    let expiry = c.expiry.as_ref().filter(|_| permission == "granted");
     Ok(
         json!({"job":h.id,"workspace":c.workspace,"name":payload["form"]["name"],"revision":run.epoch,"status":status,
         "step":step.kind,"phase":c.phase,"started_at":h.created_at,"elapsed_seconds":(end-h.created_at).num_seconds().max(0),
         "poll_after_seconds":poll,"can_cancel":!run.complete && c.spent.is_none() && c.grant.is_none(),"action":c.action,
-        "reason":step.reason,"slot_reason":slot_reason,"check_first":check_first,"login_url":login,"agent_id":agent,"registration_id":run.steps[3].result,
-        "permission":permission,"expires_at":c.expiry}),
+        "reason":reason,"slot_reason":slot_reason,"check_first":check_first,"login_url":login,"agent_id":agent,"registration_id":run.steps[3].result,
+        "permission":permission,"expires_at":expiry}),
     )
 }
 

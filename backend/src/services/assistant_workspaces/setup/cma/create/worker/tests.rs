@@ -45,6 +45,27 @@ fn failures_cannot_supply_a_receipt() {
 }
 
 #[test]
+fn only_the_exact_workspace_capacity_problem_is_definite() {
+    let problem = json!({"type":"https://spec.chrono-ai.fun/cma/1.0/problems/agent-limit-reached",
+        "status":429,"code":"agent_limit_reached"});
+    assert_eq!(receipt(&problem, None, 429), Err(failed(PARENT)));
+    for (key, value) in [
+        ("id", json!("op")),
+        ("operation_id", json!("op")),
+        ("agent_id", json!("agent")),
+        ("sandbox_id", json!("box")),
+        ("status", json!(503)),
+        ("type", json!("other")),
+        ("code", json!("busy")),
+    ] {
+        let mut changed = problem.clone();
+        changed[key] = value;
+        assert_eq!(receipt(&changed, None, 429), Err(Error::Unavailable));
+    }
+    assert_eq!(receipt(&problem, None, 503), Err(Error::Unavailable));
+}
+
+#[test]
 fn uncertainty_waits_at_every_stage() {
     use decision::{Decision::*, Observation::*, Stage::*};
     for stage in [Before, Sent, Agent, Permission] {

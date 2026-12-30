@@ -29,6 +29,8 @@ struct Remote {
     changed: bool,
     waiting: bool,
     hide_grant: bool,
+    workspace_name: Option<String>,
+    agent_status: Option<&'static str>,
     quota: Option<Value>,
     place_reads: usize,
 }
@@ -66,7 +68,7 @@ impl Remote {
                 self.created
                     .insert(self.creations.last().unwrap().0.clone());
                 if self.lose_creation && self.creations.len() == 1 {
-                    return ResponseTemplate::new(502);
+                    return ResponseTemplate::new(503);
                 }
                 ResponseTemplate::new(202).set_body_json(json!({"id":"job","status":"queued"}))
             }
@@ -85,7 +87,7 @@ impl Remote {
                     "guarded"
                 };
                 ok(
-                    json!({"id":"writer","owner_id":user,"title":"Writer","status":"ready","sandbox_id":"box",
+                    json!({"id":"writer","owner_id":user,"title":"Writer","status":self.agent_status.unwrap_or("ready"),"sandbox_id":"box",
                     "workspace_id":"tools","profile":{"permission_level":preset}}),
                 )
             }
@@ -152,14 +154,22 @@ impl Case {
             flag(&f, key, true).await;
         }
         let member = format!("mem_{:026}", 1);
+        let remote = Arc::new(Mutex::new(Remote::default()));
+        let directory = remote.clone();
+        let owner = f.owner.clone();
+        Mock::given(path(format!("/v1/workspaces/{WS}")))
+            .respond_with(move |_: &Request| {
+                let current = directory.lock().unwrap();
+                ResponseTemplate::new(200).set_body_json(json!({"id":WS,
+                    "name":current.workspace_name.as_deref().unwrap_or("Team"),
+                    "state":"active","revision":1,"owner":{"type":"person","id":owner}}))
+            })
+            .mount(&ws)
+            .await;
         for (endpoint, body) in [
             (
                 "/v1/me".into(),
                 json!({"subject":f.owner,"person_present":true,"memberships":[{"workspace_id":WS,"member_id":member,"role":"member"}]}),
-            ),
-            (
-                format!("/v1/workspaces/{WS}"),
-                json!({"id":WS,"name":"Team","state":"active","revision":1,"owner":{"type":"person","id":f.owner}}),
             ),
             (
                 format!("/v1/workspaces/{WS}/runtimes"),
@@ -190,7 +200,6 @@ impl Case {
             .insert_one(catalog)
             .await
             .unwrap();
-        let remote = Arc::new(Mutex::new(Remote::default()));
         let answer = remote.clone();
         let user = f.owner.clone();
         let state = f.state.clone();
@@ -548,13 +557,55 @@ async fn lost_grant() {
             Box::pin(get(&t.state, t.p, &id, true)).await,
             Err(Error::Conflict)
         );
-        t.remote.lock().unwrap().hide_grant = hidden;
         let h = t.leased(&id, doc! {}).await;
+        assert!(
+            parts(&h)
+                .unwrap()
+                .1
+                .spent
+                .as_ref()
+                .unwrap()
+                .get_datetime("at")
+                .is_ok()
+        );
+        Box::pin(drive(&t.state, &h)).await.unwrap();
+        let early = t.settled(&id).await;
+        assert_eq!(early["status"], "running");
+        assert_eq!(early["permission"], "unknown");
+        t.remote.lock().unwrap().hide_grant = hidden;
+        let aged = if hidden {
+            doc! {"cma.spent.at":apply::later(-121)}
+        } else {
+            doc! {}
+        };
+        let h = t.leased(&id, aged).await;
         Box::pin(drive(&t.state, &h)).await.unwrap();
         let view = t.settled(&id).await;
         assert_eq!(view["status"], if hidden { "failed" } else { "ready" });
+        if hidden {
+            assert_eq!(view["reason"], "cma_permission_absent");
+            assert_eq!(view["permission"], "none");
+        }
         assert_eq!(t.remote.lock().unwrap().grant_calls, 1);
     }
+}
+
+#[test]
+fn absence_requires_two_minutes_from_the_spend() {
+    let at = bson::DateTime::from_millis(1000);
+    let spent = doc! {"at":at};
+    assert!(!permission::absence_final(
+        &spent,
+        bson::DateTime::from_millis(120_999)
+    ));
+    assert!(permission::absence_final(
+        &spent,
+        bson::DateTime::from_millis(121_000)
+    ));
+    assert!(!permission::absence_final(
+        &doc! {"until":at},
+        bson::DateTime::now()
+    ));
 }
 
 #[test]

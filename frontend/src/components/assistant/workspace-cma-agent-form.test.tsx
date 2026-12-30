@@ -50,6 +50,10 @@ function show() {
 
 async function fill(rules = true) {
   show();
+  await fillFields(rules);
+}
+
+async function fillFields(rules = true) {
   await screen.findByText("Where should it work?");
   await screen.findByText("In an existing Sandbox");
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Writer" } });
@@ -204,6 +208,80 @@ it("keeps the key across a lost reply and retry but changes it for an edited req
   expect(writes[2]?.key).not.toBe(writes[0]?.key);
 });
 
+it.each(["direct", "reload before polling", "ready in history"] as const)("uses a new key after ready for identical text (%s)", async path => {
+  await fill();
+  fireEvent.click(radio(/New Sandbox/));
+  if (path === "direct") current = ready;
+  fireEvent.click(create());
+  if (path !== "direct") {
+    await screen.findByText(/Starting the Sandbox/);
+    expect(JSON.stringify(sessionStorage)).not.toContain("Review changes.");
+    cleanup();
+    client.clear();
+    current = ready;
+    jobs = [path === "ready in history" ? ready : running];
+    show();
+  }
+  if (path !== "ready in history") {
+    await screen.findByText("Your agent is ready to take work.");
+    fireEvent.click(button("Back"));
+  }
+  await fillFields();
+  fireEvent.click(radio(/New Sandbox/));
+  current = { ...running, job: "second" };
+  fireEvent.click(create());
+  await screen.findByText(/Starting the Sandbox/);
+  expect(writes).toHaveLength(2);
+  expect(writes[1]?.body).toEqual(writes[0]?.body);
+  expect(writes[1]?.key).toMatch(/^[\da-f-]{36}$/);
+  expect(writes[1]?.key).not.toBe(writes[0]?.key);
+});
+
+it("keeps a running request key when another job is ready", async () => {
+  await fill();
+  fireEvent.click(radio(/New Sandbox/));
+  fireEvent.click(create());
+  await screen.findByText(/Starting the Sandbox/);
+  jobs = [{ ...ready, job: "other" }, running];
+  cleanup();
+  client.clear();
+  show();
+  await screen.findByText(/Starting the Sandbox/);
+  fireEvent.click(button("Back"));
+  await fillFields();
+  fireEvent.click(radio(/New Sandbox/));
+  fireEvent.click(create());
+  await screen.findByText(/Starting the Sandbox/);
+  expect(writes).toHaveLength(2);
+  expect(writes[1]).toEqual(writes[0]);
+});
+
+it.each([true, false])("only resumes a check_first failure when it is newest (%s)", async newest => {
+  current = { ...ready, status: "failed", check_first: true, reason: "cma_link_changed", permission: "unknown" };
+  const other = { ...ready, job: "other", name: "Other" };
+  jobs = newest ? [current, other] : [other, current];
+  show();
+  if (!newest) {
+    expect(await screen.findByRole("heading", { name: "New CMA agent" })).toBeVisible();
+    expect(reads).not.toContain(base + "/job");
+    fireEvent.click(screen.getByRole("button", { name: /Writer.*Failed/ }));
+  }
+  expect(await screen.findByRole("alert")).toHaveTextContent("The link changed after you confirmed. Check the agent’s link in this workspace.");
+  expect(screen.queryByText("Create again")).toBeNull();
+});
+
+it.each([
+  ["cma_agent_deleted", "This agent was deleted in CMA."],
+  ["cma_permission_absent", "The agent exists in CMA and has no active permission."],
+])("explains %s without offering a duplicate", async (reason, message) => {
+  current = { ...ready, status: "failed", reason, check_first: true, permission: reason === "cma_agent_deleted" ? "unknown" : "none" };
+  jobs = [current];
+  show();
+  expect(await screen.findByRole("alert")).toHaveTextContent(message);
+  expect(screen.queryByText(/Permission ends/)).toBeNull();
+  expect(screen.queryByText("Create again")).toBeNull();
+});
+
 it("keeps focus on Cancel through a step change and moves it to the sign-in title when needed", async () => {
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   current = { ...running, step: "workspace", phase: null, elapsed_seconds: 16 };
@@ -296,7 +374,7 @@ it("refreshes changed consent and withholds confirmation when the latest review 
   details.agent_id = null;
   jobs = [current];
   show();
-  await screen.findByText(/Confirm to finish creating/);
+  await screen.findByText(/Confirm to finish creating.*valid for 30 minutes/);
   post = () => {
     details = { ...details, name: "Changed", can_confirm: false, review: "different" };
     return Response.json({ error: "changed" }, { status: 412 });

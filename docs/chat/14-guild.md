@@ -625,7 +625,10 @@ The worker connects only as reviewed. Its next step submits
 Persist the successful receipt ID before looking up the agent. After an
 uncertain send, settle the original key even if the workspace name, owner
 or role changed. A timeout, throttle or upstream server error retries with
-backoff. Only the resulting ID can receive permission. A matching name or an early ID
+backoff. On the first dispatch into an existing workspace, CMA's exact
+`agent_limit_reached` problem with status 429 and no IDs ends setup with
+`cma_parent_unavailable`. On replay this answer is inconclusive.
+Only the resulting ID can receive permission. A matching name or an early ID
 cannot identify success. No model, app, key or ordinary setup proposal can
 authorize the worker to grant access.
 
@@ -638,7 +641,9 @@ Automatic permission expires 30 minutes after confirmation, including time
 waiting for CMA sign-in. Creation continues. A fresh decision binds the
 current session and review to this job. Store the digest of the reviewed
 workspace facts and selected place separately. A further change needs a
-fresh review. A review before creation never approves a future grant. A
+fresh review. A review before creation covers one permission within the same
+30-minute window if those facts still match, the receipt identifies an agent
+with the chosen name, rules and parent, and no share exists yet. Only a
 review with the agent present can acknowledge an active grant.
 
 Immediately before granting access, the worker conditionally spends the
@@ -650,9 +655,15 @@ An uncertain result cannot authorize another send. Ready requires the current
 grant and one active, enabled owner-only registration for the same member,
 runtime and share with the Guild start decision for new work. Wait-only
 obstacles such as offline are compatible with registration. A missing,
-partial, ambiguous or blocked result needs another read. Only a complete
-read proving no active permission for the exact mapping can end this step
-early. On session loss after spend or grant, ask only to continue checking
+partial, ambiguous or blocked result needs another read. Record the spend time.
+For a spent decision, a complete read showing no permission on the exact
+active mapping is conclusive only at least two minutes after that time.
+Without the timestamp keep waiting. A deleted status proves deletion. A 404
+alone does not. For the same share and workspace, any newer version ends
+the job. A cancelled or closed share for the same agent proves the permission
+ended. An active or reassigned link leaves access unknown. Older versions
+and an ended share at the saved version require another read.
+On session loss after spend or grant, ask only to continue checking
 the job with the new session. Keep the approval time and permission intact.
 
 If confirmation expires or the job is cancelled after mapping and before

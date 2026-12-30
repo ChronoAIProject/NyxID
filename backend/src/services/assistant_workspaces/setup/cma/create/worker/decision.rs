@@ -70,12 +70,16 @@ pub(super) fn decide(stage: Stage, observed: Observation, expired: bool, last: b
             Sent,
             Attempt(Err(Error::Reason(
                 _,
-                code @ ("cma_creation_failed" | LIMIT | SIGN_IN | "cma_refused"),
+                code @ ("cma_creation_failed" | LIMIT | PARENT | SIGN_IN | "cma_refused"),
             ))),
         ) => Fail(code),
-        (Permission, Attempt(Err(Error::Reason(_, "cma_permission_absent")))) => {
-            Fail("cma_permission_absent")
-        }
+        (
+            Permission,
+            Attempt(Err(Error::Reason(
+                _,
+                code @ ("cma_permission_absent" | AGENT_DELETED | LINK_CHANGED | LINK_ENDED),
+            ))),
+        ) => Fail(code),
         (
             Before | Agent,
             Attempt(Err(
