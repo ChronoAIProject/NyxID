@@ -2971,7 +2971,7 @@ for support within the normal run deadline.
 A genuine final result still follows ordinary delivery. Closing the work
 retires local observation and the execution key. The remote job may continue.
 
-Use the same 24-hour wait, heartbeat, stop, withdrawal and synthesis limits
+Use the same five-day wait, heartbeat, stop, withdrawal and synthesis limits
 as for parts. A submission in progress or waiting for a service keeps its
 own shorter deadline. Only the leased watch can read its declared operations
 between turns under the original grant. A later turn lends it no authority.
@@ -2994,7 +2994,7 @@ round the worker note and tool refusals direct the agent to finish with
 the results it has. It cannot give out another part or wait for another
 answer. Nonblocking questions still use ordinary question admission. The
 initial round and each synthesis round have separate 30-minute deadlines.
-A settled parent can wait up to 24 hours for its parts between rounds.
+A settled parent can wait up to five days for its parts between rounds.
 It occupies neither a process worker nor a model permit while it waits.
 One loop in the workspace worker renews the local leases in batches,
 heartbeats the held claims with bounded concurrency and checks changes
@@ -3022,7 +3022,7 @@ item and end the wait after 24 hours. Renew the remote lease even for
 an unanswered submission, preserving its exact key and result. A new
 window requires progress under the active share, such as a confirmed
 submission refusal for open children. After such a refusal a personal
-goal waits for the open part, which somebody else added, for up to 24 hours,
+goal waits for the open part, which somebody else added, for up to five days,
 the same time as for its own parts. A heartbeat or a brief return of
 the active status alone cannot extend it. A sealed submission that still
 has no answer at expiry ends locally as unknown. Never replace it with

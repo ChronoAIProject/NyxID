@@ -822,7 +822,8 @@ pub(super) async fn finish(state: &AppState, db: &Database, row: &Run) -> AppRes
 }
 
 async fn send_finish(state: &AppState, db: &Database, row: &Run, first: bool) -> AppResult<()> {
-    if too_old(row) {
+    // Only a repeated send depends on how long Guild keeps its first answer.
+    if !first && too_old(row) {
         return end(db, row, "finish_unknown").await;
     }
     if store::revoked(db, row).await? {

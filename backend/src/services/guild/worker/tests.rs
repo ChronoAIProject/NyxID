@@ -2276,7 +2276,10 @@ async fn open_children_reconciles_once_and_advances_key_after_signed_closure() {
             assert_eq!(row.finish_attempt, 1);
             // The part can take longer than the turn that found it.
             let wait = row.deadline.unwrap().to_chrono() - Utc::now();
-            assert!(wait > chrono::TimeDelta::hours(23), "{wait}");
+            assert!(
+                wait > limits::CHILD_WAIT - chrono::TimeDelta::minutes(5),
+                "{wait}"
+            );
             assert_eq!(expired(&row), None);
             let current = remote::Session::resume(&state, db, &row)
                 .await
@@ -2302,6 +2305,21 @@ async fn open_children_reconciles_once_and_advances_key_after_signed_closure() {
             )
             .await;
             assert!(remote::children_closed(db, &row, &current).await.unwrap());
+            // A goal can take longer than an answer can be repeated.
+            jobs(db)
+                .update_one(
+                    store::local(&row),
+                    doc! {"$set":{"sent_at":DateTime::from_chrono(
+                        Utc::now() - chrono::TimeDelta::days(limits::REPLAY_DAYS + 1),
+                    )}},
+                )
+                .await
+                .unwrap();
+            let row = jobs(db)
+                .find_one(store::local(&row))
+                .await
+                .unwrap()
+                .unwrap();
             remote::settle(&state, db, &row, None).await.unwrap();
             assert_eq!(stub.lists.load(SeqCst), 2);
             assert_eq!(driver.starts.load(SeqCst), 1);
