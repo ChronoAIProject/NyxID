@@ -883,6 +883,13 @@ arrives, even if the person has yet to answer. Other viewers get only the
 working indicator for private jobs.
 Never expose a watch ID, private result, callback or inferred job URL.
 
+An agent hosted by NyxID keeps its run open while others do the parts it
+handed out, so Guild still reports the goal as `working`. Item and item-list
+responses then add `waits_for_parts: true` for every viewer: the active run
+is settled, has open parts and no turn of it is running. One read covers a
+page, and only when the page has working items. The pages show such a goal as
+waiting. `local_working` takes precedence.
+
 The `work_tree` view takes an item in the workspace and calls `getWorkTree`
 once per page. It returns the goal ID, parent and blocker links, assignment,
 last holder, open ask recipients, handoff counts, named agents and visible

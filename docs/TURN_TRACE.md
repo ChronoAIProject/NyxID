@@ -80,6 +80,10 @@ Existing audit calls gain `event_data.turn_id`, `trace_id`, `trace_span_id`,
 source turn retains precedence. No new audit is emitted just for a span, and
 existing chained audit rows are never rewritten.
 
+Every assistant HTTP response writes one line to the server log with the
+request ID, the route template and `duration_ms`, the time until the response
+headers. A streamed reply can continue after that time.
+
 ## Timing and coverage
 
 Ingress ends at response headers; it does not drain SSE. Engine/proxy response

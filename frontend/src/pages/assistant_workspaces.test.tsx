@@ -6129,6 +6129,29 @@ it.each(["waits", "team"])("keeps refused %s data off the board until that read 
   await waitFor(() => expect(result()).toBeVisible());
 });
 
+it("shows a goal as waiting while its agent only waits for the open parts", async () => {
+  const part = (n: number, extra: object = {}) => boardWork(n, { status: "queued", parent_id: boardWork(1).id, root_id: boardWork(1).id, assignee: editor, ...extra });
+  let rows = [
+    boardWork(1, { status: "working", waits_for_parts: true, assignee: lead }),
+    part(2), part(3), part(4), part(5), part(6, { status: "completed", closed_at: daysAgo(1) }),
+    boardWork(7, { status: "working", waits_for_parts: true, assignee: lead }),
+    boardWork(8, { status: "working", assignee: lead }),
+  ];
+  boardResponses(() => rows);
+  await showBoard(true);
+  expect(await lane("Waiting").findByRole("link", { name: "Task 1" })).toBeVisible();
+  expect(lane("Waiting").getByText(/^Waiting for PR-2 \(.+\), PR-3 \(.+\), PR-4 \(.+\), \+1$/)).toBeVisible();
+  // Its parts are not loaded, so the card says only what it waits for.
+  expect(within(lane("Waiting").getByRole("link", { name: "Task 7" }).closest("li")!).getByText("Waiting for plan parts")).toBeVisible();
+  expect(lane("In progress").getByRole("link", { name: "Task 8" })).toBeVisible();
+  expect(lane("In progress").queryByRole("link", { name: "Task 1" })).toBeNull();
+
+  rows = [boardWork(1, { status: "working", revision: 2, assignee: lead }), ...rows.slice(1)];
+  act(() => { event("live"); event("changed", next); });
+  expect(await lane("In progress").findByRole("link", { name: "Task 1" })).toBeVisible();
+  expect(lane("Waiting").queryByRole("link", { name: "Task 1" })).toBeNull();
+});
+
 it("shows on the board who claimed what, what waits and what needs this person, and moves work live", async () => {
   let rows = [
     boardWork(1, { status: "waiting", waiting_for: { type: "children" } }),
@@ -6149,7 +6172,7 @@ it("shows on the board who claimed what, what waits and what needs this person, 
   expect(await lane("In progress").findByText(/^Editor of /)).toBeVisible();
   expect(lane("In progress").getByText("Editorial")).toBeVisible();
   expect(lane("In progress").getByText("PR-2 · Part of PR-1")).toBeVisible();
-  expect(lane("Waiting").getByText("Waiting for plan parts")).toBeVisible();
+  expect(lane("Waiting").getByText(/^Waiting for PR-2 \(Editor of .+\)$/)).toBeVisible();
   expect(lane("Waiting").queryByRole("link", { name: "Task 3" })).toBeNull();
   expect(lane("Needs you").getByRole("link", { name: "Task 3" })).toBeVisible();
   expect(lane("Needs you").getByText(/Waiting for you · A person needs to decide\. · Question/)).toBeVisible();
