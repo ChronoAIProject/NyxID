@@ -98,17 +98,17 @@ async fn snapshot<'a>(
             return Err(Error::Changed);
         }
         let agent = ctx.links.agent(id).await;
+        if agent.as_ref().is_ok_and(worker::deleted) {
+            return Err(Error::Reason(StatusCode::CONFLICT, AGENT_DELETED));
+        }
         if c.spent.is_some() || c.grant.is_some() {
-            if agent.as_ref().is_ok_and(|a| a.status == "deleted") {
-                return Err(Error::Reason(StatusCode::CONFLICT, AGENT_DELETED));
-            }
             // A missing agent alone proves nothing. Its share may have closed.
             share = Some(pinned_share(&ctx, run, c, id).await?);
         }
         let agent = agent?;
         if c.parent.as_ref() != Some(&worker::parent(&agent))
             || !worker::parent_matches(form, &h.user_id, id, &agent)
-            || matches!(agent.status.as_str(), "deleted" | "deleting" | "unknown")
+            || agent.status == "unknown"
         {
             return Err(Error::Changed);
         }
@@ -180,12 +180,19 @@ pub(crate) async fn review(
         let (_, payload) = store::open(state, &h, 1).await?;
         let form: Form =
             serde_json::from_value(payload["form"].clone()).map_err(|_| Error::Changed)?;
+        filter.extend(doc! {"cma.spent":null,"cma.grant":null});
         let Snapshot {
             ctx,
             facts,
             mut view,
             ..
-        } = snapshot(state, p, &h, &form, &payload["facts"]).await?;
+        } = match snapshot(state, p, &h, &form, &payload["facts"]).await {
+            Err(error @ Error::Reason(_, AGENT_DELETED)) => {
+                worker::end_deleted_review(state, p, &h, filter, slot).await?;
+                return Err(error);
+            }
+            other => other?,
+        };
         let choice = if run.steps[1].attempted_at.is_none() && c.operation.is_none() {
             let choice =
                 current_choice(state, p, &ctx, &facts, &form, Some(&run.steps[1].key)).await?;
@@ -205,7 +212,6 @@ pub(crate) async fn review(
         {
             return Err(Error::Changed);
         }
-        filter.extend(doc! {"cma.spent":null,"cma.grant":null});
         // Only a review of an existing agent can acknowledge a particular
         // share. Earlier approvals bind the form, destination and chosen place.
         let agent_review = run.steps[1]

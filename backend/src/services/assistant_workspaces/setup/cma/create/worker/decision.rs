@@ -73,11 +73,12 @@ pub(super) fn decide(stage: Stage, observed: Observation, expired: bool, last: b
                 code @ ("cma_creation_failed" | LIMIT | PARENT | SIGN_IN | "cma_refused"),
             ))),
         ) => Fail(code),
+        (Agent | Permission, Attempt(Err(Error::Reason(_, AGENT_DELETED)))) => Fail(AGENT_DELETED),
         (
             Permission,
             Attempt(Err(Error::Reason(
                 _,
-                code @ ("cma_permission_absent" | AGENT_DELETED | LINK_CHANGED | LINK_ENDED),
+                code @ ("cma_permission_absent" | LINK_CHANGED | LINK_ENDED),
             ))),
         ) => Fail(code),
         (

@@ -502,6 +502,7 @@ async fn describe(state: &AppState, h: &Proposal, payload: &Value) -> Result<Val
     let reason = step.reason.as_deref();
     let permission = match reason {
         Some("cma_permission_absent" | LINK_ENDED) => "none",
+        Some(AGENT_DELETED) if c.spent.is_none() && c.grant.is_none() => "none",
         Some(AGENT_DELETED | LINK_CHANGED | "cma_permission_unknown") => "unknown",
         _ if c.grant.is_some() => "granted",
         _ if c.spent.is_some() => "unknown",

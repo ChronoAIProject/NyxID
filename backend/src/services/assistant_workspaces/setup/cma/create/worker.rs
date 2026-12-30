@@ -92,6 +92,10 @@ pub(super) fn parent(agent: &CmaAgent) -> String {
     canonical_digest(&json!([agent.id, agent.sandbox_id, agent.workspace_id]))
 }
 
+pub(super) fn deleted(agent: &CmaAgent) -> bool {
+    matches!(agent.status.as_str(), "deleted" | "deleting")
+}
+
 pub(super) fn parent_matches(form: &Form, owner: &str, id: &str, agent: &CmaAgent) -> bool {
     agent.id == id
         && agent.owner_id.as_deref() == Some(owner)
@@ -260,6 +264,9 @@ pub(super) async fn create(
     }
     if let Some(id) = &agent {
         let exact = links.agent(id).await?;
+        if deleted(&exact) {
+            return Err(failed(AGENT_DELETED));
+        }
         if !parent_matches(form, owner, id, &exact) {
             return Err(Error::Unavailable);
         }
@@ -316,6 +323,24 @@ async fn finish(
         AppError::Conflict(_) => Error::Conflict,
         _ => e.into(),
     })
+}
+
+pub(super) async fn end_deleted_review(
+    state: &AppState,
+    p: Person,
+    h: &Proposal,
+    filter: Document,
+    slot: usize,
+) -> Result<()> {
+    let (run, c) = parts(h)?;
+    let observed = Observation::Attempt(Err(failed(AGENT_DELETED)));
+    let Decision::Fail(reason) = decide(Stage::of(run, c), observed, false, false) else {
+        return Err(Error::Conflict);
+    };
+    let set = doc! {format!("creation.steps.{slot}.reason"):reason};
+    finish(&state.db, h, filter, set, false).await?;
+    let _ = settle(state, p, &h.id).await;
+    Ok(())
 }
 
 pub(super) async fn cancel(state: &AppState, p: Person, h: &Proposal) -> Result<()> {

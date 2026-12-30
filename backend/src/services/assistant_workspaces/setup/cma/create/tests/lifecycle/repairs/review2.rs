@@ -76,3 +76,61 @@ async fn failed_operations_keep_only_a_display_id() {
         }
     }
 }
+
+fn assert_deleted(v: &Value) {
+    assert_eq!(v["status"], "failed");
+    assert_eq!(v["reason"], AGENT_DELETED);
+    assert_eq!(v["agent_id"], "writer");
+    assert_eq!(v["permission"], "none");
+    assert_eq!(v["check_first"], true);
+    assert!(v["action"].is_null());
+    assert!(v["poll_after_seconds"].is_null());
+}
+
+#[tokio::test]
+async fn deletion_at_receipt_or_before_permission_ends_setup() {
+    for status in ["deleting", "deleted"] {
+        for after_receipt in [false, true] {
+            let t = Box::pin(Case::new()).await;
+            let id = Box::pin(t.start()).await;
+            if after_receipt {
+                t.receipt(&id).await;
+            }
+            t.remote.lock().unwrap().agent_status = Some(status);
+            assert_deleted(&t.tick(&id).await);
+            t.assert_no_permission();
+        }
+    }
+}
+
+#[tokio::test]
+async fn deletion_while_opening_or_accepting_review_closes_the_job() {
+    for status in ["deleting", "deleted"] {
+        for accepting in [false, true] {
+            let t = Box::pin(Case::new()).await;
+            let id = Box::pin(t.start()).await;
+            t.receipt(&id).await;
+            let h = t
+                .leased(&id, doc! {"approved_at":apply::later(-1801)})
+                .await;
+            Box::pin(drive(&t.state, &h)).await.unwrap();
+            assert_eq!(t.settled(&id).await["reason"], "permission_expired");
+            let accept = if accepting {
+                let view = Box::pin(review(&t.state, t.p, &id, None)).await.unwrap();
+                Some(
+                    serde_json::from_value(json!({"review":view["review"],"duration_days":7}))
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            t.remote.lock().unwrap().agent_status = Some(status);
+            assert_eq!(
+                Box::pin(review(&t.state, t.p, &id, accept)).await,
+                Err(Error::Reason(StatusCode::CONFLICT, AGENT_DELETED))
+            );
+            assert_deleted(&get(&t.state, t.p, &id, false).await.unwrap());
+            t.assert_no_permission();
+        }
+    }
+}
