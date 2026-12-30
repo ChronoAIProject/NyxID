@@ -283,8 +283,11 @@ pub(crate) async fn live_owner(db: &Database, chat: &ChatAuthority) -> AppResult
 }
 
 pub(crate) fn owner_message(row: &AssistantConversation) -> bool {
-    !row.is_subagent()
-        && !row.guest_turn
+    !row.is_subagent() && private_message(row)
+}
+
+pub(super) fn private_message(row: &AssistantConversation) -> bool {
+    !row.guest_turn
         && !row.shared_agent_thread
         && !row.guest_model_setup
         && row.group_id.is_none()

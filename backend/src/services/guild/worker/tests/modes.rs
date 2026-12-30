@@ -1387,7 +1387,11 @@ async fn child_decision(reviewer: Option<(&str, bool)>) {
         ))
         .await;
     }
+    let predecessor = super::delegation::sibling(&stub, 8, "working");
+    let earliest = Utc::now() + chrono::TimeDelta::hours(2);
+    let due = earliest + chrono::TimeDelta::hours(1);
     let args = json!({"workspace":data["workspaces"][0]["workspace"],"agent_id":format!("agt_{:026}",2),
+            "predecessor":"T-8","not_before":earliest,"due_at":due,"max_attempts":1,"max_returns":0,
             "title":"Compare","goal":"Compare \"both\" options\n再比較一次。"});
     let (identity, _, payload) = workspace_call(&json!({
         "name":"nyx__call_tool","arguments":{"tool_name":CREATE,"arguments_json":args.to_string()}
@@ -1415,6 +1419,15 @@ async fn child_decision(reviewer: Option<(&str, bool)>) {
         .await
         .unwrap()
         .unwrap();
+    for detail in [
+        "T-8",
+        "Earliest start",
+        "Deadline",
+        "Attempts: 1",
+        "Returns: 0",
+    ] {
+        assert!(card.summary.contains(detail), "{}", card.summary);
+    }
     assert!(stub.created.lock().unwrap().is_empty());
     Box::pin(finish_model(db, &thread, "Waiting")).await;
     let row = store::owned(db, &row).await.unwrap();
@@ -1626,6 +1639,10 @@ async fn child_decision(reviewer: Option<(&str, bool)>) {
     let parent = link.parent.unwrap();
     assert_eq!(parent.run, next.id);
     assert_eq!(parent.item, next.item);
+    assert_eq!(
+        stub.created.lock().unwrap()[0].1["blocked_by"],
+        json!([predecessor])
+    );
     assert_eq!(stub.created.lock().unwrap().len(), 1);
     assert_eq!(
         jobs(db)

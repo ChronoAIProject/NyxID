@@ -51,6 +51,7 @@ for (const levels of [1, 2, 3]) {
           case "workspace": return Response.json(place);
           case "identity": return Response.json(member);
           case "agents": return Response.json({ items: agents });
+          case "work_stats": return Response.json({ status: "ok", items: [], next_cursor: null });
           case "work": return Response.json({ as_of, items: levels !== 3 ? [] : [1, 2].map(n => ({
             id: id("wrk", n), key: "QA-" + n, title: "Check release " + n, status: "waiting", goal: "",
             assignee: { type: "agent", id: id("agt", 5) }, department_id: id("dep", 2),

@@ -64,6 +64,7 @@ import {
   withDisplayName,
 } from "@/lib/assistant/nyxbot-labels";
 import { nyxAgentTransport } from "@/lib/assistant/nyxagent-transport";
+import type { OpenWorkspace } from "@/lib/assistant/workspace-chat";
 import type { NyxAgentConversationAgent } from "@/schemas/assistant-nyxagent";
 import { ApprovalCard } from "@/components/assistant/blocks/approval-card";
 import { AssistantLinkModalHost } from "@/components/assistant/assistant-link-modals";
@@ -398,6 +399,7 @@ function ThreadFrame({ embedded, ...props }: React.ComponentProps<typeof Assista
 }
 
 type ThreadPanel = {
+  openWorkspace?: OpenWorkspace;
   selectThread: (id: string) => void;
   close: () => void;
   flushDraft: React.RefObject<(() => void) | null>;
@@ -603,6 +605,7 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
   const destroyed = Boolean(threadAgent?.destroyed || selectedAgent?.status === "destroyed");
   const deniedUse = selectedAgent?.can_use === false && !destroyed;
   const chat = useNyxAgentAssistantChat({
+    openWorkspace: panel?.openWorkspace,
     enabled: !deniedUse && !unavailable,
     selectedConversationId: selectedId,
     reviewCardId: search.card,

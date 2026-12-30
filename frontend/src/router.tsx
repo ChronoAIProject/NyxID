@@ -32,6 +32,7 @@ import {
   createRoute,
   createRootRoute,
   redirect,
+  retainSearchParams,
   Outlet,
 } from "@tanstack/react-router";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -921,6 +922,7 @@ const assistantWorkspacesRoute = createRoute({
     ...(typeof search.workspace === "string" ? { workspace: search.workspace } : {}),
     ...(typeof search.item === "string" ? { item: search.item } : {}),
   })),
+  search: { middlewares: [retainSearchParams<{ chat?: string }>(["chat"])] },
   component: () => <AssistantPage view="workspaces" />,
 });
 
