@@ -2800,6 +2800,7 @@ async fn agent_list_projects_only_one_visible_computer_label_per_agent() {
             "runtime_id":"rtm_00000000000000000000000008","access":"owner","state":"active","enabled":true,
             "computer":"private","runtime_name":"private","extensions":{"nyxid.ai/computer":label,"another":"private"}}));
     }
+    rows[0]["extensions"]["nyxid.ai/runs_with"] = json!({"model":"Astra","permission":"read_only"});
     let mut nyxid = rows[0].clone();
     nyxid["runtime_id"] = json!(local);
     let mut cma = rows[0].clone();
@@ -2825,6 +2826,11 @@ async fn agent_list_projects_only_one_visible_computer_label_per_agent() {
     let result = operations::read(&state, person, query).await.unwrap();
     let items = result["items"].as_array().unwrap();
     assert_eq!(items[0]["computer"], "Mac <East>");
+    assert_eq!(
+        items[0]["runs_with"],
+        json!({"model":"Astra","permission":"read_only"})
+    );
+    assert!(items[1..].iter().all(|row| row.get("runs_with").is_none()));
     assert_eq!(items[1]["computer"], "🖥".repeat(60));
     assert!(items[2..].iter().all(|a| a.get("computer").is_none()));
     assert_eq!(items[end + 1]["cma"], true);

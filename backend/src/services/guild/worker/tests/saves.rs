@@ -53,6 +53,41 @@ async fn workspace_description_save_keeps_the_live_turn_and_lease() {
 }
 
 #[tokio::test]
+async fn workspace_description_save_keeps_every_running_goal() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, owner, stub, server) = guild::sync::tests::fixture().await;
+                let db = &state.db;
+                slots::limit(db, &owner, 3).await;
+                let driver = Driver::default();
+                let (held, session) = ready(&state).await;
+                let (first, one) = start(&state, &driver, &held, &session).await;
+                let (held, session) =
+                    parents::claim_goal(&state, &stub, &first.workspace_id, 10).await;
+                let (second, two) = start(&state, &driver, &held, &session).await;
+                assert_ne!(one.id, two.id);
+                save(&state, &first, "owner").await;
+                // The edited share is active again after its registration.
+                guild::sync::one(&state, &first.runtime_id).await.unwrap();
+                for (row, thread) in [(&first, &one), (&second, &two)] {
+                    let current = store::owned(db, row).await.unwrap();
+                    assert_eq!(current.generation, row.generation + 1);
+                    assert_eq!(current.epoch, row.epoch);
+                    turn::watch(db, thread, row.turn_id.as_ref().unwrap())
+                        .await
+                        .unwrap();
+                    check_turn(db, thread).await.unwrap();
+                }
+                server.abort();
+                db.drop().await.unwrap();
+            }),
+        )
+        .await
+}
+
+#[tokio::test]
 async fn workspace_description_save_keeps_the_waiting_approval() {
     registration::TEST_READY
         .scope(

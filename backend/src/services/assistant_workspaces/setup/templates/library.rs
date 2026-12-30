@@ -318,6 +318,34 @@ impl VacancyChange {
     }
 }
 
+pub(in crate::services::assistant_workspaces::setup) async fn coordinator_vacancy(
+    state: &AppState,
+    owner: &str,
+    plan: &Plan,
+) -> Result<Option<VacancyChange>> {
+    let Some(ws) = &plan.workspace_id else {
+        return Ok(None);
+    };
+    let Some(agent) = plan.agents.iter().find(|a| a.reference == plan.coordinator) else {
+        return Ok(None);
+    };
+    // Updating an existing vacancy is part of the appointment receipt.
+    // The library flag still gates all user-facing template reads and edits.
+    for (i, role) in open_positions(state, owner, ws).await? {
+        if role["coordinator"] == true
+            && role["can_create_specialist"] == true
+            && role["needs_computer"] == false
+            && role["ref"] == agent.reference
+            && role["job"] == agent.job
+            && role["departments"].as_array().is_some_and(Vec::is_empty)
+        {
+            security_readiness_service::require_serving(&state.db, READY).await?;
+            return Ok(Some(VacancyChange::Hired(ws.clone(), vec![i])));
+        }
+    }
+    Ok(None)
+}
+
 pub(in crate::services::assistant_workspaces::setup) async fn snapshot(
     state: &AppState,
     owner: &str,
@@ -333,7 +361,7 @@ pub(in crate::services::assistant_workspaces::setup) async fn snapshot(
             return Ok(None);
         }
         // Never infer that a different hire with a similar name filled the role.
-        // A hire joins one existing department, never the leadership graph.
+        // Coordinator vacancies close separately with the appointment receipt.
         let mut indices = vec![];
         for (i, role) in open_positions(state, owner, ws).await? {
             if role["can_create_specialist"] != true || role["coordinator"] != false {

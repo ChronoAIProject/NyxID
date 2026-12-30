@@ -129,6 +129,8 @@ function vacant(agent: PlanAgent, card: Proposal) {
 function validate(plan: Plan, card: Proposal) {
   if (!plan.name.trim() || plan.agents.some(a => !a.job.trim()))
     return t("Enter a workspace name and a job for each agent.");
+  if (plan.agents.some(a => Array.from(a.job.trim()).length > 2000))
+    return t("Enter a one-line job of up to 2,000 characters.");
   if (plan.agents.some(a => a.kind === "connected" && !a.id && !a.name?.trim() && !vacant(a, card))) return t("Enter an agent name.");
   const handles = plan.agents.filter(a => !a.id && a.kind !== "connected").map(a => a.name?.toLowerCase() ?? "");
   if (handles.some(name => !ASSISTANT_AGENT_NAME.test(name)) || new Set(handles).size !== handles.length)
@@ -259,7 +261,7 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
             ? t("You’ll link this agent after the workspace is created.")
             : t("Choose an existing CMA agent or ask NyxBot to create one first.")}</p>}
           {source && !source.ready && <p className="type-secondary text-ask">{reasonText(source.reason)}</p>}
-          <Label className="block">{t("Agent job")}<Input className={field} value={agent.job} maxLength={240}
+          <Label className="block">{t("Agent job")}<Input className={field} value={agent.job}
             onChange={e => update({ ...agent, job: e.target.value })} /></Label>
           {hint(prefix+".job")}
           {!open && card.can_choose_access && agent.kind !== "cma" && <WorkspaceAssignment department={agent.kind !== "connected" && card.can_choose_department} organization={!!source?.organization} nyxbot={agent.kind === "nyxbot"}

@@ -447,20 +447,14 @@ async fn settle(
     if written.matched_count == 1
         && let Some(appointed) = coordinates
     {
-        // Startup replay and workspace changes also cover existing shares.
-        // A stale hint cannot grant authority, even during a mixed deployment.
-        let update = if appointed {
-            doc! {"$addToSet":{"coordinator_workspaces":&row.workspace_id}}
-        } else {
-            doc! {"$pull":{"coordinator_workspaces":&row.workspace_id}}
-        };
-        db.collection::<bson::Document>(assistant_agent::COLLECTION_NAME)
-            .update_one(
-                doc! {"_id":&row.agent_id,"user_id":&row.user_id,
-                "kind":"specialist","destroyed_at":null},
-                update,
-            )
-            .await?;
+        registration::coordinator_hint(
+            db,
+            &row.user_id,
+            &row.agent_id,
+            &row.workspace_id,
+            appointed,
+        )
+        .await?;
     }
     if written.matched_count == 0 {
         // A newer choice won. Release only our own slot and keep the
