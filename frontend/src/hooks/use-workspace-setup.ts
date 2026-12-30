@@ -11,7 +11,7 @@ import type { User } from "@/types/api";
 import { nyxBotQueryKeys } from "./use-nyxbot-agents";
 
 export type Scope = { owner: string; conversation: string; revision: number };
-export type Change = { plan: Plan; daily_starts?: number } | { agent_ref: string; publication_version?: string; access?: import("@/schemas/workspace-setup").Assignment } | { confirm_coordinator: true; start_goal?: boolean; confirm_team?: true } | { resume: true; key_prefix?: string } | { stop: true } | { removal_review: string };
+export type Change = { plan: Plan; daily_starts?: number } | { agent_ref: string; publication_version?: string; access?: import("@/schemas/workspace-setup").Assignment } | { confirm_coordinator: true; start_goal?: boolean; confirm_team?: true; confirm_hire_access?: true } | { resume: true; key_prefix?: string } | { stop: true } | { removal_review: string };
 
 export class PlanIssue extends Error {
   readonly path: string;

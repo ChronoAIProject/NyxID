@@ -2,16 +2,15 @@ import { useState } from "react";
 import { ShieldCheck } from "lucide-react";
 import { useAppForm } from "@/components/ui/form";
 import { Label } from "@/components/ui/label";
-import { NativeSelect } from "@/components/ui/native-select";
 import { useInventory, useProposalChange, useReturnToApp, type Scope } from "@/hooks/use-workspace-setup";
 import { translateUi as t } from "@/i18n/use-ui-translation";
-import { assignmentLabels } from "@/lib/assistant/nyxbot-labels";
 import type { PlanAgent, Proposal } from "@/schemas/workspace-setup";
 import { AssistantButton as Button } from "../ui/button";
+import { WorkspaceAssignment } from "../workspace-assignment";
 import { Blocked, Problem } from "./common";
 import { Additions } from "./edit";
 import { Progress } from "./progress";
-import { TeamAccess } from "./review";
+import { HireTools, TeamAccess } from "./review";
 
 type Props = { card: Proposal; scope: Scope };
 
@@ -19,7 +18,6 @@ function AccessChoices({ card, scope, cancel }: Props & { cancel: () => void }) 
   const inventory = useInventory(scope);
   const change = useProposalChange(scope, card);
   const form = useAppForm({ defaultValues: { agents: card.plan.agents } });
-  const labels = assignmentLabels();
   const agents = form.watch("agents");
   if (inventory.error) return <Problem error={inventory.error} retry={() => void inventory.refetch()} />;
   return <form className="space-y-3" onSubmit={form.handleSubmit(data => change.mutate({ plan: { ...card.plan, agents: data.agents } }))}>
@@ -28,12 +26,11 @@ function AccessChoices({ card, scope, cancel }: Props & { cancel: () => void }) 
       const update = (next: PlanAgent) => form.setValue(`agents.${i}`, next);
       return <fieldset className="min-w-0 space-y-2" key={agent.ref} disabled={change.isPending}>
         <Label asChild><legend>{agent.name}</legend></Label>
-        {card.can_choose_department && agent.department_id && <Label className="block">{t("Who can assign work")}
-          <NativeSelect value={agent.access} onChange={event => update({ ...agent, access: event.target.value === "department" ? "department" : "workspace" })}>
-            <option value="department">{labels.department}</option>
-            <option value="workspace">{labels.workspace}</option>
-          </NativeSelect>
-        </Label>}
+        {agent.department_id && agent.access && <>
+          <WorkspaceAssignment nyxbot={false} department={card.can_choose_department} value={agent.access}
+            choose={access => update({ ...agent, access })} />
+          <HireTools value={agent.tools ?? "off"} choose={tools => update({ ...agent, tools })} />
+        </>}
         {inventory.data && <Additions agent={agent} inventory={inventory.data} update={update} />}
       </fieldset>;
     })}
@@ -54,7 +51,7 @@ export function Hire({ card, scope, refresh }: Props & { refresh: () => void }) 
     <header className="space-y-1">
       <h2 className="type-section-heading">{title} · <bdi>{card.audience.name}</bdi></h2>
       {card.prepared_by && <p>{t("Prepared by")} · <bdi>{card.prepared_by}</bdi></p>}
-      {card.prepared_by && draft && <p>{t("The connected app sees progress and gets the workspace agent IDs when the team can assign work.")}</p>}
+      {card.prepared_by && draft && <p>{t("The connected app sees progress and gets the workspace agent IDs after setup.")}</p>}
     </header>
     {card.progress ? <details>
       <summary className="cursor-pointer type-secondary-emphasis">{t("Reviewed access")}</summary>
@@ -69,7 +66,10 @@ export function Hire({ card, scope, refresh }: Props & { refresh: () => void }) 
         {card.needs_review || card.refresh_required
           ? <Button disabled={pending} onClick={() => change.mutate({ plan: card.plan })}>{t("Refresh review")}</Button>
           : <Button disabled={pending || !card.confirm_team || card.payer !== scope.owner}
-              onClick={() => change.mutate({ confirm_coordinator: true, confirm_team: true, start_goal: false })}>
+              onClick={() => change.mutate({
+                confirm_coordinator: true, confirm_team: true, start_goal: false,
+                ...(card.plan.agents.some(a => a.tools) && { confirm_hire_access: true }),
+              })}>
               <ShieldCheck />{card.plan.coordinator ? t("Share and appoint") : t("Create and share")}
             </Button>}
         {card.plan.agents.some(a => a.kind === "new_specialist") &&

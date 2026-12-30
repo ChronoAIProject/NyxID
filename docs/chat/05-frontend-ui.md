@@ -1348,6 +1348,14 @@ The card shows the destination and each new specialist's name, duty,
 department, access, assignment rules, payer and model. It shows **Default
 model** when no model was chosen. **Edit access** opens the person's
 choices. **Create and share** authorizes the displayed team in one click.
+For each department specialist, show the proposed assignment and workspace
+tools and start the editor with those choices. Offer **Only me** and
+**Everyone in this workspace** even when department assignment is unavailable.
+Let the owner choose whether the specialist can only receive work, look up
+work and agents, or also create work. Show the revised choices before confirmation.
+When the plan omits `tools`, leave the field out of the edit unless the owner
+changes the workspace tools.
+
 For a coordinator show the specialist, who they replace, visibility of all
 work and permission to create and assign work. **Share and appoint** confirms
 the team and replacement together. When the incumbent's name is unavailable,

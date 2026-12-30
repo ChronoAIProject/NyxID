@@ -10723,7 +10723,8 @@ the actual workspace and department IDs.
     "agents": [
       {
         "ref": "writer", "kind": "new_specialist", "name": "Writer",
-        "job": "Write copy", "department_id": "dep_00000000000000000000000001"
+        "job": "Write copy", "department_id": "dep_00000000000000000000000001",
+        "access": "owner", "tools": "read"
       }
     ]
   },
@@ -10732,12 +10733,19 @@ the actual workspace and department IDs.
 ```
 
 Use 1–32 agents with the same name, reference, job and plan limits as for
-a new workspace. Each agent joins one active department. Omit settings,
-permissions, services, payer and workspace creation fields, including
-`daily_starts`. NyxID returns 404 for a missing workspace or one the person
-has not entered or cannot manage. The person reviews access and the use
-of their credits in NyxID. The app token cannot list, create or share
-specialists directly.
+a new workspace. Each agent joins one active department. The app can propose
+two choices independently for each new specialist.
+
+| Optional field | Choices | Default |
+|---|---|---|
+| `access` | `owner` (only the owner and their agents), `department` or `workspace` | `workspace` |
+| `tools` | `off` (receive work only), `read` (look up work and agents) or `read_and_create` (also create work) | `off` |
+
+Unknown values and explicit nulls return 400. Omit other settings, including
+models, services, payer and workspace creation fields such as `daily_starts`.
+NyxID returns 404 for a missing workspace or one the person has not entered
+or cannot manage. The owner can change either choice before confirming and
+pays for runs. The app token cannot list, create or share specialists directly.
 
 For this form, a registered OAuth app can include `return_to` (up to 2,048
 characters). It must match a redirect URI of the same active client exactly,
@@ -10972,9 +10980,18 @@ view of the same connections.
 
 An [existing workspace plan](#workspace-plans-from-a-connected-app)
 has `plan.workspace_id`. The card identifies the workspace in `audience`
-and each agent's `department` by ID and name. The person can edit access
-and review the revision before deciding. To accept, send `confirm_team`
-and `confirm_coordinator` true with `start_goal` false to `/create`.
+and each agent's `department` by ID and name. A department hire with either
+proposed choice includes both `access` and `tools` in the plan. The review
+shows the same values in `agents[].access` and `agents[].sharing.tools`.
+Keep both fields on edit and review the new version before deciding.
+If a plan omits `tools`, an assignment-only edit also omits it. Changing
+between `workspace` and `department` preserves that format. Choosing `owner`
+on such a plan records `tools: "off"` on the revised card.
+To accept, send `confirm_team` and `confirm_coordinator` true with `start_goal`
+false to `/create`. If any plan agent has `tools`, also send
+`confirm_hire_access: true` after displaying the choices. Without it an
+older page receives 409 and no setup starts. Plans that still omit `tools`
+keep the previous confirmation format.
 The job verifies the existing workspace, creates and shares the agents,
 joins the departments (`department_membership`) and checks assignment
 (`hire_ready`). It leaves the workspace, coordinator, limits and goals in
