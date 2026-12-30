@@ -507,7 +507,10 @@ gate(ctx):
 ```
 
 The reservation gate batches waiting entitlement reads per Lago client,
-owner and subscription before sending a GET. Later arrivals wait for a new GET. Up to 256 entries can retain a response of at most
+owner and subscription before sending a GET. Later arrivals wait for a new GET.
+Each caller has a single Lago HTTP timeout covering the queue and the provider
+response. A timeout fails that caller without blocking later callers or publishing
+an incomplete response. Up to 256 entries can retain a response of at most
 16 KiB with an ETag for conditional validation for 30 seconds. A 304 with exactly one valid matching ETag or a new successful response is required for each later read. Errors,
 empty results and no-store responses provide no reusable entry. Eligibility
 observations and sandbox authorization continue to use independent live GETs.

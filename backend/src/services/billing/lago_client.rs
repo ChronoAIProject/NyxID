@@ -1602,7 +1602,17 @@ impl LagoApi for LagoClient {
         owner: &str,
         subscription_id: &str,
     ) -> AppResult<Vec<Entitlement>> {
-        self.admission_read(owner, subscription_id).await
+        // Queueing, the provider GET and reading its body share the caller's
+        // original HTTP budget. Dropping this future also releases its place
+        // or the flight lock without publishing a partial answer.
+        tokio::time::timeout(
+            Duration::from_secs(HTTP_TIMEOUT_SECS),
+            self.admission_read(owner, subscription_id),
+        )
+        .await
+        .map_err(|_| {
+            AppError::BillingProviderUnavailable("Lago entitlement lookup timed out".into())
+        })?
     }
 
     async fn runtime_subscription(&self, subscription_id: &str) -> AppResult<RuntimeSubscription> {
@@ -3449,6 +3459,74 @@ mod tests {
         assert_eq!(first.unwrap()[0].code, "model");
         assert!(second.unwrap().is_empty() && third.unwrap().is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn entitlement_timeout_includes_queue_and_releases_other_callers() {
+        use crate::errors::AppError;
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+        use tokio::sync::Notify;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let gate = Arc::new((Notify::new(), Notify::new()));
+        let server_gate = gate.clone();
+        let app = axum::Router::new().route(
+            "/api/v1/subscriptions/sub/entitlements",
+            axum::routing::get(move || {
+                let gate = server_gate.clone();
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n < 2 {
+                        gate.0.notify_one();
+                        gate.1.notified().await;
+                    }
+                    axum::Json(json!({"entitlements":[{"code":"model"}]}))
+                }
+            }),
+        );
+        let client = LagoClient::new(spawn_lago_mock(app).await, "test-key".into()).unwrap();
+        let read = || client.admission_entitlements("owner", "sub");
+        let half = Duration::from_secs(super::HTTP_TIMEOUT_SECS) / 2;
+        let mut first = Box::pin(read());
+        tokio::select! {
+            _=&mut first=>panic!("first GET did not wait"),
+            ()=gate.0.notified()=>{}
+        }
+        let mut late = Box::pin(read());
+        assert!(futures::poll!(&mut late).is_pending());
+        // Freeze only between network events to avoid automatic time jumps
+        // while the loopback server is waiting for I/O.
+        tokio::time::pause();
+        tokio::time::advance(half).await;
+        tokio::time::resume();
+        gate.1.notify_one();
+        assert_eq!(first.await.unwrap()[0].code, "model");
+        tokio::select! {
+            _=&mut late=>panic!("second GET did not wait"),
+            ()=gate.0.notified()=>{}
+        }
+        let mut next = Box::pin(read());
+        assert!(futures::poll!(&mut next).is_pending());
+        tokio::time::pause();
+        tokio::time::advance(half + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        let expired = tokio::time::timeout(Duration::from_secs(2), late)
+            .await
+            .expect("queue time must count against the same deadline");
+        assert!(matches!(
+            expired,
+            Err(AppError::BillingProviderUnavailable(_))
+        ));
+        assert_eq!(next.await.unwrap()[0].code, "model");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        gate.1.notify_one();
     }
 
     #[tokio::test]
