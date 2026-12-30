@@ -865,6 +865,13 @@ pub(crate) async fn turn_notes(
     if row.guest_turn || row.collaboration.is_some() {
         return notes;
     }
+    if let Ok(panel) =
+        super::assistant_workspaces::operations::panel::CURRENT.try_with(Clone::clone)
+        && let Ok(Some(note)) =
+            tokio::time::timeout(Duration::from_secs(3), Box::pin(panel.note(state, row))).await
+    {
+        notes.push_str(&note);
+    }
     if let Some(turn) = row.active_turn.as_ref() {
         let refs = &turn.delegated_images.references;
         if !refs.is_empty() {

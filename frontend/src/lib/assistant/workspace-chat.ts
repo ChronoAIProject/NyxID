@@ -1,6 +1,8 @@
 import { isNyxAgentConversationId } from "./conversation-ids";
 import type { AssistantSearch } from "./search";
 
+export type OpenWorkspace = { workspace: string; item?: string };
+
 // A workspace address cannot select a group, guest thread, or chat action.
 export function workspaceChatSearch(target: unknown): AssistantSearch | undefined {
   if (typeof target !== "string") return;

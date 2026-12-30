@@ -25,7 +25,7 @@ export default function WorkspaceChatPanel({ target, opener }: {
 }) {
   const { t } = useUiTranslation();
   const router = useRouter();
-  const { mock } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
+  const { mock, workspace, item, map } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
   const docked = useMediaQuery("(min-width: 1152px)");
   const phone = useMediaQuery("(max-width: 767px)");
   const [sheet, setSheet] = useState<HTMLDivElement | null>(null);
@@ -101,7 +101,10 @@ export default function WorkspaceChatPanel({ target, opener }: {
       </div>
       <div className="min-h-0 flex-1">
         <ChatContentLayout resizable={false}>
-          <NyxAgentThread search={{ ...search, mock }} panel={{ selectThread, close, flushDraft }} />
+          <NyxAgentThread search={{ ...search, mock }} panel={{
+            selectThread, close, flushDraft,
+            openWorkspace: workspace ? { workspace, item: map === "team" ? undefined : item } : undefined,
+          }} />
         </ChatContentLayout>
       </div>
     </SheetContent>

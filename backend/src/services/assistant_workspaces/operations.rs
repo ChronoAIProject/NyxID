@@ -52,6 +52,7 @@ mod leadership;
 mod leave;
 mod map;
 pub(crate) mod needs;
+pub(crate) mod panel;
 pub(super) mod provision;
 pub(crate) mod recurring;
 pub(super) mod roles;
