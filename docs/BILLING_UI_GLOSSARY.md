@@ -265,9 +265,11 @@ Amounts are canonical decimal-credit strings with up to 12 exact places. These b
 
 ### Credit offers
 
-An **offer** gives each eligible person a one-time credit grant. The global `billing:claims-refills` flag defaults to off. Allocation authoring, exact accounting and `billing:claims-refills-v1` readiness are also required. The browser checks `GET /api/v1/billing/offers` for `enabled`. An older server's missing route hides offers. Personal **Billing & Usage** links to each claimable offer. Organization views omit them.
+An **offer** gives each eligible person a one-time credit grant. The global `billing:claims-refills` flag defaults to off. Allocation authoring, exact accounting and `billing:claims-refills-v1` readiness are also required. Personal **Billing & Usage** and **Admin Credits** check `GET /api/v1/billing/offers` for `enabled`. An older server's missing route hides offers. Personal **Billing & Usage** links to each claimable offer. Organization views omit them.
 
-A link or QR code opens `/credits/offers/$id`. **Sign in to claim** returns here after sign-in, social registration or a second factor. Email registration and resend carry the offer ID into the confirmation link. Verification builds a local return path from a single UUID in the fragment. On another device, sign in to continue. A used or expired link also offers sign-in and a new verification email.
+A link or QR code opens `/credits/offers/$id`. The page loads the offer or its receipt directly from `GET /api/v1/billing/offers/{id}` without fetching the list. If the ID is not a UUID, the page shows **Offer not found** without an offer request.
+
+**Sign in to claim** returns here after sign-in, social registration or a second factor. Email registration and resend carry the offer ID into the confirmation link. Verification builds a local return path from a single UUID in the fragment. On another device, sign in to continue. A used or expired link also offers sign-in and a new verification email.
 
 Only **Claim** submits the displayed version. Opening the page, returning from sign-in and retrying a read never claim credits. An uncertain result requires a fresh read before another attempt. Busy responses delay the next attempt. A **receipt** shows the amount and expiry even after the offer ends. Pending credits are saved and become available when posting finishes. The page checks pending receipts and refreshes balances when the credits arrive.
 

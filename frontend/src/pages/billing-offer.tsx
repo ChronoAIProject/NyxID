@@ -6,7 +6,7 @@ import { NotFoundPage } from "@/components/shared/not-found-page";
 import { PageHeader } from "@/components/shared/page-header";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useCreditOffer, useCreditOffers } from "@/hooks/use-credit-offers";
+import { useCreditOffer } from "@/hooks/use-credit-offers";
 import { useApplyTheme } from "@/hooks/use-theme";
 import { useBillingIdentityRevision } from "@/hooks/use-wallet-readiness";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
@@ -24,24 +24,13 @@ export function BillingOfferPage({ id }: { id: string }) {
   useApplyTheme();
   const { t } = useUiTranslation();
   const revision = useBillingIdentityRevision();
-  const offers = useCreditOffers();
-  const valid = offerId.safeParse(id).success;
   return (
     <main className="flex min-h-dvh items-center justify-center bg-background p-4 text-foreground">
       <div className="w-full max-w-md">
-        {offers.isPending ? (
-          <Skeleton className="h-64" />
-        ) : offers.isError ? (
-          <ErrorBanner
-            message={t("Could not load this offer.")}
-            onRetry={() => void offers.refetch()}
-          />
-        ) : !offers.data.enabled ? (
-          <NotFoundPage />
-        ) : !valid ? (
-          <NotFoundPage title={t("Offer not found")} />
-        ) : (
+        {offerId.safeParse(id).success ? (
           <OfferCard key={`${revision}:${id}`} id={id} />
+        ) : (
+          <NotFoundPage title={t("Offer not found")} />
         )}
       </div>
     </main>

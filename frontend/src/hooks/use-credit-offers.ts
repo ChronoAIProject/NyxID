@@ -50,6 +50,7 @@ function busy(error: unknown): error is ApiError {
 export function useCreditOffer(id: string) {
   const client = useQueryClient();
   const revision = useBillingIdentityRevision();
+  const loading = useAuthStore((s) => s.isLoading);
   const key = ["credit-offer", id, revision] as const;
   const path = `/billing/offers/${id}`;
   const read = async (response: Promise<unknown>) => {
@@ -59,6 +60,7 @@ export function useCreditOffer(id: string) {
   };
   const offer = useQuery({
     queryKey: key,
+    enabled: !loading,
     queryFn: () => read(api.get(path)),
     retry: (count, error) => count < 3 && busy(error),
     retryDelay: (_, error) =>
