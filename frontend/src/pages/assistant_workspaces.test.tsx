@@ -5485,6 +5485,8 @@ const boardWork = (n: number, over: Record<string, unknown> = {}) => ({
   updated_at: new Date(Date.now() - n * 60_000).toISOString(), ...over,
 });
 
+const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString();
+
 function boardResponses(rows: () => ReturnType<typeof boardWork>[], view?: (name: string, params: URLSearchParams) => unknown) {
   location.board = 1;
   departments = [department, second];
@@ -5522,7 +5524,7 @@ it("shows on the board who claimed what, what waits and what needs this person, 
     boardWork(3, { status: "waiting", waiting_for: { type: "asks" }, assignee: editor }),
     boardWork(4, { status: "queued", holds: ["blocked"], assignee: editor }),
     boardWork(5, { status: "in_review", assignee: lead }),
-    boardWork(6, { status: "failed", assignee: lead, closed_at: "2026-12-28T10:00:00Z" }),
+    boardWork(6, { status: "failed", assignee: lead, closed_at: daysAgo(2) }),
   ];
   boardResponses(() => rows, name => name === "waits" ? { as_of: position, items: [
     { item: boardWork(3).id, kind: "question", to: person, pass_reason: "needs_person" },
@@ -5625,6 +5627,39 @@ it("filters the board by department, agent and goal, and can hide the parts", as
   expect(shown()).toEqual(["Task 1", "Task 3"]);
   await user.selectOptions(screen.getByLabelText("Agent"), pixel.id);
   expect(shown()).toEqual(["Task 3"]);
+});
+
+it("shows the last week of finished work and lets the person choose another time", async () => {
+  boardResponses(() => [
+    boardWork(1, { status: "completed", closed_at: daysAgo(0.5) }),
+    boardWork(2, { status: "canceled", closed_at: daysAgo(6) }),
+    boardWork(3, { status: "completed", closed_at: daysAgo(20) }),
+    boardWork(4, { status: "completed", closed_at: daysAgo(400) }),
+    boardWork(5, { status: "working", updated_at: daysAgo(400) }),
+  ]);
+  const user = userEvent.setup();
+  await showBoard(true);
+  const shown = () => lane("Done").queryAllByRole("link").map(link => link.textContent);
+  const choose = (time: string) => user.selectOptions(screen.getByLabelText("Finished in"), "Done: " + time);
+  await waitFor(() => expect(shown()).toEqual(["Task 1", "Task 2"]));
+  expect(screen.getByLabelText("Finished in")).toHaveDisplayValue("Done: Last 7 days");
+  expect(lane("Done").getByText("Last 7 days")).toBeVisible();
+  expect(lane("Done").getByRole("heading")).toHaveTextContent(/^Done2$/);
+  // Only finished work has an age here.
+  expect(lane("In progress").getByRole("link", { name: "Task 5" })).toBeVisible();
+  await choose("Last 24 hours");
+  expect(shown()).toEqual(["Task 1"]);
+  await choose("Last 30 days");
+  expect(shown()).toEqual(["Task 1", "Task 2", "Task 3"]);
+  await choose("Any time");
+  expect(shown()).toEqual(["Task 1", "Task 2", "Task 3", "Task 4"]);
+  await choose("Since a date");
+  expect(shown()).toHaveLength(4);
+  const date = new Date(Date.now() + 86_400_000);
+  const day = [date.getFullYear(), date.getMonth() + 1, date.getDate()].map(n => String(n).padStart(2, "0")).join("-");
+  fireEvent.change(screen.getByLabelText("Finished since"), { target: { value: day } });
+  expect(shown()).toEqual([]);
+  expect(lane("Done").getByText("Nothing finished in this time")).toBeVisible();
 });
 
 it("reads every page of open work, and says when a column is not complete", async () => {

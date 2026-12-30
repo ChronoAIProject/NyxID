@@ -48,6 +48,17 @@ export function claims(pages: Team[]) {
 
 const instant = (item: Item) => Date.parse(item.closed_at ?? item.updated_at ?? "") || 0;
 
+/** Days that the Done column goes back. An empty choice shows everything, and "date" starts on a chosen day. */
+export const periods = ["1", "7", "30", "date", ""] as const;
+export type Period = (typeof periods)[number];
+export const defaultPeriod: Period = "7";
+
+/** Finished work of the chosen time. Everything stays visible until a day is chosen, and so does work without a known end. */
+export function finishedIn(period: Period, day: string) {
+  const from = period === "date" ? Date.parse(day + "T00:00") : period ? Date.now() - Number(period) * 86_400_000 : 0;
+  return (item: Item) => !instant(item) || !(instant(item) < from);
+}
+
 /** The oldest goal waits longest, so it is first. Everywhere else the last change is first. */
 export function sorted(column: Column, items: Item[]) {
   return [...items].sort((a, b) => column === "todo"
