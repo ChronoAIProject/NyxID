@@ -496,7 +496,7 @@ gate(ctx):
   wallet = owner_resolver.resolve(actor, owner)                            # §6
   if wallet.suspended: return Deny(11307 WalletSuspended)
   # 1. ENTITLEMENT — always fail-closed (runs on metadata; no credential decryption needed)
-  ent = entitlements.is_entitled(wallet, ctx.service)        # Lago entitlements API, cached + webhook-invalidated
+  ent = entitlements.is_entitled(wallet, ctx.service)        # Lago entitlements API, always provider-validated
   if ent == Unknown (cold cache / Lago down) or NotEntitled: return Deny(11303 PlanEntitlementRequired)
   # 2. FUNDING — reserve-then-true-up
   est = rate_cache.estimate(ctx)                            # pessimistic; per-model max for tokens
@@ -505,6 +505,13 @@ gate(ctx):
   if wallet.has_payment_instrument and reservation.try_reserve_overdraft(wallet, est): return Allow
   return Deny(11300)
 ```
+
+The reservation gate coalesces overlapping entitlement GETs per Lago client,
+owner and subscription. Up to 256 entries can retain a response of at most
+16 KiB with an ETag for conditional validation for 30 seconds. A matching
+304 or a new successful response is required for each later read. Errors,
+empty results and no-store responses provide no reusable entry. Eligibility
+observations and sandbox authorization continue to use independent live GETs.
 
 Lago **unreachable**: entitlement fails closed; prepaid funding fails closed; card-backed funding
 fails open up to the cap (D4). `BillingProviderUnavailable` (11302) only when an operator forces

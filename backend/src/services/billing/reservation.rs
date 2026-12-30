@@ -186,7 +186,7 @@ pub(super) async fn gate_and_reserve_with_wallet(
     };
     super::exact_migration::require_ready(db).await?;
     let entitlements = BillingPhase::Entitlements
-        .measure(lago.entitlements(subscription_id))
+        .measure(lago.admission_entitlements(&ctx.billing_owner_id, subscription_id))
         .await
         .map_err(|error| {
             tracing::warn!(

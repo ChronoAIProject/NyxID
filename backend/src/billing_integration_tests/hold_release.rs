@@ -237,6 +237,46 @@ async fn hold_release_crash_after_meter_claim_returns_wallet_hold() {
 }
 
 #[tokio::test]
+async fn multi_metric_hold_reads_tax_once_per_transaction() {
+    let f = Fixture::new().await;
+    let mut ctx = f.request();
+    ctx.platform_components
+        .push(crate::models::service_billing::ResaleSpec {
+            metric: BillingMetric::Images,
+            lago_metric_code: "hold_images".into(),
+        });
+    ctx.requested_images = 3;
+    f.db.collection::<BillingRateCache>(BILLING_RATE_CACHE)
+        .insert_one(rate("hold_images", Utc::now()))
+        .await
+        .unwrap();
+    f.commands.lock().unwrap().clear();
+    let meter = f.service.open(&ctx).await.unwrap();
+    let commands = std::mem::take(&mut *f.commands.lock().unwrap());
+    // One readiness read before the transaction and one inside it.
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|c| c.as_str() == "find:billing_tax_profiles")
+            .count(),
+        2,
+        "{commands:?}"
+    );
+    let funded =
+        f.db.collection::<bson::Document>(USAGE_METER)
+            .count_documents(doc! {"funding.applied_tax":{"$type":"object"}})
+            .await
+            .unwrap();
+    assert_eq!(funded, 2);
+    f.service.fail(&meter, "release").await.unwrap();
+    assert_eq!(
+        wallet(&f.db, &f.owner).await.reserved_credits,
+        Credits::ZERO
+    );
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn hold_release_command_counts() {
     let f = Fixture::new().await;
     let warm = f.service.open(&f.request()).await.unwrap();

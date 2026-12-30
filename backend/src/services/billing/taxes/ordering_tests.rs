@@ -938,3 +938,26 @@ async fn tax_ordering_binding_repair_revision_rejects_existing_subscription_capt
     assert_eq!(rate(&saved), "1".parse().unwrap());
     assert_eq!(repaired.lago_subscription_id.as_deref(), Some("repaired"));
 }
+
+#[tokio::test]
+async fn sweep_refreshes_near_expiry_without_weakening_inline_freshness() {
+    let (db, wallet) = fixture(false).await;
+    let provider = Provider::new("9");
+    let mut current = resolve_config("owner", "sub", &Provider::new("1").config()).unwrap();
+    current.fetched_at = Utc::now() - Duration::seconds(650);
+    store_test_profile(&db, &current).await.unwrap();
+    reconcile(&db, &provider, 900).await.unwrap();
+    let cached = ensure_fresh(&db, &provider, &wallet, 900).await.unwrap();
+    assert_eq!(rate(&cached), Credits::from_whole(1));
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    let bad = Provider::new("not-a-tax");
+    assert!(reconcile_ahead(&db, &bad, 900, 300).await.is_err());
+    let saved = profile(&db).await.unwrap();
+    assert!(saved.refresh_failed_at.is_none());
+    assert_eq!(saved.fetched_at, cached.fetched_at);
+    reconcile_ahead(&db, &provider, 900, 300).await.unwrap();
+    reconcile_ahead(&db, &provider, 900, 300).await.unwrap();
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(rate(&profile(&db).await.unwrap()), Credits::from_whole(9));
+    db.drop().await.unwrap();
+}

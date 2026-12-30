@@ -786,7 +786,10 @@ promise a dedicated first-party quota or more than 60 observations per owner
 per hour.
 
 An observation that reaches entitlement validation makes an uncached Lago
-entitlement GET, as the real reservation gate does. No provider mutation is
+entitlement GET. Reservation admission can share a concurrent provider read
+for the same owner and subscription on one Lago client. Later admissions
+require a live response, including a matching ETag on a conditional 304.
+Provider errors never authorize spending. No provider mutation is
 performed. Provider failures and the ten-second observation timeout return
 `temporarily_unverifiable`. The shared limiter has a separate two-second
 timeout and fails closed before funding reads.
@@ -1067,7 +1070,10 @@ model-report DTO.
 `UsageFunding.wallet_funded` and `total_charge` remain exact **pre-tax** funding
 amounts. Newly admitted rows set `tax_accounting` and retain an optional applied
 Lago rate snapshot. Only a nonzero wallet share requires a fresh tax profile;
-benefits remain untaxed. A benefit-only estimate that spills into wallet funding
+benefits remain untaxed. Ordinary layers lazily share the profile within one
+funding transaction attempt. Each layer still checks freshness and selects its
+own metric and rounding. Retries reload the profile and country certification
+retains its per-layer checks. A benefit-only estimate that spills into wallet funding
 at settlement uses the latest verified stored profile regardless of age, since
 upstream work is complete; no verified profile leaves settlement retryable.
 This snapshot read occurs before the Lago carry transaction, which persists it

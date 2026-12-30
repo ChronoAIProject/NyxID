@@ -1,3 +1,4 @@
+mod admission;
 mod country_assignment;
 use crate::models::credits::Credits;
 use std::time::{Duration, Instant, SystemTime};
@@ -277,6 +278,14 @@ pub trait LagoApi: Send + Sync {
             "Lago tax configuration is unavailable".into(),
         ))
     }
+    async fn tax_config_in_batch(
+        &self,
+        customer_id: &str,
+        subscription_id: &str,
+        _batch: &mut TaxBatch,
+    ) -> AppResult<LagoTaxConfig> {
+        self.tax_config(customer_id, subscription_id).await
+    }
     /// Returns a distinct tax-guard outcome; never writes tax assignments.
     async fn sync_customer_profile(
         &self,
@@ -344,6 +353,13 @@ pub trait LagoApi: Send + Sync {
         self.wallet_balance(customer_id)
             .await
             .map(Credits::from_whole)
+    }
+    async fn admission_entitlements(
+        &self,
+        _owner: &str,
+        subscription_id: &str,
+    ) -> AppResult<Vec<Entitlement>> {
+        self.entitlements(subscription_id).await
     }
     async fn entitlements(&self, subscription_id: &str) -> AppResult<Vec<Entitlement>>;
     /// Strict live subscription identity for paid Machine admission. Older
@@ -469,6 +485,26 @@ pub trait LagoApi: Send + Sync {
     }
 }
 
+/// Owned by a single sequential sweep on one provider. Never shared with
+/// admission, webhooks, another plan epoch or the next sweep.
+#[derive(Default)]
+pub struct TaxBatch {
+    epoch: Option<i64>,
+    entities: std::collections::HashMap<String, (chrono::DateTime<chrono::Utc>, Value)>,
+    pub(super) entity_read_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl TaxBatch {
+    pub(super) fn prepare(&mut self, epoch: i64, ttl: u64) {
+        self.entity_read_at = None;
+        if self.epoch.replace(epoch) != Some(epoch) {
+            self.entities.clear();
+        }
+        let cutoff = chrono::Utc::now() - chrono::Duration::seconds((ttl / 3).min(20) as i64);
+        self.entities.retain(|_, (at, _)| *at > cutoff);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LagoTaxConfig {
     pub customer: Value,
@@ -535,6 +571,7 @@ pub struct ServicePriceSync {
 
 #[derive(Clone)]
 pub struct LagoClient {
+    admissions: std::sync::Arc<admission::Admissions>,
     wallet_transfer_v1: bool,
     base_url: String,
     api_key: String,
@@ -803,6 +840,7 @@ impl LagoClient {
             })?;
 
         Ok(Self {
+            admissions: Default::default(),
             wallet_transfer_v1: false,
             base_url,
             api_key,
@@ -1554,21 +1592,15 @@ impl LagoApi for LagoClient {
             .json_request(reqwest::Method::GET, &path, None)
             .await
             .map_err(lago_error_to_app)?;
-        Ok(value
-            .get("entitlements")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| {
-                        value_string(item, &["code", "feature_code"]).map(|code| Entitlement {
-                            code,
-                            raw: item.clone(),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default())
+        Ok(parse_entitlements(&value))
+    }
+
+    async fn admission_entitlements(
+        &self,
+        owner: &str,
+        subscription_id: &str,
+    ) -> AppResult<Vec<Entitlement>> {
+        self.admission_read(owner, subscription_id).await
     }
 
     async fn runtime_subscription(&self, subscription_id: &str) -> AppResult<RuntimeSubscription> {
@@ -1787,22 +1819,23 @@ impl LagoApi for LagoClient {
         customer_id: &str,
         subscription_id: &str,
     ) -> AppResult<LagoTaxConfig> {
-        let customer = self
-            .json_request(
-                reqwest::Method::GET,
-                &format!("customers/{}", urlencoding::encode(customer_id)),
-                None,
-            )
+        self.tax_config_in_batch(customer_id, subscription_id, &mut TaxBatch::default())
             .await
-            .map_err(lago_error_to_app)?;
-        let subscription = self
-            .json_request(
-                reqwest::Method::GET,
-                &format!("subscriptions/{}", urlencoding::encode(subscription_id)),
-                None,
-            )
-            .await
-            .map_err(lago_error_to_app)?;
+    }
+
+    async fn tax_config_in_batch(
+        &self,
+        customer_id: &str,
+        subscription_id: &str,
+        batch: &mut TaxBatch,
+    ) -> AppResult<LagoTaxConfig> {
+        let customer_path = format!("customers/{}", urlencoding::encode(customer_id));
+        let subscription_path = format!("subscriptions/{}", urlencoding::encode(subscription_id));
+        let (customer, subscription) = tokio::try_join!(
+            self.json_request(reqwest::Method::GET, &customer_path, None),
+            self.json_request(reqwest::Method::GET, &subscription_path, None),
+        )
+        .map_err(lago_error_to_app)?;
         if customer
             .pointer("/customer/external_id")
             .and_then(Value::as_str)
@@ -1836,18 +1869,42 @@ impl LagoApi for LagoClient {
             .ok_or_else(|| {
                 AppError::BillingProviderUnavailable("Lago subscription plan is missing".into())
             })?;
-        let entity = self
-            .json_request(
-                reqwest::Method::GET,
-                &format!("billing_entities/{}", urlencoding::encode(entity_code)),
-                None,
-            )
-            .await
-            .map_err(lago_error_to_app)?;
+        let (read_at, billing_entity) = if let Some(hit) = batch.entities.get(entity_code) {
+            hit.clone()
+        } else {
+            let entity = self
+                .json_request(
+                    reqwest::Method::GET,
+                    &format!("billing_entities/{}", urlencoding::encode(entity_code)),
+                    None,
+                )
+                .await
+                .map_err(lago_error_to_app)?;
+            let value = &entity["billing_entity"];
+            if batch.epoch.is_some() && value.get("code").is_some_and(|code| code != entity_code) {
+                return Err(AppError::BillingProviderUnavailable(
+                    "Lago billing entity mismatch".into(),
+                ));
+            }
+            let at = chrono::Utc::now();
+            // A missing identity is never reusable. Bound retained data even
+            // when a provider returns unexpectedly large entity metadata.
+            if value["code"] == entity_code
+                && batch.epoch.is_some()
+                && super::taxes::parse_taxes(value).is_ok()
+                && value.to_string().len() <= 64 * 1024
+            {
+                batch
+                    .entities
+                    .insert(entity_code.to_owned(), (at, value.clone()));
+            }
+            (at, value.clone())
+        };
+        batch.entity_read_at = Some(read_at);
         Ok(LagoTaxConfig {
             customer: customer["customer"].clone(),
             plan,
-            billing_entity: entity["billing_entity"].clone(),
+            billing_entity,
         })
     }
 
@@ -2510,6 +2567,24 @@ pub struct LagoUsage {
     pub customer_id: String,
     pub subscription_id: String,
     pub raw: Value,
+}
+
+fn parse_entitlements(value: &Value) -> Vec<Entitlement> {
+    value
+        .get("entitlements")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    value_string(item, &["code", "feature_code"]).map(|code| Entitlement {
+                        code,
+                        raw: item.clone(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3206,6 +3281,108 @@ mod tests {
             metric_description: "NyxID-managed platform usage price".to_string(),
             credits_per_unit: "0.125".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn tax_sweep_overlaps_independent_gets_and_reuses_only_verified_entities() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let customer = barrier.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = axum::Router::new()
+            .route("/api/v1/customers/{owner}",axum::routing::get(move |axum::extract::Path(owner):axum::extract::Path<String>| {
+                let barrier = customer.clone();
+                async move {
+                    barrier.wait().await;
+                    axum::Json(json!({"customer":{"external_id":owner,"billing_entity_code":if owner=="c"{"other"}else{"one"},"taxes":[]}}))
+                }
+            }))
+            .route("/api/v1/subscriptions/{sub}",axum::routing::get(move |axum::extract::Path(sub):axum::extract::Path<String>| {
+                let barrier = barrier.clone();
+                async move {
+                    barrier.wait().await;
+                    axum::Json(json!({"subscription":{"external_id":sub,"external_customer_id":sub,"plan":{"code":"custom","taxes":[],"charges":[]}}}))
+                }
+            }))
+            .route("/api/v1/billing_entities/{code}",axum::routing::get(move |axum::extract::Path(code):axum::extract::Path<String>| {
+                seen.fetch_add(1,Ordering::SeqCst);
+                async move {axum::Json(json!({"billing_entity":{"code":code,"taxes":[]}}))}
+            }));
+        let client = LagoClient::new(spawn_lago_mock(app).await, "test-key".into()).unwrap();
+        let mut batch = super::TaxBatch::default();
+        for (owner, epoch, expected) in [("a", 1, 1), ("b", 1, 1), ("c", 1, 2), ("b", 2, 3)] {
+            batch.prepare(epoch, 900);
+            let config = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                client.tax_config_in_batch(owner, owner, &mut batch),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(config.customer["external_id"], owner);
+            assert_eq!(calls.load(Ordering::SeqCst), expected);
+        }
+        assert!(
+            client
+                .tax_config_in_batch("a", "b", &mut batch)
+                .await
+                .is_err()
+        );
+        client.tax_config("a", "a").await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn reservation_entitlements_coalesce_and_require_provider_validation() {
+        use axum::response::IntoResponse;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = axum::Router::new().route(
+            "/api/v1/subscriptions/{sub}/entitlements",
+            axum::routing::get(move |headers: axum::http::HeaderMap| {
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_eq!(
+                        headers.contains_key("if-none-match"),
+                        matches!(n, 1 | 4 | 6)
+                    );
+                    match n {
+                        1 => (StatusCode::NOT_MODIFIED, [("etag", "\"v1\"")]).into_response(),
+                        4 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                        6 => axum::Json(json!({"entitlements":[]})).into_response(),
+                        _ => (
+                            [("etag", "\"v1\"")],
+                            axum::Json(json!({"entitlements":[{"code":"model"}]})),
+                        )
+                            .into_response(),
+                    }
+                }
+            }),
+        );
+        let client = LagoClient::new(spawn_lago_mock(app).await, "test-key".into()).unwrap();
+        let first = || client.admission_entitlements("owner", "sub");
+        let (one, two) = tokio::join!(first(), first());
+        assert_eq!(one.unwrap(), two.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(first().await.unwrap()[0].code, "model");
+        client.admission_entitlements("other", "sub").await.unwrap();
+        client
+            .admission_entitlements("owner", "other")
+            .await
+            .unwrap();
+        assert!(first().await.is_err());
+        assert_eq!(first().await.unwrap()[0].code, "model");
+        assert!(first().await.unwrap().is_empty());
+        client.entitlements("sub").await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 8);
     }
 
     #[tokio::test]
