@@ -2,10 +2,10 @@
 //! read the same entry even when their transport has no account-level loader.
 use std::{
     collections::HashMap,
-    sync::LazyLock,
+    sync::{Arc, LazyLock, Weak},
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 
 #[derive(Clone)]
 pub(crate) struct ModelInfo {
@@ -89,20 +89,69 @@ type ModelCache = HashMap<String, (Instant, Option<Vec<ModelInfo>>)>;
 pub(crate) static MODELS: LazyLock<Mutex<ModelCache>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Only overlapping readers own the cell. Cancellation releases initialization
+/// to the next waiter. No credentials or futures are stored in the registry.
+pub(super) struct Refreshes<K, V>(std::sync::Mutex<HashMap<K, Weak<OnceCell<V>>>>);
+
+impl<K: Eq + std::hash::Hash, V> Refreshes<K, V> {
+    pub(super) fn new() -> Self {
+        Self(std::sync::Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn join(&self, key: K) -> Arc<OnceCell<V>> {
+        let mut active = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(cell) = active.get(&key).and_then(Weak::upgrade) {
+            return cell;
+        }
+        active.retain(|_, cell| cell.strong_count() != 0);
+        let cell = Arc::new(OnceCell::new());
+        // At capacity an unrelated miss can still proceed independently.
+        if active.len() < 64 {
+            active.insert(key, Arc::downgrade(&cell));
+        }
+        cell
+    }
+}
+
+static REFRESHES: LazyLock<Refreshes<String, Option<Vec<ModelInfo>>>> =
+    LazyLock::new(Refreshes::new);
+
+async fn cached_models(key: &str) -> Option<Option<Vec<ModelInfo>>> {
+    MODELS
+        .lock()
+        .await
+        .get(key)
+        .filter(|(at, _)| at.elapsed() < Duration::from_secs(60))
+        .map(|(_, rows)| rows.clone())
+}
+
 pub(crate) async fn load(
     db: &mongodb::Database,
     owner: &str,
     fetch: impl Future<Output = crate::errors::AppResult<axum::response::Response>>,
 ) -> Option<Vec<ModelInfo>> {
     let key = format!("{}:{owner}", db.name());
-    if let Some((_, cached)) = MODELS
-        .lock()
-        .await
-        .get(&key)
-        .filter(|(at, _)| at.elapsed() < Duration::from_secs(60))
-    {
-        return cached.clone();
+    if let Some(rows) = cached_models(&key).await {
+        return rows;
     }
+    let cell = REFRESHES.join(key.clone());
+    let read = cell.get_or_init(|| async {
+        if let Some(rows) = cached_models(&key).await {
+            return rows;
+        }
+        refresh(key, fetch).await
+    });
+    // Bound contention and a possible retry after leader cancellation.
+    tokio::time::timeout(Duration::from_secs(20), read)
+        .await
+        .ok()?
+        .clone()
+}
+
+async fn refresh(
+    key: String,
+    fetch: impl Future<Output = crate::errors::AppResult<axum::response::Response>>,
+) -> Option<Vec<ModelInfo>> {
     let rows = async {
         let response = tokio::time::timeout(Duration::from_secs(10), fetch)
             .await

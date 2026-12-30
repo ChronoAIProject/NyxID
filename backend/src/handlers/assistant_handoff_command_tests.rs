@@ -82,7 +82,7 @@ async fn check_cost(enabled: bool, fleet_ready: bool) {
         .unwrap();
     }
     if enabled && fleet_ready {
-        runtime::fetch_capabilities(&state, runtime::CapabilityLookup::CurrentCatalog, |_| async {
+        runtime::fetch_capabilities(&state, runtime::CapabilityLookup::CurrentCatalog, OWNER, |_| async {
             Ok(Json(json!({"reattach":{"protocol":"nyxagent-reattach-v1","credential_watch":{"interval_seconds":30,"model_request_max_age_seconds":15},"recent_events":32,"max_events":64,"max_event_bytes":65536,"retention_seconds":3600,"max_subscribers_per_response":8,"max_subscribers_per_owner":32}})).into_response())
         }).await.unwrap();
         MODELS.lock().await.insert(
@@ -237,4 +237,141 @@ async fn model_listing_waits_for_a_contended_cache_entry() {
     server.abort();
     let _ = server.await;
     state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn model_discovery_warms_capabilities_once_without_blocking_the_response() {
+    use axum::routing::get;
+    let db = connect_transaction_test_database("warm_models").await;
+    engine::ensure_indexes(&db).await.unwrap();
+    db.collection(USERS)
+        .insert_one(test_user(OWNER, UserType::Person))
+        .await
+        .unwrap();
+    let state = test_app_state(db);
+    let model_hits = Arc::new(AtomicUsize::new(0));
+    let capability_hits = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let models = model_hits.clone();
+    let capabilities = capability_hits.clone();
+    let gate = release.clone();
+    let upstream = Router::new()
+        .route("/v1/models",get(move || async move {
+            models.fetch_add(1,Ordering::SeqCst);
+            Json(json!({"data":[{"id":"nyxagent/research"}]}))
+        }))
+        .route("/v1/capabilities",get(move || async move {
+            capabilities.fetch_add(1,Ordering::SeqCst);
+            gate.notified().await;
+            Json(json!({"reattach":{"protocol":"nyxagent-reattach-v1","credential_watch":{"interval_seconds":30,"model_request_max_age_seconds":15},"recent_events":32,"max_events":64,"max_event_bytes":65536,"retention_seconds":3600,"absence_retention_seconds":604800,"max_subscribers_per_response":8,"max_subscribers_per_owner":32}}))
+        }));
+    let original = register_upstream(&state, upstream).await;
+    let token = crate::crypto::jwt::generate_access_token(
+        &state.jwt_keys,
+        &state.config,
+        &Uuid::parse_str(OWNER).unwrap(),
+        "proxy",
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let (_, private) = crate::routes::build_router_with_state(state.clone());
+    let router = private.with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/api/v1/assistant/nyxagent/models",
+        listener.local_addr().unwrap()
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let read = || async {
+        let response = client.get(&url).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.json::<Value>().await.unwrap()
+    };
+    assert_eq!(
+        client.get(&url).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(read().await[0]["id"], engine::DEFAULT_MODEL);
+    assert_eq!(model_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(capability_hits.load(Ordering::SeqCst), 0);
+    assert!(
+        credentials::load_existing(&state.db, &state.encryption_keys, OWNER)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    engine::begin_turn(
+        &state.db,
+        OWNER,
+        &engine::parse_turn(br#"{"text":"hello"}"#).unwrap(),
+        &state.encryption_keys,
+    )
+    .await
+    .unwrap();
+    MODELS
+        .lock()
+        .await
+        .remove(&format!("{}:{OWNER}", state.db.name()));
+    readiness::observe_test_handoff_readiness(&state.db, true).await;
+    flags::set_platform_override(
+        &state.db,
+        flags::TURN_HANDOFF_FLAG_KEY,
+        &flags::FlagTarget::User(OWNER.into()),
+        true,
+        OWNER,
+    )
+    .await
+    .unwrap();
+    let (first, second) = tokio::join!(read(), read());
+    assert_eq!(first[0]["id"], "nyxagent/research");
+    assert_eq!(first, second);
+    // Hold the capability response until both lists have returned. The
+    // subsequent admission joins the same lookup or consumes its result.
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while capability_hits.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("background capability discovery");
+    release.notify_one();
+    let restart = restart_metadata(&state, &test_auth_user(OWNER), Some(SERVER_TURN_POLICY)).await;
+    assert!(restart.deployment.is_some());
+    assert_eq!(restart.models[0].id, "nyxagent/research");
+    assert_eq!(read().await, first);
+    assert_eq!(model_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(capability_hits.load(Ordering::SeqCst), 1);
+    server.abort();
+    original.abort();
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn model_refresh_shares_one_result_and_preserves_owner_isolation() {
+    use crate::services::assistant_nyxagent_model_cache::load;
+    let db = connect_transaction_test_database("model_refresh").await;
+    let reply =
+        |id: &'static str| async move { Ok(Json(json!({"data":[{"id":id}]})).into_response()) };
+    let mut leader = Box::pin(load(&db, OWNER, std::future::pending()));
+    assert!(futures::poll!(&mut leader).is_pending());
+    let mut follower = Box::pin(load(&db, OWNER, reply("nyxagent/research")));
+    assert!(futures::poll!(&mut follower).is_pending());
+    let other = load(&db, "other", reply("nyxagent/chat")).await.unwrap();
+    assert_eq!(other[0].id, "nyxagent/chat");
+    drop(leader);
+    let final_read = load(&db, OWNER, async {
+        panic!("unexpected duplicate model discovery")
+    });
+    let (first, second) = tokio::join!(biased; follower, final_read);
+    assert_eq!(first.unwrap()[0].id, "nyxagent/research");
+    assert_eq!(second.unwrap()[0].id, "nyxagent/research");
+    db.drop().await.unwrap();
 }
