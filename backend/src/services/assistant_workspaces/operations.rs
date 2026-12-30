@@ -1106,6 +1106,13 @@ pub(super) struct Call {
     pub success: u16,
 }
 
+enum Reply {
+    Whole(Vec<u8>),
+    TooLarge,
+    /// The connection ended before the whole reply arrived.
+    Broken(&'static str),
+}
+
 // Fixed words only. A transport error may name an address or an ID.
 fn transport_reason(error: &reqwest::Error) -> &'static str {
     if error.is_timeout() {
@@ -1315,52 +1322,62 @@ impl Call {
                 let retry = (request.method() == reqwest::Method::GET)
                     .then(|| request.try_clone())
                     .flatten();
-                let response = match client.execute(request).await {
-                    Ok(response) => response,
-                    Err(error) => {
-                        let reason = transport_reason(&error);
-                        if reason != "timeout"
-                            && std::mem::take(&mut reconnect)
-                            && let Some(again) = retry
-                        {
-                            tracing::info!(operation = name, reason, "Workspaces read is repeated");
-                            request = again;
-                            continue;
+                let reason = match client.execute(request).await {
+                    Err(error) => transport_reason(&error),
+                    Ok(response) => {
+                        let status = response.status();
+                        // An older or disabled report answers 503.
+                        let expected = status == StatusCode::SERVICE_UNAVAILABLE
+                            && matches!(context, Some(ResponseContext::WorkStats));
+                        if status.is_server_error() && !expected {
+                            tracing::warn!(
+                                operation = name,
+                                status = status.as_u16(),
+                                "Workspaces answered with a server error"
+                            );
                         }
-                        tracing::warn!(operation = name, reason, "Workspaces did not answer");
-                        return Err(Error::Unavailable);
+                        match Self::bounded(response, self.success, &bearer, invalid, context)
+                            .await?
+                        {
+                            Reply::Whole(bytes) => return Ok(bytes),
+                            Reply::Broken(reason) => reason,
+                            Reply::TooLarge => {
+                                request = retry.ok_or(Error::Unavailable)?;
+                                let mut query: Vec<_> =
+                                    request.url().query_pairs().into_owned().collect();
+                                let (_, value) = query
+                                    .iter_mut()
+                                    .find(|(name, _)| name == "limit")
+                                    .ok_or(Error::Unavailable)?;
+                                let n = value.parse::<u32>().map_err(|_| Error::Unavailable)?;
+                                if n < 2 {
+                                    return Err(Error::Unavailable);
+                                }
+                                *value = (n / 2).to_string();
+                                request
+                                    .url_mut()
+                                    .query_pairs_mut()
+                                    .clear()
+                                    .extend_pairs(query);
+                                continue;
+                            }
+                        }
                     }
                 };
-                if response.status().is_server_error()
-                    && !matches!(context, Some(ResponseContext::WorkStats))
+                // Another request may have found out that this credential is refused.
+                let usable =
+                    invalid.is_none_or(|flag| !flag.load(std::sync::atomic::Ordering::Acquire));
+                if reason != "timeout"
+                    && usable
+                    && std::mem::take(&mut reconnect)
+                    && let Some(again) = retry
                 {
-                    tracing::warn!(
-                        operation = name,
-                        status = response.status().as_u16(),
-                        "Workspaces answered with a server error"
-                    );
+                    tracing::info!(operation = name, reason, "Workspaces read is repeated");
+                    request = again;
+                    continue;
                 }
-                if let Some(bytes) =
-                    Self::bounded(name, response, self.success, &bearer, invalid, context).await?
-                {
-                    return Ok(bytes);
-                }
-                request = retry.ok_or(Error::Unavailable)?;
-                let mut query: Vec<_> = request.url().query_pairs().into_owned().collect();
-                let (_, value) = query
-                    .iter_mut()
-                    .find(|(name, _)| name == "limit")
-                    .ok_or(Error::Unavailable)?;
-                let n = value.parse::<u32>().map_err(|_| Error::Unavailable)?;
-                if n < 2 {
-                    return Err(Error::Unavailable);
-                }
-                *value = (n / 2).to_string();
-                request
-                    .url_mut()
-                    .query_pairs_mut()
-                    .clear()
-                    .extend_pairs(query);
+                tracing::warn!(operation = name, reason, "Workspaces did not answer");
+                return Err(Error::Unavailable);
             }
         })
         .await
@@ -1375,13 +1392,12 @@ impl Call {
     }
 
     async fn bounded(
-        name: &'static str,
         mut response: reqwest::Response,
         success: u16,
         bearer: &header::HeaderValue,
         invalid: Option<&std::sync::atomic::AtomicBool>,
         context: Option<ResponseContext>,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Reply> {
         let status = response.status();
         if matches!(context, Some(ResponseContext::WorkStats))
             && matches!(status.as_u16(), 404 | 503)
@@ -1399,18 +1415,19 @@ impl Call {
             if failure {
                 Err(Error::Unavailable)
             } else {
-                Ok(None)
+                Ok(Reply::TooLarge)
             }
         };
         if response.content_length().is_some_and(|n| n > limit as u64) {
             return oversized();
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|error| {
-            let reason = transport_reason(&error);
-            tracing::warn!(operation = name, reason, "Workspaces did not answer");
-            Error::Unavailable
-        })? {
+        loop {
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(error) => return Ok(Reply::Broken(transport_reason(&error))),
+            };
             if bytes.len() + chunk.len() > limit {
                 return oversized();
             }
@@ -1446,7 +1463,7 @@ impl Call {
         if bytes.windows(token.len()).any(|part| part == token) {
             return Err(Error::Unavailable);
         }
-        Ok(Some(bytes))
+        Ok(Reply::Whole(bytes))
     }
 }
 
@@ -2895,8 +2912,12 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
 mod contract_tests {
     use super::*;
 
-    /// Hangs up on the first `lost` requests and answers the later ones.
-    async fn unsteady(lost: usize) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    /// Hangs up on the first `lost` requests, before or in the middle of the
+    /// reply, and answers the later ones.
+    async fn unsteady(
+        lost: usize,
+        half: bool,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::Ordering;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2911,13 +2932,15 @@ mod contract_tests {
                         break;
                     }
                 }
-                if count.fetch_add(1, Ordering::SeqCst) >= lost {
-                    let _ = stream
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
-                        )
-                        .await;
-                }
+                let head = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n";
+                let reply = if count.fetch_add(1, Ordering::SeqCst) >= lost {
+                    format!("{head}{{}}")
+                } else if half {
+                    format!("{head}{{")
+                } else {
+                    continue;
+                };
+                let _ = stream.write_all(reply.as_bytes()).await;
             }
         });
         (url, seen)
@@ -2926,21 +2949,29 @@ mod contract_tests {
     #[tokio::test]
     async fn only_a_read_is_repeated_once_after_a_lost_connection() {
         use std::sync::atomic::Ordering;
-        for (method, lost, answered, requests) in [
-            (reqwest::Method::GET, 1, true, 2),
-            (reqwest::Method::GET, 9, false, 2),
-            (reqwest::Method::POST, 1, false, 1),
+        for (method, lost, half, refused, answered, requests) in [
+            (reqwest::Method::GET, 1, false, false, true, 2),
+            (reqwest::Method::GET, 1, true, false, true, 2),
+            (reqwest::Method::GET, 9, false, false, false, 2),
+            (reqwest::Method::GET, 9, true, false, false, 2),
+            // Another request learned meanwhile that the credential is refused.
+            (reqwest::Method::GET, 1, false, true, false, 1),
+            (reqwest::Method::POST, 1, false, false, false, 1),
+            (reqwest::Method::POST, 1, true, false, false, 1),
         ] {
-            let (url, seen) = unsteady(lost).await;
+            let (url, seen) = unsteady(lost, half).await;
             let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let invalid = std::sync::atomic::AtomicBool::new(refused);
             let reply = Call {
                 name: "test",
                 request: http.request(method, url),
                 success: 200,
             }
-            .send_with(header::HeaderValue::from_static(
-                "Bearer private-test-value",
-            ))
+            .send_checked(
+                header::HeaderValue::from_static("Bearer private-test-value"),
+                Some(&invalid),
+                None,
+            )
             .await;
             if answered {
                 assert_eq!(reply.unwrap(), b"{}");
