@@ -122,6 +122,25 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
     Ok(())
 }
 
+async fn receiver(db: &Database, tx: &mut ClientSession, id: &str) -> AppResult<Option<Receiver>> {
+    let mut filter = enabled();
+    filter.insert("_id", id);
+    Ok(db
+        .collection::<Receiver>(CLIENTS)
+        .find_one(filter)
+        .projection(doc! {"_id":1,"identity_event_generation":1})
+        .session(tx)
+        .await?)
+}
+
+pub(crate) async fn receiver_active(
+    db: &Database,
+    tx: &mut ClientSession,
+    id: &str,
+) -> AppResult<bool> {
+    Ok(receiver(db, tx, id).await?.is_some())
+}
+
 async fn receivers(db: &Database, tx: &mut ClientSession) -> AppResult<Vec<Receiver>> {
     // A covered partial index is empty on installations without a receiver.
     // Never cache a negative result across registration transactions.
