@@ -216,11 +216,10 @@ read or change returns 503 for an authorized person. An admitted operation
 finishes with normal authority checks, including between directory batches.
 
 Repeat a GET once within its ten seconds when the connection to the receiver
-breaks before an answer or in the middle of a successful one. A refusal is
-final: it keeps its status and its delay even when its text breaks off. Never
-repeat another method by itself, and never a credential that was refused
-meanwhile. A request without a usable answer returns 503 and logs the operation
-with a fixed reason, never an address.
+breaks before an answer or in the middle of a successful one. Never repeat a
+refusal, another method, or a credential that was refused meanwhile. A refusal
+whose text breaks off leaves the outcome unknown. A request without a usable
+answer returns 503 and logs the operation with a fixed reason, never an address.
 
 The [page](05-frontend-ui.md#workspaces) holds one event stream for the
 selected workspace. A replica allows four per person and 256 in total. Each

@@ -1110,7 +1110,10 @@ enum Reply {
     Whole(Vec<u8>),
     TooLarge,
     /// The connection ended before the whole reply arrived.
-    Broken(&'static str),
+    Broken {
+        reason: &'static str,
+        refused: bool,
+    },
 }
 
 // Fixed words only. A transport error may name an address or an ID.
@@ -1340,7 +1343,11 @@ impl Call {
                             .await?
                         {
                             Reply::Whole(bytes) => return Ok(bytes),
-                            Reply::Broken(reason) => reason,
+                            Reply::Broken { reason, refused } => {
+                                // Without its text a refusal says too little to act on.
+                                reconnect &= !refused;
+                                reason
+                            }
                             Reply::TooLarge => {
                                 request = retry.ok_or(Error::Unavailable)?;
                                 let mut query: Vec<_> =
@@ -1426,12 +1433,12 @@ impl Call {
             let chunk = match response.chunk().await {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
-                // A refusal keeps its status and its delay without its text.
-                Err(_) if failure => {
-                    bytes.clear();
-                    break;
+                Err(error) => {
+                    return Ok(Reply::Broken {
+                        reason: transport_reason(&error),
+                        refused: failure,
+                    });
                 }
-                Err(error) => return Ok(Reply::Broken(transport_reason(&error))),
             };
             if bytes.len() + chunk.len() > limit {
                 return oversized();
@@ -2991,34 +2998,30 @@ mod contract_tests {
     }
 
     #[tokio::test]
-    async fn a_refusal_that_breaks_off_is_final_and_keeps_its_delay() {
+    async fn a_refusal_that_breaks_off_is_unknown_and_never_repeated() {
         use std::sync::atomic::Ordering;
-        for (status, expected) in [
-            ("401 Unauthorized", Error::status(StatusCode::UNAUTHORIZED)),
-            (
+        for method in [reqwest::Method::GET, reqwest::Method::POST] {
+            for status in [
+                "401 Unauthorized",
+                "409 Conflict",
                 "429 Too Many Requests\r\nretry-after: 60",
-                Error::RetryAfter(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "busy",
-                    Duration::from_secs(60),
-                ),
-            ),
-            ("500 Internal Server Error", Error::Unavailable),
-        ] {
-            let (url, seen) = unsteady(1, true, status).await;
-            let http = reqwest::Client::builder().no_proxy().build().unwrap();
-            // A person's own request carries no shared marker for a refusal.
-            let reply = Call {
-                name: "test",
-                request: http.get(url),
-                success: 200,
+                "500 Internal Server Error",
+                "503 Service Unavailable\r\nretry-after: 60",
+            ] {
+                let (url, seen) = unsteady(1, true, status).await;
+                let http = reqwest::Client::builder().no_proxy().build().unwrap();
+                let reply = Call {
+                    name: "test",
+                    request: http.request(method.clone(), url),
+                    success: 200,
+                }
+                .send_with(header::HeaderValue::from_static(
+                    "Bearer private-test-value",
+                ))
+                .await;
+                assert_eq!(reply.unwrap_err(), Error::Unavailable, "{method} {status}");
+                assert_eq!(seen.load(Ordering::SeqCst), 1, "{method} {status}");
             }
-            .send_with(header::HeaderValue::from_static(
-                "Bearer private-test-value",
-            ))
-            .await;
-            assert_eq!(reply.unwrap_err(), expected, "{status}");
-            assert_eq!(seen.load(Ordering::SeqCst), 1, "{status}");
         }
     }
 
