@@ -1034,6 +1034,17 @@ the line shows a future handoff time and the contact's name when available.
 If the contact made the request, the line says when it ends without an answer.
 The line updates at both deadlines without a reload.
 
+On closed work, **Time taken** measures the interval from the first
+agent’s start to `closed_at`, even after a handoff or restart. The page
+uses the run history it already loads, oldest first. It shows no durations
+on open work or when either endpoint is missing, invalid or out of order.
+
+Once all pages are loaded, **Working time** adds up the runs held by
+agents and people within that interval. **Waiting** is the remaining
+time, including gaps between runs and review after submission. Omit both
+if any run lacks a valid start or end, ends before it starts, overlaps
+the next run or ends after closure.
+
 On open work, show **Edit** to a planner in a writable workspace when the
 item has a revision and the server reports `edit_work`. The dialog keeps
 the title, goal and individual acceptance criteria at the opened revision.

@@ -13,7 +13,7 @@ import { workspaceLimit } from "@/lib/assistant/workspace-limit";
 import { appointment, workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { Capacity, CapacityVisible, ServiceWait } from "@/components/assistant/workspace-capacity";
 import { WorkspaceCmaAgents } from "@/components/assistant/workspace-cma-agents";
-import { WorkCost, WorkSearch } from "@/components/assistant/workspace-work";
+import { WorkCost, WorkSearch, WorkTime } from "@/components/assistant/workspace-work";
 import { WORKSPACE_TAB_WIDTH } from "@/components/assistant/ui/surfaces";
 import { WorkspaceStop } from "@/components/assistant/workspace-stop";
 import { WorkspaceReply } from "@/components/assistant/workspace-guidance";
@@ -1047,6 +1047,8 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
         to={route} search={{ workspace: board.workspace, item: item.started_from.id }}>
         {translateUi("Started from {{key}}", { key: item.started_from.key })}
       </Link>}
+      {item.closed_at && <WorkTime closedAt={item.closed_at} runs={runs.rows}
+        complete={runs.isSuccess && !runs.hasNextPage && !runs.interrupted} />}
       {waiting && <p className="mt-2 type-secondary text-primary-text">{waiting}</p>}
       {writable && open && (item.approval_review || pending) && <div className="mt-2">
         <WorkReview key={item.approval_review?.card} board={board} item={id} approval={item.approval_review}
@@ -1133,7 +1135,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
         <Section title={translateUi("Runs")} query={runs} empty={translateUi("No runs yet.")}>
           {runs.rows.map((run) => <div key={run.id} className="space-y-1">
             <p className="type-secondary-emphasis">{who(run.holder)} · {label(run.state)}</p>
-            <p className={secondary}>{date(run.started_at)}</p>
+            {run.started_at && <p className={secondary}>{date(run.started_at)}</p>}
             <ModelLabel model={run.model} />
             {run.progress && <p className={prose}>{run.progress.percent != null && `${run.progress.percent}% · `}{run.progress.message}</p>}
             {run.note && <WorkspaceText text={run.note} />}
