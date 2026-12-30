@@ -4851,6 +4851,34 @@ const finishedStats = { id: agent.id, name: agent.name, completed: 4, timed: 3, 
 const singleStat = { ...finishedStats, id: department.id, name: department.name,
   completed: 1, timed: 1, mean_ms: 60_000, median_ms: 60_000 };
 
+it("labels unnamed finished task rows from the directory or their group", async () => {
+  activityPage((view, params) => {
+    if (view !== "work_stats") return;
+    const [known, missing] = params.get("by") === "agent" ? [agent, chief] : [department, second];
+    const items = [known, missing].map(row => ({ ...finishedStats, id: row.id, name: "" }));
+    return Response.json({ status: "ok", items, next_cursor: null });
+  });
+  const panel = within(await screen.findByRole("region", { name: "Finished tasks" }));
+  expect(await panel.findByText(agent.name)).toBeVisible();
+  expect(panel.getByText("Agent")).toBeVisible();
+  await userEvent.selectOptions(panel.getByLabelText("Group by"), "department");
+  expect(await panel.findByText(department.name)).toBeVisible();
+  expect(panel.getByText("Department")).toBeVisible();
+});
+
+it.each(["From", "To"])("rejects an extended year in the finished task period’s %s field", async field => {
+  const calls = activityPage();
+  const panel = within(await screen.findByRole("region", { name: "Finished tasks" }));
+  await userEvent.selectOptions(panel.getByLabelText("Task period"), "custom");
+  fireEvent.change(panel.getByLabelText(field === "From" ? "To" : "From"), { target: { value: "2026-12-30" } });
+  const input = panel.getByLabelText(field);
+  // Happy DOM clears extended years that browsers allow in date inputs.
+  input.setAttribute("type", "text");
+  fireEvent.change(input, { target: { value: field === "From" ? "10000-01-01" : "99999-01-01" } });
+  expect(calls("work_stats")).toHaveLength(1);
+  expect(panel.getByRole("alert")).toHaveTextContent(/four-digit year/);
+});
+
 it("groups finished tasks independently of costs and keeps the period across pages", async () => {
   const calls = activityPage((view, params) => {
     if (view !== "work_stats") return;
@@ -4938,9 +4966,43 @@ it.each(["graph", "tree"])("shares the two weekly reports across the Team %s", a
   expect(requests.every(p => p.get("limit") === "200" && !p.has("from") && !p.has("all"))).toBe(true);
 });
 
-it("explains an empty week once for the whole team", async () => {
+it.each([false, true])("retries failed weekly reports with Team when the map also failed: %s", async together => {
   location.map = "team";
+  failing = together ? { team: 503, work_stats: 503 } : { work_stats: 0 };
+  mapResponses((view, params) => {
+    if (view === "team" && !failing.team) return mapTeam;
+    if (view === "work_stats" && failing.work_stats === undefined) {
+      return { status: "ok", items: [params.get("by") === "agent" ? finishedStats : singleStat], next_cursor: null };
+    }
+  });
+  show();
+  if (!together) expect(await screen.findByText(chief.name)).toBeVisible();
+  const retry = await screen.findByRole("button", { name: "Retry" });
+  failing = {};
+  await userEvent.click(retry);
+  expect((await screen.findAllByText(/Average time · 2 h 15 min/))[0]).toBeVisible();
+  expect(screen.getByRole("region", { name: department.name })).toHaveTextContent("1 finished");
+  expect(seen.filter(url => url.includes("view=work_stats"))).toHaveLength(4);
+});
+
+it.each([400, 404])("keeps Team visible when an older server rejects weekly reports with %i", async status => {
+  location.map = "team";
+  failing = { work_stats: status };
   mapResponses(view => view === "team" ? mapTeam : undefined);
+  show();
+  expect(await screen.findByText(chief.name)).toBeVisible();
+  expect(screen.getByText(/This view isn’t available on this server yet/)).toBeVisible();
+  expect(screen.queryByText("0 finished")).toBeNull();
+});
+
+it.each(["empty", "failures only"])("explains a week with no completions once for the whole team (%s)", async week => {
+  location.map = "team";
+  mapResponses((view, params) => {
+    if (view === "team") return mapTeam;
+    if (view !== "work_stats" || week === "empty") return;
+    const row = params.get("by") === "agent" ? finishedStats : singleStat;
+    return { status: "ok", items: [{ ...row, completed: 0, timed: 0, mean_ms: null, median_ms: null }], next_cursor: null };
+  });
   show();
   expect(await screen.findByText(chief.name)).toBeVisible();
   expect(await screen.findByText(/Last 7 days · No finished tasks in this period/)).toBeVisible();
