@@ -134,3 +134,79 @@ async fn deletion_while_opening_or_accepting_review_closes_the_job() {
         }
     }
 }
+
+#[tokio::test]
+async fn credential_refusals_wait_and_retry_identical_creation() {
+    for (status, mut body) in [
+        (409, json!({"code":SIGN_IN})),
+        (409, json!({"error":SIGN_IN})),
+        (
+            422,
+            json!({"code":"connection_required","services":["cma-credentials"]}),
+        ),
+    ] {
+        body["login_url"] = json!("https://untrusted.invalid/login");
+        for placement in ["existing", "new", "covered"] {
+            let mut t = Box::pin(Case::new()).await;
+            if placement == "covered" {
+                t.state.config.cma_creation_outcome_epoch = Some("e".repeat(32));
+            }
+            Mock::given(path("/api/v1/agents"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body.clone()))
+                .with_priority(1)
+                .up_to_n_times(1)
+                .mount(&t.server)
+                .await;
+            let id = if placement == "existing" {
+                Box::pin(t.submit_existing()).await
+            } else {
+                Box::pin(t.new_box()).await
+            };
+            let wait = get(&t.state, t.p, &id, false).await.unwrap();
+            assert_eq!(wait["status"], "waiting", "{status} {placement}");
+            assert_eq!(wait["action"], "sign_in");
+            assert_eq!(wait["reason"], SIGN_IN);
+            assert_eq!(wait["login_url"], format!("{}/auth/login", t.server.uri()));
+            assert!(wait["poll_after_seconds"].as_u64().is_some_and(|n| n > 0));
+            assert_eq!(wait["can_cancel"], true);
+            assert_eq!(wait["check_first"], false);
+            t.assert_no_permission();
+            let sent = t.tick(&id).await;
+            assert_eq!(sent["status"], "running");
+            assert!(sent["action"].is_null());
+            assert!(sent["login_url"].is_null());
+            assert_eq!(sent["started_at"], wait["started_at"]);
+            let requests = t.server.received_requests().await.unwrap();
+            let posts: Vec<_> = requests
+                .iter()
+                .filter(|r| r.url.path() == "/api/v1/agents")
+                .collect();
+            assert_eq!(posts.len(), 2, "{status} {placement}");
+            assert!(posts[0].headers["idempotency-key"] == posts[1].headers["idempotency-key"]);
+            assert!(posts[0].body == posts[1].body);
+            let h = t.rows().find_one(doc! {"_id":&id}).await.unwrap().unwrap();
+            let (_, c) = parts(&h).unwrap();
+            assert_eq!(c.operation.as_deref(), Some("job"));
+            assert!(!c.credential_retry);
+        }
+    }
+}
+
+#[tokio::test]
+async fn another_connection_is_not_a_cma_sign_in() {
+    let t = Box::pin(Case::new()).await;
+    Mock::given(path("/api/v1/agents"))
+        .respond_with(
+            ResponseTemplate::new(422)
+                .set_body_json(json!({"code":"connection_required","services":["other"]})),
+        )
+        .with_priority(1)
+        .mount(&t.server)
+        .await;
+    let id = Box::pin(t.submit_existing()).await;
+    let view = get(&t.state, t.p, &id, false).await.unwrap();
+    assert_eq!(view["status"], "failed");
+    assert_eq!(view["reason"], "cma_refused");
+    assert!(view["login_url"].is_null());
+    t.assert_no_permission();
+}

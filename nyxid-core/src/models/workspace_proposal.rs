@@ -61,6 +61,9 @@ pub struct CmaSetup {
     pub agent: Option<String>,
     /// Display only. A failed operation may still have created this agent.
     pub failed_agent: Option<String>,
+    /// CMA requested sign-in before admission. Consumed on the next dispatch.
+    #[serde(default)]
+    pub credential_retry: bool,
     pub reviewed_facts: Option<String>,
     pub reviewed_connects: Option<bool>,
     pub reviewed_choice: Option<String>,

@@ -58,7 +58,14 @@ fn receipt(
         {
             return Err(failed(PARENT));
         }
-        if status == 409 && value["code"] == SIGN_IN {
+        if ["operation_id", "agent_id", "sandbox_id"]
+            .iter()
+            .all(|&key| value[key].is_null())
+            && ((status == 409 && (value["code"] == SIGN_IN || value["error"] == SIGN_IN))
+                || (status == 422
+                    && value["code"] == "connection_required"
+                    && value["services"] == json!(["cma-credentials"])))
+        {
             return Err(failed(SIGN_IN));
         }
         if matches!(status, 400 | 401 | 403 | 404 | 409 | 415 | 422) {
@@ -132,10 +139,18 @@ pub(super) async fn create(
     let gateway = &links.gateway;
     let row = journal(db, h, wire, &links.deployment).await?;
     if let Some(r) = &row {
-        if r.submission_state == "confirmed_not_created" {
+        // A legacy 409 releases the reservation. The same key may reacquire
+        // it after sign-in. A settled covered key can never be reopened.
+        if r.submission_state == "confirmed_not_created"
+            && (!c.credential_retry || r.covered_key.is_some())
+        {
             return Err(failed("cma_creation_failed"));
         }
-        if r.covered_key.is_some() && r.operation_id.is_none() && r.first_dispatched_at.is_some() {
+        if r.covered_key.is_some()
+            && r.operation_id.is_none()
+            && r.first_dispatched_at.is_some()
+            && !c.credential_retry
+        {
             let parent = sandboxes::get_owned(db, owner, &r.sandbox_ref_id).await?;
             reservation_admin::recover_covered(db, gateway, &parent, r).await?;
             return Ok(None);
@@ -182,7 +197,15 @@ pub(super) async fn create(
         }
         Box::pin(ctx.links.submit(key, wire, ticket)).await?
     };
+    let earlier_unknown = run.steps[1].attempted_at.is_some() && !c.credential_retry;
     let (operation, agent) = match receipt(&value, op, status) {
+        Err(Error::Reason(_, SIGN_IN)) => {
+            set.extend(
+                doc! {"cma.action":"sign_in","creation.steps.1.reason":SIGN_IN,
+                "cma.credential_retry":!earlier_unknown},
+            );
+            return Ok(None);
+        }
         Err(error @ Error::Reason(_, "cma_creation_failed" | LIMIT)) if !value["id"].is_null() => {
             // receipt checked the operation identity and terminal status. This
             // ID can warn the owner, but can never authorize a permission.
@@ -197,7 +220,7 @@ pub(super) async fn create(
         Err(Error::Reason(_, reason))
             if op.is_none()
                 && value["id"].is_null()
-                && (run.steps[1].attempted_at.is_some()
+                && (earlier_unknown
                     || (reason == LIMIT && !matches!(form.parent, Parent::New {}))
                     || (reason == PARENT && !matches!(form.parent, Parent::Workspace { .. }))) =>
         {

@@ -993,7 +993,9 @@ impl Ticket {
         .await?;
         let mut filter = self.live();
         filter.insert("cma.operation", bson::Bson::Null);
-        let set = doc! {format!("creation.steps.{}.attempted_at",self.slot):bson::DateTime::now()};
+        // A lost reply to this dispatch must follow normal outcome recovery.
+        let set = doc! {format!("creation.steps.{}.attempted_at",self.slot):bson::DateTime::now(),
+        "cma.credential_retry":false};
         if db
             .collection::<Proposal>(COLLECTION_NAME)
             .update_one(filter, doc! {"$set":set})

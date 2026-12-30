@@ -498,7 +498,7 @@ async fn describe(state: &AppState, h: &Proposal, payload: &Value) -> Result<Val
                 && (matches!(
                     step.reason.as_deref(),
                     Some("expired" | "creation_cancellation_unavailable")
-                ) || (!run.complete && c.operation.is_none()))));
+                ) || (!run.complete && c.operation.is_none() && !c.credential_retry))));
     let reason = step.reason.as_deref();
     let permission = match reason {
         Some("cma_permission_absent" | LINK_ENDED) => "none",
