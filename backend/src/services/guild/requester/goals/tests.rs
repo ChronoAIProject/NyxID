@@ -760,6 +760,7 @@ async fn workspace_goal_preserves_the_request_and_only_its_stated_limits() {
 async fn owner_chat_request_time_in_the_held_briefing_requires_the_creation_record() {
     for (source, expected) in [
         ("owner", true),
+        ("legacy", true),
         ("other", false),
         ("agent", false),
         ("system", false),
@@ -792,6 +793,12 @@ async fn owner_chat_request_time_in_the_held_briefing_requires_the_creation_reco
                 "system" => item["created_by"] = json!({"type":"system"}),
                 "wrong_ref" => item["creator_ref"] = json!(Uuid::new_v4().to_string()),
                 "owner" => {}
+                "legacy" => {
+                    links(db)
+                        .update_one(doc! {"_id":&link.id}, doc! {"$unset":{"source_event":1}})
+                        .await
+                        .unwrap();
+                }
                 _ => {
                     let changes = match source {
                         "return" => doc! {"source_event":true},

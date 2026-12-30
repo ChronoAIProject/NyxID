@@ -126,7 +126,14 @@ async fn mixed_fleet_allows_only_legacy_person_questions() {
     };
     assert!(prepare(&args).await.is_ok());
     let implicit = json!({"text":TEXT});
-    assert!(prepare(&implicit).await.is_err());
+    let (reply, error) = Box::pin(execute_tool(&state, &chat, TOOL, &implicit)).await;
+    assert!(error);
+    assert!(
+        reply["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("nyxid__guild_list_workspaces")),
+        "{reply}"
+    );
     *stub.coordinator.lock().unwrap() = Some(format!("agt_{:026}", 2));
     let (list, error) = Box::pin(execute_tool(
         &state,
