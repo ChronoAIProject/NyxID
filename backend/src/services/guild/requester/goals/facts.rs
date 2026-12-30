@@ -599,11 +599,13 @@ pub(super) async fn read(
         return Err(invalid());
     }
     let mut fields = vec![profile, name, binding];
-    let departments_only = name == "guild_list_agents" && args["view"] == "departments";
+    // Held work always uses the combined roster and its original cursor.
+    let held = matches!(c.guild, Some(Authority::Worker(_)));
+    let departments_only = name == "guild_list_agents" && !held && args["view"] == "departments";
     if departments_only {
         fields.push("departments");
     }
-    if name == "guild_list_agents" && matches!(c.guild, Some(Authority::Worker(_))) {
+    if name == "guild_list_agents" && held {
         fields.push("routing");
         if args["include_unavailable"] == true {
             fields.push("include_unavailable");
@@ -700,7 +702,7 @@ pub(super) async fn read(
         // The rest of what NyxAgent passes on is for the cursor and the frame.
         let mut budget = ROW_BUDGET;
         let departments = match view {
-            View::Agent(_) if matches!(c.guild, Some(Authority::Worker(_))) => {
+            View::Agent(_) if held => {
                 // A change in availability must not move a worker across the cursor.
                 agents.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
                 let rows =
