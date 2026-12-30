@@ -864,6 +864,8 @@ struct Run {
     state: RunState,
     holder: Party,
     started_at: Timestamp,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ended_at: Option<Timestamp>,
     progress: Option<Progress>,
     note: Option<String>,
     result: Option<Submission>,
