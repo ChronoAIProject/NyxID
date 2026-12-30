@@ -25,8 +25,9 @@ const plan = () => ({
   digest: "second", status: "draft", expires_at: deadline(), prepared_by: app,
   audience: { id: "wsp_00000000000000000000000000", name: "Design" }, payer: "owner",
   plan: { workspace_id: "wsp_00000000000000000000000000", goal: "", departments: [],
-    agents: [{ ...agent, department_id: "editorial" }] },
+    agents: [{ ...agent, department_id: "editorial", tools: "read" }] },
   agents: [{ ...agent, id: null, ready: true, payer: "owner", assigners: [], existing: empty, added: empty,
+    sharing: { description: agent.job, show_model: false, show_skills: false, tools: "read" },
     department: { id: "editorial", name: "Editorial" } }],
   changes: [], confirmed_agents: [], can_approve: false, confirm_team: true, create_ready: true,
 });
@@ -77,16 +78,17 @@ const path = (kind: string) => "/assistant/review/" + kind + "/" + id;
 for (const [kind, choice, action, body] of [
   ["requests", "Approve", "decide", { decision: "approve", digest: "first" }],
   ["requests", "Decline", "decide", { decision: "decline" }],
-  ["plans", "Create and share", "create", { version: 2, digest: "second", confirm_team: true, confirm_coordinator: true, start_goal: false }],
+  ["plans", "Create and share", "create", { version: 2, digest: "second", confirm_team: true, confirm_coordinator: true, confirm_hire_access: true, start_goal: false }],
   ["plans", "Decline", "stop", { version: 2, digest: "second", draft_only: true }],
 ] as const) {
   test(kind + " saves " + choice + " before trying to close", async ({ page }) => {
     const state = await setup(page);
-    await page.setViewportSize({ width: kind === "plans" ? 360 : 480, height: kind === "plans" ? 800 : 640 });
+    await page.setViewportSize({ width: kind === "plans" ? 360 : 480, height: kind === "plans" ? 844 : 640 });
     await page.goto(path(kind) + "?popup=1");
     await expect(page.getByText(account.email)).toBeVisible();
     await expect(page.getByText(app, { exact: false })).toBeVisible();
     await expect(page.getByText("Editorial", { exact: false })).toBeVisible();
+    if (kind === "plans") await expect(page.getByText("Read work and agents", { exact: true })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     const button = page.getByRole("button", { name: choice, exact: true });
     await button.scrollIntoViewIfNeeded();
@@ -145,7 +147,7 @@ test.describe("phone review", () => {
       await page.addInitScript(value => localStorage.setItem("nyxid.language", value), language);
       await page.goto(path(kind));
       const button = page.getByRole("button", { name: decision, exact: true });
-      await button.scrollIntoViewIfNeeded();
+      await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
       await expect(button).toBeEnabled();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= 360)).toBe(true);
       await button.tap();
@@ -403,6 +405,8 @@ test("a changed plan requires reloading the latest version before another decisi
   state.error = 412;
   await page.goto(path("plans") + "?popup=1");
   const approve = page.getByRole("button", { name: "Create and share" });
+  await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+  await expect(approve).toBeEnabled();
   await approve.click();
   const reload = page.getByRole("button", { name: "Reload" });
   await expect(reload).toBeVisible();
@@ -414,6 +418,7 @@ test("a changed plan requires reloading the latest version before another decisi
   state.error = 0;
   await reload.click();
   await expect(page.getByText(/Production/)).toBeVisible();
+  await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
   await expect(approve).toBeEnabled();
   expect(state.writes).toHaveLength(1);
   await approve.press("Enter");
@@ -434,7 +439,10 @@ for (const registered of [true, false]) {
     await page.route("**" + service + "/return", route => route.fulfill(registered
       ? { json: { return_to: address } } : { status: 400, json: {} }));
     await page.goto(path("plans") + "?return_to=https://other.example");
-    await page.getByRole("button", { name: "Decline" }).click();
+    await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+    const decline = page.getByRole("button", { name: "Decline" });
+    await expect(decline).toBeEnabled();
+    await decline.click();
     await expect(page.getByText("Stopped", { exact: true })).toBeVisible();
     expect(state.closes).toBe(0);
     await page.getByRole("button", { name: "Return to the connected app" }).click();

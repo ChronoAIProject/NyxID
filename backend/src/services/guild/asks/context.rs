@@ -193,7 +193,10 @@ pub(super) async fn load(
         fit_coordinator(&mut input.payload);
     }
     if input.payload.to_string().chars().count() > input.kind.max_chars() {
-        return Err(Reason::CannotJudge);
+        return Err(match input.kind {
+            Kind::Review => Reason::ReviewTooLarge,
+            _ => Reason::CannotJudge,
+        });
     }
     Ok(Plan::Turn(input))
 }
@@ -379,10 +382,12 @@ async fn facts(db: &Database, row: &Job, a: &Access, ask: &Ask) -> Facts<Plan> {
             if artifacts.next_cursor.is_some() {
                 return Err(Reason::CannotJudge.into());
             }
+            let mut item = work(&w);
+            item["input"] = json!(w.input);
             input(
                 Kind::Review,
                 root,
-                json!({"work":work(&w),"expected_values":w.expected_values,
+                json!({"work":item,"expected_values":w.expected_values,
                     "submission":result,"artifact_metadata":evidence}),
             )
         }

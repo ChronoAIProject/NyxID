@@ -4,6 +4,7 @@ import { workspaceQuestionPath } from "@/lib/assistant/workspace-question";
 import { nyxAgentAccessModeSchema as mode } from "./assistant-nyxagent";
 
 export const assignment = z.enum(["owner", "department", "workspace"]);
+export const tools = z.enum(["off", "read", "read_and_create"]);
 export type Assignment = z.infer<typeof assignment>;
 const id = z.string().min(1);
 const named = z.object({ id, name: z.string() });
@@ -16,6 +17,7 @@ const version = z.number().int().positive();
 const agent = z.strictObject({
   ref, kind, job: id, id: id.optional(), name: id.optional(),
   mode: mode.optional(), model: id.optional(), access: assignment.optional(), department_id: id.optional(),
+  tools: tools.optional(),
   services: z.array(z.strictObject({ id, endpoint_ids: z.array(id).min(1).optional() })).default([]),
   skill_ids: z.array(id).default([]), machine_ids: z.array(id).default([]),
 });
@@ -56,7 +58,6 @@ const access = resources.extend({
   account_read: z.boolean().optional(), all_services: z.boolean().optional(),
   all_nodes: z.boolean().optional(), mode: mode.optional(), model: z.string().optional(),
 });
-const tools = z.enum(["off","read","read_and_create"]);
 const availability = z.object({
   note: z.string().optional(), ready: z.boolean(), reason: z.string().nullish(), mode: mode.nullish(), model: z.string().nullish(),
 });
@@ -143,19 +144,19 @@ export const proposal = reference.extend({
             row.payer !== card.payer || !a.access || row.access !== a.access) return false;
         const fresh = a.kind === "new_specialist" && !a.id && row.id === null && a.name === row.name;
         if (a.ref === card.plan.coordinator) {
-          return !!row.appointment && !row.department && !a.department_id &&
+          return !!row.appointment && !row.department && !a.department_id && !a.tools &&
             row.sharing?.tools === "read_and_create" && row.sharing.description === a.job &&
             !row.sharing.show_model && !row.sharing.show_skills &&
             ((fresh && a.access !== "department") || (a.kind === "specialist" && !a.name && !!a.id && a.id === row.id));
         }
         return fresh && !row.appointment && !!a.department_id && a.department_id === row.department?.id &&
-          (a.access === "workspace" || a.access === "department");
+          a.tools === row.sharing?.tools && (a.access !== "owner" || !!a.tools);
       });
   }
   if (card.confirm_team && (!card.prepared_by ||
     !card.agents.every(a => a.id && (a.kind === "nyxbot" || a.kind === "connected")))) return false;
   return !card.can_return && !!card.plan.name && !!card.plan.key_prefix && refs.has(card.plan.coordinator) &&
-    card.plan.agents.every(a => !a.department_id) && card.agents.every(a => !a.appointment) &&
+    card.plan.agents.every(a => !a.department_id && !a.tools) && card.agents.every(a => !a.appointment) &&
     card.plan.departments.every(d => refs.has(d.lead) && d.agents.every(r => refs.has(r))) &&
     card.plan.agents.every(a => card.agents.some(row => row.ref === a.ref && row.kind === a.kind &&
       row.id === (a.id ?? null) && row.job === a.job &&

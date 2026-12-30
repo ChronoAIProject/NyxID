@@ -242,6 +242,8 @@ pub(super) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         by: None,
         from: None,
         to: None,
+        all: None,
+        limit: None,
         kind: None,
     } = query
     else {
