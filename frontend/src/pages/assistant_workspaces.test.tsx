@@ -782,6 +782,35 @@ it.each([true, false])("recovers a lost save reply after a live read with restar
   expect(keys[1]).toBe(keys[0]);
 });
 
+it.each([
+  [409, "idempotency_in_flight", true],
+  [429, "busy", false],
+] as const)("keeps an unconfirmed edit through a %i on Save before the live update", async (code, reason, restart) => {
+  response = 0;
+  const dialog = await openEdit();
+  if (!restart) await userEvent.click(dialog.getByRole("checkbox"));
+  await userEvent.type(dialog.getByLabelText("Goal"), " again");
+  const save = dialog.getByRole("button", { name: "Save" });
+  await userEvent.click(save);
+  await dialog.findByRole("alert");
+  response = code;
+  refusal = reason;
+  await userEvent.click(save);
+  await dialog.findByText(code === 409 ? /still in progress/ : /Too many requests/);
+  await userEvent.click(dialog.getByRole("checkbox"));
+  planning = { ...planning, revision: 8, goal: "Draft again" };
+  event("changed", next);
+  expect(await dialog.findByText(/couldn’t confirm your save/)).toBeVisible();
+  response = 200;
+  delivery = "told";
+  await userEvent.click(dialog.getByRole("button", { name: restart ? "Start again with the new text" : "Tell the agent again" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  const patch = { kind: "edit_work", item, revision: 7, goal: "Draft again", ...(restart && { restart: true }) };
+  expect(actions).toEqual([patch, patch, patch]);
+  expect(keys[0]).toBeTruthy();
+  expect(new Set(keys).size).toBe(1);
+});
+
 it("returns to review when another planner saved the same text and the retry gets a 412", async () => {
   response = 0;
   const dialog = await openEdit();
@@ -5717,6 +5746,32 @@ for (const code of [403, 404]) {
     expect(await screen.findByText(title)).toBeVisible();
   });
 }
+
+it.each(["waits", "team"])("keeps refused %s data off the board until that read succeeds", async view => {
+  enableReviews();
+  const row = boardWork(2, { status: "working", assignee: { type: "department", id: department.id } });
+  let failure = 0;
+  boardResponses(() => [row], name => {
+    if (name === view && failure) return Response.json({ error: "unavailable" }, { status: failure });
+    if (name === "waits") return { items: [{ id: askId, item: row.id, kind: "review", to: person }] };
+  });
+  await showBoard(true);
+  const result = () => view === "waits" ? screen.queryByRole("link", { name: "Review" })
+    : screen.queryByText(/^Editor of /, { selector: "bdi" });
+  await waitFor(() => expect(result()).toBeVisible());
+  failure = 403;
+  event("gap", next);
+  const denied = await screen.findByText(/don’t have access to this workspace/);
+  expect(result()).toBeNull();
+  failure = 503;
+  await userEvent.click(within(denied).getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(screen.queryByText(/don’t have access to this workspace/)).toBeNull());
+  expect(result()).toBeNull();
+  failure = 0;
+  const outage = screen.getByText(/Workspaces cannot be reached right now/);
+  await userEvent.click(within(outage).getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(result()).toBeVisible());
+});
 
 it("shows on the board who claimed what, what waits and what needs this person, and moves work live", async () => {
   let rows = [
