@@ -3109,10 +3109,14 @@ scheduled access even if the specialist still has an agent grant.
 
 For every read, check the private thread, the running turn and the saved
 schedule again before returning the result. The run must match the
-schedule's owner, target agent and revision. A chat destination must
-be the owner's private chat. Webhooks, guests, groups, shared agents
-and organization agents cannot use this access. Scheduled reports
-cannot start or change work, send workspace messages or draft answers.
+schedule's owner, target agent and revision. Earlier workspace updates
+in the thread do not block a report. Reject the read if the current
+turn contains workspace input. Chat delivery requires the owner's
+private chat through an active personal bot. Withhold the result if
+the bot or chat route changes during a read. Webhooks, guests,
+groups, shared agents and organization agents cannot use this access.
+Scheduled reports cannot start or change work, send workspace
+messages or draft answers.
 
 Every nonempty private member workspace list points to
 `nyxid__guild_list_agents` with `workspace` and `view=departments`, including

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    models::{nyxbot_channel, trigger, trigger_run, trigger_schedule::DeliverTo},
+    models::{trigger, trigger_run, trigger_schedule::DeliverTo},
     services::trigger_schedule::{continuation, date},
 };
 
@@ -15,11 +15,11 @@ pub(super) async fn binding(
         || chat.org_agent_access.is_some()
         || !private_context(thread, chat, thread.automation_thread)
         || thread.guild_run_id.is_some()
-        || thread.guild_continuation.is_some()
         || thread.channel.is_some()
         || thread.group_request_id.is_some()
         || turn.origin != TurnOrigin::Trigger
         || turn.guild.is_some()
+        || turn.events.iter().any(|event| event.guild_input.is_some())
         || turn.asked_from.is_some()
         || turn.channel_context.is_some()
         || turn.channel_event_id.is_some()
@@ -59,18 +59,15 @@ pub(super) async fn binding(
         .projection(doc! {"_id":1})
         .await?
         .ok_or_else(invalid)?;
-    if let DeliverTo::Chat { chat_id } = &run.deliver_to {
-        db.collection::<Document>(nyxbot_channel::THREADS_COLLECTION_NAME)
-            .find_one(doc! {
-                "_id":chat_id, "user_id":&chat.user_id, "owner_chat":true, "kind":"private"
-            })
-            .projection(doc! {"_id":1})
-            .await?
-            .ok_or_else(invalid)?;
-    }
-    Ok(format!(
+    let mut binding = format!(
         "schedule:{run_id}:{}:{}",
         run.trigger_id,
         generation.timestamp_millis()
-    ))
+    );
+    if let DeliverTo::Chat { chat_id } = &run.deliver_to {
+        let route = access::scheduled_destination(db, &chat.user_id, chat_id).await?;
+        binding.push(':');
+        binding.push_str(&route);
+    }
+    Ok(binding)
 }

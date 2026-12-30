@@ -149,8 +149,9 @@ And a new **delivery**:
 #### Scheduled workspace reports
 
 Schedule NyxBot or the personal specialist that coordinates the workspace.
-Choose a new thread for each report and select your own private chat for
-delivery. For example, run this instruction every Friday afternoon.
+Use NyxBot's home thread or choose a new thread for each report.
+For chat delivery, select your own private chat with an active personal
+bot. For example, run this instruction every Friday afternoon.
 
 > Summarize this week's work in the Design workspace. Start with anything
 > that needs my attention. Explain what the team finished, what's in
