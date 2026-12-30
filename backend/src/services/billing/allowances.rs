@@ -490,6 +490,22 @@ pub async fn applicable_allowances(
     service_slug: Option<&str>,
     metric: BillingMetric,
 ) -> AppResult<Vec<UsageAllowance>> {
+    applicable_for_metrics(db, owner_user_id, service_id, service_slug, &[metric]).await
+}
+
+pub(super) async fn applicable_for_metrics(
+    db: &mongodb::Database,
+    owner_user_id: &str,
+    service_id: Option<&str>,
+    service_slug: Option<&str>,
+    metrics: &[BillingMetric],
+) -> AppResult<Vec<UsageAllowance>> {
+    let metric = match metrics {
+        [] => return Ok(Vec::new()),
+        [single] => bson::to_bson(single),
+        _ => bson::to_bson(&metrics).map(|values| bson::Bson::Document(doc! {"$in": values})),
+    }
+    .map_err(|error| AppError::Internal(format!("failed to encode billing metric: {error}")))?;
     let mut service_match = Vec::new();
     if let Some(service_id) = service_id {
         service_match.push(doc! { "service_id": service_id });
@@ -503,9 +519,7 @@ pub async fn applicable_allowances(
     db.collection::<UsageAllowance>(USAGE_ALLOWANCES)
         .find(doc! {
             "is_active": true,
-            "metric": bson::to_bson(&metric).map_err(|error| {
-                AppError::Internal(format!("failed to encode billing metric: {error}"))
-            })?,
+            "metric": metric,
             "$and": [
                 { "$or": service_match },
                 { "$or": super::targets::allowance_clauses(db, owner_user_id).await? },

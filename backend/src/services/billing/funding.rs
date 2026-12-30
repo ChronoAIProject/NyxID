@@ -175,44 +175,42 @@ fn reserve_and_open_durable_once<'a>(
         let now = Utc::now();
         // Discover candidates before creating any periods or helping a settlement.
         // Reservation still checks live availability in the transaction below.
-        let allowances = async {
-            let mut definitions = Vec::with_capacity(layers.len());
-            for layer in &layers {
-                if layer.layer != BillingLayer::Platform
-                    || (ctx.model_tariff.is_some()
-                        && super::amounts::rate_pico(
-                            layer.credits_per_unit_pico,
-                            layer.credits_per_unit_micros,
-                        ) == 0)
-                {
-                    definitions.push(Vec::new());
-                    continue;
-                }
-                definitions.push(
-                    super::allowances::applicable_allowances(
-                        db,
-                        &ctx.billing_owner_id,
-                        service_id.as_deref(),
-                        ctx.service_slug.as_deref(),
-                        layer.metric,
-                    )
-                    .await?,
-                );
-            }
-            Ok::<_, AppError>(definitions)
+        let eligible = |layer: &LayerReservation| {
+            layer.layer == BillingLayer::Platform
+                && (ctx.model_tariff.is_none()
+                    || super::amounts::rate_pico(
+                        layer.credits_per_unit_pico,
+                        layer.credits_per_unit_micros,
+                    ) != 0)
         };
+        let metrics: Vec<_> = layers
+            .iter()
+            .filter(|layer| eligible(layer))
+            .map(|layer| layer.metric)
+            .collect();
         let (definitions, mut grants) = tokio::try_join!(
-            allowances,
+            super::allowances::applicable_for_metrics(
+                db,
+                &ctx.billing_owner_id,
+                service_id.as_deref(),
+                ctx.service_slug.as_deref(),
+                &metrics,
+            ),
             super::grants::list_active_for_user(db, &ctx.billing_owner_id, now),
         )?;
+        // Keep a slot for every layer, including free and resale layers with
+        // the same metric as an eligible platform component.
         let mut allowance_candidates = Vec::with_capacity(layers.len());
-        for layer in definitions {
-            let mut periods = Vec::with_capacity(layer.len());
-            for definition in layer {
+        for layer in &layers {
+            let mut periods = Vec::new();
+            for definition in definitions
+                .iter()
+                .filter(|row| eligible(layer) && row.metric == layer.metric)
+            {
                 periods.push(
                     super::allowances::ensure_current_period(
                         db,
-                        &definition,
+                        definition,
                         &ctx.billing_owner_id,
                         now,
                     )
