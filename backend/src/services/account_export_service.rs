@@ -2265,12 +2265,16 @@ async fn build_until(
                     scope_truncated: false,
                 }
             } else if let Some(filter) = filter {
+                let sort = match *collection {
+                    "credit_offer_claims" => doc! {"claimed_at": -1, "_id": -1},
+                    _ => doc! {"created_at": -1, "_id": -1},
+                };
                 rows(
                     db,
                     collection,
                     filter.clone(),
                     spec.fields,
-                    doc! {"created_at": -1, "_id": -1},
+                    sort,
                     &mut budget,
                 )
                 .await?

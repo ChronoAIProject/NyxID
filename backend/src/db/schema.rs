@@ -1630,7 +1630,7 @@ pub(super) async fn ensure_billing_indexes(db: &Database) -> mongodb::error::Res
                 .keys(doc! {"offer_id":1,"claimed_at":-1,"_id":-1})
                 .build(),
             IndexModel::builder()
-                .keys(doc! {"user_id":1,"_id":1})
+                .keys(doc! {"user_id":1,"claimed_at":-1,"_id":-1})
                 .build(),
         ])
         .await?;

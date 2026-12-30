@@ -3,6 +3,7 @@ use crate::models::{credit_service_limit::CreditServiceLimitInput, credits::Cred
 use mongodb::options::ReturnDocument;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 
 pub fn timestamp(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -150,7 +151,6 @@ async fn validate(
 ) -> AppResult<()> {
     if !(1..=120).contains(&offer.title.chars().count())
         || offer.starts_at >= offer.ends_at
-        || offer.ends_at <= Utc::now()
         || matches!(offer.expiry, OfferExpiry::At { at } if at < offer.ends_at)
         || offer.max_claims < 1
         || offer.max_claims < offer.count
@@ -197,6 +197,10 @@ pub async fn create(
         return replay(saved, &hash);
     }
     let starts_at = parse_time(&body.starts_at)?;
+    let ends_at = parse_time(&body.ends_at)?;
+    if ends_at <= Utc::now() {
+        return Err(invalid());
+    }
     let mut offer = CreditOffer {
         id,
         version: 1,
@@ -208,7 +212,7 @@ pub async fn create(
         title: body.title.trim().into(),
         amount: amount(&body.amount)?,
         starts_at,
-        ends_at: parse_time(&body.ends_at)?,
+        ends_at,
         expiry: expiry(body.expiry)?,
         audience: body.audience,
         join_at: body
@@ -247,13 +251,8 @@ pub async fn create(
     Ok(offer)
 }
 
-fn ended(offer: &CreditOffer) -> bool {
-    offer.state == OfferState::Ended
-        || (offer.state != OfferState::Draft && offer.ends_at <= Utc::now())
-}
-
 pub fn effective_state(offer: &CreditOffer) -> OfferState {
-    if ended(offer) {
+    if offer.state != OfferState::Draft && offer.ends_at <= Utc::now() {
         OfferState::Ended
     } else {
         offer.state
@@ -271,16 +270,14 @@ pub async fn edit(
         .find_one(doc! {"_id":id})
         .await?
         .ok_or_else(missing)?;
-    if ended(&offer) {
+    if offer.state == OfferState::Ended {
         return Err(AppError::CreditOfferConflict("ended"));
     }
     if offer.version != body.version {
         return Err(AppError::CreditOfferConflict("stale"));
     }
     let mut filter = doc! {"_id":id,"version":body.version};
-    if offer.state != OfferState::Draft {
-        filter.insert("$expr", doc! {"$gt":["$ends_at","$$NOW"]});
-    }
+    let mut deadline = doc! {"$gt": ["$ends_at", "$$NOW"]};
     let changes = body.title.is_some()
         || body.amount.is_some()
         || body.starts_at.is_some()
@@ -300,8 +297,7 @@ pub async fn edit(
         if !matches!(
             (offer.state, state),
             (Draft | Paused, Active) | (Active, Paused) | (Active | Paused, Ended)
-        ) || offer.ends_at <= Utc::now()
-        {
+        ) {
             return Err(AppError::CreditOfferConflict("invalid_state"));
         }
         offer.state = state;
@@ -321,6 +317,12 @@ pub async fn edit(
         }
         if let Some(v) = body.ends_at {
             offer.ends_at = parse_time(&v)?;
+            let future = doc! {"$gt": [bson::DateTime::from_chrono(offer.ends_at), "$$NOW"]};
+            deadline = if offer.state == OfferState::Draft {
+                future
+            } else {
+                doc! {"$and": [deadline, future]}
+            };
         }
         if let Some(v) = body.audience {
             offer.audience = v;
@@ -345,6 +347,7 @@ pub async fn edit(
         let limits = body.service_limits.unwrap_or_else(|| limits(&offer));
         validate(db, &mut offer, all, &refs, limits).await?;
     }
+    filter.insert("$expr", deadline);
     let mut changes = bson::to_document(&offer).map_err(|_| invalid())?;
     for field in [
         "_id",
@@ -370,13 +373,17 @@ pub async fn edit(
                     .await?;
                 let Some(saved) = saved else {
                     let current = rows
+                        .clone_with_type::<Document>()
                         .find_one(doc! {"_id":filter.get("_id").cloned()})
+                        .projection(doc! {"version":1, "state":1, "in_time":filter.get("$expr")})
                         .session(tx)
                         .await?
                         .ok_or_else(missing)?;
-                    let reason = if ended(&current) {
+                    let reason = if current.get_str("state") == Ok("ended")
+                        || current.get_bool("in_time") == Ok(false)
+                    {
                         "ended"
-                    } else if filter.get_i64("version").ok() != Some(current.version) {
+                    } else if filter.get("version") != current.get("version") {
                         "stale"
                     } else if filter.get_i64("count").ok() == Some(0) {
                         "locked"
@@ -467,6 +474,32 @@ pub async fn claims(db: &Database, id: &str, page: &Page) -> AppResult<Vec<Credi
         .sort(doc! {"claimed_at":-1,"_id":-1})
         .limit(n + 1)
         .await?
+        .try_collect()
+        .await?)
+}
+
+#[derive(Deserialize)]
+pub struct Claimant {
+    #[serde(rename = "_id")]
+    id: String,
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+}
+
+pub async fn claimants(
+    db: &Database,
+    claims: &[CreditOfferClaim],
+) -> AppResult<HashMap<String, Claimant>> {
+    if claims.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids: Vec<_> = claims.iter().map(|c| c.user_id.as_str()).collect();
+    Ok(db
+        .collection::<Claimant>(USERS)
+        .find(doc! {"_id": {"$in": ids}})
+        .projection(doc! {"_id": 1, "display_name": 1, "email": 1})
+        .await?
+        .map_ok(|user| (user.id.clone(), user))
         .try_collect()
         .await?)
 }

@@ -3,7 +3,7 @@ use crate::{
     errors::{AppError, AppResult},
     models::{
         credit_grant::CreditGrant,
-        credit_offer::{CreditOffer, CreditOfferClaim, OfferAudience, OfferState},
+        credit_offer::{CreditOffer, OfferAudience, OfferState},
         credits::Credits,
     },
     mw::{
@@ -162,6 +162,11 @@ fn view(
     state: ClaimState,
     grant: Option<CreditGrant>,
 ) -> AppResult<CreditOfferView> {
+    let (scope, limits) = match &grant {
+        Some(g) => (&g.scope, &g.service_limits),
+        None => (&offer.scope, &offer.service_limits),
+    };
+    let restricted = !scope.all_services || !limits.is_empty();
     let receipt = if let Some(g) = grant {
         Some(CreditOfferReceipt {
             id: g.id,
@@ -182,7 +187,7 @@ fn view(
         starts_at: timestamp(offer.starts_at),
         ends_at: timestamp(offer.ends_at),
         expiry: offer.expiry.into(),
-        restricted: !offer.scope.all_services || !offer.service_limits.is_empty(),
+        restricted,
         state,
         receipt,
     })
@@ -250,11 +255,7 @@ pub(crate) async fn get_credit_offer(
     }
     admit_address(&state, &headers, peer).await?;
     let offer = offers::published(&state.db, &id).await?;
-    let user = match user_id {
-        Some(user) => offers::person(&state.db, &user).await?,
-        None => None,
-    };
-    let status = offers::state(&offer, user.as_ref(), Utc::now());
+    let status = offers::viewer_state(&state.db, &offer, user_id.as_deref()).await?;
     Ok(Json(view(offer, status, None)?))
 }
 
@@ -423,18 +424,6 @@ pub struct AdminOfferClaim {
     claimed_at: String,
 }
 
-impl From<CreditOfferClaim> for AdminOfferClaim {
-    fn from(c: CreditOfferClaim) -> Self {
-        Self {
-            id: c.id,
-            user_id: c.user_id,
-            user_name: None,
-            user_email: None,
-            claimed_at: timestamp(c.claimed_at),
-        }
-    }
-}
-
 #[derive(Serialize, ToSchema)]
 pub struct CreditOfferClaims {
     items: Vec<AdminOfferClaim>,
@@ -456,10 +445,21 @@ pub(crate) async fn list_credit_offer_claims(
     let Query(page) = query.map_err(invalid)?;
     let mut rows = admin::claims(&state.db, &id(&raw)?, &page).await?;
     let next = paginate(&mut rows, page.size()?, |c| &c.id);
-    Ok(Json(CreditOfferClaims {
-        items: rows.into_iter().map(Into::into).collect(),
-        next,
-    }))
+    let users = admin::claimants(&state.db, &rows).await?;
+    let items = rows
+        .into_iter()
+        .map(|claim| {
+            let user = users.get(&claim.user_id);
+            AdminOfferClaim {
+                id: claim.id,
+                user_id: claim.user_id,
+                user_name: user.and_then(|u| u.display_name.clone()),
+                user_email: user.and_then(|u| u.email.clone()),
+                claimed_at: timestamp(claim.claimed_at),
+            }
+        })
+        .collect();
+    Ok(Json(CreditOfferClaims { items, next }))
 }
 
 #[cfg(test)]

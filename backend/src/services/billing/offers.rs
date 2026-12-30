@@ -63,7 +63,7 @@ pub enum ClaimState {
     Claimable,
 }
 
-pub fn state(offer: &CreditOffer, user: Option<&User>, now: DateTime<Utc>) -> ClaimState {
+fn state(offer: &CreditOffer, user: Option<&User>, now: DateTime<Utc>) -> ClaimState {
     use ClaimState::*;
     if offer.state == OfferState::Ended || offer.ends_at <= now {
         return Ended;
@@ -92,7 +92,22 @@ pub fn state(offer: &CreditOffer, user: Option<&User>, now: DateTime<Utc>) -> Cl
     Claimable
 }
 
-pub async fn person(db: &Database, id: &str) -> AppResult<Option<User>> {
+pub async fn viewer_state(
+    db: &Database,
+    offer: &CreditOffer,
+    user_id: Option<&str>,
+) -> AppResult<ClaimState> {
+    let user = match user_id {
+        Some(id) => person(db, id).await?,
+        None => None,
+    };
+    Ok(match state(offer, user.as_ref(), Utc::now()) {
+        ClaimState::SignedOut if user_id.is_some() => ClaimState::NotEligible,
+        status => status,
+    })
+}
+
+async fn person(db: &Database, id: &str) -> AppResult<Option<User>> {
     Ok(db
         .collection::<User>(USERS)
         .find_one(doc! {
@@ -145,14 +160,15 @@ pub async fn claimable(db: &Database, user_id: &str) -> AppResult<Vec<CreditOffe
 }
 
 pub async fn published(db: &Database, id: &str) -> AppResult<CreditOffer> {
-    db.collection::<CreditOffer>(OFFERS)
+    transaction_service::durable_database(db)
+        .collection::<CreditOffer>(OFFERS)
         .find_one(doc! {"_id":id,"state":{"$ne":"draft"}})
         .await?
         .ok_or_else(missing)
 }
 
 pub async fn receipt(db: &Database, id: &str, user: &str) -> AppResult<Option<CreditGrant>> {
-    Ok(db
+    Ok(transaction_service::durable_database(db)
         .collection::<CreditGrant>(GRANTS)
         .find_one(doc! {"_id":claim_id(id,user),"recipient_user_id":user,"offer_id":id})
         .await?)
@@ -320,23 +336,26 @@ pub async fn claim(
     Ok((offer, grant))
 }
 
-pub async fn end_due(db: &Database, allocations: bool) -> AppResult<()> {
+pub async fn end_due(db: &Database, allocations: bool) -> AppResult<bool> {
     match require_enabled(db, allocations).await {
         Ok(()) => {}
         Err(
             AppError::NotFound(_)
             | AppError::SecurityReadinessUnavailable
             | AppError::BillingProviderUnavailable(_),
-        ) => return Ok(()),
+        ) => return Ok(false),
         Err(error) => return Err(error),
     }
     db.collection::<Document>(OFFERS)
         .update_many(
-            doc! {"state":{"$in":["active","paused"]},"ends_at":{"$lte":bson::DateTime::now()}},
+            doc! {
+                "state": {"$in": ["active", "paused"]},
+                "$expr": {"$lte": ["$ends_at", "$$NOW"]},
+            },
             doc! {"$set":{"state":"ended"},"$inc":{"version":1_i64}},
         )
         .await?;
-    Ok(())
+    Ok(true)
 }
 
 pub async fn owner_links(state: &crate::AppState, user: &str) -> AppResult<Vec<serde_json::Value>> {

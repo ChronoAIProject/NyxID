@@ -23,7 +23,8 @@ a source collection:
 }
 ```
 
-Rows are newest first. A subsection exports at most 10,000 rows. Its count query
+Rows are newest first. `billing.credit_offer_claims` sorts by `claimed_at`
+and then by claim ID, both descending. A subsection exports at most 10,000 rows. Its count query
 stops at 10,001 matching rows, across every kind of record. `total_count` remains
 a numeric count: when `total_count_exact` is true it is the full matching total;
 when false it is a lower bound (normally 10,001), and more rows may exist.

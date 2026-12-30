@@ -11492,9 +11492,13 @@ accounting cutover.
 
 A public view has `id`, `version`, `title`, `amount`, `starts_at`, `ends_at`,
 `expiry`, `restricted`, `state` and `receipt`. Service selection or a service
-limit makes the grant restricted. The first matching state wins in this order:
+limit makes the grant restricted. A claimed view uses the issued grant's
+restrictions even after an administrator edits the offer. The first matching
+state wins in this order:
 `claimed`, `ended`, `paused`, `not_started`, `all_claimed`, `signed_out`,
-`verify_email`, `not_eligible`, `claimable`. Only a claimant receives a
+`verify_email`, `not_eligible`, `claimable`. A signed-in browser account
+that fails the personal account checks gets `not_eligible` if the offer
+is otherwise available. Only a claimant receives a
 non-null receipt with the grant `id`, `expires_at` and `pending`. Pending
 credits become spendable once issuance reaches the ledger.
 
@@ -11506,7 +11510,9 @@ does not consume these budgets. A refusal returns 429 with `Retry-After`.
 Only platform admins can use the admin routes. Lists take optional `after`
 and `limit` (1 through 100, default 50). They return `items` newest first
 by creation or claim time then ID, both descending. Use the last ID in
-`next` as `after`. A null cursor ends the list.
+`next` as `after`. A null cursor ends the list. Claims show the current
+display name and email when available. Both fields are null if the user
+record no longer exists.
 
 Admin offers include `id`, `version`, `state`, `count`, `created_at` and
 these terms.
@@ -11522,7 +11528,9 @@ these terms.
   `service_refs` is empty exactly when `all_services` is true.
   `service_limits` follows [allocation rules](#credit-allocations).
 
-A draft or paused offer can become active. An active offer can pause.
+A draft or paused offer can become active before its deadline. An activation
+at or after the deadline returns 409 with reason `ended`. An administrator
+can set a new future deadline on an expired draft. An active offer can pause.
 Active and paused offers end permanently by hand or at the end time.
 Edits advance the version. A claim advances only the count and locks
 the amount and expiry. Invalid input returns 400. A missing session returns

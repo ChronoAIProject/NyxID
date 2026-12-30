@@ -462,10 +462,11 @@ impl BillingReconciler {
         if !continue_reconcile() {
             return Ok(stats);
         }
-        report.record(
-            "credit_offers",
-            super::offers::end_due(&self.db, self.config.billing_allocations_enabled).await,
-        );
+        let expiry =
+            super::offers::end_due(&self.db, self.config.billing_allocations_enabled).await;
+        if !matches!(expiry, Ok(false)) {
+            report.record("credit_offers", expiry);
+        }
         if !continue_reconcile() {
             return Ok(stats);
         }
