@@ -194,7 +194,7 @@ it("shows NyxBot's whole-account access when reviewing a wider audience", async 
   current.plan.agents[0]!.access = "workspace";
   const u = mount();
   await u.click(await screen.findByRole("button", { name: /NyxBot.*Coordinate/ }));
-  expect(screen.getByText("NyxBot can use your whole NyxID account. Work from others runs with that access, and you pay for its runs.")).toBeVisible();
+  expect(within(screen.getByRole("dialog")).getByText("NyxBot can use your whole NyxID account. Work from others runs with that access, and you pay for its runs.")).toBeVisible();
   expect(screen.queryByText(/Work from others can use/)).toBeNull();
   expect(writes).toHaveLength(0);
 });
@@ -206,7 +206,7 @@ it("binds the wider assignment choice to the displayed agent and draft", async (
   const u = mount();
   await u.click(await screen.findByRole("button", { name: /Writer.*Write/ }));
   expect(screen.getByRole("combobox", { name: "Who can assign work" })).toHaveValue("workspace");
-  expect(screen.getByText(/Work from others can use/)).toBeVisible();
+  expect(within(screen.getByRole("dialog")).getByText(/Work from others can use/)).toBeVisible();
   await u.click(click("Confirm access"));
   await waitFor(() => expect(writes[0]?.data).toEqual({
     version: 1, digest: "server-1", agent_ref: "writer", access: "workspace",
@@ -222,16 +222,18 @@ it("confirms the displayed access one agent at a time and requires explicit coor
   const dialog = within(screen.getByRole("dialog"));
   expect(dialog.getByText("Workspace description")).toBeVisible();
   expect(dialog.getByText("Workspace members will see this description. The model and skill names stay private.")).toBeVisible();
+  expect(dialog.getByText("docs")).toBeVisible();
+  expect(dialog.getByText("read")).toBeVisible();
   for (const text of ["GET /docs", "Brand voice · 1.1", "File tools", "NyxBot (coordinator)", "Pixel (lead)", "You · Personal credits"])
     expect(dialog.getByText(text, { exact: false })).toBeVisible();
   expect(dialog.getByRole("radio", { name: "Auto" })).toBeChecked();
   await u.click(click("Confirm access"));
-  expect(await screen.findByText("Read account information")).toBeVisible();
+  expect(await dialog.findByText("Read account information")).toBeVisible();
   expect(screen.getByRole("radio", { name: "Ask every time" })).toBeChecked();
   expect(screen.queryByText("Work in this workspace")).toBeNull();
   await u.click(click("Confirm access"));
   await screen.findByRole("dialog", { name: /Pixel/ });
-  expect(screen.getByText("This agent will be able to create work for others in this workspace.")).toBeVisible();
+  expect(dialog.getByText("This agent will be able to create work for others in this workspace.")).toBeVisible();
   await u.click(click("Confirm access"));
   await u.click(await screen.findByRole("button", { name: "Review approval" }));
   expect(click("Approve draft 1")).toBeDisabled();
@@ -351,7 +353,7 @@ it("renders names and jobs as text, hides unknown refusal reasons and blocks con
   const u = mount();
   expect(await screen.findByText("Choose another agent to continue.")).toBeVisible();
   expect(screen.queryByText("<script>unsafe</script>")).toBeNull();
-  expect(screen.getByText("<img src=x>")).toBeVisible();
+  expect(within(screen.getByRole("button", { name: /Writer/ })).getByText("<img src=x>")).toBeVisible();
   expect(document.querySelector("article img[src=x], article script, article b")).toBeNull();
   await u.click(screen.getByRole("button", { name: /Writer/ }));
   expect(screen.queryByText("Confirm access")).toBeNull();
@@ -818,6 +820,8 @@ it("binds organization publication to the policy shown on the individual card", 
   lead.access = "workspace";
   lead.organization = { id: "organization", version: "approved", can_publish: true, restricted_chat: true };
   const u = mount();
+  const preview = within(await screen.findByRole("list", { name: "Access by agent" }));
+  expect(preview.getByText(/Direct chat is restricted/)).toBeVisible();
   await u.click(await screen.findByRole("button", { name: "Review access" }));
   await u.click(click("Confirm access"));
   const dialog = await screen.findByRole("dialog", { name: /Pixel/ });
@@ -1271,6 +1275,7 @@ it("reviews a connected app’s team inline and creates it with one click and no
   expect(screen.queryByRole("link", { name: "Details" })).toBeNull();
   expect(screen.getByText(/The app can see setup progress/)).toBeVisible();
   expect(screen.getAllByText(/Agent key ID/)).toHaveLength(2);
+  expect(screen.getAllByText(/Workspace members will see this description/)).toHaveLength(2);
   expect(screen.getByText("All services")).toBeVisible();
   expect(screen.queryByRole("checkbox", { name: "Start the goal now" })).toBeNull();
   expect(screen.queryByText("Review access")).toBeNull();
@@ -1299,6 +1304,71 @@ it("keeps the existing reviews for mixed teams and refuses an inconsistent one-c
   mount();
   expect(await screen.findByText("Review access")).toBeVisible();
   expect(screen.queryByText("Create workspace")).toBeNull();
+});
+
+it("previews all ten specialists and their exact permissions before any individual confirmation", async () => {
+  const names = ["Director", "Editor", "Publisher", "Designer", "Planner", "Researcher", "Writer", "Reviewer", "Analyst", "Archivist"];
+  const team = structuredClone(plan);
+  team.agents = names.map((name, i) => ({
+    ref: name, name, kind: "new_specialist", job: "Work on " + name, services: [], skill_ids: [], machine_ids: [],
+    ...(i === 1 && { kind: "specialist", id: "editor" }),
+  }));
+  team.coordinator = "Director";
+  team.departments = [{ name: "Launch", lead: "Editor", agents: ["Publisher"] }];
+  team.agents[1]!.services = [{ id: "archive" }];
+  team.agents[2]!.services = [{ id: "launch", endpoint_ids: ["create_tweet"] }];
+  team.agents[2]!.skill_ids = ["voice"];
+  team.agents[2]!.access = "department";
+  current = fixture(1, team);
+  current.create_ready = current.can_choose_access = true;
+  current.daily_starts = 37;
+  current.spend_limits = { goal: "7000000", period: "25000000" };
+  const [director, editor, publisher] = current.agents;
+  director!.sharing = { description: "Coordinate the launch", show_skills: false, show_model: false, tools: "read_and_create" };
+  editor!.sharing = { ...director!.sharing, description: "Lead editing" };
+  editor!.existing = { ...access, model: "Standard", mode: "ask_every_time" };
+  editor!.added.services = [{ id: "archive", name: "Documents", all_operations: true, operations: [
+    { id: "list_files", name: "List files", method: "GET", path: "/files" },
+    { id: "save_file", name: "Save file", method: "PUT", path: "/files/{id}" },
+  ] }];
+  publisher!.sharing = { description: "Publish the announcement", show_skills: false, show_model: false, tools: "off" };
+  publisher!.assigners = ["Director", "Editor"];
+  publisher!.added.services = [{ id: "launch", name: "Posts", all_operations: false, operations: [
+    { id: "create_tweet", name: "Create post", method: "POST", path: "/tweets" },
+  ] }];
+  publisher!.added.skills = [...access.skills, { id: "style", name: "Style", version: "2", disabled: false }];
+  current.agents.reverse();
+  mount();
+  const preview = within(await screen.findByRole("list", { name: "Access by agent" }));
+  const rows = preview.getAllByRole("listitem");
+  expect(rows).toHaveLength(10);
+  rows.forEach((row, i) => expect(within(row).getByRole("heading", { level: 3 })).toHaveTextContent(names[i]!));
+  expect(screen.getByText("People with access · Only you")).toBeVisible();
+  expect(screen.getByText(/Director will coordinate the team and can read all work/)).toBeVisible();
+  expect(screen.getByText("37 starts in 24 hours")).toBeVisible();
+  expect(screen.getByText(/About 7 credits per goal and 25 credits per day/)).toBeVisible();
+  expect(preview.queryByText(/NyxBot can use your account/)).toBeNull();
+  const lead = within(rows[1]!);
+  expect(lead.getAllByText("Documents")).toHaveLength(2);
+  for (const text of ["Lead editing", /will be able to create work for others/, "Current model", "Standard",
+    "Current permission mode", "Ask every time", "docs", "Read", "read", "GET /docs",
+    "archive", "All operations", "List files", "list_files", "GET /files", "Save file", "save_file", "PUT /files/{id}"]) {
+    expect(lead.getByText(text)).toBeVisible();
+  }
+  const posts = within(rows[2]!);
+  for (const text of ["Publish the announcement", /cannot create work for others/, "People with an agent in the same department",
+    /Director \(coordinator\).*Editor \(lead\)/, /Permission mode · Auto/, /Who pays · You · Personal credits/, /Model · Mini/,
+    "Posts", "launch", "Create post", "create_tweet", "POST /tweets", "No other operations on this connection."]) {
+    expect(posts.getByText(text)).toBeVisible();
+  }
+  expect(rows[2]).toHaveTextContent("Brand voice · 1.1 · Selected");
+  expect(rows[2]).toHaveTextContent("Style · 2 · Inherited");
+  expect(posts.queryByText("All operations")).toBeNull();
+  expect(rows[9]).toHaveTextContent("Existing access · None");
+  expect(rows[9]).toHaveTextContent("Requested access · None");
+  expect(click("Review access")).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Create workspace" })).toBeNull();
+  expect(writes).toEqual([]);
 });
 
 it("lets the person reload an unavailable app plan without losing other cards", async () => {

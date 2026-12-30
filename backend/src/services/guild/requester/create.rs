@@ -264,18 +264,44 @@ pub(super) async fn predecessor(
         .map_err(|e| access.error(e))?;
     if item.workspace_id != access.workspace
         || (item.id.as_str() != key && item.key != key)
-        || item.parent_id.as_ref().map(|id| id.as_str()) != Some(run.item.as_str())
-        || item.root_id.as_str() != run.root
-        || item.id.as_str() == run.item
-        || run.originator_hash.as_ref() != Some(&digest(item.originator.as_str()))
-        || item.status != guild_client::contract::lifecycle::Status::Completed
-        || item.result.is_none()
+        || !completed_child(run, &item)
     {
         return Err(AppError::ValidationError(
             "Choose a completed part of this assignment with a result.".into(),
         ));
     }
     Ok((item.id, item.key))
+}
+
+pub(super) fn completed_child(run: &Run, item: &WorkItem) -> bool {
+    item.workspace_id.as_str() == run.workspace_id
+        && item.parent_id.as_ref().map(|id| id.as_str()) == Some(run.item.as_str())
+        && item.root_id.as_str() == run.root
+        && item.id.as_str() != run.item
+        && run.originator_hash.as_ref() == Some(&digest(item.originator.as_str()))
+        && item.status == guild_client::contract::lifecycle::Status::Completed
+        && item.result.is_some()
+}
+
+pub(super) fn text_fields(item: &WorkItem) -> Vec<&str> {
+    let Some(values) = render::result_values(item) else {
+        return vec![];
+    };
+    if !valid_values(&item.expected_values)
+        || team::workspace_credential(&values.to_string()).is_some()
+    {
+        return vec![];
+    }
+    item.expected_values
+        .iter()
+        .filter(|field| {
+            field.kind == ValueType::Text
+                && values[&field.name]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty())
+        })
+        .map(|field| field.name.as_str())
+        .collect()
 }
 
 async fn ancestry(access: &Access, row: &Link, run: &Run) -> AppResult<(u32, String)> {
