@@ -23,6 +23,9 @@ import { WorkReview } from "../workspace-reviews";
 import { myAsk, teamModel, type WaitViewer } from "./model";
 import { WorkspaceStop } from "../workspace-stop";
 import { WorkCost } from "../workspace-work";
+import { Feedback } from "../workspace-activity/common";
+import { taskTimes } from "../workspace-activity/format";
+import { useWorkStats } from "../workspace-activity/use-work-stats";
 import { TeamDiagram } from "./team";
 import { useMapView } from "./view";
 import { WorkDiagram } from "./work";
@@ -66,6 +69,8 @@ export default function WorkspaceMap({ board, refused, workspace, organization, 
   const directory = useWorkspacePages({ ...board, view: "agents" }, schema.agent);
   const members = useWorkspacePages({ ...board, view: "members" }, schema.member);
   const groups = useWorkspaceSnapshot({ ...board, view: "team" }, team, isTeam, { staleTime: 0 });
+  const agentStats = useWorkStats(board, { by: "agent", limit: String(teamLimit) }, isTeam);
+  const departmentStats = useWorkStats(board, { by: "department", limit: String(teamLimit) }, isTeam);
   const guild = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
   const waits = useWorkspaceSnapshot({ ...board, view: "waits" }, waitPage, isTeam);
   const questions = isTeam ? waits.data?.pages.flatMap(p => p.items) ?? [] : [];
@@ -85,10 +90,14 @@ export default function WorkspaceMap({ board, refused, workspace, organization, 
   const teamPages = isTeam ? groups.data?.pages ?? [] : [];
   const count = teamPages.reduce((n, page) => n + page.agents.length, 0);
   const errors = [...queries, identity, ...(showCost ? [detail] : [])].filter(q => q.isError);
+  const reports = isTeam ? [agentStats, departmentStats] : [];
+  const retryable = [...errors, ...reports.filter(q => q.isError)];
   const denied = [
     ...refused,
     useReadRefused(detail, { target: item }) && detail, useReadRefused(plans, { target: item }) && plans,
     useReadRefused(groups) && groups, useReadRefused(waits) && waits,
+    useReadRefused(agentStats, { accessOnly: true }) && agentStats,
+    useReadRefused(departmentStats, { accessOnly: true }) && departmentStats,
     useReadRefused(directory) && directory, useReadRefused(members) && members,
     useReadRefused(departments) && departments,
   ].filter(q => q !== false);
@@ -137,6 +146,8 @@ export default function WorkspaceMap({ board, refused, workspace, organization, 
   const root = pages.flatMap(p => p.items).find(row => row.id === goal);
   if (goal && !goals.has(goal)) goals.set(goal, root ? root.key + " · " + root.title : t("Goal"));
   const search = { workspace: id, map: mode, item: isTeam ? undefined : item, tree: tree || undefined };
+  const reportMessage = reports.find(q => q.message)?.message;
+  const emptyReport = reports.every(q => !q.hasNextPage && q.rows?.every(row => row.completed === 0));
   const toolbar = <>
     <nav aria-label={t("Map view")} className="flex gap-1 rounded-full bg-quiet p-1">
       {(["team", "work"] as const).map(tab =>
@@ -146,6 +157,12 @@ export default function WorkspaceMap({ board, refused, workspace, organization, 
           {tab === "team" ? t("Team") : t("Work")}
         </Link>)}
     </nav>
+    {isTeam && <span className="type-secondary text-muted-foreground" role="status">
+      {t("Last 7 days")} · {emptyReport ? t("No finished tasks in this period.") : t("Finished tasks")}
+      {reportMessage && <> · {reportMessage}</>}
+      {reports.some(q => q.hasNextPage) && <> · <Link className={`${focus} underline`} to={route}
+        search={{ workspace: id, activity: 1 }}>{t("See Activity for the full report.")}</Link></>}
+    </span>}
     {!isTeam && goals.size > 1 && <div className="order-last w-full md:order-none md:w-60">
       <NativeSelect aria-label={t("Goal")} value={goal} onChange={e => void navigate({ to: route, search: { ...search, item: e.target.value } })}>
         {[...goals].map(([key, text]) => <option key={key} value={key}>{text}</option>)}
@@ -174,11 +191,24 @@ export default function WorkspaceMap({ board, refused, workspace, organization, 
     const model = teamModel(visible, directory.rows.slice(0, teamLimit), work.rows, questions, viewer, who, label,
       workspace.nyxid_runtime, needs?.rows, contact ? { id: contact, name: labels.people.get(contact) } : undefined, now);
     const { agents, tasks } = model;
+    const totals = new Map(reports.flatMap(q => q.rows ?? []).map(row => [row.id, row]));
+    function stats(key: string) {
+      const report = agents.has(key) ? agentStats : departmentStats;
+      const row = totals.get(key);
+      if (!report.rows || (!row && report.hasNextPage)) return null;
+      const times = row && taskTimes(row);
+      return <span className="block type-secondary tabular-nums text-text-secondary text-pretty">
+        {t("{{total}} finished", { total: row?.completed ?? 0 })}
+        {times?.timed && <> · {times.timed}</>}
+        {times?.time && <> · <span className="inline-block max-w-full">{times.label} · {times.time}</span></>}
+      </span>;
+    }
     for (const card of model.data.agents) {
       const row = directoryById.get(card.id);
       if (row && !row.enabled && !agents.get(card.id)?.enabled) card.activity = { tone: "paused", text: offMessage(row) };
     }
-    return <TeamDiagram owners={labels.lines} data={{ ...model.data, name: workspace.name }} outline={outline} toolbar={toolbar} actions={actions}
+    return <TeamDiagram owners={labels.lines} stats={emptyReport ? undefined : stats}
+      data={{ ...model.data, name: workspace.name }} outline={outline} toolbar={toolbar} actions={actions}
       incomplete={incomplete || model.incomplete || needs?.partial}
       empty={!groups.hasNextPage && !model.incomplete && <div className="flex flex-wrap items-center justify-center gap-3 px-3 pb-4 type-secondary text-text-tertiary">
         {agents.size ? t("No departments yet.") : workspace.stopped ? t("No agents in this workspace.") : t("No agents yet. Open List to see how to add one.")}
@@ -222,10 +252,8 @@ export default function WorkspaceMap({ board, refused, workspace, organization, 
     </div>
     <WorkspaceStop stopped={workspace.stopped} />
     <header className="flex flex-wrap items-center justify-between gap-3">{header}</header>
-    {!!errors.length && <div role="alert" className="flex items-center gap-2 type-secondary">
-      {problem(errors[0]!.error)}
-      <Button variant="quiet" onClick={() => errors.forEach(retryWorkspaceRead)}>{t("Retry")}</Button>
-    </div>}
+    {retryable[0] && <Feedback problem={problem}
+      query={{ ...retryable[0], refetch: () => retryable.forEach(retryWorkspaceRead) }} />}
     <section className="min-w-0 md:overflow-hidden md:rounded-[18px] md:border md:border-line md:bg-background/75">
       {!ready || (main?.isError && !main.isFetchNextPageError) ? <div className="flex flex-wrap items-center gap-3 p-4">
         {toolbar}{!ready && <span role="status">{t("Loading…")}</span>}

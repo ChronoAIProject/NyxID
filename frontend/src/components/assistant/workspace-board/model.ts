@@ -23,12 +23,22 @@ export function columnOf(item: Item, needsMe: boolean): Column {
   if (needsMe) return "you";
   if (item.local_working) return "working";
   switch (item.status) {
-    case "working": return "working";
+    case "working": return item.waits_for_parts ? "waiting" : "working";
     case "in_review": return "review";
     case "backlog":
     case "queued": return "todo";
     default: return "waiting";
   }
+}
+
+/** The loaded parts that are still open, oldest first, by the work that waits for them. */
+export function openParts(items: Item[]) {
+  const parts = new Map<string, Item[]>();
+  for (const item of items) {
+    if (item.parent_id && !item.closed_at && !closed.has(item.status)) parts.set(item.parent_id, [...parts.get(item.parent_id) ?? [], item]);
+  }
+  for (const rows of parts.values()) rows.sort((a, b) => a.id < b.id ? -1 : 1);
+  return parts;
 }
 
 export function asksByItem(waits: Wait[]) {

@@ -4,8 +4,7 @@ use crate::models::guild_link::{self, Link};
 
 pub(super) fn part(n: usize) -> requester::create::Request {
     requester::create::Request {
-        department: None,
-        predecessor: None,
+        part: None,
         workspace: None,
         reviewer: None,
         max_revisions: None,
@@ -335,23 +334,20 @@ async fn route_part() {
         .unwrap();
     assert!(error && stub.created.lock().unwrap().is_empty());
 
-    // A committed send with a lost receipt keeps the exact department on retry.
     engineering["state"] = json!("active");
     set(&detail, engineering.clone());
     args["title"] = json!("Record the release");
-    // A predecessor must be a completed direct child, even for a
-    // coordinator with visibility into other goals.
     let prior = format!("wrk_{:026}", 8);
     let mut item = work();
     item["id"] = json!(prior);
     item["key"] = json!("T-8");
     item["depth"] = json!(1);
     item["parent_id"] = json!(held.item);
-    item["result"] = json!({"summary":"Use docs/export"});
+    item["status"] = json!("completed");
     args["predecessor"] = json!("t-8");
     set("work-items/T-8", item.clone());
     assert!(Box::pin(execute_tool(&state, &chat, CREATE, &args)).await.1);
-    item["status"] = json!("completed");
+    item["result"] = json!({"summary":"Use docs/export"});
     item["parent_id"] = json!(format!("wrk_{:026}", 7));
     set("work-items/T-8", item.clone());
     assert!(Box::pin(execute_tool(&state, &chat, CREATE, &args)).await.1);
@@ -367,11 +363,26 @@ async fn route_part() {
     .await
     .unwrap();
     assert!(review.summary.unwrap().contains("result of T-8"));
-    args["predecessor"] = json!(prior);
+    let running = super::delegation::sibling(&stub, 9, "working");
+    args.as_object_mut().unwrap().remove("predecessor");
+    args["predecessors"] = json!([prior, "T-9"]);
+    let mut parent = work();
+    parent["department_id"] = json!(dep);
+    *stub.returned.lock().unwrap() = Some(parent);
+    engineering["limits"] = json!({"max_attempts":1});
+    set(&detail, engineering.clone());
+    args["max_attempts"] = json!(2);
+    let (reply, error) = Box::pin(execute_tool(&state, &chat, CREATE, &args)).await;
+    assert!(
+        error && reply.to_string().contains("max_attempts"),
+        "{reply}"
+    );
+    args["max_attempts"] = json!(1);
 
     stub.create_status.store(201, SeqCst);
     let (result, error) = Box::pin(execute_tool(&state, &chat, CREATE, &args)).await;
     assert!(!error && result["pending"] == true, "{result}");
+    super::delegation::sibling(&stub, 9, "failed");
     engineering["state"] = json!("archived");
     set(&detail, engineering);
     let links = db.collection::<Link>(guild_link::COLLECTION_NAME);
@@ -400,7 +411,8 @@ async fn route_part() {
         assert_eq!(writes[0], writes[1]);
         let body = &writes[0].1;
         assert_eq!(body["department_id"], dep);
-        assert_eq!(body["blocked_by"], json!([prior]));
+        assert_eq!(body["blocked_by"], json!([prior, running]));
+        assert_eq!(body["limits"]["max_attempts"], 1);
         assert_eq!(body["assignee"]["id"], agent);
         assert_eq!(body["goal"], goal);
         assert_eq!(body["review"]["type"], "none");

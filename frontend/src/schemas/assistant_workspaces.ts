@@ -122,6 +122,7 @@ const cost = z.object({
 });
 export const serviceWork = {
   local_working: z.boolean().optional(),
+  waits_for_parts: z.boolean().optional(),
   service_wait: z.object({
     item: itemId, agent: id("agt"), service: z.string(), since: z.iso.datetime({ offset: true }),
   }).optional(),
@@ -138,6 +139,7 @@ export const workItem = z.object({
   revision: z.number().int().positive().optional(),
   due_at: z.string().nullish(),
   updated_at: z.string().nullish(),
+  first_agent_started_at: z.string().nullish(),
   closed_at: z.string().nullish(),
   started_from: z.object({ id: itemId, key: z.string() }).optional(),
   cost: z.object({ item: cost, parts: cost.nullish() }).optional(),

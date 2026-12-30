@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { Link, useRouter, useSearch } from "@tanstack/react-router";
+import { Link, useLocation, useRouter, useSearch } from "@tanstack/react-router";
 import { ArrowUpRight, X } from "lucide-react";
 import { Sheet, SheetClose, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { fitAssistantViewport } from "@/hooks/use-assistant-viewport";
@@ -25,12 +25,13 @@ export default function WorkspaceChatPanel({ target, opener }: {
 }) {
   const { t } = useUiTranslation();
   const router = useRouter();
-  const { mock } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
+  const { mock, workspace, item, map } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
+  const entry = useLocation({ select: location => location.state });
   const docked = useMediaQuery("(min-width: 1152px)");
   const phone = useMediaQuery("(max-width: 767px)");
   const [sheet, setSheet] = useState<HTMLDivElement | null>(null);
   const flushDraft = useRef<(() => void) | null>(null);
-  const origin = useRef(router.history.location.state.workspaceChat ?? target);
+  const origin = useRef(entry.workspaceChat ?? target);
   const search = workspaceChatSearch(target);
   const close = useCallback(() => router.history.back(), [router]);
 
@@ -45,8 +46,8 @@ export default function WorkspaceChatPanel({ target, opener }: {
     };
   }, [phone, sheet]);
 
-  // A pasted URL has no workspace entry underneath it. Install it once,
-  // keeping the marked panel entry through reload, adoption and switching.
+  // Direct links and navigation beside the panel need a chat-free entry
+  // for the current view so Back, Close and Escape all stay on that view.
   useLayoutEffect(() => {
     const { history } = router;
     const { href, state } = history.location;
@@ -57,7 +58,7 @@ export default function WorkspaceChatPanel({ target, opener }: {
     history.replace(base.href, state);
     history.flush();
     history.push(href, { ...state, workspaceChat: target });
-  }, [router, target]);
+  }, [router, entry, target]);
 
   const selectThread = useCallback((id: string) => {
     // A slow first send may finish after Back or a switch to another agent.
@@ -101,7 +102,10 @@ export default function WorkspaceChatPanel({ target, opener }: {
       </div>
       <div className="min-h-0 flex-1">
         <ChatContentLayout resizable={false}>
-          <NyxAgentThread search={{ ...search, mock }} panel={{ selectThread, close, flushDraft }} />
+          <NyxAgentThread search={{ ...search, mock }} panel={{
+            selectThread, close, flushDraft,
+            openWorkspace: workspace ? { workspace, item: map === "team" ? undefined : item } : undefined,
+          }} />
         </ChatContentLayout>
       </div>
     </SheetContent>

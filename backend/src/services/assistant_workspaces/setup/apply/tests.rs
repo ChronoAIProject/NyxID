@@ -500,6 +500,7 @@ fn creation(card: &Value, start_goal: bool) -> Request {
         digest: card["digest"].as_str().unwrap().into(),
         confirm_coordinator: true,
         confirm_team: false,
+        confirm_hire_access: false,
         start_goal,
     })
 }

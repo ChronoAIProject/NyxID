@@ -49,18 +49,38 @@ pub(crate) async fn visible_in(db: &mongodb::Database, keys: &[String]) -> bool 
 #[derive(Clone, Copy)]
 pub(super) struct PlanRequirements {
     coordinator: bool,
+    hire_access: bool,
+    department: bool,
     large_team: bool,
 }
 
 impl PlanRequirements {
     pub(super) fn for_plan(plan: &Plan) -> Self {
+        let hire_access = plan.has_hire_access();
         Self {
             coordinator: plan.appoints() || plan.agents.iter().any(|a| a.job.chars().count() > 240),
+            hire_access,
+            department: hire_access
+                && plan
+                    .agents
+                    .iter()
+                    .any(|a| a.access == Some(crate::models::guild_share::Assignment::Department)),
             large_team: plan.departments.len() > 12,
         }
     }
 
     pub(super) async fn check(self, state: &AppState) -> Result<()> {
+        if self.hire_access {
+            security_readiness_service::require_serving(&state.db, plans::HIRE_ACCESS_READY)
+                .await?;
+        }
+        if self.department {
+            security_readiness_service::require_serving(
+                &state.db,
+                crate::services::guild::LIVE_READINESS,
+            )
+            .await?;
+        }
         if self.coordinator {
             security_readiness_service::require_serving(&state.db, plans::COORDINATOR_READY)
                 .await?;

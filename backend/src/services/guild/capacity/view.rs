@@ -98,6 +98,14 @@ pub(crate) async fn annotate(
         rows,
     ))
     .await?;
+    Box::pin(parts(
+        &state.db,
+        &config.runtime_id,
+        workspace,
+        surface,
+        rows,
+    ))
+    .await?;
     let review_enabled = if let Some(viewer) = viewer
         && matches!(surface, Surface::Item | Surface::Items)
         && rows.iter().any(|row| permission_wait(row, None))
@@ -502,6 +510,51 @@ async fn approvals(
             {
                 row["approval_owner"] = json!(name);
             }
+        }
+    }
+    Ok(())
+}
+
+// A hosted agent keeps its run open while others do the parts it handed out,
+// so Guild still reports the work as `working`. Mark that no turn is running.
+// One read covers the page, and only when it has such work.
+async fn parts(
+    db: &Database,
+    runtime: &str,
+    workspace: &str,
+    surface: Surface,
+    rows: &mut [Value],
+) -> AppResult<()> {
+    if !matches!(surface, Surface::Item | Surface::Items) {
+        return Ok(());
+    }
+    let ids: Vec<_> = rows
+        .iter()
+        .filter(|row| row["status"] == "working" && row["local_working"] != true)
+        .filter_map(|row| surface.id(row))
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut cursor = db
+        .collection::<Document>(guild_run::COLLECTION_NAME)
+        .find(doc! {
+            "workspace_id":workspace,"item":{"$in":ids},"active":true,"runtime_id":runtime,
+            "phase":"settled","has_children":true,"reason":null,"stop_check":null,
+            "revoked":{"$ne":true}
+        })
+        .projection(doc! {"_id":0,"item":1,"remote_id":1})
+        .await?;
+    while let Some(run) = cursor.try_next().await? {
+        let (Ok(item), Ok(agent)) = (run.get_str("item"), run.get_str("remote_id")) else {
+            continue;
+        };
+        if let Some(row) = rows.iter_mut().find(|row| surface.id(row) == Some(item))
+            && ![&row["holder"], &row["assignee"]]
+                .into_iter()
+                .any(|a| a["type"] == "member" || (a["type"] == "agent" && a["id"] != agent))
+        {
+            row["waits_for_parts"] = json!(true);
         }
     }
     Ok(())

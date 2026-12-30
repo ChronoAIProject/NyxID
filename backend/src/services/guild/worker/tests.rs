@@ -1,4 +1,5 @@
 use super::*;
+mod delegation;
 mod discussion;
 pub(in crate::services::guild) mod execution;
 mod modes;
@@ -721,6 +722,16 @@ impl Remote {
             body["revision"] = json!(original);
             self.ask_writes.lock().unwrap().push(body.clone());
             let status = self.ask_status.swap(0, SeqCst);
+            if status == 400 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(
+                        json!({"type":"about:blank","title":"Invalid request","status":400,
+                        "code":"invalid_request","detail":"Unknown field","request_id":"test"}),
+                    ),
+                )
+                    .into_response();
+            }
             if status == 409 {
                 return self.stopped_response();
             }
@@ -1855,8 +1866,7 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             let operation = Uuid::new_v4();
             stub.disconnected_target.store(true, SeqCst);
             let request = || requester::create::Request {
-                department: None,
-                predecessor: None,
+                part: None,
                 reviewer: Some(id("agt").try_into().unwrap()),
                 max_revisions: Some(4),
                 expected_values: vec![],
@@ -2351,8 +2361,7 @@ async fn ask_every_time_overrides_child_consent_before_dispatch() {
                 .await
                 .unwrap();
             let child = requester::create::Request {
-                department: None,
-                predecessor: None,
+                part: None,
                 reviewer: None,
                 max_revisions: None,
                 expected_values: vec![],

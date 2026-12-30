@@ -18,6 +18,7 @@ import { WorkspaceAgentChat } from "../workspace-chat";
 import { WorkspaceMessages } from "../workspace-messages";
 import { LimitHold } from "./room";
 import { Costs } from "./costs";
+import { FinishedTasks } from "./finished-tasks";
 
 function categories() {
   return new Map([
@@ -102,6 +103,8 @@ export default function WorkspaceActivity(ctx: Context) {
   const time = new Intl.DateTimeFormat(getFormattingLocale(), { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
   return <>
     <Costs {...ctx} />
+    <FinishedTasks board={board} owners={lines} problem={problem}
+      fallbackName={(by, id) => by === "agent" ? directory.get(id)?.name || t("Agent") : groups.get(id) || t("Department")} />
     <section aria-labelledby="workspace-events" className="space-y-3 pb-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="scroll-mt-16 type-section-heading" tabIndex={-1} id="workspace-events">{t("Events")}</h2>

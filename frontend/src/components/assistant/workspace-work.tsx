@@ -2,9 +2,8 @@ import { Button } from "@/components/ui/button";
 import { useAppForm } from "@/components/ui/form";
 import { Input } from "@/components/ui/input";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
-import { getFormattingLocale } from "@/lib/formatting-locale";
 import type { Item, Run } from "@/schemas/assistant_workspaces";
-import { creditHelp, creditNote, spend } from "./workspace-activity/format";
+import { creditHelp, creditNote, duration, spend } from "./workspace-activity/format";
 
 export function WorkSearch({ value, search, comments }: { value: string; search: (q: string) => void; comments?: boolean }) {
   const { t } = useUiTranslation();
@@ -23,19 +22,6 @@ export function WorkSearch({ value, search, comments }: { value: string; search:
   </form>;
 }
 
-function duration(totalSeconds: number) {
-  const format = (value: number, unit: string) =>
-    value.toLocaleString(getFormattingLocale(), { style: "unit", unit, unitDisplay: "narrow" });
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor(totalSeconds / 60) % 60;
-  const seconds = totalSeconds % 60;
-  return [
-    hours && format(hours, "hour"),
-    minutes && format(minutes, "minute"),
-    (seconds || totalSeconds === 0) && format(seconds, "second"),
-  ].filter(Boolean).join(" ");
-}
-
 function workingSeconds(runs: Run[], firstAgent: number, closed: number) {
   let totalMs = 0;
   let previousEnd = -Infinity;
@@ -49,14 +35,20 @@ function workingSeconds(runs: Run[], firstAgent: number, closed: number) {
   return Math.floor(totalMs / 1000);
 }
 
-export function WorkTime({ closedAt, runs, complete }: { closedAt: string; runs: Run[]; complete: boolean }) {
+export function WorkTime({ item, runs, complete }: { item: Item; runs?: Run[]; complete?: boolean }) {
   const { t } = useUiTranslation();
-  const firstAgent = runs.findIndex(run => run.holder.type === "agent");
-  const started = Date.parse(runs[firstAgent]?.started_at ?? "");
-  const closed = Date.parse(closedAt);
+  if (!item.closed_at) return null;
+  const firstAgent = runs?.findIndex(run => run.holder.type === "agent") ?? -1;
+  const firstStart = runs?.[firstAgent]?.started_at;
+  const started = Date.parse(item.first_agent_started_at ?? firstStart ?? "");
+  const closed = Date.parse(item.closed_at);
   const elapsed = Math.floor((closed - started) / 1000);
   if (!Number.isFinite(elapsed) || elapsed < 0) return null;
-  const working = complete ? workingSeconds(runs, firstAgent, closed) : undefined;
+  if (!runs) return <p className="type-secondary tabular-nums text-text-secondary">
+    <span>{t("Time taken")}</span> · {duration(elapsed)}
+  </p>;
+  const working = complete && firstStart && Date.parse(firstStart) === started
+    ? workingSeconds(runs, firstAgent, closed) : undefined;
   function row(label: string, seconds: number) {
     return <div>
       <dt className="text-text-secondary">{label}</dt>
