@@ -811,6 +811,28 @@ it.each([
   expect(new Set(keys).size).toBe(1);
 });
 
+it.each(["first save", "different edit"])("reviews matching text after a 429 on a %s", async attempt => {
+  const dialog = await openEdit();
+  const goal = dialog.getByLabelText("Goal");
+  const save = dialog.getByRole("button", { name: "Save" });
+  await userEvent.type(goal, " again");
+  if (attempt === "different edit") {
+    response = 0;
+    await userEvent.click(save);
+    await dialog.findByRole("alert");
+    await userEvent.type(goal, "!");
+  }
+  response = 429;
+  refusal = "busy";
+  await userEvent.click(save);
+  await dialog.findByText(/Too many requests/);
+  if (attempt === "different edit") await userEvent.type(goal, "{backspace}");
+  planning = { ...planning, revision: 8, goal: "Draft again" };
+  event("changed", next);
+  expect(await dialog.findByText("Latest version")).toBeVisible();
+  expect(dialog.getByLabelText("Goal")).toHaveValue("Draft again");
+});
+
 it("returns to review when another planner saved the same text and the retry gets a 412", async () => {
   response = 0;
   const dialog = await openEdit();

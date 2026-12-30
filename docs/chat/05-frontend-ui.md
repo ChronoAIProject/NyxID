@@ -1046,8 +1046,9 @@ stays open; **Back** drops it. If a later read of the item, the workspace
 or the work list fails, show the problem with **Retry** and keep the page
 and the draft. A refusal closes both. The page keeps cached content hidden
 until the refused read succeeds, even if a retry fails for another reason.
-The same rule applies to each Board status, search results and the selected
-item on the Work map. A successful work list alone cannot restore them.
+The same rule applies to each Board status, the Board’s open requests
+(`waits`) and claimants (`team`), search results and the selected item on
+the Work map. A successful work list alone cannot restore them.
 If the work ends meanwhile, the dialog says so and disables **Save**.
 
 **Start again with the new text** is selected by default during an active
@@ -1069,8 +1070,10 @@ card disappears on confirmation, a notification carries the warning.
 Only a successful reply to the edit confirms the save. If the reply is
 lost and a newer revision matches the submitted title, goal and criteria,
 the dialog says that the save and delivery are unconfirmed. Another
-planner can save the same text. When the save succeeds but delivery fails,
-the dialog confirms only the save.
+planner can save the same text. If the person clicks **Save** again before
+the live update, a 409 `idempotency_in_flight` or a 429 leaves that same
+edit unconfirmed. When the save succeeds but delivery fails, the dialog
+confirms only the save.
 
 In both cases the retry uses the original request and key. Its description
 and button reflect the original choice to **Tell the agent again** or

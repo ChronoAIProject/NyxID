@@ -5,7 +5,6 @@ import { NativeSelect } from "@/components/ui/native-select";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { useReadRefused, useWorkspacePages, useWorkspaceSnapshot, type Board, type WorkspacePages } from "@/hooks/use-assistant-workspaces";
 import { translateUi as t } from "@/i18n/use-ui-translation";
-import { ApiError } from "@/lib/api-error";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { formatRelativeTime } from "@/lib/utils";
 import { workItem, type Actor, type Agent, type Department, type Item } from "@/schemas/assistant_workspaces";
@@ -81,12 +80,14 @@ export default function WorkspaceBoard({ board, work, agents, departments, viewe
   const finished = [useWork(board, "completed"), useWork(board, "failed"), useWork(board, "canceled"), useWork(board, "rejected")];
   const waits = useWorkspaceSnapshot({ ...board, view: "waits" }, waitPage);
   const groups = useWorkspaceSnapshot({ ...board, view: "team" }, team, true, { staleTime: 0 });
+  const waitsRefused = useReadRefused(waits);
+  const teamRefused = useReadRefused(groups);
   const open = [backlog, queued, working, paused, review];
   const limits = new Map<unknown, number>([...open.map(q => [q, openPages] as const), [waits, askPages], [groups, teamPages]]);
   const queries = [...open, ...finished, waits, groups];
   const errors = queries.filter(q => q.isError);
   const denied = [...open, ...finished].find(q => q.refused) ??
-    errors.find(q => q.error instanceof ApiError && [401, 403].includes(q.error.status));
+    (waitsRefused ? waits : teamRefused ? groups : undefined);
   const continued = [...open, waits, groups].filter(q => q.hasNextPage && !q.isError &&
     (q.data?.pages.length ?? 0) < limits.get(q)!);
   // Each cursor needs the page before it. Limit concurrent continuations to three.

@@ -28,6 +28,7 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
   const { t } = useUiTranslation();
   const [open, setOpen] = useState(false);
   const [start, setStart] = useState<Item>();
+  const [unconfirmed, setUnconfirmed] = useState<Edit>();
   const [recovery, setRecovery] = useState<"review" | { action: Edit; outcome: "unknown" | "not_told" | "cannot_hear" }>();
   const warningId = useId();
   const opened = start && !recovery && sameText(item, start) ? item : start;
@@ -41,17 +42,15 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
   const listChanged = list.length !== opened?.acceptance_criteria.length || list.some((v, i) => v !== opened.acceptance_criteria[i]);
   const valid = !!draft.title.trim() && [...draft.title].length <= 200 && !!draft.goal.trim() && [...draft.goal].length <= 20000 &&
     list.every(text => text.trim() && [...text].length <= 1000);
-  const attempt = submit.isError && submit.variables?.kind === "edit_work" ? submit.variables : undefined;
-  const status = submit.error instanceof ApiError ? submit.error.status : 0;
   const matchesDraft = sameText(item, { title: draft.title, goal: draft.goal, acceptance_criteria: list });
   const retry = recovery === "review" ? undefined : recovery;
   if (retry && item.revision !== retry.action.revision && !matchesDraft) {
     setRecovery("review");
-  } else if (!recovery && attempt && opened && (!status || status === 408 || status >= 500) &&
-      item.revision && item.revision > attempt.revision && matchesDraft && sameText(item, { ...opened, ...attempt })) {
-    setRecovery({ action: attempt, outcome: "unknown" });
+  } else if (!recovery && submit.isError && unconfirmed && opened && item.revision &&
+      item.revision > unconfirmed.revision && matchesDraft && sameText(item, { ...opened, ...unconfirmed })) {
+    setRecovery({ action: unconfirmed, outcome: "unknown" });
   }
-  const failed = attempt && attempt.revision === opened?.revision;
+  const failed = submit.isError && submit.variables?.kind === "edit_work" && submit.variables.revision === opened?.revision;
   const stale = !submit.isPending && (item.revision !== opened?.revision || recovery === "review");
   const restart = retry ? retry.action.restart : opened?.edit_work === "active" && draft.restart;
   const cannotHear = retry?.outcome === "cannot_hear";
@@ -64,7 +63,13 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
   function send(action: Edit) {
     submit.mutate(action, {
       onError: error => {
-        if (error instanceof ApiError && error.status === 412) setRecovery("review");
+        if (!(error instanceof ApiError) || !error.status || error.status === 408 || error.status >= 500) {
+          setUnconfirmed(action);
+        } else {
+          if (error.status === 412) setRecovery("review");
+          const temporary = error.status === 429 || (error.status === 409 && error.errorResponse.error === "idempotency_in_flight");
+          if (!temporary || JSON.stringify(action) !== JSON.stringify(unconfirmed)) setUnconfirmed(undefined);
+        }
       },
       onSuccess: outcome => {
         if (outcome === "cannot_hear") setRecovery({ action: { ...action, restart: true }, outcome });
@@ -84,6 +89,7 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
     form.reset({ title: titleChanged ? draft.title : latest.title, goal: goalChanged ? draft.goal : latest.goal,
       criteria: listChanged ? draft.criteria : latest.criteria, restart: item.edit_work === "active" && draft.restart });
     submit.reset();
+    setUnconfirmed(undefined);
     setRecovery(undefined);
     setStart(item);
   }
@@ -94,6 +100,7 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
     if (next && (!start || !(titleChanged || goalChanged || listChanged))) {
       submit.reset();
       form.reset(fields(item));
+      setUnconfirmed(undefined);
       setRecovery(undefined);
       setStart(item);
     }
