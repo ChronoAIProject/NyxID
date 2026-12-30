@@ -3,12 +3,13 @@ import { FieldHelp, Label } from "@/components/ui/label";
 import { useId, type ReactNode } from "react";
 import { Brain, Coins, FileText, Monitor, Pencil, ShieldCheck, Users, Zap, type LucideIcon } from "lucide-react";
 import { useAppForm } from "@/components/ui/form";
+import { NativeSelect } from "@/components/ui/native-select";
 import { SheetTitle } from "@/components/ui/sheet";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { ACCESS_MODE_DESCRIPTION, ACCESS_MODE_LABEL } from "@/lib/assistant/nyxbot-labels";
 import { nyxAgentAccessModeSchema, type NyxAgentAccessMode } from "@/schemas/assistant-nyxagent";
 import type { Change } from "@/hooks/use-workspace-setup";
-import type { Proposal, ResolvedAgent } from "@/schemas/workspace-setup";
+import { tools, type PlanAgent, type Proposal, type ResolvedAgent } from "@/schemas/workspace-setup";
 import { AssistantButton as Button } from "../ui/button";
 import { Avatar } from "../workspace-map/team";
 import { kindName, payerName } from "./labels";
@@ -120,6 +121,29 @@ function assignerNames(card: Proposal, agent: ResolvedAgent) {
   });
 }
 
+type HireToolChoice = NonNullable<PlanAgent["tools"]>;
+
+export function HireTools({ value, choose }: { value: HireToolChoice; choose?: (value: HireToolChoice) => void }) {
+  const labels = { off: t("Receive work only"), read: t("Read work and agents"), read_and_create: t("Read and create work") };
+  const help = {
+    off: t("This specialist can receive assignments but cannot look up or create work."),
+    read: t("This specialist can look up agents and read work, but cannot create work."),
+    read_and_create: t("This specialist can look up agents, read work and create work for others."),
+  };
+  return <div className="min-w-0 space-y-1">
+    {choose ? <Label className="block space-y-1 text-foreground">
+      <span>{t("Workspace tools")}</span>
+      <NativeSelect value={value} onChange={event => choose(tools.parse(event.target.value))}>
+        {tools.options.map(option => <option key={option} value={option}>{labels[option]}</option>)}
+      </NativeSelect>
+    </Label> : <>
+      <p className="text-foreground">{t("Workspace tools")}</p>
+      <p className="type-body">{labels[value]}</p>
+    </>}
+    <p className="type-secondary text-text-secondary">{help[value]}</p>
+  </div>;
+}
+
 export function TeamAccess({ card, owner }: { card: Proposal; owner: string }) {
   const agents = new Map(card.agents.map(agent => [agent.ref, agent]));
   return <ol aria-label={t("Access by agent")} className="divide-y divide-line border-y border-line [overflow-wrap:anywhere]">
@@ -146,7 +170,8 @@ export function TeamAccess({ card, owner }: { card: Proposal; owner: string }) {
         {kind === "cma" ? agent.cma_preset && <CmaTerms preset={agent.cma_preset} /> : <>
           <WorkspaceAssignment organization={!!agent.organization} nyxbot={kind === "nyxbot"} value={agent.access ?? "owner"} />
           {assigners.length > 0 && <p>{t("Agents who can assign work")} · {assigners.join(" · ")}</p>}
-          {!agent.appointment && (kind === "new_specialist" || kind === "specialist") && <p className="type-body text-foreground">
+          {agent.department ? <HireTools value={agent.sharing?.tools ?? "off"} />
+            : !agent.appointment && (kind === "new_specialist" || kind === "specialist") && <p className="type-body text-foreground">
             {agent.sharing?.tools === "read_and_create" ? t("This agent will be able to create work for others in this workspace.")
               : t("This agent cannot create work for others in this workspace.")}
           </p>}

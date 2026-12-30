@@ -1213,6 +1213,7 @@ async fn hire_applies_only_reviewed_assignment_and_tools_for_each_specialist() {
     let mut plan = card["plan"].clone();
     plan["agents"][1]["access"] = json!("department");
     plan["agents"][1]["tools"] = json!("read_and_create");
+    assert!(records.lock().unwrap().agents.is_empty());
     let revised = signed(&f, person, id, edit(&card, plan)).await.unwrap();
     assert_ne!(card["digest"], revised["digest"]);
     assert_eq!(revised["agents"][1]["access"], "department");
@@ -1276,13 +1277,16 @@ async fn hire_tools_require_a_current_page_and_support_before_sharing() {
         .as_object_mut()
         .unwrap()
         .remove("tools");
-    assert!(signed(&f, person, id, edit(&card, stripped)).await.is_err());
+    assert_eq!(
+        signed(&f, person, id, edit(&card, stripped)).await,
+        Err(Error::Conflict)
+    );
     let db = &f.state.db;
     let replica = security_readiness_service::overlapping_test_replica(db).await;
     security_readiness_service::remove_test_replica_capability(
         db,
         &replica,
-        "assistant:workspace-plan-hire-access-v1",
+        plans::HIRE_ACCESS_READY,
     )
     .await;
     assert_eq!(
@@ -1297,6 +1301,50 @@ async fn hire_tools_require_a_current_page_and_support_before_sharing() {
     assert_eq!(
         plans::get(&f.state, &auth, id).await.unwrap()["status"],
         "waiting"
+    );
+    assert!(records.lock().unwrap().agents.is_empty());
+}
+
+#[tokio::test]
+async fn hire_waits_without_sharing_if_support_disappears_after_confirmation() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    studio(&f, &records);
+    let db = &f.state.db;
+    guild::ensure_indexes(db).await.unwrap();
+    let auth = app(&f).await;
+    let mut request = hire();
+    request["plan"]["agents"][0]["tools"] = json!("read_and_create");
+    let pending = send(&f, &auth, "hire", &request).await.unwrap();
+    let id = pending["id"].as_str().unwrap();
+    let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    let (head, plan, payload, slot) =
+        Box::pin(coordinator::advance_to(&f, person, &card, "consent")).await;
+    let replica = security_readiness_service::overlapping_test_replica(db).await;
+    security_readiness_service::remove_test_replica_capability(
+        db,
+        &replica,
+        plans::HIRE_ACCESS_READY,
+    )
+    .await;
+    let work = Work {
+        state: &f.state,
+        person,
+        head: &head,
+        payload: &payload,
+        plan: &plan,
+        run: head.creation.as_ref().unwrap(),
+    };
+    Box::pin(execute(&work, slot)).await.unwrap();
+    let current = store::current(db, &f.owner, id).await.unwrap();
+    let step = &current.creation.as_ref().unwrap().steps[slot];
+    assert!(step.result.is_none() && step.retry.is_some());
+    assert!(
+        db.collection::<Document>(crate::models::guild_share::COLLECTION_NAME)
+            .find_one(doc! {"workspace_id":WS})
+            .await
+            .unwrap()
+            .is_none()
     );
     assert!(records.lock().unwrap().agents.is_empty());
 }

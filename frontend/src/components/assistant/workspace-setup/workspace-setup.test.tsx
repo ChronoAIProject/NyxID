@@ -1509,7 +1509,7 @@ it("reports the appointment without implying the team can assign work to an owne
   ] };
   mount();
   expect(await screen.findByText("Coordinator appointed")).toBeVisible();
-  expect(screen.queryByText("The team can assign work now.")).toBeNull();
+  expect(screen.queryByText("You can assign work now.")).toBeNull();
 });
 
 it("makes the replacement explicit when the current coordinator cannot be named", async () => {
