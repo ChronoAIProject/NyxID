@@ -93,8 +93,8 @@ response id (from `response.created` once the stream started), continuation
 count, turn id, and timestamp. The original upstream response, prompts,
 credentials, and tool arguments are never stored. When the model itself reports
 an error in its answer, the server log gets one warning with the turn id, the
-event and the provider's short code; a value that is not a plain code of at most
-64 characters is logged as `unrecognized`. Stages name where the turn failed: `prepare` (before any egress), `connect` (proxy or billing refusal),
+event and the provider's error code. Only codes from a fixed list are logged;
+any other value appears as `unrecognized`. Stages name where the turn failed: `prepare` (before any egress), `connect` (proxy or billing refusal),
 `first_byte` (no headers or no body bytes within the bounded startup wait), `upstream_response`
 (non-2xx or non-SSE), `stream` (malformed stream or `response.failed`),
 `idle` (no transport bytes for 120 s), `no_progress` (keepalives only, no data

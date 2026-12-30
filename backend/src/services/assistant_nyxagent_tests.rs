@@ -8361,9 +8361,8 @@ fn model_stream_protocols_require_terminals_but_never_usage() {
 }
 
 #[test]
-fn reported_model_failures_keep_a_plain_code_and_never_a_message() {
+fn reported_model_failures_keep_a_known_code_and_never_other_text() {
     use crate::services::assistant_model_observer::{Protocol, StreamObserver};
-    let long = "a".repeat(65);
     for (data, expected) in [
         (
             r#"{"type":"response.failed","response":{"error":{"code":"server_error","message":"PRIVATE"}}}"#.to_owned(),
@@ -8385,9 +8384,23 @@ fn reported_model_failures_keep_a_plain_code_and_never_a_message() {
             r#"{"type":"response.failed","response":{"error":{"code":"PRIVATE text, quoted"}}}"#.to_owned(),
             ("response.failed", "unrecognized"),
         ),
+        // Short enough to look like a code, but no provider documents it.
         (
-            format!(r#"{{"type":"error","code":"{long}"}}"#),
+            r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"Confidential."}}}"#.to_owned(),
+            ("response.incomplete", "unrecognized"),
+        ),
+        (
+            r#"{"type":"error","code":"SERVER_ERROR"}"#.to_owned(),
             ("error", "unrecognized"),
+        ),
+        (
+            r#"{"type":"error","code":4242}"#.to_owned(),
+            ("error", "unrecognized"),
+        ),
+        // A known type still counts beside an unknown code.
+        (
+            r#"{"type":"error","error":{"code":"acme-secret-17","type":"api_error"}}"#.to_owned(),
+            ("error", "api_error"),
         ),
         (
             r#"{"type":"response.failed","response":{"error":{"message":"PRIVATE"}}}"#.to_owned(),

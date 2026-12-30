@@ -971,34 +971,91 @@ pub fn protocol(path: &str) -> Protocol {
     }
 }
 
-/// Keeps the kind of event and the short code only. Messages can quote the
-/// request, so anything that is not a plain code becomes `unrecognized`.
-fn reported_failure(kind: &str, value: &serde_json::Value) -> (&'static str, String) {
+/// Codes and reasons that the supported model protocols document. Everything
+/// else could quote the request, so the log never repeats it.
+const REPORTED_CODES: &[&str] = &[
+    // OpenAI Responses and Chat Completions
+    "server_error",
+    "rate_limit_exceeded",
+    "insufficient_quota",
+    "invalid_prompt",
+    "context_length_exceeded",
+    "content_filter",
+    "content_policy_violation",
+    "max_output_tokens",
+    "model_not_found",
+    "server_is_overloaded",
+    "slow_down",
+    "vector_store_timeout",
+    "invalid_image",
+    "invalid_image_format",
+    "invalid_image_url",
+    "invalid_image_mode",
+    "invalid_base64_image",
+    "image_too_large",
+    "image_too_small",
+    "image_file_too_large",
+    "image_file_not_found",
+    "image_parse_error",
+    "image_content_policy_violation",
+    "unsupported_image_media_type",
+    "empty_image_file",
+    "failed_to_download_image",
+    // Error types of OpenAI and Anthropic
+    "invalid_request_error",
+    "authentication_error",
+    "permission_error",
+    "not_found_error",
+    "request_too_large",
+    "rate_limit_error",
+    "billing_error",
+    "timeout_error",
+    "api_error",
+    "overloaded_error",
+    // Gateways in front of a model
+    "internal_error",
+    "internal_server_error",
+    "service_unavailable",
+    "service_unavailable_error",
+    "bad_gateway",
+    "gateway_timeout",
+    "upstream_error",
+    "stream_error",
+    "timeout",
+];
+
+/// The kind of event and a known code, both constants. A code outside the list
+/// is `unrecognized`, an absent one `missing`.
+fn reported_failure(kind: &str, value: &serde_json::Value) -> (&'static str, &'static str) {
     let event = match kind {
         "response.failed" => "response.failed",
         "response.incomplete" => "response.incomplete",
         "error" => "error",
         _ => "other",
     };
-    let code = [
+    let mut code = "missing";
+    for path in [
         "/response/error/code",
         "/error/code",
         "/code",
         "/response/incomplete_details/reason",
         "/response/error/type",
         "/error/type",
-    ]
-    .into_iter()
-    .find_map(|path| value.pointer(path).and_then(serde_json::Value::as_str))
-    .map_or("missing", |code| {
-        let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
-        if !code.is_empty() && code.len() <= 64 && code.bytes().all(plain) {
-            code
-        } else {
-            "unrecognized"
+    ] {
+        match value.pointer(path) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(found) => {
+                let known = found
+                    .as_str()
+                    .and_then(|found| REPORTED_CODES.iter().find(|known| **known == found));
+                if let Some(known) = known {
+                    return (event, known);
+                }
+                code = "unrecognized";
+            }
         }
-    });
-    (event, code.to_owned())
+    }
+    (event, code)
 }
 
 pub struct StreamObserver {
@@ -1008,7 +1065,7 @@ pub struct StreamObserver {
     protocol: Protocol,
     terminal: bool,
     failed: bool,
-    failure: Option<(&'static str, String)>,
+    failure: Option<(&'static str, &'static str)>,
     decoder: super::sse_parser::BoundedEventDecoder,
     invalid_framing: bool,
 }
@@ -1137,10 +1194,8 @@ impl StreamObserver {
         self.failed && !self.invalid_framing
     }
     /// The first failure the model reported: its event and cleaned code.
-    pub(crate) fn failure(&self) -> Option<(&'static str, &str)> {
+    pub(crate) fn failure(&self) -> Option<(&'static str, &'static str)> {
         self.failure
-            .as_ref()
-            .map(|(event, code)| (*event, code.as_str()))
     }
     pub fn invalidate(&mut self) {
         self.invalid_framing = true;
