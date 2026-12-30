@@ -53,7 +53,7 @@
       "get": {
         "operationId": "search_recent_tweets",
         "summary": "Search recent posts",
-        "description": "To cover one interval, set start_time and end_time and follow meta.next_token until it is absent. While a next_token remains, the interval is not covered completely. result_count 0 without one means that nothing matched.",
+        "description": "To cover one interval, set start_time and end_time and follow meta.next_token until it is absent. An error on any page or a remaining next_token means that the interval is not covered completely. Only when every page came without an error and result_count is 0 say that X's recent search found no matching post. It covers the last 7 days and may leave out posts.",
         "x-aevatar-tool": {
           "name": "search_recent_tweets",
           "description": "Search X posts from the last 7 days.",
@@ -103,20 +103,18 @@
             "in": "query",
             "required": false,
             "schema": {
-              "type": "string",
-              "format": "date-time"
+              "type": "string"
             },
-            "description": "Oldest post time, within the last 7 days, for example 2026-12-30T08:00:00Z."
+            "description": "Oldest post time, within the last 7 days, for example 2026-12-30T08:00:00Z. RFC 3339, UTC."
           },
           {
             "name": "end_time",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "string",
-              "format": "date-time"
+              "type": "string"
             },
-            "description": "Newest post time, at least 10 seconds ago."
+            "description": "Newest post time, at least 10 seconds ago, for example 2026-12-30T10:00:00Z. RFC 3339, UTC."
           },
           {
             "name": "since_id",
@@ -344,7 +342,7 @@
       "get": {
         "operationId": "get_user_mentions",
         "summary": "Get public posts that mention a user",
-        "description": "Newest first, by user ID. get_me returns the ID of the connected account. To read what is new since the last check, pass the newest post ID seen then as since_id and follow meta.next_token as pagination_token until it is absent. X keeps only the newest 800 mentions here. An error or a remaining next_token means that the check is incomplete; result_count 0 without either means that there are no new mentions.",
+        "description": "Newest first, by user ID. get_me returns the ID of the connected account. To read what is new, pass since_id and follow meta.next_token as pagination_token until it is absent. An error on any page or a remaining next_token means that the check is incomplete. Keep the old since_id then: the newest post ID seen becomes the next since_id only after every page came without an error, otherwise the posts between are lost. X keeps only the newest 800 mentions here, so reaching 800 may also hide older ones. result_count 0 on a complete check means that there are no new mentions.",
         "x-aevatar-tool": {
           "name": "get_user_mentions",
           "description": "Read public X posts that mention a user, newest first.",
@@ -385,29 +383,25 @@
             "in": "query",
             "required": false,
             "schema": {
-              "type": "string",
-              "format": "date-time"
+              "type": "string"
             },
-            "description": "Oldest post time, for example 2026-12-30T08:00:00Z."
+            "description": "Oldest post time, for example 2026-12-30T08:00:00Z. RFC 3339, UTC."
           },
           {
             "name": "end_time",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "string",
-              "format": "date-time"
+              "type": "string"
             },
-            "description": "Newest post time."
+            "description": "Newest post time, for example 2026-12-30T10:00:00Z. RFC 3339, UTC."
           },
           {
             "name": "max_results",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer",
-              "minimum": 5,
-              "maximum": 100
+              "type": "integer"
             },
             "description": "Posts per page, 5 to 100."
           },

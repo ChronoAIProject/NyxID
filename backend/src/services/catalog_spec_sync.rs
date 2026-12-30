@@ -1755,7 +1755,15 @@ mod tests {
         for (name, declared) in [
             (
                 "search_recent_tweets",
-                &["start_time", "end_time", "sort_order", "expansions"][..],
+                &[
+                    "start_time",
+                    "end_time",
+                    "since_id",
+                    "until_id",
+                    "sort_order",
+                    "expansions",
+                    "user.fields",
+                ][..],
             ),
             (
                 "get_user_mentions",
@@ -1788,6 +1796,68 @@ mod tests {
             .await
             .expect("list endpoints again");
         assert_eq!(endpoints.len(), after.len());
+    }
+
+    // A server that has run before holds the shorter search and may hold a
+    // mentions operation that an administrator wrote by hand.
+    #[tokio::test]
+    async fn x_read_operations_are_upgraded_in_place_once() {
+        use super::super::service_endpoint_service::endpoint_from_input;
+        use crate::models::service_endpoint::{COLLECTION_NAME, PublicationState, ServiceEndpoint};
+        let db = crate::test_utils::connect_transaction_test_database("x_read_upgrade").await;
+        super::super::audit_service::init_audit_chain_hmac_key(zeroize::Zeroizing::new([2; 32]));
+        let mut service = crate::models::downstream_service::test_helpers::dummy_service();
+        service.id = uuid::Uuid::new_v4().to_string();
+        service.slug = "api-twitter".into();
+        service.created_by = "system".into();
+        db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
+            .insert_one(&service)
+            .await
+            .unwrap();
+        let rows = db.collection::<ServiceEndpoint>(COLLECTION_NAME);
+        let names = ["search_recent_tweets", "get_user_mentions"];
+        let mut before = Vec::new();
+        for mut input in hosted_endpoint_inputs(&service).unwrap() {
+            let changed = names.contains(&input.name.as_str());
+            if changed {
+                input.description = Some("Written by hand.".into());
+                input
+                    .parameters
+                    .as_mut()
+                    .and_then(serde_json::Value::as_array_mut)
+                    .unwrap()
+                    .retain(|p| {
+                        ["id", "query", "max_results"]
+                            .iter()
+                            .any(|n| p["name"] == *n)
+                    });
+            }
+            let mut row = endpoint_from_input(&service.id, input, PublicationState::Published);
+            row.operation_generation = 3;
+            // An operation that an operator has switched off stays off.
+            row.is_active = row.name != "get_user_mentions";
+            rows.insert_one(&row).await.unwrap();
+            before.push((row, changed));
+        }
+        for _ in 0..2 {
+            sync_seeded_service_endpoints(&db).await.unwrap();
+            let count = rows.count_documents(doc! {}).await.unwrap();
+            assert_eq!(count, before.len() as u64);
+            for (old, changed) in &before {
+                let new = rows.find_one(doc! {"_id":&old.id}).await.unwrap().unwrap();
+                assert_eq!(new.name, old.name);
+                assert_eq!(new.is_active, old.is_active, "{}", old.name);
+                assert_eq!(new.publication, old.publication);
+                assert_eq!(
+                    new.operation_generation,
+                    old.operation_generation + i64::from(*changed),
+                    "{}",
+                    old.name
+                );
+                assert_eq!(new.parameters != old.parameters, *changed, "{}", old.name);
+            }
+        }
+        db.drop().await.unwrap();
     }
 
     #[tokio::test]
