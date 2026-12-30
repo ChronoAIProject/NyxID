@@ -29,7 +29,12 @@ async fn snapshot<'a>(
     let (run, c) = parts(h)?;
     let (ctx, facts, connects) = Context::destination(state, &Session(p), &form.workspace).await?;
     if matches!(form.parent, Parent::New {})
-        && !flags::personal_flag_enabled(&state.db, &h.user_id, flags::ASSISTANT_CMA_SANDBOXES_FLAG_KEY).await?
+        && !flags::personal_flag_enabled(
+            &state.db,
+            &h.user_id,
+            flags::ASSISTANT_CMA_SANDBOXES_FLAG_KEY,
+        )
+        .await?
     {
         return Err(Error::Missing);
     }
@@ -46,7 +51,8 @@ async fn snapshot<'a>(
     let mut grant = None;
     let mut review = String::new();
     if let Some(id) = &run.steps[1].result {
-        if c.operation.is_none() || run.steps[0].result.as_deref() != Some(form.workspace.as_str()) {
+        if c.operation.is_none() || run.steps[0].result.as_deref() != Some(form.workspace.as_str())
+        {
             return Err(Error::Changed);
         }
         let agent = ctx.links.agent(id).await?;
@@ -72,10 +78,22 @@ async fn snapshot<'a>(
         );
     }
     view["review"] = json!(canonical_digest(&json!([h.id, p.sid, facts, review, view])));
-    Ok(Snapshot { ctx, facts, view, share, grant, review })
+    Ok(Snapshot {
+        ctx,
+        facts,
+        view,
+        share,
+        grant,
+        review,
+    })
 }
 
-pub(crate) async fn review(state: &AppState, p: Person, id: &str, accept: Option<Accept>) -> Result<Value> {
+pub(crate) async fn review(
+    state: &AppState,
+    p: Person,
+    id: &str,
+    accept: Option<Accept>,
+) -> Result<Value> {
     gate(state, p).await?;
     let h = load(state, p, id).await?;
     let (run, c) = parts(&h)?;
@@ -87,7 +105,9 @@ pub(crate) async fn review(state: &AppState, p: Person, id: &str, accept: Option
     let mut view = snapshot(state, p, &h, &form, &payload["facts"]).await?.view;
     let digest = view["review"].take();
     view["review"] = json!(canonical_digest(&json!([digest, run.epoch])));
-    let Some(accept) = accept else { return Ok(view) };
+    let Some(accept) = accept else {
+        return Ok(view);
+    };
     if view["can_confirm"] != true
         || view["review"] != accept.review
         || accept.duration_days != view["active_until"].is_null().then_some(form.duration_days)
@@ -119,7 +139,11 @@ pub(crate) struct Permit<'a> {
     pub(crate) ticket: &'a Ticket,
 }
 
-pub(super) fn expiry(confirmed: DateTime<Utc>, now: DateTime<Utc>, days: i64) -> Option<DateTime<Utc>> {
+pub(super) fn expiry(
+    confirmed: DateTime<Utc>,
+    now: DateTime<Utc>,
+    days: i64,
+) -> Option<DateTime<Utc>> {
     (now >= confirmed && now < confirmed + chrono::Duration::minutes(30))
         .then(|| now.trunc_subsecs(0) + chrono::Duration::days(days))
 }
@@ -180,7 +204,9 @@ impl Permit<'_> {
 fn recovered(spent: &Document, s: &Share, g: &Grant) -> bool {
     spent.get_str("share").ok() == Some(s.share_id.as_str())
         && spent.get_i64("version").ok() == Some(s.mapping_version as i64)
-        && spent.get_datetime("until").is_ok_and(|t| t.to_chrono() == g.expires_at)
+        && spent
+            .get_datetime("until")
+            .is_ok_and(|t| t.to_chrono() == g.expires_at)
         && g.permits_start(s)
 }
 
@@ -195,7 +221,14 @@ pub(super) async fn execute(
 ) -> Result<Option<String>> {
     let (run, c) = parts(h)?;
     let id = run.steps[1].result.as_ref().ok_or(Error::Changed)?;
-    let Snapshot { ctx, facts, view, share, grant, review } = snapshot(state, p, h, form, original).await?;
+    let Snapshot {
+        ctx,
+        facts,
+        view,
+        share,
+        grant,
+        review,
+    } = snapshot(state, p, h, form, original).await?;
     let (share_id, grant_id, until) = if let (Some(s), Some(g)) = (&share, &grant) {
         if view["active_until"].is_null() {
             return Err(Error::Changed);
@@ -211,7 +244,11 @@ pub(super) async fn execute(
                 return Err(Error::Changed);
             }
             links::remember(&state.db, &h.user_id, &s.share_id, g, Some(&h.id)).await?;
-        } else if c.review.as_ref().is_none_or(|v| view["review"] != v.as_str()) {
+        } else if c
+            .review
+            .as_ref()
+            .is_none_or(|v| view["review"] != v.as_str())
+        {
             return Err(Error::Changed);
         }
         (s.share_id.clone(), g.grant_id.clone(), json!(g.expires_at))
@@ -229,10 +266,25 @@ pub(super) async fn execute(
             }
             Some(digest) => view["review"] == digest.as_str(),
         };
-        if !approved || expiry(h.approved_at.ok_or(Error::Changed)?, Utc::now(), form.duration_days).is_none() {
+        if !approved
+            || expiry(
+                h.approved_at.ok_or(Error::Changed)?,
+                Utc::now(),
+                form.duration_days,
+            )
+            .is_none()
+        {
             return Err(Error::Changed);
         }
-        let permit = Permit { state, p, h, form, facts: &facts, view: &view, ticket };
+        let permit = Permit {
+            state,
+            p,
+            h,
+            form,
+            facts: &facts,
+            view: &view,
+            ticket,
+        };
         let decision = links::Decision::Link {
             workspace: form.workspace.clone(),
             agent: id.clone(),
@@ -240,10 +292,22 @@ pub(super) async fn execute(
             preset: serde_json::from_value(view["preset"].clone()).map_err(|_| Error::Changed)?,
             expires_at: Utc::now() + chrono::Duration::days(form.duration_days),
         };
-        let reply = links::change_from(state, links::Caller::Setup(Box::new(ctx), &permit), decision, Some(&h.id)).await?;
+        let reply = links::change_from(
+            state,
+            links::Caller::Setup(Box::new(ctx), &permit),
+            decision,
+            Some(&h.id),
+        )
+        .await?;
         (
-            reply["share"]["share_id"].as_str().ok_or(Error::Unavailable)?.into(),
-            reply["grant"]["grant_id"].as_str().ok_or(Error::Unavailable)?.into(),
+            reply["share"]["share_id"]
+                .as_str()
+                .ok_or(Error::Unavailable)?
+                .into(),
+            reply["grant"]["grant_id"]
+                .as_str()
+                .ok_or(Error::Unavailable)?
+                .into(),
             reply["grant"]["expires_at"].clone(),
         )
     };

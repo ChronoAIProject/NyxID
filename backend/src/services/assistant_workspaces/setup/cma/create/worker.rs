@@ -12,7 +12,12 @@ fn failed(reason: &'static str) -> Error {
     Error::Reason(StatusCode::CONFLICT, reason)
 }
 
-async fn journal(db: &Database, h: &Proposal, wire: &str, deployment: &str) -> Result<Option<AssistantCmaCreation>> {
+async fn journal(
+    db: &Database,
+    h: &Proposal,
+    wire: &str,
+    deployment: &str,
+) -> Result<Option<AssistantCmaCreation>> {
     let key = &parts(h)?.0.steps[1].key;
     let row = transaction_service::durable_database(db)
         .collection::<AssistantCmaCreation>(assistant_cma_creation::COLLECTION_NAME)
@@ -29,7 +34,11 @@ async fn journal(db: &Database, h: &Proposal, wire: &str, deployment: &str) -> R
     Ok(row)
 }
 
-fn receipt(value: &Value, operation: Option<&str>, status: u16) -> Result<(String, Option<String>)> {
+fn receipt(
+    value: &Value,
+    operation: Option<&str>,
+    status: u16,
+) -> Result<(String, Option<String>)> {
     if value["failure"]["code"] == LIMIT || value["code"] == LIMIT {
         return Err(failed(LIMIT));
     }
@@ -66,8 +75,12 @@ pub(super) fn parent_matches(form: &Form, owner: &str, id: &str, agent: &CmaAgen
         && agent.owner_id.as_deref() == Some(owner)
         && match &form.parent {
             Parent::New {} => agent.workspace_id.is_some() && agent.sandbox_id.is_some(),
-            Parent::Workspace { workspace_id, sandbox_id } => {
-                agent.workspace_id.as_ref() == Some(workspace_id) && agent.sandbox_id.as_ref() == Some(sandbox_id)
+            Parent::Workspace {
+                workspace_id,
+                sandbox_id,
+            } => {
+                agent.workspace_id.as_ref() == Some(workspace_id)
+                    && agent.sandbox_id.as_ref() == Some(sandbox_id)
             }
         }
 }
@@ -108,15 +121,23 @@ pub(super) async fn create(
     {
         return Err(Error::Changed);
     }
-    let op = c.operation.as_deref().or_else(|| row.as_ref()?.operation_id.as_deref());
+    let op = c
+        .operation
+        .as_deref()
+        .or_else(|| row.as_ref()?.operation_id.as_deref());
     let (status, value) = if let Some(id) = op {
-        let v = gateway.get_lifecycle(owner, id).await.map_err(|_| Error::Unavailable)?;
+        let v = gateway
+            .get_lifecycle(owner, id)
+            .await
+            .map_err(|_| Error::Unavailable)?;
         if let Some(r) = &row {
-            admission::record_creation_observation(db, gateway, owner, &r.cma_service_id, id, &v).await?;
+            admission::record_creation_observation(db, gateway, owner, &r.cma_service_id, id, &v)
+                .await?;
         }
         (200, v)
     } else {
-        let (ctx, facts, connects) = Context::destination(state, &Session(p), &form.workspace).await?;
+        let (ctx, facts, connects) =
+            Context::destination(state, &Session(p), &form.workspace).await?;
         if connects || facts != payload["facts"] {
             return Err(Error::Changed);
         }
@@ -141,7 +162,9 @@ pub(super) async fn create(
     });
     set.insert("cma.phase", phase);
     if value["status"] == "waiting_for_connection"
-        && value["connection"]["services"].as_array().is_some_and(|a| a.iter().any(|v| v == "cma-credentials"))
+        && value["connection"]["services"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "cma-credentials"))
     {
         set.extend(doc! {"cma.action":"sign_in","creation.steps.1.reason":SIGN_IN});
     }
@@ -152,7 +175,9 @@ pub(super) async fn create(
         }
         set.insert("cma.parent", parent(&exact));
         if matches!(form.parent, Parent::New {}) {
-            let saved = journal(db, h, wire, &links.deployment).await?.ok_or(Error::Unavailable)?;
+            let saved = journal(db, h, wire, &links.deployment)
+                .await?
+                .ok_or(Error::Unavailable)?;
             if saved.cma_sandbox_id.is_none() || saved.cma_sandbox_id != exact.sandbox_id {
                 return Err(Error::Unavailable);
             }
@@ -161,7 +186,13 @@ pub(super) async fn create(
     Ok(agent)
 }
 
-async fn finish(db: &Database, h: &Proposal, mut filter: Document, mut set: Document, stop: bool) -> Result<()> {
+async fn finish(
+    db: &Database,
+    h: &Proposal,
+    mut filter: Document,
+    mut set: Document,
+    stop: bool,
+) -> Result<()> {
     set.extend(doc!{"creation.complete":true,"creation.stopped":stop,"creation.session_id":"","cma.action":null,"cma.finished":bson::DateTime::now()});
     if stop {
         filter.extend(doc! {"cma.spent":null,"cma.grant":null});
@@ -173,7 +204,10 @@ async fn finish(db: &Database, h: &Proposal, mut filter: Document, mut set: Docu
             set.insert("expires_at", apply::expire_version(db, tx, h).await?);
             if db
                 .collection::<Proposal>(COLLECTION_NAME)
-                .update_one(filter.clone(), doc! {"$set":set,"$inc":{"creation.epoch":1_i64}})
+                .update_one(
+                    filter.clone(),
+                    doc! {"$set":set,"$inc":{"creation.epoch":1_i64}},
+                )
                 .session(tx)
                 .await?
                 .matched_count
@@ -196,16 +230,29 @@ pub(super) async fn cancel(state: &AppState, p: Person, h: &Proposal) -> Result<
     if run.complete && !run.stopped {
         return Err(Error::Conflict);
     }
-    let slot = run.steps.iter().position(|s| s.result.is_none()).ok_or(Error::Conflict)?;
+    let slot = run
+        .steps
+        .iter()
+        .position(|s| s.result.is_none())
+        .ok_or(Error::Conflict)?;
     let reason = format!("creation.steps.{slot}.reason");
     if !run.stopped {
         let mut filter = apply::identity(h);
         filter.insert("creation.epoch", run.epoch);
-        finish(&state.db, h, filter, doc! {&reason:"creation_cancellation_unavailable"}, true).await?;
+        finish(
+            &state.db,
+            h,
+            filter,
+            doc! {&reason:"creation_cancellation_unavailable"},
+            true,
+        )
+        .await?;
     }
     // Withdrawal commits before any best-effort remote cancellation.
     let (_, payload) = store::open(state, h, 1).await?;
-    let Ok(links) = Links::setup(state, &Session(p)).await else { return Ok(()) };
+    let Ok(links) = Links::setup(state, &Session(p)).await else {
+        return Ok(());
+    };
     if payload["facts"]["deployment"] != links.deployment {
         return Ok(());
     }
@@ -223,7 +270,11 @@ pub(super) async fn cancel(state: &AppState, p: Person, h: &Proposal) -> Result<
         )
         .await
         .is_ok_and(|v| !v.pending)
-    } else if let Some(op) = c.operation.as_deref().or_else(|| row.as_ref()?.operation_id.as_deref()) {
+    } else if let Some(op) = c
+        .operation
+        .as_deref()
+        .or_else(|| row.as_ref()?.operation_id.as_deref())
+    {
         links.gateway.cancel_creation(&h.user_id, op).await.is_ok()
     } else {
         run.steps[1].attempted_at.is_none()
@@ -232,25 +283,37 @@ pub(super) async fn cancel(state: &AppState, p: Person, h: &Proposal) -> Result<
         state
             .db
             .collection::<Proposal>(COLLECTION_NAME)
-            .update_one(doc! {"_id":&h.id,"user_id":&h.user_id,"creation.stopped":true}, doc! {"$set":{reason:null}})
+            .update_one(
+                doc! {"_id":&h.id,"user_id":&h.user_id,"creation.stopped":true},
+                doc! {"$set":{reason:null}},
+            )
             .await?;
     }
     Ok(())
 }
 
-pub(in crate::services::assistant_workspaces::setup) async fn drive(state: &AppState, h: &Proposal) -> Result<()> {
+pub(in crate::services::assistant_workspaces::setup) async fn drive(
+    state: &AppState,
+    h: &Proposal,
+) -> Result<()> {
     let (run, c) = parts(h)?;
-    let slot = run.steps.iter().position(|s| s.result.is_none()).ok_or(Error::Changed)?;
+    let slot = run
+        .steps
+        .iter()
+        .position(|s| s.result.is_none())
+        .ok_or(Error::Changed)?;
     let step = &run.steps[slot];
     let prefix = format!("creation.steps.{slot}");
     let mut filter = apply::identity(h);
     filter.extend(doc!{"creation.epoch":run.epoch,"creation.session_id":&run.session_id,format!("{prefix}.key"):&step.key,format!("{prefix}.result"):null});
     let deadline = bson::DateTime::from_chrono(h.created_at + chrono::Duration::days(1));
     let db = &transaction_service::durable_database(&state.db);
-    let mut set = doc! {"cma.action":null,format!("{prefix}.reason"):null,format!("{prefix}.retry"):null};
+    let mut set =
+        doc! {"cma.action":null,format!("{prefix}.reason"):null,format!("{prefix}.retry"):null};
     let attempt = async {
         let (_, payload) = store::open(state, h, 1).await?;
-        let form: Form = serde_json::from_value(payload["form"].clone()).map_err(|_| Error::Changed)?;
+        let form: Form =
+            serde_json::from_value(payload["form"].clone()).map_err(|_| Error::Changed)?;
         let p = Person {
             user: h.user_id.parse().map_err(|_| Error::Invalid)?,
             sid: run.session_id.parse().map_err(|_| Error::Invalid)?,
@@ -273,7 +336,8 @@ pub(in crate::services::assistant_workspaces::setup) async fn drive(state: &AppS
         let ticket = Ticket::lease(h, run, slot, p);
         match slot {
             0 => {
-                let (ctx, facts, connects) = Context::destination(state, &Session(p), &form.workspace).await?;
+                let (ctx, facts, connects) =
+                    Context::destination(state, &Session(p), &form.workspace).await?;
                 if facts != payload["facts"] || (connects && !form.connects) {
                     return Err(Error::Changed);
                 }
@@ -283,14 +347,27 @@ pub(in crate::services::assistant_workspaces::setup) async fn drive(state: &AppS
                 Ok(Some(c.workspace.clone()))
             }
             1 => Box::pin(create(state, p, h, &form, &payload, &ticket, &mut set)).await,
-            _ => Box::pin(permission::execute(state, p, h, &form, &payload["facts"], &ticket, &mut set)).await,
+            _ => {
+                Box::pin(permission::execute(
+                    state,
+                    p,
+                    h,
+                    &form,
+                    &payload["facts"],
+                    &ticket,
+                    &mut set,
+                ))
+                .await
+            }
         }
     };
     let outcome = if deadline <= bson::DateTime::now() {
         drop(attempt);
         Err(failed("expired"))
     } else {
-        tokio::time::timeout(Duration::from_secs(80), Box::pin(attempt)).await.unwrap_or(Err(Error::Unavailable))
+        tokio::time::timeout(Duration::from_secs(80), Box::pin(attempt))
+            .await
+            .unwrap_or(Err(Error::Unavailable))
     };
     filter.insert("creation.due_at", doc! {"$gt":bson::DateTime::now()});
     let mut kick = false;
@@ -306,17 +383,25 @@ pub(in crate::services::assistant_workspaces::setup) async fn drive(state: &AppS
         }
         e @ (Ok(None)
         | Err(
-            Error::Unavailable | Error::RetryAfter(..) | Error::Reason(_, "cma_waiting" | "connection_failed"),
+            Error::Unavailable
+            | Error::RetryAfter(..)
+            | Error::Reason(_, "cma_waiting" | "connection_failed"),
         )) => {
-            let error = e.err().filter(|e| matches!(e, Error::RetryAfter(..))).unwrap_or(Error::Unavailable);
-            let mut retry =
-                apply::backoff(step.retry.as_ref(), &error, bson::DateTime::now()).ok_or(Error::Unavailable)?;
+            let error = e
+                .err()
+                .filter(|e| matches!(e, Error::RetryAfter(..)))
+                .unwrap_or(Error::Unavailable);
+            let mut retry = apply::backoff(step.retry.as_ref(), &error, bson::DateTime::now())
+                .ok_or(Error::Unavailable)?;
             retry.deadline = deadline;
             set.extend(doc!{"creation.due_at":retry.due_at.min(deadline),format!("{prefix}.retry"):bson::to_bson(&retry).map_err(|_|Error::Unavailable)?});
         }
         Err(e) => {
-            let after =
-                db.collection::<Proposal>(COLLECTION_NAME).find_one(filter.clone()).await?.ok_or(Error::Changed)?;
+            let after = db
+                .collection::<Proposal>(COLLECTION_NAME)
+                .find_one(filter.clone())
+                .await?
+                .ok_or(Error::Changed)?;
             let (_, c) = parts(&after)?;
             let reason = match e {
                 Error::Reason(
@@ -339,7 +424,10 @@ pub(in crate::services::assistant_workspaces::setup) async fn drive(state: &AppS
                         "cma_permission_unknown"
                     }
                 }
-                _ if slot == 2 && h.approved_at.is_none_or(|t| Utc::now() >= t + chrono::Duration::minutes(30)) => {
+                _ if slot == 2
+                    && h.approved_at
+                        .is_none_or(|t| Utc::now() >= t + chrono::Duration::minutes(30)) =>
+                {
                     "permission_expired"
                 }
                 _ if slot == 2 || matches!(e, Error::Refused | Error::Missing) => REVIEW,
@@ -352,7 +440,10 @@ pub(in crate::services::assistant_workspaces::setup) async fn drive(state: &AppS
             set.extend(doc! {"creation.due_at":deadline,"cma.action":"review"});
         }
     }
-    let saved = db.collection::<Proposal>(COLLECTION_NAME).update_one(filter, doc! {"$set":set}).await?;
+    let saved = db
+        .collection::<Proposal>(COLLECTION_NAME)
+        .update_one(filter, doc! {"$set":set})
+        .await?;
     if kick && saved.matched_count == 1 {
         apply::kick(state, &h.id);
     }

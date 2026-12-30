@@ -288,7 +288,9 @@ impl Person {
             .ok_or_else(refused)
     }
 
-    pub(super) fn is_subject(self, id: &str) -> bool { self.user.to_string() == id }
+    pub(super) fn is_subject(self, id: &str) -> bool {
+        self.user.to_string() == id
+    }
 
     pub(super) async fn revalidate(self, state: &AppState) -> AppResult<()> {
         self.check(state).await.map(|_| ())

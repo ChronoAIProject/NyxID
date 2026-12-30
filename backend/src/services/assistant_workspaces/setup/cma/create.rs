@@ -35,7 +35,13 @@ pub(crate) async fn gate(state: &AppState, p: Person) -> Result<()> {
     for cap in [CREATE_READY, super::READY, READY] {
         security_readiness_service::require_serving(&state.db, cap).await?;
     }
-    if !flags::personal_flag_enabled(&state.db, &p.user.to_string(), flags::WORKSPACE_CMA_FLAG_KEY).await? {
+    if !flags::personal_flag_enabled(
+        &state.db,
+        &p.user.to_string(),
+        flags::WORKSPACE_CMA_FLAG_KEY,
+    )
+    .await?
+    {
         return Err(Error::Missing);
     }
     Ok(())
@@ -45,7 +51,10 @@ pub(crate) async fn gate(state: &AppState, p: Person) -> Result<()> {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Parent {
     New {},
-    Workspace { sandbox_id: String, workspace_id: String },
+    Workspace {
+        sandbox_id: String,
+        workspace_id: String,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -74,7 +83,11 @@ impl Form {
             return Err(Error::Invalid);
         }
         let mut body = json!({"name":self.name,"title_mode":"named","profile":{"system_prompt":self.system_prompt,"permission_mode":self.preset}});
-        if let Parent::Workspace { workspace_id, sandbox_id } = &self.parent {
+        if let Parent::Workspace {
+            workspace_id,
+            sandbox_id,
+        } = &self.parent
+        {
             remote(sandbox_id)?;
             remote(workspace_id)?;
             body["workspace_id"] = json!(workspace_id);
@@ -97,12 +110,24 @@ pub(crate) struct Query {
 }
 
 fn quota(value: &Value) -> Option<Value> {
-    let (used, limit, free) = (value["used"].as_u64()?, value["limit"].as_u64()?, value["available"].as_u64()?);
+    let (used, limit, free) = (
+        value["used"].as_u64()?,
+        value["limit"].as_u64()?,
+        value["available"].as_u64()?,
+    );
     (free == limit.saturating_sub(used)).then(|| json!({"used":used,"limit":limit,"free":free}))
 }
 
-fn choice(facts: &Value, connects: bool, parent: Parent, label: &str, block: Option<&str>) -> Value {
-    let review = block.is_none().then(|| canonical_digest(&json!([facts, connects, parent, label, "self", "owner"])));
+fn choice(
+    facts: &Value,
+    connects: bool,
+    parent: Parent,
+    label: &str,
+    block: Option<&str>,
+) -> Value {
+    let review = block
+        .is_none()
+        .then(|| canonical_digest(&json!([facts, connects, parent, label, "self", "owner"])));
     json!({"parent":parent,"label":label,"blocked_by":block.into_iter().collect::<Vec<_>>(),"review":review})
 }
 
@@ -115,8 +140,7 @@ async fn choices(
     sandbox: Option<&str>,
     own_key: Option<&str>,
 ) -> Result<Value> {
-    let mut out =
-        json!({"workspace":facts["workspace"],"workspace_name":facts["name"],"payer":"self","connects":connects});
+    let mut out = json!({"workspace":facts["workspace"],"workspace_name":facts["name"],"payer":"self","connects":connects});
     if let Some(id) = sandbox {
         let (max, rows) = ctx.links.places(remote(id)?).await?;
         let mut places = vec![];
@@ -127,8 +151,12 @@ async fn choices(
             if row["sandbox_id"] != id || remote(w).is_err() {
                 return Err(Error::Unavailable);
             }
-            let blocked = row["status"] != "ready" || row["agent_count"].as_u64().is_none_or(|n| n >= max);
-            let parent = Parent::Workspace { sandbox_id: id.into(), workspace_id: w.into() };
+            let blocked =
+                row["status"] != "ready" || row["agent_count"].as_u64().is_none_or(|n| n >= max);
+            let parent = Parent::Workspace {
+                sandbox_id: id.into(),
+                workspace_id: w.into(),
+            };
             places.push(choice(
                 facts,
                 connects,
@@ -150,7 +178,12 @@ async fn choices(
             .collection::<Document>(crate::models::assistant_cma_sandbox::COLLECTION_NAME)
             .count_documents(filter)
             .await?;
-        let enabled = flags::personal_flag_enabled(&state.db, &owner, flags::ASSISTANT_CMA_SANDBOXES_FLAG_KEY).await?;
+        let enabled = flags::personal_flag_enabled(
+            &state.db,
+            &owner,
+            flags::ASSISTANT_CMA_SANDBOXES_FLAG_KEY,
+        )
+        .await?;
         let quota = quota(&ctx.links.quota().await.unwrap_or_default());
         let block = if !enabled {
             Some("cma_not_available")
@@ -164,7 +197,13 @@ async fn choices(
         out["slot"] = json!({"used":used,"limit":1});
         out["quota"] = json!(quota);
         out["manage_url"] = json!(ctx.links.manage_url().await?);
-        out["choices"] = json!([choice(facts, connects, Parent::New {}, "New Sandbox", block)]);
+        out["choices"] = json!([choice(
+            facts,
+            connects,
+            Parent::New {},
+            "New Sandbox",
+            block
+        )]);
     }
     Ok(out)
 }
@@ -182,10 +221,21 @@ async fn check_choice(
         _ => None,
     };
     let out = choices(state, p, ctx, facts, form.connects, sandbox, key).await?;
-    let mut matches =
-        out["choices"].as_array().ok_or(Error::Unavailable)?.iter().filter(|v| v["parent"] == json!(form.parent));
-    let selected = matches.next().ok_or(Error::Reason(StatusCode::CONFLICT, PARENT))?;
-    for reason in [SLOT, LIMIT, PARENT, "cma_not_available", "cma_quota_unavailable"] {
+    let mut matches = out["choices"]
+        .as_array()
+        .ok_or(Error::Unavailable)?
+        .iter()
+        .filter(|v| v["parent"] == json!(form.parent));
+    let selected = matches
+        .next()
+        .ok_or(Error::Reason(StatusCode::CONFLICT, PARENT))?;
+    for reason in [
+        SLOT,
+        LIMIT,
+        PARENT,
+        "cma_not_available",
+        "cma_quota_unavailable",
+    ] {
         if selected["blocked_by"][0] == reason {
             let status = if matches!(reason, SLOT | LIMIT | PARENT) {
                 StatusCode::CONFLICT
@@ -225,7 +275,12 @@ async fn load(state: &AppState, p: Person, id: &str) -> Result<Proposal> {
         .ok_or(Error::Missing)
 }
 
-pub(crate) async fn confirm(state: &AppState, p: Person, key: &str, form: Form) -> Result<(bool, Value)> {
+pub(crate) async fn confirm(
+    state: &AppState,
+    p: Person,
+    key: &str,
+    form: Form,
+) -> Result<(bool, Value)> {
     p.revalidate(state).await?;
     let key = Uuid::parse_str(key).map_err(|_| Error::Invalid)?;
     let body = canonical_digest(&json!(form));
@@ -241,14 +296,18 @@ pub(crate) async fn confirm(state: &AppState, p: Person, key: &str, form: Form) 
     } else {
         let wire = form.wire()?;
         gate(state, p).await?;
-        let (ctx, facts, connects) = Context::destination(state, &Session(p), &form.workspace).await?;
+        let (ctx, facts, connects) =
+            Context::destination(state, &Session(p), &form.workspace).await?;
         if connects != form.connects {
             return Err(Error::Changed);
         }
         check_choice(state, p, &ctx, &facts, &form, None).await?;
         let bot = team::ensure_nyxbot(db, &owner).await?;
-        let mut head =
-            store::initial_for(&owner, &format!("nyxa-{}", Uuid::new_v4().simple()), &Uuid::new_v4().to_string())?;
+        let mut head = store::initial_for(
+            &owner,
+            &format!("nyxa-{}", Uuid::new_v4().simple()),
+            &Uuid::new_v4().to_string(),
+        )?;
         head.phase = PHASE.into();
         head.generation = 1;
         head.approved_at = Some(head.created_at);
@@ -265,16 +324,24 @@ pub(crate) async fn confirm(state: &AppState, p: Person, key: &str, form: Form) 
         let mut receipt = version.clone();
         receipt.id = receipt_id;
         receipt.proposal_id = format!("receipt-{}", head.id);
-        receipt.expires_at = chrono::DateTime::from_timestamp(253402300799, 0).ok_or(Error::Invalid)?;
+        receipt.expires_at =
+            chrono::DateTime::from_timestamp(253402300799, 0).ok_or(Error::Invalid)?;
         let reference = json!({"body":body,"job":head.id});
         store::bind_intent(&mut receipt, &reference);
         store::seal(state, &mut receipt, &reference).await?;
-        head.cma = Some(CmaSetup { workspace: form.workspace.as_str().into(), ..Default::default() });
+        head.cma = Some(CmaSetup {
+            workspace: form.workspace.as_str().into(),
+            ..Default::default()
+        });
         head.creation = Some(apply::steps_for(&head, &Plan::default(), p, false, nonce));
         let title = format!("New agent: {}", form.name);
-        let input = (state, db, p, &lookup, &head, &version, &receipt, &bot, &title);
-        let (created, r) =
-            transaction_service::run_db_only(db, &input, |tx, &(state, db, p, lookup, h, v, r, bot, title)| {
+        let input = (
+            state, db, p, &lookup, &head, &version, &receipt, &bot, &title,
+        );
+        let (created, r) = transaction_service::run_db_only(
+            db,
+            &input,
+            |tx, &(state, db, p, lookup, h, v, r, bot, title)| {
                 Box::pin(async move {
                     store::recheck(tx, db, &h.user_id, Actor::Human(p)).await?;
                     let rows = db.collection::<Proposal>(COLLECTION_NAME);
@@ -286,19 +353,27 @@ pub(crate) async fn confirm(state: &AppState, p: Person, key: &str, form: Form) 
                     store::audit_plan(tx, db, None, h, "workspace_cma_create").await?;
                     Ok((true, r.clone()))
                 })
-            })
-            .await?;
+            },
+        )
+        .await?;
         accepted = created;
         r
     };
     let saved = store::open_intent(state, &record).await?;
     if saved["body"] != body {
-        return Err(Error::Reason(StatusCode::CONFLICT, "cma_creation_idempotency_conflict"));
+        return Err(Error::Reason(
+            StatusCode::CONFLICT,
+            "cma_creation_idempotency_conflict",
+        ));
     }
     let id = saved["job"].as_str().ok_or(Error::Unavailable)?;
-    let job = load(state, p, id)
-        .await
-        .map_err(|e| if e == Error::Missing { Error::Reason(StatusCode::GONE, "expired") } else { e })?;
+    let job = load(state, p, id).await.map_err(|e| {
+        if e == Error::Missing {
+            Error::Reason(StatusCode::GONE, "expired")
+        } else {
+            e
+        }
+    })?;
     if accepted {
         apply::kick(state, id);
     }
@@ -306,17 +381,29 @@ pub(crate) async fn confirm(state: &AppState, p: Person, key: &str, form: Form) 
 }
 
 fn parts(h: &Proposal) -> Result<(&Creation, &CmaSetup)> {
-    h.creation.as_ref().zip(h.cma.as_ref()).filter(|(r, _)| r.steps.len() == 4).ok_or(Error::Changed)
+    h.creation
+        .as_ref()
+        .zip(h.cma.as_ref())
+        .filter(|(r, _)| r.steps.len() == 4)
+        .ok_or(Error::Changed)
 }
 
 async fn progress(state: &AppState, h: &Proposal) -> Result<Value> {
     let (_, payload) = store::open(state, h, 1).await?;
     let (run, c) = parts(h)?;
-    let step = run.steps.iter().find(|s| s.result.is_none()).unwrap_or(&run.steps[3]);
+    let step = run
+        .steps
+        .iter()
+        .find(|s| s.result.is_none())
+        .unwrap_or(&run.steps[3]);
     let status = if run.stopped {
         "cancelled"
     } else if run.complete {
-        if step.result.is_some() { "ready" } else { "failed" }
+        if step.result.is_some() {
+            "ready"
+        } else {
+            "failed"
+        }
     } else if c.action.is_some() {
         "waiting"
     } else {
@@ -324,9 +411,11 @@ async fn progress(state: &AppState, h: &Proposal) -> Result<Value> {
     };
     let login = if c.action.as_deref() == Some("sign_in") {
         let (deployment, url) =
-            crate::services::assistant_cma_gateway::credential_setup_deployment(&state.db, &h.user_id)
-                .await
-                .ok_or(Error::Unavailable)?;
+            crate::services::assistant_cma_gateway::credential_setup_deployment(
+                &state.db, &h.user_id,
+            )
+            .await
+            .ok_or(Error::Unavailable)?;
         (payload["facts"]["deployment"] == deployment).then_some(url)
     } else {
         None
@@ -341,11 +430,13 @@ async fn progress(state: &AppState, h: &Proposal) -> Result<Value> {
     } else {
         "none"
     };
-    Ok(json!({"job":h.id,"workspace":c.workspace,"name":payload["form"]["name"],"revision":run.epoch,"status":status,
+    Ok(
+        json!({"job":h.id,"workspace":c.workspace,"name":payload["form"]["name"],"revision":run.epoch,"status":status,
         "step":step.kind,"phase":c.phase,"started_at":h.created_at,"elapsed_seconds":(end-h.created_at).num_seconds().max(0),
         "poll_after_seconds":poll,"can_cancel":!run.complete && c.spent.is_none() && c.grant.is_none(),"action":c.action,
         "reason":step.reason,"login_url":login,"agent_id":run.steps[1].result,"registration_id":run.steps[3].result,
-        "permission":permission,"expires_at":c.expiry}))
+        "permission":permission,"expires_at":c.expiry}),
+    )
 }
 
 pub(crate) async fn jobs(state: &AppState, p: Person, q: Query) -> Result<Value> {
@@ -357,7 +448,10 @@ pub(crate) async fn jobs(state: &AppState, p: Person, q: Query) -> Result<Value>
     if let Some(cursor) = q.cursor {
         let h = load(state, p, &cursor).await?;
         let t = bson::DateTime::from_chrono(h.created_at);
-        filter.insert("$or", bson::bson!([{"created_at":{"$lt":t}},{"created_at":t,"_id":{"$lt":cursor}}]));
+        filter.insert(
+            "$or",
+            bson::bson!([{"created_at":{"$lt":t}},{"created_at":t,"_id":{"$lt":cursor}}]),
+        );
     }
     let rows: Vec<_> = state
         .db

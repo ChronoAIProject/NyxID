@@ -1103,10 +1103,21 @@ impl CatalogCmaGateway {
         // authority before sending. Management-only requests have no key.
         use super::identity_service::PrincipalClaims;
         let caller = if let Some((state, person)) = &self.setup_session {
-            if !person.is_subject(owner_id) || !matches!((method.as_str(), segments),
-                ("GET", ["api", "v1", "agent-lifecycle" | "agents" | "sandboxes" | "workspaces", _])
-                | ("POST", ["api", "v1", "sandbox-creation-outcomes", "lookup"])
-                | ("POST", ["api", "v1", "agent-lifecycle", _, "cancel"])) {
+            if !person.is_subject(owner_id)
+                || !matches!(
+                    (method.as_str(), segments),
+                    (
+                        "GET",
+                        [
+                            "api",
+                            "v1",
+                            "agent-lifecycle" | "agents" | "sandboxes" | "workspaces",
+                            _
+                        ]
+                    ) | ("POST", ["api", "v1", "sandbox-creation-outcomes", "lookup"])
+                        | ("POST", ["api", "v1", "agent-lifecycle", _, "cancel"])
+                )
+            {
                 return Err(CmaGatewayError::Forbidden);
             }
             person

@@ -22,10 +22,15 @@ pub(crate) struct DispatchAdmission {
 // A form dispatch keeps the same live person for nested CMA parent reads.
 pub(crate) enum Personal<'a> {
     Standard(bool),
-    Setup(&'a super::assistant_cma_gateway::CatalogCmaGateway, &'a super::assistant_workspaces::setup::apply::Ticket),
+    Setup(
+        &'a super::assistant_cma_gateway::CatalogCmaGateway,
+        &'a super::assistant_workspaces::setup::apply::Ticket,
+    ),
 }
 impl From<bool> for Personal<'_> {
-    fn from(value: bool) -> Self { Self::Standard(value) }
+    fn from(value: bool) -> Self {
+        Self::Standard(value)
+    }
 }
 
 enum AdmissionState {

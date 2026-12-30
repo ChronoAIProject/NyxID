@@ -937,8 +937,18 @@ impl Ticket {
         }
         self.update(state, set).await
     }
-    pub(crate) async fn mark_creation(&self, db: &Database, tx: &mut ClientSession) -> AppResult<()> {
-        store::recheck(tx, db, &self.person.user.to_string(), Actor::Human(self.person)).await?;
+    pub(crate) async fn mark_creation(
+        &self,
+        db: &Database,
+        tx: &mut ClientSession,
+    ) -> AppResult<()> {
+        store::recheck(
+            tx,
+            db,
+            &self.person.user.to_string(),
+            Actor::Human(self.person),
+        )
+        .await?;
         let mut filter = self.live();
         filter.insert("cma.operation", bson::Bson::Null);
         let set = doc! {format!("creation.steps.{}.attempted_at",self.slot):bson::DateTime::now()};

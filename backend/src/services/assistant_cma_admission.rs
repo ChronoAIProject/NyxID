@@ -869,8 +869,13 @@ pub(crate) async fn admit<'a>(
     .map_err(|_| drift())?;
     wire_url.set_query(query);
     let (gateway, setup) = match personal {
-        Personal::Standard(_) => (CatalogCmaGateway::from_parts(db, jwt, config, &target.service.id), None),
-        Personal::Setup(g, t) if matches!(operation, Operation::CreateAgent { .. }) => (g.clone(), Some(t.clone())),
+        Personal::Standard(_) => (
+            CatalogCmaGateway::from_parts(db, jwt, config, &target.service.id),
+            None,
+        ),
+        Personal::Setup(g, t) if matches!(operation, Operation::CreateAgent { .. }) => {
+            (g.clone(), Some(t.clone()))
+        }
         Personal::Setup(..) => return Err(unsupported()),
     };
     let deployment_fingerprint = gateway
@@ -1453,8 +1458,14 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
         }
         if let Some(creation) = &self.creation {
             use super::feature_flag_service as flags;
-            if self.setup.is_some() && creation.creates_sandbox
-                && !flags::personal_flag_enabled(&self.db, &self.owner, flags::ASSISTANT_CMA_SANDBOXES_FLAG_KEY).await?
+            if self.setup.is_some()
+                && creation.creates_sandbox
+                && !flags::personal_flag_enabled(
+                    &self.db,
+                    &self.owner,
+                    flags::ASSISTANT_CMA_SANDBOXES_FLAG_KEY,
+                )
+                .await?
             {
                 return Err(unsupported());
             }

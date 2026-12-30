@@ -163,9 +163,19 @@ impl<'a> Context<'a> {
         enabled(state, person).await?;
         let member = membership(state, person, workspace, true).await?;
         let links = Links::setup(state, session).await?;
-        let ctx = Self { state, person, workspace, member, links };
+        let ctx = Self {
+            state,
+            person,
+            workspace,
+            member,
+            links,
+        };
         let connects = ctx.connection(true).await?;
-        let ws: Workspace = parse(&call(state, "getWorkspace", Some(workspace), None)?.send(state, person).await?)?;
+        let ws: Workspace = parse(
+            &call(state, "getWorkspace", Some(workspace), None)?
+                .send(state, person)
+                .await?,
+        )?;
         if ws.id != *workspace || ws.stopped.is_some() || ws.state != Lifecycle::Active {
             return Err(Error::Changed);
         }
@@ -179,7 +189,12 @@ impl<'a> Context<'a> {
         &self,
         ticket: &super::super::setup::apply::Ticket,
     ) -> Result<()> {
-        let runtime = self.state.workspaces.as_ref().and_then(|w| w.cma_runtime.as_ref()).ok_or(Error::Changed)?;
+        let runtime = self
+            .state
+            .workspaces
+            .as_ref()
+            .and_then(|w| w.cma_runtime.as_ref())
+            .ok_or(Error::Changed)?;
         connection::connect_inner(
             self.state,
             self.person,
@@ -205,7 +220,10 @@ impl<'a> Context<'a> {
         Ok((share, grant, digest))
     }
 
-    pub(in crate::services::assistant_workspaces) async fn registration(&self, share: &str) -> Result<String> {
+    pub(in crate::services::assistant_workspaces) async fn registration(
+        &self,
+        share: &str,
+    ) -> Result<String> {
         let rows = provision::person_pages_for(
             self.state,
             self.person,
@@ -215,14 +233,21 @@ impl<'a> Context<'a> {
         )
         .await?;
         let row = provision::cma_registration(&rows, &self.member.member_id, share)?;
-        let runtime = self.state.workspaces.as_ref().and_then(|w| w.cma_runtime.as_ref()).ok_or(Error::Changed)?;
+        let runtime = self
+            .state
+            .workspaces
+            .as_ref()
+            .and_then(|w| w.cma_runtime.as_ref())
+            .ok_or(Error::Changed)?;
         if row["runtime_id"] != runtime.as_str()
             || row["may_start"]["allowed"] != true
             || row["may_start"]["obstacles"] != json!([])
         {
             return Err(Error::Changed);
         }
-        Ok(serde_json::from_value::<AgentId>(row["id"].clone()).map_err(|_| Error::Changed)?.to_string())
+        Ok(serde_json::from_value::<AgentId>(row["id"].clone())
+            .map_err(|_| Error::Changed)?
+            .to_string())
     }
 
     // A true result means confirmation would connect CMA. Preview never writes.
@@ -609,7 +634,8 @@ pub(crate) async fn change(state: &AppState, auth: &AuthUser, decision: Decision
     change_from(state, Caller::Browser(auth), decision, None).await
 }
 
-pub(in crate::services::assistant_workspaces) type Permit<'a> = super::super::setup::cma::create::Permit<'a>;
+pub(in crate::services::assistant_workspaces) type Permit<'a> =
+    super::super::setup::cma::create::Permit<'a>;
 pub(in crate::services::assistant_workspaces) enum Caller<'a> {
     Browser(&'a AuthUser),
     Setup(Box<Context<'a>>, &'a Permit<'a>),
@@ -672,10 +698,16 @@ pub(in crate::services::assistant_workspaces) async fn change_from(
     }
     let (ctx, permit) = match caller {
         Caller::Browser(auth) => {
-            let intent = if grant.is_none() { Intent::End } else { Intent::Give };
+            let intent = if grant.is_none() {
+                Intent::End
+            } else {
+                Intent::Give
+            };
             (Context::open(state, auth, ws, intent).await?, None)
         }
-        Caller::Setup(ctx, a) if matches!(decision, Link { .. }) && ctx.workspace == ws => (*ctx, Some(a)),
+        Caller::Setup(ctx, a) if matches!(decision, Link { .. }) && ctx.workspace == ws => {
+            (*ctx, Some(a))
+        }
         _ => return Err(Error::Refused),
     };
     let (share, last, current) = ctx.current(agent).await?;
