@@ -163,6 +163,8 @@ async fn check_cost(enabled: bool, fleet_ready: bool) {
     // separately even while the periodic Tokio timers are held. The old fixed
     // budget minus its ten identity reads is 119; callback finalization adds
     // one conversation-owner read and one transaction commit, giving 121.
+    // Reusing prompt guidance flags (#4196) removes two definition reads
+    // and three override reads from that non-identity budget.
     let identity_reads: usize = [
         "find:users",
         "find:org_memberships",
@@ -175,11 +177,11 @@ async fn check_cost(enabled: bool, fleet_ready: bool) {
     // commands so a separate Guild lookup cannot hide in the timing margin.
     assert_eq!(
         stream_by_command.get("find:feature_flag_definitions"),
-        Some(&3)
+        Some(&1)
     );
     assert_eq!(
         stream_by_command.get("find:feature_flag_overrides"),
-        Some(&5)
+        Some(&2)
     );
     assert_eq!(
         stream_by_command.get("aggregate:feature_flag_overrides"),
@@ -192,7 +194,7 @@ async fn check_cost(enabled: bool, fleet_ready: bool) {
     );
     eprintln!("ordinary stream {stream_commands}, identity {identity_reads}, stop {stop_commands}");
     assert!(
-        stream_commands - identity_reads <= 121,
+        stream_commands - identity_reads <= 116,
         "foreground commands: {stream_commands}; identity reads: {identity_reads}; by command: {stream_by_command:?}; periodic Stop reads: {}",
         stop_polls.load(Ordering::SeqCst),
     );
