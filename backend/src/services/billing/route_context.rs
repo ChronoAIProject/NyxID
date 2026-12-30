@@ -530,6 +530,31 @@ impl BillingRouteContext {
         component.max_quantity.min(ceiling)
     }
 
+    /// The tariff may cover more candidates or invocations than this route reserved.
+    pub(crate) fn model_usage(
+        &self,
+        evidence: &super::model_usage::Evidence,
+    ) -> crate::errors::AppResult<crate::models::service_billing::PlatformUsage> {
+        let selected = self
+            .model_tariff
+            .as_ref()
+            .ok_or_else(|| super::model_tariffs::unavailable("missing_tariff"))?;
+        let usage = selected.usage(evidence)?;
+        let vector = usage
+            .model_charges
+            .as_ref()
+            .ok_or_else(|| super::model_tariffs::unavailable("missing_usage_evidence"))?;
+        if selected.tariff().components.iter().any(|c| {
+            vector
+                .quantities
+                .get(&c.lago_metric_code)
+                .is_none_or(|n| *n < 0 || *n > self.model_component_ceiling(c))
+        }) {
+            return Err(super::model_tariffs::unavailable("invalid_usage_evidence"));
+        }
+        Ok(usage)
+    }
+
     pub fn platform_specs(&self) -> impl Iterator<Item = (BillingMetric, &str)> {
         std::iter::once((
             self.platform_metric,

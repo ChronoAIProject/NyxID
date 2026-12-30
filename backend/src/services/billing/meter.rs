@@ -447,7 +447,12 @@ async fn persist_settlement_intent_inner(
             .model_charges
             .as_ref()
             .ok_or_else(|| super::model_tariffs::unavailable("missing_usage_evidence"))?;
-        if selected.usage(&vector.native_usage)?.model_charges.as_ref() != Some(vector) {
+        if ctx
+            .model_usage(&vector.native_usage)?
+            .model_charges
+            .as_ref()
+            != Some(vector)
+        {
             return Err(super::model_tariffs::unavailable(
                 "invalid_normalized_usage",
             ));
@@ -455,12 +460,6 @@ async fn persist_settlement_intent_inner(
         if vector.tariff_id != selected.tariff().id
             || vector.public_model != selected.tariff().public_model
             || vector.quantities.len() != selected.tariff().components.len()
-            || selected.tariff().components.iter().any(|c| {
-                vector
-                    .quantities
-                    .get(&c.lago_metric_code)
-                    .is_none_or(|n| *n < 0 || *n > ctx.model_component_ceiling(c))
-            })
             || platform.reported_model.is_some()
         {
             return Err(super::model_tariffs::unavailable("invalid_usage_evidence"));

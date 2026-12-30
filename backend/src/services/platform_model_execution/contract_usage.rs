@@ -304,6 +304,12 @@ pub(super) fn gemini_finish(reason: &Value, family_contract: bool) -> GeminiFini
     }
 }
 
+pub(super) fn gpt_oss_finished(choice: &Value) -> bool {
+    choice["finish_reason"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty())
+}
+
 /// Non-stream responses must carry terminal evidence too. A cumulative usage
 /// object on a queued/in-progress response is not the final billed quantity.
 pub(super) fn final_response(native: Native, body: &Value, family_contract: bool) -> AppResult<()> {
@@ -318,7 +324,9 @@ pub(super) fn final_response(native: Native, body: &Value, family_contract: bool
                 && gemini_finish(&body["candidates"][0]["finishReason"], family_contract)
                     == GeminiFinish::Terminal
         }
-        Native::GptOss => false,
+        Native::GptOss => body["choices"]
+            .as_array()
+            .is_some_and(|choices| choices.len() == 1 && gpt_oss_finished(&choices[0])),
     };
     if !terminal {
         return Err(invalid_response());

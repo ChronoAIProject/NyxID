@@ -774,8 +774,9 @@ The `gpt-oss-120b-maas` native ID is an exact reviewed equivalent of public
 `max_tokens` bound and final SSE usage are used without assuming OpenAI-only
 options or cache/reasoning counters. Other MaaS models need reviewed fixture
 certification before they can execute.
-GPT-OSS checkpoints and final settlement require [usage at or after the finish
-reason](BILLING_EXACT_ACCOUNTING.md#stream-usage-checkpoints). Neither `[DONE]`
+GPT-OSS requires a non-empty string `finish_reason` in the single JSON choice
+or the streamed choice. Checkpoints and final settlement require [usage at or
+after that finish reason](BILLING_EXACT_ACCOUNTING.md#stream-usage-checkpoints). Neither `[DONE]`
 nor a finish reason alone makes earlier counters final. If a read exceeds the
 response limit, delivery fails and the same usage rules apply to complete
 events within the limit.

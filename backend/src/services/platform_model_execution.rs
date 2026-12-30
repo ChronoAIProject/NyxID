@@ -789,12 +789,11 @@ pub(crate) async fn consume(
         _slot,
         _leases,
     } = accepted;
-    let id = metered
+    let route = metered
         .route
         .as_ref()
-        .ok_or_else(adapters::invalid_response)?
-        .billing_request_id
-        .clone();
+        .ok_or_else(adapters::invalid_response)?;
+    let id = route.billing_request_id.clone();
     let mut remaining = plan.tariff.tariff().bounds.max_response_bytes as usize;
     let mut decoder = stream::Decoder::new(native).with_contract(&plan.tariff.tariff().contract);
     let mut checkpoints = ctx.billing.stream_checkpoints(
@@ -839,7 +838,7 @@ pub(crate) async fn consume(
                     }
                     if !reports.is_empty() && checkpoints.is_enabled() {
                         let charges = reports.into_iter().map(|report| {
-                            plan.tariff.usage(&report?.evidence()).ok()?.model_charges
+                            route.model_usage(&report?.evidence()).ok()?.model_charges
                         });
                         checkpoints.chat_observations(charges).await;
                     }
@@ -859,7 +858,7 @@ pub(crate) async fn consume(
                                 evidence.writes.entry(*ttl).or_insert(0);
                             }
                         }
-                        plan.tariff.usage(&evidence).ok()?.model_charges
+                        route.model_usage(&evidence).ok()?.model_charges
                     });
                     checkpoints.model_observation(protocol, charges).await;
                 }
@@ -956,7 +955,9 @@ pub(crate) async fn consume(
             } else {
                 serde_json::from_slice(&buffer).map_err(|_| adapters::invalid_response())?
             };
-            if native == adapters::Native::Gemini || family_contract {
+            if matches!(native, adapters::Native::Gemini | adapters::Native::GptOss)
+                || family_contract
+            {
                 contract_usage::final_response(native, &body, family_contract)?;
             }
             let usage = if native == adapters::Native::Gemini {
@@ -1008,7 +1009,7 @@ pub(crate) async fn consume(
             evidence.writes.entry(*ttl).or_insert(0);
         }
     }
-    let usage = match plan.tariff.usage(&evidence) {
+    let usage = match route.model_usage(&evidence) {
         Ok(v) => v,
         Err(error) => {
             pending(ctx.db, &id, "invalid_usage_contract", Some(status), None).await?;

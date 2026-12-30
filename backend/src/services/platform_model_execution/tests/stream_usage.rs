@@ -5,21 +5,47 @@ use crate::{
 };
 use bytes::Bytes;
 
+enum Reply {
+    Stream(Vec<Bytes>),
+    Json(Value),
+}
+
 // Supply explicit reads after normal funded dispatch so the HTTP stack cannot
 // join the two reports or split the invalid tail into a separate read.
-async fn interrupted_stream(
+async fn consume_reply(
     native: Native,
-    reads: Vec<Bytes>,
+    reply: Reply,
     lose_lease: Option<Phase>,
 ) -> (mongodb::Database, String, Box<ModelChargeVector>) {
     let (state, mut plan, mut request) = fixture(native, true).await;
-    request.streaming = true;
-    request.body["stream"] = json!(true);
+    if native == Native::GptOss {
+        let mut tariff = plan.tariff.tariff().clone();
+        tariff.bounds.max_candidates = 2;
+        plan.tariff = billing::model_tariffs::select(
+            &plan.offering,
+            &plan.model.id,
+            CredentialClass::NyxidManagedMaster,
+            &BTreeMap::new(),
+            &[tariff],
+            &HashMap::new(),
+            Utc::now(),
+            900,
+        )
+        .unwrap();
+    }
+    let response = match &reply {
+        Reply::Json(body) => ResponseTemplate::new(200).set_body_json(body),
+        Reply::Stream(_) => {
+            request.streaming = true;
+            request.body["stream"] = json!(true);
+            ResponseTemplate::new(200).set_body_raw(events(native), "text/event-stream")
+        }
+    };
     let server = MockServer::start().await;
     token_mock(&server).await;
     Mock::given(method("POST"))
         .and(path_regex("^/v1/"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(events(native), "text/event-stream"))
+        .respond_with(response)
         .expect(1)
         .mount(&server)
         .await;
@@ -36,14 +62,16 @@ async fn interrupted_stream(
         .unwrap()
         .billing_request_id
         .clone();
-    let reads = reads.into_iter().map(Ok).chain([Err(std::io::Error::from(
-        std::io::ErrorKind::ConnectionReset,
-    ))]);
-    accepted.response =
-        http::Response::new(reqwest::Body::wrap_stream(tokio_stream::iter(reads))).into();
+    if let Reply::Stream(reads) = reply {
+        let reads = reads.into_iter().map(Ok).chain([Err(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        ))]);
+        accepted.response =
+            http::Response::new(reqwest::Body::wrap_stream(tokio_stream::iter(reads))).into();
+    }
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let lease = accepted.lease_lost.clone();
-    let run = consume(&ctx, &plan, accepted, Some(&tx));
+    let run = consume(&ctx, &plan, accepted, request.streaming.then_some(&tx));
     let result = if let Some(phase) = lose_lease {
         lose_lease_at(phase, lease, run).await
     } else {
@@ -79,7 +107,7 @@ async fn gpt_oss_incomplete_report_withdraws_checkpoint_across_reads() {
         } else {
             vec![bytes::Bytes::from(format!("{first}{later}"))]
         };
-        let (db, id, expected) = interrupted_stream(Native::GptOss, reads, None).await;
+        let (db, id, expected) = consume_reply(Native::GptOss, Reply::Stream(reads), None).await;
         let meters = db.collection::<Document>("usage_meter");
         assert_eq!(
             db.collection::<Document>(ATTEMPTS)
@@ -156,17 +184,35 @@ async fn gpt_oss_checkpoint_and_settled_units_follow_events_across_reads() {
     let text = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"more\"}}]}\n\n";
     let done = "data: [DONE]\n\n";
     let overflow = format!(": {}\n\n", " ".repeat(limit));
+    let over = report(129);
+    let below = report(127);
+    let at = report(128);
+    let malformed = [
+        json!(false),
+        json!(true),
+        json!(0),
+        json!(1.5),
+        json!(""),
+        json!({}),
+        json!([]),
+    ];
+    let invalid_finishes = malformed.each_ref().map(|reason| {
+        let event = json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]});
+        format!("data: {event}\n\n")
+    });
     #[derive(Clone, Copy)]
-    enum Outcome {
+    enum Outcome<'a> {
         Withdrawn,
         Interim,
         Recovered,
         Final,
         LeaseLost(Phase),
+        InvalidFinish(&'a Value),
+        Corrected(i64),
     }
     use Outcome::*;
     let mut failures = Vec::new();
-    for (case, events, outcome) in [
+    let mut cases = vec![
         (
             "repeated finish",
             vec![finish, &first, incomplete, finish],
@@ -208,11 +254,57 @@ async fn gpt_oss_checkpoint_and_settled_units_follow_events_across_reads() {
             vec![finish, &first, &lower, done, &overflow],
             Final,
         ),
-    ] {
-        for (layout, reads) in read_layouts(&events).into_iter().enumerate() {
+        ("over limit", vec![finish, &over, done], Interim),
+        ("over limit disconnect", vec![finish, &over], Interim),
+        (
+            "over limit replacement",
+            vec![finish, &first, &over],
+            Withdrawn,
+        ),
+        (
+            "below limit",
+            vec![finish, &over, &below, done],
+            Corrected(127),
+        ),
+        (
+            "below limit disconnect",
+            vec![finish, &over, &below],
+            Corrected(127),
+        ),
+        ("at limit", vec![finish, &over, &at, done], Corrected(128)),
+        (
+            "at limit disconnect",
+            vec![finish, &over, &at],
+            Corrected(128),
+        ),
+    ];
+    for (reason, frame) in malformed.iter().zip(&invalid_finishes) {
+        cases.push((
+            "invalid finish",
+            vec![frame, &first, done],
+            InvalidFinish(reason),
+        ));
+    }
+    for (case, events, outcome) in cases {
+        let mut replies: Vec<_> = read_layouts(&events)
+            .into_iter()
+            .map(Reply::Stream)
+            .collect();
+        if let InvalidFinish(reason) = outcome {
+            let mut body: Value = serde_json::from_str(Native::GptOss.fixture()).unwrap();
+            body["choices"][0]["finish_reason"] = reason.clone();
+            replies.push(Reply::Json(body));
+        }
+        for (layout, reply) in replies.into_iter().enumerate() {
+            let transport = if matches!(reply, Reply::Json(_)) {
+                "JSON"
+            } else {
+                "SSE"
+            };
             let (sequence, output, recover, lose_lease) = match outcome {
                 Withdrawn => (2, None, false, None),
-                Interim => (0, None, false, None),
+                Interim | InvalidFinish(_) => (0, None, false, None),
+                Corrected(n) => (1, Some(n), events.last() != Some(&done), None),
                 Recovered => (3, Some(21), true, None),
                 Final => (2, Some(10), false, None),
                 LeaseLost(phase) => {
@@ -226,7 +318,10 @@ async fn gpt_oss_checkpoint_and_settled_units_follow_events_across_reads() {
                         lower_end
                     };
                     let mut received = 0;
-                    for read in &reads {
+                    let Reply::Stream(reads) = &reply else {
+                        unreachable!()
+                    };
+                    for read in reads {
                         received += read.len();
                         if received >= gate_at {
                             break;
@@ -239,17 +334,14 @@ async fn gpt_oss_checkpoint_and_settled_units_follow_events_across_reads() {
                     }
                 }
             };
-            let (db, id, mut expected) =
-                interrupted_stream(Native::GptOss, reads, lose_lease).await;
+            let (db, id, mut expected) = consume_reply(Native::GptOss, reply, lose_lease).await;
             let meters = db.collection::<UsageMeterRow>("usage_meter");
             let checkpoint = meters
                 .find_one(doc! {"billing_request_id":&id,"usage_checkpoint":{"$type":"object"}})
                 .await
                 .unwrap()
                 .and_then(|row| row.usage_checkpoint);
-            let promoted = billing::usage_checkpoint::recover_request(&db, &id, None)
-                .await
-                .unwrap();
+            let promoted = billing::usage_checkpoint::recover_request(&db, &id, None).await;
             let attempt = db
                 .collection::<Document>(ATTEMPTS)
                 .find_one(doc! {"_id":&id})
@@ -272,7 +364,10 @@ async fn gpt_oss_checkpoint_and_settled_units_follow_events_across_reads() {
             for row in &rows {
                 let index = match row.metric {
                     BillingMetric::InputTokens => 0,
-                    BillingMetric::OutputTokens => 1,
+                    BillingMetric::OutputTokens => {
+                        assert_eq!(row.model_tariff.as_ref().unwrap().max_quantity, 128);
+                        1
+                    }
                     BillingMetric::Requests => 2,
                     _ => unreachable!(),
                 };
@@ -314,13 +409,18 @@ async fn gpt_oss_checkpoint_and_settled_units_follow_events_across_reads() {
             };
             if !matches
                 || !funding_matches
-                || promoted != u64::from(recover) * 3
+                || promoted.as_ref().ok().copied() != Some(u64::from(recover) * 3)
                 || units != wanted
                 || state != expected_state
             {
                 let saved = checkpoint.map(|c| (c.sequence, c.final_report, c.evidence.output));
+                let reason = if let InvalidFinish(reason) = outcome {
+                    reason.to_string()
+                } else {
+                    String::new()
+                };
                 failures.push(format!(
-                    "{case}, layout {layout}: checkpoint {saved:?}, units {units:?}, promoted {promoted}, attempt {state}, funding matches {funding_matches}"
+                    "{case} {reason} {transport}, layout {layout}: checkpoint {saved:?}, units {units:?}, promoted {promoted:?}, attempt {state}, funding matches {funding_matches}"
                 ));
             }
             db.drop().await.unwrap();
@@ -338,7 +438,7 @@ async fn terminal_usage_before_invalid_utf8_settles_once_across_reads() {
             vec![bytes::Bytes::from([&frames[..], &tail[..]].concat())],
             vec![frames, tail],
         ] {
-            let (db, id, expected) = interrupted_stream(native, reads, None).await;
+            let (db, id, expected) = consume_reply(native, Reply::Stream(reads), None).await;
             assert_eq!(
                 db.collection::<Document>(ATTEMPTS)
                     .count_documents(doc! {"_id":&id,"state":"evidence_saved"})

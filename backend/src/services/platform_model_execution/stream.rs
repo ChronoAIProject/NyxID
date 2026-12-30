@@ -446,8 +446,8 @@ impl Decoder {
                                 }
                             }
                         }
-                        if let Some(reason) = c.get("finish_reason").filter(|r| !r.is_null()) {
-                            self.body["choices"][0]["finish_reason"] = reason.clone();
+                        if super::contract_usage::gpt_oss_finished(c) {
+                            self.body["choices"][0]["finish_reason"] = c["finish_reason"].clone();
                         }
                     }
                     if let Some(usage) = data.get("usage").filter(|u| !u.is_null()) {

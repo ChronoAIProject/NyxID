@@ -860,8 +860,9 @@ that stream; bytes and normal finalization continue unchanged. Text, interim,
 private ChatGPT, Gemini, individual image and unknown reports add no writes.
 Anthropic interim counters merge in memory. Duplicate final reports are skipped.
 A later ambiguous relay report can withdraw a prior eligible checkpoint once.
-Platform models checkpoint only usage validated by their selected contract and
-tariff. GPT-OSS decodes all complete events in each read through the response
+Platform models checkpoint only usage validated by their selected contract,
+tariff and the component ceilings used for reservation and settlement.
+GPT-OSS decodes all complete events in each read through the response
 byte limit before saving a checkpoint. Usage before the finish reason remains
 interim even after `[DONE]`. At or after the finish reason, an incomplete
 replacement withdraws the previous checkpoint and a later valid correction can
