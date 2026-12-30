@@ -165,7 +165,7 @@ async fn metrics_export_all_fixed_series_and_retain_failures_across_scrapes() {
     // product HTTP outcomes, and server milestones.
     assert_eq!(
         initial.len(),
-        58 + 34 * 20 + 1 + 24 + 17 * 7 + 17 + 2 * 16 + 2 + 18 * (14 + 16)
+        58 + metrics::FIXED_PHASE_SAMPLES + 1 + 24 + 17 * 7 + 17 + 2 * 16 + 2
     );
     assert_eq!(initial["nyxid_draining"], 0.0);
     for job in [
@@ -377,7 +377,7 @@ async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
             .lines()
             .filter(|line| !line.starts_with('#'))
             .count(),
-        58 + 34 * 20 + 1 + 24 + 17 * 7 + 17 + 2 * 16 + 2 + 18 * (14 + 16)
+        58 + metrics::FIXED_PHASE_SAMPLES + 1 + 24 + 17 * 7 + 17 + 2 * 16 + 2
     );
     assert_eq!(sample(&initial, "nyxid_draining"), 0.0);
     for (job, status) in jobs.snapshot() {
