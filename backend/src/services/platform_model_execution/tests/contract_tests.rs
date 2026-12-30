@@ -543,7 +543,7 @@ async fn unsupported_usage_preserves_holds_without_fallback_or_recovery_redispat
 }
 
 #[test]
-fn modern_thinking_stays_private_and_claude_thinking_with_tools_is_refused() {
+fn modern_thinking_stays_private_and_inconsistent_tool_stops_are_refused() {
     for native in [Native::Claude, Native::Gemini] {
         let (mut plan, _) = configuration(native, native == Native::Gemini);
         let name = plan.model.public_id.trim_start_matches("nyxid/").to_owned();

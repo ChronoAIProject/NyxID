@@ -890,6 +890,7 @@ as on the [work item](#permission-modes-and-waiting-for-a-person).
 The directory counts distinct read and unread ask notices in the person's
 inbox plus these permissions for entered, active workspaces. Mark incomplete
 reads explicitly and keep the ordinary directory and waits pages usable.
+Shortening the text of a row does not make the list incomplete.
 
 On the existing signed-in agent list, project the string at
 `extensions["nyxid.ai/computer"]` as `computer`. Omit missing, blank,

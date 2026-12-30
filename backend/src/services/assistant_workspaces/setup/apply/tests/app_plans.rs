@@ -126,6 +126,11 @@ async fn workspace_plan_oauth_proxy_can_prepare_and_track_but_cannot_decide() {
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(response["status"], "waiting");
     let id = response["id"].as_str().unwrap();
+    let origin = f.state.config.frontend_url.trim_end_matches('/');
+    assert_eq!(
+        response["window_url"],
+        format!("{origin}/assistant/review/plans/{id}")
+    );
     let (status, info) = request("GET", &format!("{path}/{id}"), "", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(info["agents"], json!([{"ref":"boss","agent_id":null}]));
@@ -181,6 +186,94 @@ async fn workspace_plan_oauth_proxy_can_prepare_and_track_but_cannot_decide() {
     let own = send(&f, &first, "create", &body()).await.unwrap();
     assert_ne!(own["id"], response["id"]);
     assert_eq!(plans::get(&f.state, &first, id).await, Err(Error::Missing));
+}
+
+fn decline_draft(card: &Value) -> Request {
+    Request::Stop(
+        serde_json::from_value(json!({
+            "version":card["version"],"digest":card["digest"],"draft_only":true
+        }))
+        .unwrap(),
+    )
+}
+
+fn refresh(body: &Value) -> Request {
+    let raw = RawValue::from_string(body.to_string()).unwrap();
+    Request::Edit(Edit::parse(&raw).unwrap())
+}
+
+#[tokio::test]
+async fn app_plan_window_refreshes_access_without_replacing_the_plan() {
+    let (f, person) = fixture().await;
+    let auth = app(&f).await;
+    let receipt = send(&f, &auth, "refresh", &body()).await.unwrap();
+    let id = receipt["id"].as_str().unwrap();
+    let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    let confirmed = signed(&f, person, id, confirm(&card, "boss"))
+        .await
+        .unwrap();
+    assert_eq!(confirmed["confirmed_agents"], json!(["boss"]));
+    f.state
+        .db
+        .collection::<Document>(assistant_agent::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&f.chat.agent_id},
+            doc! {"$set":{"access_mode_override":"autopilot"}},
+        )
+        .await
+        .unwrap();
+    let stale = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    assert_eq!(stale["needs_review"], true);
+    assert_eq!(stale["confirm_team"], false);
+    let request = json!({
+        "version":card["version"], "digest":card["digest"], "plan":card["plan"], "refresh_only":true
+    });
+    let mut renamed = request.clone();
+    renamed["plan"]["name"] = json!("Private edit");
+    let mut changed_limit = request.clone();
+    changed_limit["daily_starts"] = json!(100);
+    for changed in [renamed, changed_limit] {
+        assert_eq!(
+            signed(&f, person, id, refresh(&changed)).await,
+            Err(Error::Invalid)
+        );
+    }
+    let next = signed(&f, person, id, refresh(&request)).await.unwrap();
+    assert_eq!(next["version"], 2);
+    assert_ne!(next["digest"], card["digest"]);
+    assert_eq!(next["prepared_by"], "Team planner");
+    assert_eq!(next["agents"][0]["mode"], "autopilot");
+    assert_eq!(next["confirmed_agents"], json!([]));
+    assert_eq!(next["confirm_team"], true);
+    assert_eq!(next["daily_starts"], 39);
+    assert_eq!(next["expires_at"], card["expires_at"]);
+    assert_eq!(
+        plans::get(&f.state, &auth, id).await.unwrap()["status"],
+        "waiting"
+    );
+    assert_eq!(
+        signed(&f, person, id, click(&stale, false)).await,
+        Err(Error::Changed)
+    );
+    signed(&f, person, id, decline_draft(&next)).await.unwrap();
+    assert_eq!(
+        plans::get(&f.state, &auth, id).await.unwrap()["status"],
+        "stopped"
+    );
+}
+
+#[tokio::test]
+async fn app_plan_window_declines_a_new_workspace_without_creating_it() {
+    let (f, person) = fixture().await;
+    let auth = app(&f).await;
+    let receipt = send(&f, &auth, "new", &body()).await.unwrap();
+    let id = receipt["id"].as_str().unwrap();
+    let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    let declined = signed(&f, person, id, decline_draft(&card)).await.unwrap();
+    assert_eq!(declined["progress"]["status"], "stopped");
+    let outcome = plans::get(&f.state, &auth, id).await.unwrap();
+    assert_eq!(outcome["status"], "stopped");
+    assert!(outcome["workspace_id"].is_null());
 }
 
 #[tokio::test]
@@ -271,6 +364,10 @@ async fn workspace_plan_one_press_registers_new_keys_shares_bot_and_sets_departm
     assert!(records.lock().unwrap().writes.is_empty());
     signed(&f, person, id, click(&card, false)).await.unwrap();
     signed(&f, person, id, click(&card, false)).await.unwrap();
+    assert_eq!(
+        signed(&f, person, id, decline_draft(&card)).await,
+        Err(Error::Changed)
+    );
     let done = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let state = plans::get(&f.state, &auth, id).await.unwrap();
@@ -369,6 +466,7 @@ async fn workspace_plan_private_edits_keep_app_names_only_for_the_same_keys() {
             person,
             id,
             Request::Edit(Edit {
+                refresh_only: false,
                 version,
                 digest: card["digest"].as_str().unwrap().into(),
                 plan: serde_json::from_value(plan.clone()).unwrap(),
@@ -551,6 +649,7 @@ async fn workspace_plan_mixed_team_needs_individual_review_and_edits_detach_the_
         person,
         id,
         Request::Edit(Edit {
+            refresh_only: false,
             version: 1,
             digest: card["digest"].as_str().unwrap().into(),
             plan: serde_json::from_value(edited).unwrap(),
@@ -599,6 +698,13 @@ async fn workspace_plan_stale_keys_and_stopped_or_failed_setups_never_restart_on
     keys.update_one(doc! {"_id":&key}, doc! {"$set":{"scopes":"read"}})
         .await
         .unwrap();
+    let review = json!({
+        "version":card["version"], "digest":card["digest"], "plan":card["plan"], "refresh_only":true
+    });
+    assert_eq!(
+        signed(&f, person, id, refresh(&review)).await,
+        Err(schema::issue("agents[0].id", "unknown_agent"))
+    );
     assert_eq!(
         signed(&f, person, id, click(&card, false)).await,
         Err(Error::Changed)

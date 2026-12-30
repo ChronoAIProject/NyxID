@@ -837,6 +837,11 @@ decision controls. Layer transitions obey both reduced-motion settings.
 
 ### Approval cards
 
+The connected app review window shows one decision without chat or navigation.
+Use a single scrolling column, the compact request title, the signed-in
+account and a deadline. Keep the final detail above the actions in the same
+scroll flow. Allow text and actions to wrap at 360 px.
+
 Approval cards look the same on the Approvals page (`variant="page"`) and inside a chat:
 
 - A top line ("Waiting for your OK" in chat, "NyxBot is asking" on the page) with the time left.

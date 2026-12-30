@@ -1,4 +1,4 @@
-//! Private Gemini function-call state. The Chat DTOs never serialize this map.
+//! Private provider function-call state. The Chat DTOs never serialize this map.
 use super::{Context, Plan, Request, adapters};
 use crate::{
     crypto::{
@@ -82,7 +82,10 @@ pub(super) async fn load(
     request: &Request,
 ) -> AppResult<Signatures> {
     let mut signatures = Signatures::default();
-    if plan.model.family != ModelFamily::Gemini {
+    if !(plan.model.family == ModelFamily::Gemini
+        || plan.model.family == ModelFamily::Claude
+            && super::certification::family_contract(&plan.tariff.tariff().contract))
+    {
         return Ok(signatures);
     }
     let ids: Vec<_> = request.body["messages"]

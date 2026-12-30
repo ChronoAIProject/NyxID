@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Clock3 } from "lucide-react";
 import { SIGNIN_LIST_CLASS } from "@/components/auth/login-provider-row";
 import { useLoginAppearance } from "@/components/auth/signin-look";
-import { resolveTrustedAuthReturnTo } from "@/lib/return-url";
+import { resumeAuthReturnTo } from "@/lib/return-url";
 
 export function LoginPage() {
   useUiTranslation();
@@ -36,8 +36,8 @@ export function LoginPage() {
     const retry = async () => {
       setRetrying(true);
       try {
-        if (await checkAuth()) {
-          window.location.assign(resolveTrustedAuthReturnTo(returnTo) ?? "/services");
+        if (await checkAuth() && !resumeAuthReturnTo(returnTo)) {
+          window.location.assign("/services");
         }
       } finally {
         setRetrying(false);

@@ -603,8 +603,11 @@ activity or the optional management feature. It walks at most 16 rows per page
 using the `source, occupies_account_slot, _id` index, a renewable cluster lease
 and durable cursor. Pages run on a 30-second tick; a completed pass rests five
 minutes. Each row has a 15-second budget, and failures do not stop later rows.
-No ordinary proxy, MCP or turn request gains a read. The worker makes exact
-owner-authorized GETs only, without proxy metering, billing or request-rate use.
+No ordinary proxy, MCP or turn request gains a read. The worker only
+reads: exact owner-authorized GETs, and for a covered creation the outcome lookup
+of CMA (a POST that changes nothing). None of them uses proxy metering, billing
+or the request rate. That lookup needs the same CMA service and address. A changed
+identity policy does not stop it (`docs/ENV.md#cma-covered-creation-evidence`).
 
 Saved lifecycle/Agent/sandbox receipts use the existing deployment and identity
 checks to complete association and creation journaling. Confirmed journals and

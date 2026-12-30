@@ -49,6 +49,15 @@ pub(super) fn invalid_response() -> AppError {
     AppError::BillingProviderUnavailable("model_usage_pending".into())
 }
 
+pub(super) fn google_refusal_status(status: u16) -> Option<&'static str> {
+    match status {
+        401 => Some("UNAUTHENTICATED"),
+        403 => Some("PERMISSION_DENIED"),
+        429 => Some("RESOURCE_EXHAUSTED"),
+        _ => None,
+    }
+}
+
 /// Only documented pre-inference error envelopes certify zero consumption.
 /// A status alone (including 429 from an intermediary) is not such evidence.
 pub(super) fn zero_consumption(native: Native, status: u16, body: &[u8]) -> bool {
@@ -79,12 +88,7 @@ pub(super) fn zero_consumption(native: Native, status: u16, body: &[u8]) -> bool
     let kind = value["error"]["type"].as_str();
     let code = value["error"]["code"].as_str();
     let google = value["error"]["code"].as_u64() == Some(u64::from(status))
-        && matches!(
-            (status, value["error"]["status"].as_str()),
-            (401, Some("UNAUTHENTICATED"))
-                | (403, Some("PERMISSION_DENIED"))
-                | (429, Some("RESOURCE_EXHAUSTED"))
-        );
+        && google_refusal_status(status).is_some_and(|s| value["error"]["status"] == s);
     match native {
         Native::Gemini | Native::GptOss => google,
         Native::Claude => {
@@ -357,6 +361,7 @@ pub(super) struct Prepared {
     pub native: Native,
     pub url: String,
     pub body: Value,
+    pub claude_prefix: Option<super::claude::Prefix>,
 }
 fn vertex_base(project: &str, location: &str) -> String {
     let host = if location == "global" {
@@ -594,11 +599,24 @@ pub(super) fn prepare_with_signatures(
     };
     super::certification::certify(native, &route.target, tariff, request.has_images())?;
     super::certification::request_limits(native, &request.images)?;
+    let mut claude_prefix = None;
     let mut body = match native {
         Native::Gemini => gemini_request(request, signatures)?,
         Native::Claude => {
-            crate::services::pool_ai_service::validate_translated_chat(&request.body, true)?;
             let mut body = crate::services::pool_ai_service::anthropic_request(&request.body)?;
+            super::claude::prepare_request(&native_model, &mut body)?;
+            if super::certification::family_contract(&tariff.contract) {
+                claude_prefix = Some(super::claude::restore(
+                    &mut body,
+                    &request.body,
+                    route,
+                    signatures,
+                )?);
+            } else {
+                for message in body["messages"].as_array_mut().ok_or_else(unsupported)? {
+                    super::claude::omit_blank_text(&mut message["content"])?;
+                }
+            }
             body["max_tokens"] = json!(request.max_output);
             if matches!(route.target, RouteTarget::VertexPublisher { .. }) {
                 body.as_object_mut()
@@ -649,33 +667,62 @@ pub(super) fn prepare_with_signatures(
     {
         return Err(unsupported());
     }
-    Ok(Prepared { native, url, body })
+    Ok(Prepared {
+        native,
+        url,
+        body,
+        claude_prefix,
+    })
+}
+
+// Keep only the three certified counters per GPT-OSS observation. A read
+// can contain many corrections, but only its final state needs a stored vector.
+pub(super) struct GptOssUsage {
+    input: i64,
+    output: i64,
+    total: i64,
+}
+
+impl GptOssUsage {
+    pub(super) fn parse(usage: &Value) -> AppResult<Self> {
+        fields(
+            usage,
+            &["prompt_tokens", "completion_tokens", "total_tokens"],
+        )
+        .map_err(|_| invalid_response())?;
+        let count = |key: &str| {
+            usage[key]
+                .as_i64()
+                .filter(|n| *n >= 0)
+                .ok_or_else(invalid_response)
+        };
+        Ok(Self {
+            input: count("prompt_tokens")?,
+            output: count("completion_tokens")?,
+            total: count("total_tokens")?,
+        })
+    }
+
+    pub(super) fn evidence(self) -> Evidence {
+        Evidence {
+            input: Some(self.input),
+            output: Some(self.output),
+            total: Some(self.total),
+            cache_write: Some(0),
+            requests: Some(1),
+            ..Default::default()
+        }
+    }
 }
 
 pub(super) fn evidence(native: Native, usage: &Value) -> AppResult<Evidence> {
     if !usage.is_object() {
         return Err(invalid_response());
     }
-    let mut e = if native == Native::GptOss {
-        // The documented MaaS fixture certifies aggregate prompt/completion
-        // counts only. Separate cache/reasoning prices require another mapping.
-        fields(
-            usage,
-            &["prompt_tokens", "completion_tokens", "total_tokens"],
-        )
-        .map_err(|_| invalid_response())?;
-        fn n(v: &Value, k: &str) -> AppResult<i64> {
-            v[k].as_i64()
-                .filter(|n| *n >= 0)
-                .ok_or_else(invalid_response)
-        }
-        Evidence {
-            input: Some(n(usage, "prompt_tokens")?),
-            output: Some(n(usage, "completion_tokens")?),
-            total: Some(n(usage, "total_tokens")?),
-            ..Default::default()
-        }
-    } else if native == Native::Gemini {
+    if native == Native::GptOss {
+        return Ok(GptOssUsage::parse(usage)?.evidence());
+    }
+    let mut e = if native == Native::Gemini {
         let mut e =
             model_usage::parse_usage(native.family(), usage).map_err(|_| invalid_response())?;
         // ProtoJSON omits zero scalars. Prompt and total anchor the final
@@ -721,6 +768,7 @@ pub(super) struct Output {
     pub text: String,
     pub calls: Vec<Value>,
     pub signatures: super::signatures::Signatures,
+    pub claude_turn: Option<super::claude::Turn>,
     pub finish: &'static str,
 }
 pub(super) fn gemini_call_signature(
@@ -763,6 +811,7 @@ pub(super) fn output(
         text: String::new(),
         calls: vec![],
         signatures: Default::default(),
+        claude_turn: None,
         finish: "stop",
     };
     let mut call = |name: &Value, args: Value, signature: Option<&str>| -> AppResult<()> {
@@ -789,25 +838,34 @@ pub(super) fn output(
             if body["type"] != "message" {
                 return Err(invalid_response());
             }
-            out.finish = match body["stop_reason"].as_str() {
-                Some("end_turn" | "stop_sequence") => "stop",
-                Some("tool_use") => "tool_calls",
-                Some("max_tokens") => "length",
-                _ => return Err(invalid_response()),
-            };
+            out.finish = super::claude::finish(&body["stop_reason"])?;
+            if body["stop_reason"] == "schema_enforcement_failed" {
+                return Ok(out);
+            }
             let parts = body["content"].as_array().ok_or_else(invalid_response)?;
-            let has_tool = parts.iter().any(|p| p["type"] == "tool_use");
+            let mut thinking = false;
             for p in parts {
                 match p["type"].as_str() {
                     Some("text") => out
                         .text
                         .push_str(p["text"].as_str().ok_or_else(invalid_response)?),
-                    Some("thinking" | "redacted_thinking") if family_contract && !has_tool => {}
-                    Some("tool_use") if p["input"].is_object() => {
+                    Some("thinking" | "redacted_thinking") if family_contract => thinking = true,
+                    Some(kind)
+                        if body["stop_reason"] == "pause_turn"
+                            && super::claude::server_block(kind) => {}
+                    // Never execute partial or refused tools.
+                    Some("tool_use") if matches!(out.finish, "content_filter" | "length") => {}
+                    Some("tool_use") if out.finish == "tool_calls" && p["input"].is_object() => {
                         call(&p["name"], p["input"].clone(), None)?
                     }
                     _ => return Err(invalid_response()),
                 }
+            }
+            if out.finish == "tool_calls" && out.calls.is_empty() {
+                return Err(invalid_response());
+            }
+            if thinking && !out.calls.is_empty() {
+                out.claude_turn = Some(super::claude::Turn::capture(parts, &out)?);
             }
         }
         Native::Responses => {

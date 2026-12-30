@@ -1370,6 +1370,7 @@ async fn creation_stop_and_resume_reuses_keys_survives_draft_expiry_and_skips_go
     let id = proposal_id(&initial);
     let limit = |daily_starts| {
         Request::Edit(Edit {
+            refresh_only: false,
             version: 1,
             digest: initial["digest"].as_str().unwrap().into(),
             plan: serde_json::from_value(p.clone()).unwrap(),
@@ -1423,6 +1424,7 @@ async fn creation_stop_and_resume_reuses_keys_survives_draft_expiry_and_skips_go
     wait("paused").await;
     let resume = || {
         Request::Resume(JobRequest {
+            draft_only: false,
             key_prefix: None,
             removal_review: None,
             version: 3,
@@ -1543,6 +1545,7 @@ async fn creation_revoked_key_blocks_only_its_branch_and_never_replays_after_sev
 
 fn decision(card: &Value) -> JobRequest {
     JobRequest {
+        draft_only: false,
         key_prefix: None,
         removal_review: card["progress"]["removal_review"]
             .as_str()

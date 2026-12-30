@@ -136,6 +136,7 @@ pub(super) fn approve(card: &Value, coordinator: bool) -> Request {
 }
 pub(super) fn edit(card: &Value, plan: Value) -> Request {
     Request::Edit(Edit {
+        refresh_only: false,
         daily_starts: None,
         version: card["version"].as_i64().unwrap(),
         digest: card["digest"].as_str().unwrap().into(),

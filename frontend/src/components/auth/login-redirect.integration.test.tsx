@@ -326,6 +326,20 @@ it.each([
   },
 );
 
+it("replaces login when device sign-in resumes a local workspace review", async () => {
+  const replace = vi.spyOn(window.location, "replace").mockImplementation(() => undefined);
+  try {
+    const target = `${window.location.origin}/assistant/review/plans/${approvalId}`;
+    await open("/login", target);
+    await startAppLogin();
+    await confirmProfile();
+    await waitFor(() => expect(replace).toHaveBeenCalledExactlyOnceWith(target));
+    expect(assign).not.toHaveBeenCalled();
+  } finally {
+    replace.mockRestore();
+  }
+});
+
 it("retains a configured backend return URL after app session restoration", async () => {
   vi.stubEnv("VITE_BACKEND_URL", "https://api.example.test/api/v1");
   const target =

@@ -96,6 +96,7 @@ export const DashboardPage = lazy(() =>
 export const AssistantPage = lazy(() =>
   import("@/pages/assistant").then((m) => ({ default: m.AssistantPage })),
 );
+export const WorkspaceReview = lazy(() => import("@/components/assistant/workspace-review"));
 export const ApiKeyDetailPage = lazy(() =>
   import("@/pages/api-key-detail").then((m) => ({
     default: m.ApiKeyDetailPage,
