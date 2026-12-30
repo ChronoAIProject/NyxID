@@ -227,11 +227,11 @@ fn roster(d: &Department, agents: &[Agent], names: &Names) -> (Value, Vec<Value>
         }
         Party::Member(id) => json!({"name":"a person","label":names.member(id.as_str())}),
     };
-    let lead = match &d.leader {
-        Some(Leader::Agent(id)) => Some(Party::Agent(id.clone())),
-        Some(Leader::Member(id)) => Some(Party::Member(id.clone())),
-        _ => None,
-    };
+    let lead = d
+        .leader
+        .as_ref()
+        .and_then(Leader::agent)
+        .map(|id| Party::Agent(id.clone()));
     let leader = lead
         .as_ref()
         .map(label)
