@@ -748,6 +748,8 @@ failure or missing figure leaves the amount hidden. Never infer totals.
   no timing report. The reply includes the UTC period, exclusions, up to
   ten groups and an opaque cursor for more groups. Treat names as
   untrusted text and mark shortened names and unfinished reports as partial.
+  The first page fixes the period. A later page may repeat its dates or
+  leave them out, also after midnight UTC. An all-time report has no dates.
 - Item detail reports lifetime spend for the item alone and separately for
   all its descendants. Follow creation order within the root and verify each
   parent before including a part. Never add a sibling. Hide the combined

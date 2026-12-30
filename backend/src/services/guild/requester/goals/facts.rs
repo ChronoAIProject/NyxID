@@ -184,6 +184,9 @@ struct Position {
     after_agent: Option<String>,
     #[serde(default)]
     departments: Departments,
+    // The first page of a timing report fixes the period of all its pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timing: Option<WorkStatsQuery>,
 }
 
 // Both private department reads and held-work routing resume within a department.
@@ -565,7 +568,13 @@ fn text_page(text: &str, offset: usize) -> AppResult<(String, Option<usize>)> {
     Ok((page, next))
 }
 
-fn timing_query(args: &Value) -> AppResult<Option<WorkStatsQuery>> {
+// A later page may repeat the dates of the first one or leave them out. The
+// default period moves at midnight UTC, so it is never calculated again.
+pub(super) fn timing_query(
+    args: &Value,
+    first: Option<WorkStatsQuery>,
+    today: chrono::NaiveDate,
+) -> AppResult<Option<WorkStatsQuery>> {
     let Some(by) = args.get("timing") else {
         if ["from", "to", "all"].iter().any(|k| args.get(*k).is_some()) {
             return Err(invalid());
@@ -583,8 +592,14 @@ fn timing_query(args: &Value) -> AppResult<Option<WorkStatsQuery>> {
     }))
     .map_err(|_| invalid())?;
     query.all = query.all.filter(|all| *all);
-    if query.all.is_none() && query.from.is_none() && query.to.is_none() {
-        let today = Utc::now().date_naive();
+    let dated = query.all.is_some() || query.from.is_some() || query.to.is_some();
+    if let Some(first) = first {
+        if dated && json!(query) != json!(first) {
+            return Err(invalid());
+        }
+        return Ok(Some(first));
+    }
+    if !dated {
         let date = |d: chrono::NaiveDate| {
             d.to_string()
                 .parse()
@@ -668,11 +683,8 @@ pub(super) async fn read(
     if let Some(month) = month {
         fields.extend(["month", month, args["by"].as_str().unwrap_or("workspace")]);
     }
-    let timing = timing_query(args)?;
-    let period;
-    if let Some(query) = &timing {
-        period = serde_json::to_string(query).map_err(|_| invalid())?;
-        fields.extend(["timing", &period]);
+    if let Some(by) = args["timing"].as_str() {
+        fields.extend(["timing", by]);
     }
     let ctx = RecordContext::new(
         assistant_conversation::COLLECTION_NAME,
@@ -697,6 +709,8 @@ pub(super) async fn read(
         return Err(unavailable());
     }
     pos.finished = closed;
+    let timing = timing_query(args, pos.timing.take(), Utc::now().date_naive())?;
+    pos.timing.clone_from(&timing);
     let mut more = false;
     let mut left_out = false;
     let mut data = if let Some(mut query) = timing {
@@ -722,8 +736,12 @@ pub(super) async fn read(
         }
         page["details_incomplete"] = json!(incomplete);
         page["by"] = json!(query.by);
-        page["from"] = json!(query.from);
-        page["to"] = json!(query.to);
+        // Omitted dates stay out: a caller may repeat what it reads here.
+        for (key, date) in [("from", &query.from), ("to", &query.to)] {
+            if let Some(date) = date {
+                page[key] = json!(date);
+            }
+        }
         page["all"] = json!(query.all.unwrap_or(false));
         page["utc"] = json!(true);
         page["timing_note"] = json!(

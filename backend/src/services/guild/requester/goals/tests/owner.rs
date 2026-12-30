@@ -805,6 +805,31 @@ async fn timing_report_keeps_the_period_and_checks_membership_after_each_page() 
             changed[key] = value;
             assert!(c.call(OPEN, &changed).await.1);
         }
+        // The caller may follow a default or an all-time report with the same
+        // words, or with every filter that the first page returned.
+        for all in [false, true] {
+            let mut same = json!({"workspace":args["workspace"],"timing":"agent","limit":1});
+            if all {
+                same["all"] = json!(true);
+            }
+            let page = c.ok(OPEN, &same).await;
+            assert_eq!(page["all"], all);
+            assert_eq!(page.get("from").is_some(), !all);
+            assert_eq!(page.get("to").is_some(), !all);
+            same["cursor"] = page["next_cursor"].clone();
+            let mut copied = same.clone();
+            for field in ["from", "to", "all"] {
+                if let Some(value) = page.get(field) {
+                    copied[field] = value.clone();
+                }
+            }
+            for next in [same, copied] {
+                let next = c.ok(OPEN, &next).await;
+                assert_eq!(next["items"][0]["id"], format!("dep_{:026}", 2));
+                assert_eq!(next.get("from"), page.get("from"));
+                assert_eq!(next.get("to"), page.get("to"));
+            }
+        }
         remote.lock().unwrap().failed = true;
         let unavailable = c.ok(OPEN, &args).await;
         assert_eq!(unavailable["status"], "unavailable");
@@ -817,6 +842,26 @@ async fn timing_report_keeps_the_period_and_checks_membership_after_each_page() 
         assert!(remote.lock().unwrap().left);
     })
     .await;
+}
+
+#[test]
+fn a_timing_report_keeps_its_default_period_across_midnight() {
+    use crate::services::guild::requester::goals::facts::timing_query;
+    let day = |day: &str| day.parse().unwrap();
+    let mut args = json!({"timing":"agent"});
+    let first = timing_query(&args, None, day("2026-12-30")).unwrap();
+    assert_eq!(json!(first)["from"], "2026-12-24");
+    assert_eq!(json!(first)["to"], "2026-12-30");
+    let after_midnight = day("2026-12-31");
+    let next = timing_query(&args, first.clone(), after_midnight).unwrap();
+    assert_eq!(json!(next), json!(first));
+    args["from"] = json!("2026-12-24");
+    args["to"] = json!("2026-12-30");
+    args["all"] = json!(false);
+    let next = timing_query(&args, first.clone(), after_midnight).unwrap();
+    assert_eq!(json!(next), json!(first));
+    args["to"] = json!("2026-12-31");
+    assert!(timing_query(&args, first, after_midnight).is_err());
 }
 
 #[tokio::test]
