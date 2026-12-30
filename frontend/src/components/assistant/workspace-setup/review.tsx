@@ -88,7 +88,16 @@ export function TeamAccess({ card, owner }: { card: Proposal; owner: string }) {
       <h3 className="type-body-strong text-foreground"><bdi>{agent.name}</bdi> · {kindName(agent.kind)}</h3>
       <p className="type-body text-foreground">{agent.job}</p>
       <p>{t("Workspace members will see this description. The model and skill names stay private.")}</p>
-      {agent.department ? <>
+      {agent.appointment ? <>
+        <p className="type-body-strong text-foreground">{agent.appointment.replaces
+          ? t("{{name}} replaces {{previous}} as coordinator and can read all work in this workspace.", {
+              name: agent.name, previous: agent.appointment.replaces,
+            })
+          : agent.appointment.replaces_unnamed
+            ? t("{{name}} replaces the current coordinator and can read all work in this workspace.", { name: agent.name })
+            : t("{{name}} will coordinate the team and can read all work in this workspace.", { name: agent.name })}</p>
+        <p>{t("The coordinator can create work and give it to other agents.")}</p>
+      </> : agent.department ? <>
         <p>{t("Department")} · <bdi>{agent.department.name}</bdi></p>
         <Grants access={agent.added} />
       </> : agent.kind === "connected" ? <>

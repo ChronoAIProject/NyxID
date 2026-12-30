@@ -333,6 +333,19 @@ pub(super) async fn save(
             {
                 security_readiness_service::require_serving(&state.db, plans::READY).await?;
             }
+            if payload["plan"]["workspace_id"].is_string()
+                && payload["plan"]["coordinator"].is_string()
+                || payload["plan"]["agents"].as_array().is_some_and(|rows| {
+                    rows.iter().any(|a| {
+                        a["job"]
+                            .as_str()
+                            .is_some_and(|job| job.chars().count() > 240)
+                    })
+                })
+            {
+                security_readiness_service::require_serving(&state.db, plans::COORDINATOR_READY)
+                    .await?;
+            }
             if payload["plan"]["workspace_id"].is_string() {
                 plans::hire_ready(state, &old.user_id).await?;
             }

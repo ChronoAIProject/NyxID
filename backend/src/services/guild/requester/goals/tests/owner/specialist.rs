@@ -32,15 +32,90 @@ fn draft() -> Value {
 async fn review(c: &Case) -> String {
     let result = c.ok(ANSWER, &draft()).await;
     assert_eq!(result["status"], "owner_confirmation_required");
-    let cards = Box::pin(answer::cards(&c.state, &c.chat.user_id, &c.thread.id))
-        .await
-        .unwrap();
+    let cards = Box::pin(answer::cards(&c.state, &c.thread)).await.unwrap();
     assert_eq!(cards.len(), 1);
     let text = cards[0]["text"].as_str().unwrap();
     assert!(
         text.contains(WORDS) && text.contains("Which option?") && !text.contains("model-supplied")
     );
     cards[0]["code"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn workspace_list_explains_departments_only_for_private_member_reads() {
+    scenario_with("Who leads Review?", async |c| {
+        let check = |page: &Value| {
+            let hint = page["departments"].as_str().unwrap();
+            assert!(hint.contains("nyxid__guild_list_agents") && hint.contains("view=departments"));
+            assert!(page.to_string().len() <= MAX_BYTES);
+        };
+        let (_server, remote) = service(c).await;
+        let nyxbot = c.ok(LIST, &json!({})).await;
+        check(&nyxbot);
+        assert_eq!(
+            nyxbot["goal_tools"]["nyxid__guild_list_agents"]["view"],
+            "departments"
+        );
+
+        c.remote.stopped.store(true, SeqCst);
+        let stopped = c.ok(LIST, &json!({})).await;
+        assert!(stopped.get("goal_tools").is_none());
+        check(&stopped);
+        c.remote.stopped.store(false, SeqCst);
+        remote.lock().unwrap().archived = true;
+        let empty = c.ok(LIST, &json!({})).await;
+        assert!(empty.get("departments").is_none());
+        remote.lock().unwrap().many = true;
+        let viewers = c.ok(LIST, &json!({})).await;
+        assert_eq!(viewers["partial"], true);
+        assert!(viewers.get("goal_tools").is_none());
+        check(&viewers);
+
+        let (_server, _) = appoint(c).await;
+        check(&c.ok(LIST, &json!({})).await);
+        *c.remote.coordinator.lock().unwrap() = Some(other());
+        let ordinary = c.ok(LIST, &json!({})).await;
+        assert_eq!(ordinary["workspaces"][0]["name"], "Test");
+        assert!(ordinary.get("departments").is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn department_rules_require_a_live_appointment_and_private_owner_chat() {
+    scenario_with("Who leads Review?", async |c| {
+        let (_server, remote) = appoint(c).await;
+        remote.lock().unwrap().departments = vec![review_department()];
+        let args = json!({"workspace":c.goal().await["workspace"],"view":"departments"});
+        check_department(c, &args).await;
+        c.chat.guest = true;
+        assert!(c.call(AGENTS, &args).await.1);
+        c.chat.guest = false;
+        let threads = c
+            .state
+            .db
+            .collection::<Document>(assistant_conversation::COLLECTION_NAME);
+        threads
+            .update_one(
+                doc! {"_id":&c.thread.id},
+                doc! {"$set":{"shared_agent_thread":true}},
+            )
+            .await
+            .unwrap();
+        assert!(c.call(AGENTS, &args).await.1);
+        threads
+            .replace_one(
+                doc! {"_id":&c.thread.id},
+                bson::to_document(&c.thread).unwrap(),
+            )
+            .await
+            .unwrap();
+        *c.remote.coordinator.lock().unwrap() = Some(other());
+        let ordinary = c.goal().await;
+        let query = json!({"workspace":ordinary["workspace"],"view":"departments"});
+        assert!(c.call(AGENTS, &query).await.1);
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -171,7 +246,7 @@ async fn moved_appointment_lost_share_or_membership_blocks_a_pending_answer() {
                 .1
         );
         assert!(
-            Box::pin(answer::cards(&c.state, &c.chat.user_id, &c.thread.id))
+            Box::pin(answer::cards(&c.state, &c.thread))
                 .await
                 .unwrap()
                 .is_empty()
@@ -228,6 +303,27 @@ async fn appointment_never_opens_a_guest_group_shared_event_or_automation_inbox(
                 .unwrap();
         }
         assert_eq!(remote.lock().unwrap().calls, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn coordinator_note_stops_waiting_for_a_blocked_directory() {
+    scenario_with(WORDS, async |c| {
+        let (_server, _) = appoint(c).await;
+        let agent = team::agent(&c.state.db, &c.chat.user_id, &c.chat.agent_id)
+            .await
+            .unwrap();
+        let _held = c.state.guild.as_ref().unwrap().token.lock().await;
+        let start = tokio::time::Instant::now();
+        let note = tokio::time::timeout(
+            Duration::from_secs(5),
+            Box::pin(coordinator::note(&c.state, &c.thread, &agent)),
+        )
+        .await
+        .unwrap();
+        assert!(note.is_none());
+        assert!(start.elapsed() >= Duration::from_secs(3));
     })
     .await;
 }

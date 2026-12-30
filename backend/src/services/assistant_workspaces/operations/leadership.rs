@@ -16,6 +16,8 @@ use futures::{StreamExt, TryStreamExt, stream};
 use mongodb::bson::doc;
 use tokio::sync::OnceCell;
 
+mod runs_with;
+
 #[derive(Deserialize, Serialize)]
 struct Listing {
     #[serde(default, skip_serializing)]
@@ -140,9 +142,9 @@ async fn assess(
     })
 }
 
-// Only this extension is public. Reject the whole label on malformed input
-// instead of silently turning a multiline or invisible label into another name.
-fn computer_label(extensions: &Value) -> Option<&str> {
+// Validate before trimming so a multiline or invisible value cannot turn
+// into a different, apparently valid label.
+fn display_label(name: &str, limit: usize) -> Option<&str> {
     use std::sync::LazyLock;
     static INVALID: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
@@ -152,8 +154,7 @@ fn computer_label(extensions: &Value) -> Option<&str> {
         ))
         .unwrap()
     });
-    let name = extensions.get("nyxid.ai/computer")?.as_str()?;
-    if name.chars().count() > 60 || INVALID.is_match(name) {
+    if name.chars().count() > limit || INVALID.is_match(name) {
         return None;
     }
     let label = name.trim();
@@ -168,6 +169,13 @@ fn computer_label(extensions: &Value) -> Option<&str> {
         return None;
     }
     Some(label)
+}
+
+impl Listing {
+    fn label<'a>(&self, field: &'a Value, limit: usize) -> Option<&'a str> {
+        display_label(field.as_str()?, limit)
+            .filter(|&label| self.external_id.as_deref() != Some(label))
+    }
 }
 
 // CMA registers an owner-only member agent with its share ID as external
@@ -197,10 +205,13 @@ pub(super) async fn agents(
         if Some(row.agent.runtime_id.as_str()) != nyxid {
             if cma_listing(row) {
                 output["items"][i]["cma"] = json!(true);
-            } else if let Some(label) = computer_label(&row.extensions)
-                && row.external_id.as_deref() != Some(label)
-            {
-                output["items"][i]["computer"] = json!(label);
+            } else {
+                if let Some(label) = row.label(&row.extensions["nyxid.ai/computer"], 60) {
+                    output["items"][i]["computer"] = json!(label);
+                }
+                if let Some(setup) = runs_with::external(row) {
+                    output["items"][i]["runs_with"] = value(setup)?;
+                }
             }
         }
         if row
@@ -235,6 +246,19 @@ pub(super) async fn agents(
         .try_collect()
         .await
         .map_err(|_| Error::Unavailable)?;
+    if Box::pin(runs_with::personal(
+        &state.db,
+        &person.user.to_string(),
+        &cfg.runtime_id,
+        &page.items,
+        &shares,
+        &mut output["items"],
+    ))
+    .await
+    .is_err()
+    {
+        tracing::warn!("Workspace agent list could not load personal run settings");
+    }
     // Share the caller's flag lookup within this request only. Organizational
     // policy is specific to each specialist. Keep up to four checks in flight.
     let personal = OnceCell::new();

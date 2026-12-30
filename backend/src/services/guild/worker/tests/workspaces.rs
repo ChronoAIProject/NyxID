@@ -22,6 +22,7 @@ async fn same_agent_and_remote_ids_route_answers_and_authority_to_the_offering_w
                 let agent = stub.agent.lock().unwrap().clone();
                 let a = id("wsp");
                 let b = second(&state, &owner, &agent).await;
+                slots::limit(db, &owner, 1).await;
                 let driver = Driver::default();
                 let (held, session) = ready(&state).await;
                 let mut work = work();

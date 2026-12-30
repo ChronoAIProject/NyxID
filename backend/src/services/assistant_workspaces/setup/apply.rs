@@ -52,6 +52,7 @@ fn steps_for(
             index,
             key: step_key(head, &nonce, kind, index),
             attempted_at: None,
+            appointment_refused_epoch: None,
             send_external_id: false,
             retry: None,
             revision: None,
@@ -114,6 +115,9 @@ fn steps_for(
         }
     }
     if plan.workspace_id.is_some() {
+        if plan.appoints() {
+            add("coordinator", None);
+        }
         add("hire_ready", None);
     } else {
         if !plan.vacant(&plan.coordinator) {
@@ -176,7 +180,12 @@ pub(in crate::services::assistant_workspaces) fn dependencies(plan: &Plan, s: &S
         "coordinator" => vec![&plan.coordinator],
         "goal" | "hire_ready" => {
             return (0..plan.agents.len())
-                .filter(|&i| !plan.agents[i].open)
+                // A completed appointment needs only its live identity check.
+                // Department hires still have to be available for assignment.
+                .filter(|&i| {
+                    !plan.agents[i].open
+                        && (s.kind != "hire_ready" || plan.agents[i].reference != plan.coordinator)
+                })
                 .collect();
         }
         _ => return s.index.map(|i| i as usize).into_iter().collect(),
@@ -257,6 +266,126 @@ pub(super) fn progress(row: &Proposal) -> Value {
         "status":status(run),"steps":steps})
 }
 
+fn removable(plan: &Plan, run: &Creation, coordinator: Option<i32>) -> Vec<i32> {
+    plan.agents
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| {
+            let index = i as i32;
+            (a.kind == Kind::NewSpecialist
+                && coordinator != Some(index)
+                && result(run, "agent", Some(index)).is_some())
+            .then_some(index)
+        })
+        .collect()
+}
+
+fn removal_review(run: &Creation, created: &[i32]) -> String {
+    canonical_digest(&json!([run.nonce, run.epoch, created]))
+}
+
+// Only the signed-in card gets current personal permissions. Completed
+// publication steps are historical and can outlive their shares.
+pub(super) async fn hire_progress(
+    state: &AppState,
+    person: Person,
+    plan: &Plan,
+    run: &Creation,
+    progress: &mut Value,
+) -> Result<()> {
+    use crate::models::guild_share::{COLLECTION_NAME, Share, Status};
+    let Some(ws) = plan.workspace_id.as_deref() else {
+        return Ok(());
+    };
+    // The workspace may have appointed a removed specialist since the
+    // pre-removal check. Its old registration can outlive local retirement.
+    if run.stopped
+        && run
+            .steps
+            .iter()
+            .any(|s| s.kind == "agent" && s.reason.as_deref() == Some("removed"))
+    {
+        use provision::hire::LiveCoordinator;
+        let missing = match provision::hire::live_coordinator(state, person, ws, run).await {
+            Ok(LiveCoordinator::Vacant) => true,
+            Ok(LiveCoordinator::Hire(index)) => run.steps.iter().any(|s| {
+                s.kind == "agent"
+                    && s.index == Some(index)
+                    && s.reason.as_deref() == Some("removed")
+            }),
+            Ok(LiveCoordinator::Other) => false,
+            Err(_) => {
+                progress["coordinator_unavailable"] = json!(true);
+                false
+            }
+        };
+        if missing {
+            progress["coordinator_missing"] = json!(true);
+        }
+    }
+    let ids: Vec<_> = run
+        .steps
+        .iter()
+        .filter(|s| s.kind == "agent" && s.reason.as_deref() != Some("removed"))
+        .filter_map(|s| s.result.as_deref())
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let shares: Vec<Share> = state
+        .db
+        .collection::<Share>(COLLECTION_NAME)
+        .find(
+            doc! {"user_id":person.user.to_string(), "organization":null,
+            "workspace_id":ws, "agent_id":{"$in":ids}, "desired":true},
+        )
+        .await?
+        .try_collect()
+        .await?;
+    let coordinator = if run.paused && !removable(plan, run, None).is_empty() {
+        match provision::hire::live_coordinator(state, person, ws, run).await {
+            Ok(live) => {
+                let current = live.hire_index();
+                let created = removable(plan, run, current);
+                if !created.is_empty() {
+                    progress["removal_review"] = json!(removal_review(run, &created));
+                }
+                current
+            }
+            Err(_) => {
+                progress["coordinator_unavailable"] = json!(true);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    for (slot, step) in run.steps.iter().enumerate() {
+        if step.kind != "agent" || step.reason.as_deref() == Some("removed") {
+            continue;
+        }
+        let Some(id) = &step.result else { continue };
+        let row = &mut progress["steps"][slot];
+        if coordinator.is_some() && step.index == coordinator {
+            row["live_coordinator"] = json!(true);
+        }
+        if let Some(share) = shares
+            .iter()
+            .find(|s| s.agent_id == *id && s.ended_generation != Some(s.generation))
+        {
+            if share.status == Status::Active
+                && share.remote_id.is_some()
+                && share.observed_generation == Some(share.generation)
+            {
+                row["active_share"] = json!({"access":share.access, "tools":share.tools});
+            } else if matches!(share.status, Status::Pending | Status::Retrying) {
+                row["share_pending"] = json!(true);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn pending(db: &Database, owner: &str) -> Result<Value> {
     let mut rows: Vec<_> = db
         .collection::<Proposal>(COLLECTION_NAME)
@@ -305,10 +434,12 @@ pub(super) async fn stop(
     request: JobRequest,
     remove: bool,
 ) -> Result<()> {
-    if request.key_prefix.is_some() {
+    let reviewed = request.removal_review.is_some();
+    if request.key_prefix.is_some() || (!remove && reviewed) {
         return Err(Error::Invalid);
     }
     let head = job(state, person, id, &request).await?;
+    let mut created = Vec::new();
     if head.creation.is_none() || remove {
         let (_, payload) = store::open(state, &head, head.generation).await?;
         let mut plan: Plan =
@@ -329,6 +460,27 @@ pub(super) async fn stop(
             store::save(state, Actor::Human(person), &head, Write::Decline(declined)).await?;
             return Ok(());
         }
+        let run = head.creation.as_ref().ok_or(Error::Conflict)?;
+        if run.stopped || (reviewed && !run.paused) {
+            return Ok(());
+        }
+        if !run.paused || run.complete || removable(&plan, run, None).is_empty() {
+            return Err(Error::Conflict);
+        }
+        let ws = plan.workspace_id.as_deref().ok_or(Error::Conflict)?;
+        let current = provision::hire::live_coordinator(state, person, ws, run)
+            .await?
+            .hire_index();
+        created = removable(&plan, run, current);
+        // Older pages omit the review for department hires. A mismatch
+        // returns the current card for a new decision without removing anyone.
+        let matches = match request.removal_review {
+            Some(review) => review == removal_review(run, &created),
+            None => !plan.appoints(),
+        };
+        if created.is_empty() || !matches {
+            return Ok(());
+        }
     }
     let run = head.creation.as_ref().ok_or(Error::Conflict)?;
     if run.stopped {
@@ -340,14 +492,14 @@ pub(super) async fn stop(
     let db = &state.db;
     // Read the latest receipts inside every transaction attempt. Stopping
     // races both a new claimant and the currently leased worker.
-    let input = (db, &head, person, remove);
-    transaction_service::run_db_only(db, &input, |tx, &(db, head, person, remove)| {
+    let input = (db, &head, person, remove, &created);
+    transaction_service::run_db_only(db, &input, |tx, &(db, head, person, remove, created)| {
         Box::pin(async move {
             let actor = Actor::Human(person);
             store::recheck(tx, db, &head.user_id, actor).await?;
             let rows = db.collection::<Proposal>(COLLECTION_NAME);
             let Some(current) = rows.find_one(identity(head)).session(&mut *tx).await? else {
-                return Err(invalid());
+                return if reviewed { Ok(()) } else { Err(invalid()) };
             };
             let mut run = current.creation.clone().ok_or_else(invalid)?;
             if remove {
@@ -357,11 +509,11 @@ pub(super) async fn stop(
                         .as_ref()
                         .is_none_or(|prior| prior.epoch != run.epoch)
                 {
-                    return Err(invalid());
+                    // Resume can also win between the live read and this transaction.
+                    return if reviewed { Ok(()) } else { Err(invalid()) };
                 }
-                Box::pin(remove_created(db, tx, &current, &mut run)).await?;
+                Box::pin(remove_created(db, tx, &current, &mut run, created)).await?;
             }
-            run.epoch += 1;
             run.session_id.clear();
             run.stopped = true;
             run.complete = true;
@@ -372,14 +524,12 @@ pub(super) async fn stop(
                 }
                 if s.reason.as_deref() == Some(WAIT) {
                     s.reason = None;
-                } else if s.attempted_at.is_some()
-                    && !local_step(s)
-                    && matches!(s.reason.as_deref(), None | Some("unavailable"))
-                {
+                } else if unconfirmed_dispatch(s, run.epoch) {
                     // An already dispatched request may still reach the receiver.
                     s.reason = Some("unknown".into());
                 }
             }
+            run.epoch += 1;
             plans::finished(db, tx, &current, &run).await?;
             let expiry = expire_version(db, tx, &current).await?;
             if !run.notified {
@@ -426,14 +576,19 @@ async fn remove_created(
     tx: &mut ClientSession,
     head: &Proposal,
     run: &mut Creation,
+    created: &[i32],
 ) -> AppResult<()> {
     use crate::models::assistant_agent;
     let mut removed = false;
-    for step in run.steps.iter_mut().filter(|s| s.kind == "agent") {
+    for step in run
+        .steps
+        .iter_mut()
+        .filter(|s| s.kind == "agent" && s.index.is_some_and(|i| created.contains(&i)))
+    {
         let Some(id) = step.result.as_deref() else {
             continue;
         };
-        if step.index.is_none() || id != step_key(head, &run.nonce, "agent", step.index) {
+        if id != step_key(head, &run.nonce, "agent", step.index) {
             return Err(invalid());
         }
         let agent = db
@@ -588,7 +743,7 @@ pub(super) async fn resume(
 ) -> Result<()> {
     let head = job(state, person, id, &r).await?;
     let mut run = head.creation.clone().ok_or(Error::Conflict)?;
-    if !run.paused || run.complete {
+    if !run.paused || run.complete || r.removal_review.is_some() {
         return Err(Error::Conflict);
     }
     let (_, payload) = store::open(state, &head, head.generation).await?;
@@ -618,6 +773,7 @@ pub(super) async fn resume(
             person,
             &plan,
             &payload["resolved"],
+            &run,
         ))
         .await?;
     }
@@ -698,21 +854,25 @@ async fn claim(db: &Database, id: Option<&str>) -> Result<Option<Proposal>> {
 // cannot leave grants or consent behind after the next epoch takes over.
 #[derive(Clone)]
 pub(crate) struct Ticket {
+    requirements: templates::PlanRequirements,
     filter: Document,
     observed: Option<String>,
     attempted_at: Option<bson::DateTime>,
+    appointment_epoch: Option<i64>,
     slot: usize,
     person: Person,
 }
 impl Ticket {
-    fn new(head: &Proposal, run: &Creation, slot: usize, person: Person) -> Self {
+    fn new(head: &Proposal, run: &Creation, slot: usize, person: Person, plan: &Plan) -> Self {
         let mut filter = identity(head);
         filter.extend(doc!{"creation.epoch":run.epoch,"creation.paused":false,"creation.session_id":&run.session_id,
             format!("creation.steps.{slot}.result"):null, format!("creation.steps.{slot}.key"):&run.steps[slot].key});
         Self {
+            requirements: templates::PlanRequirements::for_plan(plan),
             filter,
             observed: None,
             attempted_at: run.steps[slot].attempted_at,
+            appointment_epoch: (run.steps[slot].kind == "coordinator").then_some(run.epoch),
             slot,
             person,
         }
@@ -728,16 +888,21 @@ impl Ticket {
         &self,
         state: &AppState,
     ) -> Result<()> {
+        self.requirements.check(state).await?;
         // Commit intent against the same document as Stop. An interrupted
         // read-only preflight must not start the seven-day replay window.
-        self.update(
-            state,
-            doc! {
-                format!("creation.steps.{}.attempted_at",self.slot):
-                    self.attempted_at.unwrap_or_else(bson::DateTime::now)
-            },
-        )
-        .await
+        let mut set = doc! {
+            format!("creation.steps.{}.attempted_at",self.slot):
+                self.attempted_at.unwrap_or_else(bson::DateTime::now)
+        };
+        // A retry within this claim also supersedes the previous refusal.
+        if self.appointment_epoch.is_some() {
+            set.insert(
+                format!("creation.steps.{}.appointment_refused_epoch", self.slot),
+                bson::Bson::Null,
+            );
+        }
+        self.update(state, set).await
     }
     pub(crate) async fn commit(
         &self,
@@ -822,13 +987,19 @@ impl Ticket {
         &self,
         state: &AppState,
         step: &Step,
-        attempt: i64,
+        attempt: Option<i64>,
     ) -> Result<()> {
-        self.update(
-            state,
-            doc! {format!("write_attempts.{}",step.key):attempt+1},
-        )
-        .await
+        let mut set = Document::new();
+        if let Some(attempt) = attempt {
+            set.insert(format!("write_attempts.{}", step.key), attempt + 1);
+        }
+        if let Some(epoch) = self.appointment_epoch {
+            set.insert(
+                format!("creation.steps.{}.appointment_refused_epoch", self.slot),
+                epoch,
+            );
+        }
+        self.update(state, set).await
     }
 
     async fn update(&self, state: &AppState, set: Document) -> Result<()> {
@@ -846,6 +1017,17 @@ impl Ticket {
 
 fn local_step(s: &Step) -> bool {
     matches!(s.kind.as_str(), "agent" | "share" | "consent" | "limits")
+}
+
+fn unconfirmed_dispatch(s: &Step, epoch: i64) -> bool {
+    if s.kind == "coordinator" {
+        // All workers advance the epoch on claim, including older workers
+        // that leave a prior refusal untouched on dispatch.
+        return s.attempted_at.is_some() && s.appointment_refused_epoch != Some(epoch);
+    }
+    s.attempted_at.is_some()
+        && !local_step(s)
+        && matches!(s.reason.as_deref(), None | Some("unavailable"))
 }
 
 const RETRY_WINDOW: i64 = 300;
@@ -889,20 +1071,25 @@ fn next_wait(run: &Creation, now: bson::DateTime) -> Option<Duration> {
 
 async fn execute(w: &Work<'_>, slot: usize) -> Result<()> {
     let s = &w.run.steps[slot];
-    let mut ticket = Ticket::new(w.head, w.run, slot, w.person);
+    let mut ticket = Ticket::new(w.head, w.run, slot, w.person, w.plan);
     let prefix = format!("creation.steps.{slot}");
     let attempt = async {
         Box::pin(authorize(w.state, w.person)).await?;
+        // The worker can retain a lease across many steps and retries.
+        // A new serving replica must gate the next write too.
+        ticket.requirements.check(w.state).await?;
         let dependencies = dependencies(w.plan, s);
-        ticket.observed = Box::pin(inventory::check_step(
-            w.state,
-            w.person,
-            w.plan,
-            &w.payload["resolved"],
-            w.run,
-            &dependencies,
-        ))
-        .await?;
+        if s.kind != "hire_ready" || !dependencies.is_empty() {
+            ticket.observed = Box::pin(inventory::check_step(
+                w.state,
+                w.person,
+                w.plan,
+                &w.payload["resolved"],
+                w.run,
+                &dependencies,
+            ))
+            .await?;
+        }
         let mut set = doc! {format!("{prefix}.reason"):null};
         if local_step(s) && s.attempted_at.is_none() {
             set.insert(format!("{prefix}.attempted_at"), bson::DateTime::now());
@@ -928,6 +1115,7 @@ async fn execute(w: &Work<'_>, slot: usize) -> Result<()> {
         ticket.update(w.state, set).await?;
         if matches!(s.kind.as_str(), "agent" | "consent" | "share") {
             provision::existing(w).await?;
+            ticket.requirements.check(w.state).await?;
             Box::pin(local::execute(w, &ticket, s)).await
         } else {
             Box::pin(provision::execute(w, &ticket, s)).await.map(Some)
@@ -942,6 +1130,28 @@ async fn execute(w: &Work<'_>, slot: usize) -> Result<()> {
         Err(e @ Error::Reason(_, "workspace_stopped")) => return Err(e),
         Ok(None) => return Ok(()),
         Ok(Some(v)) => {
+            // An appointment stands even when a later hire fails or the
+            // person stops setup. Close its exact vacancy with this receipt.
+            if s.kind == "coordinator"
+                && w.plan.appoints()
+                && let Some(change) =
+                    templates::coordinator_vacancy(w.state, &w.head.user_id, w.plan).await?
+            {
+                let db = &w.state.db;
+                let context = (db, &ticket, &v, &change, &w.head.user_id);
+                transaction_service::run_db_only(
+                    db,
+                    &context,
+                    |tx, &(db, ticket, id, change, owner)| {
+                        Box::pin(async move {
+                            ticket.commit(db, tx, id).await?;
+                            change.persist(db, tx, owner).await
+                        })
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
             doc! {format!("{prefix}.result"):v,format!("{prefix}.reason"):null,format!("{prefix}.retry"):null}
         }
         Err(e) => {
@@ -1190,7 +1400,9 @@ async fn drive(state: &AppState, head: &Proposal) -> Result<()> {
     let (_, payload) = store::open(state, head, head.generation).await?;
     let mut plan: Plan =
         serde_json::from_value(payload["plan"].clone()).map_err(|_| Error::Changed)?;
-    templates::restore(state, &mut plan, &payload, &head.user_id).await?;
+    // An approved job checks plan support inside each step's retry window,
+    // including when a new worker claims it. Template access still applies.
+    templates::restore_template(state, &mut plan, &payload, &head.user_id).await?;
     plan.validate(true)?;
     if json!(head.app_plan) != payload["receipt"]
         || payload["create_ready"] != true

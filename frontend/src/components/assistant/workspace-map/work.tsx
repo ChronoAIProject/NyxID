@@ -2,7 +2,8 @@ import { useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { ArrowRightLeft, CheckCircle2, Circle, CircleAlert, CircleDot, Clock3, FileCheck2, GitFork, Link2, MessageCircleQuestion, UserRound } from "lucide-react";
 import { translateUi as t } from "@/i18n/use-ui-translation";
-import type { Actor } from "@/schemas/assistant_workspaces";
+import { AgentSetup } from "../workspace-agent-setup";
+import type { Actor, Agent } from "@/schemas/assistant_workspaces";
 import type { Named, TreeItem, WorkTree } from "@/schemas/workspace-map";
 import { AssistantButton as Button } from "../ui/button";
 import { Canvas, card, focus } from "./canvas";
@@ -15,10 +16,16 @@ import { WorkspaceMessages } from "../workspace-messages";
 import { limitSummary } from "../workspace-activity/format";
 import { Avatar } from "./team";
 
-export function WorkDiagram({ pages, owners, board, viewer, workspace, outline, incomplete, toolbar, actions, label, who, chat }: {
+function workingAgent(item: TreeItem) {
+  if (item.service_wait) return { type: "agent", id: item.service_wait.agent };
+  return item.status === "working" && item.holder?.type === "agent" ? item.holder : undefined;
+}
+
+export function WorkDiagram({ pages, directory, owners, board, viewer, workspace, outline, incomplete, toolbar, actions, label, who, chat }: {
   board: Board;
   viewer: WaitViewer;
   pages: WorkTree[];
+  directory: Map<string, Agent>;
   workspace: string;
   outline: boolean;
   incomplete: boolean;
@@ -39,6 +46,14 @@ export function WorkDiagram({ pages, owners, board, viewer, workspace, outline, 
   const awaited = awaitedParts(rows, id => !!agents.get(id)?.chat);
   const asked = new Map<string, ReturnType<typeof askedParties>[number]>();
   const nodes: Vertex[] = [];
+  const setupFor = (actor?: Actor | null) => actor?.type === "agent" && actor.id
+    ? directory.get(actor.id)?.runs_with : undefined;
+  const setups = (item: TreeItem) => {
+    const working = workingAgent(item);
+    const assigned = item.assignee;
+    return [working, assigned?.id !== working?.id ? assigned : undefined]
+      .filter((a): a is Actor => a?.type === "agent");
+  };
   const added = new Set<string>();
   const parents = new Set(rows.map(i => i.parent_id));
   const reviewAsk = (i: TreeItem) => myAsk(i.asks.slice(-20), viewer.member);
@@ -50,11 +65,13 @@ export function WorkDiagram({ pages, owners, board, viewer, workspace, outline, 
     if (!visible(i.id)) continue;
     if (i.id !== root && !i.parent_id) missing = true;
     const parties = askedParties(i);
-    nodes.push({ id: i.id, parent: i.parent_id, width: i.id === root ? 306 : 292, height: (i.local_wait ? 226 : 146) + (canReview(i) ? 38 : 0) + (i.service_wait ? 46 : 0) + (owners?.has(i.holder?.id ?? "") || owners?.has(i.assignee?.id ?? "") ? 22 : 0),
+    const extraLines = setups(i).filter(setupFor).length + (owners?.has((workingAgent(i) ?? i.assignee)?.id ?? "") ? 1 : 0);
+    nodes.push({ id: i.id, parent: i.parent_id, width: i.id === root ? 306 : 292,
+      height: (i.local_wait ? 226 : 146) + (canReview(i) ? 38 : 0) + (i.service_wait ? 46 : 0) + extraLines * 22,
       awaited: awaited.has(i.id), waits: [...i.blocked_by.filter(visible), ...parties.map(p => p.id)] });
     for (const party of parties) {
       asked.set(party.id, party);
-      nodes.push({ id: party.id, parent: i.id, width: 220, height: 66, outside: true });
+      nodes.push({ id: party.id, parent: i.id, width: 220, height: setupFor(party.to) ? 88 : 66, outside: true });
     }
     for (const id of i.blocked_by) {
       if (items.has(id) || added.has(id) || !outside.has(id)) continue;
@@ -77,6 +94,7 @@ export function WorkDiagram({ pages, owners, board, viewer, workspace, outline, 
         <span className="min-w-0">
           <span className={`block type-secondary-emphasis text-ask ${outline ? "" : "truncate"}`} title={name}>
             {name}</span>
+          <AgentSetup setup={setupFor(party.to)} />
           <span className="block truncate text-text-tertiary">{party.kinds.map(label).join(" · ")}</span>
         </span>
       </article>;
@@ -95,8 +113,8 @@ export function WorkDiagram({ pages, owners, board, viewer, workspace, outline, 
     const { assignee, holder, department_id: dept, status, handoffs } = item;
     const asks = item.asks.slice(-20);
     const omitted = (item.asks_left_out ?? 0) + item.asks.length - asks.length;
-    const working = item.service_wait ? { type: "agent", id: item.service_wait.agent }
-      : status === "working" && holder?.type === "agent" ? holder : undefined;
+    const working = workingAgent(item);
+    const workers = setups(item);
     const worker = working ?? assignee;
     const agent = worker?.type === "agent" && worker.id ? agents.get(worker.id) : undefined;
     const owner = agent && owners?.get(agent.id);
@@ -146,6 +164,9 @@ export function WorkDiagram({ pages, owners, board, viewer, workspace, outline, 
           {agent && chat(agent)}
         </span>
       </div>
+      {workers.some(setupFor) && <div className="relative -mt-2 min-w-0">
+        {workers.map(a => <AgentSetup key={a.id} setup={setupFor(a)} name={workers.length > 1 ? workerName(a) : undefined} />)}
+      </div>}
       {markers && <div className="flex min-w-0 items-center gap-1.5 border-t border-line pt-1.5 type-secondary text-text-tertiary">
         <Mark className="size-3.5 shrink-0" /><span className={outline ? "" : "truncate"} title={markers}>{markers}</span>
         {omitted > 0 && <span className="shrink-0">{omitted === 1 ? t("1 more question") : t("{{number}} more questions", { number: omitted })}</span>}

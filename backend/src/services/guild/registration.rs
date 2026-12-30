@@ -134,6 +134,29 @@ fn live_agent(owner: &str, id: &str) -> bson::Document {
     doc! {"_id":id, "user_id":owner, "destroyed_at":null, "kind":{"$in":["nyxbot","specialist"]}}
 }
 
+// Only a discovery hint. The private reader checks the live registration,
+// appointment and membership independently before returning any data.
+pub(crate) async fn coordinator_hint(
+    db: &Database,
+    owner: &str,
+    agent: &str,
+    workspace: &str,
+    appointed: bool,
+) -> AppResult<()> {
+    let update = if appointed {
+        doc! {"$addToSet":{"coordinator_workspaces":workspace}}
+    } else {
+        doc! {"$pull":{"coordinator_workspaces":workspace}}
+    };
+    db.collection::<bson::Document>(AGENTS)
+        .update_one(
+            doc! {"_id":agent,"user_id":owner,"kind":"specialist","destroyed_at":null},
+            update,
+        )
+        .await?;
+    Ok(())
+}
+
 pub(crate) async fn agent(db: &Database, owner: &str, id: &str) -> AppResult<Option<Agent>> {
     let person = db
         .collection::<bson::Document>(USERS)
@@ -588,11 +611,13 @@ pub(crate) async fn share_for_setup(
     id: &str,
     workspace_id: WorkspaceId,
     ticket: &Ticket,
-    previous: Option<i64>,
+    revision: &serde_json::Value,
     reviewed: &serde_json::Value,
     access: Option<Assignment>,
 ) -> AppResult<()> {
     let actor = ticket.actor(state).await?;
+    let previous = revision["share"].as_i64();
+    let leadership = revision["coordinator_share"].as_str().map(str::to_owned);
     let organization = if let Some(version) = reviewed["organization"]["version"].as_str() {
         Some(governance::Publication {
             version: version.to_owned(),
@@ -608,7 +633,7 @@ pub(crate) async fn share_for_setup(
         actor,
         id,
         Some(Choice {
-            leadership: None,
+            leadership,
             workspace_id,
             reconnect_draft: None,
             tools: serde_json::from_value(reviewed["sharing"]["tools"].clone())
@@ -622,8 +647,8 @@ pub(crate) async fn share_for_setup(
             description: reviewed["sharing"]["description"]
                 .as_str()
                 .map(str::to_owned),
-            show_skills: None,
-            show_model: None,
+            show_skills: reviewed["sharing"]["show_skills"].as_bool(),
+            show_model: reviewed["sharing"]["show_model"].as_bool(),
             organization,
         }),
         None,
@@ -747,13 +772,20 @@ async fn update_as(
             .find_one(doc! {"agent_id":id,"workspace_id":{"$ne":&workspace}})
             .await?
             .is_some();
-    if let Some((_, expected)) = setup
-        && (previous.as_ref().map(|s| s.generation) != expected
-            || previous
-                .as_ref()
-                .is_some_and(|s| s.desired || s.may_be_live))
-    {
-        return Err(review_changed());
+    if let Some((_, expected)) = setup {
+        // Only a reviewed appointment can update an existing registration.
+        // The transaction rechecks the remote identity, member and assignment.
+        let appointing = choice.as_ref().is_some_and(|c| {
+            c.leadership.is_some() && c.tools == Some(Tools::ReadAndCreate) && kind.is_person()
+        });
+        if previous.as_ref().map(|s| s.generation) != expected
+            || (!appointing
+                && previous
+                    .as_ref()
+                    .is_some_and(|s| s.desired || s.may_be_live))
+        {
+            return Err(review_changed());
+        }
     }
     if let Some(approval) = &organization {
         if choice.as_ref().is_some_and(|c| c.generation.is_none()) {
@@ -986,7 +1018,7 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
                 && s.member_id == t.member_id
                 && s.runtime_id == t.runtime_id
                 && s.access == t.access
-                && s.tools != Tools::ReadAndCreate
+                && (change.setup.is_some() || s.tools != Tools::ReadAndCreate)
         })
     {
         return Err(permissions_changed());
@@ -1120,6 +1152,11 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
         (row.workspace_id, Tools::Off, row.generation + 1)
     };
     let slots = super::capacity::slots(db, owner, Some(&mut *tx)).await?;
+    let turns = if super::worker::leads(db, &mut *tx, owner, id).await? {
+        slots
+    } else {
+        limits::TURNS_PER_AGENT
+    };
     let intent = audit_service::required::intent(
         Some(&change.actor),
         "assistant.guild.consent",
@@ -1138,7 +1175,7 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             "max_depth":limits::MAX_DEPTH, "max_children":limits::CHILDREN_PER_PARENT,
             "max_descendants":limits::DESCENDANTS_PER_ROOT, "starts_per_root":limits::STARTS_PER_ROOT,
             "starts_per_hour":allowance.work_hour, "starts_per_day":allowance.work_day,
-            "active_per_owner":slots, "active_per_agent":limits::TURNS_PER_AGENT,
+            "active_per_owner":slots, "active_per_agent":turns,
             "open_goals_per_agent":change.open_goals,
             "run_minutes":limits::RUN_MINUTES,
         })),

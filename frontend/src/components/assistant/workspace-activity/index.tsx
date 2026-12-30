@@ -13,6 +13,7 @@ import type { Actor } from "@/schemas/assistant_workspaces";
 import { history, type Entry } from "@/schemas/workspace-activity";
 import { type Context, Feedback, More } from "./common";
 import { Capacity } from "../workspace-capacity";
+import { AgentSetup } from "../workspace-agent-setup";
 import { WorkspaceAgentChat } from "../workspace-chat";
 import { WorkspaceMessages } from "../workspace-messages";
 import { LimitHold } from "./room";
@@ -83,7 +84,7 @@ export default function WorkspaceActivity(ctx: Context) {
     && (!filters.root || filters.root === (w.root_id ?? w.id))
     && (!filters.kind || filters.kind === "waiting" || (filters.kind === "limit" && w.holds.includes("limit"))));
   const { names: workers, lines, people } = workspaceLabels(agents.rows, members.rows, me, ctx.organization);
-  const raw = new Map(agents.rows.map(a => [a.id, a.name]));
+  const directory = new Map(agents.rows.map(a => [a.id, a]));
   const groups = new Map(departments.rows.map(d => [d.id, d.name]));
   function name(ref?: Actor | null, object = false) {
     if (!ref?.id) return "";
@@ -130,7 +131,9 @@ export default function WorkspaceActivity(ctx: Context) {
       <ol className="divide-y divide-hairline">
         {rows.map(e => {
           const id = e.actor?.type === "agent" ? e.actor.id ?? "" : "";
-          const actor = raw.get(id) ?? name(e.actor);
+          const actor = directory.get(id)?.name ?? name(e.actor);
+          const target = e.target?.type === "agent" && e.target.id !== id ? e.target.id : undefined;
+          const both = !!id && !!target;
           const current = e.item && !latest.has(e.item.id);
           if (e.item) latest.add(e.item.id);
           const body = <>
@@ -138,8 +141,10 @@ export default function WorkspaceActivity(ctx: Context) {
               title={new Date(e.time).toLocaleString(getFormattingLocale())}>{time.format(new Date(e.time))}</time>
             <span className="flex min-w-0 flex-1 items-start gap-3">
               <span className="pt-0.5"><Icon kind={e.kind} /></span>
-              <span>{actor && <><strong className="font-semibold">{actor}</strong> · </>}{description(e, name(e.target, true))}
+              <span className="min-w-0 [overflow-wrap:anywhere]">{actor && <><strong className="font-semibold">{actor}</strong> · </>}{description(e, name(e.target, true))}
                 {lines.has(id) && <bdi className="block type-secondary text-muted-foreground">{lines.get(id)}</bdi>}
+                {id && <AgentSetup setup={directory.get(id)?.runs_with} name={both ? name(e.actor) : undefined} />}
+                {target && <AgentSetup setup={directory.get(target)?.runs_with} name={both ? name(e.target) : undefined} />}
                 {current && <Capacity wait={e.local_wait} />}</span>
             </span>
             {e.item && <span className="flex min-w-0 items-center justify-between gap-2 pl-7 type-secondary text-muted-foreground sm:max-w-[35%] sm:pl-0 sm:text-right">

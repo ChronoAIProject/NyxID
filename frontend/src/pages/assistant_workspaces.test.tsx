@@ -18,7 +18,7 @@ import { captureWorkspaceInvite, clearWorkspaceInvite, workspaceLink } from "@/l
 import { WorkspaceAgentPage, WorkspaceSharePage, WorkspacesPage } from "./assistant_workspaces";
 
 const navigate = vi.hoisted(() => vi.fn());
-const location = vi.hoisted(() => ({ workspace: "", item: "" } as { ask?: string; comment?: string; recurring?: string; agent?: string; tab?: string; client_id?: string; return_to?: string; workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1; board?: 1 }));
+const location = vi.hoisted(() => ({ workspace: "", item: "" } as { ask?: string; comment?: string; recurring?: string; agent?: string; tab?: string; client_id?: string; return_to?: string; workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1; board?: 1; settings?: 1 }));
 vi.mock("@tanstack/react-router", async (load) => ({
   ...await load<typeof import("@tanstack/react-router")>(),
   useSearch: () => location,
@@ -119,6 +119,7 @@ beforeEach(() => {
   delete location.tree;
   delete location.activity;
   delete location.board;
+  delete location.settings;
   login("first");
   seen.length = 0;
   keys.length = 0;
@@ -3424,6 +3425,19 @@ it("shows the creation grant before appointing a lead and blocks unavailable spe
     fields: { name: "Design", description: "", leader: pixel.id, members: [], routing: "leader" } }]));
 });
 
+it("opens the coordinator choice from a setup link without making a change", async () => {
+  role = "owner";
+  location.settings = 1;
+  const u = userEvent.setup();
+  show();
+  const dialog = within(await screen.findByRole("dialog", { name: "Workspace settings" }));
+  expect(dialog.getByLabelText("Coordinator")).toBeVisible();
+  await u.click(dialog.getByRole("button", { name: "Back" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(navigate).toHaveBeenCalledWith({ to: "/assistant/workspaces", search: { workspace }, replace: true });
+  expect(actions).toEqual([]);
+});
+
 it.each([
   ["owner", "lead"], ["owner", "coordinator"],
   ["administrator", "lead"], ["administrator", "coordinator"],
@@ -5799,6 +5813,8 @@ const boardWork = (n: number, over: Record<string, unknown> = {}) => ({
   updated_at: new Date(Date.now() - n * 60_000).toISOString(), ...over,
 });
 
+const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString();
+
 function boardResponses(rows: () => ReturnType<typeof boardWork>[], view?: (name: string, params: URLSearchParams) => unknown) {
   location.board = 1;
   departments = [department, second];
@@ -5904,7 +5920,7 @@ it("shows on the board who claimed what, what waits and what needs this person, 
     boardWork(3, { status: "waiting", waiting_for: { type: "asks" }, assignee: editor }),
     boardWork(4, { status: "queued", holds: ["blocked"], assignee: editor }),
     boardWork(5, { status: "in_review", assignee: lead }),
-    boardWork(6, { status: "failed", assignee: lead, closed_at: "2026-12-28T10:00:00Z" }),
+    boardWork(6, { status: "failed", assignee: lead, closed_at: daysAgo(2) }),
   ];
   boardResponses(() => rows, name => name === "waits" ? { as_of: position, items: [
     { item: boardWork(3).id, kind: "question", to: person, pass_reason: "needs_person" },
@@ -6007,6 +6023,39 @@ it("filters the board by department, agent and goal, and can hide the parts", as
   expect(shown()).toEqual(["Task 1", "Task 3"]);
   await user.selectOptions(screen.getByLabelText("Agent"), pixel.id);
   expect(shown()).toEqual(["Task 3"]);
+});
+
+it("shows the last week of finished work and lets the person choose another time", async () => {
+  boardResponses(() => [
+    boardWork(1, { status: "completed", closed_at: daysAgo(0.5) }),
+    boardWork(2, { status: "canceled", closed_at: daysAgo(6) }),
+    boardWork(3, { status: "completed", closed_at: daysAgo(20) }),
+    boardWork(4, { status: "completed", closed_at: daysAgo(400) }),
+    boardWork(5, { status: "working", updated_at: daysAgo(400) }),
+  ]);
+  const user = userEvent.setup();
+  await showBoard(true);
+  const shown = () => lane("Done").queryAllByRole("link").map(link => link.textContent);
+  const choose = (time: string) => user.selectOptions(screen.getByLabelText("Finished in"), "Done: " + time);
+  await waitFor(() => expect(shown()).toEqual(["Task 1", "Task 2"]));
+  expect(screen.getByLabelText("Finished in")).toHaveDisplayValue("Done: Last 7 days");
+  expect(lane("Done").getByText("Last 7 days")).toBeVisible();
+  expect(lane("Done").getByRole("heading")).toHaveTextContent(/^Done2$/);
+  // Only finished work has an age here.
+  expect(lane("In progress").getByRole("link", { name: "Task 5" })).toBeVisible();
+  await choose("Last 24 hours");
+  expect(shown()).toEqual(["Task 1"]);
+  await choose("Last 30 days");
+  expect(shown()).toEqual(["Task 1", "Task 2", "Task 3"]);
+  await choose("Any time");
+  expect(shown()).toEqual(["Task 1", "Task 2", "Task 3", "Task 4"]);
+  await choose("Since a date");
+  expect(shown()).toHaveLength(4);
+  const date = new Date(Date.now() + 86_400_000);
+  const day = [date.getFullYear(), date.getMonth() + 1, date.getDate()].map(n => String(n).padStart(2, "0")).join("-");
+  fireEvent.change(screen.getByLabelText("Finished since"), { target: { value: day } });
+  expect(shown()).toEqual([]);
+  expect(lane("Done").getByText("Nothing finished in this time")).toBeVisible();
 });
 
 it("reads every page of open work, and says when a column is not complete", async () => {
@@ -6672,4 +6721,118 @@ it.each([false, true])("requires the workspace capability and guild feature for 
   show();
   await screen.findByText("Page agent");
   expect(screen.queryByText("Remove from workspace")).toBeNull();
+});
+
+const connectedSetup = { model: "GPT-6.3 Astra", effort: "xhigh", permission: "full_access", future: "ignored" };
+const connectedLine = "GPT-6.3 Astra · Extra high · Full access";
+
+it.each([true, false])("shows the agent setup below its computer in the Team map and tree (%s)", async tree => {
+  location.map = "team";
+  if (tree) location.tree = true;
+  mapResponses(view => {
+    if (view === "team") return { ...mapTeam, departments: [], agents: [
+      chief, { ...mapLead, department_ids: [], department_count: 0 },
+    ] };
+    if (view === "agents") return { items: [
+      { ...chief, computer: "Studio", runs_with: connectedSetup },
+      { ...pixel, extensions: { "nyxid.ai/runs_with": connectedSetup } },
+    ] };
+  });
+  show();
+  const card = (await screen.findByText("Atlas")).closest("article")!;
+  const line = within(card).getByTitle(connectedLine);
+  expect(line).toHaveClass("truncate", "text-text-tertiary");
+  expect(line).toHaveTextContent(connectedLine);
+  expect(card).toHaveTextContent(/Studio.*GPT-6.3 Astra/);
+  expect(screen.getAllByTitle(connectedLine)).toHaveLength(1);
+  expect(screen.queryByText(/ignored/)).toBeNull();
+});
+
+it("joins Work map workers and question recipients to their own setup by ID", async () => {
+  location.map = "work";
+  location.item = item;
+  mapResponses(view => {
+    if (view === "agents") return { items: [
+      { ...pixel, runs_with: { permission: "read_only" } },
+      { ...agent, runs_with: connectedSetup },
+    ] };
+    if (view === "work_tree") return {
+      as_of: position, partial: false, left_out: 0, root_id: item, agents: [mapAgent, mapLead], outside: [],
+      items: [{ ...entry, assignee: editor, asks: [{ kind: "review", to: lead }], handoffs: 0 }],
+    };
+  });
+  show();
+  expect((await screen.findByTitle(connectedLine)).closest("article")).toHaveTextContent(entry.title);
+  expect(screen.getByTitle("Read only").closest("article")).toHaveTextContent(pixel.name);
+});
+
+it("shows current setup for agent costs, event actors and recipients in Activity", async () => {
+  activityPage((view, params) => {
+    if (view === "agents") return Response.json({ items: [
+      { ...agent, runs_with: connectedSetup }, { ...pixel, runs_with: { effort: "persistent" } },
+    ] });
+    if (view === "usage" && params.get("by") === "agent") return Response.json({
+      counted_since: "2026-01-01T00:00:00Z",
+      items: [{ id: agent.id, name: "Editor", runs: "1", runs_of_unknown_cost: "0" }],
+    });
+    if (view === "activity") return Response.json({ items: [
+      { position, time: "2026-12-24T00:00:00Z", kind: "started", actor: editor },
+      { position: next, time: "2026-12-24T00:01:00Z", kind: "assigned", actor: person, target: lead },
+    ] });
+  });
+  await waitFor(() => expect(screen.getAllByTitle(connectedLine)).toHaveLength(2));
+  const events = screen.getByRole("list");
+  expect(within(events).getByTitle(connectedLine).closest("li")).toHaveTextContent("Editor");
+  expect(within(events).getByTitle("persistent").closest("li")).toHaveTextContent("Pixel");
+});
+
+it("shows setup in the agent list and selected agent details without repeating the shared model", async () => {
+  mapResponses(view => view === "agents" ? { items: [
+    { ...agent, runs_with: connectedSetup, model: connectedSetup.model }, pixel,
+  ] } : undefined);
+  show();
+  expect(await screen.findByTitle(connectedLine)).toBeVisible();
+  expect(screen.queryByText(connectedSetup.model)).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Create work" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await userEvent.selectOptions(dialog.getByLabelText("Assign to"), agent.id);
+  expect(dialog.getByTitle(connectedLine)).toBeVisible();
+  await userEvent.selectOptions(dialog.getByLabelText("Assign to"), pixel.id);
+  expect(dialog.queryByTitle(connectedLine)).toBeNull();
+});
+
+it("keeps unknown efforts, ignores bad and extra fields and omits empty agent setups", async () => {
+  const efforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "future"];
+  const labels = ["none", "minimal", "Low", "Medium", "High", "Extra high", "Maximum", "ultra", "persistent", "future"];
+  const setups = [...efforts.map(effort => ({ effort, model: 42, permission: "root", extra: "private" })),
+    undefined, {}, { extra: "private" }, { model: " ", effort: false }, "bad"];
+  mapResponses(view => view === "agents" ? { items: setups.map((runs_with, i) => ({
+    ...agent, id: "agt_" + String(i).padStart(26, "0"), name: "Agent " + i, runs_with,
+  })) } : undefined);
+  show();
+  expect(await screen.findByText("Agent 14")).toBeVisible();
+  for (const label of labels) expect(screen.getByTitle(label)).toHaveTextContent(label);
+  expect(screen.queryByText(/private|root|undefined|·\s+·/)).toBeNull();
+  expect(document.querySelectorAll("bdi.truncate[title]")).toHaveLength(labels.length);
+});
+
+it.each([
+  ["en", "Default model · Maximum · Ask every time", "Extra high · Read only"],
+  ["zh-CN", "默认模型 · 最高 · 每次询问", "超高 · 只读"],
+  ["zh-TW", "預設模型 · 最高 · 每次詢問", "超高 · 唯讀"],
+])("localizes setup without revealing a default model in %s", async (language, first, second) => {
+  await appI18n.changeLanguage(language);
+  try {
+    mapResponses(view => view === "agents" ? { items: [
+      { ...agent, runs_with: { model: "private", default_model: true, effort: "max", permission: "ask" } },
+      { ...pixel, runs_with: { effort: "xhigh", permission: "read_only" } },
+    ] } : undefined);
+    show();
+    expect(await screen.findByTitle(first)).toHaveTextContent(first);
+    expect(screen.getByTitle(second)).toHaveTextContent(second);
+    expect(screen.queryByText(/private/)).toBeNull();
+  } finally {
+    cleanup();
+    await appI18n.changeLanguage("en");
+  }
 });
