@@ -75,6 +75,7 @@ struct Delivery {
     client_id: String,
     generation: String,
     body: String,
+    standing_service_id: Option<String>,
     claim: String,
     attempts: i64,
     created_at: bson::DateTime,
@@ -141,6 +142,22 @@ pub(crate) async fn receiver_active(
     Ok(receiver(db, tx, id).await?.is_some())
 }
 
+// Deliberately outside Event: this payload must never reach broadcast emitters.
+pub(crate) async fn standing_changed(
+    db: &Database,
+    tx: &mut ClientSession,
+    client: &str,
+    service: &str,
+    user: &str,
+    revision: i64,
+) -> AppResult<()> {
+    let target = receiver(db, tx, client).await?.ok_or_else(invalid)?;
+    let payload = serde_json::json!({"event_type":"billing.standing_changed","data":{
+        "user_id":user,"service_id":service,"standing_revision":revision.to_string()
+    }});
+    enqueue_to(db, tx, &[target], &[payload], Some(service)).await
+}
+
 async fn receivers(db: &Database, tx: &mut ClientSession) -> AppResult<Vec<Receiver>> {
     // A covered partial index is empty on installations without a receiver.
     // Never cache a negative result across registration transactions.
@@ -177,6 +194,16 @@ async fn enqueue(
     targets: &[Receiver],
     events: &[Event<'_>],
 ) -> AppResult<()> {
+    enqueue_to(db, tx, targets, events, None).await
+}
+
+async fn enqueue_to<T: Serialize + Sync>(
+    db: &Database,
+    tx: &mut ClientSession,
+    targets: &[Receiver],
+    events: &[T],
+    service: Option<&str>,
+) -> AppResult<()> {
     if targets.is_empty() {
         return Ok(());
     }
@@ -188,10 +215,14 @@ async fn enqueue(
         for target in targets {
             let id = Uuid::new_v4().to_string();
             payload["event_id"] = serde_json::json!(id);
-            rows.push(doc! {"_id":id, "client_id":&target.id, "generation":&target.identity_event_generation,
-                "user_id":payload["data"]["user_id"].as_str(), "body":payload.to_string(),
-                "created_at":bson::DateTime::from_chrono(now), "due_at":bson::DateTime::from_chrono(now),
-                "attempts":0_i64, "failed":false});
+            let mut row = doc! {"_id":id, "client_id":&target.id, "generation":&target.identity_event_generation,
+            "user_id":payload["data"]["user_id"].as_str(), "body":payload.to_string(),
+            "created_at":bson::DateTime::from_chrono(now), "due_at":bson::DateTime::from_chrono(now),
+            "attempts":0_i64, "failed":false};
+            if let Some(service) = service {
+                row.insert("standing_service_id", service);
+            }
+            rows.push(row);
             if rows.len() == 256 {
                 db.collection::<Document>(COLLECTION_NAME)
                     .insert_many(std::mem::take(&mut rows))
@@ -362,6 +393,16 @@ enum Outcome {
 
 async fn send(db: &Database, keys: &EncryptionKeys, row: &Delivery) -> AppResult<Outcome> {
     if Utc::now() >= row.created_at.to_chrono() + chrono::Duration::hours(RETRY_HOURS) {
+        return Ok(Outcome::Failed);
+    }
+    if let Some(service) = &row.standing_service_id
+        && db
+            .collection::<Document>(crate::models::sandbox_billing_settings::COLLECTION_NAME)
+            .find_one(doc! {"_id":service,"standing_receiver_client_id":&row.client_id})
+            .projection(doc! {"_id":1})
+            .await?
+            .is_none()
+    {
         return Ok(Outcome::Failed);
     }
     let current = doc! {

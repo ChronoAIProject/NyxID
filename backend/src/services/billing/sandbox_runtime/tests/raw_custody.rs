@@ -301,7 +301,7 @@ async fn raw_custody_repairs_out_of_order_delivery_and_fences_live_token_writes(
     f.db.drop().await.unwrap();
 }
 
-async fn call_raw(
+pub(super) async fn call_raw(
     router: &Router,
     token: Option<&str>,
     method: &str,

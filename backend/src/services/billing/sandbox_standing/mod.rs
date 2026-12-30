@@ -1,0 +1,312 @@
+//! An observation and its targeted hint are one durable operation. This path
+//! never reserves or consumes funds.
+mod rules;
+mod snapshot;
+mod worker;
+#[cfg(test)]
+pub(crate) use worker::Worker;
+pub(crate) use worker::spawn;
+
+use std::collections::HashMap;
+
+use super::{
+    BillingService, exact_migration,
+    sandbox_runtime::{self, ProducerAuthority},
+    sandbox_settings,
+    sandbox_usage::{self, Error, READ_SCOPE},
+    webhook,
+};
+use crate::services::shutdown;
+use crate::{
+    errors::{AppError, AppResult},
+    models::{
+        billing_wallet::COLLECTION_NAME as WALLETS,
+        credits::Credits,
+        sandbox_billing_settings::{COLLECTION_NAME as SETTINGS, SandboxBillingSettings},
+    },
+    services::{
+        coordination_service::RateWindowStore, identity_event_service as events,
+        transaction_service,
+    },
+};
+use chrono::{DateTime, Duration, Utc};
+use mongodb::{
+    ClientSession, Database,
+    bson::{self, Document, doc},
+};
+pub(crate) use rules::Reason;
+use snapshot::Evaluation;
+
+#[cfg(test)]
+tokio::task_local! {pub(crate) static CLOCK: DateTime<Utc>;}
+fn now() -> DateTime<Utc> {
+    #[cfg(test)]
+    if let Ok(t) = CLOCK.try_with(|t| *t) {
+        return t;
+    }
+    Utc::now()
+}
+
+fn unknown() -> AppError {
+    AppError::BillingProviderUnavailable("Sandbox standing is unavailable".into())
+}
+
+pub(crate) struct Standing {
+    pub revision: i64,
+    pub reason: Reason,
+    pub low: bool,
+    pub observed_at_ms: i64,
+    pub valid_until_ms: i64,
+}
+
+struct Binding {
+    service: String,
+    receiver: String,
+    revision: i64,
+}
+
+impl BillingService {
+    async fn standing_binding(&self) -> Result<Binding, Error> {
+        let config = &self.config.sandbox_usage;
+        if !config.ingest {
+            return Err(Error::Disabled);
+        }
+        let settings = self
+            .db
+            .collection::<SandboxBillingSettings>(SETTINGS)
+            .find_one(doc! {"standing_receiver_client_id":{"$type":"string"}})
+            .await?
+            .ok_or(Error::Disabled)?;
+        let service = sandbox_settings::resolve_service(&self.db).await?;
+        if service.id != settings.service_id {
+            return Err(Error::Unavailable);
+        }
+        let receiver = settings
+            .standing_receiver_client_id
+            .ok_or(Error::Disabled)?;
+        // Until the raw debit uses plan_cma, a wallet-only debit could contradict this answer.
+        if config.debit_enabled() || !self.billing_enabled() {
+            return Err(Error::Unavailable);
+        }
+        sandbox_usage::schema::require_standing_ready(&self.db).await?;
+        exact_migration::require_ready(&self.db).await?;
+        Ok(Binding {
+            service: service.id,
+            receiver,
+            revision: settings.revision,
+        })
+    }
+
+    pub(crate) async fn standing(
+        &self,
+        actor: &str,
+        scope: &str,
+        jti: &str,
+        owner: &str,
+    ) -> Result<(Standing, String), Error> {
+        let producer =
+            sandbox_runtime::authorize_producer_for_scope(&self.db, actor, scope, jti, READ_SCOPE)
+                .await?;
+        sandbox_runtime::uuid(owner).map_err(|_| Error::Invalid)?;
+        let binding = self.standing_binding().await?;
+        if producer.service_id() != binding.service {
+            return Err(Error::Forbidden);
+        }
+        let window = RateWindowStore::admit(
+            &self.db,
+            "sandbox_standing_read",
+            actor,
+            600,
+            std::time::Duration::from_secs(60),
+        )
+        .await?;
+        if !window.allowed {
+            return Err(Error::RateLimited(
+                (window.reset_at - Utc::now()).num_seconds().clamp(1, 3600) as u64,
+            ));
+        }
+        let origin = url::Url::parse(&self.config.frontend_url).map_err(|_| Error::Unavailable)?;
+        if origin.scheme() != "https" || origin.host_str().is_none() {
+            return Err(Error::Unavailable);
+        }
+        let link = format!(
+            "{}/billing?tab=billing&action=topup",
+            origin.origin().ascii_serialization()
+        );
+        // A closed HTTP connection can drop the join handle, but the tracked
+        // task still finishes or aborts its transaction, including commit retries.
+        let billing = self.clone();
+        let owner = owner.to_owned();
+        let observe = async move {
+            billing
+                .observe(&binding, &owner, Some(&producer), None)
+                .await
+        };
+        #[cfg(test)]
+        let observe = {
+            let clock = CLOCK.try_with(|t| *t).ok();
+            async move {
+                match clock {
+                    Some(t) => CLOCK.scope(t, observe).await,
+                    None => observe.await,
+                }
+            }
+        };
+        let standing = shutdown::process()
+            .spawn(observe)
+            .await
+            .map_err(|_| Error::Unavailable)??;
+        if standing.valid_until_ms <= now().timestamp_millis() {
+            return Err(Error::Unavailable);
+        }
+        Ok((standing, link))
+    }
+
+    async fn observe(
+        &self,
+        binding: &Binding,
+        owner: &str,
+        producer: Option<&ProducerAuthority>,
+        cached: Option<Credits>,
+    ) -> Result<Standing, Error> {
+        let mut cache = HashMap::new();
+        if let Some(amount) = cached {
+            cache.insert(owner.to_owned(), amount);
+        }
+        for attempt in 0..2 {
+            let context = (&self.db, binding, owner, producer, &cache);
+            let outcome = transaction_service::run_journaled(
+                &self.db,
+                &context,
+                |tx, &(db, binding, owner, producer, cache)| {
+                    Box::pin(async move {
+                        let settings = binding.current(db, tx).await?;
+                        if let Some(p) = producer
+                            && settings.authorized_producer_service_account_id.as_deref()
+                                != Some(p.id())
+                        {
+                            return Err(AppError::Forbidden("Sandbox producer changed".into()));
+                        }
+                        let at = now();
+                        let mut page =
+                            snapshot::evaluate(db, tx, &settings, &[owner], at, cache).await?;
+                        match page.evaluations.remove(owner) {
+                            Some(Evaluation::Ready(decision)) => {
+                                let standing =
+                                    publish(db, tx, binding, owner, producer, at, decision).await?;
+                                Ok(Ok(standing))
+                            }
+                            Some(Evaluation::Refresh(wallet)) => Ok(Err(wallet)),
+                            _ => Err(unknown()),
+                        }
+                    })
+                },
+                |err| {
+                    matches!(err, AppError::DatabaseError(e) if e.contains_label("TransientTransactionError"))
+                },
+            )
+            .await?;
+            let wallet = match outcome {
+                Ok(standing) => return Ok(standing),
+                Err(wallet) if attempt == 0 => wallet,
+                Err(_) => return Err(Error::Unavailable),
+            };
+            // Never wait on Lago in a transaction. The existing refresh uses
+            // the snapshot generation and its delivery fences. Always reread.
+            let lago = self.lago.as_deref().ok_or(Error::Unavailable)?;
+            let amount = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                webhook::provider_effective_balance(lago, &wallet),
+            )
+            .await
+            .map_err(|_| Error::Unavailable)??;
+            webhook::refresh_wallet_balance(&self.db, &wallet, amount).await?;
+        }
+        Err(Error::Unavailable)
+    }
+}
+
+impl Binding {
+    async fn current(
+        &self,
+        db: &Database,
+        tx: &mut ClientSession,
+    ) -> AppResult<SandboxBillingSettings> {
+        let filter = doc! {
+            "_id": &self.service,
+            "standing_receiver_client_id": &self.receiver,
+            "revision": self.revision,
+            "authorized_producer_service_account_id": {"$type": "string"},
+        };
+        let settings = db.collection::<SandboxBillingSettings>(SETTINGS)
+            .find_one(filter)
+            .session(&mut *tx)
+            .await?
+            .ok_or_else(unknown)?;
+        if db
+            .collection::<Document>(crate::models::downstream_service::COLLECTION_NAME)
+            .find_one(doc! {"_id":&self.service,"slug":sandbox_settings::CMA_SLUG,"is_active":true})
+            .projection(doc! {"_id":1})
+            .session(&mut *tx)
+            .await?
+            .is_none()
+            || !events::receiver_active(db, tx, &self.receiver).await?
+        {
+            return Err(unknown());
+        }
+        Ok(settings)
+    }
+}
+
+async fn publish(
+    db: &Database,
+    tx: &mut ClientSession,
+    binding: &Binding,
+    owner: &str,
+    producer: Option<&ProducerAuthority>,
+    at: DateTime<Utc>,
+    decision: snapshot::Decision,
+) -> AppResult<Standing> {
+    let mut revision = decision.previous.revision;
+    let answer = decision.answer;
+    let low = answer.threshold.is_some();
+    if decision.changed() {
+        if let Some(producer) = producer {
+            sandbox_runtime::fence_producer(db, tx, producer).await?;
+        }
+        revision = revision.checked_add(1).ok_or_else(unknown)?;
+        let mut filter = doc! {"owner_id":owner};
+        if decision.previous.revision == 0 {
+            filter.insert("cma_standing", doc! {"$exists":false});
+        } else {
+            filter.insert("cma_standing.revision", decision.previous.revision);
+        }
+        let state = doc! {
+            "service_id": &binding.service,
+            "revision": revision,
+            "reason": bson::to_bson(&answer.reason).map_err(|_| unknown())?,
+            "threshold": answer.threshold,
+            "watch": low || answer.reason == Reason::CreditsExhausted,
+        };
+        let changed = db
+            .collection::<Document>(WALLETS)
+            .update_one(filter, doc! {"$set":{"cma_standing":state}})
+            .session(&mut *tx)
+            .await?;
+        if changed.matched_count != 1 {
+            return Err(unknown());
+        }
+        events::standing_changed(db, tx, &binding.receiver, &binding.service, owner, revision)
+            .await?;
+        if now() >= answer.until {
+            return Err(unknown());
+        }
+    }
+    Ok(Standing {
+        revision,
+        reason: answer.reason,
+        low,
+        observed_at_ms: at.timestamp_millis(),
+        valid_until_ms: answer.until.timestamp_millis(),
+    })
+}

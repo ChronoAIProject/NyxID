@@ -59,6 +59,11 @@ pub(crate) async fn migrate(db: &Database) -> Result<(), Error> {
                     doc! {"validation_status":1,"financial_status":1,"next_attempt_at":1,"_id":1},
                     false,
                 ),
+                index(
+                    "standing_activity",
+                    doc! {"producer_namespace":1,"validation_status":1,"accepted_at":1,"owner_id":1},
+                    false,
+                ),
                 index("usage_owner", doc! {"owner_id":1}, false),
             ],
         ),
@@ -158,11 +163,38 @@ pub(crate) async fn migrate(db: &Database) -> Result<(), Error> {
                 .build(),
         )
         .await?;
+    // Install the opt-in standing indexes only during the explicit migration,
+    // including on databases that already accept raw receipts.
+    for (collection, keys, filter) in [
+        (
+            crate::models::usage_meter::COLLECTION_NAME,
+            doc! {"billing_owner_id":1,"funding.settled_at":1},
+            doc! {"released":true,"funding.settled":true},
+        ),
+        (
+            crate::models::billing_wallet::COLLECTION_NAME,
+            doc! {"cma_standing.watch":1,"owner_id":1},
+            doc! {"cma_standing.watch":true},
+        ),
+    ] {
+        db.collection::<Document>(collection)
+            .create_index(
+                IndexModel::builder()
+                    .keys(keys)
+                    .options(
+                        IndexOptions::builder()
+                            .partial_filter_expression(filter)
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await?;
+    }
     owner_backfill::run(&db).await?;
     db.collection::<Document>(SCHEMA_MIGRATIONS)
         .update_one(
             doc! {"_id":VERSION},
-            doc! {"$setOnInsert":{"created_at":DateTime::now()}},
+            doc! {"$setOnInsert":{"created_at":DateTime::now()},"$set":{"standing_indexes":true}},
         )
         .upsert(true)
         .await?;
@@ -170,9 +202,19 @@ pub(crate) async fn migrate(db: &Database) -> Result<(), Error> {
 }
 
 pub(crate) async fn require_ready(db: &Database) -> Result<(), Error> {
+    require_schema(db, doc! {"_id":VERSION}).await
+}
+
+pub(in crate::services::billing) async fn require_standing_ready(
+    db: &Database,
+) -> Result<(), Error> {
+    require_schema(db, doc! {"_id":VERSION,"standing_indexes":true}).await
+}
+
+async fn require_schema(db: &Database, filter: Document) -> Result<(), Error> {
     durable_database(db)
         .collection::<Document>(SCHEMA_MIGRATIONS)
-        .find_one(doc! {"_id":VERSION})
+        .find_one(filter)
         .await?
         .map(|_| ())
         .ok_or(Error::Unavailable)
