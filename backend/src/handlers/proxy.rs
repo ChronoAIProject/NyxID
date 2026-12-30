@@ -4555,6 +4555,7 @@ async fn execute_resolved_proxy_inner<'a>(
         .extensions()
         .get::<crate::services::agent_skill_service::PublicationDispatch>()
         .cloned();
+    let capability_warmup = request.extensions().get::<CapabilityWarmup>().is_some();
     let ornn_preflight = request
         .extensions()
         .get::<super::agent_skills::OrnnSkillPreflight>()
@@ -5907,6 +5908,14 @@ async fn execute_resolved_proxy_inner<'a>(
             }
             return Err(AppError::Forbidden(
                 "Operation denied by approval policy".to_string(),
+            ));
+        }
+        // Speculative discovery never asks the owner to approve a background
+        // request. A later foreground lookup still evaluates normal policy.
+        approval_service::ApprovalOutcome::NeedsApproval(_) if capability_warmup => {
+            request_audit.denied(403);
+            return Err(AppError::Forbidden(
+                "Capability warmup requires approval".into(),
             ));
         }
         approval_service::ApprovalOutcome::NeedsApproval(_) if durable_candidate => {}

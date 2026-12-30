@@ -332,6 +332,77 @@ async fn model_discovery_warms_capabilities_once_without_blocking_the_response()
     )
     .await
     .unwrap();
+    // Access-token owners can allow model discovery while requiring an
+    // interactive decision for capabilities. A background GET must do neither
+    // the operation nor the prompt, and must leave a future refresh possible.
+    let service = assistant_service::resolve_admin_service_by_slug(&state.db, engine::SERVICE_SLUG)
+        .await
+        .unwrap();
+    let configs = state
+        .db
+        .collection::<bson::Document>("service_approval_configs");
+    let config_id = Uuid::new_v4().to_string();
+    configs.insert_one(doc! {
+        "_id": &config_id, "user_id": OWNER, "service_id": &service.id,
+        "service_name": &service.name, "approval_required": false, "approval_mode": "per_request",
+        "rules": [{"resource_pattern":"/v1/capabilities","effect":"require_approval","mode":"per_request"}],
+        "created_at":bson::DateTime::now(), "updated_at":bson::DateTime::now(),
+    }).await.unwrap();
+    assert_eq!(read().await[0]["id"], "nyxagent/research");
+    tokio::time::timeout(Duration::from_secs(5), state.shutdown.idle())
+        .await
+        .unwrap();
+    assert_eq!(model_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(capability_hits.load(Ordering::SeqCst), 0);
+    let mut auth = test_auth_user(OWNER);
+    auth.auth_method = crate::mw::auth::AuthMethod::AccessToken;
+    auth.scope = "proxy".into();
+    let credential = metadata_credential(&state, &auth).await.unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        Box::pin(proxy_raw(
+            &state,
+            &auth,
+            credential.raw_key.as_str(),
+            "GET",
+            "v1/capabilities",
+            None,
+            None,
+            Some(
+                crate::services::platform_manager_contract::NyxAgentDestination::for_service(
+                    &service.id,
+                    &service.base_url,
+                ),
+            ),
+            Some(SERVER_TURN_POLICY),
+            None,
+            None,
+            TurnOrigin::User,
+            Some(crate::handlers::proxy::CapabilityWarmup),
+        )),
+    )
+    .await
+    .expect("warmup may not wait for an approval");
+    assert!(
+        matches!(result,Err(AppError::Forbidden(message)) if message == "Capability warmup requires approval")
+    );
+    for name in ["approval_requests", "notification_channels"] {
+        assert_eq!(
+            state
+                .db
+                .collection::<bson::Document>(name)
+                .count_documents(doc! {"user_id":OWNER})
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    configs.delete_one(doc! {"_id":config_id}).await.unwrap();
+    MODELS
+        .lock()
+        .await
+        .remove(&format!("{}:{OWNER}", state.db.name()));
+    let before = model_hits.load(Ordering::SeqCst);
     let (first, second) = tokio::join!(read(), read());
     assert_eq!(first[0]["id"], "nyxagent/research");
     assert_eq!(first, second);
@@ -349,7 +420,7 @@ async fn model_discovery_warms_capabilities_once_without_blocking_the_response()
     assert!(restart.deployment.is_some());
     assert_eq!(restart.models[0].id, "nyxagent/research");
     assert_eq!(read().await, first);
-    assert_eq!(model_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(model_hits.load(Ordering::SeqCst) - before, 1);
     assert_eq!(capability_hits.load(Ordering::SeqCst), 1);
     server.abort();
     original.abort();

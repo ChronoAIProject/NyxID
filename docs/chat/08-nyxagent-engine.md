@@ -1536,7 +1536,10 @@ owner share a refresh. A cancelled refresh releases the next waiter.
 When restart enrollment is active, a successful first-party model list refresh
 also starts a best-effort capabilities lookup with the existing credential and
 a two-second deadline. This runs outside the list response and skips services
-with billing configuration. Cache hits, failed discovery and missing credentials
+with billing configuration. When proxy policy requires interactive approval,
+the warmup stops before creating an approval request or sending a notification.
+Foreground requests retain their normal approval checks.
+Cache hits, failed discovery and missing credentials
 schedule no work. Turn admission retains its own deadline and fallback.
 
 ## Steering a running web turn (0.68.0)
