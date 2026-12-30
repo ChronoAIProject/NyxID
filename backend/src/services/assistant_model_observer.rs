@@ -321,6 +321,18 @@ impl ModelRequest {
         self.completion.finish().await
     }
 
+    /// Records a failure that the model itself reported in its stream.
+    pub(crate) async fn provider_fault(&self, observer: &StreamObserver) {
+        let (event, code) = observer.failure().unwrap_or(("other", "missing"));
+        tracing::warn!(
+            turn_id = %self.turn,
+            event,
+            code,
+            "The model reported an error in its answer"
+        );
+        let _ = self.fault("provider_error", true).await;
+    }
+
     pub(crate) fn egress_admitted(&self) -> bool {
         self.completion.egress_admitted.load(Ordering::SeqCst)
     }
@@ -959,6 +971,36 @@ pub fn protocol(path: &str) -> Protocol {
     }
 }
 
+/// Keeps the kind of event and the short code only. Messages can quote the
+/// request, so anything that is not a plain code becomes `unrecognized`.
+fn reported_failure(kind: &str, value: &serde_json::Value) -> (&'static str, String) {
+    let event = match kind {
+        "response.failed" => "response.failed",
+        "response.incomplete" => "response.incomplete",
+        "error" => "error",
+        _ => "other",
+    };
+    let code = [
+        "/response/error/code",
+        "/error/code",
+        "/code",
+        "/response/incomplete_details/reason",
+        "/response/error/type",
+        "/error/type",
+    ]
+    .into_iter()
+    .find_map(|path| value.pointer(path).and_then(serde_json::Value::as_str))
+    .map_or("missing", |code| {
+        let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
+        if !code.is_empty() && code.len() <= 64 && code.bytes().all(plain) {
+            code
+        } else {
+            "unrecognized"
+        }
+    });
+    (event, code.to_owned())
+}
+
 pub struct StreamObserver {
     output: bool,
     output_taken: bool,
@@ -966,6 +1008,7 @@ pub struct StreamObserver {
     protocol: Protocol,
     terminal: bool,
     failed: bool,
+    failure: Option<(&'static str, String)>,
     decoder: super::sse_parser::BoundedEventDecoder,
     invalid_framing: bool,
 }
@@ -978,6 +1021,7 @@ impl StreamObserver {
             text: false,
             terminal: false,
             failed: false,
+            failure: None,
             decoder: super::sse_parser::BoundedEventDecoder::with_max_bytes(
                 super::assistant_engine_policy::MODEL_STREAM_OBSERVER_MAX_BUFFER_BYTES,
             ),
@@ -1018,6 +1062,9 @@ impl StreamObserver {
             || matches!(kind, "response.failed" | "response.incomplete")
         {
             self.failed = true;
+            if self.failure.is_none() {
+                self.failure = Some(reported_failure(kind, &value));
+            }
         }
         // The existing semantic milestone includes tool calls and reasoning.
         // Track actual text separately without parsing a second SSE stream.
@@ -1088,6 +1135,12 @@ impl StreamObserver {
     }
     pub fn provider_failed(&self) -> bool {
         self.failed && !self.invalid_framing
+    }
+    /// The first failure the model reported: its event and cleaned code.
+    pub(crate) fn failure(&self) -> Option<(&'static str, &str)> {
+        self.failure
+            .as_ref()
+            .map(|(event, code)| (*event, code.as_str()))
     }
     pub fn invalidate(&mut self) {
         self.invalid_framing = true;
