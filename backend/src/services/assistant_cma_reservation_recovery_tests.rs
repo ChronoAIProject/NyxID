@@ -842,19 +842,26 @@ async fn covered_setup(
     assert_eq!(saved.submission_state, "unknown");
     (f, saved)
 }
+fn never_received(f: &Fixture, c: &AssistantCmaCreation) -> Value {
+    creation_outcome::fixture_never_received(
+        c,
+        &creation_outcome::fixture_deployment(c, &f.catalog),
+    )
+}
 async fn covered_reply(f: &Fixture, c: &AssistantCmaCreation, result: Value) {
+    let deployment = creation_outcome::fixture_deployment(c, &f.catalog);
     Mock::given(method("POST"))
         .and(path(OUTCOME_LOOKUP))
         .and(wiremock::matchers::body_partial_json(json!({
             "version": 1,
-            "deployment": c.deployment_fingerprint,
+            "deployment": deployment,
             "method": "POST",
             "path": c.path,
             "idempotency_key": c.covered_key,
             "fingerprint": {"algorithm": "nyxid-wire-v1", "digest": c.request_hash}
         })))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(creation_outcome::fixture_response(c, result)),
+            ResponseTemplate::new(200).set_body_json(creation_outcome::fixture_response(c, &deployment, result)),
         )
         .mount(&f.server)
         .await;
@@ -1088,6 +1095,159 @@ async fn covered_cancellation_detail_keeps_eligibility_when_observation_is_unava
     f.db.drop().await.unwrap();
 }
 
+async fn change_catalog(f: &Fixture, values: Document) {
+    let changed =
+        f.db.collection::<Document>(crate::models::downstream_service::COLLECTION_NAME)
+            .update_one(doc! {"_id": &f.catalog.id}, doc! {"$set": values})
+            .await
+            .unwrap();
+    assert_eq!(changed.modified_count, 1);
+}
+
+#[tokio::test]
+async fn covered_outcome_survives_an_identity_change_but_not_a_new_address() {
+    // A key made for the complete fingerprint keeps the complete comparison.
+    for by_fingerprint in [false, true] {
+        let (f, mut c) = covered_setup(SANDBOX_CREATE, Some(ResponseTemplate::new(503))).await;
+        if by_fingerprint {
+            let key = creation_outcome::new_key(
+                &"e".repeat(32),
+                &c.user_id,
+                &c.deployment_fingerprint,
+                &c.path,
+                &c.request_hash,
+            )
+            .unwrap();
+            f.db.collection::<AssistantCmaCreation>(COLLECTION_NAME)
+                .update_one(doc! {"_id": &c.id}, doc! {"$set": {"covered_key": key}})
+                .await
+                .unwrap();
+            c = f.saved(&c.id).await;
+        }
+        let deployment = creation_outcome::fixture_deployment(&c, &f.catalog);
+        assert_eq!(deployment == c.deployment_fingerprint, by_fingerprint);
+        let before = parent(&f, &c).await;
+        let elsewhere = wiremock::MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&elsewhere)
+            .await;
+        change_catalog(&f, doc! {"base_url": elsewhere.uri()}).await;
+        assert!(
+            recovery::recover_one(&f.db, &f.gateway(), &before)
+                .await
+                .is_err()
+        );
+        assert!(parent(&f, &c).await.occupies_account_slot);
+        elsewhere.verify().await;
+
+        change_catalog(
+            &f,
+            doc! {"base_url": &f.catalog.base_url, "identity_include_email": true},
+        )
+        .await;
+        covered_reply(&f, &c, json!({"kind":"in_progress"})).await;
+        let command = recover_creation(
+            &f.db,
+            &f.keys,
+            &f.gateway(),
+            &f.owner,
+            &before.id,
+            before.generation,
+        )
+        .await;
+        assert_eq!(command.is_ok(), !by_fingerprint);
+        f.server.reset().await;
+        covered_reply(&f, &c, never_received(&f, &c)).await;
+        let recovered = recovery::recover_one(&f.db, &f.gateway(), &before).await;
+        if by_fingerprint {
+            assert!(recovered.is_err());
+        } else {
+            assert_eq!(recovered.unwrap(), "creation_confirmed_not_created");
+        }
+        assert_eq!(parent(&f, &c).await.occupies_account_slot, by_fingerprint);
+        f.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn covered_agent_settles_after_an_identity_change_but_cannot_be_cancelled() {
+    let op = "a".repeat(32);
+    let (f, c) = covered_setup("/api/v1/agents", Some(ResponseTemplate::new(503))).await;
+    let before = parent(&f, &c).await;
+    change_catalog(&f, doc! {"identity_include_email": true}).await;
+    covered_reply(&f, &c, json!({"kind":"in_progress","operation_id":op})).await;
+    assert_eq!(
+        recovery::recover_one(&f.db, &f.gateway(), &before)
+            .await
+            .unwrap(),
+        "creation_in_progress"
+    );
+    let cancel = format!("/api/v1/agent-lifecycle/{op}/cancel");
+    assert!(
+        reservation_admin::cancel_covered(
+            &f.db,
+            &f.gateway(),
+            &f.owner,
+            &before.id,
+            before.generation
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        f.server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|request| request.url.path() != cancel)
+    );
+
+    f.server.reset().await;
+    covered_reply(
+        &f,
+        &c,
+        json!({"kind":"created","sandbox_id":"sandbox_1","operation_id":op,"proof_id":"b".repeat(64)}),
+    )
+    .await;
+    for (at, body) in [
+        (
+            "/api/v1/sandboxes/sandbox_1".to_string(),
+            json!({"id":"sandbox_1","owner":f.owner,"status":"active"}),
+        ),
+        (
+            format!("/api/v1/agent-lifecycle/{op}"),
+            json!({"id":op,"status":"completed","agent_id":"agent_1"}),
+        ),
+        (
+            "/api/v1/agents/agent_1".to_string(),
+            json!({"id":"agent_1","owner":f.owner,"sandbox_id":"sandbox_1","status":"ready"}),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&f.server)
+            .await;
+    }
+    for _ in 0..2 {
+        let row = parent(&f, &c).await;
+        assert_eq!(
+            recovery::recover_one(&f.db, &f.gateway(), &row)
+                .await
+                .unwrap(),
+            "creation_confirmed"
+        );
+    }
+    let saved = f.saved(&c.id).await;
+    assert_eq!(saved.submission_state, "confirmed");
+    assert_eq!(saved.cma_agent_id.as_deref(), Some("agent_1"));
+    assert!(saved.request_ciphertext.is_none());
+    f.db.drop().await.unwrap();
+}
+
 #[tokio::test]
 async fn covered_creation_lost_before_allocation_releases_only_on_never_received() {
     let (f, c) = covered_setup(SANDBOX_CREATE, Some(ResponseTemplate::new(503))).await;
@@ -1106,7 +1266,7 @@ async fn covered_creation_lost_before_allocation_releases_only_on_never_received
     );
     f.assert_single_intent().await;
     f.server.reset().await;
-    covered_reply(&f, &c, creation_outcome::fixture_never_received(&c)).await;
+    covered_reply(&f, &c, never_received(&f, &c)).await;
     assert_eq!(
         recovery::recover_one(&f.db, &f.gateway(), &before)
             .await
@@ -1342,7 +1502,11 @@ async fn covered_unknown_or_mismatched_reply_cannot_release() {
         "creation_outcome_unknown"
     );
     f.server.reset().await;
-    let mut bad = creation_outcome::fixture_response(&c, absence(None, "creation_expired"));
+    let mut bad = creation_outcome::fixture_response(
+        &c,
+        &creation_outcome::fixture_deployment(&c, &f.catalog),
+        absence(None, "creation_expired"),
+    );
     bad["identity_digest"] = json!("0".repeat(64));
     Mock::given(method("POST"))
         .and(path(OUTCOME_LOOKUP))
@@ -1496,7 +1660,7 @@ async fn covered_owner_retry_cannot_reopen_a_slot_settled_during_admission() {
 async fn covered_fresh_owner_request_and_recovery_settle_the_old_slot_once() {
     let (f, c) = covered_setup(SANDBOX_CREATE, Some(ResponseTemplate::new(503))).await;
     let before = parent(&f, &c).await;
-    covered_reply(&f, &c, creation_outcome::fixture_never_received(&c)).await;
+    covered_reply(&f, &c, never_received(&f, &c)).await;
     let gateway = f.gateway();
     let (worker, owner) = tokio::join!(
         recovery::recover_one(&f.db, &gateway, &before),
@@ -1605,7 +1769,7 @@ async fn covered_first_admission_survives_interruption_without_owner_replay() {
     covered_reply(
         &f,
         &creation,
-        creation_outcome::fixture_never_received(&creation),
+        never_received(&f, &creation),
     )
     .await;
     assert_eq!(

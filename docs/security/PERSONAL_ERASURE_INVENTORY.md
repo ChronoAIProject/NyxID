@@ -377,7 +377,7 @@ Browser SSO stores, crash reports, `billing_wallet_setups`,
 `billing_country_tax_states`, `billing_lago_customer_claims` and
 `saved_login_create_receipts`. It also deletes `gemini_call_signatures` by the
 acting person's `user_id` using the owner-first unique index. Account exports
-exclude these private provider signatures as secret material. The effective revision is 20. It includes personal
+exclude private Gemini signatures and Claude tool-loop state as secret material. The effective revision is 20. It includes personal
 `zoho_lark_transfers` receipts, `workspace_github_hooks`, `workspace_cma_links`, `workspace_proposals`, `workspace_requests`, `workspace_templates`, `guild_answers`, `guild_links`, `guild_shares` and `guild_runs`. Completed jobs below
 revision 20 receive combined local inventory repair under their surviving
 admission barrier. Removing a Lark transfer receipt leaves the external Drive

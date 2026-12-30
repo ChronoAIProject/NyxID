@@ -55,6 +55,13 @@ describe("isSessionResumeLogin", () => {
     expect(isSessionResumeLogin(resumeLogin("/oauth/authorize?client_id=local-client"))).toBe(true);
   });
 
+  it("resumes a local decision window after session restoration, leaving MFA in charge while pending", () => {
+    const path = "/assistant/review/plans/66973522-e335-4028-98a3-ebeb9f9ee537?popup=1";
+    expect(isSessionResumeLogin(resumeLogin(path))).toBe(true);
+    expect(isSessionResumeLogin(resumeLogin(path, { mfa: "required" }))).toBe(false);
+    expect(isSessionResumeLogin(resumeLogin("https://other.example" + path))).toBe(false);
+  });
+
   it.each([
     ["/keys", {}],
     ["/oauth/authorize?prompt=consent+login", {}],

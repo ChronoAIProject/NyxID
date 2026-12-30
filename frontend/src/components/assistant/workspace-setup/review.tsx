@@ -8,9 +8,10 @@ import { SheetTitle } from "@/components/ui/sheet";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { ACCESS_MODE_DESCRIPTION, ACCESS_MODE_LABEL } from "@/lib/assistant/nyxbot-labels";
 import { nyxAgentAccessModeSchema, type NyxAgentAccessMode } from "@/schemas/assistant-nyxagent";
-import type { Change } from "@/hooks/use-workspace-setup";
+import type { Change, Scope } from "@/hooks/use-workspace-setup";
 import { tools, type PlanAgent, type Proposal, type ResolvedAgent } from "@/schemas/workspace-setup";
 import { AssistantButton as Button } from "../ui/button";
+import { DecisionButton } from "../workspace-decision-button";
 import { Avatar } from "../workspace-map/team";
 import { kindName, payerName } from "./labels";
 import { WorkspaceAssignment } from "../workspace-assignment";
@@ -195,9 +196,9 @@ export function TeamAccess({ card, owner }: { card: Proposal; owner: string }) {
   </ol>;
 }
 
-export function Review({ owner, card, agent, submit, edit, pending, error }: {
-  owner: string; card: Proposal; agent: ResolvedAgent; pending: boolean; error?: ReactNode;
-  submit?: (change: Change) => void; edit: () => void;
+export function Review({ scope, card, agent, submit, edit, pending, error }: {
+  scope: Scope; card: Proposal; agent: ResolvedAgent; pending: boolean; error?: ReactNode;
+  submit?: (change: Change) => void; edit?: () => void;
 }) {
   const form = useAppForm({ defaultValues: { mode: agent.mode, access: agent.access ?? "owner" } });
   const mode = form.watch("mode");
@@ -209,7 +210,7 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
     <SheetTitle>{t("Open role")} · <bdi>{role.title}</bdi></SheetTitle>
     <p className="my-3 type-body">{role.job}</p>
     <p className="type-secondary">{role.needs.join(" · ")}</p>
-    {submit && <Button variant="quiet" onClick={edit} disabled={pending}>{t("Replace agent")}</Button>}
+    {submit && edit && <Button variant="quiet" onClick={edit} disabled={pending}>{t("Replace agent")}</Button>}
   </>;
   return <>
     <SheetTitle className="flex items-center gap-2.5 type-body-strong">
@@ -229,7 +230,7 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
     </>}
     <div className="mt-5 flex items-center justify-between">
       <h3 className="type-section-heading">{t("Requested access")}</h3>
-      {submit && <Button variant="text" onClick={edit} disabled={pending || changed}><Pencil />{t("Edit")}</Button>}
+      {submit && edit && <Button variant="text" onClick={edit} disabled={pending || changed}><Pencil />{t("Edit")}</Button>}
     </div>
     <Grants access={agent.added} selectedSkillIds={card.plan.agents.find(a => a.ref === agent.ref)?.skill_ids} />
     {agent.sharing?.tools === "read_and_create" && <Fact icon={Users} label={t("Work in this workspace")}>
@@ -237,13 +238,13 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
     </Fact>}
     {agent.model && <Fact icon={Brain} label={t("Model")}>{agent.model}</Fact>}
     {(card.can_choose_access || agent.access)
-      ? <WorkspaceAssignment department={card.can_choose_department} organization={!!agent.organization} nyxbot={agent.kind === "nyxbot"} value={access} choose={submit && !pending && card.can_choose_access ? value => form.setValue("access", value) : undefined} />
+      ? <WorkspaceAssignment department={card.can_choose_department} organization={!!agent.organization} nyxbot={agent.kind === "nyxbot"} value={access} choose={submit && edit && !pending && card.can_choose_access ? value => form.setValue("access", value) : undefined} />
       : <Fact icon={Users} label={t("Who can assign work")}>{[t("You"), ...assignerNames(card, agent)].join(" · ")}</Fact>}
     </>}
-    <Fact icon={Coins} label={t("Who pays")}>{payerName(card, owner, agent)}</Fact>
-    {mode && <Modes value={mode} choose={submit && !pending ? value => form.setValue("mode", value) : undefined} />}
+    <Fact icon={Coins} label={t("Who pays")}>{payerName(card, scope.owner, agent)}</Fact>
+    {mode && <Modes value={mode} choose={submit && edit && !pending ? value => form.setValue("mode", value) : undefined} />}
     {error}
-    {submit && <div className="mt-auto space-y-3 pt-6">
+    {submit && <div data-review-actions className="mt-auto space-y-3 pt-6">
       {(changed || confirmed || agent.ready) && <p className="type-secondary text-muted-foreground">
         {changed ? t("Saving creates a new draft and clears every confirmation.") :
           agent.kind === "cma" ? (confirmed ? t("Team choice confirmed") : t("Confirm this agent’s place on the team. You’ll approve permission to take work separately.")) :
@@ -251,13 +252,13 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
           t("Confirm these permissions, who can assign work and who pays for {{name}} in draft {{version}}.", { name: agent.name, version: card.version })}
       </p>}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <Button variant="quiet" onClick={edit} disabled={pending || changed}>{t("Replace agent")}</Button>
+        {edit && <Button variant="quiet" onClick={edit} disabled={pending || changed}>{t("Replace agent")}</Button>}
         {changed ? <Button disabled={pending} onClick={() => submit({ plan: { ...card.plan,
           agents: card.plan.agents.map(a => a.ref === agent.ref ? { ...a, ...(mode && { mode }), ...(card.can_choose_access && { access }) } : a),
         } })}>{t("Save new draft")}</Button>
-          : !confirmed && agent.ready && <Button disabled={pending} onClick={() => submit({ agent_ref: agent.ref, ...(agent.organization && { publication_version: agent.organization.version }), ...(agent.access && { access: agent.access }) })}>
+          : !confirmed && agent.ready && <DecisionButton review={scope.review} disabled={pending} onClick={() => submit({ agent_ref: agent.ref, ...(agent.organization && { publication_version: agent.organization.version }), ...(agent.access && { access: agent.access }) })}>
             <ShieldCheck />{agent.kind === "cma" ? t("Confirm team choice") : agent.organization ? t("Approve publication") : t("Confirm access")}
-          </Button>}
+          </DecisionButton>}
       </div>
     </div>}
   </>;

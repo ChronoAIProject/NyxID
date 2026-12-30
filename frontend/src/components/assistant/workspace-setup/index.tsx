@@ -14,7 +14,8 @@ import { unlimitedStarts } from "@/hooks/use-workspace-starts";
 import { translateUi as t, useUiTranslation } from "@/i18n/use-ui-translation";
 import type { Proposal, Reference } from "@/schemas/workspace-setup";
 import { AssistantButton as Button } from "../ui/button";
-import { draft, payerName } from "./labels";
+import { DecisionButton } from "../workspace-decision-button";
+import { draft, payerName, reviewRetry } from "./labels";
 import { Blocked, Problem } from "./common";
 import { Changes, Diagram } from "./diagram";
 import { Editor } from "./edit";
@@ -134,8 +135,8 @@ function Current({ reference, scope, reload, full }: { reference: Reference; sco
 
 type Panel = { type: "edit"; ref?: string } | { type: "review"; ref: string } | { type: "approve" };
 
-function Card({ card, scope, view, refresh }: {
-  card: Proposal; scope: Scope; view: (version?: number) => void; refresh: () => void;
+export function Card({ card, scope, view, refresh }: {
+  card: Proposal; scope: Scope; view?: (version?: number) => void; refresh: () => void;
 }) {
   const [panel, show] = useState<Panel>();
   const [start, setStart] = useState(false);
@@ -160,6 +161,7 @@ function Card({ card, scope, view, refresh }: {
   const blocked = card.agents.filter(a => !a.ready && !a.open);
   const next = card.agents.find(a => a.ready && !card.confirmed_agents.includes(a.ref));
   const editable = !older && !approved;
+  const canEditPlan = editable && !scope.review;
   const team = editable && card.confirm_team;
   const canApprove = !card.refresh_required && !next && !blocked.length && card.can_approve && editable;
   const pending = change.isPending;
@@ -179,12 +181,14 @@ function Card({ card, scope, view, refresh }: {
       onSettled() { lock.current = false; },
     });
   }
-  if (change.error && change.error.message !== "400") return <Problem error={change.error} retry={() => {
+  const retry = scope.review && reviewRetry(change.error, change.variables);
+  if (change.error && !retry && (scope.review || change.error.message !== "400")) return <Problem error={change.error} retry={() => {
     show(undefined);
     refresh();
     change.reset();
   }} />;
-  const error = change.error && <Problem error={change.error} />;
+  const error = retry ? <p role="alert" className="text-ask">{retry}</p> : change.error && <Problem error={change.error} />;
+  const refreshReview = () => submit(scope.review ? { plan, refresh_only: true } : { plan });
   const startGoal = !chief.open && plan.goal && <Label className="mb-4 flex items-start gap-2">
     <input type="checkbox" className="mt-1 accent-violet-deep" checked={start} onChange={e => setStart(e.target.checked)} />
     {t("Start the goal now")}
@@ -194,7 +198,7 @@ function Card({ card, scope, view, refresh }: {
       <div className="flex flex-wrap items-center gap-2 type-secondary">
         <span role="status" className="rounded-md bg-lilac-soft px-2 py-0.5 type-group-label text-violet-deep">{draft(version)}</span>
         <span className="min-w-20 flex-1">{plan.organization_id ? <>{card.audience.name} · {t("Organization workspace")}</> : t("Personal workspace")}</span>
-        {editable && <Button variant="text" onClick={() => open({ type: "edit" })}><Pencil />{t("Edit")}</Button>}
+        {canEditPlan && <Button variant="text" onClick={() => open({ type: "edit" })}><Pencil />{t("Edit")}</Button>}
       </div>
       <div className="mb-1 mt-3 flex flex-wrap items-center justify-between gap-2">
         <h2 className="type-section-heading">{plan.name}</h2>
@@ -203,9 +207,9 @@ function Card({ card, scope, view, refresh }: {
       {card.prepared_by && <p className="type-secondary text-muted-foreground">{t("Prepared by")} · <bdi>{card.prepared_by}</bdi></p>}
       {card.prepared_by && editable && <p className="type-secondary text-muted-foreground">{t("The app can see setup progress and the IDs of the workspace, agents and departments created here.")}</p>}
       {plan.goal && <p className="type-body text-muted-foreground">{plan.goal}</p>}
-      {version > 1 && <Changes card={card} scope={scope} view={() => view(version - 1)} />}
+      {view && version > 1 && <Changes card={card} scope={scope} view={() => view(version - 1)} />}
       {older && <div className="mt-2 flex flex-wrap items-center justify-between gap-2 type-secondary">
-        {t("Older drafts are read-only.")}<Button variant="quiet" onClick={() => view()}>{t("Latest draft")}</Button>
+        {t("Older drafts are read-only.")}<Button variant="quiet" onClick={() => view?.()}>{t("Latest draft")}</Button>
       </div>}
     </header>
     <Diagram card={card} review={ref => open({ type: "review", ref })} />
@@ -231,16 +235,16 @@ function Card({ card, scope, view, refresh }: {
       {!card.create_ready && card.daily_starts && <p>{t("Daily limit")} · {card.daily_starts < unlimitedStarts ? t("{{count}} starts in 24 hours", { count: card.daily_starts }) : t("No limit")}</p>}
       {card.needs_review && <div className="space-y-2 text-ask" role="alert">
         <p>{t("Review changes to access or settings for these agents.")} {card.agents.filter(a => card.changed_agents?.includes(a.ref)).map(a => a.name).join(", ")}</p>
-        {editable && <Button variant="quiet" disabled={pending} onClick={() => submit({ plan })}>{t("Refresh review")}</Button>}
+        {editable && <Button variant="quiet" disabled={pending} onClick={refreshReview}>{t("Refresh review")}</Button>}
       </div>}
       {!approved && <TeamAccess card={card} owner={scope.owner} />}
       {approved && card.agents.filter(a => a.kind === "connected" && a.ready).map(a => <p key={a.ref}>{a.name} · {t("Starts when its runner is connected")}</p>)}
       {blocked.map(a => <div className="flex flex-wrap items-center gap-3" key={a.ref}>
         <Blocked agent={a} />
-        {editable && <Button variant="quiet" onClick={() => open({ type: "edit", ref: a.ref })}>{t("Replace agent")}</Button>}
+        {canEditPlan && <Button variant="quiet" onClick={() => open({ type: "edit", ref: a.ref })}>{t("Replace agent")}</Button>}
       </div>)}
       {!panel && error}
-      {editable && !card.needs_review && card.refresh_required && <Button variant="quiet" disabled={pending} onClick={() => submit({ plan })}>{t("Refresh review")}</Button>}
+      {editable && !card.needs_review && card.refresh_required && <Button variant="quiet" disabled={pending} onClick={refreshReview}>{t("Refresh review")}</Button>}
       {card.progress && <Progress card={card} scope={scope} />}
       {!!card.open_roles?.length && <details className="space-y-2" open>
         <summary className="type-body-strong">{t("Open roles")}</summary>
@@ -248,25 +252,29 @@ function Card({ card, scope, view, refresh }: {
           <p className="type-secondary-emphasis"><bdi>{role.title}</bdi> · {role.job}</p>
           <p>{[...role.departments.map(d => d.name), ...role.needs.filter(n => n !== "needs a computer"),
             role.needs_computer && t("Needs a computer")].filter(Boolean).join(" · ")}</p>
-          {editable && <Button variant="text" onClick={() => open({ type: "edit", ref: role.ref })}>{t("Fill role")}</Button>}
+          {canEditPlan && <Button variant="text" onClick={() => open({ type: "edit", ref: role.ref })}>{t("Fill role")}</Button>}
         </div>)}
       </details>}
       {approved && !card.progress && <p role="status" className="flex items-center gap-2 type-body-strong text-foreground">
         <CheckCircle2 className="size-5 shrink-0 text-done" />
         {t("Approval recorded. Nothing has been created and no work has started.")}
       </p>}
-      {team && <>
-        {startGoal}
-        <Button disabled={pending || (start && checks > 0)} onClick={() => submit({ confirm_team: true, confirm_coordinator: true, start_goal: start })}>
-          <ShieldCheck />{t("Create workspace")}
-        </Button>
-      </>}
-      {!team && editable && !card.needs_review && !card.refresh_required && <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="min-w-36 flex-1">{t("Nothing created yet.")} {version > 1 && t("Older drafts are read-only.")}</span>
-        {canApprove ? <Button onClick={() => open({ type: "approve" })}>{t("Review approval")}<ArrowRight /></Button>
-          : <Button disabled={!next} onClick={() => next && open({ type: "review", ref: next.ref })}>
-            {t("Review access")}{!!card.confirmed_agents.length && <span>{card.confirmed_agents.length}/{card.agents.length - (card.open_roles?.length ?? 0)}</span>}<ArrowRight />
-          </Button>}
+      {editable && <div data-review-actions className="space-y-3">
+        {scope.review && team && <p>{t("Create this workspace with the reviewed agents and access. The coordinator can read all work in it.")}</p>}
+        {team && <>
+          {startGoal}
+          <DecisionButton review={scope.review} key={String(start)} disabled={pending || (start && checks > 0)} onClick={() => submit({ confirm_team: true, confirm_coordinator: true, start_goal: start })}>
+            <ShieldCheck />{t("Create workspace")}
+          </DecisionButton>
+        </>}
+        {!team && !card.needs_review && !card.refresh_required && <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="min-w-36 flex-1">{t("Nothing created yet.")} {version > 1 && t("Older drafts are read-only.")}</span>
+          {canApprove ? <Button onClick={() => open({ type: "approve" })}>{t("Review approval")}<ArrowRight /></Button>
+            : <Button disabled={!next} onClick={() => next && open({ type: "review", ref: next.ref })}>
+              {t("Review access")}{!!card.confirmed_agents.length && <span>{card.confirmed_agents.length}/{card.agents.length - (card.open_roles?.length ?? 0)}</span>}<ArrowRight />
+            </Button>}
+        </div>}
+        {scope.review && <DecisionButton review={scope.review} variant="deny" disabled={pending} onClick={() => submit({ stop: true })}>{t("Decline")}</DecisionButton>}
       </div>}
     </footer>
     <Sheet open={!!panel} onOpenChange={open => {
@@ -280,8 +288,8 @@ function Card({ card, scope, view, refresh }: {
         </p>
         {panel?.type === "edit" && editable &&
           <Editor card={card} scope={scope} initial={panel.ref} issue={change.error} save={(plan, daily_starts) => submit({ plan, daily_starts })} pending={pending} error={error} />}
-        {agent && <Review key={agent.ref} agent={agent} owner={scope.owner} card={card} pending={pending} error={error}
-          submit={editable && !team && !card.needs_review ? submit : undefined} edit={() => show({ type: "edit", ref: agent.ref })} />}
+        {agent && <Review key={agent.ref} agent={agent} scope={scope} card={card} pending={pending} error={error}
+          submit={editable && !team && !card.needs_review ? submit : undefined} edit={canEditPlan ? () => show({ type: "edit", ref: agent.ref }) : undefined} />}
         {panel?.type === "approve" && canApprove && <>
           <SheetTitle>{t("Review approval")}</SheetTitle>
           <p className="mt-4 type-body">{plan.goal}</p>
@@ -291,14 +299,16 @@ function Card({ card, scope, view, refresh }: {
             <SetupCosts card={card} owner={scope.owner} checks={setChecks} />
             {startGoal}
           </> : <p className="my-4 type-body">{t("This records your decision for draft {{version}} only. It will not create anything or start work.", { version })}</p>}
-          <Label className="mb-5 flex items-start gap-2">
-            <input type="checkbox" className="mt-1 accent-violet-deep" checked={coordinator} onChange={e => confirm(e.target.checked)} />
-            {chief.open ? t("Create without a coordinator") : t("I confirm {{name}} as coordinator.", { name: chief.name })}
-          </Label>
-          {error}
-          <Button disabled={!coordinator || pending || (start && checks > 0)} onClick={() => submit(card.create_ready ? { confirm_coordinator:true, start_goal:!chief.open && start } : { confirm_coordinator:true })}>
-            <ShieldCheck />{card.create_ready ? t("Create workspace") : t("Approve draft {{version}}", { version })}
-          </Button>
+          <div data-review-actions>
+            <Label className="mb-5 flex items-start gap-2">
+              <input type="checkbox" className="mt-1 accent-violet-deep" checked={coordinator} onChange={e => confirm(e.target.checked)} />
+              {chief.open ? t("Create without a coordinator") : t("I confirm {{name}} as coordinator.", { name: chief.name })}
+            </Label>
+            {error}
+            <DecisionButton review={scope.review} key={String(start)} disabled={!coordinator || pending || (start && checks > 0)} onClick={() => submit(card.create_ready ? { confirm_coordinator:true, start_goal:!chief.open && start } : { confirm_coordinator:true })}>
+              <ShieldCheck />{card.create_ready ? t("Create workspace") : t("Approve draft {{version}}", { version })}
+            </DecisionButton>
+          </div>
         </>}
       </SheetContent>
     </Sheet>

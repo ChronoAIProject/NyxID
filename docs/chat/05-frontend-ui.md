@@ -1283,6 +1283,32 @@ is distinct from an outstanding permission. Retry only checks registration.
 
 ### Workspace setup requests
 
+The [connected app review window](../API.md#connected-app-review-window)
+opens one private card at `/assistant/review/requests/{id}` or
+`/assistant/review/plans/{id}`. Wait for the signed-in account and preserve
+only that path and optional `?popup=1` across sign-in and MFA. Replace
+the sign-in entry in browser history so Back returns to the app. The owner sees
+their account, the requesting app, the deadline, the destination, all
+changes, who pays and what the app can read. Other accounts see the usual
+missing page. Keep all agent confirmations, version and digest checks.
+
+When access changes on a new workspace plan, **Refresh review** requests
+a new version of the same plan. Show the updated access and require fresh
+confirmations. If an older server rejects the refresh or decline option,
+keep the card open and let the owner try again.
+
+Require a fresh key or pointer press with the final detail and controls
+visible in a focused, stable window. Losing focus, resizing, moving the
+controls or changing the review cancels the press. A saved approval or
+decline closes a popup. If it stays open, show **Done. You can close this
+window.** A failed save stays on the page. Only a normal tab offers the
+checked return address after a decision or browser Back. An expired
+review or a decision made elsewhere leaves the popup open without either
+control.
+
+See a [setup request at 480 × 640](img/workspace-review-window.webp) and
+a [workspace plan at 360 px wide](img/workspace-review-phone.webp).
+
 A signed-in person with `assistant:workspace-requests` opens
 `/assistant/workspace-requests/{id}` to [review a set of requests](../API.md#workspace-setup-requests).
 The page shows the same missing page for an unknown ID, another person’s

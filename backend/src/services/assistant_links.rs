@@ -59,6 +59,12 @@ pub enum AssistantPage<'a> {
     WorkspaceRequest {
         id: &'a str,
     },
+    WorkspaceRequestReview {
+        id: &'a str,
+    },
+    WorkspacePlanReview {
+        id: &'a str,
+    },
     Approvals,
     ApprovalSettings,
     Conversation {
@@ -135,6 +141,8 @@ impl AssistantPage<'_> {
                 "/keys".into()
             }
             Self::WorkspaceRequest { id } => format!("/assistant/workspace-requests/{id}"),
+            Self::WorkspaceRequestReview { id } => format!("/assistant/review/requests/{id}"),
+            Self::WorkspacePlanReview { id } => format!("/assistant/review/plans/{id}"),
             Self::Approvals => "/assistant/approvals".into(),
             Self::ApprovalSettings => "/approvals/settings".into(),
             Self::Conversation { conversation } => {

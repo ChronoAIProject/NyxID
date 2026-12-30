@@ -1442,6 +1442,11 @@ async fn proxy_only_key_uses_http_routes_and_never_receives_page_content() {
             .unwrap()
             .ends_with(&format!("/assistant/workspace-requests/{id}"))
     );
+    let origin = c.state.config.frontend_url.trim_end_matches('/');
+    assert_eq!(
+        reply["window_url"],
+        format!("{origin}/assistant/review/requests/{id}")
+    );
     let route = format!("{path}/{id}");
     let (status, answer) = call("GET", &route, Value::Null).await;
     assert_eq!(status, StatusCode::OK);

@@ -8361,6 +8361,70 @@ fn model_stream_protocols_require_terminals_but_never_usage() {
 }
 
 #[test]
+fn reported_model_failures_keep_a_known_code_and_never_other_text() {
+    use crate::services::assistant_model_observer::{Protocol, StreamObserver};
+    for (data, expected) in [
+        (
+            r#"{"type":"response.failed","response":{"error":{"code":"server_error","message":"PRIVATE"}}}"#.to_owned(),
+            ("response.failed", "server_error"),
+        ),
+        (
+            r#"{"type":"error","code":"rate_limit_exceeded","message":"PRIVATE"}"#.to_owned(),
+            ("error", "rate_limit_exceeded"),
+        ),
+        (
+            r#"{"type":"response.incomplete","response":{"error":null,"incomplete_details":{"reason":"content_filter"}}}"#.to_owned(),
+            ("response.incomplete", "content_filter"),
+        ),
+        (
+            r#"{"error":{"type":"overloaded_error","message":"PRIVATE"}}"#.to_owned(),
+            ("other", "overloaded_error"),
+        ),
+        (
+            r#"{"type":"response.failed","response":{"error":{"code":"PRIVATE text, quoted"}}}"#.to_owned(),
+            ("response.failed", "unrecognized"),
+        ),
+        // Short enough to look like a code, but no provider documents it.
+        (
+            r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"Confidential."}}}"#.to_owned(),
+            ("response.incomplete", "unrecognized"),
+        ),
+        (
+            r#"{"type":"error","code":"SERVER_ERROR"}"#.to_owned(),
+            ("error", "unrecognized"),
+        ),
+        (
+            r#"{"type":"error","code":4242}"#.to_owned(),
+            ("error", "unrecognized"),
+        ),
+        // A known type still counts beside an unknown code.
+        (
+            r#"{"type":"error","error":{"code":"acme-secret-17","type":"api_error"}}"#.to_owned(),
+            ("error", "api_error"),
+        ),
+        (
+            r#"{"type":"response.failed","response":{"error":{"message":"PRIVATE"}}}"#.to_owned(),
+            ("response.failed", "missing"),
+        ),
+    ] {
+        let mut stream = StreamObserver::new(Protocol::Responses);
+        assert_eq!(stream.failure(), None);
+        stream.event(None, &data);
+        assert!(stream.provider_failed());
+        assert_eq!(stream.failure(), Some(expected), "{data}");
+        // The first report counts; a later one does not replace it.
+        stream.event(None, r#"{"type":"error","code":"later"}"#);
+        assert_eq!(stream.failure(), Some(expected));
+    }
+    let mut fine = StreamObserver::new(Protocol::Responses);
+    fine.event(
+        None,
+        r#"{"type":"response.completed","response":{"error":null}}"#,
+    );
+    assert_eq!(fine.failure(), None);
+}
+
+#[test]
 fn capacity_retry_after_and_full_jitter_are_bounded() {
     for value in [
         "",

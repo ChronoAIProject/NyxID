@@ -956,6 +956,12 @@ When authenticating via API key, configured scopes populate `AuthUser.scope` and
 
 ## HTTP Security Headers
 
+The frontend serves the [connected app review window](API.md#connected-app-review-window)
+with `Cross-Origin-Opener-Policy: same-origin` through the SPA rewrite.
+It keeps `X-Frame-Options: DENY`, CSP `frame-ancestors 'none'` and
+`Referrer-Policy: no-referrer`. The window exchanges no messages with its
+opener. Only the authenticated result request tells the app the outcome.
+
 Backend security-header middleware sets the following headers on its responses. The separately served SPA and deployment edge need their own configuration; this table does not establish their headers:
 
 | Header                       | Value                                              | Purpose                    |

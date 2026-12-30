@@ -445,16 +445,23 @@ pub(super) async fn stop(
         return Err(Error::Invalid);
     }
     let head = job(state, person, id, &request).await?;
+    if request.draft_only && head.creation.is_some() {
+        return Err(Error::Changed);
+    }
     let mut created = Vec::new();
     if head.creation.is_none() || remove {
         let (_, payload) = store::open(state, &head, head.generation).await?;
         let mut plan: Plan =
             serde_json::from_value(payload["plan"].clone()).map_err(|_| Error::Changed)?;
         templates::restore(state, &mut plan, &payload, &head.user_id).await?;
-        if plan.workspace_id.is_none() || json!(head.app_plan) != payload["receipt"] {
+        if json!(head.app_plan) != payload["receipt"] {
             return Err(Error::Conflict);
         }
-        plans::hire_ready(state, &head.user_id).await?;
+        if plan.workspace_id.is_some() {
+            plans::hire_ready(state, &head.user_id).await?;
+        } else if !request.draft_only || head.app_plan.is_none() || remove {
+            return Err(Error::Conflict);
+        }
         plan.validate(true)?;
         if !remove {
             check_version(&head, request.version, &request.digest)?;
@@ -747,6 +754,9 @@ pub(super) async fn resume(
     id: &str,
     r: JobRequest,
 ) -> Result<()> {
+    if r.draft_only {
+        return Err(Error::Invalid);
+    }
     let head = job(state, person, id, &r).await?;
     let mut run = head.creation.clone().ok_or(Error::Conflict)?;
     if !run.paused || run.complete || r.removal_review.is_some() {

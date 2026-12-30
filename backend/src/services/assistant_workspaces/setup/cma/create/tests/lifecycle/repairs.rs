@@ -1,5 +1,8 @@
 use super::*;
-use crate::models::assistant_cma_creation::{self, AssistantCmaCreation};
+use crate::models::{
+    assistant_cma_creation::{self, AssistantCmaCreation},
+    downstream_service::{self, DownstreamService},
+};
 use crate::services::{assistant_cma_admission::creation_outcome, token_service};
 
 impl Case {
@@ -215,8 +218,17 @@ async fn covered_failure_releases_slot_immediately() {
         .await
         .unwrap()
         .unwrap();
+    let catalog = t
+        .state
+        .db
+        .collection::<DownstreamService>(downstream_service::COLLECTION_NAME)
+        .find_one(doc! {"_id":&row.cma_service_id})
+        .await
+        .unwrap()
+        .unwrap();
     let answer = creation_outcome::fixture_response(
         &row,
+        &creation_outcome::fixture_deployment(&row, &catalog),
         json!({"kind":"refused","code":"creation_failed","operation_id":op,"proof_id":"a".repeat(64)}),
     );
     Mock::given(path("/api/v1/sandbox-creation-outcomes/lookup"))
