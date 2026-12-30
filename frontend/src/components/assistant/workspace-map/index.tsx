@@ -93,6 +93,8 @@ export default function WorkspaceMap({ board, refused, workspace, organization, 
     ...refused,
     useReadRefused(detail, { target: item }) && detail, useReadRefused(plans, { target: item }) && plans,
     useReadRefused(groups) && groups, useReadRefused(waits) && waits,
+    useReadRefused(agentStats, { accessOnly: true }) && agentStats,
+    useReadRefused(departmentStats, { accessOnly: true }) && departmentStats,
     useReadRefused(directory) && directory, useReadRefused(members) && members,
     useReadRefused(departments) && departments,
   ].filter(q => q !== false);

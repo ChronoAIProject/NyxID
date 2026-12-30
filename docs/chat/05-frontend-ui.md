@@ -1568,7 +1568,9 @@ board stream. Item links open the usual details. **Review** opens the
 same request as on the [Board](#board).
 
 If a required read is refused, the Map stays hidden until every refused
-read for the current view succeeds.
+read for the current view succeeds. Team retries access refusals for both
+weekly reports with the other reads. If a report is unavailable, Team
+stays usable.
 A refusal for one goal’s tree or item details applies only to that goal.
 When another goal loads or is temporarily unavailable, the Map header,
 view switcher and goal selector stay available.

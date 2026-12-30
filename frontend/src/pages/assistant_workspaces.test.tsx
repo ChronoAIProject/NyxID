@@ -4932,7 +4932,7 @@ it.each(["graph", "tree"])("shares the two weekly reports across the Team %s", a
   expect(times).toHaveLength(mode === "graph" ? 2 : 1);
   for (const time of times) expect(time.closest("article")).toHaveTextContent("4 finished · 3 timed");
   expect(screen.getByRole("region", { name: department.name })).toHaveTextContent("1 finished · Time taken · 1 min");
-  expect(screen.getByText("Atlas").closest("article")).toHaveTextContent("0 finished");
+  expect(screen.getByText(chief.name).closest("article")).toHaveTextContent("0 finished");
   const requests = seen.filter(url => url.includes("view=work_stats")).map(url => new URLSearchParams(url.split("?")[1]));
   expect(requests.map(p => p.get("by")).sort()).toEqual(["agent", "department"]);
   expect(requests.every(p => p.get("limit") === "200" && !p.has("from") && !p.has("all"))).toBe(true);
@@ -4942,6 +4942,7 @@ it("explains an empty week once for the whole team", async () => {
   location.map = "team";
   mapResponses(view => view === "team" ? mapTeam : undefined);
   show();
+  expect(await screen.findByText(chief.name)).toBeVisible();
   expect(await screen.findByText(/Last 7 days · No finished tasks in this period/)).toBeVisible();
   expect(screen.queryByText("0 finished")).toBeNull();
 });
@@ -4956,10 +4957,10 @@ it("keeps Team usable without inventing zeroes for missing or unavailable totals
     return { status: "ok", items: [...items, finishedStats], next_cursor: "more" };
   });
   show();
+  expect(await screen.findByText(chief.name)).toBeVisible();
   expect(await screen.findByText(/This report isn’t available yet/)).toBeVisible();
   expect(await screen.findByRole("link", { name: "See Activity for the full report." })).toHaveAttribute("href", expect.stringContaining("activity=1"));
   expect((await screen.findAllByText(/Average time · 2 h 15 min/))[0]).toBeVisible();
-  expect(screen.getByText("Atlas")).toBeVisible();
   expect(screen.queryByText("0 finished")).toBeNull();
   expect(seen.filter(url => url.includes("view=work_stats"))).toHaveLength(2);
 });
