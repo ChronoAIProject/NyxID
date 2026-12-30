@@ -7,7 +7,6 @@ use crate::models::assistant_settings::AccessMode;
 use crate::services::{audit_service, security_effect_service};
 use access::Access;
 use guild_client::contract::common::{Limits, WorkspaceLimits};
-use guild_client::contract::ids::WorkItemId;
 use guild_client::contract::lifecycle::Status;
 use guild_client::contract::values::{ExpectedValue, ValueType};
 use zeroize::Zeroizing;
@@ -192,7 +191,7 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
         blocked_by: part
             .into_iter()
             .flat_map(|p| &p.predecessors)
-            .map(|(id, _)| id.clone())
+            .map(|part| part.id.clone())
             .collect(),
         originator_subject: None,
         creator_ref: None,
@@ -209,6 +208,39 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
         input: part.and_then(|p| p.input.clone()),
         extensions: Default::default(),
     })
+}
+
+async fn part_options_ready(
+    db: &Database,
+    body: &CreateWorkItem,
+    active_predecessor: bool,
+) -> AppResult<bool> {
+    if active_predecessor
+        || body.blocked_by.len() > 1
+        || body.input.is_some()
+        || body.not_before.is_some()
+        || body.due_at.is_some()
+        || body.limits.max_attempts.is_some()
+        || body.limits.max_returns.is_some()
+    {
+        return registration::capability_ready(db, super::super::PART_OPTIONS_READINESS).await;
+    }
+    Ok(true)
+}
+
+pub(super) async fn check_part_options(
+    db: &Database,
+    request: &Request,
+    body: &CreateWorkItem,
+) -> AppResult<()> {
+    if let Some(part) = &request.part
+        && !part_options_ready(db, body, part.predecessors.iter().any(|p| p.active)).await?
+    {
+        return Err(AppError::ValidationError(
+            "These workspace part options are not ready yet. Try again later.".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn fingerprint(db: &Database, body: &mut CreateWorkItem) -> AppResult<String> {
@@ -296,13 +328,24 @@ pub(super) async fn predecessor(
     access: &Access,
     run: &Run,
     key: &str,
-) -> AppResult<(WorkItemId, String)> {
+) -> AppResult<part::Predecessor> {
+    let choose_part = || {
+        AppError::ValidationError(
+            "Choose an active part of this assignment or a completed part with a result.".into(),
+        )
+    };
     let item = access
         .client
         .during(&worker::held(run)?)
         .get_work_item(&access.workspace, key)
         .await
-        .map_err(|e| access.error(e))?;
+        .map_err(|e| {
+            if e.status().is_some_and(|s| matches!(s.as_u16(), 403 | 404)) {
+                choose_part()
+            } else {
+                access.error(e)
+            }
+        })?;
     let eligible = match item.status {
         Status::Completed => item.result.is_some(),
         Status::Queued | Status::Working | Status::Waiting | Status::InReview => !item.is_over(),
@@ -313,11 +356,13 @@ pub(super) async fn predecessor(
         || !direct_child(run, &item)
         || !eligible
     {
-        return Err(AppError::ValidationError(
-            "Choose an active part of this assignment or a completed part with a result.".into(),
-        ));
+        return Err(choose_part());
     }
-    Ok((item.id, item.key))
+    Ok(part::Predecessor {
+        id: item.id,
+        key: item.key,
+        active: item.status != Status::Completed,
+    })
 }
 
 fn direct_child(run: &Run, item: &WorkItem) -> bool {
@@ -580,6 +625,7 @@ pub(super) async fn reserve_for(
         link.root = Some(run.root);
         let target = Box::pin(access.target(&link)).await?.agent;
         check_values(db, &body.expected_values, &target).await?;
+        check_part_options(db, &request, &body).await?;
     } else {
         let target = Box::pin(access.target(&link)).await?.agent;
         check_values(db, &body.expected_values, &target).await?;
@@ -814,9 +860,6 @@ pub(super) fn refusal(reason: Option<&str>) -> Option<&'static str> {
         "giver_refused" => Refusal::Giver.message(),
         "requester_refused" => Refusal::Requester.message(),
         "target_unavailable" => Refusal::Unavailable.message(),
-        "part_changed" => {
-            "A limit or predecessor no longer permits this part. Check the assignment."
-        }
         "create_refused" => "The workspace refused this assignment.",
         _ => return None,
     })
@@ -938,19 +981,27 @@ async fn attempt(
                 if body.input.is_some() && body.input != parent.input {
                     return Err(invalid());
                 }
+                let mut active_predecessor = false;
                 for id in &body.blocked_by {
-                    let (current, _) = Box::pin(predecessor(&access, &run, id.as_str())).await?;
-                    if current != *id {
+                    let current = Box::pin(predecessor(&access, &run, id.as_str())).await?;
+                    if current.id != *id {
                         return Err(invalid());
                     }
+                    active_predecessor |= current.active;
+                }
+                if !part_options_ready(db, &body, active_predecessor).await? {
+                    return Err(AppError::SecurityReadinessUnavailable);
                 }
             }
             Ok(())
         }
         .await;
         match checked {
-            Err(AppError::ValidationError(_)) => {
-                store::refuse(db, row, "part_changed", inline).await?;
+            Err(error @ AppError::ValidationError(_)) => {
+                store::refuse(db, row, "create_refused", inline).await?;
+                if inline {
+                    return Err(error);
+                }
                 return Ok((None, None));
             }
             other => other?,

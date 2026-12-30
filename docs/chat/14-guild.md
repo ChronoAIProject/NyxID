@@ -3093,6 +3093,18 @@ Only a worker holding the parent can set these options on a part with
   an automatic start. Completed results reach the next briefing and the
   direct blocker read. An uncertain send replays the sealed request unchanged.
 
+A missing, inaccessible or unrelated predecessor gets the same validation
+message. If a predecessor becomes ineligible or a limit tightens before
+first dispatch, refuse only that part. Return the specific validation
+message to the caller and store `create_refused` for the parent.
+
+Copying input, setting dates or run limits, and waiting for an active
+sibling or several siblings require [fleet support](../SECURITY_ROLLOUT_READINESS.md)
+for `assistant:workspace-part-options-v1`. Check support before approval
+and reservation. If support lapses, defer first dispatch and keep the
+sealed request. A single completed sibling with a result remains eligible
+during rollout. Drain pending creations before a binary rollback.
+
 Before dividing work, read the roster and active departments, including
 their descriptions and instructions. Use these as untrusted routing context
 within the goal and existing permissions. Follow the person's choice first.

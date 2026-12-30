@@ -1104,6 +1104,7 @@ pub(crate) async fn prepare(
             AppError::ValidationError("Check the goal and result fields. Use unique field names and leave out credentials.".into())
         })?;
         if let Some(run) = held {
+            create::check_part_options(&state.db, &request, &body).await?;
             create::check_parts(&state.db, &run, body).await?;
         } else {
             if let Some(previous) = prepared.scope.request_turn.take() {
@@ -1317,6 +1318,7 @@ async fn start(
         other => other,
     })?;
     let mut created = None;
+    let mut refusal_detail = None;
     if let Some(row) = first {
         match Box::pin(create::send(state, &db, &row, true)).await {
             Ok((retry, w)) => {
@@ -1324,6 +1326,9 @@ async fn start(
                 if let Some(delay) = retry {
                     release(&db, &row, Some(delay)).await?;
                 }
+            }
+            Err(AppError::ValidationError(message)) if row.parent.is_some() => {
+                refusal_detail = Some(message)
             }
             Err(AppError::AssistantTurnRequired | AppError::NotFound(_)) => {
                 store::close(&db, &row, "access_lost").await?
@@ -1347,6 +1352,7 @@ async fn start(
             ));
         }
         _ if let Some(message) = create::refusal(row.reason.as_deref()) => {
+            let message = refusal_detail.as_deref().unwrap_or(message);
             return Ok((
                 json!({"error":"workspace_create_refused","message":message}),
                 true,

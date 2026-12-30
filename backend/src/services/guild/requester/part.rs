@@ -18,9 +18,15 @@ pub(super) const FIELDS: &[&str] = &[
     "max_returns",
 ];
 
+pub(super) struct Predecessor {
+    pub id: WorkItemId,
+    pub key: String,
+    pub active: bool,
+}
+
 pub(crate) struct Part {
     pub(super) department: Option<DepartmentId>,
-    pub(super) predecessors: Vec<(WorkItemId, String)>,
+    pub(super) predecessors: Vec<Predecessor>,
     pub(super) input: Option<Value>,
     pub(super) not_before: Option<Timestamp>,
     pub(super) due_at: Option<Timestamp>,
@@ -78,9 +84,20 @@ impl Part {
             max_returns: limit("max_returns")?,
             ..Default::default()
         };
+        let keys = match (args.get("predecessor"), args.get("predecessors")) {
+            (None, None) => &[][..],
+            (Some(key), None) => std::slice::from_ref(key),
+            (None, Some(Value::Array(keys))) if (1..=5).contains(&keys.len()) => keys.as_slice(),
+            _ => {
+                return Err(AppError::ValidationError(
+                    "Use predecessor for one part or predecessors for one to five parts.".into(),
+                ));
+            }
+        };
         let copy = args["copy_input"] == true;
         let mut input = None;
-        if copy || limits.max_attempts.is_some() || limits.max_returns.is_some() {
+        if copy || limits.max_attempts.is_some() || limits.max_returns.is_some() || !keys.is_empty()
+        {
             let parent =
                 Box::pin(ancestry(access, run, target.as_str(), None, Some(&limits))).await?;
             if copy {
@@ -97,28 +114,18 @@ impl Part {
                 input = Some(value);
             }
         }
-        let keys = match (args.get("predecessor"), args.get("predecessors")) {
-            (None, None) => &[][..],
-            (Some(key), None) => std::slice::from_ref(key),
-            (None, Some(Value::Array(keys))) if (1..=5).contains(&keys.len()) => keys.as_slice(),
-            _ => {
-                return Err(AppError::ValidationError(
-                    "Use predecessor for one part or predecessors for one to five parts.".into(),
-                ));
-            }
-        };
-        let mut predecessors = Vec::new();
+        let mut predecessors: Vec<Predecessor> = Vec::new();
         for value in keys {
             let key = crate::services::assistant_workspaces::operations::Search::normalized(
                 value.as_str().ok_or_else(invalid)?,
             );
-            let (id, key) = Box::pin(predecessor(access, run, &key)).await?;
-            if predecessors.iter().any(|(other, _)| other == &id) {
+            let part = Box::pin(predecessor(access, run, &key)).await?;
+            if predecessors.iter().any(|other| other.id == part.id) {
                 return Err(AppError::ValidationError(
                     "Choose each predecessor only once.".into(),
                 ));
             }
-            predecessors.push((id, key));
+            predecessors.push(part);
         }
         Ok(Self {
             department,
@@ -165,7 +172,7 @@ impl Part {
             let keys = self
                 .predecessors
                 .iter()
-                .map(|(_, key)| goals::facts::text(key, 100))
+                .map(|part| goals::facts::text(&part.key, 100))
                 .collect::<Vec<_>>();
             summary.push_str(&format!(
                 " Wait for the successful result of {}.",
