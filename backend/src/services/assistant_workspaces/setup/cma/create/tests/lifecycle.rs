@@ -620,11 +620,11 @@ async fn membership_loss_after_creation_requires_review() {
     let id = Box::pin(t.start()).await;
     let h = t.receipt(&id).await;
     let _guard = Mock::given(path("/v1/me"))
-        .with_priority(1)
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(json!({"subject":h.user_id,"person_present":true,"memberships":[]})),
         )
+        .with_priority(1)
         .mount_as_scoped(&t._ws)
         .await;
     Box::pin(drive(&t.state, &h)).await.unwrap();
