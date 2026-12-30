@@ -1456,6 +1456,7 @@
   "Split into": "拆分為",
   "Start a new call": "開始新通話",
   "Start again with the new text": "使用新內容重新開始",
+  "Start again with the saved text": "使用已儲存的內容重新開始",
   "Start even if the previous item is still open.": "上一項工作尚未結束時也開始新工作。",
   "Start immediately for {{authors}}": "立即啟動以下作者的工作：{{authors}}",
   "Start limit": "啟動次數上限",

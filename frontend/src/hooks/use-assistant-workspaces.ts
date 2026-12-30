@@ -242,8 +242,8 @@ function requestIdentity(action: Action) {
 
 type LeaveReview = { workspace: string; organization: boolean };
 
-export function useWorkspaceChange(board: Session & { workspace?: string }, { leave, onGuidance, onConfirmed, onWorkChanged, retryEdit }: {
-  retryEdit?: string;
+export function useWorkspaceChange(board: Session & { workspace?: string }, { leave, onGuidance, onConfirmed, onWorkChanged, editKey }: {
+  editKey?: string;
   onWorkChanged?: (current?: Item) => void;
   leave?: LeaveReview;
   onGuidance?: (row: WorkspaceMessage) => void;
@@ -257,17 +257,19 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
     retry: false, gcTime: 0,
     mutationFn: (action: Action) => withKey(payload(action), async key => {
       const authorityGuard = guard(board);
+      const editing = action.kind === "edit_work" || (action.kind === "workspace_action" && action.expected === "edit_work");
       let response: unknown;
       try {
         response = await assistantJson(path, {
-          method: "POST", body: { workspace: board.workspace, key: action.kind === "edit_work" && retryEdit ? retryEdit : key, action },
+          method: "POST", body: { workspace: board.workspace, key: editing && editKey ? editKey : key, action },
           authorityGuard, reportErrors: false,
         });
         authorityGuard();
-        if (action.kind === "edit_work" || (action.kind === "workspace_action" && action.expected === "edit_work")) {
-          const { agent } = z.object({ ok: z.literal(true), agent: z.enum(["none", "told", "not_told", "cannot_hear"]) }).parse(response);
-          if (action.kind === "workspace_action" && agent !== "cannot_hear") return agent === "not_told" ? key : undefined;
-          return agent;
+        if (editing) {
+          const { agent, reason } = z.object({
+            ok: z.literal(true), agent: z.enum(["none", "told", "not_told"]), reason: z.string().optional(),
+          }).parse(response);
+          return agent === "not_told" && reason === "cannot_hear" ? reason : agent;
         }
         if (action.kind === "guidance") {
           const sent = message.safeParse(response);

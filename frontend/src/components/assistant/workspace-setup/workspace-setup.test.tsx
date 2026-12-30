@@ -1076,7 +1076,7 @@ it.each(["save", "retry", "approval"])("restarts with the saved chat edit the ag
     if (init.method === "POST") {
       const data = JSON.parse(String(init.body));
       writes.push({ path: endpoint, data });
-      if (retry && writes.length === 1) return Response.json({ ok: true, agent: "not_told" });
+      if (retry && (writes.length === 1 || writes.length === 3)) return Response.json({ ok: true, agent: "not_told" });
       if (data.action.restart) return Response.json({ ok: true, agent: "told" });
       return Response.json({ ok: true, agent: "not_told", reason: "cannot_hear" });
     }
@@ -1098,8 +1098,13 @@ it.each(["save", "retry", "approval"])("restarts with the saved chat edit the ag
   expect(writes).toHaveLength(retry ? 2 : 1);
   const restart = click("Start again with the new text");
   await actor.click(restart);
+  if (retry) {
+    expect(await screen.findByText("The text was saved, but the agent wasn’t told.")).toBeVisible();
+    await actor.click(click("Start again with the new text"));
+  }
   await waitFor(() => expect(restart).not.toBeInTheDocument());
-  expect(writes).toHaveLength(retry ? 3 : 2);
+  expect(writes).toHaveLength(retry ? 4 : 2);
+  if (retry) expect(writes[3]!.data).toEqual(writes[2]!.data);
   expect(writes.at(-1)!.data).toEqual({
     workspace, key: writes[0]!.data.key, action: { kind: "edit_work", ...edit, restart: true },
   });
@@ -1130,11 +1135,11 @@ it("shows the entire sealed edit before sending only the signed decision", async
   await waitFor(() => expect(writes).toHaveLength(1));
   expect(writes[0]!.data.action).toEqual({ kind: "workspace_action", proposal, expected: "edit_work" });
   expect(await screen.findByText("The text was saved, but the agent wasn’t told.")).toBeVisible();
-  await actor.click(click("Tell the agent again"));
+  await actor.click(click("Start again with the new text"));
   await waitFor(() => expect(writes).toHaveLength(2));
   expect(writes[1]!.data.key).toEqual(writes[0]!.data.key);
   expect(writes[1]!.data.action).toEqual({ kind: "edit_work", ...edit });
-  await waitFor(() => expect(screen.queryByText("Tell the agent again")).toBeNull());
+  await waitFor(() => expect(screen.queryByText("Start again with the new text")).toBeNull());
 });
 
 it.each(["archive", "restore", "remove_agent", "restore_agent"] as const)("applies %s once in the private chat with a signed click", async operation => {

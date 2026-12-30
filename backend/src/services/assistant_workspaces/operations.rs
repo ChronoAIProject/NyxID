@@ -1068,7 +1068,9 @@ impl EditWork {
                 .await
                 {
                     Ok(_) => "told",
-                    Err(Error::Reason(_, "cannot_hear")) => "cannot_hear",
+                    Err(Error::Reason(_, "cannot_hear")) => {
+                        return Ok(json!({"ok":true,"agent":"not_told","reason":"cannot_hear"}));
+                    }
                     // No agent works on the old text. The next one reads the new.
                     Err(Error::Reason(_, "guidance_ended")) => "none",
                     Err(_) => "not_told",

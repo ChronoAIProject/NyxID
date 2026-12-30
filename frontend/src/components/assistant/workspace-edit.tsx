@@ -54,7 +54,11 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
   const stale = !submit.isPending && (item.revision !== opened?.revision || recovery === "review");
   const restart = retry ? retry.action.restart : opened?.edit_work === "active" && draft.restart;
   const cannotHear = retry?.outcome === "cannot_hear";
-  const canSave = allowed && valid && !stale && !submit.isPending && (titleChanged || goalChanged || listChanged);
+  const changed = titleChanged || goalChanged || listChanged;
+  const canSubmit = allowed && valid && !stale && !submit.isPending;
+  const restartSaved: Edit | undefined = !changed && restart && opened?.accepts_guidance === false && opened.revision
+    ? { kind: "edit_work", item: item.id, revision: opened.revision, goal: opened.goal, restart: true }
+    : undefined;
 
   function close() {
     setOpen(false);
@@ -79,7 +83,7 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
     });
   }
   const confirm = form.handleSubmit(() => {
-    if (!canSave || !opened?.revision) return;
+    if (!changed || !canSubmit || !opened?.revision) return;
     send({ kind: "edit_work", item: item.id, revision: opened.revision,
       ...(titleChanged && { title: draft.title }), ...(goalChanged && { goal: draft.goal }),
       ...(listChanged && { acceptance_criteria: list }), ...(restart && { restart: true }) });
@@ -97,7 +101,7 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
     if (submit.isPending) return;
     if (!next && cannotHear) return close();
     // Escape or a click beside the dialog keeps a draft. Only Back drops it.
-    if (next && (!start || !(titleChanged || goalChanged || listChanged))) {
+    if (next && (!start || !changed)) {
       submit.reset();
       form.reset(fields(item));
       setUnconfirmed(undefined);
@@ -165,7 +169,10 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
         </div>
         <DialogFooter>
           <Button type="button" variant="ghost" disabled={submit.isPending} onClick={close}>{t("Back")}</Button>
-          <Button type="submit" variant="primary" disabled={!canSave}>{t("Save")}</Button>
+          {restartSaved && <Button type="button" variant="primary" disabled={!canSubmit} onClick={() => send(restartSaved)}>
+            {t("Start again with the saved text")}
+          </Button>}
+          <Button type="submit" variant="primary" disabled={!canSubmit || !changed}>{t("Save")}</Button>
         </DialogFooter>
       </form>}
     </DialogContent>

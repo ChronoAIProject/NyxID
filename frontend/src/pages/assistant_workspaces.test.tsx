@@ -619,6 +619,20 @@ it("restarts from the item linked in chat without changing the saved text", asyn
   expect(actions).toEqual([{ kind: "edit_work", item, revision: 8, goal: "Saved goal", restart: true }]);
 });
 
+it("requires review if the saved text changed before restart", async () => {
+  status = "working";
+  planning = { guidance: undefined, accepts_guidance: false };
+  const dialog = await openEdit();
+  const restart = dialog.getByRole("button", { name: "Start again with the saved text" });
+  response = 412;
+  refusal = "changed";
+  planning = { ...planning, revision: 8, goal: "Another edit" };
+  await userEvent.click(restart);
+  expect(await dialog.findByText("Another edit")).toBeVisible();
+  expect(restart).toBeDisabled();
+  expect(actions).toEqual([{ kind: "edit_work", item, revision: 7, goal: "Draft", restart: true }]);
+});
+
 it.each(["close", "restart"])("lets the person %s after saving an edit the agent cannot hear", async choice => {
   status = "working";
   delivery = "cannot_hear";

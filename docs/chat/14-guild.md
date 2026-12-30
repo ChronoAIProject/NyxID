@@ -173,12 +173,16 @@ changes. For `edit_work`, supply an open item's key or ID, the revision
 read and only the changed title, goal or acceptance criteria. Seal those
 exact values and the restart choice. Show them in full before submission.
 Refuse proposed text with credentials or with characters that hide or
-reorder it. The chat card reports the same [delivery result](#review-rounds)
-as the item page. For `cannot_hear`, it explains that the text is saved
-and the agent continues with the old text unless the person starts again.
+reorder it.
 Auto and Full access show a single button. Ask every time requires an
 approval card. The approval itself sends the request when the mode calls for
 approval. In other modes the person uses a single action button.
+
+The chat card reports the same [delivery result](#review-rounds) as the
+item page. With `agent: "not_told"` and `reason: "cannot_hear"`, the notice
+offers to restart with the saved text. The proposal has already been
+consumed. The person's click sends `edit_work` with `restart: true` and
+the original workspace, text fields, revision and request key.
 
 Assignment, start, resume and cancellation take the revision shown when
 the person opens the action. On a compatible build send that revision
@@ -2676,9 +2680,11 @@ history and omit feedback from that summary. The page shows newest asks
 first and keeps earlier rounds available through pagination.
 
 The item page sends `edit_work` with the item ID, displayed revision, optional
-`restart` and at least one changed field from `title`, `goal` and
-`acceptance_criteria`. An empty list removes all criteria. Send only these
-text changes to `updateWorkItem` with the revision in `If-Match`. Guild
+`restart` and at least one of `title`, `goal` and `acceptance_criteria`.
+An empty list removes all criteria. For an edit, send only changed fields.
+In a fresh dialog, a planner can restart an active agent that takes no
+messages by sending the saved `goal` with `restart: true`. Send only the
+text fields to `updateWorkItem` with the revision in `If-Match`. Guild
 checks planning rights and refuses closed work. A signed-in planner may
 edit during an open decision. A stale write returns 412 `changed`.
 The item read reports `edit_work` as `active` while an agent holds the
@@ -2693,12 +2699,13 @@ field reports what happened after the save.
 
 - `none` means no agent holds the run.
 - `told` means the service accepted the message. Only `taken` confirms pickup.
-- `not_told` means delivery failed. A retry repeats the exact edit with the
-  same key, goal, revision and timestamp.
-- `cannot_hear` means the active agent takes no messages and the person
-  chose to continue. The service sends no message. **Start again with the
-  new text** replays the same save with the original key and requests a
-  restart with the unused message key. Closing leaves the agent on the old text.
+- `not_told` means delivery is unconfirmed. Without a reason, a retry
+  repeats the exact edit with the same key, revision and restart choice.
+  When the active agent takes no messages and the person chose to continue,
+  the response adds `reason: "cannot_hear"`. Older pages ignore this field.
+  The service sends no message. **Start again with the new text** replays
+  the same save with the original key and requests a restart with the unused
+  message key. Closing leaves the agent on the old text.
 
 The item page sends `set_review` to replace an existing reviewer or lead
 review. NyxID calls `updateWorkItem` with only `review`, the item revision

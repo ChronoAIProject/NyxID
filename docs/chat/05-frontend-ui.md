@@ -1061,11 +1061,17 @@ For a paused run the agent gets the change on its next run.
 A live update with unchanged text advances the revision without a review.
 A 412 always shows the latest text beside the draft and ends any retry.
 
-On `cannot_hear`, the dialog stays open and confirms that the new text
-is saved. It explains why the agent continues with the old text and offers
-**Start again with the new text**. Closing sends nothing. A private chat
-edit shows the same warning with a link to the work. When an approval
-card disappears on confirmation, a notification carries the warning.
+When a save returns `agent: "not_told"` with `reason: "cannot_hear"`, the
+dialog stays open. It confirms the save, explains why the agent continues
+with the old text and offers **Start again with the new text**. A private
+chat edit shows the same warning and restart button beside **Open work**.
+When an approval card disappears on confirmation, a notification keeps
+the restart button available. Restart reuses the original edit and key.
+Closing the notice sends nothing.
+
+When a planner opens **Edit** for an active agent that takes no messages,
+**Start again with the saved text** is available while the text is unchanged
+and restart is selected. **Save** stays disabled until the text changes.
 
 Only a successful reply to the edit confirms the save. If the reply is
 lost and a newer revision matches the submitted title, goal and criteria,
