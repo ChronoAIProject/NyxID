@@ -607,6 +607,10 @@ pub(super) fn prepare_with_signatures(
             super::claude::prepare_request(&native_model, &mut body)?;
             if super::certification::family_contract(&tariff.contract) {
                 claude_prefix = Some(super::claude::restore(&mut body, route, signatures)?);
+            } else {
+                for message in body["messages"].as_array_mut().ok_or_else(unsupported)? {
+                    super::claude::omit_blank_text(&mut message["content"])?;
+                }
             }
             body["max_tokens"] = json!(request.max_output);
             if matches!(route.target, RouteTarget::VertexPublisher { .. }) {

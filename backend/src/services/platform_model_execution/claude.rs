@@ -26,16 +26,21 @@ pub(super) fn enforces_schema(body: &Value) -> bool {
             .is_some_and(|tools| tools.iter().any(|tool| tool["strict"] == true))
 }
 
-pub(super) fn prepare_request(native_model: &str, body: &mut Value) -> AppResult<()> {
-    // Chat can send an empty string beside tool calls even without a saved turn.
-    // Normalize before comparing history, preserving messages with only empty text.
-    for message in body["messages"].as_array_mut().ok_or_else(unsupported)? {
-        let parts = message["content"].as_array_mut().ok_or_else(unsupported)?;
-        let keep = |part: &Value| part["type"] != "text" || part["text"] != "";
-        if parts.len() > 1 && parts.iter().any(keep) {
-            parts.retain(keep);
-        }
+pub(super) fn omit_blank_text(content: &mut Value) -> AppResult<()> {
+    let parts = content.as_array_mut().ok_or_else(unsupported)?;
+    let blank = |part: &Value| {
+        part["type"] == "text"
+            && part["text"]
+                .as_str()
+                .is_some_and(|text| text.trim().is_empty())
+    };
+    if parts.len() > 1 && !parts.iter().all(blank) {
+        parts.retain(|part| !blank(part));
     }
+    Ok(())
+}
+
+pub(super) fn prepare_request(native_model: &str, body: &mut Value) -> AppResult<()> {
     let forced_tools = match native_model {
         "claude-opus-5-5" | "claude-opus-5-6" | "claude-sonnet-5-5" | "claude-sonnet-5-6"
         | "claude-fable-5-2" => false,
@@ -237,6 +242,9 @@ pub(super) fn restore(
                 turn.replay(content, &mut ids)?;
             }
         }
+        // Replay compares the original visible text. The next prefix covers
+        // the blocks actually sent to Claude.
+        omit_blank_text(content)?;
         prefix = digest((prefix, message))?;
     }
     Ok(prefix)

@@ -1435,9 +1435,9 @@ The same one-hour encrypted store holds one record per assistant message
 with reasoning and tool calls, keyed by the first public call ID, acting person
 and public model. It retains signed and redacted blocks, text boundaries, call
 ID mappings and comparison digests. It excludes visible text, tool arguments,
-results and prompts. Before computing the history prefix, the Claude adapter
-removes empty text blocks beside other content, even without a matching record.
-Messages containing only empty text stay unchanged. Storage and replay omit
+results and prompts. After checking any saved turn and before computing the
+next history prefix, the Claude adapter omits empty or whitespace-only text
+blocks only when the message also contains other content. Storage and replay omit
 empty text blocks, including empty boundaries in older records.
 The adapter restores native call and result IDs and
 the original block order only when the route, credential reference, system,

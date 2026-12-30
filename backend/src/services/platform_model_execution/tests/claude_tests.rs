@@ -405,10 +405,12 @@ async fn claude_final_stops_settle_without_replaying_or_exposing_failed_tools() 
 }
 
 #[test]
-fn empty_text_beside_a_call_is_omitted_before_hashing_without_a_record() {
-    for vertex in [true, false] {
+fn blank_text_beside_a_call_is_omitted_before_hashing_without_a_record() {
+    for (vertex, v2) in [(true, true), (false, true), (true, false), (false, false)] {
         let (mut plan, mut request) = configuration(Native::Claude, vertex);
-        contract_tests::upgrade(&mut plan, "claude-haiku-5-5");
+        if v2 {
+            contract_tests::upgrade(&mut plan, "claude-haiku-5-5");
+        }
         request.body["model"] = json!(plan.model.public_id);
         request.body["messages"] = json!([
             {"role":"user","content":""},
@@ -431,15 +433,31 @@ fn empty_text_beside_a_call_is_omitted_before_hashing_without_a_record() {
         assert_eq!(messages[2]["content"][0]["tool_use_id"], "call_a");
         request.body["messages"][1]["content"] = Value::Null;
         let omitted = prepare(request.body.clone());
-        assert!(empty.claude_prefix.is_some() && empty.claude_prefix == omitted.claude_prefix);
+        assert_eq!(empty.claude_prefix.is_some(), v2);
+        assert!(empty.claude_prefix == omitted.claude_prefix);
+        request.body["messages"][1]["content"] = json!("\n\n");
+        let blank = prepare(request.body.clone());
+        assert_eq!(blank.body["messages"], *messages);
+        assert!(blank.claude_prefix == omitted.claude_prefix);
+        request.body["messages"][0]["content"] = json!("\n\n");
         request.body["messages"][1]["content"] = json!([
-            {"type":"text","text":""}, {"type":"text","text":" \n"}, {"type":"text","text":""}
+            {"type":"text","text":""}, {"type":"text","text":" \n\t"}, {"type":"text","text":" ok \n"}
         ]);
-        let mixed = prepare(request.body);
+        let mixed = prepare(request.body.clone());
+        assert_eq!(
+            mixed.body["messages"][0]["content"],
+            json!([{"type":"text","text":"\n\n"}])
+        );
         let parts = mixed.body["messages"][1]["content"].as_array().unwrap();
         assert_eq!(parts.len(), 2);
-        assert_eq!(parts[0]["text"], " \n");
+        assert_eq!(parts[0]["text"], " ok \n");
         assert_eq!(parts[1]["type"], "tool_use");
+        let only_blank = json!([{"type":"text","text":""},{"type":"text","text":" \n"}]);
+        request.body["messages"][0]["content"] = only_blank.clone();
+        assert_eq!(
+            prepare(request.body).body["messages"][0]["content"],
+            only_blank
+        );
     }
 }
 
@@ -454,14 +472,23 @@ async fn signed_parallel_calls_restore_only_matching_history_for_json_and_sse() 
         {"type":"text","text":"both."},
         {"type":"tool_use","id":"private-b","name":"check","input":{"city":"Tokyo"}}
     ]);
-    for streaming in [false, true] {
+    for (streaming, blank) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (reply, expected, visible) = if blank {
+            (
+                json!([parts[2], {"type":"text","text":"\n\n"}, parts[4], parts[6]]),
+                json!([parts[2], parts[4], parts[6]]),
+                "\n\n",
+            )
+        } else {
+            (parts.clone(), parts.clone(), "Checking both.")
+        };
         let (state, plan, mut request) = setup("claude-sonnet-5-6", streaming).await;
         request.streaming = streaming;
         request.body["stream"] = json!(streaming);
         request.body["tools"] = json!([{"type":"function","function":{"name":"check"}}]);
         let server = MockServer::start().await;
         token_mock(&server).await;
-        serve(&server, &message("tool_use", parts.clone()), streaming).await;
+        serve(&server, &message("tool_use", reply), streaming).await;
         let runtime = Runtime::mocked(&server.uri());
         let mut ctx = context(&state, &runtime, &Allowed);
         let accepted = dispatch(&ctx, &plan, &request).await.unwrap();
@@ -497,7 +524,7 @@ async fn signed_parallel_calls_restore_only_matching_history_for_json_and_sse() 
                 }
             }
         }
-        assert_eq!(assistant["content"], "Checking both.");
+        assert_eq!(assistant["content"], visible);
         let calls = &assistant["tool_calls"];
         let first = calls[0]["id"].as_str().unwrap();
         let rows = state.db.collection::<Document>(SIGNATURES);
@@ -523,6 +550,10 @@ async fn signed_parallel_calls_restore_only_matching_history_for_json_and_sse() 
         let follow = Request::parse(&http::Method::POST, "chat/completions", next.clone()).unwrap();
         let saved = signatures::load(&ctx, &plan, &follow).await.unwrap();
         let stored = saved.get(first).unwrap();
+        if blank {
+            let turn: Value = serde_json::from_str(stored).unwrap();
+            assert_eq!(turn[1]["blocks"][1], json!({"Text":2}));
+        }
         for visible in ["Oslo", "Tokyo", "Checking", "Say hello"] {
             assert!(!stored.contains(visible));
         }
@@ -537,7 +568,7 @@ async fn signed_parallel_calls_restore_only_matching_history_for_json_and_sse() 
         let second = consume(&next_ctx, &plan, accepted, None).await.unwrap();
         let requests = server.received_requests().await.unwrap();
         let wire: Value = requests.last().unwrap().body_json().unwrap();
-        assert!(wire["messages"][1]["content"] == parts);
+        assert!(wire["messages"][1]["content"] == expected);
         let results = &wire["messages"][2]["content"];
         assert!(
             results[0]["tool_use_id"] == "private-a" && results[1]["tool_use_id"] == "private-b"
@@ -566,8 +597,8 @@ async fn signed_parallel_calls_restore_only_matching_history_for_json_and_sse() 
             &history,
         )
         .unwrap();
-        let expected = json!([second_parts[0], second_parts[2]]);
-        assert!(legacy.body["messages"][3]["content"] == expected);
+        let second_expected = json!([second_parts[0], second_parts[2]]);
+        assert!(legacy.body["messages"][3]["content"] == second_expected);
         serve(
             &server,
             &message("end_turn", json!([{"type":"text","text":"done"}])),
@@ -581,8 +612,8 @@ async fn signed_parallel_calls_restore_only_matching_history_for_json_and_sse() 
         let requests = server.received_requests().await.unwrap();
         let final_wire: Value = requests.last().unwrap().body_json().unwrap();
         let messages = &final_wire["messages"];
-        assert!(messages[1]["content"] == parts && messages[2]["content"] == *results);
-        assert!(messages[3]["content"] == expected);
+        assert!(messages[1]["content"] == expected && messages[2]["content"] == *results);
+        assert!(messages[3]["content"] == second_expected);
         assert!(messages[4]["content"][0]["tool_use_id"] == "private-c");
         for pointer in [
             "/messages/0/content",
@@ -591,7 +622,11 @@ async fn signed_parallel_calls_restore_only_matching_history_for_json_and_sse() 
             "/tools/0/function/name",
         ] {
             let mut changed = next.clone();
-            *changed.pointer_mut(pointer).unwrap() = json!("changed");
+            *changed.pointer_mut(pointer).unwrap() = if blank && pointer == "/messages/1/content" {
+                json!("  ")
+            } else {
+                json!("changed")
+            };
             let edited = Request::parse(&http::Method::POST, "chat/completions", changed).unwrap();
             let prepared = adapters::prepare_with_signatures(
                 &plan.model,
