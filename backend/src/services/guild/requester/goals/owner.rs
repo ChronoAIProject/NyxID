@@ -74,7 +74,9 @@ pub(super) async fn read(
         Ok(reader) => reader,
         // The local hint can be older than the appointment. The agent still
         // has its own list.
-        Err(operations::Error::Missing) if name == LIST && !c.is_orchestrator() => {
+        Err(operations::Error::Missing)
+            if name == LIST && !c.is_orchestrator() && s.schedule.is_none() =>
+        {
             return Box::pin(workspaces(state, c, s, None, args)).await;
         }
         Err(_) => return Err(failed()),
