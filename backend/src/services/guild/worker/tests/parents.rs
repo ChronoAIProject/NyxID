@@ -576,6 +576,95 @@ async fn workspace_worker_accepts_both_published_limits_during_overlap() {
     db.drop().await.unwrap();
 }
 
+async fn specialist(db: &Database, owner: &str, coordinator: bool) {
+    let workspaces = if coordinator { vec![id("wsp")] } else { vec![] };
+    db.collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
+        .update_one(
+            doc! {"user_id":owner,"kind":"nyxbot"},
+            doc! {"$set":{"kind":"specialist","name":"atlas","access_mode_override":"autopilot",
+            "coordinator_workspaces":workspaces}},
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn workspace_coordinator_returns_with_results_while_other_goals_run() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, owner, stub, server) = guild::sync::tests::fixture().await;
+                let db = &state.db;
+                specialist(db, &owner, true).await;
+                *stub.coordinator.lock().unwrap() = Some(id("agt"));
+                slots::limit(db, &owner, 1).await;
+                let driver = Driver::default();
+                let (draft, _, mut wait) = park(&state, &driver).await;
+                assert_eq!(draft.parked.as_ref(), Some(&draft.id));
+                let step = async || {
+                    let child = requester::acquire(db, &draft.runtime_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    Box::pin(requester::drive(&state, db, child, &driver)).await;
+                };
+                step().await;
+                let (held, session) = claim_goal(&state, &stub, &draft.workspace_id, 10).await;
+                let (other, thread) = start(&state, &driver, &held, &session).await;
+                assert_eq!(other.parked, Some(format!("turn:{}", other.id)));
+                // An older replica leaves its running turn unmarked.
+                jobs(db)
+                    .update_one(store::local(&other), doc! {"$unset":{"parked":1}})
+                    .await
+                    .unwrap();
+                complete_part(&state, &stub, &draft.workspace_id, 11).await;
+                step().await;
+                assert!(matches!(wait.check(&state, db).await.unwrap(), Step::Sleep));
+                assert!(
+                    store::owned(db, &draft)
+                        .await
+                        .unwrap()
+                        .synthesis_wait
+                        .is_some()
+                );
+
+                let offer = another_offer(&state, &stub, &draft.workspace_id, 12).await;
+                assert!(store::reserve(db, &offer).await.unwrap().is_none());
+                // Both the older parent and the waiting offer now fit.
+                slots::limit(db, &owner, 3).await;
+                let retry = acquire(&state).await;
+                assert_eq!(retry.id, offer.id);
+                assert!(store::reserve(db, &retry).await.unwrap().is_some());
+                let Step::Start(ready) = wait.check(&state, db).await.unwrap() else {
+                    panic!("the coordinator has a free place");
+                };
+                assert!(
+                    Box::pin(requester::resume(&state, db, &ready, &driver, None))
+                        .await
+                        .unwrap()
+                );
+                let resumed = store::owned(db, &draft).await.unwrap();
+                assert_eq!(resumed.phase, "running");
+                assert_eq!(resumed.parked, Some(format!("turn:{}", draft.id)));
+                assert!(resumed.synthesis_wait.is_none());
+                assert!(
+                    driver
+                        .reports
+                        .lock()
+                        .unwrap()
+                        .last()
+                        .unwrap()
+                        .contains("Part complete")
+                );
+                check_turn(db, &thread).await.unwrap();
+                server.abort();
+                db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
 #[tokio::test]
 async fn workspace_returning_goal_waits_for_its_agent_then_precedes_older_offers() {
     use guild::capacity::{Surface, annotate};
@@ -586,6 +675,7 @@ async fn workspace_returning_goal_waits_for_its_agent_then_precedes_older_offers
             Box::pin(async {
                 let (state, owner, stub, server) = guild::sync::tests::fixture().await;
                 let db = &state.db;
+                specialist(db, &owner, false).await;
                 slots::limit(db, &owner, 2).await;
                 let driver = Driver::default();
                 let (draft, _, mut wait) = park(&state, &driver).await;
@@ -737,7 +827,7 @@ async fn workspace_restart_renews_both_waiting_goals_and_resumes_each_once() {
             let active = store::owned(db, &due).await.unwrap();
             assert_eq!(active.round, 1);
             assert_eq!(active.phase, "running");
-            assert!(active.parked.is_none());
+            assert_eq!(active.parked, Some(format!("turn:{}", active.id)));
             let thread = engine::get(db, &active.user_id, active.conversation_id.as_deref().unwrap()).await.unwrap();
             response(db, &thread).await;
             modes::finish_model(db, &thread, "Resolved").await;
@@ -761,6 +851,7 @@ async fn workspace_returning_goal_and_offer_recheck_the_turn_in_both_orders() {
                 Box::pin(async {
                     let (state, owner, stub, server) = guild::sync::tests::fixture().await;
                     let db = &state.db;
+                    specialist(db, &owner, false).await;
                     slots::limit(db, &owner, 2).await;
                     let driver = Driver::default();
                     let (parent, _, mut wait) = park(&state, &driver).await;

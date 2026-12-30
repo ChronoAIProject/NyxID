@@ -2404,8 +2404,12 @@ Registration status alone is insufficient. A period limit hold or a refused
 claim waits for a new offer.
 
 Serialize reservations by owner and recheck all limits at reservation.
-Across all workspaces an agent can hold 20 open goals and take one
-turn at a time. A settled goal waiting for parts with no stop reason
+Across all workspaces an agent can hold 20 open goals. An ordinary
+specialist takes one turn at a time. NyxBot and coordinators can work
+on several goals at once, up to the owner's available places. The scheduler
+checks the owner's agent in the admission transaction. A nonempty
+`coordinator_workspaces` list is a scheduling hint across workspaces and
+grants no authority. A settled goal waiting for parts with no stop reason
 releases both the agent's turn and the owner's place. It keeps its item,
 remote run and lease and counts toward the 20 goals. Use the owner's
 assistant concurrency setting (`max_concurrent_subagent_turns`, default
@@ -2429,11 +2433,12 @@ An approval or answer, a synthesis round after children finish, a result
 correction and a safe return from interruption continue the same work.
 Require the same owner, agent, runtime, share generation, workspace, item
 and root for a reoffer.
-A reoffer and a returning parent both need an owner place and the
-agent's turn. A parent joins the owner line when its inputs are ready.
-It takes priority over new offers for that agent, even older offers.
-While the agent works, skip its returning parents so other agents can
-start. The parent's own item remains reserved. Require a normal team permit and
+A reoffer and a returning parent both need an owner place. A parent joins
+the owner line when its inputs are ready. For an ordinary specialist it
+takes priority over new offers for that agent, even older offers. While
+the specialist works, skip its returning parents so other agents can
+start. For a coordinator or NyxBot, returns and new offers share the
+usual owner order. The parent's own item remains reserved. Require a normal team permit and
 recheck the order and capacity in the turn admission transaction under
 the owner fence before consuming child receipts. All continuations
 require the normal authority checks.
@@ -2445,10 +2450,12 @@ attempt counts again.
 
 Startup adds a unique `(agent_id, parked)` index on active `guild_runs`.
 A goal waiting for parts or its own service job stores its own row ID in
-`parked`. Admission
-removes the field in the same transaction that starts the next turn.
-An active row without it holds the agent's turn. A stopped waiting goal
-keeps it through final delivery. The active item stays unique.
+`parked`. An ordinary specialist holds its turn with the field absent.
+For NyxBot or a coordinator, reservation and parent readmission set
+`parked` to `turn:<row ID>` so each running goal uses a distinct index
+key and an owner place. An ordinary specialist's readmission removes the
+field. A stopped waiting goal keeps its row ID through final delivery.
+The active item stays unique.
 Treat admissions without a continuation marker as starts.
 
 Keep the old active `agent_id_1` index while versions overlap. Until
@@ -2466,8 +2473,8 @@ If every eligible offer fits, each can start immediately. Otherwise take
 the oldest eligible offer from the workspace waiting longest. Its wait
 starts at arrival or at the workspace’s latest reservation, whichever is
 later. Skip busy agents and items, blocked roots and registrations waiting
-on a separate retry. Skip new offers for agents with a queued returning
-goal or 20 open goals.
+on a separate retry. Skip new offers for ordinary specialists with a queued
+returning goal and for any agent with 20 open goals.
 
 An offer first decides from reads whether it has to keep waiting. Only an
 offer whose turn it is asks the service and takes the owner’s write row, so
