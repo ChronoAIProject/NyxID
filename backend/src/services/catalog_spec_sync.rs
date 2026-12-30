@@ -1778,13 +1778,34 @@ mod tests {
                     "{name} {field}"
                 );
             }
-            assert!(
-                endpoint
-                    .description
-                    .as_deref()
-                    .unwrap()
-                    .contains("next_token")
-            );
+        }
+        // What a reader may conclude: nothing before every page came without an
+        // error, and the old position stays until then.
+        for (name, sentences) in [
+            (
+                "search_recent_tweets",
+                &[
+                    "An error on any page or a remaining next_token means that the interval is not covered completely.",
+                    "Only when every page came without an error and result_count is 0",
+                ][..],
+            ),
+            (
+                "get_user_mentions",
+                &[
+                    "An error on any page or a remaining next_token means that the check is incomplete.",
+                    "Keep the old since_id then",
+                    "only after every page came without an error",
+                    "reaching 800 may also hide older ones",
+                ][..],
+            ),
+        ] {
+            let endpoint = twitter_endpoints.iter().find(|e| e.name == name).unwrap();
+            for sentence in sentences {
+                assert!(
+                    endpoint.description.as_deref().unwrap().contains(sentence),
+                    "{name}: {sentence}"
+                );
+            }
         }
 
         // Re-running must stay idempotent (same rows, no duplicates).
