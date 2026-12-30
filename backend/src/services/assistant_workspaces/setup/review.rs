@@ -107,6 +107,7 @@ pub(super) fn changed(before: &Value, after: &Value, i: usize) -> bool {
     }
     for key in [
         "share",
+        "coordinator_share",
         "key_name",
         "cma_deployment",
         "publication",

@@ -485,7 +485,14 @@ impl WorkspaceFacts<'_> {
         )
         .await
     }
-    // Only the private template import can ask for full department text.
+    pub(crate) async fn departments(
+        &self,
+        q: &guild_client::contract::common::ExternalIdQuery,
+    ) -> Result<Page<guild_client::contract::org::Department>> {
+        self.page("listDepartments", q).await
+    }
+
+    // Importing a template still requires management rights.
     pub(super) async fn template_roster(&self) -> Result<(Vec<Value>, Vec<Value>)> {
         if !self.can_manage {
             return Err(Error::Missing);
@@ -523,6 +530,37 @@ impl WorkspaceFacts<'_> {
 
     pub(crate) async fn team(&self) -> Result<Team> {
         self.page("getTeam", &[("limit", 200)]).await
+    }
+    // The team page limit includes departments. Fetch further pages only
+    // for this display label, without widening the delegated GET scope.
+    pub(super) async fn coordinator_name(&self, first: &Team) -> Option<String> {
+        let id = self.info.coordinator.as_ref()?;
+        let name = |page: &Team| {
+            page.agents
+                .iter()
+                .find(|a| &a.id == id)
+                .map(|a| a.name.clone())
+        };
+        if let Some(label) = name(first) {
+            return Some(label);
+        }
+        let mut cursor = first.next_cursor.clone();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..100 {
+            let next = cursor?;
+            if next.is_empty() || next.len() > 512 || !seen.insert(next.clone()) {
+                break;
+            }
+            let page: Team = self
+                .page("getTeam", &[("limit", "200"), ("cursor", next.as_str())])
+                .await
+                .ok()?;
+            if let Some(label) = name(&page) {
+                return Some(label);
+            }
+            cursor = page.next_cursor;
+        }
+        None
     }
     pub(crate) async fn asks(&self, q: &AskQuery) -> Result<Page<Ask>> {
         self.page("listAsks", q).await

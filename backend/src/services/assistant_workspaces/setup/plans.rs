@@ -22,6 +22,7 @@ pub(super) use receipt::{decided, finished, room_for};
 
 pub(crate) const READY: &str = "assistant:workspace-plans-v1";
 pub(crate) const AGENT_NAMES_READY: &str = "assistant:workspace-plan-agent-names-v1";
+pub(crate) const COORDINATOR_READY: &str = "assistant:workspace-plan-coordinator-v1";
 pub(crate) const HIRE_READY: &str = "assistant:workspace-plan-hire-v1";
 
 pub(in crate::services::assistant_workspaces) async fn hire_ready(
@@ -98,12 +99,7 @@ pub(super) async fn app_name(db: &Database, client: Option<&str>) -> Result<Stri
         client
             .get_str("client_name")
             .ok()
-            .filter(|s| {
-                !s.is_empty()
-                    && schema::valid_department_text(s, 100)
-                    && guild_client::contract::common::name_problem(s).is_none()
-                    && !s.contains("whsec_")
-            })
+            .filter(|s| !s.is_empty() && schema::visible_name(s, 100))
             .unwrap_or("A connected app")
             .to_owned()
     } else {
@@ -125,6 +121,14 @@ fn parse(raw: &RawValue, value: &Value) -> Result<Submission> {
     let hire = value["plan"].get("workspace_id").is_some();
     let mut spec = schema::plan_spec("draft_workspace", hire);
     if hire {
+        // App credentials can propose department hires only. Coordinator
+        // replacement is confined to the person's private NyxBot review.
+        let fields = &mut spec["properties"]["plan"]["properties"];
+        fields.as_object_mut().unwrap().remove("coordinator");
+        let item = &mut fields["agents"]["items"];
+        item["properties"].as_object_mut().unwrap().remove("id");
+        item["properties"]["kind"]["enum"] = json!(["new_specialist"]);
+        item["required"] = json!(["ref", "kind", "name", "job", "department_id"]);
         spec["properties"]["return_to"] = json!({"type":"string","minLength":1,"maxLength":2048});
     }
     let invalid = || {
@@ -479,7 +483,11 @@ pub(super) fn one_click(head: &Proposal, plan: &Plan, agents: &[Value]) -> bool 
     if plan.workspace_id.is_some() {
         return !agents.is_empty()
             && agents.len() == plan.agents.len()
-            && plan.agents.iter().all(|a| a.kind == Kind::NewSpecialist)
+            && (!plan.appoints() || head.app_plan.is_none())
+            && plan.agents.iter().all(|a| {
+                a.kind == Kind::NewSpecialist
+                    || (a.kind == Kind::Specialist && a.reference == plan.coordinator)
+            })
             && agents.iter().all(|a| a["ready"] == true);
     }
     head.app_plan.is_some()

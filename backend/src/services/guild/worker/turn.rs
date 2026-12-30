@@ -75,7 +75,7 @@ pub(crate) async fn admit(
             .session(&mut *tx)
             .await?
             .ok_or_else(invalid)?;
-        store::admit_synthesis(db, tx, &prior).await?;
+        let marker = store::admit_synthesis(db, tx, &prior).await?;
         if let Some(results) = &m.service_results {
             if prior.service_jobs.is_empty() || !prior.owner_kind.is_person() {
                 return Err(invalid());
@@ -95,7 +95,16 @@ pub(crate) async fn admit(
                 .map_err(|_| invalid())?
                 .extend(doc! {"service_jobs":remaining,"wait_signal":&prior.workspace_id});
         }
-        update.insert("$unset", doc! {"synthesis_wait":1,"parked":1});
+        let mut unset = doc! {"synthesis_wait":1};
+        if let Some(marker) = marker {
+            update
+                .get_document_mut("$set")
+                .map_err(|_| invalid())?
+                .insert("parked", marker);
+        } else {
+            unset.insert("parked", 1);
+        }
+        update.insert("$unset", unset);
         if claim.children.iter().any(requester::Batch::carried) {
             update
                 .get_document_mut("$set")

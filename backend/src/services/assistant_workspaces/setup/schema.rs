@@ -184,23 +184,62 @@ const TAG_FLAGS: [&str; 3] = [
     "\u{1f3f4}\u{e0067}\u{e0062}\u{e0077}\u{e006c}\u{e0073}\u{e007f}",
 ];
 
+/// The rule for text that a person wrote or already approved. A stricter rule
+/// here would stop a plan that was approved before an update.
 pub(in crate::services::assistant_workspaces) fn valid_department_text(
     text: &str,
     max: usize,
 ) -> bool {
-    // A space in place of each flag keeps its neighbours from forming another.
-    let plain = TAG_FLAGS
-        .iter()
-        .fold(Cow::Borrowed(text), |t, flag| match t.contains(flag) {
-            true => Cow::Owned(t.replace(flag, " ")),
-            false => t,
-        });
     text.chars().count() <= max
         && !team::looks_secret(text)
-        && !plain.chars().any(|c| {
+        && !without_flags(text).chars().any(|c| {
             (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{e0000}'..='\u{e007f}')
+                || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}' | '\u{e0000}'..='\u{e007f}')
         })
+}
+
+/// The rule for new text from an agent or an app that a person approves.
+pub(in crate::services::assistant_workspaces) fn visible_text(text: &str, max: usize) -> bool {
+    valid_department_text(text, max) && !hides(&without_flags(text))
+}
+
+/// A name that a person reads inside the page's own sentence.
+pub(in crate::services::assistant_workspaces) fn visible_name(name: &str, max: usize) -> bool {
+    visible_text(name, max)
+        && !name.contains("whsec_")
+        && guild_client::contract::common::name_problem(name).is_none()
+}
+
+// A visible mark in place of each flag keeps its neighbours from forming
+// another, and counts as something that a person sees.
+fn without_flags(text: &str) -> Cow<'_, str> {
+    TAG_FLAGS
+        .iter()
+        .fold(Cow::Borrowed(text), |t, flag| match t.contains(flag) {
+            true => Cow::Owned(t.replace(flag, "\u{25a0}")),
+            false => t,
+        })
+}
+
+/// Whether a person would miss a part of the text, or see nothing at all.
+fn hides(text: &str) -> bool {
+    // Emoji, several scripts and pasted text need characters without a shape
+    // of their own. Two can follow each other; a longer row hides data.
+    let mut row = 0;
+    let mut seen = text.is_empty();
+    text.chars().any(|c| {
+        let shapeless = matches!(c, '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}'
+            | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200d}' | '\u{2060}'
+            | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0100}'..='\u{e01ef}');
+        row = if shapeless { row + 1 } else { 0 };
+        seen |= !shapeless && !c.is_whitespace() && c != '\u{2800}';
+        row > 2
+            || matches!(c, '\u{2061}'..='\u{206f}' | '\u{fff0}'..='\u{fffb}'
+                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0080}'..='\u{e00ff}' | '\u{e01f0}'..='\u{e0fff}')
+    }) || !seen
 }
 
 fn distinct(items: &[String]) -> bool {
@@ -222,6 +261,14 @@ pub(in crate::services::assistant_workspaces) fn issue(
 
 // Walk only the failed branch of the same schema used by native dispatch.
 pub(crate) fn invalid_shape(name: &str, args: &Value) -> Value {
+    if name == "draft_workspace" && args.get("template_id").is_some() && args.get("plan").is_some()
+    {
+        return json!({
+            "error":"invalid", "path":"arguments", "reason":"unknown_field",
+            "expected":{"allowed_fields":["template_id","version"]},
+            "fix":"Send only template_id and version to open the draft. Then use nyxid__revise_workspace to change it."
+        });
+    }
     let spec = if matches!(name, "draft_workspace" | "revise_workspace") {
         plan_spec(name, args["plan"].get("workspace_id").is_some())
     } else {
@@ -246,35 +293,7 @@ pub(super) fn diagnostic(name: &str, path: &str, reason: &str) -> Value {
     if !path.is_empty() && !path.starts_with("plan.") && schema["properties"].get(path).is_none() {
         item = &item["properties"]["plan"];
     }
-    for field in path.split('.').filter(|s| !s.is_empty()) {
-        if let Some((key, _)) = field.split_once('[') {
-            item = &item["properties"][key]["items"];
-        } else {
-            item = &item["properties"][field];
-        }
-    }
-    let mut expected = json!({});
-    for key in [
-        "type",
-        "description",
-        "enum",
-        "pattern",
-        "minLength",
-        "maxLength",
-        "maxItems",
-        "minItems",
-        "minimum",
-        "required",
-        "uniqueItems",
-    ] {
-        if let Some(v) = item.get(key) {
-            expected[key] = v.clone();
-        }
-    }
-    if let Some(fields) = item["properties"].as_object() {
-        expected["allowed_fields"] = json!(fields.keys().collect::<Vec<_>>());
-    }
-    reply["expected"] = expected;
+    reply["expected"] = expectation(item, path, &Value::Null);
     if path.is_empty() {
         reply["path"] = json!("arguments");
     }
@@ -340,6 +359,114 @@ pub(super) fn diagnostic(name: &str, path: &str, reason: &str) -> Value {
     reply
 }
 
+fn tagged_variants(item: &Value) -> Option<&[Value]> {
+    let choices = item["oneOf"].as_array()?;
+    (!choices.is_empty()
+        && choices
+            .iter()
+            .all(|v| v["properties"]["type"]["const"].is_string()))
+    .then_some(choices)
+}
+
+fn matching_variant<'a>(choices: &'a [Value], value: &Value) -> Option<&'a Value> {
+    let tag = value["type"].as_str()?;
+    choices
+        .iter()
+        .find(|v| v["properties"]["type"]["const"] == tag)
+}
+
+fn tag_schema(choices: &[Value]) -> Value {
+    let tags = choices
+        .iter()
+        .map(|v| &v["properties"]["type"]["const"])
+        .collect::<Vec<_>>();
+    json!({"type":"string","enum":tags})
+}
+
+pub(super) fn expectation(mut item: &Value, path: &str, mut value: &Value) -> Value {
+    for field in path.split('.').filter(|s| !s.is_empty()) {
+        if let Some((key, index)) = field.split_once('[') {
+            item = &item["properties"][key]["items"];
+            value = index
+                .trim_end_matches(']')
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| value[key].get(i))
+                .unwrap_or(&Value::Null);
+        } else if field == "type"
+            && let Some(choices) = tagged_variants(item)
+        {
+            return tag_schema(choices);
+        } else {
+            item = &item["properties"][field];
+            value = &value[field];
+        }
+        if let Some(choices) = tagged_variants(item)
+            && let Some(variant) = matching_variant(choices, value)
+        {
+            item = variant;
+        }
+    }
+    let mut expected = json!({});
+    for key in [
+        "type",
+        "description",
+        "enum",
+        "pattern",
+        "minLength",
+        "maxLength",
+        "maxItems",
+        "minItems",
+        "minimum",
+        "maximum",
+        "const",
+        "required",
+        "uniqueItems",
+    ] {
+        if let Some(v) = item.get(key) {
+            expected[key] = v.clone();
+        }
+    }
+    if let Some(fields) = item["properties"].as_object() {
+        expected["allowed_fields"] = json!(fields.keys().collect::<Vec<_>>());
+    }
+    if let Some(choices) = tagged_variants(item) {
+        let fields: std::collections::BTreeSet<_> = choices
+            .iter()
+            .filter_map(|v| v["properties"].as_object())
+            .flat_map(|p| p.keys())
+            .collect();
+        let mut required = choices[0]["required"].clone();
+        if let Some(keys) = required.as_array_mut() {
+            for choice in &choices[1..] {
+                keys.retain(|key| {
+                    choice["required"]
+                        .as_array()
+                        .is_some_and(|other| other.contains(key))
+                });
+            }
+        }
+        expected["type"] = json!("object");
+        expected["allowed_fields"] = json!(fields);
+        expected["required"] = required;
+        expected["properties"]["type"] = tag_schema(choices);
+    } else if let Some(choices) = item["oneOf"].as_array()
+        && choices.iter().all(|v| v["type"] == "string")
+    {
+        let values = choices
+            .iter()
+            .flat_map(|v| {
+                v.get("const")
+                    .into_iter()
+                    .chain(v["enum"].as_array().into_iter().flatten())
+            })
+            .collect::<Vec<_>>();
+        expected["type"] = json!("string");
+        expected["enum"] = json!(values);
+    }
+    expected
+}
+
 // Parse the typed request first (including duplicate field rejection). Only
 // inspect a rejected document to locate a schema-owned label, never the
 // decoder message, an unknown key, or any supplied text.
@@ -383,6 +510,21 @@ pub(super) fn shape_error(args: &Value, spec: &Value) -> (String, &'static str) 
                 format!("{path}.{key}")
             }
         };
+        if value.is_object()
+            && let Some(choices) = tagged_variants(spec)
+        {
+            if let Some(choice) = matching_variant(choices, value) {
+                return locate(value, choice, path);
+            }
+            return (
+                field("type"),
+                if value.get("type").is_some() {
+                    "invalid_value"
+                } else {
+                    "missing_field"
+                },
+            );
+        }
         if let (Some(fields), Some(object)) = (spec["properties"].as_object(), value.as_object()) {
             for key in spec["required"]
                 .as_array()
@@ -430,12 +572,21 @@ impl Plan {
             .any(|a| a.reference == reference && a.open)
     }
 
-    // The public shape contains no access choice. The card proposes team
-    // assignment at the person's expense. Only the person can grant it.
+    pub(in crate::services::assistant_workspaces) fn appoints(&self) -> bool {
+        self.workspace_id.is_some() && !self.coordinator.is_empty()
+    }
+
+    // The public shape contains no access choice. Propose team assignment
+    // for department hires and owner assignment for a new coordinator share.
     pub(super) fn default_hire(&mut self) {
         if self.workspace_id.is_some() {
             for a in &mut self.agents {
-                a.access = Some(crate::models::guild_share::Assignment::Workspace);
+                use crate::models::guild_share::Assignment;
+                a.access = Some(if a.reference == self.coordinator {
+                    Assignment::Owner
+                } else {
+                    Assignment::Workspace
+                });
             }
         }
     }
@@ -460,7 +611,6 @@ impl Plan {
                 || !self.key_prefix.is_empty()
                 || self.organization_id.is_some()
                 || !self.goal.is_empty()
-                || !self.coordinator.is_empty()
                 || !self.departments.is_empty()
             {
                 return Err(issue("workspace_id", "unsupported_settings"));
@@ -503,12 +653,35 @@ impl Plan {
             if !refs.insert(&a.reference) {
                 return Err(bad("ref", "duplicate_ref"));
             }
-            if !label(&a.job, 240)
+            if !label(&a.job, MAX_JOB)
                 || !crate::services::guild::registration::valid_description(&a.job)
             {
                 return Err(bad("job", "invalid_job"));
             }
-            if self.workspace_id.is_some() {
+            if self.appoints() && a.reference == self.coordinator {
+                if !matches!(a.kind, Kind::NewSpecialist | Kind::Specialist) || a.open {
+                    return Err(bad("kind", "existing_workspace_agent"));
+                }
+                if a.department_id.is_some() {
+                    return Err(bad("department_id", "is_coordinator"));
+                }
+                if a.access.is_none()
+                    || (a.kind == Kind::NewSpecialist
+                        && a.access == Some(crate::models::guild_share::Assignment::Department))
+                {
+                    return Err(bad("access", "invalid_selection"));
+                }
+                // Appointing an existing specialist never edits its personal settings.
+                if a.kind == Kind::Specialist
+                    && (a.mode.is_some()
+                        || a.model.is_some()
+                        || !a.services.is_empty()
+                        || !a.skill_ids.is_empty()
+                        || !a.machine_ids.is_empty())
+                {
+                    return Err(bad("kind", "unsupported_settings"));
+                }
+            } else if self.workspace_id.is_some() {
                 if a.kind != Kind::NewSpecialist {
                     return Err(bad("kind", "existing_workspace_agent"));
                 }
@@ -641,7 +814,7 @@ impl Plan {
                 }
             }
         }
-        if self.workspace_id.is_none() && !refs.contains(&self.coordinator) {
+        if (self.workspace_id.is_none() || self.appoints()) && !refs.contains(&self.coordinator) {
             return Err(issue("coordinator", "unknown_ref"));
         }
         let mut departments = HashSet::new();
@@ -692,7 +865,36 @@ impl Plan {
                 return Err(issue("departments", "cycle"));
             }
         }
-        Ok(())
+        if human { Ok(()) } else { self.visible() }
+    }
+
+    /// An agent or an app wrote this text, and a person approves what they see.
+    fn visible(&self) -> Result<()> {
+        let mut texts = vec![
+            ("name".to_owned(), "invalid_name", self.name.as_str()),
+            ("goal".into(), "invalid_goal", &self.goal),
+        ];
+        for (i, a) in self.agents.iter().enumerate() {
+            let name = a.name.as_deref().unwrap_or_default();
+            texts.push((format!("agents[{i}].name"), "invalid_name", name));
+            texts.push((format!("agents[{i}].job"), "invalid_job", &a.job));
+        }
+        for (i, d) in self.departments.iter().enumerate() {
+            texts.push((format!("departments[{i}].name"), "invalid_name", &d.name));
+            for (field, text) in [
+                ("description", &d.description),
+                ("instructions", &d.instructions),
+            ] {
+                texts.push((format!("departments[{i}].{field}"), "invalid_value", text));
+            }
+        }
+        match texts
+            .into_iter()
+            .find(|(.., text)| !visible_text(text, usize::MAX))
+        {
+            Some((path, reason, _)) => Err(issue(path, reason)),
+            None => Ok(()),
+        }
     }
 
     /// Whether this agent coordinates the workspace or leads a department.
@@ -700,6 +902,9 @@ impl Plan {
         self.coordinator == reference || self.departments.iter().any(|d| d.lead == reference)
     }
 }
+
+// A public workspace description can carry up to 2,000 characters.
+const MAX_JOB: usize = 2_000;
 
 pub(crate) fn tool_schema(name: &str) -> Value {
     let object = |properties: Value, required: Value| json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
@@ -784,7 +989,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
         json!({"id":string(256),"endpoint_ids":{"type":"array","items":string(256),"minItems":1,"uniqueItems":true,"description":"Exact unique operation names or IDs. Omission grants all operations."}}),
         json!(["id"]),
     );
-    let mut job = string(240);
+    let mut job = string(MAX_JOB);
     job["description"] = json!(
         "Agent's role. Put any timeline or first tasks the owner supplied in the coordinator's job."
     );
@@ -823,11 +1028,13 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     let hire = object(
         json!({
             "workspace_id":string(30),
+            "coordinator":{"type":"string","minLength":1,"maxLength":40,"description":"Optional ref of one personal specialist in agents. Omit department_id for this agent. The person reviews replacing the current coordinator and access to all work."},
             "agents":{"type":"array","minItems":1,"maxItems":32,"items":object(json!({
                 "ref":plan["properties"]["agents"]["items"]["properties"]["ref"],
-                "kind":{"type":"string","enum":["new_specialist"]},
-                "name":string(32),"job":string(240),"department_id":string(30)
-            }),json!(["ref","kind","name","job","department_id"]))}
+                "kind":{"type":"string","enum":["new_specialist","specialist"],"description":"Supply name for new_specialist or the personal inventory id for specialist (coordinator only)."},
+                "id":string(256),"name":string(32),"job":string(MAX_JOB),
+                "department_id":{"type":"string","minLength":1,"maxLength":30,"description":"Required except for the coordinator."}
+            }),json!(["ref","kind","job"]))}
         }),
         json!(["workspace_id", "agents"]),
     );
@@ -863,4 +1070,5 @@ pub(crate) struct JobRequest {
     pub version: i64,
     pub digest: String,
     pub key_prefix: Option<String>,
+    pub removal_review: Option<String>,
 }

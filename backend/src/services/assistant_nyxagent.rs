@@ -2377,7 +2377,7 @@ pub(crate) async fn get_authorized(
     Ok((row, access))
 }
 
-async fn load_owned_thread(
+pub(super) async fn load_owned_thread(
     db: &Database,
     user_id: &str,
     id: &str,

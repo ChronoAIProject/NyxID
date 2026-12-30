@@ -1284,6 +1284,30 @@ async fn workspace_setup_stale_and_approved_are_readable_and_decisions_fail_clos
 }
 
 #[tokio::test]
+async fn mixed_template_draft_explains_how_to_start_and_revise() {
+    let (f, _) = fixture().await;
+    let (reply, error) = Box::pin(crate::handlers::assistant_team::execute_tool(
+        &f.state,
+        &f.chat,
+        "nyxid__draft_workspace",
+        &json!({"template_id":"private-template","version":1,"plan":plan(&f.chat.agent_id)}),
+    ))
+    .await;
+    assert!(error);
+    assert_eq!(reply["error"], "invalid");
+    assert_eq!(
+        reply["expected"]["allowed_fields"],
+        json!(["template_id", "version"])
+    );
+    let fix = reply["fix"].as_str().unwrap();
+    assert!(
+        fix.contains("template_id") && fix.contains("version") && fix.contains("revise_workspace")
+    );
+    assert!(!reply.to_string().contains("private-template"));
+    assert!(!reply.to_string().contains("Private launch goal"));
+}
+
+#[tokio::test]
 async fn workspace_setup_diagnostics_use_only_schema_paths_and_closed_reasons() {
     let (f, _) = fixture().await;
     for (field, value, path, reason) in [
@@ -1746,6 +1770,37 @@ async fn organization_setup() -> (
         .mount(&server)
         .await;
     (f, person, server, org, specialist)
+}
+
+#[test]
+fn a_new_plan_shows_all_its_text_and_an_approved_one_keeps_its_rule() {
+    let check = |field: &str, text: &str, human: bool| {
+        let mut team = plan("agent");
+        team["departments"][0]["instructions"] = json!("");
+        *team.pointer_mut(field).unwrap() = json!(text);
+        serde_json::from_value::<Plan>(team)
+            .unwrap()
+            .validate(human)
+    };
+    let hidden = "Ship\u{200b}\u{200b}\u{200b}it";
+    for (field, path) in [
+        ("/name", "name"),
+        ("/goal", "goal"),
+        ("/agents/1/job", "agents[1].job"),
+        ("/departments/0/name", "departments[0].name"),
+        ("/departments/0/instructions", "departments[0].instructions"),
+    ] {
+        check(field, "ภาษา\u{200b}ไทย", false).unwrap();
+        assert!(
+            matches!(check(field, hidden, false), Err(Error::Plan { path: p, .. }) if p == path),
+            "{field}"
+        );
+        // Guild's own rule for a name holds in both cases.
+        if !field.ends_with("name") {
+            check(field, hidden, true).unwrap();
+        }
+    }
+    assert!(check("/goal", "\u{3164}", false).is_err());
 }
 
 #[test]

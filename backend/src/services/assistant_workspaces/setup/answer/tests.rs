@@ -56,6 +56,107 @@ fn only_an_exact_draft_confirmation_or_a_question_code_is_an_answer() {
 }
 
 #[tokio::test]
+async fn routed_nyxbot_answers_store_the_expired_line_without_sending() {
+    let (mut f, person) = fixture().await;
+    let server = directory_fixture(&mut f).await;
+    f.state.workspaces.as_mut().unwrap().answer_client = Some(CLIENT.into());
+    let db = &f.state.db;
+    let threads = db.collection::<Document>(assistant_conversation::COLLECTION_NAME);
+    let messages = db.collection::<Document>(crate::models::assistant_message::COLLECTION_NAME);
+    let mut auth = crate::test_utils::test_auth_user(&f.owner);
+    auth.session_id = Some(person.sid);
+    let mut row = start(store::initial(&f.chat).unwrap(), false);
+    let offer = Offer {
+        deployment: deployment(&f.state).unwrap(),
+        agent: f.chat.agent_id.clone(),
+        channel: None,
+        workspace: WorkspaceId::try_from(WS.to_owned()).unwrap(),
+        member: MemberId::try_from(MEMBER.to_owned()).unwrap(),
+        ask: AskId::try_from(ASK.to_owned()).unwrap(),
+        item: None,
+        revision: Revision(3),
+        draft: None,
+        body: None,
+        decision: None,
+    };
+    offer.seal(&f.state, &mut row).await.unwrap();
+    insert(&f.state, &row).await.unwrap();
+    for change in [
+        doc! {"report_to":"parent"},
+        doc! {"deliver_also":[{"nyxbot_channel_id":"bot","partition":"chat","platform":"channel"}]},
+        doc! {"guild_run_id":"run"},
+    ] {
+        threads
+            .update_one(doc! {"_id":&f.row.id}, doc! {"$set":change.clone()})
+            .await
+            .unwrap();
+        let input =
+            json!({"conversation_id":f.row.id,"text":format!("{} private-value",code(&row))});
+        let response = Box::pin(crate::handlers::assistant_nyxagent::turns(
+            axum::extract::State(f.state.clone()),
+            auth.clone(),
+            axum::http::Request::new(axum::body::Body::from(input.to_string())),
+        ))
+        .await
+        .unwrap();
+        let frames = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let stream = std::str::from_utf8(&frames).unwrap();
+        assert!(stream.contains("turn.completed"));
+        let frame: Value = serde_json::from_str(
+            stream
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap(),
+        )
+        .unwrap();
+        let turn = frame["turn_id"].as_str().unwrap();
+        let event = messages
+            .find_one(doc! {"turn_id":turn,"conversation_id":&f.row.id,"role":"event"})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            event.get_str("text").unwrap(),
+            "This confirmation is expired, changed or unavailable. Check the current question in Workspaces."
+        );
+        threads
+            .update_one(doc! {"_id":&f.row.id}, doc! {"$unset":change})
+            .await
+            .unwrap();
+    }
+    threads
+        .update_one(
+            doc! {"_id":&f.row.id},
+            doc! {"$set":{"guild_run_id":"run","automation_thread":true}},
+        )
+        .await
+        .unwrap();
+    assert!(
+        Box::pin(web(
+            &f.state,
+            person,
+            &f.row.id,
+            code(&row),
+            Reply::Typed("private-value")
+        ))
+        .await
+        .is_err()
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(
+        db.collection::<Proposal>(COLLECTION_NAME)
+            .find_one(doc! {"_id":&row.id})
+            .await
+            .unwrap()
+            .unwrap()
+            .approved_at
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn an_expired_code_links_to_its_question_until_the_row_is_gone_and_never_sends() {
     let (mut f, _) = fixture().await;
     let server = directory_fixture(&mut f).await;
@@ -194,7 +295,7 @@ async fn chat_answers_require_the_person_in_every_mode_and_retry_only_the_same_b
         assert!(!error, "{}", result["error"]);
         assert_eq!(result["status"], "owner_confirmation_required");
         assert!(posts.lock().unwrap().is_empty());
-        let cards = cards(state, &f.owner, &f.row.id).await.unwrap();
+        let cards = cards(state, &f.row).await.unwrap();
         let card = &cards[0];
         let code = card["code"].as_str().unwrap();
         assert!(
@@ -383,7 +484,7 @@ async fn review_routing_and_decision_need_the_exact_choice_and_current_revision(
         current.lock().unwrap()["body"] = body;
         let (result, _) = Box::pin(prepare(&f.state, &f.chat, &args)).await.unwrap();
         assert_eq!(result["status"], "owner_confirmation_required");
-        let shown = cards(&f.state, &f.owner, &f.row.id).await.unwrap();
+        let shown = cards(&f.state, &f.row).await.unwrap();
         assert_eq!(shown.len(), 1);
         let text = shown[0]["text"].as_str().unwrap();
         assert!(text.contains(words));

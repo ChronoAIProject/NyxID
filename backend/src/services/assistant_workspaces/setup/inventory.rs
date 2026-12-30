@@ -756,7 +756,18 @@ async fn resolve_agent(
         return Ok((row, revision));
     }
     let new = a.kind == Kind::NewSpecialist;
-    let mut reason = inv.reason(id);
+    let prior = inv.shares.iter().find(|s| {
+        a.kind == Kind::Specialist
+            && plan.appoints()
+            && a.reference == plan.coordinator
+            && s.agent_id == id
+            && Some(&s.workspace_id) == plan.workspace_id.as_ref()
+    });
+    let mut reason = if prior.is_some() && inv.worker_available {
+        None
+    } else {
+        inv.reason(id)
+    };
     let mut agent = if new {
         let mut template = inv
             .agents
@@ -802,13 +813,16 @@ async fn resolve_agent(
     };
     row["name"] = json!(a.name.as_deref().unwrap_or(&agent.name));
     row["handle"] = json!(agent.name);
-    // Setup always creates either the workspace or the specialist.
-    // Another consent cannot supply its generation.
-    let mut revision = json!({"share":null,
+    // Only a specialist appointed in an existing workspace may already
+    // have consent here. Pin the exact reviewed generation for the write.
+    let mut revision = json!({"share":prior.map(|s|s.generation),
         "scopes":scope_digests(&agent.operation_scopes),
         "skills":system::read_view(&agent,inv.system.as_ref()).skills.iter()
             .filter(|p|!p.disabled).map(|pin|(&pin.skill_id,canonical_digest(&json!([pin.version,pin.sha256,pin.dependencies]))))
             .collect::<BTreeMap<_,_>>()});
+    if let Some(s) = prior.filter(|s| s.desired) {
+        revision["coordinator_share"] = json!(s.remote_id);
+    }
     let mut additions = vec![];
     let mut contracts = BTreeMap::new();
     let mut platform_ids = Vec::new();
@@ -1002,6 +1016,25 @@ pub(super) async fn author(
     plan.validate(true)?;
     super::templates::plan_ready(state, plan).await?;
     let inv = Box::pin(load(state, actor, plan.organization_id.is_some())).await?;
+    if plan.appoints()
+        && let Some(agent) = plan
+            .agents
+            .iter_mut()
+            .find(|a| a.reference == plan.coordinator && a.kind == Kind::Specialist)
+    {
+        // Changing who may assign this existing agent requires its own review.
+        agent.access = Some(
+            inv.shares
+                .iter()
+                .find(|s| {
+                    s.desired
+                        && s.organization.is_none()
+                        && Some(&s.workspace_id) == plan.workspace_id.as_ref()
+                        && Some(&s.agent_id) == agent.id.as_ref()
+                })
+                .map_or(guild_share::Assignment::Owner, |s| s.access),
+        );
+    }
     normalize(&state.db, plan, &inv.services).await?;
     resolve_inner(state, actor, plan, &inv, Resolution::Draft(previous)).await
 }
@@ -1028,7 +1061,13 @@ async fn resolve_inner(
     let target = if plan.workspace_id.is_some() {
         plans::hire_ready(state, &owner).await?;
         Box::pin(super::super::operations::provision::hire::target(
-            state, actor, plan,
+            state,
+            actor,
+            plan,
+            match source {
+                Resolution::Review(before) => Some(&before["membership"]),
+                _ => None,
+            },
         ))
         .await?
     } else {
@@ -1161,7 +1200,37 @@ async fn resolve_inner(
             }
         }
         if target.is_object() && resolved.is_object() {
-            resolved["department"] = target["departments"][index].clone();
+            if agent.reference == plan.coordinator {
+                if revision["coordinator_share"].is_string()
+                    && revision["coordinator_share"] == target["coordinator"]
+                {
+                    return Err(schema::issue("coordinator", "already_granted"));
+                }
+                resolved["appointment"] = json!({"replaces":target["coordinator_name"]});
+                if target["coordinator"].is_string() && target["coordinator_name"].is_null() {
+                    resolved["appointment"]["replaces_unnamed"] = json!(true);
+                }
+                if let Some(share) = inv.shares.iter().find(|s| {
+                    Some(&s.agent_id) == agent.id.as_ref()
+                        && Some(&s.workspace_id) == plan.workspace_id.as_ref()
+                        && s.desired
+                }) && (share.organization.is_some()
+                    || share.member_id != target["member"]
+                    || share.access != agent.access.unwrap_or_default()
+                    || share.status != guild_share::Status::Active
+                    || share.ended_generation == Some(share.generation)
+                    || share.observed_generation != Some(share.generation)
+                    || share.remote_id.is_none()
+                    || !state
+                        .guild
+                        .as_ref()
+                        .is_some_and(|cfg| cfg.runtime_id == share.runtime_id))
+                {
+                    return Err(Error::Conflict);
+                }
+            } else {
+                resolved["department"] = target["departments"][index].clone();
+            }
         }
         agents.push(resolved);
         revisions.push(revision);
@@ -1302,6 +1371,24 @@ pub(super) fn authority(a: &AssistantAgent) -> String {
     ]))
 }
 
+// A workspace event can refresh an already published share. Only the same
+// reviewed choice and registration can wait for that refresh.
+fn check_publication(share: &guild_share::Share, remote: Option<&str>) -> Result<()> {
+    let Some(remote) = remote else { return Ok(()) };
+    if share.remote_id.as_deref() != Some(remote)
+        || share.ended_generation == Some(share.generation)
+    {
+        return Err(Error::Changed);
+    }
+    match share.status {
+        guild_share::Status::Pending | guild_share::Status::Retrying => Err(Error::Unavailable),
+        guild_share::Status::Active if share.observed_generation == Some(share.generation) => {
+            Ok(())
+        }
+        _ => Err(Error::Changed),
+    }
+}
+
 // Re-resolve in the same owner inventory as review. Earlier steps may have
 // created an agent or published it. Accept only those exact receipts.
 pub(super) async fn check_step(
@@ -1378,13 +1465,10 @@ pub(super) async fn check_step(
                         .guild
                         .as_ref()
                         .is_some_and(|config| config.runtime_id == share.runtime_id)
-                    || result(run, "share", index).is_some_and(|remote| {
-                        share.remote_id.as_deref() != Some(remote)
-                            || share.status != guild_share::Status::Active
-                    })
                 {
                     return Err(Error::Changed);
                 }
+                check_publication(share, result(run, "share", index))?;
             } else if current.is_some() {
                 return Err(Error::Changed);
             }
@@ -1420,14 +1504,11 @@ pub(super) async fn check_step(
                         .guild
                         .as_ref()
                         .is_some_and(|config| config.runtime_id == share.runtime_id)
-                    || result(run, "share", index).is_some_and(|remote| {
-                        share.remote_id.as_deref() != Some(remote)
-                            || share.status != guild_share::Status::Active
-                    })
                 {
                     return Err(Error::Changed);
                 }
-            } else if inv.reason(id).is_some()
+                check_publication(share, result(run, "share", index))?;
+            } else if ((!plan.appoints() || current.is_none()) && inv.reason(id).is_some())
                 || json!(current.map(|s| s.generation)) != previous["share"]
             {
                 return Err(Error::Changed);
