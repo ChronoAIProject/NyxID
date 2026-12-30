@@ -333,6 +333,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digests-${{ matrix.component }}-${{ matrix.platform_pair }}
+          overwrite: true
           path: /tmp/digests/*
           if-no-files-found: error
           retention-days: 1
