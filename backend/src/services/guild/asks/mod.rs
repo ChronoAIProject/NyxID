@@ -11,7 +11,7 @@ use crate::{
     AppState,
     errors::{AppError, AppResult},
     models::{
-        guild_answer::Job,
+        guild_answer::{ApprovalIssue, Job},
         guild_share::{self, Share},
     },
     services::transaction_service,
@@ -21,7 +21,7 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use guild_client::{
     Client,
     contract::{
-        ask::{Answer, Ask, AskBody, AskState, PassReason},
+        ask::{Answer, Ask, AskBody, AskState, PassReason, Verdict},
         common::{Assignee, PageQuery, Party, Usage},
         ids::{AgentId, AskId, WorkspaceId},
         runtime::AgentState,
@@ -52,14 +52,42 @@ enum Reason {
     NoCredit,
     NoModel,
     CannotJudge,
+    #[serde(skip)]
+    ReviewTooLarge,
+    #[serde(skip)]
+    InvalidApproval(ApprovalIssue),
     NoCandidate,
     NeedsApproval,
+}
+
+fn attempts(row: &Job) -> usize {
+    row.turns.len().saturating_sub(row.unfunded_turns.len())
 }
 
 #[derive(Serialize, Deserialize)]
 struct Reply {
     decision: Result<Answer, Reason>,
     usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+}
+
+impl Reply {
+    fn new(decision: Result<Answer, Reason>, usage: Option<Usage>) -> Self {
+        let (decision, note) = match decision {
+            Err(Reason::ReviewTooLarge) => (
+                Err(Reason::CannotJudge),
+                Some("The review material was too large to assess in full.".into()),
+            ),
+            Err(Reason::InvalidApproval(_)) => (Err(Reason::CannotJudge), None),
+            _ => (decision, None),
+        };
+        Self {
+            decision,
+            usage,
+            note,
+        }
+    }
 }
 
 struct Access {
@@ -334,16 +362,7 @@ async fn drive(
     }
     if matches!(ask.body, AskBody::Unknown) {
         // W22. Pass on the exact revision without a model, slot or meter.
-        let stored = store::save(
-            state,
-            db,
-            row,
-            &Reply {
-                decision: Err(Reason::Other),
-                usage: None,
-            },
-        )
-        .await?;
+        let stored = store::save(state, db, row, &Reply::new(Err(Reason::Other), None)).await?;
         return publish(state, db, &stored, &access, false).await;
     }
     let Some(at) = ask.escalates_at else {
@@ -369,12 +388,7 @@ async fn drive(
             }
             Err(Reason::NoCredit)
         }
-        Some(_)
-            if row.turns.len().saturating_sub(row.unfunded_turns.len())
-                >= limits::ANSWER_ATTEMPTS =>
-        {
-            Err(Reason::Other)
-        }
+        Some(_) if attempts(row) >= limits::ANSWER_ATTEMPTS => Err(Reason::Other),
         Some((profile, workspace)) => {
             context::load(db, row, &access, &ask, &profile, &workspace, deadline).await
         }
@@ -435,6 +449,12 @@ async fn drive(
         }
         Err(reason) => Err(reason),
     };
+    if let Err(Reason::InvalidApproval(issue)) = decision
+        && attempts(&current) < limits::ANSWER_ATTEMPTS
+    {
+        current.approval_issue = Some(issue);
+        return store::requeue(db, &current, DateTime::now()).await;
+    }
     let mut decision = decision;
     if current.phase == store::ORG_ANSWER && decision.is_err() {
         current = store::check(db, &current).await?;
@@ -449,10 +469,7 @@ async fn drive(
     // outage must retry publication without starting another model call.
     let external = ask.spend_reporter.is_some();
     let stored = if current.phase == store::ORG_ANSWER {
-        let reply = Reply {
-            decision,
-            usage: None,
-        };
+        let reply = Reply::new(decision, None);
         let mut retries = 0;
         loop {
             match store::seal(state, db, &current, &reply, true).await {
@@ -466,7 +483,7 @@ async fn drive(
         }
     } else {
         let usage = worker::answer_usage(db, &current, external).await?;
-        store::save(state, db, &current, &Reply { decision, usage }).await?
+        store::save(state, db, &current, &Reply::new(decision, usage)).await?
     };
     publish(state, db, &stored, &access, external).await
 }
@@ -479,8 +496,16 @@ async fn publish(
     external: bool,
 ) -> AppResult<Option<DateTime>> {
     let mut reply = store::open(state, row).await?;
+    let invalid_approval = matches!(&reply.decision,
+        Ok(Answer::Review { verdict: Verdict::Approve, feedback })
+            if turn::approval_issue(feedback).is_some());
+    if invalid_approval {
+        reply = Reply::new(Err(Reason::CannotJudge), reply.usage);
+    }
     if row.pending_meter {
         reply.usage = worker::answer_usage(db, row, external).await?;
+    }
+    if row.pending_meter || invalid_approval {
         store::save(state, db, row, &reply).await?;
     }
     // A pass has its own key. Commit it before dispatch, so losing access or
@@ -524,10 +549,7 @@ async fn publish(
         } else {
             Reason::Stopped
         };
-        reply = Reply {
-            decision: Err(reason),
-            usage,
-        };
+        reply = Reply::new(Err(reason), usage);
         store::save(state, db, row, &reply).await?;
     }
     store::end(db, row).await?;
