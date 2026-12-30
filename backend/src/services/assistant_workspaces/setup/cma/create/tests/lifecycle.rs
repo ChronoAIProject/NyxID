@@ -632,3 +632,59 @@ async fn membership_loss_after_creation_requires_review() {
     assert_eq!(t.remote.lock().unwrap().grant_calls, 0);
     assert!(Box::pin(review(&t.state, t.p, &id, None)).await.is_err());
 }
+
+#[tokio::test]
+async fn ordinary_sweep_error_still_runs_agent_creation() {
+    let t = Box::pin(Case::new()).await;
+    let id = Box::pin(t.start()).await;
+    let now = bson::DateTime::now();
+    // MongoDB assigns an ObjectId. The ordinary phase requires a string ID.
+    t.state
+        .db
+        .collection::<Document>(COLLECTION_NAME)
+        .insert_one(doc! {
+            "phase":"head", "approved_at":now, "created_at":now,
+            "creation":{"complete":false,"paused":false,"due_at":now}
+        })
+        .await
+        .unwrap();
+    t.rows()
+        .update_one(doc! {"_id":&id}, doc! {"$set":{"creation.due_at":now}})
+        .await
+        .unwrap();
+    assert_eq!(apply::sweep(&t.state).await, Err(Error::Changed));
+    assert_eq!(t.settled(&id).await["status"], "ready");
+    assert_eq!(t.remote.lock().unwrap().grant_calls, 1);
+}
+
+#[tokio::test]
+async fn same_key_replays_one_job_and_rejects_a_changed_body() {
+    let t = Box::pin(Case::new()).await;
+    // submit checks both the identical reply and the changed-body conflict.
+    let id = Box::pin(t.start()).await;
+    let q = serde_json::from_value(json!({"workspace":WS})).unwrap();
+    let list = jobs(&t.state, t.p, q).await.unwrap();
+    assert_eq!(list["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(list["jobs"][0]["job"], id);
+    assert_eq!(t.remote.lock().unwrap().creations.len(), 1);
+}
+
+#[tokio::test]
+async fn cancel_between_mapping_and_dispatch_leaves_no_permission() {
+    let t = Box::pin(Case::new()).await;
+    let id = Box::pin(t.start()).await;
+    let h = t.receipt(&id).await;
+    t.remote.lock().unwrap().changed = true;
+    Box::pin(drive(&t.state, &h)).await.unwrap();
+    assert_eq!(t.settled(&id).await["action"], "review");
+    let cancelled = Box::pin(get(&t.state, t.p, &id, true)).await.unwrap();
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["permission"], "none");
+    assert_eq!(
+        Box::pin(review(&t.state, t.p, &id, None)).await,
+        Err(Error::Conflict)
+    );
+    let remote = t.remote.lock().unwrap();
+    assert_eq!(remote.share.as_ref().unwrap()["state"], "active");
+    assert_eq!(remote.grant_calls, 0);
+}

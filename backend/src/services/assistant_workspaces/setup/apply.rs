@@ -820,9 +820,10 @@ fn due() -> Document {
     "creation.due_at":{"$lte":bson::DateTime::now()}}
 }
 
-async fn sweep(state: &AppState) -> Result<()> {
-    sweep_phase(state, "head").await?;
-    sweep_phase(state, cma::create::PHASE).await
+pub(super) async fn sweep(state: &AppState) -> Result<()> {
+    let ordinary = sweep_phase(state, "head").await;
+    let creation = sweep_phase(state, cma::create::PHASE).await;
+    ordinary.and(creation)
 }
 async fn sweep_phase(state: &AppState, phase: &str) -> Result<()> {
     let mut filter = due();

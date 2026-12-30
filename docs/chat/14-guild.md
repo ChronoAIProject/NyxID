@@ -637,6 +637,11 @@ An uncertain result cannot authorize another send. Ready requires the current
 grant and one active, enabled owner-only registration for the same member,
 runtime and share with an affirmative start check and no obstacles.
 
+If confirmation expires or the job is cancelled after mapping and before
+permission, the active mapping remains. It grants no access. A fresh review
+of a waiting job reuses that mapping. The owner can manage it through the
+existing link controls or end it with Unlink.
+
 The job expires after 24 hours. Terminal records remain for seven days.
 Cancellation withdraws unspent consent before asking CMA to cancel. Creation
 may finish after allocation. Cancellation never deletes an agent or disconnects
