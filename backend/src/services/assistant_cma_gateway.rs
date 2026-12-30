@@ -1472,7 +1472,7 @@ fn endpoint_url_with_query(
     if segments.last() == Some(&"events") || segments.ends_with(&["events", "snapshot"]) {
         url.query_pairs_mut().append_pair("limit", "100");
     }
-    if segments == ["api", "v1", "agents"] {
+    if segments == ["api", "v1", "agents"] && !extra_query.iter().any(|(key, _)| *key == "limit") {
         url.query_pairs_mut().append_pair("limit", "8");
     }
     for (key, value) in extra_query {

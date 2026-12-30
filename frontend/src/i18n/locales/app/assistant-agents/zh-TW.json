@@ -871,6 +871,7 @@
   "This agent is no longer in the workspace. Share it again to continue.": "此代理程式已不在工作區中。請重新分享以繼續。",
   "This agent is not available to you.": "你無法使用此代理程式。",
   "This agent is shared with several workspaces. Choose a workspace and press Stop sharing.": "此代理程式已共用至多個工作區。請選擇工作區並按「停止共用」。",
+  "This agent was deleted in CMA. Unlink it to remove it from this workspace.": "此代理程式已在 CMA 中刪除。取消連結即可將其從此工作區移除。",
   "This appearance uses a different version. Adopt the face kit or reset explicitly to change it.": "此外觀使用其他版本。請明確選擇採用面部套件或重設，以變更外觀。",
   "This assistant is currently unavailable. Its saved reference is retained, but its conversation and desktop may no longer be accessible.": "此助理目前無法使用。其已儲存的參照會保留，但其對話和桌面可能已無法存取。",
   "This changes the specialist's operations on every thread. Widening follows NyxBot's permission mode.": "這會變更專屬代理程式在所有對話中的操作權限。擴大權限遵循 NyxBot 的權限模式。",

@@ -24,6 +24,7 @@ let writes: unknown[];
 let unavailable: boolean;
 let connection: string | null;
 let failure: string | undefined;
+let next: string | null;
 
 function show(enabled = true, stopped = false) {
   useAuthStore.setState({ user: { id: "owner", capabilities: { enabled_features: [
@@ -42,6 +43,7 @@ beforeEach(() => {
   unavailable = false;
   connection = null;
   failure = undefined;
+  next = null;
   globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
     const base = "/assistant/nyxagent/workspaces/cma-agents";
     if (init.method === "POST") {
@@ -58,7 +60,7 @@ beforeEach(() => {
     }
     expect(endpoint).toBe(base + "?workspace=" + workspace);
     if (unavailable) return Response.json({ error: "cma_not_available" }, { status: 503 });
-    return Response.json({ items, now, next_cursor: null, connection });
+    return Response.json({ items, now, next_cursor: next, connection });
   };
 });
 
@@ -211,6 +213,29 @@ it("does not offer actions for a replaced, closed or stopping agent", async () =
   expect(screen.getByText(/Choose another agent/)).toBeVisible();
   expect(screen.getByText("Being stopped")).toBeVisible();
   expect(screen.queryByRole("button", { name: /Link agent|Renew|Unlink|Stop taking work/ })).toBeNull();
+});
+
+it("offers only withdrawal for a linked agent that was deleted in CMA", async () => {
+  items = [
+    { ...linked, deleted: true },
+    { ...linked, agent: "ungranted", deleted: true, grant: null, registration: null },
+  ];
+  const u = show();
+  await u.click(screen.getByText("CMA agent"));
+  expect(await screen.findAllByText(/This agent was deleted in CMA/)).toHaveLength(2);
+  expect(screen.queryByText(/You can renew/)).toBeNull();
+  expect(screen.queryByRole("button", { name: /Link agent|Renew/ })).toBeNull();
+  expect(screen.getByRole("button", { name: "Stop taking work" })).toBeVisible();
+  expect(screen.getAllByRole("button", { name: "Unlink" })).toHaveLength(2);
+});
+
+it("does not call an empty page the end while more agents remain", async () => {
+  items = [];
+  next = "more";
+  const u = show();
+  await u.click(screen.getByText("CMA agent"));
+  expect(await screen.findByRole("button", { name: "Load more" })).toBeVisible();
+  expect(screen.queryByText("No CMA agents found.")).toBeNull();
 });
 
 it("keeps stop and unlink available when the workspace is stopped", async () => {

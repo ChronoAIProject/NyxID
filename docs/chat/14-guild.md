@@ -534,7 +534,11 @@ registration of existing active grants after the workspace connects. Stop and
 unlink remain available independently of the connection.
 
 Read the owner's current agents and shares, including cancelled and closed
-mappings. A prior agent in a mapping's `agent_lineage` is replaced. Display that
+mappings. Leave out agents deleted in CMA, except while their share still stands,
+so that the owner can unlink them. They can no longer be linked or renewed. CMA
+has no filter for them, so read on until the page holds eight agents, for at most
+ten reads. Then return the short or empty page with its cursor. A prior agent in
+a mapping's `agent_lineage` is replaced. Display that
  fact without disclosing its successor. A stale write for it returns 409
  `cma_replaced`. Read the newest launch grant per matching share. A partial share
 inventory cannot establish absence. Check registration separately using the

@@ -871,6 +871,7 @@
   "This agent is no longer in the workspace. Share it again to continue.": "This agent is no longer in the workspace. Share it again to continue.",
   "This agent is not available to you.": "This agent is not available to you.",
   "This agent is shared with several workspaces. Choose a workspace and press Stop sharing.": "This agent is shared with several workspaces. Choose a workspace and press Stop sharing.",
+  "This agent was deleted in CMA. Unlink it to remove it from this workspace.": "This agent was deleted in CMA. Unlink it to remove it from this workspace.",
   "This appearance uses a different version. Adopt the face kit or reset explicitly to change it.": "This appearance uses a different version. Adopt the face kit or reset explicitly to change it.",
   "This assistant is currently unavailable. Its saved reference is retained, but its conversation and desktop may no longer be accessible.": "This assistant is currently unavailable. Its saved reference is retained, but its conversation and desktop may no longer be accessible.",
   "This changes the specialist's operations on every thread. Widening follows NyxBot's permission mode.": "This changes the specialist's operations on every thread. Widening follows NyxBot's permission mode.",

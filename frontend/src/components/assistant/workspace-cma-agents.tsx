@@ -18,7 +18,7 @@ const path = "/assistant/nyxagent/workspaces/cma-agents";
 const row = result.extend({
   agent: z.string().max(256), name: z.string().max(256), review: z.string().length(64),
   preset: z.enum(["guarded", "autonomous"]).nullable(),
-  renewable: z.boolean(), replaced: z.boolean().optional(),
+  renewable: z.boolean(), replaced: z.boolean().optional(), deleted: z.boolean().optional(),
   registration: z.object({
     name: z.string().max(256), state: z.string(), enabled: z.boolean(),
     may_start: z.object({ allowed: z.boolean(), obstacles: z.array(z.string()) }).nullable(),
@@ -40,6 +40,7 @@ function status(agent: Agent) {
   const { grant, share, registration, replaced } = agent;
   if (!knownLink(agent)) return t("Unavailable");
   if (grant?.end?.phase === "stopping") return t("Being stopped");
+  if (agent.deleted) return t("This agent was deleted in CMA. Unlink it to remove it from this workspace.");
   const reason = ending(agent);
   if (reason) return reason;
   if (replaced) return t("Replaced by another agent in this workspace.");
@@ -173,7 +174,7 @@ function Inventory({ board, stopped }: Props) {
       const active = known && grant?.state === "active";
       const controls: Action[] = [];
       if (!agent.replaced) {
-        if (known && !stopped && !blocked && share?.state !== "closed" &&
+        if (known && !agent.deleted && !stopped && !blocked && share?.state !== "closed" &&
           (!grant || (grant.end?.phase === "done" && agent.renewable))) controls.push(linked && grant ? "renew" : "link");
         if (grant?.state === "active") controls.push("stop");
         if (linked) controls.push("unlink");
@@ -185,7 +186,7 @@ function Inventory({ board, stopped }: Props) {
         </p>}
         <p className="type-body">{status(agent)}</p>
         {linked && grant && <div className="type-secondary text-text-secondary">
-          {active && !agent.renewable &&
+          {active && !agent.renewable && !agent.deleted &&
             <p>{renewalNotice(grant)}</p>}
           {grant.daily_limit !== null && <p>{t("{{used}} of {{limit}} starts used today", { used: grant.used_today, limit: grant.daily_limit })}</p>}
         </div>}
@@ -195,7 +196,7 @@ function Inventory({ board, stopped }: Props) {
         </div>
       </section>;
     }))}
-    {!query.data?.pages.some(p => p.items.length) && <p>{t("No CMA agents found.")}</p>}
+    {!query.hasNextPage && !query.data?.pages.some(p => p.items.length) && <p>{t("No CMA agents found.")}</p>}
     <div className="flex flex-wrap gap-2">
       {query.hasNextPage && <Button variant="secondary" disabled={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>{t("Load more")}</Button>}
       <Button variant="secondary" onClick={refresh}>{t("Refresh")}</Button>
