@@ -8,7 +8,7 @@ import { mfaLoginSchema, type MfaVerifyFormData } from "@/schemas/auth";
 import { useMfaVerify } from "@/hooks/use-auth";
 import { useAuthStore } from "@/stores/auth-store";
 import { apiClient, ApiError } from "@/lib/api-client";
-import { resolveTrustedAuthReturnTo } from "@/lib/return-url";
+import { authDestination, resumeAuthReturnTo } from "@/lib/return-url";
 import {
   useAppForm,
   Form,
@@ -50,6 +50,16 @@ export function MfaVerifyForm({ returnTo, cookieChallenge = false }: MfaVerifyFo
     codeInputRef.current?.focus();
   }, []);
 
+  function restartLogin(expired: boolean) {
+    const params = new URLSearchParams();
+    if (expired) params.set("mfa", "expired");
+    const target = authDestination(returnTo);
+    if (target) params.set("return_to", target.href);
+    const login = `/login${params.size ? `?${params}` : ""}`;
+    if (target?.review) window.location.replace(login);
+    else window.location.assign(login);
+  }
+
   async function onSubmit(data: MfaVerifyFormData) {
     if (!cookieChallenge && !mfaToken) return;
     try {
@@ -57,21 +67,14 @@ export function MfaVerifyForm({ returnTo, cookieChallenge = false }: MfaVerifyFo
         code: data.code,
         ...(!cookieChallenge && mfaToken ? { mfa_token: mfaToken } : {}),
       });
-      const trustedReturnTo = resolveTrustedAuthReturnTo(returnTo);
-      if (trustedReturnTo) {
-        window.location.assign(trustedReturnTo);
-        return;
-      }
+      if (resumeAuthReturnTo(returnTo)) return;
       void navigate({ to: "/assistant" as string });
     } catch (error) {
       if (error instanceof ApiError) {
         const details = error.errorResponse.details;
         if (details && typeof details === "object" && "reason" in details && details.reason === "mfa_challenge_expired") {
           clearMfaState();
-          const params = new URLSearchParams({ mfa: "expired" });
-          const trustedReturnTo = resolveTrustedAuthReturnTo(returnTo);
-          if (trustedReturnTo) params.set("return_to", trustedReturnTo);
-          window.location.assign(`/login?${params}`);
+          restartLogin(true);
           return;
         }
         form.setError("root", { message: error.message });
@@ -93,12 +96,7 @@ export function MfaVerifyForm({ returnTo, cookieChallenge = false }: MfaVerifyFo
       }
     }
     clearMfaState();
-    if (cookieChallenge) {
-      const params = new URLSearchParams();
-      const trustedReturnTo = resolveTrustedAuthReturnTo(returnTo);
-      if (trustedReturnTo) params.set("return_to", trustedReturnTo);
-      window.location.assign(`/login${params.size ? `?${params}` : ""}`);
-    }
+    if (cookieChallenge) restartLogin(false);
   }
 
   return (

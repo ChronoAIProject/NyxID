@@ -13,7 +13,7 @@ import {
 import { useLogin, useRegister } from "@/hooks/use-auth";
 import { api, ApiError } from "@/lib/api-client";
 import { openExternal } from "@/lib/navigation";
-import { resolveTrustedAuthReturnTo } from "@/lib/return-url";
+import { authDestination, resumeAuthReturnTo } from "@/lib/return-url";
 import {
   useAppForm,
   Form,
@@ -147,6 +147,13 @@ export function AuthFlow({
   const { data: publicConfig } = usePublicConfig({ refetchInterval: 30_000 });
   const inviteRequired = publicConfig?.invite_code_required ?? true;
   const emailAuthEnabled = publicConfig?.email_auth_enabled ?? false;
+  const review = authDestination(returnTo)?.review;
+
+  function startProvider(url: string) {
+    beginSkillSetupSso(returnTo);
+    if (review) window.location.replace(url);
+    else openExternal(url);
+  }
 
   const [panel, setPanel] = useState<AuthPanel>(
     initialPanel === 2 && !emailAuthEnabled ? 1 : initialPanel,
@@ -253,12 +260,7 @@ export function AuthFlow({
   async function onLoginSubmit(data: LoginFormData) {
     try {
       const result = await loginMutation.mutateAsync(data);
-      if (!result.mfaRequired) {
-        const trustedReturnTo = resolveTrustedAuthReturnTo(returnTo);
-        if (trustedReturnTo) {
-          window.location.assign(trustedReturnTo);
-          return;
-        }
+      if (!result.mfaRequired && !resumeAuthReturnTo(returnTo)) {
         void navigate({ to: "/assistant" as string });
       }
     } catch (error) {
@@ -322,8 +324,7 @@ export function AuthFlow({
           `/auth/social/${encodeURIComponent(providerId)}`,
           { invite_code: code, return_to: returnTo },
         );
-        beginSkillSetupSso(returnTo);
-        openExternal(authorization_url);
+        startProvider(authorization_url);
         return;
       } catch (error) {
         if (!(error instanceof ApiError) || (error.status !== 404 && error.status !== 405)) {
@@ -339,8 +340,7 @@ export function AuthFlow({
     if (code) params.set("invite_code", code);
     const qs = params.toString();
     const url = `${window.location.origin}/api/v1/auth/social/${encodeURIComponent(providerId)}${qs ? `?${qs}` : ""}`;
-    beginSkillSetupSso(returnTo);
-    void openExternal(url);
+    startProvider(url);
   }
 
   return (
@@ -381,7 +381,11 @@ export function AuthFlow({
 
           {publicConfig?.browser_sso_enabled && (
             <AssistantButton asChild variant="quiet" className="mb-3 w-full">
-              <a href={`/api/v1/auth/browser-sso/start${returnTo ? `?return_to=${encodeURIComponent(returnTo)}` : ""}`}>
+              <a href={`/api/v1/auth/browser-sso/start${returnTo ? `?return_to=${encodeURIComponent(returnTo)}` : ""}`}
+                onClick={review ? event => {
+                  event.preventDefault();
+                  window.location.replace(event.currentTarget.href);
+                } : undefined}>
                 {translateUi("Continue with NyxID production")}
               </a>
             </AssistantButton>
@@ -397,8 +401,7 @@ export function AuthFlow({
               const params = new URLSearchParams();
               if (returnTo) params.set("return_to", returnTo);
               const qs = params.toString();
-              beginSkillSetupSso(returnTo);
-              void openExternal(`${window.location.origin}/api/v1/auth/social/${provider}${qs ? `?${qs}` : ""}`);
+              startProvider(`${window.location.origin}/api/v1/auth/social/${provider}${qs ? `?${qs}` : ""}`);
             }}
           >
             <Form {...loginForm}>
