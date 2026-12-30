@@ -3041,7 +3041,8 @@ creates a question.
 The receiving agent's owner settings and rules govern what it can do.
 
 The native tools use a live private owner turn, a verified private owner
-channel, the exact active workspace execution or a W19 return under
+channel, a [scheduled report](../NYXBOT_SCHEDULES.md#scheduled-workspace-reports),
+the exact active workspace execution or a W19 return under
 the live capability. Exclude guests, shared access, groups, voice,
 controlled invocations and unrelated automation or report turns. Check personal feature access, active account, agent, key,
 thread and any required share at discovery and dispatch. For agent access,
@@ -3139,6 +3140,23 @@ item key, title, ask revision, choices and direct link for
 [review in chat](#answers-from-a-private-chat). Then report assignments, decisions, other questions,
 spending holds and recent outcomes from the visible data. No read grants
 a share, a write or access to an unentered workspace.
+
+A schedule can read the person's workspaces, open and finished work,
+individual items, agents and departments. NyxBot reads the person's
+memberships. A personal specialist reads only the workspaces where its
+appointment as coordinator still holds. Losing that appointment ends
+scheduled access even if the specialist still has an agent grant.
+
+For every read, check the private thread, the running turn and the saved
+schedule again before returning the result. The run must match the
+schedule's owner, target agent and revision. Earlier workspace updates
+in the thread do not block a report. Reject the read if the current
+turn contains workspace input. Chat delivery requires the owner's
+private chat through an active personal bot. Withhold the result if
+the bot or chat route changes during a read. Webhooks, guests,
+groups, shared agents and organization agents cannot use this access.
+Scheduled reports cannot start or change work, send workspace
+messages or draft answers.
 
 Every nonempty private member workspace list points to
 `nyxid__guild_list_agents` with `workspace` and `view=departments`, including

@@ -48,6 +48,21 @@ pub(super) fn private(thread: &AssistantConversation, worker: bool) -> bool {
             .is_none_or(|c| c.thread.is_none() && c.org_execution.is_none())
 }
 
+fn channel_fields() -> Document {
+    doc! {"binding_id":1,"channel_bot_id":1,"agent_id":1,"follow_binding_generation":1,
+    "route_id":1,"owner_sender_ids":1,"transport":1,"route_api_key_id":1}
+}
+
+fn chat_fields() -> Document {
+    doc! {"platform_chat_id":1,"platform_thread_id":1,"telegram_topic":1,
+    "agent_id":1,"execution_policy_revision":1,"conversation_id":1}
+}
+
+fn route_hash(channel: Document, chat: Document) -> AppResult<String> {
+    let bytes = serde_json::to_string(&(channel, chat)).map_err(|_| invalid())?;
+    Ok(digest(&bytes))
+}
+
 /// Capture the private transport binding independently of a mutable home
 /// chat preference. Topic, bot, partition or ownership changes close it.
 pub(super) async fn destination(
@@ -60,17 +75,47 @@ pub(super) async fn destination(
     }
     let channel=db.collection::<Document>(nyxbot_channel::COLLECTION_NAME)
         .find_one(doc!{"_id":&origin.nyxbot_channel_id,"user_id":owner,"platform":&origin.platform,"status":"active","bot_owner_id":null})
-        .projection(doc!{"binding_id":1,"channel_bot_id":1,"agent_id":1,"follow_binding_generation":1,"route_id":1,"owner_sender_ids":1,"transport":1,"route_api_key_id":1})
+        .projection(channel_fields())
         .await?.ok_or_else(invalid)?;
     let binding=db.collection::<Document>(nyxbot_channel::THREADS_COLLECTION_NAME)
         .find_one(doc!{"channel_id":&origin.nyxbot_channel_id,"user_id":owner,"partition":&origin.partition,"owner_chat":true,"kind":"private"})
-        .projection(doc!{"platform_chat_id":1,"platform_thread_id":1,"telegram_topic":1,"agent_id":1,"execution_policy_revision":1,"conversation_id":1})
+        .projection(chat_fields())
         .await?.ok_or_else(invalid)?;
-    let bytes = serde_json::to_string(&(channel, binding)).map_err(|_| invalid())?;
     Ok(Destination {
         origin: origin.clone(),
-        binding_hash: digest(&bytes),
+        binding_hash: route_hash(channel, binding)?,
     })
+}
+
+pub(super) async fn scheduled_destination(
+    db: &Database,
+    owner: &str,
+    chat_id: &str,
+) -> AppResult<String> {
+    let mut fields = chat_fields();
+    fields.extend(doc! {"channel_id":1,"partition":1});
+    let chat = db
+        .collection::<Document>(nyxbot_channel::THREADS_COLLECTION_NAME)
+        .find_one(doc! {
+            "_id":chat_id, "user_id":owner, "owner_chat":true, "kind":"private",
+            "record_scope":{"$ne":"platform_thread"}
+        })
+        .projection(fields)
+        .await?
+        .ok_or_else(invalid)?;
+    let channel_id = chat.get_str("channel_id").map_err(|_| invalid())?;
+    let mut fields = channel_fields();
+    fields.insert("platform", 1);
+    let channel = db
+        .collection::<Document>(nyxbot_channel::COLLECTION_NAME)
+        .find_one(doc! {
+            "_id":channel_id, "user_id":owner, "status":"active",
+            "bot_owner_id":null, "org_specialist":null
+        })
+        .projection(fields)
+        .await?
+        .ok_or_else(invalid)?;
+    route_hash(channel, chat)
 }
 
 pub(super) fn share_filter(row: &Link) -> Document {
