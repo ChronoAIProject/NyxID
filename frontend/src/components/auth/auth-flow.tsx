@@ -13,6 +13,7 @@ import {
 import { useLogin, useRegister } from "@/hooks/use-auth";
 import { api, ApiError } from "@/lib/api-client";
 import { openExternal } from "@/lib/navigation";
+import { returnOfferId } from "@/lib/credit-offer-url";
 import { resolveTrustedAuthReturnTo } from "@/lib/return-url";
 import {
   useAppForm,
@@ -141,6 +142,7 @@ export function AuthFlow({
   fromMobile = false,
 }: AuthFlowProps) {
   useUiTranslation();
+  const offerId = returnOfferId(returnTo);
   const normalizedInitialInviteCode =
     initialInviteCode?.trim().toUpperCase() ?? "";
   const signinLook = useLoginAppearance() === "signin";
@@ -281,12 +283,14 @@ export function AuthFlow({
         password: data.password,
         invite_code: data.inviteCode,
         ...(fromMobile ? { from_mobile: true } : {}),
+        ...(offerId && { offer_id: offerId }),
       });
       setCheckInbox(result.email_verification_enabled === true);
       if (!result.email_verification_enabled) {
         toast.info(translateUi(result.message || "Registration processed. Sign in to continue."));
       }
-      slideToPanel(0);
+      if (offerId && result.email_verification_enabled) setPanel(0);
+      else slideToPanel(0);
     } catch (error) {
       if (error instanceof ApiError) {
         registerForm.setError("root", { message: error.message });
@@ -367,7 +371,7 @@ export function AuthFlow({
                 {translateUi("If a new account was created, check your inbox for a verification link.")}
               </p>
               <ResendVerification key={registerForm.getValues("email")}
-                email={registerForm.getValues("email")} fromMobile={fromMobile} />
+                email={registerForm.getValues("email")} fromMobile={fromMobile} offerId={offerId} />
             </div>
           )}
 

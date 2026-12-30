@@ -177,6 +177,21 @@ beforeEach(() => {
 });
 
 describe("AdminFeatureFlagsPage", () => {
+  it("only offers a global switch for credit offers", () => {
+    const key = "billing:claims-refills";
+    mockUseFlags.mockReturnValue({
+      data: { flags: [{ ...flagFixture(), key }] },
+      isLoading: false,
+      error: null,
+    });
+    render(<AdminFeatureFlagsPage />);
+    const row = within(screen.getByTestId(`flag-${key}`));
+    fireEvent.click(row.getByRole("button", { expanded: false }));
+    expect(row.getByLabelText("All users (rollout / killswitch)")).toBeVisible();
+    expect(row.queryByText("By organization")).toBeNull();
+    expect(row.queryByText("By user")).toBeNull();
+  });
+
   it("renders registry flags returned by the API", () => {
     mockUseFlags.mockReturnValue({
       data: { flags: [flagFixture({ global_override: true })] },

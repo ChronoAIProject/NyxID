@@ -91,6 +91,7 @@ import {
   TestingPage,
   SkillTemplateWelcomePage,
   ActivityPage,
+  BillingOfferPage,
   NyxbotOnboardingPage,
   AiSetupPage,
   LoginPage,
@@ -241,6 +242,12 @@ const loginRoute = createRoute({
       : {}),
   }),
   component: LoginPage,
+});
+
+const creditOfferRoute = createRoute({
+  path: "/credits/offers/$id",
+  getParentRoute: () => rootRoute,
+  component: () => <BillingOfferPage id={creditOfferRoute.useParams().id} />,
 });
 
 const activityRoute = createRoute({
@@ -1551,6 +1558,7 @@ const routeTree = rootRoute.addChildren([
   website7Route,
   website8Route,
   activityRoute,
+  creditOfferRoute,
   nyxbotOnboardingRoute,
   authLayout.addChildren([loginRoute, registerRoute, verifyEmailRoute]),
   oauthConsentRoute,
