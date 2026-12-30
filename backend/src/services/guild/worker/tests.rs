@@ -721,6 +721,16 @@ impl Remote {
             body["revision"] = json!(original);
             self.ask_writes.lock().unwrap().push(body.clone());
             let status = self.ask_status.swap(0, SeqCst);
+            if status == 400 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(
+                        json!({"type":"about:blank","title":"Invalid request","status":400,
+                        "code":"invalid_request","detail":"Unknown field","request_id":"test"}),
+                    ),
+                )
+                    .into_response();
+            }
             if status == 409 {
                 return self.stopped_response();
             }
