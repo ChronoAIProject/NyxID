@@ -633,10 +633,13 @@ The existing leased job uses a distinct `cma_create` pointer. It seals the
 person, workspace and membership, connection decision, deployment and runtime,
 name, exact prompt, rules, duration, owner access, payer, place, creation bytes,
 nonce and confirmation time. A permanent owner and form key receipt prevents a
-second job. At most three jobs per person may be in progress across all
-workspaces, including sign-in and review waits. Confirmation checks the key
-first, then counts unfinished, unstopped jobs under the existing owner write
-fence in the insertion transaction. A full account creates no bot, chat or job.
+second job. Creation requires a trimmed name without controls, at most 64
+characters and 80 UTF-8 bytes. A later CMA rename can use all 64 characters
+even when the title exceeds 80 bytes. At most three jobs per person may be in
+progress across all workspaces, including sign-in and review waits.
+Confirmation checks the key first, then counts unfinished, unstopped jobs
+under the existing owner write fence in the insertion transaction. A full
+account creates no bot, chat or job.
 Each sweep selects up to four oldest due jobs per phase. Empty scans skip
 readiness checks and claims.
 
@@ -647,10 +650,20 @@ uncertain send, settle the original key even if the workspace name, owner
 or role changed. A timeout, throttle or upstream server error retries with
 backoff. On the first dispatch into an existing workspace, CMA's exact
 `agent_limit_reached` problem with status 429 and no IDs ends setup with
-`cma_parent_unavailable`. On replay this answer is inconclusive.
-Only the resulting ID can receive permission. A matching name or an early ID
-cannot identify success. No model, app, key or ordinary setup proposal can
-authorize the worker to grant access.
+`cma_parent_unavailable`. If any earlier send is uncertain, this answer is
+inconclusive. Only a successful receipt identifies the agent for permission. A failed or
+cancelled operation can name an agent that already exists. Keep that ID for
+display, set `check_first` and end setup without linking or granting access.
+A matching name or an early ID cannot identify success. No model, app, key
+or ordinary setup proposal can authorize the worker to grant access.
+
+When an operation waits for `cma-credentials`, poll that operation through
+sign-in. A 422 `connection_required` for just that service or a 409
+`sandbox_credential_setup_required` before admission also waits for sign-in.
+Without an operation, retry the same bytes and key with backoff. Clear the
+credential retry flag at dispatch so a lost response still requires normal
+recovery. Use the login URL only from the confirmed deployment. Both waits
+preserve the original deadlines and cancellation.
 
 The job stores the confirming session ID. Before each call, check the live
 session, including revocation and MFA. Recheck the exact agent and active
@@ -678,11 +691,14 @@ obstacles such as offline are compatible with registration. A missing,
 partial, ambiguous or blocked result needs another read. Record the spend time.
 For a spent decision, a complete read showing no permission on the exact
 active mapping is conclusive only at least two minutes after that time.
-Without the timestamp keep waiting. A deleted status proves deletion. A 404
-alone does not. For the same share and workspace, any newer version ends
-the job. A cancelled or closed share for the same agent proves the permission
-ended. An active or reassigned link leaves access unknown. Older versions
-and an ended share at the saved version require another read.
+Without the timestamp keep waiting. After a successful receipt, an exact
+owner read of `deleting` or `deleted` ends setup with `cma_agent_deleted`,
+including when opening or accepting a permission review. Keep the agent ID.
+A 404 alone cannot establish deletion. For the same share and workspace,
+any newer version ends the job. A cancelled or closed share for the same
+agent proves the permission ended. An active or reassigned link leaves access
+unknown. Older versions and an ended share at the saved version require
+another read.
 On session loss after spend or grant, ask only to continue checking
 the job with the new session. Keep the approval time and permission intact.
 

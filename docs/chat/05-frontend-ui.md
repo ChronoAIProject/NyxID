@@ -1190,11 +1190,14 @@ and refresh the board on success or a stale revision.
 ### Personal CMA links
 
 The [new agent form](14-guild.md#personal-cma-agents) asks for a name, system
-prompt, explicit rules and 1, 7, 14 or 30 days. Offer a new Sandbox first when
-available. Before confirmation show CMA usage, for example “You use 5 of 8
-CMA Sandboxes. Paused ones count too.” If the count is unavailable, including
-a null count, explain that the limit could not be checked and keep **New
-Sandbox** selectable. Block on a known full quota or an occupied place.
+prompt, explicit rules and 1, 7, 14 or 30 days. Trim the name and check for
+controls and both creation limits before confirmation. Allow up to 64
+characters and 80 UTF-8 bytes, about 26 Chinese characters. Offer a new
+Sandbox first when available. Before confirmation show CMA usage, for example
+“You use 5 of 8 CMA Sandboxes. Paused ones count too.” If the count is
+unavailable, including a null count, explain that the limit could not be
+checked and keep **New Sandbox** selectable. Block on a known full quota or
+an occupied place.
 Distinguish a confirmed Sandbox from an earlier creation still holding the
 place. Show that warning on a failed or cancelled job too. Link to the
 catalog management address.
@@ -1210,10 +1213,16 @@ rules and chat visibility below. Permission lasts from grant. Unlinking
 leaves the agent in CMA. Keep one request key for the same submission across
 retries and reloads. Release the matching key when progress or history reports
 that job ready. Offer **Create again** with the draft only after a definite
-failure or cancellation with no possible agent. Resume running and waiting
+failure or cancellation with no possible agent. Release only the key from
+that job’s receipt. If the confirmation reply was lost, verify the job ID
+with the saved key on the next matching submission. Start another job only
+after the person saw **Ready** or chose **Create again** for that exact job.
+Reading history alone preserves an unconfirmed key. Resume running and waiting
 jobs. Automatically open a finished job marked `check_first` only when it is
 the newest request. Older results remain in **Recent requests**. When an
 agent may already exist, warn the person and show **Use one I already have**.
+Show the agent ID on failed jobs. Refresh progress if the review reports
+that the agent was deleted.
 At the 24-hour deadline name the known agent and show the
 granted expiry or unverified access. A key conflict opens **Recent requests**.
 At the creation limit show jobs in progress across this person's workspaces.
@@ -1222,8 +1231,8 @@ preserving the original draft. Refresh the list after cancellation.
 Keep progress in the workspace with elapsed time, observed phase and cancel.
 Use “Creation may still finish in CMA” when cancellation is uncertain.
 For sign-in open the supplied login link on a click and keep polling the same
-job automatically. After a failed credential refusal keep the form filled and
-say “Sign in to CMA once, then create the agent again.” Show a fresh review
+job automatically, including when CMA requires credentials before admission.
+Keep the elapsed time and **Cancel** visible. Show a fresh review
 with the current workspace, owner, role and place when requested. A long
 sign-in can use up the 30 minutes for permission. After dispatch of permission,
 offer **Continue** for a new session without requesting a duration.
