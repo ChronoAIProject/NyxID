@@ -812,9 +812,10 @@ and once by department. Match rows by ID in both the graph and the tree,
 including folded departments. Show the count and time as in
 [Activity](05-frontend-ui.md#activity). Use the reported department at
 closure, even if the agent moved. A missing row means zero only after a
-complete read. When both reports are empty, say so once for the whole
-team. If a report has more pages, point to Activity for the rest. An
-unavailable report leaves the rest of the map usable.
+complete read. When both complete reports show zero completed tasks,
+say so once for the whole team, even if other tasks failed, were canceled
+or were rejected. If a report has more pages, point to Activity for the
+rest. An unavailable report leaves the rest of the map usable.
 
 Use the signed-in person's paged agent and member directories to label
 the Map, work list, department and assignment choices and Activity. Show

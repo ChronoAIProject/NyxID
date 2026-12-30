@@ -18,7 +18,7 @@ export type Context = {
   problem: (error: unknown) => string;
 };
 
-type Load = Pick<WorkspacePages, "error" | "isError" | "isPending"> & { refetch: () => Promise<unknown> };
+type Load = Pick<WorkspacePages, "error" | "isError" | "isPending"> & { refetch: () => void };
 
 export function Feedback({ query, problem }: { query: Load; problem: Context["problem"] }) {
   if (query.isPending) return <p role="status">{t("Loading…")}</p>;

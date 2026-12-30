@@ -10,6 +10,7 @@ import { useWorkStats } from "./use-work-stats";
 
 const select = "assistant-ui rounded-full border-none bg-quiet type-secondary-emphasis";
 const columns = "@3xl:grid-cols-[1.8fr_1fr_1.2fr_1.2fr_repeat(3,0.85fr)] gap-x-3 py-3 text-right";
+const isoDate = /^\d{4}-\d{2}-\d{2}$/;
 
 function metric(label: string, value: ReactNode) {
   return <div>
@@ -18,12 +19,12 @@ function metric(label: string, value: ReactNode) {
   </div>;
 }
 
-function TaskRow({ row, owner }: { row: WorkStats; owner?: string }) {
+function TaskRow({ row, displayName, owner }: { row: WorkStats; displayName: string; owner?: string }) {
   const { timed, label, time, median } = taskTimes(row);
   return <dl className={`grid grid-cols-3 gap-y-2 tabular-nums ${columns}`}>
     <div className="col-span-3 text-left [overflow-wrap:anywhere] @3xl:col-span-1">
       <dt className="sr-only">{t("Name")}</dt>
-      <dd className="type-secondary-emphasis"><bdi>{row.id === "unattributed" ? t("Unattributed") : row.name}</bdi>
+      <dd className="type-secondary-emphasis"><bdi>{displayName}</bdi>
         {owner && <bdi className="block type-secondary text-muted-foreground">{owner}</bdi>}
       </dd>
     </div>
@@ -42,13 +43,18 @@ function TaskRow({ row, owner }: { row: WorkStats; owner?: string }) {
   </dl>;
 }
 
-export function FinishedTasks({ board, owners, problem }: Pick<Context, "board" | "problem"> & { owners: Map<string, string> }) {
+export function FinishedTasks({ board, owners, problem, fallbackName }: Pick<Context, "board" | "problem"> & {
+  owners: Map<string, string>;
+  fallbackName: (by: StatsGroup, id: string) => string;
+}) {
   const [by, group] = useState<StatsGroup>("agent");
   const [period, choose] = useState("7");
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const custom = period === "custom";
-  const ready = !custom || (!!from && !!to && from <= to);
+  const validFrom = isoDate.test(from);
+  const validTo = isoDate.test(to);
+  const ready = !custom || (validFrom && validTo && from <= to);
   const dates = custom ? { from, to } : period === "all" ? { all: "true" } :
     period === "30" ? dateRange(period, new Date()) : {};
   const query = useWorkStats(board, { by, ...dates }, ready);
@@ -72,9 +78,10 @@ export function FinishedTasks({ board, owners, problem }: Pick<Context, "board" 
       </div>
     </div>
     {custom && <div className="flex flex-wrap gap-3">
-      <Label>{t("From")}<Input type="date" value={from} max={to} onChange={e => setFrom(e.target.value)} /></Label>
-      <Label>{t("To")}<Input type="date" value={to} min={from} onChange={e => setTo(e.target.value)} /></Label>
-      {from && to && !ready && <p role="alert">{t("Choose an end date on or after the start date.")}</p>}
+      <Label>{t("From")}<Input type="date" value={from} max={validTo ? to : "9999-12-31"} onChange={e => setFrom(e.target.value)} /></Label>
+      <Label>{t("To")}<Input type="date" value={to} min={validFrom ? from : undefined} max="9999-12-31" onChange={e => setTo(e.target.value)} /></Label>
+      {from && to && !ready && <p role="alert">{validFrom && validTo
+        ? t("Choose an end date on or after the start date.") : t("Use a four-digit year for both dates.")}</p>}
     </div>}
     <p className="text-muted-foreground">{t("Only tasks without parts count. Time runs from the first agent’s start to the end, including waiting.")}</p>
     {ready && <Feedback query={query} problem={problem} />}
@@ -88,7 +95,8 @@ export function FinishedTasks({ board, owners, problem }: Pick<Context, "board" 
         {averages ? <><span>{t("Average time")}</span><span>{t("Median")}</span></> : <span className="col-span-2 text-center">{t("Time")}</span>}
         <span>{t("Failed")}</span><span>{t("Canceled")}</span><span>{t("Rejected")}</span>
       </div>
-      {rows.map(row => <TaskRow key={row.id} row={row} owner={by === "agent" ? owners.get(row.id) : undefined} />)}
+      {rows.map(row => <TaskRow key={row.id} row={row} owner={by === "agent" ? owners.get(row.id) : undefined}
+        displayName={row.id === "unattributed" ? t("Unattributed") : row.name.trim() || fallbackName(by, row.id)} />)}
     </div>}
     <More query={query} label={t("Load more")} />
   </section>;

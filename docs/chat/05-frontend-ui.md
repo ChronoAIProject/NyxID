@@ -1480,9 +1480,12 @@ imply an individual balance or a reset date.
 
 **Finished tasks** groups completed tasks by agent or department. The
 period defaults to the last seven UTC days. The last 30 days, inclusive
-custom dates and all time affect only this report. Keep the group and
-dates on each page. Show failed, canceled and rejected counts separately.
-Label work with no known agent or department **Unattributed**.
+custom dates and all time affect only this report. Request custom dates
+only when both years have four digits and the start is on or before the
+end. Keep the group and dates on each page. Show failed, canceled and
+rejected counts separately. If the report omits a name, look it up
+in the directory. Fall back to **Agent** or **Department**. Reserve
+**Unattributed** for the row without an agent or department ID.
 
 Show the completed count beside the average and median. If only some
 tasks have times, show how many. For one timed task, show **Time taken**
@@ -1568,9 +1571,9 @@ board stream. Item links open the usual details. **Review** opens the
 same request as on the [Board](#board).
 
 If a required read is refused, the Map stays hidden until every refused
-read for the current view succeeds. Team retries access refusals for both
-weekly reports with the other reads. If a report is unavailable, Team
-stays usable.
+read for the current view succeeds. Team retries failed weekly reports
+with the other failed reads. If a server lacks the reports, Team stays
+usable and explains that the reports are unavailable.
 A refusal for one goal’s tree or item details applies only to that goal.
 When another goal loads or is temporarily unavailable, the Map header,
 view switcher and goal selector stay available.

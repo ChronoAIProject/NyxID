@@ -4851,6 +4851,22 @@ const finishedStats = { id: agent.id, name: agent.name, completed: 4, timed: 3, 
 const singleStat = { ...finishedStats, id: department.id, name: department.name,
   completed: 1, timed: 1, mean_ms: 60_000, median_ms: 60_000 };
 
+it.each([
+  ["zh-CN", "已完成的任务", "3 项有用时记录", "2 小时 15 分钟", "3 分钟"],
+  ["zh-TW", "已完成的任務", "3 項有耗時紀錄", "2 小時 15 分鐘", "3 分鐘"],
+] as const)("shows the finished task sample size and durations in %s", async (language, name, timed, mean, median) => {
+  await appI18n.changeLanguage(language);
+  try {
+    activityPage(view => view === "work_stats" ? Response.json({ status: "ok", items: [finishedStats] }) : undefined);
+    const panel = within(await screen.findByRole("region", { name }));
+    expect(await panel.findByText(timed)).toBeVisible();
+    expect(panel.getByText(mean)).toBeVisible();
+    expect(panel.getByText(median)).toBeVisible();
+  } finally {
+    await appI18n.changeLanguage("en");
+  }
+});
+
 it("labels unnamed finished task rows from the directory or their group", async () => {
   activityPage((view, params) => {
     if (view !== "work_stats") return;
