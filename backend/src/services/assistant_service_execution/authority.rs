@@ -187,11 +187,21 @@ fn projection_for_service<'a>(
         } else {
             None
         };
-        let key = db
-            .collection::<ApiKey>("api_keys")
-            .find_one(doc! {"_id":api_key_id,"is_active":true})
-            .await?
-            .ok_or_else(|| AppError::Forbidden("Assistant credential revoked".into()))?;
+        let personal = if matches!(purpose, Projection::ModelComparison) && platform {
+            Box::pin(acks::model_binding_inputs(db, &service.user_id, api_key_id)).await?
+        } else {
+            None
+        };
+        let (key, thread) = match personal {
+            Some((key, thread)) => (key, Some(thread)),
+            None => (
+                db.collection::<ApiKey>("api_keys")
+                    .find_one(doc! {"_id":api_key_id,"is_active":true})
+                    .await?
+                    .ok_or_else(|| AppError::Forbidden("Assistant credential revoked".into()))?,
+                None,
+            ),
+        };
         if key.expires_at.is_some_and(|at| at <= Utc::now()) {
             return Err(AppError::Forbidden("Assistant credential expired".into()));
         }
@@ -219,7 +229,7 @@ fn projection_for_service<'a>(
                 && platform
                 && service.user_id == key.user_id
                 && access.is_none();
-            let mode = acks::binding_access_mode(db, &key, personal_model).await?;
+            let mode = acks::binding_access_mode(db, &key, personal_model, thread).await?;
             (access, mode)
         };
         let allowed = crate::services::key_service::effective_allowed_service_ids_with_access(

@@ -745,6 +745,8 @@ async fn admission_commands_live_platform_model() {
     // commands so a return to repeated standalone reads is visible.
     for (name, budget) in [
         ("find assistant_settings", 1),
+        ("find api_keys", 14),
+        ("find user_services", 25),
         ("find assistant_agent_credentials", 2),
         ("aggregate assistant_agent_credentials", 14),
         ("aggregate downstream_services", 10),

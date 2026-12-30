@@ -791,7 +791,18 @@ impl AssistantEgressGuard<'_> {
             self.admission.async_continuation.as_ref(),
         )
         .await?;
-        if let Some(route) = self.route {
+        // A server-held master with no node cannot fail either route
+        // predicate. The immediately following personal model admission
+        // reloads the connection, allowed nodes, active key and live turn.
+        let server_model = self.admission.operation_identity["kind"] == "raw_inference"
+            && self.admission.chat.org_agent_access.is_none()
+            && !self.admission.chat.guest
+            && self.admission.async_continuation.is_none()
+            && self.admission.job_id.is_none()
+            && crate::services::proxy_service::uses_server_held_master(self.target);
+        if let Some(route) = self.route
+            && (route.is_some() || !server_model)
+        {
             super::node_routes::verify_route(
                 self.db,
                 &self.admission.chat,
