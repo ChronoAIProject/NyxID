@@ -2999,6 +2999,11 @@ item key, title, ask revision, choices and direct link for
 spending holds and recent outcomes from the visible data. No read grants
 a share, a write or access to an unentered workspace.
 
+Every nonempty private member workspace list points to
+`nyxid__guild_list_agents` with `workspace` and `view=departments`, including
+partial and read-only lists. When the list includes `goal_tools`, the
+agent listing entry also names this view.
+
 The private department view lists active departments with their ID, name,
 leader, members, description and instructions. It shows agent IDs and
 public names, an unknown name when a label is unavailable, and a person

@@ -42,6 +42,46 @@ async fn review(c: &Case) -> String {
 }
 
 #[tokio::test]
+async fn workspace_list_explains_departments_only_for_private_member_reads() {
+    scenario_with("Who leads Review?", async |c| {
+        let check = |page: &Value| {
+            let hint = page["departments"].as_str().unwrap();
+            assert!(hint.contains("nyxid__guild_list_agents") && hint.contains("view=departments"));
+            assert!(page.to_string().len() <= MAX_BYTES);
+        };
+        let (_server, remote) = service(c).await;
+        let nyxbot = c.ok(LIST, &json!({})).await;
+        check(&nyxbot);
+        assert_eq!(
+            nyxbot["goal_tools"]["nyxid__guild_list_agents"]["view"],
+            "departments"
+        );
+
+        c.remote.stopped.store(true, SeqCst);
+        let stopped = c.ok(LIST, &json!({})).await;
+        assert!(stopped.get("goal_tools").is_none());
+        check(&stopped);
+        c.remote.stopped.store(false, SeqCst);
+        remote.lock().unwrap().archived = true;
+        let empty = c.ok(LIST, &json!({})).await;
+        assert!(empty.get("departments").is_none());
+        remote.lock().unwrap().many = true;
+        let viewers = c.ok(LIST, &json!({})).await;
+        assert_eq!(viewers["partial"], true);
+        assert!(viewers.get("goal_tools").is_none());
+        check(&viewers);
+
+        let (_server, _) = appoint(c).await;
+        check(&c.ok(LIST, &json!({})).await);
+        *c.remote.coordinator.lock().unwrap() = Some(other());
+        let ordinary = c.ok(LIST, &json!({})).await;
+        assert_eq!(ordinary["workspaces"][0]["name"], "Test");
+        assert!(ordinary.get("departments").is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn department_rules_require_a_live_appointment_and_private_owner_chat() {
     scenario_with("Who leads Review?", async |c| {
         let (_server, remote) = appoint(c).await;

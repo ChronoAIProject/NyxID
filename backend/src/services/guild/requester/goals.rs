@@ -648,13 +648,20 @@ async fn workspaces(
     let total = rows.len();
     let mut next = rows.get(25).map(|row| row["workspace"].clone());
     rows.truncate(25);
-    while rows.len() > 1 && json!(rows).to_string().len() > MAX_BYTES - 1024 {
+    // Private pages also need room for the department hint and goal tools.
+    let row_budget = MAX_BYTES - if owner.is_some() { 1536 } else { 1024 };
+    while rows.len() > 1 && json!(rows).to_string().len() > row_budget {
         next = rows.pop().map(|row| row["workspace"].clone());
         partial = true;
     }
     let mut result = workspace_choices(rows, partial || total > 25 || args.get("cursor").is_some());
     if let Some(cursor) = next.filter(|_| owner.is_some()) {
         result["next_cursor"] = cursor;
+    }
+    if owner.is_some() && total > 0 {
+        result["departments"] = json!(
+            "For a department's lead, members or rules, and before creating a goal, call nyxid__guild_list_agents with workspace and view=departments."
+        );
     }
     if !issues.is_empty() {
         result["instructions"] = json!(
@@ -676,7 +683,7 @@ async fn workspaces(
         // One contract for the whole page. The selection is still checked
         // at dispatch and the person cannot assign a child from chat.
         result["goal_tools"] = json!({
-            "nyxid__guild_list_agents": {"required":schema("guild_list_agents")["required"]},
+            "nyxid__guild_list_agents": {"required":schema("guild_list_agents")["required"],"view":"departments"},
             "nyxid__guild_create_work": {
                 "required":schema(CREATE)["required"],
                 "goal":schema(CREATE)["properties"]["goal"]["description"],
