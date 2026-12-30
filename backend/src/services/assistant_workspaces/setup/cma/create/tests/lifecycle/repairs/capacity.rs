@@ -38,7 +38,7 @@ async fn parallel_confirms_share_the_last_place() {
             &t.state,
             t.p,
             &keys[i],
-            serde_json::from_value(if i % 2 == 0 {
+            serde_json::from_value(if i.is_multiple_of(2) {
                 body.clone()
             } else {
                 second.clone()
