@@ -81,7 +81,8 @@ impl Form {
         if self.payer != "self"
             || !matches!(self.duration_days, 1 | 7 | 14 | 30)
             || self.name.trim() != self.name
-            || !schema::visible_name(&self.name, 120)
+            || self.name.len() > 80
+            || !schema::visible_name(&self.name, 64)
             || self.system_prompt.trim().is_empty()
             || !schema::visible_text(&self.system_prompt, 8192)
         {

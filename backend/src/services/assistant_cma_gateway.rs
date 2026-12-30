@@ -1988,6 +1988,10 @@ fn text(value: &Value, key: &str, max: usize) -> Option<String> {
         .filter(|v| !v.is_empty() && v.len() <= max && !v.contains('\0'))
         .map(str::to_owned)
 }
+// CMA renames allow 64 Unicode characters even when creation would exceed 80 bytes.
+fn agent_title(value: &Value, key: &str) -> Option<String> {
+    text(value, key, 256).filter(|s| s.chars().count() <= 64)
+}
 fn date(value: &Value, key: &str) -> Option<DateTime<Utc>> {
     value
         .get(key)
@@ -2579,7 +2583,7 @@ fn parse_agent(body: &Value, owner_id: &str, agent_id: &str) -> CmaResult<CmaAge
         sandbox_id: parent("sandbox")?,
         workspace_id: parent("workspace")?,
         worktree_id: parent("worktree")?,
-        name: text(value, "owner_title", 120).or_else(|| text(value, "title", 120)),
+        name: agent_title(value, "owner_title").or_else(|| agent_title(value, "title")),
         status: text(value, "status", 120).unwrap_or_else(|| "unknown".into()),
         phase: text(value, "phase", 120),
         revision: value.get("revision").and_then(Value::as_i64),

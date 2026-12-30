@@ -56,6 +56,25 @@ fn sealed_form_is_exact() {
 }
 
 #[test]
+fn creation_names_fit_both_cma_limits() {
+    for (name, accepted) in [
+        ("a".repeat(64), true),
+        ("a".repeat(65), false),
+        ("文".repeat(26) + "ab", true),
+        ("文".repeat(27), false),
+        ("📝".repeat(20), true),
+        ("📝".repeat(21), false),
+        (" Writer".to_owned(), false),
+        ("a\tb".to_owned(), false),
+    ] {
+        let mut input = form();
+        input["name"] = json!(name);
+        let parsed: Form = serde_json::from_value(input).unwrap();
+        assert_eq!(parsed.wire().is_ok(), accepted, "{name}");
+    }
+}
+
+#[test]
 fn sandbox_quota_never_infers_capacity() {
     assert!(quota(&Value::Null).is_none());
     assert!(quota(&json!({"limit":8,"available":8})).is_none());

@@ -15,6 +15,28 @@ impl Case {
 }
 
 #[tokio::test]
+async fn review_reads_renamed_agents_at_the_cma_character_limit() {
+    for (field, title) in [("title", "文".repeat(64)), ("owner_title", "📝".repeat(64))] {
+        let t = Box::pin(Case::new()).await;
+        let id = Box::pin(t.start()).await;
+        t.receipt(&id).await;
+        let mut agent = json!({"id":"writer","owner_id":t.p.user.to_string(),"status":"ready",
+            "sandbox_id":"box","workspace_id":"tools","profile":{"permission_level":"guarded"}});
+        agent[field] = json!(title);
+        Mock::given(path("/api/v1/agents/writer"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(agent))
+            .with_priority(1)
+            .mount(&t.server)
+            .await;
+        assert_eq!(t.tick(&id).await["action"], "review");
+        let view = Box::pin(review(&t.state, t.p, &id, None)).await.unwrap();
+        assert_eq!(view["name"], title);
+        assert_eq!(view["can_confirm"], true);
+        t.assert_no_permission();
+    }
+}
+
+#[tokio::test]
 async fn failed_operations_keep_only_a_display_id() {
     for status in [409, 429, 200] {
         for outcome in ["failed", "cancelled"] {
