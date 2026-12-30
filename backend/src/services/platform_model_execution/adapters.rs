@@ -675,30 +675,54 @@ pub(super) fn prepare_with_signatures(
     })
 }
 
-pub(super) fn evidence(native: Native, usage: &Value) -> AppResult<Evidence> {
-    if !usage.is_object() {
-        return Err(invalid_response());
-    }
-    let mut e = if native == Native::GptOss {
-        // The documented MaaS fixture certifies aggregate prompt/completion
-        // counts only. Separate cache/reasoning prices require another mapping.
+// Keep only the three certified counters per GPT-OSS observation. A read
+// can contain many corrections, but only its final state needs a stored vector.
+pub(super) struct GptOssUsage {
+    input: i64,
+    output: i64,
+    total: i64,
+}
+
+impl GptOssUsage {
+    pub(super) fn parse(usage: &Value) -> AppResult<Self> {
         fields(
             usage,
             &["prompt_tokens", "completion_tokens", "total_tokens"],
         )
         .map_err(|_| invalid_response())?;
-        fn n(v: &Value, k: &str) -> AppResult<i64> {
-            v[k].as_i64()
+        let count = |key: &str| {
+            usage[key]
+                .as_i64()
                 .filter(|n| *n >= 0)
                 .ok_or_else(invalid_response)
-        }
+        };
+        Ok(Self {
+            input: count("prompt_tokens")?,
+            output: count("completion_tokens")?,
+            total: count("total_tokens")?,
+        })
+    }
+
+    pub(super) fn evidence(self) -> Evidence {
         Evidence {
-            input: Some(n(usage, "prompt_tokens")?),
-            output: Some(n(usage, "completion_tokens")?),
-            total: Some(n(usage, "total_tokens")?),
+            input: Some(self.input),
+            output: Some(self.output),
+            total: Some(self.total),
+            cache_write: Some(0),
+            requests: Some(1),
             ..Default::default()
         }
-    } else if native == Native::Gemini {
+    }
+}
+
+pub(super) fn evidence(native: Native, usage: &Value) -> AppResult<Evidence> {
+    if !usage.is_object() {
+        return Err(invalid_response());
+    }
+    if native == Native::GptOss {
+        return Ok(GptOssUsage::parse(usage)?.evidence());
+    }
+    let mut e = if native == Native::Gemini {
         let mut e =
             model_usage::parse_usage(native.family(), usage).map_err(|_| invalid_response())?;
         // ProtoJSON omits zero scalars. Prompt and total anchor the final

@@ -861,10 +861,14 @@ private ChatGPT, Gemini, individual image and unknown reports add no writes.
 Anthropic interim counters merge in memory. Duplicate final reports are skipped.
 A later ambiguous relay report can withdraw a prior eligible checkpoint once.
 Platform models checkpoint only usage validated by their selected contract and
-tariff. GPT-OSS processes complete usage events in order through the response
-byte limit, regardless of read boundaries. An incomplete replacement withdraws
-the previous checkpoint. A later valid correction can become eligible again.
-Repeating a finish reason without usage leaves the checkpoint unchanged.
+tariff. GPT-OSS decodes all complete events in each read through the response
+byte limit before saving a checkpoint. Usage before the finish reason remains
+interim even after `[DONE]`. At or after the finish reason, an incomplete
+replacement withdraws the previous checkpoint and a later valid correction can
+become eligible again. Repeating a finish reason without usage has no effect.
+The sequence counts changes in event order. Only the last state of a read
+is written. Lease loss stops further reads, so an unread correction cannot
+affect the last complete report received.
 A contradictory Claude frame leaves an earlier valid checkpoint intact.
 Without one, the reservation follows normal pending review.
 

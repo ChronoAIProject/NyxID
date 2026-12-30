@@ -1,12 +1,16 @@
 use super::*;
-use crate::models::usage_checkpoint::UsageCheckpointProtocol;
+use crate::{
+    billing_integration_tests::usage_checkpoints::{Phase, lose_lease_at},
+    models::usage_checkpoint::UsageCheckpointProtocol,
+};
 use bytes::Bytes;
 
 // Supply explicit reads after normal funded dispatch so the HTTP stack cannot
 // join the two reports or split the invalid tail into a separate read.
 async fn interrupted_stream(
     native: Native,
-    reads: Vec<bytes::Bytes>,
+    reads: Vec<Bytes>,
+    lose_lease: Option<Phase>,
 ) -> (mongodb::Database, String, Box<ModelChargeVector>) {
     let (state, mut plan, mut request) = fixture(native, true).await;
     request.streaming = true;
@@ -38,7 +42,14 @@ async fn interrupted_stream(
     accepted.response =
         http::Response::new(reqwest::Body::wrap_stream(tokio_stream::iter(reads))).into();
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    assert!(consume(&ctx, &plan, accepted, Some(&tx)).await.is_err());
+    let lease = accepted.lease_lost.clone();
+    let run = consume(&ctx, &plan, accepted, Some(&tx));
+    let result = if let Some(phase) = lose_lease {
+        lose_lease_at(phase, lease, run).await
+    } else {
+        run.await
+    };
+    assert!(result.is_err());
     drop(tx);
     while let Some(frame) = rx.recv().await {
         assert!(
@@ -68,7 +79,7 @@ async fn gpt_oss_incomplete_report_withdraws_checkpoint_across_reads() {
         } else {
             vec![bytes::Bytes::from(format!("{first}{later}"))]
         };
-        let (db, id, expected) = interrupted_stream(Native::GptOss, reads).await;
+        let (db, id, expected) = interrupted_stream(Native::GptOss, reads, None).await;
         let meters = db.collection::<Document>("usage_meter");
         assert_eq!(
             db.collection::<Document>(ATTEMPTS)
@@ -92,7 +103,7 @@ async fn gpt_oss_incomplete_report_withdraws_checkpoint_across_reads() {
             meters.count_documents(pending).await.unwrap(),
             expected.quantities.len() as u64
         );
-        // Both layouts save the first report and then withdraw it.
+        // Both layouts leave the same non-final checkpoint.
         assert_eq!(
             meters
                 .count_documents(doc! {"usage_checkpoint.final_report":false})
@@ -141,15 +152,95 @@ async fn gpt_oss_checkpoint_and_settled_units_follow_events_across_reads() {
     // Place the replacement's final newline exactly at the byte limit.
     let padding = limit - finish.len() - first.len() - incomplete.len() - 2;
     let at_limit = format!(":{}\n{incomplete}", " ".repeat(padding));
+    let lower = report(10);
+    let text = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"more\"}}]}\n\n";
+    let done = "data: [DONE]\n\n";
+    let overflow = format!(": {}\n\n", " ".repeat(limit));
+    #[derive(Clone, Copy)]
+    enum Outcome {
+        Withdrawn,
+        Interim,
+        Recovered,
+        Final,
+        LeaseLost(Phase),
+    }
+    use Outcome::*;
     let mut failures = Vec::new();
-    for (case, replacement, tail, corrected) in [
-        ("repeated finish", incomplete, finish, false),
-        ("overflow", at_limit.as_str(), ": extra\n\n", false),
-        ("correction", incomplete, correction.as_str(), true),
+    for (case, events, outcome) in [
+        (
+            "repeated finish",
+            vec![finish, &first, incomplete, finish],
+            Withdrawn,
+        ),
+        (
+            "overflow",
+            vec![finish, &first, &at_limit, ": extra\n\n"],
+            Withdrawn,
+        ),
+        (
+            "correction",
+            vec![finish, &first, incomplete, &correction],
+            Recovered,
+        ),
+        (
+            "lower correction",
+            vec![finish, &first, &lower, done],
+            Final,
+        ),
+        (
+            "lease loss",
+            vec![finish, &first, &lower, done],
+            LeaseLost(Phase::AfterCheckpoint),
+        ),
+        (
+            "lease before correction write",
+            vec![finish, &first, &lower, done],
+            LeaseLost(Phase::BeforeCheckpoint(2)),
+        ),
+        ("interim", vec![&first, text, finish, done], Interim),
+        (
+            "interim overflow",
+            vec![&first, text, finish, done, &overflow],
+            Interim,
+        ),
+        (
+            "valid overflow",
+            vec![finish, &first, &lower, done, &overflow],
+            Final,
+        ),
     ] {
-        let layouts = read_layouts(&[finish, &first, replacement, tail]);
-        for (layout, reads) in layouts.into_iter().enumerate() {
-            let (db, id, mut expected) = interrupted_stream(Native::GptOss, reads).await;
+        for (layout, reads) in read_layouts(&events).into_iter().enumerate() {
+            let (sequence, output, recover, lose_lease) = match outcome {
+                Withdrawn => (2, None, false, None),
+                Interim => (0, None, false, None),
+                Recovered => (3, Some(21), true, None),
+                Final => (2, Some(10), false, None),
+                LeaseLost(phase) => {
+                    // Lease loss stops at the end of the read that triggered
+                    // the gate. No later bytes can supply a correction or DONE.
+                    let first_end = finish.len() + first.len();
+                    let lower_end = first_end + lower.len();
+                    let gate_at = if phase == Phase::AfterCheckpoint {
+                        first_end
+                    } else {
+                        lower_end
+                    };
+                    let mut received = 0;
+                    for read in &reads {
+                        received += read.len();
+                        if received >= gate_at {
+                            break;
+                        }
+                    }
+                    if received < lower_end {
+                        (1, Some(20), true, Some(phase))
+                    } else {
+                        (2, Some(10), received < lower_end + done.len(), Some(phase))
+                    }
+                }
+            };
+            let (db, id, mut expected) =
+                interrupted_stream(Native::GptOss, reads, lose_lease).await;
             let meters = db.collection::<UsageMeterRow>("usage_meter");
             let checkpoint = meters
                 .find_one(doc! {"billing_request_id":&id,"usage_checkpoint":{"$type":"object"}})
@@ -159,6 +250,16 @@ async fn gpt_oss_checkpoint_and_settled_units_follow_events_across_reads() {
             let promoted = billing::usage_checkpoint::recover_request(&db, &id, None)
                 .await
                 .unwrap();
+            let attempt = db
+                .collection::<Document>(ATTEMPTS)
+                .find_one(doc! {"_id":&id})
+                .await
+                .unwrap()
+                .unwrap();
+            let state = attempt.get_str("state").unwrap();
+            if state == "evidence_saved" {
+                wait_for_settlement(&db, 3).await;
+            }
             let rows: Vec<_> = meters
                 .find(doc! {"billing_request_id":&id})
                 .await
@@ -169,44 +270,57 @@ async fn gpt_oss_checkpoint_and_settled_units_follow_events_across_reads() {
             assert_eq!(rows.len(), 3);
             let mut units = [None; 3];
             for row in &rows {
-                let (index, quantity) = match row.metric {
-                    BillingMetric::InputTokens => (0, 100),
-                    BillingMetric::OutputTokens => (1, 21),
-                    BillingMetric::Requests => (2, 1),
+                let index = match row.metric {
+                    BillingMetric::InputTokens => 0,
+                    BillingMetric::OutputTokens => 1,
+                    BillingMetric::Requests => 2,
                     _ => unreachable!(),
                 };
-                expected
-                    .quantities
-                    .insert(row.lago_metric_code.clone(), quantity);
+                if index == 1
+                    && let Some(n) = output
+                {
+                    expected.quantities.insert(row.lago_metric_code.clone(), n);
+                    expected.native_usage.output = Some(n);
+                    expected.native_usage.total = Some(100 + n);
+                }
                 units[index] = row.quantity;
             }
-            if corrected {
-                expected.native_usage.output = Some(21);
-                expected.native_usage.total = Some(121);
-            }
-            // Compare every layout to the same expected durable state, ignoring
-            // timestamps and using the fixture's own tariff revision and codes.
-            let matches = checkpoint.as_ref().is_some_and(|c| {
-                c.protocol == UsageCheckpointProtocol::ChatCompletions
-                    && c.sequence == if corrected { 3 } else { 2 }
-                    && !c.recovered
-                    && c.final_report == corrected
-                    && c.evidence == expected.native_usage
-                    && c.model_charges.as_ref() == corrected.then_some(&expected)
+            let billable = output.is_some();
+            let matches = match checkpoint.as_deref() {
+                None => sequence == 0,
+                Some(c) => {
+                    c.protocol == UsageCheckpointProtocol::ChatCompletions
+                        && c.sequence == sequence
+                        && !c.recovered
+                        && c.final_report == billable
+                        && c.evidence == expected.native_usage
+                        && c.model_charges.as_ref() == billable.then_some(&expected)
+                }
+            };
+            let funding_matches = rows.iter().all(|r| {
+                r.funding.as_ref().unwrap().settled == billable
+                    && (billable
+                        || (r.forwarded && !r.released && r.pending_platform_usage.is_none()))
             });
-            let settled = rows
-                .iter()
-                .all(|r| r.funding.as_ref().unwrap().settled == corrected);
-            let wanted = if corrected {
-                [Some(100), Some(21), Some(1)]
+            let expected_state = if billable && !recover {
+                "evidence_saved"
+            } else {
+                "pending_review"
+            };
+            let wanted = if billable {
+                [Some(100), output, Some(1)]
             } else {
                 [None; 3]
             };
-            if !matches || !settled || promoted != if corrected { 3 } else { 0 } || units != wanted
+            if !matches
+                || !funding_matches
+                || promoted != u64::from(recover) * 3
+                || units != wanted
+                || state != expected_state
             {
                 let saved = checkpoint.map(|c| (c.sequence, c.final_report, c.evidence.output));
                 failures.push(format!(
-                    "{case}, layout {layout}: checkpoint {saved:?}, units {units:?}"
+                    "{case}, layout {layout}: checkpoint {saved:?}, units {units:?}, promoted {promoted}, attempt {state}, funding matches {funding_matches}"
                 ));
             }
             db.drop().await.unwrap();
@@ -224,8 +338,7 @@ async fn terminal_usage_before_invalid_utf8_settles_once_across_reads() {
             vec![bytes::Bytes::from([&frames[..], &tail[..]].concat())],
             vec![frames, tail],
         ] {
-            let (db, id, expected) = interrupted_stream(native, reads).await;
-            let meters = db.collection::<Document>("usage_meter");
+            let (db, id, expected) = interrupted_stream(native, reads, None).await;
             assert_eq!(
                 db.collection::<Document>(ATTEMPTS)
                     .count_documents(doc! {"_id":&id,"state":"evidence_saved"})
@@ -234,18 +347,7 @@ async fn terminal_usage_before_invalid_utf8_settles_once_across_reads() {
                 1
             );
             let components = expected.quantities.len() as u64;
-            tokio::time::timeout(Duration::from_secs(30), async {
-                while meters
-                    .count_documents(doc! {"funding.settled":true,"released":true})
-                    .await
-                    .unwrap()
-                    != components
-                {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            })
-            .await
-            .unwrap();
+            wait_for_settlement(&db, components).await;
             assert_eq!(
                 billing::usage_checkpoint::recover_request(&db, &id, None)
                     .await
@@ -282,4 +384,20 @@ async fn terminal_usage_before_invalid_utf8_settles_once_across_reads() {
             db.drop().await.unwrap();
         }
     }
+}
+
+async fn wait_for_settlement(db: &mongodb::Database, components: u64) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while db
+            .collection::<Document>("usage_meter")
+            .count_documents(doc! {"funding.settled":true,"released":true})
+            .await
+            .unwrap()
+            != components
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
 }

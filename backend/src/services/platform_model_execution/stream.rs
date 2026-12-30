@@ -19,6 +19,8 @@ pub(super) struct Decoder {
     sequence: Option<(i64, Value)>,
     claude_final_usage: Option<Box<Evidence>>,
     gemini_final_usage: bool,
+    chat_final_usage: bool,
+    chat_observations: Vec<Option<adapters::GptOssUsage>>,
 }
 impl Decoder {
     pub fn new(native: Native) -> Self {
@@ -42,6 +44,8 @@ impl Decoder {
             sequence: None,
             claude_final_usage: None,
             gemini_final_usage: false,
+            chat_final_usage: false,
+            chat_observations: Vec::new(),
         }
     }
     pub fn with_contract(
@@ -53,7 +57,7 @@ impl Decoder {
         }
         self
     }
-    pub(super) fn evidence(&self) -> AppResult<Evidence> {
+    fn evidence(&self) -> AppResult<Evidence> {
         if self.invalid_usage {
             return Err(invalid_response());
         }
@@ -76,8 +80,13 @@ impl Decoder {
         }
         self.evidence().ok()
     }
-    // GPT-OSS yields each report during decoding because a later report can
-    // replace it. These protocols have at most one terminal report.
+    // GPT-OSS can replace a report in the same read. A rejected report
+    // is an explicit withdrawal, distinct from no report at all.
+    pub fn take_chat_observations(&mut self) -> Vec<Option<adapters::GptOssUsage>> {
+        std::mem::take(&mut self.chat_observations)
+    }
+
+    // These protocols have at most one terminal report.
     pub fn checkpoint(&self) -> Option<(Protocol, AppResult<Evidence>)> {
         match self.native {
             Native::Responses if self.terminal => Some((Protocol::Responses, self.evidence())),
@@ -94,20 +103,9 @@ impl Decoder {
 
     pub fn push(&mut self, bytes: &[u8]) -> AppResult<Vec<String>> {
         let mut texts = vec![];
-        let mut bytes = bytes.iter();
-        while self.decode_until_chat_usage(&mut bytes, &mut texts)? {}
-        Ok(texts)
-    }
-
-    /// Pause at each replaceable Chat usage event so the caller can persist
-    /// it before decoding more bytes. False means this read is finished.
-    pub fn decode_until_chat_usage(
-        &mut self,
-        bytes: &mut std::slice::Iter<'_, u8>,
-        texts: &mut Vec<String>,
-    ) -> AppResult<bool> {
+        self.chat_observations.clear();
         if self.native == Native::Claude && self.terminal {
-            return Ok(false);
+            return Ok(texts);
         }
         for &byte in bytes {
             let Some(event) = self.decoder.push_byte(byte) else {
@@ -455,13 +453,15 @@ impl Decoder {
                     if let Some(usage) = data.get("usage").filter(|u| !u.is_null()) {
                         self.usage = Some(usage.clone());
                         if !self.body["choices"][0]["finish_reason"].is_null() {
-                            return Ok(true);
+                            self.chat_final_usage = true;
+                            self.chat_observations
+                                .push(adapters::GptOssUsage::parse(usage).ok());
                         }
                     }
                 }
             }
         }
-        Ok(false)
+        Ok(texts)
     }
     pub fn finish(
         &mut self,
@@ -481,7 +481,10 @@ impl Decoder {
                 self.contract.is_some(),
             )?;
         }
-        if !self.terminal || self.invalid_usage {
+        if !self.terminal
+            || self.invalid_usage
+            || (self.native == Native::GptOss && !self.chat_final_usage)
+        {
             return Err(invalid_response());
         }
         let evidence = match &self.claude_final_usage {

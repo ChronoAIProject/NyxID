@@ -19,7 +19,6 @@ use crate::{
         downstream_service::{DownstreamService, PlatformKeyPurpose},
         platform_model::*,
         service_billing::BillingMetric,
-        usage_checkpoint::UsageCheckpointProtocol,
         usage_meter::CredentialClass,
     },
     services::{
@@ -770,29 +769,6 @@ fn public_usage(e: &billing::model_usage::Evidence, native: adapters::Native) ->
     )
 }
 
-async fn decode_gpt_oss(
-    decoder: &mut stream::Decoder,
-    bytes: &[u8],
-    tariff: &billing::model_tariffs::SelectedTariff,
-    checkpoints: &mut billing::usage_checkpoint::StreamCheckpoints,
-) -> AppResult<Vec<String>> {
-    let mut bytes = bytes.iter();
-    let mut texts = Vec::new();
-    while decoder.decode_until_chat_usage(&mut bytes, &mut texts)? {
-        if checkpoints.is_enabled() {
-            // Every report supersedes the previous one, even when validation fails.
-            let charges = decoder
-                .evidence()
-                .ok()
-                .and_then(|e| tariff.usage(&e).ok()?.model_charges);
-            checkpoints
-                .model_observation(UsageCheckpointProtocol::ChatCompletions, charges)
-                .await;
-        }
-    }
-    Ok(texts)
-}
-
 /// Runs in the response-owning task. Cancellation drops HTTP immediately but
 /// leaves known terminal evidence available for durable settlement.
 pub(crate) async fn consume(
@@ -831,11 +807,17 @@ pub(crate) async fn consume(
     let mut marked = false;
     let status = response.status().as_u16();
     let mut upstream = response.bytes_stream();
+    let chat_stream = sender.is_some() && native == adapters::Native::GptOss;
     let read = async {
         // Claude message_stop completes the stream even if the connection stays open.
-        while !(native == adapters::Native::Claude && decoder.terminal)
-            && let Some(chunk) = upstream.next().await
-        {
+        while !(native == adapters::Native::Claude && decoder.terminal) {
+            let Some(chunk) = (tokio::select! {
+                biased;
+                () = lease_lost.cancelled(), if chat_stream => return Err(AppError::ClientDisconnected),
+                chunk = upstream.next() => chunk,
+            }) else {
+                break;
+            };
             let chunk = chunk.map_err(|_| adapters::invalid_response())?;
             let len = chunk.len().min(remaining);
             remaining -= len;
@@ -847,13 +829,24 @@ pub(crate) async fn consume(
                 return Err(adapters::invalid_response());
             }
             if sender.is_some() {
-                let texts = if native == adapters::Native::GptOss {
-                    decode_gpt_oss(&mut decoder, &chunk[..len], &plan.tariff, &mut checkpoints)
-                        .await
-                } else {
-                    decoder.push(&chunk[..len])
-                };
-                if texts.is_err() && native != adapters::Native::Claude {
+                // Decode every in-bounds event before the first checkpoint await.
+                let texts = decoder.push(&chunk[..len]);
+                if chat_stream {
+                    let mut reports = decoder.take_chat_observations();
+                    if texts.is_err() {
+                        // A framing failure withdraws the last report in this batch too.
+                        reports.push(None);
+                    }
+                    if !reports.is_empty() && checkpoints.is_enabled() {
+                        let charges = reports.into_iter().map(|report| {
+                            plan.tariff.usage(&report?.evidence()).ok()?.model_charges
+                        });
+                        checkpoints.chat_observations(charges).await;
+                    }
+                    if lease_lost.is_cancelled() {
+                        return Err(AppError::ClientDisconnected);
+                    }
+                } else if texts.is_err() && native != adapters::Native::Claude {
                     checkpoints.invalidate().await;
                 }
                 // A later frame can fail in the same read as a valid Messages report.
@@ -890,16 +883,18 @@ pub(crate) async fn consume(
                         }
                         // A failed marker suppresses delivery but leaves the decoder running.
                         if !marked {
-                            marked = ctx
-                                .db
-                                .collection::<Document>(ATTEMPTS)
+                            let attempts = ctx.db.collection::<Document>(ATTEMPTS);
+                            let marker = attempts
                                 .update_one(
                                     doc! {"_id": &id,"state":"dispatched","output_possible":false},
                                     doc! {"$set":{"output_possible":true}},
                                 )
-                                .write_concern(mongodb::options::WriteConcern::majority())
-                                .await
-                                .is_ok_and(|r| r.modified_count == 1);
+                                .write_concern(mongodb::options::WriteConcern::majority());
+                            marked = tokio::select! {
+                                biased;
+                                () = lease_lost.cancelled(), if chat_stream => return Err(AppError::ClientDisconnected),
+                                result = marker => result.is_ok_and(|r| r.modified_count == 1),
+                            };
                             if !marked {
                                 delivery = None;
                                 continue;
@@ -913,6 +908,7 @@ pub(crate) async fn consume(
                         );
                         tokio::select! {
                             biased;
+                            () = lease_lost.cancelled(), if chat_stream => return Err(AppError::ClientDisconnected),
                             _ = ctx.cancel.cancelled(), if drain => delivery = None,
                             result = tx.send(Ok(chunk)) => if result.is_err() {
                                 if !drain {return Err(AppError::ClientDisconnected)}
@@ -940,7 +936,9 @@ pub(crate) async fn consume(
     let result = tokio::select! {
         biased;
         () = shutdown.stopped() => Err(AppError::ClientDisconnected),
-        _ = lease_lost.cancelled() => Err(AppError::ClientDisconnected),
+        // GPT-OSS checks lease loss at transport boundaries so an already
+        // decoded correction can finish its single bounded checkpoint write.
+        _ = lease_lost.cancelled(), if !chat_stream => Err(AppError::ClientDisconnected),
         _ = ctx.cancel.cancelled(), if !drain => Err(AppError::ClientDisconnected),
         r = Box::pin(authority) => r,
         r = tokio::time::timeout_at(deadline, Box::pin(read)) => {
