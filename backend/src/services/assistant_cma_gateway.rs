@@ -282,6 +282,15 @@ pub trait CmaGateway: Send + Sync {
         }
         Ok(())
     }
+    /// The deployment alone, without its policy: a digest of the current
+    /// catalog service ID and address. `None` without a catalog address.
+    async fn creation_target(
+        &self,
+        _owner_id: &str,
+        _service_id: &str,
+    ) -> CmaResult<Option<String>> {
+        Ok(None)
+    }
     async fn get_controls(
         &self,
         _owner_id: &str,
@@ -2594,6 +2603,18 @@ impl CmaGateway for CatalogCmaGateway {
             return Err(CmaGatewayError::ConfigurationRequired);
         }
         Ok(())
+    }
+    async fn creation_target(&self, owner_id: &str, service_id: &str) -> CmaResult<Option<String>> {
+        let (service, _, _) = self.resolve(owner_id).await?;
+        if service.id != service_id {
+            return Err(CmaGatewayError::ConfigurationRequired);
+        }
+        Ok(Some(
+            super::assistant_cma_admission::creation_outcome::creation_target(
+                &service.id,
+                &service.base_url,
+            ),
+        ))
     }
     async fn get_controls(
         &self,

@@ -1019,7 +1019,7 @@ pub async fn admit(
                     creation_outcome::new_key(
                         epoch,
                         owner,
-                        &deployment_fingerprint,
+                        &creation_outcome::creation_target(&target.service.id, &target.base_url),
                         path,
                         &normalized.hash,
                     )
@@ -1547,10 +1547,21 @@ fn observation_unavailable(error: &AppError) -> bool {
         || matches!(error, AppError::Conflict(message) if matches!(message.as_str(),
         "cma_observation_unavailable" | "cma_configuration_required" | "cma_creation_authority_changed" | "cma_sandbox_generation_changed"))
 }
+/// For reading what became of a saved request. `verify_effect` guards changes.
 async fn verify_creation(
     gateway: &dyn CmaGateway,
     creation: &AssistantCmaCreation,
 ) -> AppResult<()> {
+    creation_outcome::observed_deployment(
+        gateway,
+        &creation.user_id,
+        &creation.cma_service_id,
+        creation,
+    )
+    .await?;
+    Ok(())
+}
+async fn verify_effect(gateway: &dyn CmaGateway, creation: &AssistantCmaCreation) -> AppResult<()> {
     gateway
         .verify_creation_deployment(
             &creation.user_id,
