@@ -1553,6 +1553,13 @@ include waiting items. Only its owner sees the service details. For approval,
 use `approval_agent` first, then the job's agent and then the assignee.
 **Needs you** takes precedence over **In progress**.
 
+A goal is in **Waiting** while its agent has handed out the parts and no turn
+of it is running, also when Guild still reports it as working (see
+`waits_for_parts` in [Guild](14-guild.md)). The card names up to three open
+parts with their agents and counts the rest. When no part is loaded, it says
+**Waiting for plan parts**. List, work page and Map use the same status.
+**Waiting** therefore also reads the pages of working items.
+
 The stream refreshes the Board after the first 200 ms. During continuous
 changes, start at most one refresh every three seconds and include the
 last change. A stream gap bypasses this delay.

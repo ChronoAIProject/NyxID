@@ -143,15 +143,16 @@ export function WorkDiagram({ pages, directory, owners, board, viewer, workspace
         ? [limit.title, limit.owner, scope, limit.when].filter(Boolean).join(" · ") : label(h)),
     ].filter(Boolean).join(" · ");
     const Mark = review ? FileCheck2 : ask ? MessageCircleQuestion : blocker ? Link2 : handoffs ? ArrowRightLeft : GitFork;
-    const active = item.local_working || status === "working";
-    const stuck = !item.local_working && (item.local_wait || asks.length || status === "waiting" || item.holds.length || status === "failed");
+    const parts = !item.local_working && status === "working" && item.waits_for_parts;
+    const active = item.local_working || (status === "working" && !parts);
+    const stuck = !item.local_working && (parts || item.local_wait || asks.length || status === "waiting" || item.holds.length || status === "failed");
     const Icon = status === "failed" ? CircleAlert : stuck ? Clock3 : active ? CircleDot : status === "completed" ? CheckCircle2 : Circle;
     return <article className={`${card} flex h-full flex-col justify-center gap-2 px-4 py-3`}>
       <div className="flex items-center gap-2 type-secondary">
         <span className="type-assistant-eyebrow text-text-tertiary">{item.key}</span>
         {root === id && <span className="rounded-md bg-lilac-soft px-1.5 text-violet-deep">{t("Goal")}</span>}
         <span className={`ml-auto flex min-w-0 items-center gap-1.5 ${stuck ? "text-ask" : active || status === "completed" ? "text-done" : "text-text-tertiary"}`}>
-          <Icon className="size-3.5 shrink-0" /><span className="truncate">{item.local_working ? label("working") : item.holds.includes("blocked") ? label("blocked") : label(item.closed && status === "unknown" ? "closed" : status)}</span></span>
+          <Icon className="size-3.5 shrink-0" /><span className="truncate">{item.local_working ? label("working") : item.holds.includes("blocked") ? label("blocked") : label(item.closed && status === "unknown" ? "closed" : parts ? "waiting" : status)}</span></span>
       </div>
       {link(id, <span className={`block type-body-strong ${outline ? "" : "truncate"}`} title={item.title}>{item.title}</span>)}
       <div className="flex min-w-0 items-center gap-1.5 type-secondary text-muted-foreground">
