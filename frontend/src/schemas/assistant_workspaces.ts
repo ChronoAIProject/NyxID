@@ -157,7 +157,8 @@ export const workItem = z.object({
   waiting_for: z.object({ type: z.string(), reason: z.string().nullish(), until: z.string().nullish() }).nullish(),
 });
 export const run = z.object({
-  id: id("run"), state: z.string(), holder: actor, started_at: z.string(), model: z.string().optional(),
+  id: id("run"), state: z.string(), holder: actor, model: z.string().optional(),
+  started_at: z.string().nullish(), ended_at: z.string().nullish(),
   progress: z.object({ message: z.string(), percent: z.number().nullish() }).nullish(),
   note: z.string().nullish(), result, failure,
 });
@@ -207,6 +208,7 @@ export function mayReceiveWork(a: Agent) {
   return !a.removed && (a.state === "active" || a.state === "paused") && a.may_start?.allowed === true;
 }
 export type Item = z.infer<typeof workItem>;
+export type Run = z.infer<typeof run>;
 export type Question = z.infer<typeof question>;
 const scheduleFields = {
   name: z.string(), title: z.string(), goal: z.string(), cron: z.string(), time_zone: z.string(),
