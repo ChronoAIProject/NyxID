@@ -26,6 +26,19 @@ use crate::{
 
 pub mod admin;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_APP_NOW: DateTime<Utc>;
+}
+
+fn app_now() -> DateTime<Utc> {
+    #[cfg(test)]
+    if let Ok(now) = TEST_APP_NOW.try_with(|at| *at) {
+        return now;
+    }
+    Utc::now()
+}
+
 pub const FLAG: &str = "billing:claims-refills";
 pub const READINESS: &str = "billing:claims-refills-v1";
 
@@ -101,7 +114,7 @@ pub async fn viewer_state(
         Some(id) => person(db, id).await?,
         None => None,
     };
-    Ok(match state(offer, user.as_ref(), Utc::now()) {
+    Ok(match state(offer, user.as_ref(), app_now()) {
         ClaimState::SignedOut if user_id.is_some() => ClaimState::NotEligible,
         status => status,
     })
@@ -127,7 +140,7 @@ pub async fn claimable(db: &Database, user_id: &str) -> AppResult<Vec<CreditOffe
     if !user.email_verified {
         return Ok(vec![]);
     }
-    let now = Utc::now();
+    let now = app_now();
     let at = bson::DateTime::from_chrono(now);
     let offers: Vec<CreditOffer> = db
         .collection::<CreditOffer>(OFFERS)
@@ -222,7 +235,7 @@ impl Claim<'_> {
             .session(&mut *tx)
             .await?
             .ok_or(AppError::CreditOfferForbidden("not_eligible"))?;
-        let now = Utc::now();
+        let now = app_now();
         use ClaimState::*;
         match state(&offer, Some(&user), now) {
             Ended => return Err(AppError::CreditOfferConflict("ended")),
@@ -331,7 +344,7 @@ pub async fn claim(
         .await?
         .ok_or_else(|| AppError::Internal("Missing offer receipt".into()))?;
     if grant.issued_ledgered_at.is_none() {
-        grants::journal_issuance(&db, &mut grant, Utc::now()).await;
+        grants::journal_issuance(&db, &mut grant, app_now()).await;
     }
     Ok((offer, grant))
 }

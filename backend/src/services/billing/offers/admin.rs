@@ -198,7 +198,7 @@ pub async fn create(
     }
     let starts_at = parse_time(&body.starts_at)?;
     let ends_at = parse_time(&body.ends_at)?;
-    if ends_at <= Utc::now() {
+    if ends_at <= app_now() {
         return Err(invalid());
     }
     let mut offer = CreditOffer {
@@ -207,7 +207,7 @@ pub async fn create(
         count: 0,
         state: OfferState::Draft,
         created_by: actor.user_id.clone(),
-        created_at: Utc::now(),
+        created_at: app_now(),
         request_hash: hash,
         title: body.title.trim().into(),
         amount: amount(&body.amount)?,
@@ -252,7 +252,7 @@ pub async fn create(
 }
 
 pub fn effective_state(offer: &CreditOffer) -> OfferState {
-    if offer.state != OfferState::Draft && offer.ends_at <= Utc::now() {
+    if offer.state != OfferState::Draft && offer.ends_at <= app_now() {
         OfferState::Ended
     } else {
         offer.state

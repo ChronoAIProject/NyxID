@@ -1119,3 +1119,134 @@ async fn signed_in_ineligible_accounts_keep_offer_state_precedence() {
         );
     }
 }
+
+#[tokio::test]
+async fn expired_claimed_offer_reports_ended_before_locked() {
+    let f = Fixture::new().await;
+    let id = f.active(2).await;
+    assert_eq!(f.claim(&id, &f.admin).await.0, StatusCode::OK);
+    let expired =
+        f.db.collection::<Document>("credit_offers")
+            .update_one(
+                doc! {"_id":&id,"state":"active","count":1},
+                vec![doc! {"$set":{"ends_at":"$$NOW"}}],
+            )
+            .await
+            .unwrap();
+    assert_eq!(expired.modified_count, 1);
+    for change in [
+        json!({"version":2,"amount":"2"}),
+        json!({"version":2,"expiry":{"days":2}}),
+    ] {
+        let (status, body) = f
+            .request("PATCH", &format!("{ADMIN}/{id}"), &f.admin, change)
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["details"]["reason"], "ended");
+    }
+}
+
+#[tokio::test]
+async fn offer_window_and_grant_use_database_time_despite_clock_skew() {
+    let f = Fixture::new().await;
+    let id = f.active(2).await;
+    let path = format!("{PUBLIC}/{id}");
+    for days in [-3, 3] {
+        let (user, session) = f.person().await;
+        let skewed = Utc::now() + Duration::days(days);
+        offers::TEST_APP_NOW
+            .scope(skewed, async {
+                assert_eq!(
+                    f.ok("GET", &path, &session, Value::Null).await["state"],
+                    "claimable"
+                );
+                assert_eq!(
+                    f.ok("GET", PUBLIC, &session, Value::Null).await["items"][0]["id"],
+                    id
+                );
+                assert_eq!(
+                    f.ok("GET", ADMIN, &f.admin, Value::Null).await["items"][0]["state"],
+                    "active"
+                );
+                let (status, body) = f.claim(&id, &session).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                let grant = offers::receipt(&f.db, &id, &user).await.unwrap().unwrap();
+                let claim =
+                    f.db.collection::<crate::models::credit_offer::CreditOfferClaim>(
+                        "credit_offer_claims",
+                    )
+                    .find_one(doc! {"_id":&grant.id})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let offer = offers::published(&f.db, &id).await.unwrap();
+                assert!((offer.starts_at..offer.ends_at).contains(&claim.claimed_at));
+                assert_eq!(grant.created_at, claim.claimed_at);
+                assert_eq!(grant.expires_at, Some(claim.claimed_at + Duration::days(1)));
+            })
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn public_offer_unavailability_preserves_codes_and_uses_neutral_messages() {
+    use crate::services::billing::exact_migration::{BILLING_MARKER, MIGRATIONS};
+    let f = Fixture::new().await;
+    f.enable().await;
+    let markers = f.db.collection::<Document>(MIGRATIONS);
+    let marker = markers
+        .find_one_and_delete(doc! {"_id":BILLING_MARKER})
+        .await
+        .unwrap()
+        .unwrap();
+    let old = security_readiness_service::overlapping_test_replica(&f.db).await;
+    security_readiness_service::remove_test_replica_capability(&f.db, &old, offers::READINESS)
+        .await;
+    let path = format!("{PUBLIC}/{}", Uuid::new_v4());
+    let (_, session) = f.person().await;
+    for (status, code, slug) in [
+        (
+            StatusCode::PAYMENT_REQUIRED,
+            11302,
+            "billing_provider_unavailable",
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            12900,
+            "security_readiness_unavailable",
+        ),
+    ] {
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            markers.insert_one(&marker).await.unwrap();
+        }
+        for (method, url, cookie) in [
+            ("GET", path.clone(), ""),
+            ("POST", format!("{path}/claim"), session.as_str()),
+        ] {
+            let (actual, body) = f.request(method, &url, cookie, json!({"version":1})).await;
+            assert_eq!(actual, status, "{body}");
+            assert_eq!(body["error_code"], code);
+            assert_eq!(body["error"], slug);
+            assert_eq!(body["message"], "Credit offers are temporarily unavailable");
+        }
+    }
+}
+
+#[tokio::test]
+async fn offer_capacity_must_be_a_safe_positive_integer() {
+    let f = Fixture::new().await;
+    let id = f.draft(9_007_199_254_740_991).await;
+    let path = format!("{ADMIN}/{id}");
+    let (status, body) = f
+        .request(
+            "PATCH",
+            &path,
+            &f.admin,
+            json!({"version":1,"max_claims":9_007_199_254_740_992_i64}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "validation_error");
+    let page = f.ok("GET", ADMIN, &f.admin, Value::Null).await;
+    assert_eq!(page["items"][0]["max_claims"], 9_007_199_254_740_991_i64);
+}
