@@ -1934,7 +1934,7 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             assert_eq!(part.item,child.item.clone().unwrap());
             let part=store::reserve(db,&part).await.unwrap().unwrap();
             store::end(db,&part,"submitted").await.unwrap();
-            assert_eq!((draft.deadline.unwrap().to_chrono()-Utc::now()).num_minutes(),1439);
+            assert_eq!((draft.deadline.unwrap().to_chrono()-Utc::now()).num_minutes(),guild::limits::CHILD_WAIT.num_minutes()-1);
             // Upgrade a parent that settled under the previous deadline rule.
             let earlier=DateTime::from_chrono(Utc::now()-chrono::TimeDelta::hours(2));
             jobs(db).update_one(store::local(&draft),doc!{"$set":{"sent_at":earlier,"deadline":earlier}}).await.unwrap();
