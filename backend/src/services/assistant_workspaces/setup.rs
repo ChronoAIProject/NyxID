@@ -301,13 +301,23 @@ pub(crate) fn owner_message(row: &AssistantConversation) -> bool {
         })
 }
 
-pub(crate) async fn guidance(state: &AppState, row: &AssistantConversation) -> bool {
-    owner_message(row)
-        && state.workspaces.is_some()
-        && enabled(&state.db, &row.user_id).await.unwrap_or(false)
-        && security_readiness_service::require_serving(&state.db, READINESS)
-            .await
-            .is_ok()
+pub(crate) async fn guidance_features(
+    state: &AppState,
+    row: &AssistantConversation,
+) -> Option<Vec<String>> {
+    if !owner_message(row) || state.workspaces.is_none() {
+        return None;
+    }
+    let keys = flags::resolve_personal_features(&state.db, &row.user_id)
+        .await
+        .ok()?;
+    if !features_enabled(&keys) {
+        return None;
+    }
+    security_readiness_service::require_serving(&state.db, READINESS)
+        .await
+        .ok()?;
+    Some(keys)
 }
 
 impl Actor<'_> {
