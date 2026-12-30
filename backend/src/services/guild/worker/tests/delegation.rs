@@ -1,24 +1,26 @@
 use super::*;
 use crate::handlers::assistant_team::execute_tool;
+use crate::models::guild_link::{self, Link};
+use crate::services::security_readiness_service as readiness;
 use requester::goals::{CREATE, prepare};
 
 const TOOL: &str = "nyxid__guild_create_work";
+const CHOOSE_PART: &str =
+    "Choose an active part of this assignment or a completed part with a result.";
 
 async fn assignment(check: impl AsyncFnOnce(&AppState, &acks::ChatAuthority, &Remote, Value)) {
-    registration::TEST_READY
-        .scope(
-            (),
-            Box::pin(async {
-                let (state, _, remote, server) = guild::sync::tests::fixture().await;
-                let (_, chat, workspace) = Box::pin(coordinator_chat(&state)).await;
-                let args = json!({"workspace":workspace,"agent_id":format!("agt_{:026}",2),
-                    "title":"Check draft","goal":"Check the citations"});
-                check(&state, &chat, &remote, args).await;
-                server.abort();
-                state.db.drop().await.unwrap();
-            }),
-        )
+    let (state, _, remote, server) = registration::TEST_READY
+        .scope((), guild::sync::tests::fixture())
         .await;
+    readiness::ready_test_replica(&state.db).await;
+    *remote.coordinator.lock().unwrap() = Some(format!("agt_{:026}", 2));
+    let (_, chat, workspace) = Box::pin(coordinator_chat(&state)).await;
+    let args = json!({"workspace":workspace,"agent_id":format!("agt_{:026}",2),
+        "title":"Check draft","goal":"Check the citations"});
+    Box::pin(check(&state, &chat, &remote, args)).await;
+    server.abort();
+    readiness::stop_test_replica(&state.db).await;
+    state.db.drop().await.unwrap();
 }
 
 #[tokio::test]
@@ -227,7 +229,162 @@ async fn a_running_predecessor_that_fails_before_first_send_stops_the_part() {
             error && reply["error"] == "workspace_create_refused",
             "{reply}"
         );
+        let link = state
+            .db
+            .collection::<Link>(guild_link::COLLECTION_NAME)
+            .find_one(doc! {"phase":"ended"})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(link.reason.as_deref(), Some("create_refused"));
+        assert_eq!(reply["message"], CHOOSE_PART);
         assert!(remote.created.lock().unwrap().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_non_coordinator_gets_the_same_validation_for_hidden_and_missing_parts() {
+    assignment(async |state, chat, remote, mut args| {
+        args["predecessor"] = json!("T-9");
+        for status in [404, 403] {
+            *remote.fail_read.lock().unwrap() = Some(("/work-items/T-9".into(), status));
+            let (reply, error) = Box::pin(execute_tool(state, chat, TOOL, &args)).await;
+            assert!(remote.fail_read.lock().unwrap().is_none());
+            assert!(error && reply["message"] == CHOOSE_PART, "{reply}");
+        }
+        let links = state.db.collection::<Link>(guild_link::COLLECTION_NAME);
+        assert_eq!(links.count_documents(doc! {}).await.unwrap(), 0);
+        assert!(remote.created.lock().unwrap().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_sealed_predecessor_that_becomes_hidden_refuses_only_the_part() {
+    assignment(async |state, chat, remote, mut args| {
+        let id = sibling(remote, 8, "completed");
+        args["predecessor"] = json!("T-8");
+        let review = Box::pin(prepare(state, chat, CREATE, &args)).await.unwrap();
+        *remote.fail_read.lock().unwrap() = Some((id, 404));
+        let (reply, error) = Box::pin(review.execute(state, chat, CREATE, &args, false))
+            .await
+            .unwrap();
+        assert!(error && reply["message"] == CHOOSE_PART, "{reply}");
+        let link = state
+            .db
+            .collection::<Link>(guild_link::COLLECTION_NAME)
+            .find_one(doc! {"phase":"ended"})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(link.reason.as_deref(), Some("create_refused"));
+        let run = jobs(&state.db)
+            .find_one(doc! {"active":true})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(requester::actionable(&state.db, &run, false).await.unwrap());
+        assert!(remote.created.lock().unwrap().is_empty());
+    })
+    .await;
+}
+
+async fn older_replica(db: &Database) {
+    let older = readiness::overlapping_test_replica(db).await;
+    readiness::remove_test_replica_capability(db, &older, "assistant:workspace-part-options-v1")
+        .await;
+}
+
+async fn retry_part(state: &AppState) {
+    let db = &state.db;
+    db.collection::<Link>(guild_link::COLLECTION_NAME)
+        .update_one(
+            doc! {"phase":"creating"},
+            doc! {"$currentDate":{"due_at":true}},
+        )
+        .await
+        .unwrap();
+    let row = requester::acquire(db, &state.guild.as_ref().unwrap().runtime_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!row.dispatched);
+    Box::pin(requester::drive(state, db, row, &Driver::default())).await;
+}
+
+#[tokio::test]
+async fn mixed_fleet_keeps_legacy_handoffs_and_blocks_new_part_options_before_reservation() {
+    assignment(async |state, chat, remote, mut args| {
+        let db = &state.db;
+        let prior = sibling(remote, 7, "completed");
+        sibling(remote, 8, "completed");
+        sibling(remote, 9, "working");
+        let mut parent = work();
+        parent["input"] = json!({"version":"001"});
+        *remote.returned.lock().unwrap() = Some(parent);
+        args["max_returns"] = json!(0);
+        let review = Box::pin(prepare(state, chat, CREATE, &args)).await.unwrap();
+        older_replica(db).await;
+        let result = Box::pin(review.execute(state, chat, CREATE, &args, false)).await;
+        assert!(
+            matches!(result, Err(AppError::ValidationError(_))),
+            "{result:?}"
+        );
+        args.as_object_mut().unwrap().remove("max_returns");
+        let tomorrow = Utc::now() + chrono::TimeDelta::days(1);
+        for (field, value) in [
+            ("copy_input", json!(true)),
+            ("max_attempts", json!(1)),
+            ("max_returns", json!(0)),
+            ("not_before", json!(tomorrow)),
+            ("due_at", json!(tomorrow)),
+            ("predecessor", json!("T-9")),
+            ("predecessors", json!(["T-7", "T-8"])),
+        ] {
+            args[field] = value;
+            let (reply, error) = Box::pin(execute_tool(state, chat, TOOL, &args)).await;
+            assert!(
+                error && reply.to_string().contains("not ready"),
+                "{field}: {reply}"
+            );
+            args.as_object_mut().unwrap().remove(field);
+        }
+        let links = db.collection::<Link>(guild_link::COLLECTION_NAME);
+        assert_eq!(links.count_documents(doc! {}).await.unwrap(), 0);
+        args["predecessor"] = json!("T-7");
+        *remote.fail_read.lock().unwrap() = Some((prior.clone(), 503));
+        let (reply, error) = Box::pin(execute_tool(state, chat, TOOL, &args)).await;
+        assert!(!error && reply["pending"] == true, "{reply}");
+        retry_part(state).await;
+        assert_eq!(
+            remote.created.lock().unwrap()[0].1["blocked_by"],
+            json!([prior])
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn loss_of_part_readiness_defers_an_undispatched_reservation() {
+    assignment(async |state, chat, remote, mut args| {
+        let id = sibling(remote, 8, "working");
+        args["predecessor"] = json!("T-8");
+        args["max_attempts"] = json!(1);
+        *remote.fail_read.lock().unwrap() = Some((id, 503));
+        let (reply, error) = Box::pin(execute_tool(state, chat, TOOL, &args)).await;
+        assert!(!error && reply["pending"] == true, "{reply}");
+        older_replica(&state.db).await;
+        retry_part(state).await;
+        assert!(remote.created.lock().unwrap().is_empty());
+        let link = state
+            .db
+            .collection::<Link>(guild_link::COLLECTION_NAME)
+            .find_one(doc! {"phase":"creating"})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!link.dispatched && link.sealed.is_some());
     })
     .await;
 }
