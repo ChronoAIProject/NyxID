@@ -6,7 +6,10 @@ use axum::{
 };
 use bson::{Document, doc};
 use chrono::{Duration, Utc};
-use mongodb::Database;
+use mongodb::{
+    Database,
+    event::{EventHandler, command::CommandEvent},
+};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use tower::ServiceExt;
@@ -15,7 +18,7 @@ use uuid::Uuid;
 use crate::{
     models::user::{COLLECTION_NAME as USERS, UserType},
     services::{
-        billing::grants,
+        billing::{grants, offers},
         feature_flag_service::{self, FlagTarget},
         role_service, security_readiness_service, token_service,
     },
@@ -42,7 +45,29 @@ async fn cookie(db: &Database, id: &str) -> String {
 
 impl Fixture {
     async fn new() -> Self {
-        let db = connect_transaction_test_database("billing_offers").await;
+        Self::with_db(connect_transaction_test_database("billing_offers").await).await
+    }
+
+    async fn observed() -> (Self, std::sync::mpsc::Receiver<Document>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let db = crate::test_utils::connect_replica_test_database_with_command_handler(
+            "billing_offers",
+            EventHandler::callback(move |event| {
+                if let CommandEvent::Started(event) = event
+                    && matches!(
+                        event.command.values().next().and_then(bson::Bson::as_str),
+                        Some("credit_offers" | "credit_grants")
+                    )
+                {
+                    let _ = tx.send(event.command);
+                }
+            }),
+        )
+        .await;
+        (Self::with_db(db).await, rx)
+    }
+
+    async fn with_db(db: Database) -> Self {
         role_service::seed_system_roles(&db).await.unwrap();
         let id = Uuid::new_v4().to_string();
         let mut admin = test_user(&id, UserType::Person);
@@ -124,7 +149,7 @@ impl Fixture {
         value
     }
 
-    async fn active(&self, max: i64) -> String {
+    async fn draft(&self, max: i64) -> String {
         self.enable().await;
         let body = json!({
             "request_id":Uuid::new_v4().to_string(),"title":" Credits ","amount":"1.000000000001",
@@ -147,6 +172,11 @@ impl Fixture {
         let id = offer["id"].as_str().unwrap();
         assert_eq!(offer["state"], "draft");
         assert_eq!(offer["title"], "Credits");
+        id.to_owned()
+    }
+
+    async fn active(&self, max: i64) -> String {
+        let id = self.draft(max).await;
         let active = self
             .ok(
                 "PATCH",
@@ -156,7 +186,7 @@ impl Fixture {
             )
             .await;
         assert_eq!(active["version"], 2);
-        id.to_string()
+        id
     }
 
     async fn claim(&self, id: &str, session: &str) -> (StatusCode, Value) {
@@ -675,7 +705,6 @@ async fn inactive_gate_stops_automatic_closure_and_claims_stop_at_end_time() {
     .await
     .unwrap();
     assert_eq!(f.claim(&id, &f.admin).await.1["details"]["reason"], "ended");
-    use crate::services::billing::offers;
     offers::end_due(&f.db, false).await.unwrap();
     feature_flag_service::set_platform_override(&f.db, FLAG, &FlagTarget::Global, false, "admin")
         .await
@@ -743,6 +772,8 @@ async fn claim_freezes_service_limits_and_has_no_schedule_or_transfer_authority(
     use crate::models::credit_grant::CreditGrant;
     let f = Fixture::new().await;
     let id = f.active(2).await;
+    let (_, session) = f.person().await;
+    assert_eq!(f.claim(&id, &session).await.1["restricted"], false);
     let mut service = crate::test_utils::test_auto_connected_catalog_service();
     service.id = "selected".into();
     service.slug = "selected-service".into();
@@ -757,6 +788,12 @@ async fn claim_freezes_service_limits_and_has_no_schedule_or_transfer_authority(
     });
     f.ok("PATCH", &format!("{ADMIN}/{id}"), &f.admin, edit)
         .await;
+    let path = format!("{PUBLIC}/{id}");
+    assert_eq!(
+        f.ok("GET", &path, &session, Value::Null).await["restricted"],
+        false
+    );
+    assert_eq!(f.claim(&id, &session).await.1["restricted"], false);
     let view = f
         .ok(
             "POST",
@@ -766,9 +803,21 @@ async fn claim_freezes_service_limits_and_has_no_schedule_or_transfer_authority(
         )
         .await;
     assert_eq!(view["restricted"], true);
+    f.ok(
+        "PATCH",
+        &format!("{ADMIN}/{id}"),
+        &f.admin,
+        json!({"version":3,"all_services":true,"service_refs":[],"service_limits":[]}),
+    )
+    .await;
+    assert_eq!(
+        f.ok("GET", &path, &f.admin, Value::Null).await["restricted"],
+        true
+    );
+    assert_eq!(f.claim(&id, &f.admin).await.1["restricted"], true);
     let grant =
         f.db.collection::<CreditGrant>("credit_grants")
-            .find_one(doc! {"offer_id":&id})
+            .find_one(doc! {"_id":view["receipt"]["id"].as_str().unwrap()})
             .await
             .unwrap()
             .unwrap();
@@ -780,4 +829,293 @@ async fn claim_freezes_service_limits_and_has_no_schedule_or_transfer_authority(
     assert_eq!(grant.service_limits[0].limit.to_string(), "0.5");
     assert_eq!(grant.service_limits[0].consumed.to_string(), "0");
     assert_eq!(grant.service_limits[0].reserved.to_string(), "0");
+}
+
+#[tokio::test]
+async fn receipt_replays_read_majority_committed_grants_and_offers_from_primary() {
+    use mongodb::options::{DatabaseOptions, ReadConcern, ReadPreference, SelectionCriteria};
+    let (mut f, commands) = Fixture::observed().await;
+    let id = f.active(1).await;
+    let receipt = f.claim(&id, &f.admin).await.1["receipt"].clone();
+    assert!(receipt["id"].is_string());
+    let weak = f.db.client().database_with_options(
+        f.db.name(),
+        DatabaseOptions::builder()
+            .read_concern(ReadConcern::local())
+            .selection_criteria(SelectionCriteria::ReadPreference(
+                ReadPreference::SecondaryPreferred { options: None },
+            ))
+            .build(),
+    );
+    let mut state = test_app_state(weak);
+    state.config.billing_allocations_enabled = true;
+    f.app = crate::app_router::build(state);
+    for (method, suffix) in [("GET", ""), ("POST", "/claim")] {
+        commands.try_iter().for_each(drop);
+        let replay = f
+            .ok(
+                method,
+                &format!("{PUBLIC}/{id}{suffix}"),
+                &f.admin,
+                json!({"version":2}),
+            )
+            .await;
+        assert_eq!(replay["receipt"], receipt);
+        let reads: Vec<_> = commands
+            .try_iter()
+            .filter(|c| c.contains_key("find"))
+            .collect();
+        for collection in ["credit_grants", "credit_offers"] {
+            let read = reads
+                .iter()
+                .find(|c| c.get_str("find") == Ok(collection))
+                .unwrap();
+            assert_eq!(
+                read.get_document("readConcern")
+                    .unwrap()
+                    .get_str("level")
+                    .unwrap(),
+                "majority"
+            );
+            assert!(
+                read.get_document("$readPreference")
+                    .ok()
+                    .is_none_or(|p| p.get_str("mode").ok() == Some("primary"))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn expired_draft_cannot_activate_at_the_database_deadline() {
+    let (f, commands) = Fixture::observed().await;
+    let id = f.draft(1).await;
+    let path = format!("{ADMIN}/{id}");
+    f.db.collection::<Document>("credit_offers")
+        .update_one(
+            doc! {"_id":&id},
+            doc! {"$set":{"ends_at":bson::DateTime::from_millis(0)}},
+        )
+        .await
+        .unwrap();
+    let (status, body) = f
+        .request(
+            "PATCH",
+            &path,
+            &f.admin,
+            json!({"version":1,"state":"active"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["details"]["reason"], "ended");
+    assert_eq!(
+        f.request("GET", &format!("{PUBLIC}/{id}"), "", Value::Null)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let end = offers::admin::timestamp(Utc::now() + Duration::days(1));
+    f.ok("PATCH", &path, &f.admin, json!({"version":1,"ends_at":end}))
+        .await;
+    commands.try_iter().for_each(drop);
+    f.ok(
+        "PATCH",
+        &path,
+        &f.admin,
+        json!({"version":2,"state":"active"}),
+    )
+    .await;
+    let write = commands
+        .try_iter()
+        .find(|c| c.contains_key("query"))
+        .unwrap();
+    assert_eq!(
+        write
+            .get_document("query")
+            .unwrap()
+            .get_document("$expr")
+            .unwrap(),
+        &doc! {"$gt":["$ends_at","$$NOW"]}
+    );
+}
+
+#[tokio::test]
+async fn expiry_compares_active_and_paused_offers_to_database_time() {
+    let (f, commands) = Fixture::observed().await;
+    let active = f.active(1).await;
+    let paused = f.active(1).await;
+    let future = f.active(1).await;
+    let draft = f.draft(1).await;
+    f.ok(
+        "PATCH",
+        &format!("{ADMIN}/{paused}"),
+        &f.admin,
+        json!({"version":2,"state":"paused"}),
+    )
+    .await;
+    let rows = f.db.collection::<Document>("credit_offers");
+    rows.update_many(
+        doc! {"_id":{"$ne":&future}},
+        doc! {"$set":{"ends_at":bson::DateTime::from_millis(0)}},
+    )
+    .await
+    .unwrap();
+    commands.try_iter().for_each(drop);
+    offers::end_due(&f.db, true).await.unwrap();
+    let update = commands
+        .try_iter()
+        .find(|c| c.contains_key("updates"))
+        .unwrap();
+    let filter = update.get_array("updates").unwrap()[0]
+        .as_document()
+        .unwrap()
+        .get_document("q")
+        .unwrap();
+    assert_eq!(
+        filter.get_document("$expr").unwrap(),
+        &doc! {"$lte":["$ends_at","$$NOW"]}
+    );
+    for (id, state) in [
+        (active, "ended"),
+        (paused, "ended"),
+        (future, "active"),
+        (draft, "draft"),
+    ] {
+        assert_eq!(
+            rows.count_documents(doc! {"_id":id,"state":state})
+                .await
+                .unwrap(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn skipped_expiry_preserves_failure_until_a_successful_retry() {
+    let f = Fixture::new().await;
+    let id = f.active(1).await;
+    f.db.collection::<Document>("credit_offers")
+        .update_one(
+            doc! {"_id":id},
+            doc! {"$set":{"ends_at":bson::DateTime::from_millis(0)}},
+        )
+        .await
+        .unwrap();
+    f.db.run_command(doc! {"collMod":"credit_offers","validator":{"state":"active"}})
+        .await
+        .unwrap();
+    let mut config = crate::test_utils::test_app_config();
+    config.billing_allocations_enabled = true;
+    let reconciler = crate::services::billing::reconcile::BillingReconciler::new(
+        f.db.clone(),
+        None,
+        std::sync::Arc::new(config),
+    );
+    let failure = async || {
+        f.db.collection::<Document>("coordination_leases")
+            .find_one(doc! {"_id":"billing:reconcile"})
+            .await
+            .unwrap()
+            .and_then(|r| {
+                r.get_document("checkpoint")
+                    .ok()?
+                    .get_document("failures")
+                    .ok()?
+                    .get_document("credit_offers")
+                    .ok()
+                    .cloned()
+            })
+    };
+    reconciler
+        .run_once_failing_for_test(&["credit_offers"])
+        .await;
+    let saved = failure().await.expect("failed expiry");
+    f.db.run_command(doc! {"collMod":"credit_offers","validator":{}})
+        .await
+        .unwrap();
+    feature_flag_service::set_platform_override(&f.db, FLAG, &FlagTarget::Global, false, "admin")
+        .await
+        .unwrap();
+    reconciler.run_once().await.unwrap();
+    assert_eq!(failure().await, Some(saved));
+    f.enable().await;
+    reconciler.run_once().await.unwrap();
+    assert_eq!(failure().await, None);
+}
+
+#[tokio::test]
+async fn admin_claims_show_current_profiles_and_keep_erased_claimants() {
+    let f = Fixture::new().await;
+    let id = f.active(2).await;
+    let (live, session) = f.person().await;
+    let (erased, other) = f.person().await;
+    for cookie in [&session, &other] {
+        assert_eq!(f.claim(&id, cookie).await.0, StatusCode::OK);
+    }
+    let users = f.db.collection::<Document>(USERS);
+    users.delete_one(doc! {"_id":&erased}).await.unwrap();
+    let profile = test_user(&live, UserType::Person);
+    let page = f
+        .ok(
+            "GET",
+            &format!("{ADMIN}/{id}/claims"),
+            &f.admin,
+            Value::Null,
+        )
+        .await;
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let present = items.iter().find(|c| c["user_id"] == live).unwrap();
+    assert_eq!(present["user_name"], profile.display_name.unwrap());
+    assert_eq!(present["user_email"], profile.email);
+    let absent = items.iter().find(|c| c["user_id"] == erased).unwrap();
+    assert_eq!(absent["user_name"], Value::Null);
+    assert_eq!(absent["user_email"], Value::Null);
+}
+
+#[tokio::test]
+async fn signed_in_ineligible_accounts_keep_offer_state_precedence() {
+    let f = Fixture::new().await;
+    let id = f.active(1).await;
+    let path = format!("{PUBLIC}/{id}");
+    let (user, session) = f.person().await;
+    for (pending, deleting, kind) in [
+        (true, false, "person"),
+        (false, true, "person"),
+        (false, false, "org"),
+    ] {
+        f.db.collection::<Document>(USERS)
+            .update_one(
+                doc! {"_id": &user},
+                doc! {"$set":{
+                    "platform_personal_retirement_pending": pending,
+                    "platform_personal_deleting": deleting,
+                    "user_type": kind,
+                }},
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            f.ok("GET", &path, &session, Value::Null).await["state"],
+            "not_eligible"
+        );
+    }
+    for (fields, expected) in [
+        (doc! {"count":1_i64}, "all_claimed"),
+        (
+            doc! {"starts_at":bson::DateTime::from_chrono(Utc::now()+Duration::hours(1))},
+            "not_started",
+        ),
+        (doc! {"state":"paused"}, "paused"),
+        (doc! {"state":"ended"}, "ended"),
+    ] {
+        f.db.collection::<Document>("credit_offers")
+            .update_one(doc! {"_id":&id}, doc! {"$set":fields})
+            .await
+            .unwrap();
+        assert_eq!(
+            f.ok("GET", &path, &session, Value::Null).await["state"],
+            expected
+        );
+    }
 }

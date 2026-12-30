@@ -704,7 +704,7 @@ fn every_export_path_exists_in_serialized_storage_models() {
 }
 
 #[tokio::test]
-async fn credit_offer_export_only_includes_own_claims() {
+async fn credit_offer_export_only_includes_own_claims_newest_first() {
     use crate::models::credit_offer::{CLAIMS_COLLECTION_NAME, COLLECTION_NAME};
     let db = crate::test_utils::connect_transaction_test_database("export_credit_offer").await;
     let owner = uuid::Uuid::new_v4().to_string();
@@ -715,18 +715,32 @@ async fn credit_offer_export_only_includes_own_claims() {
         ))
         .await
         .unwrap();
-    let mut own = model_fixture(CLAIMS_COLLECTION_NAME);
-    own.insert("user_id", &owner);
+    let own = |id: &str, time: i64| {
+        let mut claim = model_fixture(CLAIMS_COLLECTION_NAME);
+        claim.insert("_id", id);
+        claim.insert("offer_id", format!("offer-{id}"));
+        claim.insert("user_id", &owner);
+        claim.insert("claimed_at", bson::DateTime::from_millis(time));
+        claim
+    };
     let mut other = model_fixture(CLAIMS_COLLECTION_NAME);
     other.insert("_id", "other");
     db.collection(CLAIMS_COLLECTION_NAME)
-        .insert_many([own, other])
+        .insert_many([own("z", 1), own("a", 2), own("b", 2), other])
         .await
         .unwrap();
     let export = build(&db, &owner).await.unwrap();
     let claims = &export.sections["billing"][CLAIMS_COLLECTION_NAME];
-    assert_eq!(claims.total_count, 1);
-    assert_eq!(claims.items[0]["user_id"], owner);
+    assert_eq!(claims.total_count, 3);
+    assert!(claims.items.iter().all(|claim| claim["user_id"] == owner));
+    assert_eq!(
+        claims
+            .items
+            .iter()
+            .map(|c| c["offer_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["offer-b", "offer-a", "offer-z"]
+    );
     assert!(!export.sections["billing"].contains_key(COLLECTION_NAME));
     for name in [COLLECTION_NAME, CLAIMS_COLLECTION_NAME] {
         assert_eq!(
