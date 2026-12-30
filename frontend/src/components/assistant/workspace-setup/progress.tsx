@@ -1,3 +1,4 @@
+import { assignmentLabels } from "@/lib/assistant/nyxbot-labels";
 import { workspaceLimit } from "@/lib/assistant/workspace-limit";
 import { useAppForm } from "@/components/ui/form";
 import { Input } from "@/components/ui/input";
@@ -81,7 +82,7 @@ export function ComputerLinks({ card, scope, compact }: { card: Proposal; scope:
 
 type OnStopped = (card: Proposal) => void;
 
-export function Progress({ card, scope, onStopped }: { card: Proposal; scope: Scope; onStopped?: OnStopped }) {
+export function Progress({ card, scope, onStopped, refresh }: { card: Proposal; scope: Scope; onStopped?: OnStopped; refresh?: () => void }) {
   const change = useProposalChange(scope, card);
   if (!card.progress) return null;
   const { status, workspace_id: workspace, steps } = card.progress;
@@ -93,30 +94,70 @@ export function Progress({ card, scope, onStopped }: { card: Proposal; scope: Sc
   const replacePrefix = status === "paused" && steps.some(step => step.reason === "prefix_taken");
   const canRetry = status === "paused" && !replacePrefix && !permissions.length && (!needsReview || steps.some(step => step.status === "blocked" && !permanent(step)));
   if (card.plan.workspace_id) {
-    const made = steps.filter(s => s.kind === "agent" && s.status === "done" && s.index !== null)
-      .map(s => card.agents[s.index!]?.name).join(", ");
-    const removed = steps.some(s => s.reason === "removed");
+    const { removal_review, coordinator_unavailable, coordinator_missing } = card.progress;
+    const agents = steps.flatMap(step => {
+      const agent = step.kind === "agent" && step.index !== null && step.status === "done" && card.agents[step.index];
+      return agent ? [{ step, agent }] : [];
+    });
+    const made = agents.filter(({ agent, step }) => agent.kind === "new_specialist" && step.reason !== "removed");
+    const removable = made.filter(({ step }) => !step.live_coordinator).map(({ agent }) => agent.name);
+    const removed = agents.filter(({ step }) => step.reason === "removed").map(({ agent }) => agent.name);
+    const appointed = steps.some(s => s.kind === "coordinator" && s.status === "done")
+      && card.agents.find(agent => agent.ref === card.plan.coordinator);
+    const uncertain = stopped && steps.some(s => s.kind === "coordinator" && s.reason === "unknown");
+    const checkCoordinator = uncertain || (stopped && (coordinator_missing || coordinator_unavailable));
+    const tools = { off: t("Receive work only"), read: t("Read work and agents"), read_and_create: t("Read and create work") };
     const title = {
-      running: t("Adding specialists…"), complete: t("The team can assign work now."),
-      paused: t("Setup needs your attention"), stopped: removed ? t("Specialists removed") : t("Setup stopped"),
+      running: card.plan.coordinator && !appointed ? t("Appointing coordinator…") : t("Adding specialists…"),
+      complete: card.plan.coordinator ? t("Coordinator appointed") : t("The team can assign work now."),
+      paused: t("Setup needs your attention"), stopped: t("Setup stopped"),
     }[status];
     return <section className="space-y-3">
       <p role="status" className="type-body-strong">{title}</p>
-      {made && !removed && status !== "complete" && <p>{t("Created in your account")} · <bdi>{made}</bdi></p>}
+      {appointed && <p>{t("{{name}} was appointed coordinator.", { name: appointed.name })}</p>}
+      {uncertain && <p className="text-ask">{t("The appointment may have succeeded. Check the coordinator in Workspace settings.")}</p>}
+      {stopped && coordinator_missing && <p className="text-ask">{t("This workspace has no coordinator. Choose one in Workspace settings.")}</p>}
+      {stopped && coordinator_unavailable && <p className="text-ask">{t("We couldn’t verify the coordinator after removal. Check Workspace settings.")}</p>}
+      {!!made.length && status !== "complete" && <p>{t("Created in your account")} · <bdi>{made.map(({ agent }) => agent.name).join(", ")}</bdi></p>}
+      {!!removed.length && <p>{t("Specialists removed")} · <bdi>{removed.join(", ")}</bdi></p>}
+      {agents.map(({ agent, step: { active_share, share_pending } }) => active_share
+        ? <div key={agent.ref} className="space-y-1">
+            <p className="type-body-strong">{t("{{name}} is still shared.", { name: agent.name })}</p>
+            <p>{t("Workspace tools")} · {tools[active_share.tools]}</p>
+            <p>{t("Who can assign work")} · {assignmentLabels()[active_share.access]}</p>
+          </div>
+        : share_pending && <p key={agent.ref}>{t("Sharing is still pending for {{name}}.", { name: agent.name })}</p>)}
       {canStop && <StepList card={card} show="left" />}
-      {status === "paused" && <div className="space-y-2">
-        {made && <p>{t("The team cannot use every specialist yet. Removal deletes all specialists created by this plan and withdraws their shares.")}</p>}
-        <div className="flex flex-wrap gap-2">
-          {canRetry && <Button disabled={change.isPending} onClick={() => change.mutate({ resume: true })}>{t("Continue")}</Button>}
-          {made ? <Button variant="quiet" disabled={change.isPending} onClick={() => change.mutate({ remove: true }, { onSuccess: onStopped })}>
-            {t("Remove created specialists")}
-          </Button> : <Button variant="quiet" disabled={change.isPending} onClick={() => change.mutate({ stop: true }, { onSuccess: onStopped })}>
+      {canStop && <div className="space-y-2">
+        {canRetry && <Button disabled={change.isPending} onClick={() => change.mutate({ resume: true })}>{t("Continue")}</Button>}
+        <div className="flex flex-wrap items-center gap-2 border-t border-line pt-2">
+          <Button variant="quiet" disabled={change.isPending} onClick={() => change.mutate({ stop: true }, { onSuccess: onStopped })}>
             {t("Stop setup")}
-          </Button>}
+          </Button>
+          <p className="min-w-40 flex-1 text-muted-foreground">{t("What was created stays. The remaining steps won’t run.")}</p>
         </div>
       </div>}
-      {status === "complete" && workspace && <a className="type-action-link text-violet-deep" href={"/assistant/workspaces?workspace=" + workspace + "&map=team"}>{t("Open workspace")}</a>}
-      {change.error && <Problem error={change.error} />}
+      {status === "paused" && !!made.length && <div className="space-y-2 border-t border-line pt-2">
+        {made.map(({ step, agent }) => step.live_coordinator &&
+          <p key={agent.ref}>{t("Choose another coordinator before removing {{name}}.", { name: agent.name })}</p>)}
+        {coordinator_unavailable && <p>{t("Removal is unavailable until the current coordinator can be checked.")}</p>}
+        {change.data?.progress?.status === "paused" && change.variables && "removal_review" in change.variables &&
+          <p role="status">{t("The team changed. Review the updated list before removing anyone.")}</p>}
+        {removal_review && !coordinator_unavailable && !!removable.length && <>
+          <p>{t("Removal deletes these specialists and withdraws their shares.")} <bdi>{removable.join(", ")}</bdi></p>
+          <Button variant="quiet" disabled={change.isPending} onClick={() => change.mutate({ removal_review }, {
+            onSuccess: next => { if (next.progress?.status === "stopped") onStopped?.(next); },
+          })}>{t("Remove created specialists")}</Button>
+        </>}
+        {refresh && <Button variant="text" disabled={change.isPending} onClick={refresh}>{t("Refresh")}</Button>}
+      </div>}
+      {workspace && status !== "running" && <a className="type-action-link text-violet-deep"
+        href={"/assistant/workspaces?workspace=" + workspace + (checkCoordinator ? "&settings=1" : "&map=team")}>
+        {checkCoordinator ? t("Open workspace settings") : t("Open workspace")}
+      </a>}
+      {change.error?.message === "400" && change.variables && "removal_review" in change.variables
+        ? <p role="alert" className="text-ask">{t("We couldn’t remove the specialists. Try again in a moment.")}</p>
+        : change.error && <Problem error={change.error} />}
     </section>;
   }
   const title = {
@@ -161,7 +202,7 @@ export function Progress({ card, scope, onStopped }: { card: Proposal; scope: Sc
   </section>;
 }
 
-function Summary({ scope, card, onStopped }: { scope: Scope; card: Proposal; onStopped?: OnStopped }) {
+function Summary({ scope, card, onStopped, refresh }: { scope: Scope; card: Proposal; onStopped?: OnStopped; refresh?: () => void }) {
   const open = useOpenWorkspaceChat();
   return <article className="space-y-3 rounded-2xl border border-line bg-box p-4">
     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -170,7 +211,7 @@ function Summary({ scope, card, onStopped }: { scope: Scope; card: Proposal; onS
         <Button variant="text" data-workspace-chat={scope.conversation} aria-haspopup="dialog"
           onClick={event => open(scope.conversation, event.currentTarget)}>{t("Open in chat")}</Button>}
     </div>
-    <Progress card={card} scope={scope} onStopped={onStopped} />
+    <Progress card={card} scope={scope} onStopped={onStopped} refresh={refresh} />
   </article>;
 }
 
@@ -178,7 +219,7 @@ function PendingCard({ scope, row, onStopped }: { scope: Scope; row: Reference; 
   const query = useProposal(scope, row);
   if (query.error) return <Problem error={query.error} retry={() => void query.refetch()} />;
   if (!query.data) return null;
-  return <Summary scope={scope} card={query.data} onStopped={onStopped} />;
+  return <Summary scope={scope} card={query.data} onStopped={onStopped} refresh={() => void query.refetch()} />;
 }
 
 export function PendingSetups({ owner, revision, workspace }: { owner: string; revision: number; workspace?: string }) {

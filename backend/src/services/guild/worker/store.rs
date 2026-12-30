@@ -1,5 +1,6 @@
 use super::super::capacity::{self, Budget, Wait};
 use super::*;
+use crate::models::assistant_agent;
 use crate::services::{erasure_admission, transaction_service};
 use futures::TryStreamExt;
 use mongodb::{
@@ -81,6 +82,44 @@ pub(super) fn jobs(db: &Database) -> mongodb::Collection<Run> {
     db.collection(COLLECTION_NAME)
 }
 
+fn leaders(owner: &str) -> Document {
+    doc! {"user_id":owner,"$or":[{"kind":"nyxbot"},{"coordinator_workspaces.0":{"$exists":true}}]}
+}
+
+// A lead's turns need distinct keys in the active (agent_id, parked) index.
+// Bare row IDs are reserved for waits between turns.
+const TURN_PREFIX: &str = "turn:";
+
+fn turn_marker(row: &Run) -> String {
+    format!("{TURN_PREFIX}{}", row.id)
+}
+
+// The appointment can end while goals run. Their markers still hold the
+// single turn of an ordinary specialist.
+fn holds_turn() -> Vec<Document> {
+    vec![
+        doc! {"parked":{"$exists":false}},
+        doc! {"parked":{"$regex":format!("^{TURN_PREFIX}")}},
+    ]
+}
+
+pub(in crate::services::guild) async fn leads(
+    db: &Database,
+    tx: &mut mongodb::ClientSession,
+    owner: &str,
+    agent: &str,
+) -> AppResult<bool> {
+    let mut filter = leaders(owner);
+    filter.insert("_id", agent);
+    Ok(db
+        .collection::<Document>(assistant_agent::COLLECTION_NAME)
+        .find_one(filter)
+        .projection(doc! {"_id":1})
+        .session(tx)
+        .await?
+        .is_some())
+}
+
 async fn allow_another_goal(db: &Database, row: &Run) -> AppResult<bool> {
     if row.phase != "offered"
         || db
@@ -123,7 +162,8 @@ async fn allow_another_goal(db: &Database, row: &Run) -> AppResult<bool> {
     )
     .await?;
     runs.update_many(
-        doc! {"active":true,"parked":{"$exists":true},"$nor":[{"phase":"settled","has_children":true}]},
+        doc! {"active":true,"parked":{"$exists":true},"$nor":[{"phase":"settled","has_children":true}],
+        "$expr":{"$ne":["$parked",{"$concat":[TURN_PREFIX,"$_id"]}]}},
         doc! {"$unset":{"parked":1}},
     )
     .await?;
@@ -509,13 +549,16 @@ async fn taken(
         doc! {"$match":{"user_id":owner,"active":true,"item":&text}},
         doc! {"$facet":{
             "items":[{"$project":{"_id":0,"workspace_id":1,"item":1}}],
-            "holders":[{"$match":{"parked":{"$exists":false}}},{"$project":{"agent_id":1}}],
+            "holders":[{"$match":{"$or":holds_turn()}},{"$project":{"agent_id":1}}],
             "returning":[{"$match":returning_parent()},{"$project":{"agent_id":1}}],
             "counts":[{"$group":{"_id":"$agent_id","n":{"$sum":1}}}]
         }},
+        doc! {"$set":{"busy":{"$setUnion":["$holders.agent_id","$returning.agent_id"]}}},
+        doc! {"$lookup":{"from":assistant_agent::COLLECTION_NAME,"localField":"busy","foreignField":"_id",
+        "pipeline":[{"$match":leaders(owner)},{"$project":{"_id":1}}],"as":"leads"}},
         doc! {"$project":{
-            "items":1,"holders":"$holders.agent_id","active":"$counts._id",
-            "agents":{"$setUnion":["$holders.agent_id","$returning.agent_id",
+            "items":1,"holders":{"$setDifference":["$holders.agent_id","$leads._id"]},"active":"$counts._id",
+            "agents":{"$setUnion":[{"$setDifference":["$busy","$leads._id"]},
                 {"$map":{"input":{"$filter":{"input":"$counts","cond":{"$gte":["$$this.n",limits::OPEN_GOALS_PER_AGENT]}}},"in":"$$this._id"}}]}
         }},
     ];
@@ -581,12 +624,16 @@ fn eligible(
     } else if !taken.goals.is_empty() {
         filter.insert("$and", vec![doc! {"$or":[resumed,{"$nor":taken.goals}]}]);
     }
-    // An unmarked parent from an older worker holds its own turn.
-    let mut parent = returning_parent();
-    parent.extend(doc! {"user_id":&row.user_id,"runtime_id":&row.runtime_id,
-    "$or":[{"parked":{"$exists":false}},{"agent_id":{"$nin":taken.holders}}]});
+    // A wake can only make an offer due. The parent already has a worker
+    // and still competes in turn() when the offer checks its place.
+    if !waking {
+        let mut parent = returning_parent();
+        parent.extend(doc! {"user_id":&row.user_id,"runtime_id":&row.runtime_id,
+        "$or":[{"parked":{"$exists":false}},{"agent_id":{"$nin":taken.holders}}]});
+        filter = doc! {"$or":[filter,parent]};
+    }
     vec![
-        doc! {"$match":{"$or":[filter,parent]}},
+        doc! {"$match":filter},
         doc! {"$project":{"workspace_id":1,"sequence":1,"created_at":{"$ifNull":["$synthesis_wait.since","$created_at"]}}},
         doc! {"$sort":{"created_at":1,"sequence":1,"_id":1}},
     ]
@@ -713,7 +760,9 @@ enum Attempt {
     },
     /// Everything allows a start. Only an attempt that holds the owner's
     /// write row may take the slot.
-    Ready,
+    Ready {
+        leads: bool,
+    },
     Waits(Line),
 }
 
@@ -817,7 +866,10 @@ pub(super) async fn synthesis_turn(db: &Database, row: &Run) -> AppResult<bool> 
             return Ok(false);
         }
     }
-    Ok(matches!(attempt(db, row, false).await?, Attempt::Ready))
+    Ok(matches!(
+        attempt(db, row, false).await?,
+        Attempt::Ready { .. }
+    ))
 }
 
 // Recheck inside the admission transaction, before consuming any receipts.
@@ -827,14 +879,11 @@ pub(super) async fn admit_synthesis(
     db: &Database,
     tx: &mut mongodb::ClientSession,
     row: &Run,
-) -> AppResult<()> {
-    if !matches!(
-        attempt_in_session(db, tx, row, false, false).await?,
-        Attempt::Ready
-    ) {
-        return Err(AppError::AssistantTurnActive);
+) -> AppResult<Option<String>> {
+    match attempt_in_session(db, tx, row, false, false).await? {
+        Attempt::Ready { leads } => Ok(leads.then(|| turn_marker(row))),
+        _ => Err(AppError::AssistantTurnActive),
     }
-    Ok(())
 }
 
 /// Whether this offer went back to waiting. Most offers of a long line only
@@ -866,7 +915,7 @@ pub(super) async fn reserve(db: &Database, row: &Run) -> AppResult<Option<Run>> 
             follow(db, row, line).await;
             Ok(None)
         }
-        Attempt::Ready => Err(invalid()),
+        Attempt::Ready { .. } => Err(invalid()),
     }
 }
 
@@ -942,15 +991,17 @@ async fn attempt_in_session(
             }
         }
     }
+    let leads = leads(db, &mut *tx, &row.user_id, &row.agent_id).await?;
     if row.phase == "settled" && row.has_children {
         if free == 0
-            || jobs
-                .count_documents(doc! {"active":true,"agent_id":&row.agent_id,
-                "_id":{"$ne":&row.id},"parked":{"$exists":false}})
-                .limit(1)
-                .session(&mut *tx)
-                .await?
-                != 0
+            || (!leads
+                && jobs
+                    .count_documents(doc! {"active":true,"agent_id":&row.agent_id,
+                    "_id":{"$ne":&row.id},"$or":holds_turn()})
+                    .limit(1)
+                    .session(&mut *tx)
+                    .await?
+                    != 0)
         {
             return Ok(Attempt::Waits(Line::Quiet));
         }
@@ -974,7 +1025,7 @@ async fn attempt_in_session(
             )
             .await?
             {
-                Turn::Mine => Attempt::Ready,
+                Turn::Mine => Attempt::Ready { leads },
                 Turn::Other(_) => Attempt::Waits(Line::Quiet),
             },
         );
@@ -985,17 +1036,17 @@ async fn attempt_in_session(
     }
     // Check both active indexes independently of owner capacity. Another
     // person's agent can still hold the item after a reassignment.
-    let mut agent = doc! {"agent_id":&row.agent_id};
-    if open {
-        agent.insert(
-            "$or",
-            vec![doc! {"parked":{"$exists":false}}, returning_parent()],
-        );
+    let mut conflicts = vec![doc! {"workspace_id":&row.workspace_id,"item":&row.item}];
+    if !open {
+        conflicts.push(doc! {"agent_id":&row.agent_id});
+    } else if !leads {
+        let mut busy = holds_turn();
+        busy.push(returning_parent());
+        conflicts.push(doc! {"agent_id":&row.agent_id,"$or":busy});
     }
     if let Some(holder) = db
         .collection::<Document>(COLLECTION_NAME)
-        .find_one(doc! {"active":true,"$or":[agent,
-        {"workspace_id":&row.workspace_id,"item":&row.item}]})
+        .find_one(doc! {"active":true,"$or":conflicts})
         .projection(doc! {"user_id":1})
         .session(&mut *tx)
         .await?
@@ -1033,7 +1084,7 @@ async fn attempt_in_session(
                 windows.notify(db, tx).await?;
             } else if !windows.notified(db, tx).await? {
                 // The first notice of a window needs the owner's write row.
-                return Ok(Attempt::Ready);
+                return Ok(Attempt::Ready { leads });
             }
             let line = if wait.reason == capacity::Reason::Root {
                 Line::Pass
@@ -1055,15 +1106,18 @@ async fn attempt_in_session(
         }
     }
     if !admit {
-        return Ok(Attempt::Ready);
+        return Ok(Attempt::Ready { leads });
     }
     let mut filter = local(row);
     filter.insert("phase", "offered");
-    let set = doc! {
+    let mut set = doc! {
         "phase":"claiming","active":true,"continuation":continuing,"local_wait":null,
         "wait_signal":Wait::clear_signal(),"capacity_wait":false,"sent_at":"$$NOW",
         "deadline":{"$add":["$$NOW",i64::from(limits::RUN_MINUTES)*60_000]}
     };
+    if leads {
+        set.insert("parked", turn_marker(row));
+    }
     let reserved = jobs
         .find_one_and_update(filter, vec![doc! {"$set":set}])
         .session(tx)

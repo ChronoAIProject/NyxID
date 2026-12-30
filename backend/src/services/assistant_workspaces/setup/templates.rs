@@ -39,12 +39,38 @@ pub(crate) async fn visible(db: &mongodb::Database, owner: &str) -> bool {
             .is_ok()
 }
 
-pub(super) async fn plan_ready(state: &AppState, plan: &Plan) -> Result<()> {
-    if plan.departments.len() > 12 {
-        security_readiness_service::require_serving(&state.db, READY).await?;
-    }
-    Ok(())
+// Capture only the fleet requirements on a ticket. Support itself can
+// change between a step's initial check and its final dispatch.
+#[derive(Clone, Copy)]
+pub(super) struct PlanRequirements {
+    coordinator: bool,
+    large_team: bool,
 }
+
+impl PlanRequirements {
+    pub(super) fn for_plan(plan: &Plan) -> Self {
+        Self {
+            coordinator: plan.appoints() || plan.agents.iter().any(|a| a.job.chars().count() > 240),
+            large_team: plan.departments.len() > 12,
+        }
+    }
+
+    pub(super) async fn check(self, state: &AppState) -> Result<()> {
+        if self.coordinator {
+            security_readiness_service::require_serving(&state.db, plans::COORDINATOR_READY)
+                .await?;
+        }
+        if self.large_team {
+            security_readiness_service::require_serving(&state.db, READY).await?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn plan_ready(state: &AppState, plan: &Plan) -> Result<()> {
+    PlanRequirements::for_plan(plan).check(state).await
+}
+
 pub(super) async fn restore(
     state: &AppState,
     plan: &mut Plan,
@@ -52,6 +78,15 @@ pub(super) async fn restore(
     owner: &str,
 ) -> Result<()> {
     plan_ready(state, plan).await?;
+    restore_template(state, plan, payload, owner).await
+}
+
+pub(super) async fn restore_template(
+    state: &AppState,
+    plan: &mut Plan,
+    payload: &Value,
+    owner: &str,
+) -> Result<()> {
     if let Some(value) = payload.get("template") {
         if !visible(&state.db, owner).await {
             return Err(Error::Missing);
@@ -187,4 +222,4 @@ async fn draft(
     Ok(result)
 }
 
-pub(super) use library::{VacancyChange, snapshot};
+pub(super) use library::{VacancyChange, coordinator_vacancy, snapshot};

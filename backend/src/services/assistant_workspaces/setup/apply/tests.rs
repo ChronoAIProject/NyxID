@@ -31,7 +31,15 @@ struct Receiver {
     workspace_lookups: usize,
     filtered_departments: usize,
     fail_workspace: bool,
+    deny_workspace_read: bool,
     lose_join: bool,
+    lose_appointment: bool,
+    refuse_appointment: Option<u16>,
+    next_appointment: Option<Value>,
+    signal_list: Option<Arc<tokio::sync::Notify>>,
+    later_coordinator: bool,
+    missing_incumbent: bool,
+    team_pages: usize,
     start_decision: Option<Value>,
     transient: Option<u16>,
     refusal: Option<&'static str>,
@@ -156,12 +164,28 @@ fn respond(
             r.place = body.clone();
             body
         }
-        ("GET", p) if p.ends_with(WS) => r.place.clone(),
+        ("GET", p) if p.ends_with(WS) && r.deny_workspace_read => {
+            return ResponseTemplate::new(403);
+        }
+        ("GET", p) if p.ends_with(WS) => {
+            let read = r.place.clone();
+            if let Some(new) = r.next_appointment.take() {
+                r.place["coordinator"] = new;
+                r.place["revision"] = json!(3);
+            }
+            read
+        }
         ("PATCH", p) if p.ends_with(WS) => {
             assert_eq!(req.headers["if-match"], "\"1\"");
             assert_eq!(body["coordinator_reads_all"], true);
+            if let Some(status) = r.refuse_appointment.take() {
+                return ResponseTemplate::new(status);
+            }
             r.place["coordinator"] = body["coordinator"].clone();
             r.place["revision"] = json!(2);
+            if std::mem::take(&mut r.lose_appointment) {
+                return ResponseTemplate::new(503);
+            }
             r.place.clone()
         }
         ("GET", "/v1/runtimes") => {
@@ -184,10 +208,41 @@ fn respond(
             json!({"items":r.connections})
         }
         ("GET", p) if p.ends_with("/team") => {
-            let d = &r.departments[0];
-            json!({"departments":[{"id":d["id"],"name":d["name"],"leader":d["leader"]["id"],
-             "revision":d["revision"],"person":false,"member_count":2,"max_concurrent_runs":6}],
-             "agents":[],"partial":false,"as_of":"0000000000000000001"})
+            r.team_pages += 1;
+            let later = req
+                .url
+                .query_pairs()
+                .any(|(k, v)| k == "cursor" && v == "second");
+            if r.later_coordinator && !later {
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "departments":[],"agents":[],"coordinator":r.place["coordinator"],
+                    "partial":true,"as_of":"0000000000000000001","next_cursor":"second"
+                }));
+            }
+            if r.missing_incumbent {
+                return ResponseTemplate::new(503);
+            }
+            let departments: Vec<_> = r
+                .departments
+                .iter()
+                .map(|d| {
+                    json!({"id":d["id"],"name":d["name"],"leader":d["leader"]["id"],
+             "revision":d["revision"],"person":false,"member_count":2,"max_concurrent_runs":6})
+                })
+                .collect();
+            let agents: Vec<_> = r
+                .agents
+                .iter()
+                .filter(|a| a["id"] == r.place["coordinator"])
+                .map(|a| {
+                    json!({"id":a["id"],"name":a["name"],"runtime_id":a["runtime_id"],
+                    "runtime_name":"local","external_id":a["external_id"],"revision":1,
+                    "state":"active","enabled":true,"connected":true,"department_count":0,
+                    "department_ids":[],"capabilities":[],"active_runs":0,"max_concurrent_runs":2})
+                })
+                .collect();
+            json!({"departments":departments,"coordinator":r.place["coordinator"],
+             "agents":agents,"partial":false,"as_of":"0000000000000000001"})
         }
         ("GET", p) if p.ends_with("/members") => {
             json!({"items":[{"id":MEMBER,"revision":1,"subject":owner,"display_name":"Test","role":"owner","effective_role":"owner","active":true,"created_at":NOW}]})
@@ -214,6 +269,9 @@ fn respond(
                         .unwrap_or_else(|| json!({"allowed":true,"obstacles":[]}));
                 }
             }
+            if let Some(signal) = r.signal_list.take() {
+                signal.notify_one();
+            }
             if !req
                 .url
                 .query_pairs()
@@ -233,6 +291,13 @@ fn respond(
             json!({"items":&items[offset..end],"next_cursor":(end<items.len()).then(||end.to_string())})
         }
         ("GET", p) if p.contains("/agents/") => {
+            if r.missing_incumbent
+                && r.place["coordinator"]
+                    .as_str()
+                    .is_some_and(|id| p.ends_with(id))
+            {
+                return ResponseTemplate::new(404);
+            }
             let mut row = r
                 .agents
                 .iter()
@@ -614,7 +679,7 @@ async fn creation_crash_after_every_receipt_two_replicas_share_and_goal_once() {
         // Kill this replica after commit, before the next step or lease release.
         expire(db, id).await;
         assert!(
-            Ticket::new(&mine, run, slot, person)
+            Ticket::new(&mine, run, slot, person, &plan)
                 .update(&f.state, doc! {"creation.paused":true})
                 .await
                 .is_err()
@@ -1358,6 +1423,7 @@ async fn creation_stop_and_resume_reuses_keys_survives_draft_expiry_and_skips_go
     let resume = || {
         Request::Resume(JobRequest {
             key_prefix: None,
+            removal_review: None,
             version: 3,
             digest: card["digest"].as_str().unwrap().into(),
         })
@@ -1477,6 +1543,9 @@ async fn creation_revoked_key_blocks_only_its_branch_and_never_replays_after_sev
 fn decision(card: &Value) -> JobRequest {
     JobRequest {
         key_prefix: None,
+        removal_review: card["progress"]["removal_review"]
+            .as_str()
+            .map(str::to_owned),
         version: card["version"].as_i64().unwrap(),
         digest: card["digest"].as_str().unwrap().into(),
     }
@@ -1504,7 +1573,7 @@ async fn creation_stop_fences_a_leased_worker_preserves_receipts_and_never_start
     Box::pin(execute(&initial, 0)).await.unwrap();
     let leased = store::current(db, &f.owner, id).await.unwrap();
     let run = leased.creation.as_ref().unwrap();
-    let ticket = Ticket::new(&leased, run, 1, person);
+    let ticket = Ticket::new(&leased, run, 1, person, &plan);
     let stranger = Person {
         user: Uuid::new_v4(),
         sid: person.sid,

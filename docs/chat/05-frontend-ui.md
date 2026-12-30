@@ -874,6 +874,14 @@ no choice selected. A link with `workspace` and `ask` alone opens a workspace-wi
 question under the same checks. Opening a link sends no answer. Links work at phone widths. This page
 is separate from Sandbox storage.
 
+In the Agents list, agent details, Map and Activity, match the agent ID
+to the [agent directory](14-guild.md#map-reads). Show the current
+`runs_with` model, effort and permission on one tertiary line separated
+by middle dots. Truncate with the full text in the title. On Team, place
+it below the computer label. Omit missing parts and empty lines. Use
+**Default model** for `default_model` and keep the historical model on
+each run separate.
+
 **Chat** opens a right-hand panel over the current workspace. The workspace
 keeps its selection, filters, scroll, map position and live updates. The map
 remains interactive beside the panel on desktop. On phones the panel fills
@@ -1267,10 +1275,36 @@ When the plan names an existing workspace, keep one card visible throughout.
 Show the destination and each new specialist's name, duty, department,
 access, assignment rules and payer. **Edit access** opens the person's
 choices. **Create and share** authorizes the displayed team in one click.
-**Decline** stops the plan. Show which specialists exist and which steps
-remain. Offer **Continue** for retryable pauses and removal of the specialists
-created by the job. After a decision, only show the return action when
-offered by NyxID. Fetch the checked address at the time of the click.
+For a coordinator show the specialist, who they replace, visibility of all
+work and permission to create and assign work. **Share and appoint** confirms
+the team and replacement together. When the incumbent's name is unavailable,
+say the specialist replaces the current coordinator. An existing specialist
+keeps its settings. **Decline** stops an undecided plan.
+
+After confirmation, fold the reviewed access into details. Show the
+completed appointment even if a later check fails. Keep active shares,
+tool grants and assignment choices visible on paused and stopped cards.
+Offer **Continue** for retryable pauses and **Stop setup** separately to
+preserve completed work. If Stop reports `unknown` for the appointment,
+the card says it may have succeeded, even when a previous attempt was
+refused. **Open workspace settings**
+opens the coordinator choice for an owner or administrator without saving
+a change. List each new specialist eligible for removal.
+Exclude the live coordinator and explain that the person must choose
+another coordinator first. Show **Remove created specialists** only when
+the card supplies `progress.removal_review`. Send it as `removal_review`
+on every removal, including department hires. If the list changes, show
+the refreshed list and require another click. When a previous server
+rejects the field with HTTP 400, say removal failed and the person can
+try again in a moment. Read the card again. If the previous server also
+answers that read, keep the reviewed card and its button for a manual
+retry. Never resend without a review. If the coordinator cannot be checked,
+keep Stop available and let the person refresh the card. After removal, show a
+missing coordinator or an unavailable check separately from the completed
+appointment. Link to **Workspace settings** to check or choose a coordinator.
+After a decision, only
+show the return action when offered by NyxID. Fetch the checked address
+at the time of the click.
 
 In chat, only an approved proposal with complete setup folds into a summary
 with its name, **Workspace created**, **Open workspace** and any applicable
@@ -1295,6 +1329,9 @@ the work. A grouped notice keeps the agent and workspace names and tells
 administrators without access who can confirm.
 
 A change in chat or in the editor creates a version and clears confirmations.
+The plan editor counts up to 2,000 Unicode scalar values per trimmed job.
+A supplementary character such as 📋 counts once. Show an error and keep
+the full text available for editing if it exceeds the limit.
 If a proposed service is missing from the setup inventory, explain that
 it is not connected and let the person remove the selection.
 When the server refuses a selected operation, show the error beside that
@@ -1375,6 +1412,9 @@ and **Done**. An item is in one column only. It is in **Needs you** while
 someone asked this person about it or they can give the pending permission.
 Only the personal agent's owner gets `approval_agent` with the item.
 Failed, canceled and rejected work is in **Done** with its own mark.
+**Done** shows the last 7 days until the person chooses the last 24 hours,
+the last 30 days, a first day or any time in the filter row. The other
+columns have no age limit, and work without a known end stays visible.
 
 On the Board, List, Map and work page, **Review** opens the exact personal
 permission card. Back returns to the previous page. For an organization

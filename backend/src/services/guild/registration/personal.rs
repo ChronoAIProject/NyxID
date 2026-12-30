@@ -230,7 +230,9 @@ pub(super) async fn transfer(
         .await?;
     let mut running = binding.clone();
     running.extend(doc! {"generation":generation,"phase":"running"});
-    if let Some(run) = runs.find_one(running).session(&mut *tx).await? {
+    // NyxBot and a coordinator can have several goals running.
+    let mut live = runs.find(running).session(&mut *tx).await?;
+    while let Some(run) = live.next(&mut *tx).await.transpose()? {
         db.collection::<Document>(assistant_conversation::COLLECTION_NAME).update_one(
             doc!{"_id":run.get_str("conversation_id").map_err(|_|connection_changed())?,"user_id":&row.user_id,
                 "guild_run_id":run.get_str("_id").map_err(|_|connection_changed())?,"active_turn.turn_id":run.get_str("turn_id").map_err(|_|connection_changed())?,

@@ -1,3 +1,4 @@
+import { AgentSetup } from "@/components/assistant/workspace-agent-setup";
 import { WorkspaceText } from "@/components/assistant/workspace-text";
 import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
 import { workspaceDraftKey } from "@/lib/assistant/search";
@@ -99,7 +100,8 @@ function ModelLabel({ model }: { model?: string }) {
 function PublicDetails({ agent }: { agent: Agent }) {
   return <div className="type-secondary text-text-secondary [overflow-wrap:anywhere]">
     {agent.description && <p className="whitespace-pre-wrap">{agent.description}</p>}
-    <ModelLabel model={agent.model} />
+    <AgentSetup setup={agent.runs_with} />
+    {!agent.runs_with?.model && !agent.runs_with?.default_model && <ModelLabel model={agent.model} />}
     <Capacity wait={agent.local_wait} />
     {!!agent.skills?.length && <p>{translateUi("Skills")} · <bdi>{agent.skills.map(s => s.name).join(" · ")}</bdi></p>}
   </div>;
@@ -452,7 +454,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
   workspace: WorkspaceInfo; role?: string; places: Membership[]; activity: boolean; tasks: boolean; organization?: string;
 }) {
   const { name, owner } = workspace;
-  const { ask } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
+  const { ask, settings } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
   const manage = role === "admin" || role === "owner";
   const participant = (manage || role === "member") && workspace.state === "active";
   const writable = participant && !workspace.stopped;
@@ -541,7 +543,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
         <div className="min-w-0"><div className={secondary}>{(activity && organization) || ownerLabel(owner)}{role && ` · ${label(role)}`}{workspace.state !== "active" && ` · ${label(workspace.state)}`}</div><h1 className={heading}>{name}</h1></div>
         <BoardSwitch workspace={board.workspace} activity={activity} tasks={tasks} />
         {!activity && <div className="flex flex-wrap items-center gap-2">
-          {manage && <WorkspaceForm session={board} workspace={workspace} picker={picker}>
+          {manage && <WorkspaceForm session={board} workspace={workspace} picker={picker} initiallyOpen={settings === 1}>
             {role === "owner" && writable && <WorkspaceLifecycle board={board} workspace={workspace} />}
             <section className="border-t border-hairline pb-4 pt-4 [overflow-wrap:anywhere] md:pb-0">
               <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -657,6 +659,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
             <summary className="cursor-pointer py-3 type-section-heading">{translateUi("Removed agents")}</summary>
             {removed.map(a => <div key={a.id} className="space-y-1 border-t border-hairline py-3 [overflow-wrap:anywhere]">
               <p className="type-secondary-emphasis"><bdi>{a.name}</bdi></p>
+              <AgentSetup setup={a.runs_with} />
               <p className={secondary}>{translateUi("Removed by {{name}} on {{date}}", {
                 name: who({ type: "member", id: a.removed?.by ?? undefined }), date: date(a.removed!.at),
               })}</p>
@@ -1428,13 +1431,18 @@ function suggestedPrefix(name: string, rejected: string[] = []) {
   }
 }
 
-function WorkspaceForm({ session, organizations = [], workspace, picker, children, first }: {
+function WorkspaceForm({ session, organizations = [], workspace, picker, children, first, initiallyOpen = false }: {
+  initiallyOpen?: boolean;
   first?: boolean;
   picker?: Picker;
   session: Session; organizations?: { id: string; name: string }[]; workspace?: WorkspaceInfo; children?: ReactNode;
 }) {
   const navigate = useNavigate();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(initiallyOpen);
+  function close() {
+    setOpen(false);
+    if (initiallyOpen && workspace) void navigate({ to: route, search: { workspace: workspace.id }, replace: true });
+  }
   const [manualPrefix, setManualPrefix] = useState(false);
   const [more, setMore] = useState(false);
   const [rejected, setRejected] = useState<string[]>([]);
@@ -1521,7 +1529,7 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
       }
       if (error instanceof ApiError && [403, 404].includes(error.status)) toast.error(translateErrorMessage(problem(error)));
     }, onSuccess: (id) => {
-      setOpen(false);
+      close();
       if (id) void navigate({ to: route, search: { workspace: id } });
     } });
   });
@@ -1536,7 +1544,7 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
       submit.reset();
       setOpen(true);
     }}>{!workspace && <Plus />}{first ? translateUi("Create it myself") : title}</Button>
-    <Dialog open={open} onOpenChange={(next) => { if (!submit.isPending) setOpen(next); }}>
+    <Dialog open={open} onOpenChange={(next) => { if (!next && !submit.isPending) close(); }}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
@@ -1631,7 +1639,7 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
             : changed ? <p role="alert" className={secondary}>{translateUi("Settings changed. Reopen this dialog to review them.")}</p>
             : submit.isError && <p role="alert" className="type-secondary text-destructive">{problem(submit.error, workspace ? undefined : "new_workspace")}</p>}
           <DialogFooter>
-            <Button type="button" variant="ghost" disabled={submit.isPending} onClick={() => setOpen(false)}>{translateUi("Back")}</Button>
+            <Button type="button" variant="ghost" disabled={submit.isPending} onClick={close}>{translateUi("Back")}</Button>
             <Button variant="primary" type="submit" disabled={!name.trim() || submit.isPending || changed || appoint?.blocked || spend.invalid}>{workspace ? translateUi("Save") : title}</Button>
           </DialogFooter>
         </form>}

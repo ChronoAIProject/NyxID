@@ -54,7 +54,15 @@ export const localWait = z.object({
   limit: z.number().int().positive().optional(),
 }).optional();
 export type LocalWait = NonNullable<z.infer<typeof localWait>>;
+const setupText = z.string().trim().min(1).optional().catch(undefined);
+const runsWith = z.object({
+  model: setupText,
+  default_model: z.literal(true).optional().catch(undefined),
+  effort: setupText,
+  permission: z.enum(["ask", "auto", "full_access", "read_only"]).optional().catch(undefined),
+}).refine(row => !!(row.model || row.default_model || row.effort || row.permission)).optional().catch(undefined);
 export const agent = z.object({
+  runs_with: runsWith,
   computer: z.string().optional(), cma: z.boolean().optional(),
   supports_expected_values: z.boolean().optional(),
   leadership: z.union([
