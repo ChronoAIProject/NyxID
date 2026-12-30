@@ -179,10 +179,10 @@ function fingerprint(user: string, value: unknown) {
   return bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([user, value]))));
 }
 
-function pendingKey(digest: string, fresh: boolean) {
+function pendingKey(digest: string) {
   try {
     const saved = z.string().uuid().safeParse(sessionStorage.getItem(digest));
-    if (!fresh && saved.success) return saved.data;
+    if (saved.success) return saved.data;
   } catch { /* Storage is optional. */ }
   const key = crypto.randomUUID();
   try { sessionStorage.setItem(digest, key); } catch { /* The dialog keeps the UUID in memory. */ }
@@ -196,9 +196,10 @@ export function useCreation(board: Board) {
   const [target, select] = useState<Target>();
   const [view, show] = useState<Progress | string | null>();
   const [focus, focusJob] = useState<OpenJob>();
-  const fresh = useRef(false);
+  const viewed = typeof view === "string" ? view : view?.job;
+  const repeat = useRef<{ job: string; ready: boolean } | null>(null);
   const last = useRef<{ digest: string; key: string; job?: string } | null>(null);
-  const releaseReady = useCallback((job: string) => {
+  const releaseJob = useCallback((job: string) => {
     if (last.current?.job === job) last.current = null;
     try {
       const receipt = "nyxid:cma-job:" + fingerprint(board.user, job);
@@ -211,22 +212,41 @@ export function useCreation(board: Board) {
       sessionStorage.removeItem(receipt);
     } catch { /* Storage is optional. */ }
   }, [board.user]);
+  const releaseReady = useCallback((job: string) => {
+    releaseJob(job);
+    // A history entry alone doesn't show that the person saw the result.
+    if (job === viewed && !focus) repeat.current = { job, ready: true };
+  }, [releaseJob, viewed, focus]);
   const submit = useMutation({
     retry: false, gcTime: 0,
     mutationFn: async (body: z.infer<typeof submission>) => {
       const digest = "nyxid:cma-create:" + fingerprint(board.user, body);
-      if (last.current?.digest !== digest) last.current = { digest, key: pendingKey(digest, fresh.current) };
-      fresh.current = false;
-      const pending = last.current;
-      const data = await request(client, board, "", progress, {
-        method: "POST", headers: { "Idempotency-Key": pending.key }, body,
-      });
-      pending.job = data.job;
-      try {
-        const receipt = "nyxid:cma-job:" + fingerprint(board.user, data.job);
-        sessionStorage.setItem(receipt, digest + "|" + pending.key);
-      } catch { /* The dialog still has the pending job. */ }
-      if (data.status === "ready") releaseReady(data.job);
+      const previous = repeat.current;
+      repeat.current = null;
+      const send = async () => {
+        if (last.current?.digest !== digest) last.current = { digest, key: pendingKey(digest) };
+        const pending = last.current;
+        const data = await request(client, board, "", progress, {
+          method: "POST", headers: { "Idempotency-Key": pending.key }, body,
+        });
+        pending.job = data.job;
+        try {
+          const receipt = "nyxid:cma-job:" + fingerprint(board.user, data.job);
+          sessionStorage.setItem(receipt, digest + "|" + pending.key);
+        } catch { /* The dialog still has the pending job. */ }
+        return data;
+      };
+      let data = await send();
+      // If the first confirmation was lost, replay its key before honoring a
+      // new submission after Ready or Create again. Never guess by name.
+      if (previous && data.job === previous.job && !data.check_first && !data.slot_reason &&
+          (previous.ready ? data.status === "ready" :
+            (data.status === "failed" || data.status === "cancelled") && !data.agent_id &&
+            data.permission === "none" && data.reason !== "creation_cancellation_unavailable")) {
+        releaseJob(data.job);
+        data = await send();
+      }
+      if (data.status === "ready") releaseJob(data.job);
       return data;
     },
     onSuccess: data => show(data),
@@ -246,9 +266,11 @@ export function useCreation(board: Board) {
       form.reset();
       select(undefined);
     }
-    if (again) {
-      fresh.current = true;
-      last.current = null;
+    if (again && viewed) {
+      releaseJob(viewed);
+      repeat.current = { job: viewed, ready: false };
+    } else if (repeat.current?.job !== viewed) {
+      repeat.current = null;
     }
     submit.reset();
     show(null);

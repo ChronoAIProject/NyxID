@@ -420,6 +420,13 @@ it.each([
   expect(radio(/Guarded/)).toBeChecked();
   expect(radio(/Build/)).toBeChecked();
   expect(screen.getByRole("combobox")).toHaveValue("7");
+  await waitFor(() => expect(create()).toBeEnabled());
+  current = { ...running, job: "second" };
+  fireEvent.click(create());
+  await screen.findByText(/Starting the Sandbox/);
+  expect(writes).toHaveLength(2);
+  expect(writes[1]?.body).toEqual(writes[0]?.body);
+  expect(writes[1]?.key === writes[0]?.key).toBe(false);
 });
 
 it("rejects a foreign workspace and unsafe login destination", async () => {
@@ -457,6 +464,8 @@ it("reuses the exact request after a server error and page reload without storin
   expect(JSON.stringify(sessionStorage)).not.toContain("Review changes.");
   cleanup();
   client.clear();
+  // A passive history read can't turn a retry into another creation.
+  jobs = [ready];
   await fill();
   fireEvent.click(radio(/New Sandbox/));
   post = () => Response.json(ready, { status: 200 });
@@ -564,6 +573,58 @@ it("honors Retry-After and uses the same request on a manual retry", async () =>
   expect(writes[0]).toEqual(writes[1]);
 });
 
+it("keeps the running request key when Create again belongs to an older failure", async () => {
+  await fill();
+  fireEvent.click(radio(/Build/));
+  await waitFor(() => expect(create()).toBeEnabled());
+  current = { ...running, job: "running-request" };
+  fireEvent.click(create());
+  await screen.findByText(/Starting the Sandbox/);
+  const active = current;
+  current = { ...running, status: "failed", reason: "cma_refused", name: "Older", can_cancel: false, poll_after_seconds: null };
+  jobs = [active, current];
+  fireEvent.click(button("Back"));
+  fireEvent.click(await screen.findByRole("button", { name: /Older.*Failed/ }));
+  fireEvent.click(await screen.findByRole("button", { name: "Create again" }));
+  await fillFields();
+  fireEvent.click(radio(/Build/));
+  await waitFor(() => expect(create()).toBeEnabled());
+  current = active;
+  fireEvent.click(create());
+  await screen.findByText(/Starting the Sandbox/);
+  expect(writes).toHaveLength(2);
+  expect(writes[1]?.body).toEqual(writes[0]?.body);
+  expect(writes[1]?.key === writes[0]?.key).toBe(true);
+});
+
+it("recognizes an acknowledged ready job after a lost reply before starting another", async () => {
+  await fill();
+  fireEvent.click(radio(/Build/));
+  await waitFor(() => expect(create()).toBeEnabled());
+  post = () => {
+    jobs = [running];
+    current = ready;
+    throw new Error("lost");
+  };
+  fireEvent.click(create());
+  await screen.findByText("Your agent is ready to take work.");
+  expect(writes).toHaveLength(1);
+  jobs = [ready];
+  fireEvent.click(button("Back"));
+  await fillFields();
+  fireEvent.click(radio(/Build/));
+  await waitFor(() => expect(create()).toBeEnabled());
+  post = () => writes.at(-1)?.key === writes[0]?.key
+    ? Response.json(ready)
+    : Response.json({ ...running, job: "second" }, { status: 202 });
+  fireEvent.click(create());
+  await screen.findByText(/Starting the Sandbox/);
+  expect(writes).toHaveLength(3);
+  expect(writes[1]).toEqual(writes[0]);
+  expect(writes[2]?.key === writes[0]?.key).toBe(false);
+  expect(writes[2]?.body).toEqual(writes[0]?.body);
+});
+
 it("recovers a failed job after losing the reply and starts fresh only on Create again", async () => {
   await fill();
   fireEvent.click(radio(/New Sandbox/));
@@ -578,11 +639,15 @@ it("recovers a failed job after losing the reply and starts fresh only on Create
   await screen.findByText("New Sandbox");
   await waitFor(() => expect(create()).toBeEnabled());
   expect(writes).toHaveLength(1);
-  post = () => Response.json({ ...ready, job: "second" });
+  post = () => writes.at(-1)?.key === writes[0]?.key
+    ? Response.json(current)
+    : Response.json({ ...ready, job: "second" }, { status: 202 });
   fireEvent.click(create());
   await screen.findByText("Your agent is ready to take work.");
-  expect(writes[1]?.key).not.toBe(writes[0]?.key);
-  expect(writes[1]?.body).toEqual(writes[0]?.body);
+  expect(writes).toHaveLength(3);
+  expect(writes[1]).toEqual(writes[0]);
+  expect(writes[2]?.key === writes[0]?.key).toBe(false);
+  expect(writes[2]?.body).toEqual(writes[0]?.body);
 });
 
 it("rechecks a refused cancellation and leaves existing agent controls available", async () => {
