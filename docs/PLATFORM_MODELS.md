@@ -803,13 +803,19 @@ bounded and jittered; no independent HTTP retry layer resends inference.
 
 Fallback requires a proven connection failure before send or a bounded,
 adapter-certified authentication/permission/rate-limit error envelope with its
-matching 401/403/429 status. A status alone, arbitrary proxy error page, 408, 5xx,
+matching 401/403/429 status, or the specific Vertex Claude 404 below.
+A status alone, arbitrary proxy error page, 408, 5xx,
 redirect, timeout or broken accepted body never permits fallback. Once successful
 headers commit a route, neither output failure nor cancellation can switch it.
 
 A certified zero-consumption refusal releases that attempt and cools its
 route. The planner tries the next eligible route without resending to the
 same route. On exhaustion, if the last attempted route returned a certified
+Vertex Claude 404, the gateway returns HTTP 404 (`not_found`, 1003) with
+“This model is not available yet.” This requires a duplicate-free JSON object
+with only `error`, numeric `code: 404`, `status: NOT_FOUND` and an optional string
+`message`. Extra fields, a direct Anthropic 404, and errors after successful
+headers do not qualify. If the last attempted route returned a certified
 403, the gateway returns HTTP 403 (`forbidden`, 1002) with “The model
 provider refused access to this model.” A final 401 or 429, or a request
 with only cooling routes, returns `service_pool_cooling_down` (11405).
@@ -830,8 +836,10 @@ cumulative-floor residue. No native routing identity enters those records.
 Streaming uses bounded SSE framing, cumulative snapshots (never sums snapshots),
 sequence duplicate checks where the protocol provides them, and final-usage
 validation. Text may be delivered incrementally; function arguments are released
-only when complete. Gemini v2 commits signed function-call state before sending
-the tool-calls chunk. Public chunks omit native identifiers, headers, reasoning
+only when complete. Claude v2 holds text until the terminal stop reason and
+settlement so a schema failure cannot expose invalid output.
+Gemini and Claude v2 commit private function-call state before sending the
+tool-calls chunk. Public chunks omit native identifiers, headers, reasoning
 state, signatures and error bodies. With serving readiness for
 `billing:model-resolution-v1`, caller cancellation or disconnection after stream
 acceptance stops delivery. The executor continues decoding and checkpointing
@@ -1295,15 +1303,15 @@ unready. Reads and disabling remain available. No environment variable is added.
 
 ### Current native ID examples
 
-Checked **2026-11-10**, using only official documentation. Availability and access
+Checked **2026-11-10**, with Claude IDs updated **2026-12-30** from official documentation. Availability and access
 can vary by account and location. Native names are admin inputs, and names alone
 do not certify every advertised feature of a model.
 
 | Family | Native model IDs | Transport and source |
 | --- | --- | --- |
 | Gemini | `gemini-4-argon`, `gemini-3.8-flash`, `gemini-3.5-flash-lite` | Vertex `generateContent` / `streamGenerateContent`: [Argon](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/4-argon), [Flash](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/3-8-flash), [Flash-Lite](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/3-5-flash-lite) |
-| Claude | `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` | Direct Messages: [model ID table](https://platform.claude.com/docs/en/models/overview) |
-| Claude | `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`; `claude-mythos-5-2` has limited availability | Vertex `rawPredict` / `streamRawPredict`: [Google-managed model IDs](https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/google-managed). Use the supported global endpoint for newer models; the current adapter does not implement Google's new `us`/`eu` multi-region authorities. |
+| Claude | `claude-fable-5-2`, `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` | Direct Messages: [model ID table](https://platform.claude.com/docs/en/models/overview) |
+| Claude | `claude-fable-5-2`, `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`; `claude-mythos-5-2` has limited availability | Vertex `rawPredict` / `streamRawPredict`: [Google-managed model IDs](https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/google-managed). Use the supported global endpoint for newer models; the current adapter does not implement Google's new `us`/`eu` multi-region authorities. |
 | OpenAI | `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-luna` | Direct Responses: [model catalog](https://developers.openai.com/api/docs/models), [Astra](https://developers.openai.com/api/docs/models/gpt-6-astra), [Sol](https://developers.openai.com/api/docs/models/gpt-6.1-sol), [Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra), [Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) |
 
 Google's documentation now calls the hosting product Gemini Enterprise Agent
@@ -1312,12 +1320,22 @@ Image/audio/video generation, Live/Realtime, embeddings and specialized hosted
 agent/tool endpoints are outside this stateless contract, even if listed in a
 provider's current model catalog.
 
+For direct and Vertex Messages, the adapter omits `temperature` and `top_p`
+on exactly the six Claude IDs in the direct row above. Opus and Sonnet 5.5
+and 5.6 and Fable 5.2 reject required or named tool choices locally with
+HTTP 400 before credentials or funding. Haiku 5.5 accepts them. Automatic
+and disabled tool choice remain available. Other IDs retain their existing
+translation. See [sampling parameters](https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration#sampling-parameters)
+and [forcing tool use](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools#forcing-tool-use).
+
 ### Evidence, pricing and known limitations
 
 New contracts reject duplicate JSON keys (including escaped spellings) and
 validate closed usage objects, nested counters, TTL maps and modality arrays,
 including intermediate stream snapshots and zero-consumption refusal envelopes. An unknown field or
-class is rejected even when zero. Missing final evidence, missing priced
+class is rejected even when zero. A warning identifies the unknown usage
+field by name only. Keys outside the 64-byte ASCII identifier format are
+reported as `invalid_identifier`. Missing final evidence, missing priced
 counters, fractional/negative/overflowing values or inconsistent totals retain
 the forwarded obligation as `model_usage_pending`; recovery never redispatches,
 invents a free class or releases a hold outside the
@@ -1345,6 +1363,17 @@ the exact configured TTL breakdown.
   subset, bounded by output; pricing remains aggregate output. Image input is
   aggregate. Standard speed/tier and known inference geography are metadata;
   fast/priority service and paid hosted web-search/fetch counts are not certified.
+  Null `cache_creation`, `output_tokens_details`, `server_tool_use`, `service_tier`,
+  `inference_geo` and `speed` mean absent and do not erase earlier stream data.
+  Input, output, cache read and aggregate cache creation still require integer
+  counts. A known five-minute or one-hour counter outside the tariff is allowed
+  only at zero. Positive writes need a complete priced partition.
+  [Stop reasons](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons)
+  map to Chat `stop` for end turn or stop sequence, `tool_calls` for tool use,
+  `length` for token or context limits and paused turns, and `content_filter`
+  for refusals and schema failures. Schema failure discards all output. Only
+  a tool-use stop delivers calls. Each final report settles once on valid
+  evidence. The gateway never resumes a paused loop or retries a billed refusal.
 - **Gemini:** Final [UsageMetadata](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/rest/v1/GenerateContentResponse)
   requires `promptTokenCount` and `totalTokenCount`. Under proto3 JSON, an omitted
   `cachedContentTokenCount`, `candidatesTokenCount`, `thoughtsTokenCount` or
@@ -1381,8 +1410,17 @@ contracts retain their text-part refusal.
 During a rolling upgrade, an old replica neither stores nor reattaches
 signatures. When a new replica issues a signed call and an old replica handles
 its continuation, Vertex can return its existing missing-signature refusal.
-Claude thinking combined with tool use remains unsupported. Failure to retain
-a signature withholds the call. Valid final usage settles and missing final
+For Claude v2, [tool results require the original thinking blocks](https://platform.claude.com/docs/en/build-with-claude/thinking/reference/blocks#send-thinking-blocks-back).
+The same one-hour encrypted store holds one record per assistant message
+with reasoning and tool calls, keyed by the first public call ID, acting person
+and public model. It retains signed and redacted blocks, text boundaries, call
+ID mappings and comparison digests. It excludes visible text, tool arguments,
+results and prompts. The adapter restores native call and result IDs and
+the original block order only when the route, credential reference, system,
+tools, preceding messages and visible answer match. Changed or expired
+history omits the reasoning. See [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking).
+Older replicas ignore Claude state. Upgrade all serving replicas before
+enabling these models. Failure to retain private state withholds the call. Valid final usage settles and missing final
 evidence leaves the hold pending.
 Provider-hosted tools (including Responses `tool_usage`), new TTLs, fast/priority
 pricing, audio/video/generated-image classes, variant-specific prices and other native

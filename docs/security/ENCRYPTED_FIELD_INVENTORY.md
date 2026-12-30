@@ -73,7 +73,7 @@ A collection may use separate adapters for different fields.
 | `approval_requests` | `execution_proposal.v1.payload`, `execution_proposal.v1.result`, `execution_proposal.v2.payload`, `execution_proposal.v2.result`, `execution_proposal.v3.payload`, `execution_proposal.v3.result`, `execution_proposal.v4.payload`, `execution_proposal.v4.result` | [Approval proposal storage](../../backend/src/services/execution_permission_dispatch/proposals/record.rs) | Implemented |
 | `channel_meta_oauth_sessions` | `assets_encrypted` | [Meta OAuth consent assets](../../backend/src/services/channel_meta_service/asset_record.rs) | Implemented |
 | `channel_messages` | `thread_id` | [Discord guest reply handle](../../backend/src/services/channel_guest_access/relay.rs) | Implemented |
-| `gemini_call_signatures` | `signature_encrypted` | [Gemini function-call storage](../../backend/src/services/platform_model_execution/signatures.rs) | Implemented |
+| `gemini_call_signatures` | `signature_encrypted` | [Gemini and Claude function-call storage](../../backend/src/services/platform_model_execution/signatures.rs) | Implemented |
 | `guild_runs` | `sealed`, `pending_arguments` | [Workspace assignments](../chat/14-guild.md#worker-leases-and-input) | Implemented |
 | `guild_links` | `sealed` | [Workspace requests](../chat/14-guild.md#work-and-return-routing) | Implemented |
 | `workspace_proposals` | `sealed` | [Workspace proposals](../chat/14-guild.md#workspace-setup-in-chat) | Implemented |

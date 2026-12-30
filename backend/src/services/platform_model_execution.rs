@@ -2,6 +2,7 @@
 //! gateway; there is no generic proxy target or client-selected route.
 pub(crate) mod adapters;
 pub(crate) mod certification;
+mod claude;
 mod contract_usage;
 mod refusal;
 mod review;
@@ -123,13 +124,19 @@ impl Plan {
             )
             .await?;
         }
-        let mut routes: Vec<_> = routing
-            .routes
-            .into_iter()
-            .filter(|r| r.enabled && adapters::prepare(&model, r, tariff.tariff(), request).is_ok())
-            .collect();
+        let mut routes = Vec::new();
+        let mut rejection = None;
+        for route in routing.routes.into_iter().filter(|r| r.enabled) {
+            match adapters::prepare(&model, &route, tariff.tariff(), request) {
+                Ok(_) => routes.push(route),
+                Err(AppError::BadRequest(message)) if message == claude::FORCED_TOOL_ERROR => {
+                    rejection = Some(AppError::BadRequest(message));
+                }
+                Err(_) => {}
+            }
+        }
         if routes.is_empty() {
-            return Err(adapters::unsupported());
+            return Err(rejection.unwrap_or_else(adapters::unsupported));
         }
         // Priority first, weighted sampling without replacement inside each tier.
         routes.sort_by_key(|r| r.priority);
@@ -301,6 +308,7 @@ pub(crate) struct Accepted {
     lease_lost: CancellationToken,
     response: reqwest::Response,
     native: adapters::Native,
+    claude_prefix: Option<claude::Prefix>,
     metered: billing::MeteredProxyContext,
     deadline: Instant,
     _slot: tokio::sync::OwnedSemaphorePermit,
@@ -619,6 +627,7 @@ pub(crate) async fn dispatch(
                         lease_lost: lease_lost.clone(),
                         response,
                         native: prepared.native,
+                        claude_prefix: prepared.claude_prefix,
                         metered,
                         deadline,
                         _slot: slot,
@@ -626,6 +635,11 @@ pub(crate) async fn dispatch(
                     });
                 }
             }
+        }
+        if last_refusal == Some(404) {
+            return Err(AppError::NotFound(
+                "This model is not available yet.".into(),
+            ));
         }
         if last_refusal == Some(403) {
             return Err(AppError::Forbidden(
@@ -764,6 +778,7 @@ pub(crate) async fn consume(
         lease_lost,
         response,
         native,
+        claude_prefix,
         metered,
         deadline,
         _slot,
@@ -777,6 +792,9 @@ pub(crate) async fn consume(
         .clone();
     let maximum = plan.tariff.tariff().bounds.max_response_bytes as usize;
     let mut decoder = stream::Decoder::new(native).with_contract(&plan.tariff.tariff().contract);
+    // Messages can invalidate the entire output in the terminal delta. Keep
+    // the bounded text private until the stop reason and usage are known.
+    let defer_text = native == adapters::Native::Claude && claude_prefix.is_some();
     let mut checkpoints = ctx.billing.stream_checkpoints(
         &metered,
         sender.is_some() && native != adapters::Native::Gemini,
@@ -819,6 +837,9 @@ pub(crate) async fn consume(
                     checkpoints
                         .model_observation(protocol, evidence, final_report, charges)
                         .await;
+                }
+                if defer_text {
+                    continue;
                 }
                 for text in texts {
                     if text.is_empty() {
@@ -978,11 +999,29 @@ pub(crate) async fn consume(
     let public = public_usage(&evidence, native)?;
     result?;
     let unavailable = |_| AppError::BillingProviderUnavailable("model_response_unavailable".into());
-    let out = out.map_err(unavailable)?;
+    let mut out = out.map_err(unavailable)?;
+    if let Some(turn) = out.claude_turn.take() {
+        turn.bind(
+            claude_prefix.ok_or_else(adapters::invalid_response)?,
+            &mut out.signatures,
+        )
+        .map_err(unavailable)?;
+    }
     signatures::retain(ctx, &plan.model.public_id, &out.signatures)
         .await
         .map_err(unavailable)?;
     if let Some(sender) = sender {
+        if defer_text && !out.text.is_empty() {
+            sender
+                .send(Ok(adapters::chunk(
+                    json!({"content":out.text}),
+                    None,
+                    &plan.model.public_id,
+                    &ctx.request_id,
+                )))
+                .await
+                .map_err(|_| AppError::ClientDisconnected)?;
+        }
         if !out.calls.is_empty() {
             let calls: Vec<_> = out
                 .calls

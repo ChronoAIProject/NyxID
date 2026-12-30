@@ -1,6 +1,6 @@
 use super::*;
 
-fn capture_warnings() -> (tempfile::NamedTempFile, tracing::subscriber::DefaultGuard) {
+pub(super) fn capture_warnings() -> (tempfile::NamedTempFile, tracing::subscriber::DefaultGuard) {
     let capture = tempfile::NamedTempFile::new().unwrap();
     let subscriber = tracing_subscriber::fmt()
         .without_time()

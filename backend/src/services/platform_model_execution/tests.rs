@@ -1,3 +1,4 @@
+mod claude_tests;
 mod contract_tests;
 pub(crate) mod images_tests;
 mod resolution;

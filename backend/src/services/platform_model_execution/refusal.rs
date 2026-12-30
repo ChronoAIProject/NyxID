@@ -16,7 +16,15 @@ pub(super) async fn read<'a>(
     family_contract: bool,
 ) -> Refusal<'a> {
     let status = response.status().as_u16();
-    let eligible = matches!(status, 401 | 403 | 429);
+    let partner_not_found = status == 404
+        && matches!(
+            route.target,
+            RouteTarget::VertexPublisher {
+                publisher: VertexPublisher::Anthropic,
+                ..
+            }
+        );
+    let eligible = matches!(status, 401 | 403 | 429) || partner_not_found;
     let read = bounded_body(response, 16_384);
     let body = if eligible {
         read.await.ok()
@@ -28,6 +36,19 @@ pub(super) async fn read<'a>(
             .and_then(Result::ok)
     };
     let parsed = body.as_ref().and_then(|b| contract_usage::parse(b).ok());
+    // Only the pre-output Vertex publisher envelope proves an unavailable
+    // partner model. A proxy 404, native publisher error or extra evidence cannot.
+    let unavailable = partner_not_found
+        && parsed.as_ref().is_some_and(|v| {
+            v.as_object().is_some_and(|o| o.len() == 1)
+                && v["error"].as_object().is_some_and(|e| {
+                    e.keys()
+                        .all(|k| matches!(k.as_str(), "code" | "status" | "message"))
+                        && e.get("code").and_then(Value::as_u64) == Some(404)
+                        && e.get("message").is_none_or(Value::is_string)
+                        && v["error"]["status"] == "NOT_FOUND"
+                })
+        });
     let zero_consumption = eligible
         && body.as_ref().is_some_and(|body| {
             (!family_contract || parsed.is_some())
@@ -55,7 +76,7 @@ pub(super) async fn read<'a>(
     Refusal {
         route_id: &route.id,
         codes,
-        zero_consumption: zero_consumption || exact_denial,
+        zero_consumption: zero_consumption || exact_denial || unavailable,
     }
 }
 

@@ -87,10 +87,7 @@ impl Decoder {
         use crate::models::usage_checkpoint::UsageCheckpointProtocol as Protocol;
         let (protocol, final_report) = match self.native {
             Native::Responses => (Protocol::Responses, self.terminal),
-            Native::Claude => (
-                Protocol::Messages,
-                self.claude_final_usage && self.body["stop_reason"].is_string(),
-            ),
+            Native::Claude => (Protocol::Messages, self.claude_final_usage),
             Native::GptOss => (Protocol::ChatCompletions, self.chat_final_usage),
             // Gemini may send its final counters after finishReason. Without
             // EOF, a received snapshot has no established finality contract.
@@ -228,9 +225,23 @@ impl Decoder {
                         }
                         let block = &data["content_block"];
                         match block["type"].as_str() {
-                            Some("text") => { let t = block["text"].as_str().ok_or_else(invalid_response)?; texts.push(t.into()); parts.push(json!({"type":"text","text":t})); }
-                            Some("thinking" | "redacted_thinking") if self.contract.is_some() => parts.push(json!({"type":"thinking"})),
-                            Some("tool_use") => parts.push(json!({"type":"tool_use","name":block["name"],"input":block["input"],"partial":""})),
+                            Some("text") => {
+                                let t = block["text"].as_str().ok_or_else(invalid_response)?;
+                                texts.push(t.into());
+                                parts.push(json!({"type":"text","text":t}));
+                            }
+                            Some("thinking" | "redacted_thinking") if self.contract.is_some() => {
+                                parts.push(block.clone());
+                            }
+                            Some(kind)
+                                if self.contract.is_some() && super::claude::server_block(kind) =>
+                            {
+                                parts.push(json!({"type":kind}));
+                            }
+                            Some("tool_use") => parts.push(json!({
+                                "type":"tool_use","id":block["id"],"name":block["name"],
+                                "input":block["input"],"partial":""
+                            })),
                             _ => return Err(invalid_response()),
                         }
                     }
@@ -254,7 +265,26 @@ impl Decoder {
                                 texts.push(t.into());
                             }
                             Some("thinking_delta" | "signature_delta")
-                                if self.contract.is_some() && part["type"] == "thinking" => {}
+                                if self.contract.is_some() && part["type"] == "thinking" =>
+                            {
+                                let key = if data["delta"]["type"] == "thinking_delta" {
+                                    "thinking"
+                                } else {
+                                    "signature"
+                                };
+                                let delta =
+                                    data["delta"][key].as_str().ok_or_else(invalid_response)?;
+                                let value = part
+                                    .as_object_mut()
+                                    .ok_or_else(invalid_response)?
+                                    .entry(key)
+                                    .or_insert_with(|| json!(""));
+                                let Value::String(value) = value else {
+                                    return Err(invalid_response());
+                                };
+                                value.push_str(delta);
+                            }
+                            Some("input_json_delta") if part["type"] == "server_tool_use" => {}
                             Some("input_json_delta") if part["type"] == "tool_use" => {
                                 let mut s = part["partial"]
                                     .as_str()
@@ -279,8 +309,14 @@ impl Decoder {
                         if part["type"] == "tool_use"
                             && part["partial"].as_str().is_some_and(|s| !s.is_empty())
                         {
-                            part["input"] = serde_json::from_str(part["partial"].as_str().unwrap())
-                                .map_err(|_| invalid_response())?;
+                            // A terminal refusal, truncation or schema failure can
+                            // discard a partial call. Only tool_use requires an object.
+                            let raw = part["partial"].as_str().unwrap();
+                            part["input"] = if self.contract.is_some() {
+                                super::contract_usage::parse(raw.as_bytes()).unwrap_or(Value::Null)
+                            } else {
+                                serde_json::from_str(raw).map_err(|_| invalid_response())?
+                            };
                         }
                     }
                     Some("message_delta") => {
@@ -291,6 +327,7 @@ impl Decoder {
                         {
                             return Err(invalid_response());
                         }
+                        super::claude::finish(&data["delta"]["stop_reason"])?;
                         self.claude_final_usage = true;
                         self.body["stop_reason"] = data["delta"]["stop_reason"].clone();
                         let usage = self
@@ -299,7 +336,10 @@ impl Decoder {
                             .and_then(Value::as_object_mut)
                             .ok_or_else(invalid_response)?;
                         for (k, v) in data["usage"].as_object().ok_or_else(invalid_response)? {
-                            usage.insert(k.clone(), v.clone());
+                            // A nullable field means no update to the earlier snapshot.
+                            if !v.is_null() {
+                                usage.insert(k.clone(), v.clone());
+                            }
                         }
                     }
                     Some("message_stop") => {
