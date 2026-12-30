@@ -28,7 +28,7 @@ function AccessChoices({ card, scope, cancel }: Props & { cancel: () => void }) 
         <Label asChild><legend>{agent.name}</legend></Label>
         {agent.department_id && agent.access && <>
           <WorkspaceAssignment nyxbot={false} department={card.can_choose_department} value={agent.access}
-            choose={access => update({ ...agent, access, tools: agent.tools ?? "off" })} />
+            choose={access => update({ ...agent, access })} />
           <HireTools value={agent.tools ?? "off"} choose={tools => update({ ...agent, tools })} />
         </>}
         {inventory.data && <Additions agent={agent} inventory={inventory.data} update={update} />}

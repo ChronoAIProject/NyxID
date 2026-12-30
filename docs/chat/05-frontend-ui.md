@@ -1299,6 +1299,8 @@ tools and start the editor with those choices. Offer **Only me** and
 **Everyone in this workspace** even when department assignment is unavailable.
 Let the owner choose whether the specialist can only receive work, look up
 work and agents, or also create work. Show the revised choices before confirmation.
+When the plan omits `tools`, leave the field out of the edit unless the owner
+changes the workspace tools.
 
 For a coordinator show the specialist, who they replace, visibility of all
 work and permission to create and assign work. **Share and appoint** confirms

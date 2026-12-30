@@ -35,6 +35,7 @@ use crate::{
     models::{
         assistant_conversation::{self, AssistantConversation, TurnOrigin},
         execution_permission::{Audience, TaskAdmission, TaskRootKind},
+        guild_share::{Assignment, Tools},
         user,
     },
     services::{
@@ -556,11 +557,28 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
     let ready = security_readiness_service::require_serving(&state.db, CREATE_READY)
         .await
         .is_ok();
-    if let Request::Edit(edit) = request {
+    if let Request::Edit(mut edit) = request {
         if edit.plan.workspace_id != plan.workspace_id
             || plan.workspace_id.is_some() && edit.daily_starts.is_some()
         {
             return Err(Error::Invalid);
+        }
+        for agent in &mut edit.plan.agents {
+            if agent.department_id.is_none() || agent.tools.is_some() {
+                continue;
+            }
+            if plan
+                .agents
+                .iter()
+                .any(|old| old.reference == agent.reference && old.tools.is_some())
+            {
+                return Err(Error::Conflict);
+            }
+            // An assignment-only edit of a legacy plan omits tools. Only me
+            // needs a review that older pages cannot confirm.
+            if agent.access == Some(Assignment::Owner) {
+                agent.tools = Some(Tools::Off);
+            }
         }
         // Keep the app receipt only for unchanged identities, destinations and duties.
         let settings_only = plan.workspace_id.is_some()
@@ -824,18 +842,6 @@ fn revision(
             .is_some_and(|p| p["plan"]["workspace_id"].as_str() != plan.workspace_id.as_deref())
     {
         return Err(Error::Invalid);
-    }
-    if let Some(before) = previous.and_then(|p| p["plan"]["agents"].as_array()) {
-        for agent in &plan.agents {
-            if agent.department_id.is_some()
-                && agent.tools.is_none()
-                && before
-                    .iter()
-                    .any(|old| old["ref"] == agent.reference && old["tools"].is_string())
-            {
-                return Err(Error::Conflict);
-            }
-        }
     }
     let daily = daily
         .map(u64::from)
@@ -1134,6 +1140,21 @@ async fn propose(
         (head, Some(previous))
     };
     if let Some(previous) = &prior {
+        if plan.workspace_id.is_some() {
+            let before: Plan =
+                serde_json::from_value(previous["plan"].clone()).map_err(|_| Error::Unavailable)?;
+            for agent in &mut plan.agents {
+                if agent.department_id.is_some()
+                    && let Some(old) = before
+                        .agents
+                        .iter()
+                        .find(|old| old.department_id.is_some() && old.reference == agent.reference)
+                {
+                    agent.access = old.access;
+                    agent.tools = old.tools;
+                }
+            }
+        }
         templates::restore(state, &mut plan, previous, &head.user_id).await?;
     }
     plan.validate(false)?;

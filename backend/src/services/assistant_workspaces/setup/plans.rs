@@ -161,6 +161,11 @@ pub(crate) fn diagnostic(path: &str, reason: &str) -> Value {
     if path == "idempotency_key" {
         problem["fix"] = json!("Send one Idempotency-Key header with a nonempty visible value.");
     }
+    if path.ends_with(".access") {
+        problem["expected"]["description"] = json!(
+            "Who can assign work. Defaults to workspace for new department specialists in an existing workspace. In a new workspace the default is owner for personal agents and workspace for organization agents."
+        );
+    }
     if path.ends_with(".tools") {
         problem["expected"] = hire_tools();
     }

@@ -10983,11 +10983,14 @@ and each agent's `department` by ID and name. A department hire with either
 proposed choice includes both `access` and `tools` in the plan. The review
 shows the same values in `agents[].access` and `agents[].sharing.tools`.
 Keep both fields on edit and review the new version before deciding.
+If a plan omits `tools`, an assignment-only edit also omits it. Changing
+between `workspace` and `department` preserves that format. Choosing `owner`
+on such a plan records `tools: "off"` on the revised card.
 To accept, send `confirm_team` and `confirm_coordinator` true with `start_goal`
 false to `/create`. If any plan agent has `tools`, also send
 `confirm_hire_access: true` after displaying the choices. Without it an
-older page receives 409 and no setup starts. Plans without either proposed
-field keep the previous confirmation format.
+older page receives 409 and no setup starts. Plans that still omit `tools`
+keep the previous confirmation format.
 The job verifies the existing workspace, creates and shares the agents,
 joins the departments (`department_membership`) and checks assignment
 (`hire_ready`). It leaves the workspace, coordinator, limits and goals in

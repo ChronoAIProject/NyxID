@@ -1083,7 +1083,10 @@ workspace tools each new department specialist can use. Assignment defaults
 to `workspace` and tools default to `off`. Only the person authorizes these choices,
 at their expense. Seal the reviewed assignment and tools with the plan.
 Require [explicit confirmation](../API.md#workspace-setup-proposals) of
-that version before sharing. An edit cannot silently drop a tool choice.
+that version before sharing. A private chat revision preserves both choices
+for each department specialist with the same `ref`, even after a rename or
+change of duties. The chat tool accepts neither field. The owner reviews
+the choices again on the revised card. An edit cannot silently drop a tool choice.
 Changing access or tools alone keeps the receipt for the same ordered
 identities, duties and destinations.
 Declining records a stopped receipt. A return link stays in the sealed
