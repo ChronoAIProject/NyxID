@@ -1133,6 +1133,192 @@ async fn approved_workspace_child_uses_the_resumed_lease_once() {
 }
 
 #[tokio::test]
+async fn organization_question_keeps_its_approved_selection_across_publication_and_credit_wait() {
+    registration::TEST_READY
+        .scope((), Box::pin(organization_question()))
+        .await;
+}
+
+async fn organization_question() {
+    use crate::{
+        handlers::assistant_team::execute_tool, models::credits::Credits, services::billing,
+    };
+    use authorization::reviews;
+    const ASK: &str = "nyxid__guild_ask_person";
+    let (state, org, stub, server) = organization::fixture().await;
+    let db = &state.db;
+    let admin = crate::test_utils::test_auth_user(
+        &guild::sync::tests::reviewer(db, &stub, &org, "admin").await,
+    );
+    let (row, chat, workspace) = Box::pin(rounds::coordinator_chat(&state)).await;
+    let thread = engine::get(db, &org, &chat.conversation_id).await.unwrap();
+    let ask = async |chat: &acks::ChatAuthority, args: &Value| {
+        let (identity, card, payload) =
+            workspace_call(&json!({"name":ASK,"arguments":args})).unwrap();
+        let call = authorization::dispatch(db, chat, identity, card.as_deref())
+            .await
+            .unwrap()
+            .with_arguments(&state, payload.clone());
+        let call = Box::pin(reviews::bind(&state, chat, call, payload, card.as_deref()))
+            .await
+            .unwrap();
+        authorization::CALL
+            .scope(call, Box::pin(execute_tool(&state, chat, ASK, args)))
+            .await
+    };
+    let args = json!({"workspace":workspace, "text":"Which branch should we use?"});
+    let (reply, _) = Box::pin(ask(&chat, &args)).await;
+    assert_eq!(reply["error"], "acknowledgement_required", "{reply}");
+    finish_model(db, &thread, "Waiting for approval").await;
+    let waiting = store::owned(db, &row).await.unwrap();
+    let card = waiting.card.as_deref().unwrap();
+    Box::pin(remote::settle(
+        &state,
+        db,
+        &waiting,
+        Some(authorization::WAIT),
+    ))
+    .await
+    .unwrap();
+
+    let publish = async |generation: i64, tools: &str| {
+        guild::organization::configure(&row.runtime_id);
+        let policy = registration::get(db, &admin, &row.agent_id)
+            .await
+            .unwrap()
+            .organization
+            .unwrap();
+        let choice = serde_json::from_value(
+            json!({"workspace_id":row.workspace_id, "generation":generation,
+            "tools":tools, "access":"workspace", "organization":{"version":policy.version,
+            "mode":"ask_every_time","confirm_publication":true,"confirm_restricted_chat":true}}),
+        )
+        .unwrap();
+        Box::pin(registration::update(
+            &state,
+            &admin,
+            &row.agent_id,
+            Some(choice),
+        ))
+        .await
+        .unwrap();
+        assert!(guild::sync::one(&state, &row.runtime_id).await.unwrap());
+    };
+    Box::pin(publish(row.generation, "read_and_create")).await;
+    let cards = db.collection::<AssistantAcknowledgement>(ACKS);
+    assert_eq!(
+        cards
+            .find_one(doc! {"_id":card})
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "pending"
+    );
+    let details = Box::pin(reviews::details(&state, &admin, card))
+        .await
+        .unwrap();
+    Box::pin(reviews::decide(
+        &state,
+        &admin,
+        card,
+        reviews::Answer {
+            version: details.version,
+            allow: true,
+        },
+    ))
+    .await
+    .unwrap();
+
+    let resume = async |fence: usize| {
+        Box::pin(authorization::resume(&state, db, &acquire(&state).await))
+            .await
+            .unwrap();
+        reoffer(&state, &stub, fence as u64, fence).await;
+        let reserved = store::reserve(db, &acquire(&state).await)
+            .await
+            .unwrap()
+            .unwrap();
+        let directory = Directory::connect(&state).await.ok().unwrap();
+        let claim = remote::claim(&state, db, &reserved, &directory)
+            .await
+            .unwrap()
+            .unwrap();
+        let next = recovery::prepare(db, &claim).await.unwrap();
+        let session = remote::Session::resume(&state, db, &next)
+            .await
+            .unwrap()
+            .unwrap();
+        let (run, thread) = Box::pin(start(&state, &Driver::default(), &next, &session)).await;
+        response(db, &thread).await;
+        (run, thread)
+    };
+    let (approved, thread) = Box::pin(resume(2)).await;
+    assert_eq!(approved.generation, row.generation + 1);
+    let ctx = organization::priced(db, &thread, 0).await;
+    assert!(matches!(
+        Box::pin(billing::workspace_reserve(db, &ctx)).await,
+        Err(AppError::InsufficientCredits)
+    ));
+    let parked = store::owned(db, &approved).await.unwrap();
+    Box::pin(remote::settle(
+        &state,
+        db,
+        &parked,
+        Some(authorization::WAIT),
+    ))
+    .await
+    .unwrap();
+    Box::pin(publish(approved.generation, "off")).await;
+    assert_eq!(
+        cards
+            .find_one(doc! {"_id":card})
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "allowed"
+    );
+    db.collection::<Document>("billing_wallet")
+        .update_one(
+            doc! {"owner_id":&org},
+            doc! {"$set":{"balance_credits":Credits::from_whole(10_000_000)}},
+        )
+        .await
+        .unwrap();
+    assert!(guild::credit::signal(db, Some(&org)).await.unwrap());
+    let (resumed, thread) = Box::pin(resume(3)).await;
+    assert_eq!(resumed.generation, row.generation + 2);
+    let restored = Box::pin(fresh_model(&state, &thread)).await;
+    assert_eq!(restored["arguments"]["workspace"], workspace);
+    assert_eq!(restored["arguments"]["acknowledgement_id"], card);
+    let chat = acks::chat_for_conversation(db, &thread)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut item = work();
+    item["run_id"] = json!(resumed.run_id);
+    item["fence"] = json!(resumed.fence);
+    *stub.returned.lock().unwrap() = Some(item);
+    let (reply, error) = Box::pin(ask(&chat, &restored["arguments"])).await;
+    assert!(!error && reply["pending"] == true, "{reply}");
+    finish_model(db, &thread, "Waiting for the answer").await;
+    let pending = store::owned(db, &resumed).await.unwrap();
+    Box::pin(remote::settle(
+        &state,
+        db,
+        &pending,
+        Some(authorization::WAIT),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(stub.messages.lock().unwrap().len(), 1);
+    assert_eq!(stub.messages.lock().unwrap()[0].1["text"], args["text"]);
+    server.abort();
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn organization_child_decision_keeps_the_held_workspace_and_execution_user() {
     for reviewer in [("admin", true), ("member", true), ("member", false)] {
         registration::TEST_READY

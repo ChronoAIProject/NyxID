@@ -92,7 +92,9 @@ pub(crate) fn schema(name: &str) -> Value {
     let mut properties = json!({});
     let mut required = vec![];
     if name != LIST {
-        required.push("workspace");
+        if name != PERSON {
+            required.push("workspace");
+        }
         properties["workspace"] = json!({"type":"string","pattern":"^[a-f0-9]{64}$","description":"Exact selection returned by the workspace list in this chat."});
     }
     match name {
@@ -180,7 +182,7 @@ pub(crate) fn description(name: &str) -> &'static str {
             "Pass the person's instruction to one contact from guild_list_contacts. A live worker can hear it now. It grants no access and starts no work. Never include credentials, private conversation or notes. Do not resend a pending message. After acceptance say in one sentence whom you told and what you said."
         }
         PERSON => {
-            "Ask the person who gave this goal for one missing fact. Only the coordinator holding the goal can ask. End the turn after asking. The same task continues with the answer."
+            "Ask the person who gave this goal for one missing fact. Include workspace if available. End the turn and wait."
         }
         ASK => {
             "Ask an eligible workspace agent a question about the current assignment. An answer arrives automatically. Use wait only when blocked."
@@ -237,6 +239,12 @@ pub(super) struct Scope {
     unavailable: Vec<Share>,
     truncated: bool,
     message_card: Option<String>,
+}
+
+impl Scope {
+    fn question_only(&self) -> bool {
+        self.shares.iter().any(|s| s.tools == Tools::Off)
+    }
 }
 
 fn private_turn(thread: &AssistantConversation, c: &ChatAuthority) -> bool {
@@ -393,7 +401,7 @@ async fn scope(
         s.status == guild_share::Status::Active
             && s.observed_generation == Some(s.generation)
             && s.remote_id.is_some()
-            && s.tools != Tools::Off
+            && (s.tools != Tools::Off || matches!(c.guild, Some(Authority::Worker(_))))
     });
     if shares.is_empty() && (!c.is_orchestrator() || c.guild.is_some() || prior.is_some()) {
         return Err(invalid());
@@ -438,27 +446,35 @@ pub(crate) async fn catalog(
     let answer = s.coordinator_hint && delegated::active(db, &c.user_id).await?;
     let enabled = live(db).await?;
     let owner = s.shares.is_empty() && Box::pin(delegated::visible(db, c)).await?;
-    let person = if let Some(Authority::Worker(m)) = &c.guild {
-        enabled
+    let person =
+        if let Some(Authority::Worker(m)) = &c.guild {
+            enabled
             && m.round < limits::SYNTHESIS_ROUNDS
-            && registration::capability_ready(db, super::super::PERSON_QUESTION_READINESS).await?
+            && worker::question::available(
+                db,
+                s.shares.iter().any(|share| share.tools == Tools::ReadAndCreate),
+            ).await?
             && db
                 .collection::<Document>(guild_run::COLLECTION_NAME)
                 .find_one(
-                    doc! {"_id":&m.run_id,"parent_hash":null,"$expr":{"$eq":["$root","$item"]}},
+                    doc! {"_id":&m.run_id,"parent_hash":null,"originator_hash":{"$type":"string"},
+                    "$expr":{"$eq":["$root","$item"]}},
                 )
                 .projection(doc! {"_id":1})
                 .await?
                 .is_some()
-    } else {
-        false
-    };
+        } else {
+            false
+        };
     Ok((
         TOOLS
             .iter()
             .copied()
             .filter(|&name| {
-                if (name == PERSON && !person) || (s.message_card.is_some() && name != SEND) {
+                if name == PERSON {
+                    return person;
+                }
+                if s.question_only() || (s.message_card.is_some() && name != SEND) {
                     return false;
                 }
                 if collaboration(name)
@@ -736,7 +752,7 @@ pub(crate) struct Prepared {
     selected: Option<(usize, Access)>,
     private_source: Option<String>,
     request: Option<create::Request>,
-    person: Option<guild_client::contract::ids::MemberId>,
+    person: Option<(guild_client::contract::ids::MemberId, bool)>,
     pub summary: Option<String>,
     pub label: Option<crate::models::assistant_message::WorkspaceAgentLabel>,
     waiting_for_agent: Option<&'static str>,
@@ -777,6 +793,9 @@ pub(crate) async fn prepare(
         .map_err(|_| AppError::ValidationError(
             "Workspace access could not be verified for this turn. Do not retry the action. Ask the owner to make a new request in their private chat.".into()
         ))?;
+    if scope.question_only() && name != PERSON {
+        return Err(unavailable());
+    }
     if let Some(id) = &scope.message_card
         && (name != SEND || args["acknowledgement_id"].as_str() != Some(id.as_str()))
     {
@@ -807,7 +826,7 @@ pub(crate) async fn prepare(
     if name == LIST || prepared.private_source.is_some() {
         return Ok(prepared);
     }
-    let key = args["workspace"].as_str().ok_or_else(unavailable)?;
+    let key = args.get("workspace");
     // Only dispatch of the exact one-use approval can present its
     // original generation. Recheck the current route and grants below.
     let approved = worker::authorization::selection_generation();
@@ -818,13 +837,17 @@ pub(crate) async fn prepare(
         }
         selector(chat_of(c), &selected)
     };
-    let (i, share) = prepared
-        .scope
-        .shares
-        .iter()
-        .enumerate()
-        .find(|(_, s)| key.starts_with(&selected(s)))
-        .ok_or_else(unavailable)?;
+    let (i, share) = match (key, prepared.scope.shares.as_slice()) {
+        (None, [share]) if name == PERSON && matches!(c.guild, Some(Authority::Worker(_))) => {
+            (0, share)
+        }
+        (Some(Value::String(key)), shares) => shares
+            .iter()
+            .enumerate()
+            .find(|(_, s)| key.starts_with(&selected(s)))
+            .ok_or_else(unavailable)?,
+        _ => return Err(unavailable()),
+    };
     let a = Access::resolve(
         state,
         share,
@@ -835,7 +858,7 @@ pub(crate) async fn prepare(
     )
     .await
     .map_err(|_| unavailable())?;
-    if key != route(selected(share), &a.info) {
+    if key.is_some_and(|key| *key != route(selected(share), &a.info)) {
         return Err(unavailable());
     }
     // An appointment may have changed since the last local publication.
@@ -861,7 +884,7 @@ pub(crate) async fn prepare(
     {
         return Err(AppError::ValidationError(create::FINAL_ROUND.into()));
     }
-    if writes(name) && share.tools != Tools::ReadAndCreate {
+    if name != PERSON && writes(name) && share.tools != Tools::ReadAndCreate {
         return Err(AppError::ValidationError("This agent has read-only access. Check sharing with nyxid__guild_list_workspaces. Do not switch workspaces.".into()));
     }
     if collaboration(name) {
@@ -880,26 +903,30 @@ pub(crate) async fn prepare(
             let run = contacts::held(&state.db, &prepared.scope.thread, share)
                 .await?
                 .ok_or_else(invalid)?;
-            if !registration::capability_ready(&state.db, super::super::PERSON_QUESTION_READINESS)
-                .await?
-            {
+            let legacy_coordinator = share.tools == Tools::ReadAndCreate
+                && a.info
+                    .coordinator
+                    .as_ref()
+                    .map_or_else(|| c.is_orchestrator(), |id| id == &a.creator);
+            if !worker::question::available(&state.db, legacy_coordinator).await? {
                 return Err(AppError::ValidationError(
                     "Questions to the person are not ready. Try again later.".into(),
                 ));
             }
-            if !a
-                .info
-                .coordinator
-                .as_ref()
-                .map_or_else(|| c.is_orchestrator(), |id| id == &a.creator)
+            if legacy_coordinator
+                && key.is_none()
+                && !registration::capability_ready(
+                    &state.db,
+                    super::super::HOLDER_QUESTION_READINESS,
+                )
+                .await?
             {
-                return Err(AppError::ValidationError("Only the coordinator holding the goal can ask the person. Tell the requester what is missing.".into()));
+                return Err(unavailable());
             }
-            prepared.person = Some(
-                Box::pin(worker::question::originator(&a.directory, &run))
-                    .await?
-                    .ok_or_else(|| AppError::ValidationError("The person who gave the goal could not be verified. Tell the requester what is missing.".into()))?,
-            );
+            let person = Box::pin(worker::question::originator(&a.directory, &run))
+                .await?
+                .ok_or_else(|| AppError::ValidationError("The person who gave the goal could not be verified. Tell the requester what is missing.".into()))?;
+            prepared.person = Some((person, legacy_coordinator && key.is_some()));
             prepared.summary = Some(format!(
                 "Ask the person who gave the goal in {}. People with access can read the question. Work will wait for their answer.",
                 facts::text(&a.info.name, 100)
@@ -1139,12 +1166,14 @@ impl Prepared {
                 let run = contacts::held(&state.db, &self.scope.thread, share)
                     .await?
                     .ok_or_else(invalid)?;
+                let (person, legacy) = self.person.ok_or_else(invalid)?;
                 Box::pin(worker::question::request(
                     state,
                     &run,
-                    self.person.ok_or_else(invalid)?,
+                    person,
                     outgoing::message_text(args)?,
                     a.info.coordinator.is_some(),
+                    legacy,
                 ))
                 .await?;
                 return Ok((

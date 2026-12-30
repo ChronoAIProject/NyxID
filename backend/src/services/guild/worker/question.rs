@@ -1,5 +1,5 @@
 //! One explicit question on the held goal. Guild owns the wait and reoffer.
-use super::super::{PERSON_QUESTION_READINESS, routing::digest};
+use super::super::{HOLDER_QUESTION_READINESS, PERSON_QUESTION_READINESS, routing::digest};
 use super::*;
 use crate::models::assistant_settings::AccessMode;
 use guild_client::contract::{
@@ -13,6 +13,13 @@ pub(super) async fn ready(db: &Database) -> AppResult<()> {
         return Err(AppError::SecurityReadinessUnavailable);
     }
     Ok(())
+}
+
+pub(in crate::services::guild) async fn available(db: &Database, legacy: bool) -> AppResult<bool> {
+    Ok(
+        registration::capability_ready(db, PERSON_QUESTION_READINESS).await?
+            && (legacy || registration::capability_ready(db, HOLDER_QUESTION_READINESS).await?),
+    )
 }
 
 async fn live_member(
@@ -72,9 +79,12 @@ pub(in crate::services::guild) async fn request(
     person: MemberId,
     text: &str,
     appointed: bool,
+    legacy: bool,
 ) -> AppResult<()> {
     let db = transaction_service::durable_database(&state.db);
-    ready(&db).await?;
+    if !available(&db, legacy).await? {
+        return Err(AppError::SecurityReadinessUnavailable);
+    }
     service_jobs::require_support(&db, row).await?;
     if row.originator_hash.as_ref() != Some(&digest(person.as_str())) {
         return Err(invalid());
@@ -140,9 +150,10 @@ pub(super) async fn send(state: &AppState, db: &Database, row: &Run) -> AppResul
     let request: Request = store::open(state, row, "question").await?;
     let directory = Directory::connect(state).await.map_err(|_| invalid())?;
     let held = held(row)?;
+    let holders = registration::capability_ready(db, HOLDER_QUESTION_READINESS).await?;
     let expected = request.appointed.then_some(row.remote_id.as_str());
     match remote::eligible_if(db, row, &directory, |info| {
-        info.coordinator.as_ref().map(|id| id.as_str()) == expected
+        holders || info.coordinator.as_ref().map(|id| id.as_str()) == expected
     })
     .await?
     {
@@ -162,6 +173,9 @@ pub(super) async fn send(state: &AppState, db: &Database, row: &Run) -> AppResul
         return Ok(Dispatch::Refused);
     }
     let share = store::share(db, row).await?.ok_or_else(invalid)?;
+    if !holders && share.tools != guild_share::Tools::ReadAndCreate {
+        return Ok(Dispatch::Refused);
+    }
     if !request.reviewed {
         let mode = match &share.organization {
             Some(consent) => consent.mode,
@@ -180,10 +194,7 @@ pub(super) async fn send(state: &AppState, db: &Database, row: &Run) -> AppResul
     }
     let mut filter = store::live(&row.id, row.epoch, row.generation);
     filter.extend(doc! {"reason":authorization::WAIT,"question_pending":true,"stop_check":null});
-    if share.tools != guild_share::Tools::ReadAndCreate
-        || store::revoked(db, row).await?
-        || jobs(db).find_one(filter).await?.is_none()
-    {
+    if store::revoked(db, row).await? || jobs(db).find_one(filter).await?.is_none() {
         return Ok(Dispatch::Refused);
     }
     let item = WorkItemId::try_from(row.item.clone()).map_err(|_| invalid())?;

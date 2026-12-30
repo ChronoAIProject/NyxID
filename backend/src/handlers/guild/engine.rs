@@ -141,7 +141,7 @@ impl worker::Engine for Engine {
 /// ends with the reviewer's decision.
 fn note(decision: Option<&str>, part_notice: Option<&str>) -> String {
     let coordination = part_notice.unwrap_or(
-        "Delegate only parts of this task through nyxid__guild_create_work when available. If blocked, use nyxid__guild_ask_agent with wait. As coordinator, ask the person who gave the goal for a missing fact with nyxid__guild_ask_person when available."
+        "Delegate only parts of this task through nyxid__guild_create_work when available. If blocked, use nyxid__guild_ask_agent with wait. Ask the person who gave the goal for a missing fact with nyxid__guild_ask_person when available."
     );
     let mut text = format!(
         "Workspace assignment. The goal is your task. Follow it and verified requester \

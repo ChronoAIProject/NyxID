@@ -184,6 +184,10 @@ async fn granted(
     else {
         return Ok(false);
     };
+    if card.get_str("tool_name") == Ok("nyxid__guild_ask_person") {
+        return Ok(tools == Tools::ReadAndCreate
+            || capability_ready(db, super::super::HOLDER_QUESTION_READINESS).await?);
+    }
     if card.get_str("tool_name") != Ok("nyxid.service_execution") {
         if card
             .get_document("confirmation")

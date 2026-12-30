@@ -178,6 +178,8 @@ pub struct Run {
     pub arguments_too_large: bool,
     #[serde(default)]
     pub approved_call: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_generation: Option<i64>,
     /// An intervening funding wait changes the checkpoint, never the decision receipt.
     #[serde(default)]
     pub approval_receipt: Option<String>,

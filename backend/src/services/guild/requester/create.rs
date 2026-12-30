@@ -14,6 +14,40 @@ use zeroize::Zeroizing;
 pub(crate) const FINAL_ROUND: &str = "This is the last round. You cannot give out more parts or wait for an answer. Finish with the results you have.";
 pub(super) const PARTS_FULL: &str = "You cannot give out more parts. The part limit has been reached. Finish with the results you have.";
 
+pub(in crate::services::guild) async fn owner_request_time(
+    db: &Database,
+    run: &Run,
+    item: &WorkItem,
+) -> AppResult<Option<chrono::DateTime<Utc>>> {
+    let (Actor::Agent(creator), Some(reference)) = (&item.created_by, &item.creator_ref) else {
+        return Ok(None);
+    };
+    if !run.owner_kind.is_person()
+        || creator.as_str() != run.remote_id
+        || item.id != item.root_id
+        || item.parent_id.is_some()
+        || item.follows_id.is_some()
+    {
+        return Ok(None);
+    }
+    let source = links(db)
+        .find_one(doc! {
+            "runtime_id": &run.runtime_id, "creator_hash": digest(reference), "creator_ref": reference,
+            "workspace_id": &run.workspace_id, "user_id": &run.user_id, "agent_id": &run.agent_id,
+            "remote_id": &run.remote_id, "target": &run.remote_id, "generation": {"$lte":run.generation},
+            "member_id": item.originator.as_str(),
+            "parent": null, "follows_id": null, "communication": null,
+            "$or": [
+                {"phase":{"$in":["linked","ended"]}, "item":&run.item},
+                {"phase":"creating", "dispatched":true, "item":{"$in":[null,&run.item]}},
+            ],
+        })
+        .await?;
+    Ok(source
+        .filter(|link| link.owner_kind.is_person() && !link.source_event)
+        .map(|link| link.created_at.to_chrono()))
+}
+
 fn budgets(owner: &str, workspace: &str, root: &str, item: &str) -> [(Document, u32); 2] {
     let tree = doc! {"user_id":owner,"workspace_id":workspace,"root":root,"parent":{"$ne":null},"communication":null};
     let mut direct = tree.clone();
