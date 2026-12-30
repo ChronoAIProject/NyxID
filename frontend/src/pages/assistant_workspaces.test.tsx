@@ -4458,6 +4458,78 @@ it("stops at 200 agents even when the last page crosses the limit", async () => 
   expect(screen.queryByText("Load more")).toBeNull();
 });
 
+it.each(["team", "waits", "agents", "members", "identity", "departments"])(
+  "keeps the map hidden until the refused %s read succeeds", async view => {
+    location.map = view === "departments" ? "work" : "team";
+    location.tree = true;
+    mapResponses(name => {
+      if (failing[name] !== undefined) return;
+      if (name === "team") return mapTeam;
+      if (name === "work_tree") return { as_of: position, partial: false, left_out: 0, root_id: item,
+        agents: [], outside: [], items: [{ ...entry, asks: [], handoffs: 0 }] };
+    });
+    show();
+    const title = location.map === "team" ? "Atlas" : entry.title;
+    expect(await screen.findByText(title)).toBeVisible();
+    failing = { [view]: 403 };
+    event("gap", next);
+    await screen.findByText(/don’t have access to this workspace/);
+    expect(screen.queryByText(title)).toBeNull();
+    failing = { [view]: view === "waits" ? 0 : 503 };
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await screen.findByText(/Workspaces cannot be reached right now/);
+    expect(screen.queryByRole("navigation", { name: "Map view" })).toBeNull();
+    expect(screen.queryByText(title)).toBeNull();
+    failing = {};
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText(title)).toBeVisible();
+  },
+);
+
+it("keeps the first Team page hidden while the refused next page is unavailable", async () => {
+  location.map = "team";
+  let status = 403;
+  mapResponses((view, params) => {
+    if (view !== "team") return;
+    if (!params.has("cursor")) return { ...mapTeam, agents: [chief], next_cursor: "more" };
+    if (status !== 200) return Response.json({ error: "unavailable" }, { status });
+    return { ...mapTeam, departments: [], agents: [mapLead, mapAgent] };
+  });
+  show();
+  await screen.findByText(/don’t have access to this workspace/);
+  status = 503;
+  await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await screen.findByText(/Workspaces cannot be reached right now/);
+  expect(screen.queryByText("Atlas")).toBeNull();
+  status = 200;
+  await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText("Atlas")).toBeVisible();
+  expect(screen.getAllByText(mapAgent.name)[0]).toBeVisible();
+});
+
+it.each(["work_tree", "item"])("does not carry a refused %s read to a different goal", async target => {
+  location.map = "work";
+  location.item = item;
+  const other = boardWork(2);
+  mapResponses((view, params) => {
+    if (view === "work") return { as_of: position, items: [entry, other] };
+    const goal = params.get("item") === item ? entry : other;
+    if (view === target) return Response.json({ error: "unavailable" }, { status: goal === entry ? 404 : 503 });
+    if (view === "item") return goal;
+    if (view === "work_tree") return { as_of: position, partial: false, left_out: 0, root_id: goal.id,
+      agents: [], outside: [], items: [{ ...goal, asks: [], handoffs: 0 }] };
+  });
+  const { rerender } = show();
+  await screen.findByText(/could not be found/);
+  location.item = other.id;
+  rerender(<QueryClientProvider client={client}><WorkspacesPage /></QueryClientProvider>);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByLabelText("Goal")).toHaveValue(other.id);
+  await screen.findByText(/Workspaces cannot be reached right now/);
+  expect(screen.getByRole("navigation", { name: "Map view" })).toBeVisible();
+  expect(screen.getByLabelText("Goal")).toHaveValue(other.id);
+});
+
 it("marks missing team pages, keeps the cursor after a failure and handles a live update without another stream", async () => {
   location.map = "team";
   let fail = true;
