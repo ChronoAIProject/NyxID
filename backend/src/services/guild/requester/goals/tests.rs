@@ -801,6 +801,7 @@ async fn owner_chat_request_time_in_the_held_briefing_requires_the_creation_reco
             .await;
             let reports = driver.reports.lock().unwrap();
             let (note, data) = reports[0].split_once('\n').unwrap();
+            assert!(note.len() <= 1300);
             assert!(data.contains("1999"));
             assert_eq!(
                 note.contains("your private chat"),

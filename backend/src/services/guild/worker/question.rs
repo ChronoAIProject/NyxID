@@ -180,10 +180,7 @@ pub(super) async fn send(state: &AppState, db: &Database, row: &Run) -> AppResul
     }
     let mut filter = store::live(&row.id, row.epoch, row.generation);
     filter.extend(doc! {"reason":authorization::WAIT,"question_pending":true,"stop_check":null});
-    if share.tools != guild_share::Tools::ReadAndCreate
-        || store::revoked(db, row).await?
-        || jobs(db).find_one(filter).await?.is_none()
-    {
+    if store::revoked(db, row).await? || jobs(db).find_one(filter).await?.is_none() {
         return Ok(Dispatch::Refused);
     }
     let item = WorkItemId::try_from(row.item.clone()).map_err(|_| invalid())?;

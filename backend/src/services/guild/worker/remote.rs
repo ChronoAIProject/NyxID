@@ -220,7 +220,8 @@ pub(super) async fn claim(
             (peer.work_item_id.to_string(), agent)
         })
         .collect();
-    let input = input::briefing(&briefing);
+    let mut input = input::briefing(&briefing);
+    input.owner_requested_at = requester::create::owner_request_time(db, row, w).await?;
     let sealed = store::seal(state, row, "briefing", &input).await?;
     let initial = row.sent_at.ok_or_else(invalid)?.to_chrono()
         + chrono::TimeDelta::seconds(lease_window() as i64);

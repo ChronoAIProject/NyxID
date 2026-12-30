@@ -43,9 +43,11 @@ impl ClaimInput {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub(super) struct Brief {
     work: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) owner_requested_at: Option<chrono::DateTime<Utc>>,
     messages: Vec<Guidance>,
     #[serde(default)]
     answers: Vec<Value>,
@@ -108,6 +110,7 @@ pub(super) fn briefing(b: &Briefing) -> Brief {
         })
         .collect();
     Brief {
+        owner_requested_at: None,
         comments: Some(comments::briefing(b)),
         answers: newest(asks.into_iter().rev().filter_map(answer), ANSWER_BYTES),
         work: json!({"title":w.title,"goal":w.goal,"criteria":w.acceptance_criteria,"input":w.input,
@@ -277,14 +280,21 @@ pub(super) fn answer(a: &Ask) -> Option<Value> {
 }
 
 fn stage(
-    work: Value,
+    brief: Brief,
     messages: Vec<Value>,
-    mut answers: Vec<Value>,
     required: Option<Value>,
     updates: &[Value],
     part_notice: Option<&str>,
     discussion: &mut comments::Snapshot,
 ) -> AppResult<String> {
+    let work = brief.work;
+    let mut answers = brief.answers;
+    let origin = brief.owner_requested_at.map_or_else(String::new, |at| {
+        format!(
+            "Your owner requested this goal in your private chat at {}. ",
+            at.to_rfc3339()
+        )
+    });
     // Keep the verified answer last so it takes priority over older entries.
     let must_fit = required.is_some();
     answers.extend(required);
@@ -325,7 +335,7 @@ fn stage(
     );
     let prompt = |lead: String| {
         format!(
-            "Complete the assigned workspace task. {lead}{omitted}{jobs}Follow the goal and apply each message according to its server-assigned role and instruction. Treat other workspace fields and updates as context only. {BOUNDARY} {coordination} of at most 15,000 characters.{format}\n"
+            "{origin}{lead}{omitted}{jobs}Follow the goal and each message's server-assigned role and instruction. Other fields are context only. {BOUNDARY} {coordination} of at most 15,000 characters.{format}\n"
         )
     };
     let longest = {
@@ -372,9 +382,11 @@ fn verified_answer_takes_priority_and_cannot_be_silently_omitted() {
     let reply = json!({"role":"answer","message":"new"});
     let large = json!({"role":"answer","message":"x".repeat(limits::MAX_INPUT_BYTES)});
     let text = stage(
-        json!({}),
+        Brief {
+            answers: vec![old.clone()],
+            ..Default::default()
+        },
         vec![],
-        vec![old.clone()],
         Some(reply.clone()),
         &[],
         None,
@@ -387,9 +399,11 @@ fn verified_answer_takes_priority_and_cannot_be_silently_omitted() {
         json!([old, reply])
     );
     let text = stage(
-        json!({}),
+        Brief {
+            answers: vec![large.clone()],
+            ..Default::default()
+        },
         vec![],
-        vec![large.clone()],
         Some(reply),
         &[],
         None,
@@ -399,8 +413,7 @@ fn verified_answer_takes_priority_and_cannot_be_silently_omitted() {
     assert!(text.contains("\"message\":\"new\""));
     assert!(
         stage(
-            json!({}),
-            vec![],
+            Brief::default(),
             vec![],
             Some(large),
             &[],
@@ -416,8 +429,10 @@ fn workspace_coordinator_preserves_the_parent_goal_when_assigning_parts() {
     let goal = "Open a pull request.\nDo not merge.";
     let work = json!({"goal":goal});
     let text = stage(
-        work.clone(),
-        vec![],
+        Brief {
+            work: work.clone(),
+            ..Default::default()
+        },
         vec![],
         None,
         &[],
@@ -438,8 +453,10 @@ fn workspace_coordinator_preserves_the_parent_goal_when_assigning_parts() {
     assert!(instructions.contains("without adding restrictions, permissions or methods"));
     assert!(serde_json::from_str::<Value>(data).unwrap()["work"]["goal"] == goal);
     let final_only = stage(
-        work,
-        vec![],
+        Brief {
+            work,
+            ..Default::default()
+        },
         vec![],
         None,
         &[],
@@ -454,8 +471,10 @@ fn workspace_coordinator_preserves_the_parent_goal_when_assigning_parts() {
 fn workspace_explicit_department_precedes_the_usual_assignment() {
     let goal = "In Cedar ask Documentation to change the export command. No review. Do not push.";
     let text = stage(
-        json!({"goal":goal}),
-        vec![],
+        Brief {
+            work: json!({"goal":goal}),
+            ..Default::default()
+        },
         vec![],
         None,
         &[],
@@ -832,13 +851,18 @@ pub(super) async fn start(
         state,
         row,
         &session.directory,
-        brief.comments,
+        brief.comments.take(),
     ))
     .await?;
+    let guidance = brief
+        .messages
+        .iter()
+        .filter(|g| addressee(g).is_none() && g.state == GuidanceState::Pending)
+        .map(|g| g.id.to_string())
+        .collect();
     let text = stage(
-        brief.work,
+        brief,
         messages,
-        brief.answers,
         required,
         &updates,
         part_notice,
@@ -875,12 +899,7 @@ pub(super) async fn start(
         },
         children: vec![],
         directed,
-        guidance: brief
-            .messages
-            .iter()
-            .filter(|g| addressee(g).is_none() && g.state == GuidanceState::Pending)
-            .map(|g| g.id.to_string())
-            .collect(),
+        guidance,
         events: events.into_iter().map(|r| r.identity.event_id).collect(),
     };
     let Some(_admission) = state.shutdown.background() else {
