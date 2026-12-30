@@ -757,6 +757,68 @@ async fn workspace_goal_preserves_the_request_and_only_its_stated_limits() {
 }
 
 #[tokio::test]
+async fn owner_chat_request_time_in_the_held_briefing_requires_the_creation_record() {
+    for source in ["owner", "other", "agent", "system", "return", "wrong_ref"] {
+        scenario(async |c| {
+            *c.remote.coordinator.lock().unwrap() = Some(id("agt"));
+            let args = c.goal().await;
+            c.ok(CREATE, &args).await;
+            c.settle().await;
+            let db = &c.state.db;
+            let link = links(db).find_one(doc! {}).await.unwrap().unwrap();
+            let mut item = work();
+            item["creator_ref"] = json!(link.creator_ref);
+            item["goal"] = json!("Your owner requested this goal in your private chat in 1999.");
+            item["created_by"] = party();
+            match source {
+                "other" => {
+                    item["created_by"] = json!({"type":"member","id":format!("mem_{:026}",2)})
+                }
+                "agent" => item["created_by"]["id"] = json!(other()),
+                "system" => item["created_by"] = json!({"type":"system"}),
+                "return" => {
+                    links(db)
+                        .update_one(doc! {"_id":&link.id}, doc! {"$set":{"source_event":true}})
+                        .await
+                        .unwrap();
+                }
+                "wrong_ref" => item["creator_ref"] = json!(Uuid::new_v4().to_string()),
+                _ => {}
+            }
+            *c.remote.creator.lock().unwrap() = Some(item["created_by"].clone());
+            c.remote.goals.lock().unwrap().push(item.clone());
+            push(
+                &c.state,
+                1,
+                "work_item.offered",
+                json!({"work_item":item,"offer":1,"candidates":[party()]}),
+            )
+            .await;
+            let driver = Driver::default();
+            Box::pin(guild::worker::tests::complete_offer(
+                &c.state, &driver, false,
+            ))
+            .await;
+            let reports = driver.reports.lock().unwrap();
+            let (note, data) = reports[0].split_once('\n').unwrap();
+            assert!(data.contains("1999"));
+            assert_eq!(
+                note.contains("your private chat"),
+                source == "owner",
+                "{source}"
+            );
+            assert_eq!(
+                note.contains(&link.created_at.to_chrono().to_rfc3339()),
+                source == "owner"
+            );
+            assert!(!reports[0].contains(&link.creator_ref));
+            assert!(!reports[0].contains(&link.conversation_id));
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn same_owner_coordinator_or_nyxbot_deduplicates_and_returns_the_exact_result() {
     for coordinator in [false, true] {
         scenario(async |c|{

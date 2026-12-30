@@ -39,7 +39,7 @@ use uuid::Uuid;
 pub(in crate::services::guild) struct Remote {
     pub agent: Mutex<String>,
     pub max_concurrent_runs: AtomicUsize,
-    goals: Mutex<Vec<Value>>,
+    pub(in crate::services::guild) goals: Mutex<Vec<Value>>,
     pub departed: std::sync::atomic::AtomicBool,
     pub new_member: std::sync::atomic::AtomicBool,
     pub archived_agent: std::sync::atomic::AtomicBool,
@@ -112,7 +112,7 @@ pub(in crate::services::guild) struct Remote {
     briefing: Mutex<Vec<Value>>,
     briefing_asks: Mutex<Vec<Value>>,
     live: Mutex<Vec<Value>>,
-    creator: Mutex<Option<Value>>,
+    pub(in crate::services::guild) creator: Mutex<Option<Value>>,
     parent: Mutex<Option<String>>,
     checkpoint: Mutex<Option<Value>>,
     resumes: Mutex<Vec<Value>>,

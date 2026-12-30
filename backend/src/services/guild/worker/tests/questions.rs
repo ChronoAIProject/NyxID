@@ -26,6 +26,77 @@ enum Reply {
 }
 
 #[tokio::test]
+async fn specialist_without_workspace_tools_can_only_ask_the_person_who_gave_the_goal() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                use crate::models::assistant_agent::{self, AgentKind, AssistantAgent};
+                let (mut state, owner, mut agent) = guild::sync::tests::setup().await;
+                agent.kind = AgentKind::Specialist;
+                agent.id = Uuid::new_v4().to_string();
+                agent.name = "editor".into();
+                state
+                    .db
+                    .collection::<AssistantAgent>(assistant_agent::COLLECTION_NAME)
+                    .insert_one(&agent)
+                    .await
+                    .unwrap();
+                let (stub, server) =
+                    guild::sync::tests::publish_fixture(&mut state, &owner, &agent.id).await;
+                *stub.coordinator.lock().unwrap() = Some(id("agt"));
+                let db = &state.db;
+                let (held, session) = ready(&state).await;
+                let (row, thread) = start(&state, &Driver::default(), &held, &session).await;
+                response(db, &thread).await;
+                let chat = acks::chat_for_conversation(db, &thread)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    requester::goals::visible(db, &chat)
+                        .await
+                        .unwrap_or_default(),
+                    [requester::goals::PERSON]
+                );
+                assert!(
+                    Box::pin(execute_tool(
+                        &state,
+                        &chat,
+                        "nyxid__guild_list_workspaces",
+                        &json!({})
+                    ))
+                    .await
+                    .1
+                );
+                let wrong = json!({"workspace":"a".repeat(64),"text":TEXT});
+                assert!(Box::pin(execute_tool(&state, &chat, TOOL, &wrong)).await.1);
+                let args = json!({"text":TEXT});
+                let (data, error) = Box::pin(execute_tool(&state, &chat, TOOL, &args)).await;
+                assert!(!error && data["pending"] == true, "{data}");
+                modes::finish_model(db, &thread, "Waiting for the answer.").await;
+                let pending = store::owned(db, &row).await.unwrap();
+                Box::pin(remote::settle(
+                    &state,
+                    db,
+                    &pending,
+                    Some(authorization::WAIT),
+                ))
+                .await
+                .unwrap();
+                assert_eq!(
+                    stub.messages.lock().unwrap()[0].1["to"],
+                    json!({"type":"member","id":id("mem")})
+                );
+                assert_eq!(stub.finishes.lock().unwrap()[0].1["until"]["type"], "asks");
+                server.abort();
+                db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
 async fn early_answer_resumes_only_the_same_goal_and_thread() {
     registration::TEST_READY
         .scope((), Box::pin(roundtrip(Reply::Early)))
