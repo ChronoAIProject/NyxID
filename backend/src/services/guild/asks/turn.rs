@@ -1,7 +1,5 @@
 use super::*;
 use crate::services::{assistant_oneshot_inference, assistant_team_service};
-use guild_client::contract::ask::Verdict;
-use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -24,6 +22,16 @@ fn safe(text: &str) -> bool {
     !text.trim().is_empty()
         && text.chars().count() <= 6000
         && assistant_team_service::workspace_credential(text).is_none()
+}
+
+pub(super) fn approval_issue(feedback: &str) -> Option<ApprovalIssue> {
+    if feedback.chars().count() > 500 {
+        Some(ApprovalIssue::TooLong)
+    } else if !feedback.chars().any(char::is_alphanumeric) {
+        Some(ApprovalIssue::MissingReason)
+    } else {
+        None
+    }
 }
 
 pub(super) fn parse(input: &context::Input, text: &str) -> Result<Answer, Reason> {
@@ -55,10 +63,9 @@ pub(super) fn parse(input: &context::Input, text: &str) -> Result<Answer, Reason
         {
             let feedback = feedback.unwrap_or_default();
             if verdict == Verdict::Approve
-                && (feedback.chars().count() > 500
-                    || !(1..=2).contains(&feedback.unicode_sentences().count()))
+                && let Some(issue) = approval_issue(&feedback)
             {
-                return Err(Reason::InvalidApproval);
+                return Err(Reason::InvalidApproval(issue));
             }
             if !safe(&feedback) {
                 return Err(Reason::CannotJudge);
@@ -97,10 +104,13 @@ pub(super) async fn decide(
                 r#"Answer the question in its language. Disclose only supplied work facts, mention any relevant gaps and return {"kind":"question","text":"your answer"}."#,
         }
     );
-    if matches!(input.kind, context::Kind::Review) && attempts(row) > 1 {
-        prompt.push_str(
-            " This is the final attempt. An approval must include a specific reason in feedback.",
-        );
+    if let (context::Kind::Review, Some(issue)) = (&input.kind, row.approval_issue) {
+        prompt.push_str(match issue {
+            ApprovalIssue::MissingReason =>
+                " Your previous approval lacked feedback containing a letter or digit. Give a specific reason if you approve.",
+            ApprovalIssue::TooLong =>
+                " Your previous approval reason exceeded 500 characters. Shorten it if you approve.",
+        });
     }
     let remaining = (row.deadline.ok_or(Reason::Timeout)?.to_chrono() - Utc::now())
         .to_std()

@@ -256,14 +256,18 @@ pub(super) async fn wait_for_resume(db: &Database, row: &Job) -> AppResult<Optio
 }
 
 pub(super) async fn requeue(db: &Database, row: &Job, at: DateTime) -> AppResult<Option<DateTime>> {
+    let mut fields = doc! {
+        "lease_until":null, "due_at":at, "slot_wait":false,"local_wait":null,"wait_signal":Wait::clear_signal(),
+        "phase":{"$cond":[{"$eq":["$phase",executing(row)]},"pending","$phase"]}
+    };
+    if let Some(issue) = row.approval_issue {
+        fields.insert(
+            "approval_issue",
+            bson::to_bson(&issue).map_err(|_| invalid())?,
+        );
+    }
     if jobs(db)
-        .update_one(
-            owned(row),
-            vec![doc! {"$set":{
-                "lease_until":null, "due_at":at, "slot_wait":false,"local_wait":null,"wait_signal":Wait::clear_signal(),
-                "phase":{"$cond":[{"$eq":["$phase",executing(row)]},"pending","$phase"]}
-            }}],
-        )
+        .update_one(owned(row), vec![doc! {"$set":fields}])
         .await?
         .matched_count
         == 1

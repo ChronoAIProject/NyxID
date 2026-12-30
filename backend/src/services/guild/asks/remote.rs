@@ -17,7 +17,7 @@ fn code(reason: Reason) -> PassReason {
         Reason::CannotJudge
         | Reason::NoCandidate
         | Reason::ReviewTooLarge
-        | Reason::InvalidApproval => PassReason::CannotJudge,
+        | Reason::InvalidApproval(_) => PassReason::CannotJudge,
         Reason::NeedsApproval => PassReason::NeedsPerson,
         Reason::Other => PassReason::Other,
     }
@@ -33,7 +33,12 @@ pub(super) enum Outcome {
 pub(super) async fn send(access: &Access, row: &Job, reply: Reply) -> AppResult<Outcome> {
     let revision = Revision(row.revision.try_into().map_err(|_| invalid())?);
     let agent = Party::Agent(access.agent.clone());
-    let Reply { decision, usage } = reply;
+    let Reply {
+        decision,
+        usage,
+        note,
+    } = reply;
+    let with_note = note.is_some();
     let reason = decision.as_ref().err().copied().map(code);
     let result = match decision {
         Ok(answer) => {
@@ -49,6 +54,11 @@ pub(super) async fn send(access: &Access, row: &Job, reply: Reply) -> AppResult<
                 .await
         }
         Err(why) => {
+            let key = if with_note {
+                format!("pass-note-{}", row.id)
+            } else {
+                format!("pass-{}", row.id)
+            };
             access
                 .client
                 .pass_ask(
@@ -56,12 +66,11 @@ pub(super) async fn send(access: &Access, row: &Job, reply: Reply) -> AppResult<
                     &access.id,
                     revision,
                     &PassAsk {
-                        note: (why == Reason::ReviewTooLarge)
-                            .then(|| "The review material was too large to assess in full.".into()),
+                        note,
                         reason: code(why),
                         usage,
                     },
-                    &format!("pass-{}", row.id),
+                    &key,
                 )
                 .await
         }
@@ -102,6 +111,9 @@ pub(super) async fn send(access: &Access, row: &Job, reply: Reply) -> AppResult<
         // owns any new turn, even when the addressee has not changed.
         access.open(row).await?;
         return Ok(Outcome::Done);
+    }
+    if with_note && error.code() == Some(ErrorCode::InvalidRequest) {
+        return Ok(Outcome::Refused);
     }
     if reason.is_none()
         && matches!(

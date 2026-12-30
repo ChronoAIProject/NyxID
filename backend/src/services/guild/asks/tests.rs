@@ -348,10 +348,7 @@ async fn withdrawal_fences_model_and_a_late_creation_cannot_reopen() {
                 &c.state,
                 db,
                 &row,
-                &Reply {
-                    decision: Err(Reason::CannotJudge),
-                    usage: None
-                }
+                &Reply::new(Err(Reason::CannotJudge), None)
             )
             .await
             .is_err()

@@ -1820,14 +1820,22 @@ and routing omit `input`. Include the summary, structured output and artifact
 metadata for the exact submitted run. Never open an artifact URL. If the
 artifact list is incomplete or the serialized review exceeds 48,000 characters,
 pass on with `cannot_judge` before admission, without spending or returning a
-verdict. For an oversized review, say in the pass note that the material was
-too large. Never shorten the material to fit.
+verdict. Never shorten the material to fit. Hosted reviews do not yet use the
+reviewer's own workspace model or private role.
 
-An approval must include `feedback` explaining what the reviewer compared
-with the criteria in one or two sentences of at most 500 characters total.
-If the reason is missing, blank or too long, ask once more within the
-revision's attempt limit. Pass on with `cannot_judge` if the second approval
-still lacks a valid reason.
+For oversized material, save `CannotJudge` with an optional pass note
+explaining that the material was too large. Earlier workers can read the
+decision and ignore the note. If an older service refuses the note with
+`invalid_request`, save and send the same pass without the note under a
+distinct key. Keep the original revision and usage.
+
+Ask for one or two sentences of `feedback` explaining what the reviewer
+compared with the criteria. An approval reason must contain a letter or
+digit and fit in 500 characters. If either check fails, record which check
+failed and explain it on the second attempt within the revision's limit.
+Save the pass as `CannotJudge` if the second approval still fails. Recheck
+saved approvals before sending and pass on an invalid one without another
+generation.
 
 If the agent cannot judge, needs authorization, is stopped, lacks credit or a model,
 or runs out of time or capacity, pass the ask on with a bounded reason.
