@@ -56,11 +56,22 @@ struct Remote {
     slow_places: AtomicBool,
     slow_members: AtomicBool,
     third: String,
+    extra: Mutex<BTreeMap<String, Vec<Value>>>,
+    late_page: AtomicBool,
+    stall_pair: AtomicBool,
+    started: tokio::sync::Notify,
+    fail_second: AtomicBool,
 }
 
 async fn respond(State(s): State<Arc<Remote>>, r: Request) -> Response {
     let path = r.uri().path();
-    let ws = id("wsp");
+    let mut places = vec![id("wsp")];
+    places.extend(s.extra.lock().unwrap().keys().cloned());
+    let ws = places
+        .iter()
+        .find(|ws| path.contains(ws.as_str()))
+        .cloned()
+        .unwrap_or_else(|| id("wsp"));
     let member = id("mem");
     let runtime = &s.runtime;
     let claims = r.headers()["authorization"]
@@ -74,6 +85,8 @@ async fn respond(State(s): State<Arc<Remote>>, r: Request) -> Response {
     let person = claims["sub"].as_str().unwrap();
     let m = if person == s.owner {
         member.clone()
+    } else if person == s.third {
+        format!("mem_{:026}", 3)
     } else {
         other("mem")
     };
@@ -83,6 +96,11 @@ async fn respond(State(s): State<Arc<Remote>>, r: Request) -> Response {
         assert!(r.headers().get("acting-as").is_none());
         assert_eq!(r.method(), "GET");
     }
+    if s.stall_pair.load(SeqCst) && delegated && person != s.third {
+        s.started.notify_one();
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     if (s.stall_first.load(SeqCst) && path.ends_with(&id("ask")))
         || (s.slow_members.load(SeqCst) && delegated && person != s.owner)
         || (s.slow_places.load(SeqCst)
@@ -91,14 +109,16 @@ async fn respond(State(s): State<Arc<Remote>>, r: Request) -> Response {
         tokio::time::sleep(Duration::from_secs(15)).await;
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    if s.fail_first.load(SeqCst) && path.ends_with(&id("ask")) {
+    if (s.fail_first.load(SeqCst) && path.ends_with(&id("ask")))
+        || (s.fail_second.load(SeqCst) && path.ends_with(&other("ask")))
+    {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let value = if path == "/v1/me" && delegated {
         let memberships = if s.left.load(SeqCst) {
             vec![]
         } else {
-            vec![json!({"workspace_id":ws,"workspace_name":"Studio","member_id":m,"role":"member"})]
+            places.iter().map(|ws|json!({"workspace_id":ws,"workspace_name":"Studio","member_id":m,"role":"member"})).collect()
         };
         json!({"subject":person,"person_present":false,"memberships":memberships})
     } else if path == "/v1/me" {
@@ -109,7 +129,9 @@ async fn respond(State(s): State<Arc<Remote>>, r: Request) -> Response {
             "created_at":NOW,"updated_at":NOW})
     } else if path.ends_with("/connections") {
         assert_eq!(r.headers()["acting-as"].to_str().unwrap(), runtime);
-        let mut places = vec![ws];
+        if s.late_page.load(SeqCst) {
+            places.rotate_left(1);
+        }
         if s.slow_places.load(SeqCst) {
             places = vec![other("wsp"), format!("wsp_{:026}", 3), id("wsp")];
         }
@@ -123,6 +145,12 @@ async fn respond(State(s): State<Arc<Remote>>, r: Request) -> Response {
                 (&s.third, format!("mem_{:026}", 3)),
                 (&s.owner, id("mem")),
             ];
+        }
+        if s.late_page.load(SeqCst) {
+            people.push((&s.third, format!("mem_{:026}", 3)));
+        }
+        if s.late_page.load(SeqCst) && ws != id("wsp") {
+            people.clear();
         }
         let entries = people
             .into_iter()
@@ -171,20 +199,22 @@ async fn respond(State(s): State<Arc<Remote>>, r: Request) -> Response {
         if s.offline.load(SeqCst) {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
+        let asks = if ws == id("wsp") {
+            s.asks.lock().unwrap().clone()
+        } else {
+            s.extra.lock().unwrap()[&ws].clone()
+        };
         if path.ends_with("/asks") {
             let q = r.uri().query().unwrap();
             assert!(q.contains(&format!("to_id={m}")) && q.contains("state=open"));
             let wide = q.contains("to_coordinator=true");
             s.scopes.fetch_or(if wide { 2 } else { 1 }, SeqCst);
             // Deliberately return the first person's results to both readers.
-            json!({"items":s.asks.lock().unwrap().iter().filter(|a|a["work_item_id"].is_null()==wide).collect::<Vec<_>>()})
+            json!({"items":asks.iter().filter(|a|a["work_item_id"].is_null()==wide).collect::<Vec<_>>()})
         } else if path.contains("/work-items/") {
             work()
         } else {
-            s.asks
-                .lock()
-                .unwrap()
-                .iter()
+            asks.iter()
                 .find(|a| path.ends_with(a["id"].as_str().unwrap()))
                 .unwrap()
                 .clone()
@@ -701,6 +731,7 @@ async fn switch_off_keeps_feed_and_flags_revoke_visibility() {
 struct Capture {
     attempts: Mutex<Vec<(String, String)>>,
     refuse: AtomicBool,
+    retry_secs: AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -718,7 +749,9 @@ impl Transport for Capture {
             .unwrap()
             .push((post.occurrence.into(), post.text.into()));
         if self.refuse.load(SeqCst) {
-            Err(AppError::RateLimitedWithRetry { retry_after: 5 })
+            Err(AppError::RateLimitedWithRetry {
+                retry_after: self.retry_secs.load(SeqCst).max(5) as u64,
+            })
         } else {
             Ok(())
         }
@@ -1109,6 +1142,338 @@ async fn notice_review_fallback_speakers_use_workspace_terms() {
                 for role in ["The workspace", "A workspace member"] {
                     assert!(list.iter().any(|v| v.actor.name == role));
                 }
+                f.state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+fn remote_question(n: u32, second: bool) -> Value {
+    let mut question = ask(n);
+    question["work_item_id"] = Value::Null;
+    question["body"]["text"] = json!(format!("Request {n}?"));
+    if second {
+        question["to"]["id"] = json!(other("mem"));
+    }
+    question
+}
+
+impl Fixture {
+    fn place(&self, n: u32, questions: Vec<Value>) {
+        self.remote
+            .extra
+            .lock()
+            .unwrap()
+            .insert(format!("wsp_{n:026}"), questions);
+    }
+
+    async fn retry_now(&self) {
+        self.queue()
+            .update_many(
+                doc! {"kind":"workspace_ask_chat","pending_at":{"$exists":true}},
+                doc! {"$set":{"pending_at":DateTime::from_millis(0)}},
+            )
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn notice_round3_slow_question_does_not_block_healthy_sibling_or_next_workspace() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let f = Fixture::new(vec![ask(1), remote_question(2, false)]).await;
+                f.place(2, vec![remote_question(3, false)]);
+                let dir = f.dir().await;
+                discovery::scan(&f.state, &dir).await.unwrap();
+                f.due().await;
+                f.remote.stall_first.store(true, SeqCst);
+                let posts = Capture::default();
+                tokio::time::timeout(
+                    Duration::from_secs(6),
+                    Box::pin(chat::sweep(&f.state, &dir, &posts)),
+                )
+                .await
+                .expect("one unresponsive question exhausted the reservation budget")
+                .unwrap();
+                let messages = f.messages().await;
+                assert_eq!(messages.len(), 2);
+                for n in [2, 3] {
+                    assert!(messages.iter().any(|m| {
+                        m.get_str("text")
+                            .unwrap()
+                            .contains(&format!("Request {n}?"))
+                    }));
+                }
+                assert_eq!(
+                    f.queue()
+                        .count_documents(doc! {"chat_due":{"$gt":DateTime::now()}})
+                        .await
+                        .unwrap(),
+                    1
+                );
+                f.state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn notice_round3_interrupted_late_workspace_retries_its_first_members() {
+    registration::TEST_READY.scope((),Box::pin(async {
+        let f=Fixture::new(vec![remote_question(1,false),remote_question(2,true)]).await;
+        f.state.db.collection(user::COLLECTION_NAME)
+            .insert_one(test_user(&f.remote.third, user::UserType::Person)).await.unwrap();
+        f.place(2,vec![]);
+        f.place(3,vec![]);
+        f.remote.late_page.store(true,SeqCst);
+        f.remote.stall_pair.store(true,SeqCst);
+        let dir=f.dir().await;
+        // Let A and B finish, then cancel C once its first member read starts.
+        tokio::select! {
+            done=Box::pin(discovery::scan(&f.state,&dir)) => panic!("unexpected completion {done:?}"),
+            _=f.remote.started.notified()=>{}
+        }
+        f.remote.stall_pair.store(false,SeqCst);
+        discovery::scan(&f.state,&dir).await.unwrap();
+        assert_eq!(f.open_rows().await.len(),2);
+        f.state.db.drop().await.unwrap();
+    })).await;
+}
+
+#[tokio::test]
+async fn notice_round3_ready_workspace_push_leaves_while_same_person_waits() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let f = Fixture::new(vec![ask(1)]).await;
+                f.place(2, vec![remote_question(2, false)]);
+                let mut prefs =
+                    crate::models::assistant_settings::NotificationPreferences::default();
+                prefs.push.needs_decision = true;
+                settings::update(
+                    &f.state.db,
+                    &f.remote.owner,
+                    settings::Update {
+                        notifications: Some(prefs),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                discovery::scan(&f.state, &f.dir().await).await.unwrap();
+                assert_eq!(f.open_rows().await.len(), 2);
+                f.remote.stall_first.store(true, SeqCst);
+                let sent = AtomicUsize::new(0);
+                let send = feed::sweep_with(&f.state, |user, _, body, data| {
+                    assert_eq!(user, f.remote.owner);
+                    assert!(body.contains("Request 2?"));
+                    assert!(data["deeplink"].contains(&other("wsp")));
+                    sent.fetch_add(1, SeqCst);
+                    std::future::ready(Ok(automation::Outcome::Accepted))
+                });
+                let _ = tokio::time::timeout(Duration::from_secs(3), Box::pin(send)).await;
+                assert_eq!(sent.load(SeqCst), 1);
+                f.state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn notice_round3_recovery_keeps_unavailable_question_after_other_is_sent() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let posts = Capture::default();
+                let f = Fixture::reserved(&posts).await;
+                let dir = f.dir().await;
+                posts.refuse.store(true, SeqCst);
+                chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                posts.refuse.store(false, SeqCst);
+                f.retry_now().await;
+                f.remote.fail_first.store(true, SeqCst);
+                chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                let pending = f
+                    .pending()
+                    .await
+                    .expect("unavailable question lost after sending its sibling");
+                assert!(
+                    pending.get_datetime("pending_at").unwrap()
+                        >= pending.get_datetime("next_at").unwrap()
+                );
+                assert_eq!(pending.get_array("rows").unwrap().len(), 1);
+                f.remote.fail_first.store(false, SeqCst);
+                chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                assert_eq!(posts.attempts.lock().unwrap().len(), 2);
+                f.retry_now().await;
+                chat::sweep(&f.state, &f.dir().await, &posts).await.unwrap();
+                chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                let attempts = posts.attempts.lock().unwrap().clone();
+                assert_eq!(attempts.len(), 3);
+                assert_eq!(attempts[0].0, attempts[1].0);
+                assert_ne!(attempts[1].0, attempts[2].0);
+                assert!(
+                    attempts[1].1.contains("Which size?") && !attempts[1].1.contains("2 requests")
+                );
+                assert!(
+                    attempts[2].1.contains("Which colour?")
+                        && !attempts[2].1.contains("2 requests")
+                );
+                assert_eq!(f.messages().await.len(), 1);
+                assert!(f.pending().await.is_none());
+                f.state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn notice_round3_retry_delay_bounds_and_retention_follow_each_deadline() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let posts = Capture::default();
+                let f = Fixture::reserved(&posts).await;
+                let dir = f.dir().await;
+                posts.refuse.store(true, SeqCst);
+                for seconds in [30, 60, 120, 240, 480, 960, 960, 46800, 46800] {
+                    if seconds == 46800 {
+                        posts.retry_secs.store(46800, SeqCst);
+                    }
+                    let before = DateTime::now().timestamp_millis();
+                    chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                    let after = DateTime::now().timestamp_millis();
+                    let p = f.pending().await.unwrap();
+                    let at = p.get_datetime("pending_at").unwrap().timestamp_millis();
+                    assert!((before + seconds * 1000..=after + seconds * 1000).contains(&at));
+                    assert!(
+                        p.get_datetime("expires_at").unwrap().timestamp_millis() >= at + 86400000
+                    );
+                    f.retry_now().await;
+                }
+                f.state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn notice_round3_mixed_passes_reach_both_people_and_recover_all_workspaces() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let posts = Capture::default();
+                let f = Fixture::new(vec![remote_question(3, false)]).await;
+                f.local().await;
+                for (place, question, second) in
+                    [(2, 4, true), (3, 1, false), (4, 2, true), (5, 5, false)]
+                {
+                    f.place(place, vec![remote_question(question, second)]);
+                }
+                tick(&f.state, &posts).await.unwrap();
+                assert_eq!(f.open_rows().await.len(), 5);
+                f.due().await;
+                f.remote.stall_first.store(true, SeqCst);
+                f.remote.fail_second.store(true, SeqCst);
+                posts.refuse.store(true, SeqCst);
+                // Refresh can still be waiting on the stalled source when chat finishes.
+                let mut pass = Box::pin(tick(&f.state, &posts));
+                let result = tokio::time::timeout(Duration::from_secs(6), &mut pass).await;
+                let messages = f.messages().await;
+                assert_eq!(messages.len(), 3);
+                assert_eq!(posts.attempts.lock().unwrap().len(), 1);
+                assert!(f.pending().await.is_some());
+                for n in 3..=5 {
+                    assert!(messages.iter().any(|m| {
+                        m.get_str("text")
+                            .unwrap()
+                            .contains(&format!("Request {n}?"))
+                    }));
+                }
+                match result {
+                    Ok(done) => done.unwrap(),
+                    Err(_) => pass.await.unwrap(),
+                }
+                f.remote.stall_first.store(false, SeqCst);
+                f.remote.fail_second.store(false, SeqCst);
+                posts.refuse.store(false, SeqCst);
+                f.retry_now().await;
+                f.due().await;
+                for _ in 0..2 {
+                    tick(&f.state, &posts).await.unwrap();
+                }
+                let messages = f.messages().await;
+                assert_eq!(messages.len(), 5);
+                for n in 1..=5 {
+                    let owner = if matches!(n, 2 | 4) {
+                        &f.remote.second
+                    } else {
+                        &f.remote.owner
+                    };
+                    assert_eq!(
+                        messages
+                            .iter()
+                            .filter(|m| m.get_str("user_id").unwrap() == owner
+                                && m.get_str("text")
+                                    .unwrap()
+                                    .contains(&format!("Request {n}?")))
+                            .count(),
+                        1
+                    );
+                }
+                let calls = posts.attempts.lock().unwrap().clone();
+                assert_eq!(calls.len(), 2);
+                assert_eq!(calls[0], calls[1]);
+                assert!(calls[1].1.contains("Request 3?"));
+                assert!(f.pending().await.is_none());
+                f.state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn notice_round3_recovery_never_splits_a_possibly_sent_group() {
+    use crate::services::channel_text_delivery as journal;
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let posts = Capture::default();
+                let f = Fixture::reserved(&posts).await;
+                let gate = f.pending().await.unwrap();
+                let occurrence = gate.get_str("occurrence").unwrap();
+                let plan = journal::begin(
+                    &f.state.db,
+                    "partial",
+                    &f.remote.owner,
+                    occurrence,
+                    "original",
+                    2,
+                )
+                .await
+                .unwrap();
+                assert!(matches!(
+                    journal::claim(&f.state.db, &plan, 0).await.unwrap(),
+                    journal::PartClaim::Send(_)
+                ));
+                // The server dies before the first part has a receipt, then a source fails.
+                f.remote.fail_first.store(true, SeqCst);
+                let dir = f.dir().await;
+                chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                f.remote.fail_first.store(false, SeqCst);
+                f.retry_now().await;
+                chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                assert!(posts.attempts.lock().unwrap().is_empty());
+                assert!(f.pending().await.is_none());
+                assert_eq!(f.messages().await.len(), 1);
                 f.state.db.drop().await.unwrap();
             }),
         )

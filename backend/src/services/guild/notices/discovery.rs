@@ -46,20 +46,21 @@ async fn advance(db: &Database, id: &str, value: Option<&str>, offset: usize) ->
     Ok(())
 }
 
-// Rotate the first pair before I/O so a stalled pair cannot pin the page.
-// Later pairs advance only on completion, so one cut short by the pass
-// deadline starts first next time. Shared state holds no member IDs.
+// Only a pair starting at the front of BOTH queues can rotate before
+// I/O. A later workspace may have just milliseconds left for its first
+// members. Keep both offsets on interrupted work until it gets a full pass.
 async fn visit(
     db: &Database,
     id: &str,
     page: Option<&str>,
     after: Option<&str>,
     mut offset: usize,
+    rotate_first: bool,
     jobs: Vec<impl Future<Output = AppResult<()>>>,
 ) -> AppResult<()> {
     let mut jobs = jobs.into_iter().skip(offset);
     let mut result = Ok(());
-    let mut first = true;
+    let mut first = rotate_first;
     loop {
         let last = jobs.len() <= 2;
         let (cursor, resume) = if last { (after, 0) } else { (page, offset + 2) };
@@ -119,22 +120,32 @@ pub(super) async fn scan(state: &AppState, dir: &Directory) -> AppResult<()> {
         }
         offset = 0;
     }
-    let jobs = places
-        .into_iter()
-        .map(|ws| async move { Box::pin(members(state, dir, &ws)).await })
-        .collect();
+    let jobs =
+        places
+            .into_iter()
+            .enumerate()
+            .map(|(index, ws)| async move {
+                Box::pin(members(state, dir, &ws, index < offset + 2)).await
+            })
+            .collect();
     visit(
         db,
         &id,
         page_cursor.as_deref(),
         q.cursor.as_deref(),
         offset,
+        true,
         jobs,
     )
     .await
 }
 
-async fn members(state: &AppState, dir: &Directory, ws: &WorkspaceId) -> AppResult<()> {
+async fn members(
+    state: &AppState,
+    dir: &Directory,
+    ws: &WorkspaceId,
+    first_pair: bool,
+) -> AppResult<()> {
     let db = &state.db;
     if workspace(dir, ws).await?.is_none() {
         return Ok(());
@@ -183,6 +194,7 @@ async fn members(state: &AppState, dir: &Directory, ws: &WorkspaceId) -> AppResu
         page_cursor.as_deref(),
         q.cursor.as_deref(),
         offset,
+        first_pair,
         jobs,
     )
     .await
@@ -395,7 +407,7 @@ async fn notice_review_interrupted_later_pair_gets_a_full_pass() {
         })
         .collect();
     tokio::select! {
-        result = visit(&db, &id, Some("page"), Some("next"), 0, jobs) => panic!("unexpected completion {result:?}"),
+        result = visit(&db, &id, Some("page"), Some("next"), 0, true, jobs) => panic!("unexpected completion {result:?}"),
         _ = stalled.notified() => {}
     }
     let resume = cursor(&db, &id, false).await.unwrap();

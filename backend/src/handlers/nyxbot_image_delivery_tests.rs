@@ -4446,3 +4446,113 @@ async fn notice_review_only_a_fully_deferred_workspace_plan_can_change_after_clo
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
     f.state.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn notice_round3_workspace_rate_refusals_defer_the_exact_journal_part() {
+    use crate::services::guild::notices::{Post, Transport};
+    for (platform, path_name) in [
+        ("slack", "/chat.postMessage"),
+        ("discord", "/channels/123/messages"),
+        ("lark", "/open-apis/im/v1/messages"),
+    ] {
+        let (f, server) = image_fixture(platform, "direct").await;
+        let posts = chats::WorkspacePosts;
+        let agent = crate::services::assistant_team_service::ensure_nyxbot(&f.state.db, OWNER)
+            .await
+            .unwrap();
+        let destination = posts
+            .destination(&f.state, OWNER, &agent.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let refused = Uuid::new_v4().to_string();
+        let uncertain = Uuid::new_v4().to_string();
+        let send = |occurrence| {
+            posts.send(
+                &f.state,
+                Post {
+                    user: OWNER,
+                    agent: &agent.id,
+                    destination: &destination,
+                    text: "Request",
+                    occurrence,
+                },
+            )
+        };
+        Mock::given(path(path_name))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "46800"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path(path_name))
+            .respond_with(
+                ResponseTemplate::new(503).set_body_json(json!({"ok":false,"error":"ratelimited"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let start = chrono::Utc::now();
+        assert_eq!(
+            send(&refused).await.unwrap_err().retry_after_seconds(),
+            Some(46800),
+            "{platform}"
+        );
+        let journal = f
+            .state
+            .db
+            .collection::<bson::Document>(crate::models::channel_text_delivery::COLLECTION_NAME);
+        let plan = journal
+            .find_one(doc! {"source_id":&refused,"parts.0.state":"pending"})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            plan.get_datetime("retry_at").unwrap().to_chrono()
+                >= start + chrono::TimeDelta::hours(13) - chrono::TimeDelta::seconds(1)
+        );
+        assert!(
+            send(&refused)
+                .await
+                .unwrap_err()
+                .retry_after_seconds()
+                .is_some()
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                send(&uncertain).await.unwrap_err().retry_after_seconds(),
+                None
+            );
+        }
+        assert_eq!(
+            journal
+                .count_documents(doc! {"source_id":&uncertain,"parts.0.state":"sending"})
+                .await
+                .unwrap(),
+            1
+        );
+        server.verify().await;
+        server.reset().await;
+        let (status, body) = match platform {
+            "slack" => (200, json!({"ok":false,"error":"rate_limited"})),
+            "discord" => (429, json!({"retry_after":52.1})),
+            _ => (400, json!({"code":99991400})),
+        };
+        Mock::given(path(path_name))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("Retry-After", "41")
+                    .set_body_json(body),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let id = Uuid::new_v4().to_string();
+        assert_eq!(
+            send(&id).await.unwrap_err().retry_after_seconds(),
+            Some(if platform == "discord" { 53 } else { 41 }),
+            "{platform}"
+        );
+        server.verify().await;
+        f.state.db.drop().await.unwrap();
+    }
+}

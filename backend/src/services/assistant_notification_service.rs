@@ -4263,7 +4263,8 @@ where
     let pending = due_pushes(db, now).boxed().await?;
     let mut flags: HashMap<String, bool> = HashMap::new();
     let mut preferences: HashMap<String, NotificationPushPreferences> = HashMap::new();
-    let mut due: Vec<((String, bool), Vec<AssistantNotification>)> = Vec::new();
+    type BatchKey = (String, Option<String>);
+    let mut due: Vec<(BatchKey, Vec<AssistantNotification>)> = Vec::new();
     let mut first_error: Option<AppError> = None;
     for row in pending {
         // Snapshot checks that need no claim; the claim re-reads the row
@@ -4317,7 +4318,10 @@ where
             );
             continue;
         }
-        let batch = (user, row.source.source_type == SourceType::WorkspaceAsk);
+        // Each workspace owns its preparation deadline, even for the same person.
+        let workspace =
+            (row.source.source_type == SourceType::WorkspaceAsk).then(|| row.source.id.clone());
+        let batch = (user, workspace);
         match due.iter().position(|(key, _)| *key == batch) {
             Some(index) => due[index].1.push(row),
             None => due.push((batch, vec![row])),

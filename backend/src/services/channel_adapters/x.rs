@@ -1074,6 +1074,15 @@ impl PlatformAdapter for XAdapter {
                     ));
                 }
             };
+            if last.is_none()
+                && super::workspace_post()
+                && response.status() == StatusCode::TOO_MANY_REQUESTS
+                && let Some(delay) = rate_backoff(response.headers(), response.status())
+            {
+                return Err(AppError::RateLimitedWithRetry {
+                    retry_after: delay.as_secs(),
+                });
+            }
             let response = send_response_json(response).await?;
             last = Some(
                 response["data"]["dm_event_id"]

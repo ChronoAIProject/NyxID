@@ -45,6 +45,11 @@ pub(super) struct Pending {
     agent: String,
     home: String,
     occurrence: String,
+    // The transcript occurrence stays fixed across disjoint external posts.
+    #[serde(default)]
+    post_id: Option<String>,
+    #[serde(default)]
+    deferred: Vec<String>,
     rows: Vec<String>,
     pending_at: DateTime,
     destination: Destination,
@@ -175,54 +180,75 @@ fn due() -> Document {
     q
 }
 
-// Revalidate each question independently. A failed lookup can postpone
-// that row, but cannot suppress a healthy sibling or inflate the count.
+struct Eligible {
+    view: Preview,
+    ids: Vec<String>,
+    deferred: Vec<String>,
+}
+
+async fn check(audience: &Audience<'_>, row: &Row) -> AppResult<Option<Preview>> {
+    let db = &audience.state.db;
+    let source = row.source.workspace_ask.as_ref().ok_or_else(unavailable)?;
+    if source.member != audience.member.as_str()
+        || audience
+            .state
+            .guild
+            .as_ref()
+            .is_none_or(|cfg| cfg.runtime_id != source.runtime)
+    {
+        return Ok(None);
+    }
+    let Some(view) = audience.preview(source).await? else {
+        close(db, doc! {"_id":&row.id}).await?;
+        return Ok(None);
+    };
+    if linked(db, row, &view).await? {
+        db.collection::<Document>(COLLECTION)
+            .update_one(doc! {"_id":&row.id}, doc! {"$unset":{"chat_due":1}})
+            .await?;
+        return Ok(None);
+    }
+    Ok(Some(view))
+}
+
+// Bound the whole question, including item and sender. Eight ordered
+// batches of eight take at most 16s of remote waits for a full group.
+// Save each batch's failures before starting the next one.
 async fn eligible(
     audience: &Audience<'_>,
     rows: &[Row],
     recovering: bool,
-) -> AppResult<Option<(Preview, Vec<String>)>> {
-    let db = &audience.state.db;
+) -> AppResult<Option<Eligible>> {
     let mut ids = Vec::new();
     let mut primary = None;
     let mut deferred = Vec::new();
-    for row in rows {
-        let source = row.source.workspace_ask.as_ref().ok_or_else(unavailable)?;
-        if source.member != audience.member.as_str()
-            || audience
-                .state
-                .guild
-                .as_ref()
-                .is_none_or(|cfg| cfg.runtime_id != source.runtime)
-        {
-            continue;
-        }
-        match audience.preview(source).await {
-            Ok(None) => close(db, doc! {"_id":&row.id}).await?,
-            Err(_) => deferred.push(&row.id),
-            Ok(Some(view)) => match linked(db, row, &view).await {
-                Ok(true) => {
-                    db.collection::<Document>(COLLECTION)
-                        .update_one(doc! {"_id":&row.id}, doc! {"$unset":{"chat_due":1}})
-                        .await?;
-                }
-                Ok(false) => {
+    for batch in rows.chunks(8) {
+        let checks = batch.iter().map(|row| {
+            tokio::time::timeout(Duration::from_secs(2), Box::pin(check(audience, row)))
+        });
+        let before = deferred.len();
+        for (row, result) in batch.iter().zip(futures::future::join_all(checks).await) {
+            match result {
+                Ok(Ok(Some(view))) => {
                     ids.push(row.id.clone());
                     primary.get_or_insert(view);
                 }
-                Err(_) => deferred.push(&row.id),
-            },
+                Ok(Ok(None)) => {}
+                _ => deferred.push(row.id.clone()),
+            }
+        }
+        if !recovering && deferred.len() > before {
+            postpone(&audience.state.db, deferred[before..].iter().collect()).await?;
         }
     }
-    if !deferred.is_empty() {
-        if !recovering {
-            postpone(db, deferred).await?;
-        }
-        if primary.is_none() {
-            return Err(unavailable());
-        }
+    if recovering && primary.is_none() && !deferred.is_empty() {
+        return Err(unavailable());
     }
-    Ok(primary.map(|view| (view, ids)))
+    Ok(primary.map(|view| Eligible {
+        view,
+        ids,
+        deferred,
+    }))
 }
 
 async fn postpone(db: &Database, ids: Vec<&String>) -> AppResult<()> {
@@ -301,7 +327,7 @@ pub(super) async fn reserve(
         close(db, doc! {"_id":{"$in":candidates}}).await?;
         return Ok(None);
     };
-    let Some((view, ids)) = eligible(&audience, rows, false).await? else {
+    let Some(Eligible { view, ids, .. }) = eligible(&audience, rows, false).await? else {
         return Ok(None);
     };
     let (agent, destination) = if let Some(id) = audience.coordinator().await? {
@@ -467,7 +493,43 @@ impl Reservation<'_> {
     }
 }
 
-async fn recover_text(state: &AppState, dir: &Directory, p: &Pending) -> AppResult<Option<String>> {
+async fn recover_text(
+    state: &AppState,
+    dir: &Directory,
+    p: &mut Pending,
+) -> AppResult<Option<String>> {
+    use crate::models::channel_text_delivery::{self, ChannelTextDelivery, TextPartState};
+    // A crash may have left a sent prefix or an uncertain part. Only a
+    // completely unsent plan may regroup. The planner still fences each claim.
+    let receipt = state
+        .db
+        .collection::<ChannelTextDelivery>(channel_text_delivery::COLLECTION_NAME)
+        .find_one(
+            doc! {"user_id":&p.user_id,"source_id":p.post_id.as_ref().unwrap_or(&p.occurrence),
+            "workspace_successor":null,"channel_bot_id":null,"meta_grant":null},
+        )
+        .await?;
+    let mut partial = false;
+    if let Some(plan) = receipt {
+        if !crate::services::channel_text_delivery::recoverable(&plan)
+            || plan
+                .parts
+                .iter()
+                .all(|part| part.state == TextPartState::Sent)
+        {
+            return Ok(None);
+        }
+        if plan.retry_at.is_some_and(|at| at > Utc::now()) {
+            return Err(unavailable());
+        }
+        partial = plan
+            .parts
+            .iter()
+            .any(|part| part.state == TextPartState::Sent);
+    }
+    if !partial {
+        p.rows.append(&mut p.deferred);
+    }
     let mut filter = open_filter();
     filter.extend(doc! {"user_id":&p.user_id,"source.id":&p.workspace,"_id":{"$in":&p.rows}});
     let mut rows: Vec<Row> = state
@@ -492,29 +554,39 @@ async fn recover_text(state: &AppState, dir: &Directory, p: &Pending) -> AppResu
     if audience.coordinator().await?.as_ref() != Some(&p.agent) {
         return Ok(None);
     }
-    Ok(eligible(&audience, &rows, true)
-        .await?
-        .map(|(view, ids)| view.message(ids.len(), p.destination.language)))
+    let Some(group) = eligible(&audience, &rows, true).await? else {
+        return Ok(None);
+    };
+    if partial && !group.deferred.is_empty() {
+        // Wait for the original set before attempting its unsent suffix.
+        return Err(unavailable());
+    }
+    p.rows = group.ids;
+    p.deferred.extend(group.deferred);
+    Ok(Some(
+        group.view.message(p.rows.len(), p.destination.language),
+    ))
 }
 
 async fn deliver(
     state: &AppState,
     dir: &Directory,
     posts: &dyn Transport,
-    p: Pending,
+    mut p: Pending,
     fresh: Option<String>,
 ) -> AppResult<()> {
     let db = &state.db;
     let queue = db.collection::<Document>(COLLECTION);
     let mut gate = doc! {"_id":key(&format!("chat:{}:{}",p.user_id,p.workspace)),
-    "occurrence":&p.occurrence,"pending_at":p.pending_at};
+    "occurrence":&p.occurrence,"post_id":&p.post_id,"pending_at":p.pending_at};
     // Rotate before slow I/O, even if the whole sweep is cancelled.
     let delay = TimeDelta::seconds(30 << p.attempts.min(5));
     let retry = DateTime::from_chrono(Utc::now() + delay);
     if queue
         .update_one(
             gate.clone(),
-            doc! {"$set":{"pending_at":retry},"$inc":{"attempts":1}},
+            doc! {"$set":{"pending_at":retry},"$inc":{"attempts":1},
+            "$max":{"expires_at":retention(retry)}},
         )
         .await?
         .matched_count
@@ -527,23 +599,29 @@ async fn deliver(
         .find_one(doc! {"_id":&p.occurrence,"user_id":&p.user_id,"conversation_id":&p.home,"role":"event"})
         .projection(doc! {"_id":1}).await?;
     let text = if saved.is_none() || !settings::get(db, &p.user_id).await?.workspace_ask_chat {
+        p.deferred.clear();
         None
     } else if fresh.is_some() {
         // The just-committed reservation already checked every source.
         fresh
     } else {
-        Box::pin(recover_text(state, dir, &p)).await?
+        Box::pin(recover_text(state, dir, &mut p)).await?
     };
-    if let Some(text) = text
-        && queue
+    if let Some(text) = text {
+        // Persist the exact split before dispatch. A restart can finish the
+        // active receipt without losing siblings omitted from its payload.
+        if queue
             .update_one(
                 gate.clone(),
-                doc! {"$max":{"next_at":DateTime::from_chrono(Utc::now()+TimeDelta::minutes(10))}},
+                doc! {"$set":{"rows":&p.rows,"deferred":&p.deferred},
+                "$max":{"next_at":DateTime::from_chrono(Utc::now()+TimeDelta::minutes(10))}},
             )
             .await?
             .matched_count
-            == 1
-    {
+            == 0
+        {
+            return Ok(());
+        }
         let result = posts
             .send(
                 state,
@@ -552,7 +630,7 @@ async fn deliver(
                     agent: &p.agent,
                     destination: &p.destination,
                     text: &text,
-                    occurrence: &p.occurrence,
+                    occurrence: p.post_id.as_ref().unwrap_or(&p.occurrence),
                 },
             )
             .await;
@@ -564,15 +642,38 @@ async fn deliver(
             let after =
                 DateTime::from_chrono(Utc::now() + delay.max(TimeDelta::seconds(seconds as i64)));
             queue
-                .update_one(gate, doc! {"$max":{"pending_at":after}})
+                .update_one(
+                    gate,
+                    doc! {"$max":{"pending_at":after,"expires_at":retention(after)}},
+                )
                 .await?;
             return Ok(());
         }
     }
-    queue.update_one(gate,
-        doc! {"$unset":{"pending_at":1,"attempts":1,"destination":1,"rows":1,"home":1,"agent":1,"occurrence":1}}
-    ).await?;
+    if p.deferred.is_empty() {
+        queue.update_one(gate,
+            doc! {"$unset":{"pending_at":1,"attempts":1,"destination":1,"rows":1,"home":1,"agent":1,
+                "occurrence":1,"deferred":1,"post_id":1}}
+        ).await?;
+    } else {
+        // Only questions outside the completed or uncertain post get a new
+        // receipt. Keep the same home event, destination and ten-minute gate.
+        queue
+            .update_one(
+                gate,
+                vec![doc! {"$set":{
+                    "rows":"$deferred","deferred":[],"post_id":Uuid::new_v4().to_string(),
+                    "attempts":0,"pending_at":"$next_at",
+                    "expires_at":{"$max":["$expires_at",{"$add":["$next_at",86_400_000_i64]}]}
+                }}],
+            )
+            .await?;
+    }
     Ok(())
+}
+
+fn retention(at: DateTime) -> DateTime {
+    DateTime::from_chrono(at.to_chrono() + TimeDelta::days(1))
 }
 
 pub(super) async fn sweep(
@@ -592,10 +693,11 @@ pub(super) async fn sweep(
     let mut budget = BATCH as usize;
     let mut jobs = Vec::new();
     while let Some(p) = pending.try_next().await? {
-        if p.rows.len() > budget {
+        let checks = p.rows.len() + p.deferred.len();
+        if checks > budget {
             break;
         }
-        budget -= p.rows.len();
+        budget -= checks;
         jobs.push(Box::pin(deliver(state, dir, posts, p, None)));
     }
     let recover = async {
@@ -621,22 +723,33 @@ async fn reserve_due(state: &AppState, dir: &Directory, posts: &dyn Transport) -
         .await?
         .try_collect()
         .await?;
-    let mut groups = BTreeMap::new();
+    // Group in due order so a lexically earlier workspace cannot keep
+    // moving ahead of groups cut short by the deadline.
+    let mut groups: Vec<Vec<Row>> = Vec::new();
+    let mut positions = BTreeMap::new();
     for row in rows {
         if let Some(r) = &row.source.workspace_ask {
-            groups
-                .entry((
-                    row.user_id.clone(),
-                    row.source.id.clone(),
-                    r.runtime.clone(),
-                    r.member.clone(),
-                ))
-                .or_insert_with(Vec::new)
-                .push(row);
+            let key = (
+                row.user_id.clone(),
+                row.source.id.clone(),
+                r.runtime.clone(),
+                r.member.clone(),
+            );
+            let index = positions.entry(key).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+            groups[*index].push(row);
         }
     }
-    for rows in groups.into_values() {
-        match Box::pin(reserve(state, dir, posts, &rows)).await {
+    for rows in groups {
+        let reservation = tokio::time::timeout(
+            Duration::from_secs(20),
+            Box::pin(reserve(state, dir, posts, &rows)),
+        )
+        .await
+        .unwrap_or_else(|_| Err(unavailable()));
+        match reservation {
             Ok(Some((pending, text))) => {
                 result =
                     result.and(Box::pin(deliver(state, dir, posts, pending, Some(text))).await);

@@ -442,11 +442,11 @@ retain their separate attempt-token fences. At the fixed 15-second cadence, the
 platform; four concurrent calls and the 20-second budget can lower throughput
 when providers are slow. Preference-off traffic never consumes that capacity.
 
-A sweep checks flags and preferences, then prepares local and workspace
-previews separately per person. Local batches enter first. Up to four batches
-prepare concurrently and ready rows proceed immediately. Workspace preparation
-times out after ten seconds and missing previews follow the bounded retry
-window. The worker polls at most four delivery futures at once,
+A sweep checks flags and preferences, then prepares one local batch per
+person and a separate batch for each of that person's workspaces. Local
+batches enter first. Up to four batches prepare concurrently. Each workspace
+has its own ten-second deadline. Ready rows proceed immediately and missing
+previews follow the bounded retry window. The worker polls at most four delivery futures at once,
 including multiple sources for one person. The transport budget is 20 seconds
 for the whole sweep, with each provider call bounded to ten seconds and the
 remaining sweep time. Rows not started by the deadline stay pending; claims

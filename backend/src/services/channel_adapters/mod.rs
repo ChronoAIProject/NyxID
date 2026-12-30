@@ -24,6 +24,36 @@ use super::channel_platform::PlatformAdapter;
 use super::provider_token_exchange_service::TokenExchangeCache;
 use crate::errors::{AppError, AppResult};
 
+// The private text planner owns individual receipts. Ordinary replies
+// retain their diagnostics and must never invite replay of a sent prefix.
+tokio::task_local! { static WORKSPACE_POST: (); }
+
+pub(crate) async fn with_workspace_post<F: Future>(send: F) -> F::Output {
+    WORKSPACE_POST.scope((), send).await
+}
+
+fn workspace_post() -> bool {
+    WORKSPACE_POST.try_with(|_| ()).is_ok()
+}
+
+fn retry_seconds(value: &str) -> Option<u64> {
+    value
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|seconds| seconds.is_finite())
+        .map(|seconds| seconds.ceil().clamp(1.0, 86400.0) as u64)
+}
+
+fn retry_after(response: &reqwest::Response) -> u64 {
+    response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(retry_seconds)
+        .unwrap_or(1)
+}
+
 /// Verification errors describe the HTTP outcome, never a provider error body
 /// (which may contain credentials or an HTML edge-proxy response).
 fn check_token_verification_status(
@@ -36,14 +66,7 @@ fn check_token_verification_status(
         200..=299 => Ok(()),
         401 | 403 => Err(AppError::ValidationError(rejected_credentials.into())),
         429 => Err(AppError::RateLimitedWithRetry {
-            retry_after: response
-                .headers()
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.trim().parse::<f64>().ok())
-                .filter(|seconds| seconds.is_finite())
-                .map(|seconds| seconds.ceil().clamp(1.0, 86400.0) as u64)
-                .unwrap_or(1),
+            retry_after: retry_after(response),
         }),
         _ => Err(AppError::ChannelPlatformError(format!(
             "{endpoint} failed (HTTP {})",
@@ -455,5 +478,57 @@ mod media_contract {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn notice_round3_workspace_rate_limits_are_structured_only_on_confirmed_refusal() {
+    use super::channel_platform::{BotCredentials, OutboundReply};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+    let server = MockServer::start().await;
+    let http = reqwest::Client::new();
+    let credentials = BotCredentials {
+        token: "test",
+        platform_bot_id: Some("123"),
+        platform_secrets: None,
+        billing: None,
+    };
+    let reply = OutboundReply {
+        text: Some("Request".into()),
+        metadata: None,
+        attachments: Vec::new(),
+        reply_to_platform_message_id: None,
+    };
+    let x = x::XAdapter {
+        api_base: Some(server.uri()),
+    };
+    for status in [429, 503] {
+        server.reset().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("Retry-After", "41")
+                    .set_body_json(serde_json::json!({"error":{"code":130429}})),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        let expected = (status == 429).then_some(41);
+        let error = with_workspace_post(x.send_reply(&http, &credentials, "999", &reply))
+            .await
+            .unwrap_err();
+        assert_eq!(error.retry_after_seconds(), expected);
+        let error = with_workspace_post(whatsapp::send_outcome_at(
+            &http,
+            &credentials,
+            "999",
+            &reply,
+            &server.uri(),
+        ))
+        .await
+        .map_or_else(|e| e, |outcome| outcome.error.unwrap());
+        assert_eq!(error.retry_after_seconds(), expected);
+        server.verify().await;
     }
 }

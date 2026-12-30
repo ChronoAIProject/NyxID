@@ -3626,7 +3626,7 @@ impl workspace_notices::Transport for WorkspacePosts {
             return Err(AppError::Forbidden("Private destination changed".into()));
         }
         target.private_notice = true;
-        send_post_planned(
+        crate::services::channel_adapters::with_workspace_post(send_post_planned(
             state,
             &target,
             crate::services::channel_platform::OutboundReply {
@@ -3639,7 +3639,7 @@ impl workspace_notices::Transport for WorkspacePosts {
             post.occurrence,
             None,
             None,
-        )
+        ))
         .await?;
         Ok(())
     }

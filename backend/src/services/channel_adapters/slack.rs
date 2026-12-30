@@ -762,9 +762,13 @@ impl PlatformAdapter for SlackAdapter {
                     ))
                 })?;
 
+            let delay = super::retry_after(&response);
             // Rate-limit signal #1: HTTP 429 with a Retry-After header.
             // https://api.slack.com/docs/rate-limits
             if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                if super::workspace_post() {
+                    return Err(AppError::RateLimitedWithRetry { retry_after: delay });
+                }
                 let retry_after = parse_retry_after(response.headers().get("retry-after"));
                 return Err(slack_rate_limited("HTTP 429", retry_after));
             }
@@ -804,6 +808,12 @@ impl PlatformAdapter for SlackAdapter {
                 // "error":"ratelimited"}` with HTTP 200 on some endpoints.
                 // `response_metadata.messages` may carry a human-readable hint.
                 if error == "ratelimited" || error == "rate_limited" {
+                    if super::workspace_post()
+                        && status == reqwest::StatusCode::OK
+                        && resp["ok"] == false
+                    {
+                        return Err(AppError::RateLimitedWithRetry { retry_after: delay });
+                    }
                     return Err(slack_rate_limited(error, None));
                 }
 
