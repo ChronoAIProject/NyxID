@@ -1,7 +1,7 @@
 import { useEffect, type Dispatch, type SetStateAction } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
-import { Label } from "@/components/ui/label";
+import { FieldHelp, Label } from "@/components/ui/label";
 import type { Board } from "@/hooks/use-assistant-workspaces";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { catalog, creationKey, notice, options, places, reason, request, usePages, useRetryAfter, type Target } from "./workspace-cma-creation";
@@ -42,7 +42,7 @@ export function usePlaces(board: Board, target: Target, select: Dispatch<SetStat
     ? { parent: picked.parent, review: picked.review } : undefined;
   const problem = (code?: string) => reason(code ?? "cma_parent_unavailable") ?? t("This place is unavailable. Choose another place.");
   const fields = <fieldset className="min-w-0 space-y-2">
-    <legend className="type-assistant-row-title">{t("Where should it work?")}</legend>
+    <Label asChild><legend>{t("Where should it work?")}</legend></Label>
     {page && <>
       <div className="space-y-1 type-secondary text-muted-foreground">
         <p>{quota ? t("You use {{used}} of {{limit}} CMA Sandboxes. Paused ones count too.", quota)
@@ -69,9 +69,9 @@ export function usePlaces(board: Board, target: Target, select: Dispatch<SetStat
           <input className="shrink-0 accent-violet-deep" type="radio" name="sandbox" checked={sandbox === box.id}
             onChange={() => select({ sandbox: box.id })} />
           <bdi>{box.name || t("Sandbox {{number}}", { number: i + 1 })}</bdi>
-          {["paused", "suspended"].includes(box.status) && <span className="type-secondary text-ask">
+          {["paused", "suspended"].includes(box.status) && <FieldHelp className="text-ask">
             {t("Paused · Can start again")}
-          </span>}
+          </FieldHelp>}
         </Label>
         {sandbox === box.id && rows && <div className="ml-6 space-y-1">
           {(rows.length === 0 || (current?.place && !picked)) && <p role="alert">{problem()}</p>}
@@ -83,7 +83,7 @@ export function usePlaces(board: Board, target: Target, select: Dispatch<SetStat
             return <Label key={place} className="flex min-h-7 items-center gap-2">
               <input type="radio" className="accent-violet-deep" name="place" checked={current?.place === place}
                 disabled={disabled} onChange={() => select({ sandbox, place })} />
-              <bdi>{c.label}</bdi>{disabled && <span className="type-secondary">{problem(c.blocked_by[0])}</span>}
+              <bdi>{c.label}</bdi>{disabled && <FieldHelp>{problem(c.blocked_by[0])}</FieldHelp>}
             </Label>;
           })}
         </div>}

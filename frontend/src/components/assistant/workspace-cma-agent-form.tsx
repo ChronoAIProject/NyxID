@@ -1,7 +1,7 @@
 import { useEffect, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
+import { FieldHelp, Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Textarea } from "@/components/ui/textarea";
 import { translateUi as t } from "@/i18n/use-ui-translation";
@@ -77,11 +77,11 @@ function AgentForm({ board, form, target, select, submit, limited }: Creation) {
       </Label>
       {promptError && <p className="text-destructive" role="alert">{promptError}</p>}
       <fieldset className="min-w-0 space-y-2">
-        <legend className="type-assistant-row-title">{t("Rules")}</legend>
+        <Label asChild><legend>{t("Rules")}</legend></Label>
         <Label className="flex items-start gap-2">
           <input type="radio" className="mt-1 accent-violet-deep" {...register("preset")} value="guarded" />
           <span>{t("Guarded · Starts read-only and asks before making changes.")}
-            <span className="block type-secondary">{t("Answer in CMA while work shows as running here, or CMA stops it when the request times out.")}</span>
+            <FieldHelp className="block">{t("Answer in CMA while work shows as running here, or CMA stops it when the request times out.")}</FieldHelp>
           </span>
         </Label>
         <Label className="flex items-center gap-2">
