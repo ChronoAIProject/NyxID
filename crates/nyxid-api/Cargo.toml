@@ -16,7 +16,7 @@ missing_docs = "deny"
 
 [features]
 default = ["aws-lc-rs"]
-browser = ["nyxid-client/browser"]
+browser = ["nyxid-client/browser", "dep:futures-util", "dep:gloo-timers"]
 aws-lc-rs = ["nyxid-client/aws-lc-rs"]
 rust-crypto = ["nyxid-client/rust-crypto"]
 
@@ -36,8 +36,8 @@ tokio = { version = "1", features = ["time"] }
 tokio = { version = "1", features = ["macros", "rt"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-futures-util = { version = "0.3", default-features = false }
-gloo-timers = { version = "0.4", features = ["futures"] }
+futures-util = { version = "0.3", optional = true, default-features = false }
+gloo-timers = { version = "0.4", optional = true, features = ["futures"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies]
 wasm-bindgen-test = "=0.3.80"
