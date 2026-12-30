@@ -228,6 +228,64 @@ pub async fn manage_erasures(
     reply(Box::pin(erasure::admin(&state, person, request)).await)
 }
 
+use setup::cma::create as creation;
+type CreationQuery = Result<Query<creation::Query>, QueryRejection>;
+pub async fn creation_options(State(state): State<AppState>, auth: AuthUser, q: CreationQuery) -> Response {
+    let (Ok(p), Ok(Query(q))) = (Person::authenticated(&auth), q) else {
+        return reply(Err(Error::Refused));
+    };
+    reply(Box::pin(creation::options(&state, p, q, false)).await)
+}
+pub async fn creation_places(State(state): State<AppState>, auth: AuthUser, q: CreationQuery) -> Response {
+    let (Ok(p), Ok(Query(q))) = (Person::authenticated(&auth), q) else {
+        return reply(Err(Error::Refused));
+    };
+    reply(Box::pin(creation::options(&state, p, q, true)).await)
+}
+pub async fn creation_jobs(State(state): State<AppState>, auth: AuthUser, q: CreationQuery) -> Response {
+    let (Ok(p), Ok(Query(q))) = (Person::authenticated(&auth), q) else {
+        return reply(Err(Error::Refused));
+    };
+    reply(Box::pin(creation::jobs(&state, p, q)).await)
+}
+pub async fn creation_get(State(state): State<AppState>, auth: AuthUser, Path(id): Path<String>) -> Response {
+    let Ok(p) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    reply(Box::pin(creation::get(&state, p, &id, false)).await)
+}
+pub async fn creation_cancel(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let Ok(p) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    if !matches!(body,Ok(Json(v)) if v==json!({})) {
+        return reply(Err(Error::Invalid));
+    }
+    reply(Box::pin(creation::get(&state, p, &id, true)).await)
+}
+pub async fn creation_confirm(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    headers: axum::http::HeaderMap,
+    body: Result<Json<creation::Form>, JsonRejection>,
+) -> Response {
+    let Ok(p) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    let (Some(key), Ok(Json(form))) = (idempotency_key(&headers), body) else {
+        return reply(Err(Error::Invalid));
+    };
+    match Box::pin(creation::confirm(&state, p, key, form)).await {
+        Ok((true, v)) => private((StatusCode::ACCEPTED, Json(v)).into_response()),
+        other => reply(other.map(|(_, v)| v)),
+    }
+}
+
 pub async fn cma_agents(
     State(state): State<AppState>,
     auth: AuthUser,

@@ -19,6 +19,22 @@ pub(crate) struct DispatchAdmission {
     state: AdmissionState,
 }
 
+impl DispatchAdmission {
+    pub(super) fn setup_ticket(
+        &mut self,
+        ticket: super::assistant_workspaces::setup::apply::Ticket,
+    ) -> AppResult<()> {
+        match &mut self.state {
+            AdmissionState::Protected {
+                policy: Policy::Cma,
+                guard,
+                ..
+            } => guard.setup_ticket(ticket),
+            _ => Err(refused()),
+        }
+    }
+}
+
 enum AdmissionState {
     Unprotected,
     Protected {

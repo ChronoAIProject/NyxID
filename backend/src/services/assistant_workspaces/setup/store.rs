@@ -71,6 +71,7 @@ pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
     db.collection::<Proposal>(COLLECTION_NAME)
         .create_indexes([
             index(doc! {"user_id":1,"_id":1}),
+            index(doc! {"user_id":1,"cma.workspace":1,"created_at":-1,"_id":-1}),
             IndexModel::builder()
                 .keys(doc! {"user_id":1,"plan_client":1,"plan_key":1})
                 .options(
@@ -270,6 +271,7 @@ pub(super) fn initial_for(owner: &str, conversation: &str, turn: &str) -> Result
         reconnect: None,
         app_plan: None,
         from_template: None,
+        cma: None,
         approved_at: None,
         created_at: now,
         expires_at: now + chrono::Duration::days(7),

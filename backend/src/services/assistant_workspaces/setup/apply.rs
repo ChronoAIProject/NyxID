@@ -38,6 +38,21 @@ pub(super) fn prepare(head: &Proposal, plan: &Plan, person: Person, start_goal: 
     steps_for(head, plan, person, start_goal, Uuid::new_v4().to_string())
 }
 
+pub(super) fn step(head: &Proposal, nonce: &str, kind: &str, index: Option<i32>) -> Step {
+    Step {
+        kind: kind.into(),
+        index,
+        key: step_key(head, nonce, kind, index),
+        attempted_at: None,
+        appointment_refused_epoch: None,
+        send_external_id: false,
+        retry: None,
+        revision: None,
+        result: None,
+        reason: None,
+    }
+}
+
 fn steps_for(
     head: &Proposal,
     plan: &Plan,
@@ -46,20 +61,7 @@ fn steps_for(
     nonce: String,
 ) -> Creation {
     let mut steps = Vec::new();
-    let mut add = |kind: &str, index: Option<i32>| {
-        steps.push(Step {
-            kind: kind.into(),
-            index,
-            key: step_key(head, &nonce, kind, index),
-            attempted_at: None,
-            appointment_refused_epoch: None,
-            send_external_id: false,
-            retry: None,
-            revision: None,
-            result: None,
-            reason: None,
-        })
-    };
+    let mut add = |kind: &str, index: Option<i32>| steps.push(step(head, &nonce, kind, index));
     add("workspace", None);
     if plan
         .agents
@@ -408,7 +410,7 @@ pub(super) async fn pending(db: &Database, owner: &str) -> Result<Value> {
 }
 
 pub(super) fn identity(head: &Proposal) -> Document {
-    doc! {"_id":&head.id,"phase":"head","user_id":&head.user_id,"generation":head.generation,"digest":&head.digest,
+    doc! {"_id":&head.id,"phase":&head.phase,"user_id":&head.user_id,"generation":head.generation,"digest":&head.digest,
     "approved_at":{"$type":"date"},"creation.complete":false}
 }
 
@@ -805,7 +807,7 @@ fn encode(value: &impl serde::Serialize) -> Result<bson::Bson> {
     bson::to_bson(value).map_err(|_| Error::Unavailable)
 }
 
-fn later(secs: i64) -> bson::DateTime {
+pub(super) fn later(secs: i64) -> bson::DateTime {
     bson::DateTime::from_chrono(Utc::now() + chrono::Duration::seconds(secs))
 }
 
@@ -815,12 +817,18 @@ fn due() -> Document {
 }
 
 async fn sweep(state: &AppState) -> Result<()> {
+    sweep_phase(state, "head").await?;
+    sweep_phase(state, cma::create::PHASE).await
+}
+async fn sweep_phase(state: &AppState, phase: &str) -> Result<()> {
+    let mut filter = due();
+    filter.insert("phase", phase);
     // Use the paused / complete / due_at index. No readiness or claim
     // traffic on an idle replica.
     let candidate = state
         .db
         .collection::<Document>(COLLECTION_NAME)
-        .find_one(due())
+        .find_one(filter)
         .sort(doc! {"creation.due_at":1})
         .projection(doc! {"_id":1})
         .await?;
@@ -837,6 +845,12 @@ async fn sweep(state: &AppState) -> Result<()> {
 async fn claim(db: &Database, id: Option<&str>) -> Result<Option<Proposal>> {
     let mut filter = due();
     if let Some(id) = id {
+        if security_readiness_service::require_serving(db, cma::create::READY)
+            .await
+            .is_ok()
+        {
+            filter.insert("phase", doc! {"$in":["head",cma::create::PHASE]});
+        }
         filter.insert("_id", id);
     }
     Ok(db
@@ -864,11 +878,19 @@ pub(crate) struct Ticket {
 }
 impl Ticket {
     fn new(head: &Proposal, run: &Creation, slot: usize, person: Person, plan: &Plan) -> Self {
+        let mut ticket = Self::lease(head, run, slot, person);
+        ticket.requirements = templates::PlanRequirements::for_plan(plan);
+        ticket
+    }
+    pub(super) fn lease(head: &Proposal, run: &Creation, slot: usize, person: Person) -> Self {
         let mut filter = identity(head);
         filter.extend(doc!{"creation.epoch":run.epoch,"creation.paused":false,"creation.session_id":&run.session_id,
             format!("creation.steps.{slot}.result"):null, format!("creation.steps.{slot}.key"):&run.steps[slot].key});
+        if head.phase == cma::create::PHASE {
+            filter.insert("created_at", doc! {"$gt":later(-86400)});
+        }
         Self {
-            requirements: templates::PlanRequirements::for_plan(plan),
+            requirements: Default::default(),
             filter,
             observed: None,
             attempted_at: run.steps[slot].attempted_at,
@@ -877,7 +899,7 @@ impl Ticket {
             person,
         }
     }
-    fn live(&self) -> Document {
+    pub(super) fn live(&self) -> Document {
         let mut filter = self.filter.clone();
         filter.insert("creation.due_at", doc! {"$gt":bson::DateTime::now()});
         filter
@@ -888,6 +910,9 @@ impl Ticket {
         &self,
         state: &AppState,
     ) -> Result<()> {
+        if self.filter.get_str("phase") == Ok(cma::create::PHASE) {
+            cma::create::gate(state, self.person).await?;
+        }
         self.requirements.check(state).await?;
         // Commit intent against the same document as Stop. An interrupted
         // read-only preflight must not start the seven-day replay window.
@@ -903,6 +928,33 @@ impl Ticket {
             );
         }
         self.update(state, set).await
+    }
+    pub(crate) async fn mark_creation(
+        &self,
+        db: &Database,
+        tx: &mut ClientSession,
+    ) -> AppResult<()> {
+        store::recheck(
+            tx,
+            db,
+            &self.person.user.to_string(),
+            Actor::Human(self.person),
+        )
+        .await?;
+        let mut filter = self.live();
+        filter.insert("cma.operation", bson::Bson::Null);
+        let set = doc! {format!("creation.steps.{}.attempted_at",self.slot):bson::DateTime::now()};
+        if db
+            .collection::<Proposal>(COLLECTION_NAME)
+            .update_one(filter, doc! {"$set":set})
+            .session(tx)
+            .await?
+            .matched_count
+            != 1
+        {
+            return Err(invalid());
+        }
+        Ok(())
     }
     pub(crate) async fn commit(
         &self,
@@ -1032,7 +1084,11 @@ fn unconfirmed_dispatch(s: &Step, epoch: i64) -> bool {
 
 const RETRY_WINDOW: i64 = 300;
 
-fn backoff(previous: Option<&StepRetry>, error: &Error, now: bson::DateTime) -> Option<StepRetry> {
+pub(super) fn backoff(
+    previous: Option<&StepRetry>,
+    error: &Error,
+    now: bson::DateTime,
+) -> Option<StepRetry> {
     let minimum = match error {
         Error::RetryAfter(_, _, delay) => *delay,
         Error::Unavailable | Error::Reason(_, "cma_waiting" | "idempotency_in_flight") => {
@@ -1292,7 +1348,7 @@ async fn notify(
     Ok(())
 }
 
-async fn expire_version(
+pub(super) async fn expire_version(
     db: &Database,
     tx: &mut ClientSession,
     head: &Proposal,
@@ -1537,6 +1593,9 @@ async fn process(state: &AppState, id: Option<&str>) -> Result<()> {
     let Some(head) = claim(&db, id).await? else {
         return Ok(());
     };
+    if head.phase == cma::create::PHASE {
+        return Box::pin(cma::create::drive(state, &head)).await;
+    }
     if let Err(error) = Box::pin(drive(state, &head)).await {
         if matches!(error, Error::Reason(_, "workspace_stopped")) {
             return Ok(());

@@ -332,7 +332,10 @@ pub(super) fn recovery_submission(creation: &AssistantCmaCreation) -> String {
 }
 
 // No Debug: the binding includes an idempotency key and no caller may log it.
+type SetupTicket = super::assistant_workspaces::setup::apply::Ticket;
+
 pub struct CmaDispatchPermit {
+    setup: Option<SetupTicket>,
     db: Database,
     gateway: CatalogCmaGateway,
     owner: String,
@@ -526,6 +529,7 @@ enum CreationChange {
     Dispatch,
     Receipt(CreationReceipt),
     NoResource,
+    WithdrawPending,
     Refused {
         evidence: RefusalEvidence,
         status: u16,
@@ -657,7 +661,14 @@ fn apply_creation_change(
                 parent.updated_at = Utc::now();
             }
         }
-        CreationChange::NoResource | CreationChange::Refused { .. } => {
+        CreationChange::NoResource
+        | CreationChange::WithdrawPending
+        | CreationChange::Refused { .. } => {
+            if matches!(change, CreationChange::WithdrawPending)
+                && (row.submission_state != "pending" || row.first_dispatched_at.is_some())
+            {
+                return Err(drift());
+            }
             if row.submission_state == "confirmed"
                 || row.operation_id.is_some()
                 || row.cma_agent_id.is_some()
@@ -719,15 +730,32 @@ fn apply_creation_change(
     row.revision = row.revision.checked_add(1).ok_or_else(drift)?;
     Ok(())
 }
+pub(super) async fn withdraw_pending(db: &Database, row: &AssistantCmaCreation) -> AppResult<()> {
+    change_creation(db, row, CreationChange::WithdrawPending)
+        .await
+        .map(|_| ())
+}
 async fn change_creation(
     db: &Database,
     expected: &AssistantCmaCreation,
     change: CreationChange,
 ) -> AppResult<AssistantCmaCreation> {
-    let context = (db.clone(), expected.clone(), change);
-    super::transaction_service::run_db_only(db, &context, |tx, (db, expected, change)| {
+    change_with_ticket(db, expected, change, None).await
+}
+
+async fn change_with_ticket(
+    db: &Database,
+    expected: &AssistantCmaCreation,
+    change: CreationChange,
+    ticket: Option<&SetupTicket>,
+) -> AppResult<AssistantCmaCreation> {
+    let context = (db.clone(), expected.clone(), change, ticket);
+    super::transaction_service::run_db_only(db, &context, |tx, (db, expected, change,ticket)| {
         Box::pin(async move {
             super::erasure_admission::fence_in_session(db, &expected.user_id, tx).await?;
+            if let Some(ticket)=ticket {
+                ticket.mark_creation(db, tx).await?;
+            }
             let collection = db.collection::<AssistantCmaCreation>(COLLECTION_NAME);
             let current = collection
                 .find_one(creation_filter(expected))
@@ -758,7 +786,7 @@ async fn change_creation(
             apply_creation_change(&mut next, &mut next_parent, change)?;
             if matches!(
                 change,
-                CreationChange::Dispatch | CreationChange::Receipt(_) | CreationChange::NoResource | CreationChange::Refused { .. }
+                CreationChange::Dispatch | CreationChange::Receipt(_) | CreationChange::NoResource | CreationChange::WithdrawPending | CreationChange::Refused { .. }
             ) && current.creates_sandbox
             {
                 let mut set = sandboxes::observation_set(&next_parent)?;
@@ -864,6 +892,7 @@ pub async fn admit(
     })();
     let db = super::transaction_service::durable_database(db);
     let mut permit = CmaDispatchPermit {
+        setup: None,
         db: db.clone(),
         gateway,
         owner: owner.into(),
@@ -1385,6 +1414,13 @@ fn creation_refusal(
 
 #[async_trait::async_trait]
 impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
+    fn setup_ticket(&mut self, ticket: SetupTicket) -> AppResult<()> {
+        if !matches!(self.operation, Operation::CreateAgent { .. }) {
+            return Err(drift());
+        }
+        self.setup = Some(ticket);
+        Ok(())
+    }
     fn requires_single_attempt(&self) -> bool {
         self.creation
             .as_ref()
@@ -1417,7 +1453,20 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
             }
         }
         if let Some(creation) = &self.creation {
-            change_creation(&self.db, creation, CreationChange::Dispatch).await?;
+            change_with_ticket(
+                &self.db,
+                creation,
+                CreationChange::Dispatch,
+                self.setup.as_ref(),
+            )
+            .await?;
+        } else if let Some(ticket) = &self.setup {
+            super::transaction_service::run_db_only(
+                &self.db,
+                &(&self.db, ticket),
+                |tx, &(db, ticket)| Box::pin(ticket.mark_creation(db, tx)),
+            )
+            .await?;
         } else if let Some(sandbox) = &self.sandbox {
             let context = (
                 self.db.clone(),

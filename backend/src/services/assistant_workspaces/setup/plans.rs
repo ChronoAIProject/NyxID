@@ -378,7 +378,7 @@ pub(super) async fn chat(
     let event = doc! {
         "_id":Uuid::new_v4().to_string(),"user_id":&draft.user_id,"conversation_id":&draft.conversation_id,
         "turn_id":&draft.turn_id,"seq":1_i64,"role":"event","status":"completed","origin":"event",
-        "text":format!("{name} prepared this team."),"created_at":bson::DateTime::now(),
+        "text":if draft.phase == cma::create::PHASE { "Follow agent setup in the workspace.".into() } else { format!("{name} prepared this team.") },"created_at":bson::DateTime::now(),
         "activities":[],"attachments":[],"activity_total":0_i64
     };
     state

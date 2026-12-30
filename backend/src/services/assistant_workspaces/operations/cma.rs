@@ -76,12 +76,12 @@ impl Mappings {
     }
 }
 
-struct Context<'a> {
+pub(in crate::services::assistant_workspaces) struct Context<'a> {
     state: &'a AppState,
     person: Person,
     workspace: &'a WorkspaceId,
     member: Membership,
-    links: Links<'a>,
+    pub(in crate::services::assistant_workspaces) links: Links<'a>,
 }
 
 async fn enabled(state: &AppState, person: Person) -> Result<()> {
@@ -152,6 +152,44 @@ impl<'a> Context<'a> {
             member,
             links,
         })
+    }
+
+    pub(in crate::services::assistant_workspaces) async fn destination(
+        state: &'a AppState,
+        session: &super::super::setup::cma::create::Session,
+        workspace: &'a WorkspaceId,
+    ) -> Result<(Self, Value, bool)> {
+        let (person, owner) = session.person();
+        enabled(state, person).await?;
+        let member = membership(state, person, workspace, true).await?;
+        let links = Links::setup(state, session).await?;
+        let ctx = Self { state, person, workspace, member, links };
+        let connects = ctx.connection(true).await?;
+        let ws: Workspace = parse(&call(state, "getWorkspace", Some(workspace), None)?.send(state, person).await?)?;
+        if ws.id != *workspace || ws.stopped.is_some() || ws.state != Lifecycle::Active {
+            return Err(Error::Changed);
+        }
+        let facts = json!({"subject":owner,"workspace":workspace,"name":ws.name,"owner":ws.owner,
+            "role":ctx.member.role,"member":ctx.member.member_id,"deployment":ctx.links.deployment,
+            "runtime":state.workspaces.as_ref().and_then(|w| w.cma_runtime.as_ref())});
+        Ok((ctx, facts, connects))
+    }
+
+    pub(in crate::services::assistant_workspaces) async fn connect_setup(
+        &self,
+        ticket: &super::super::setup::apply::Ticket,
+    ) -> Result<()> {
+        let runtime = self.state.workspaces.as_ref().and_then(|w| w.cma_runtime.as_ref()).ok_or(Error::Changed)?;
+        connection::connect_inner(
+            self.state,
+            self.person,
+            self.workspace,
+            connection::Target::Cma(runtime),
+            Some(ticket),
+            true,
+        )
+        .await?;
+        Ok(())
     }
 
     // A true result means confirmation would connect CMA. Preview never writes.

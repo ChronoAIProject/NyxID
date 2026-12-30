@@ -49,6 +49,20 @@ pub struct Proposal {
     /// Allows list and pending views to hide gated drafts without opening their text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_template: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cma: Option<CmaSetup>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct CmaSetup {
+    pub workspace: String,
+    pub operation: Option<String>,
+    pub phase: Option<String>,
+    pub action: Option<String>,
+    pub finished: Option<bson::DateTime>,
+    pub spent: Option<bson::Document>,
+    pub grant: Option<String>,
+    pub expiry: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
