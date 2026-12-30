@@ -55,8 +55,8 @@ fn reviewable(value: &Value) -> bool {
     }
 }
 
-// Creation and rotation omit absent options when serialized. On updates
-// an explicit null can clear a limit and must still match the schema.
+// Creation omits absent options. Rotation preserves a null overlap,
+// and updates use null to clear limits.
 fn omit_nulls(spec: &mut Value) {
     if let Some([choice, null]) = spec["anyOf"].as_array().map(Vec::as_slice)
         && null["type"] == "null"
@@ -99,12 +99,7 @@ impl Target {
             Self::UpdateDepartment { .. } => generator.subschema_for::<UpdateDepartment>(),
         }
         .into();
-        if matches!(
-            self,
-            Self::CreateRuntime {}
-                | Self::CreateDepartment { .. }
-                | Self::RotateRuntimeSecret { .. }
-        ) {
+        if matches!(self, Self::CreateRuntime {} | Self::CreateDepartment { .. }) {
             omit_nulls(&mut spec);
         }
         let (field, reason) = if field == "body" || (field == "body.limits" && reviewable(body)) {
@@ -135,7 +130,8 @@ impl Target {
     }
 
     fn validate(&self, body: &Value) -> std::result::Result<(), &'static str> {
-        for (key, value) in body.as_object().ok_or("body")? {
+        let fields = body.as_object().ok_or("body")?;
+        for (key, value) in fields {
             if !reviewable(value) {
                 return Err(match key.as_str() {
                     "name" => "body.name",
@@ -260,11 +256,13 @@ impl Target {
             }
         };
         // Several nested contract readers ignore unknown fields or accept future enum values.
-        if !body
-            .as_object()
-            .is_some_and(|fields| fields.iter().all(|(k, v)| checked.get(k) == Some(v)))
-        {
-            return Err("body");
+        for (key, value) in fields {
+            if checked.get(key) != Some(value) {
+                return Err(match (self, key.as_str()) {
+                    (Self::CreateDepartment { .. }, "extensions") => "body.extensions",
+                    _ => "body",
+                });
+            }
         }
         for (field, max, path) in [
             ("description", 2000, "body.description"),

@@ -933,6 +933,11 @@ type points to `members[i].type`. For an unknown field the path names the
 containing object and `expected.allowed_fields` lists its fields. The
 response never repeats submitted values or unknown keys.
 
+`rotateRuntimeSecret` accepts `null` for `overlap_seconds`. An unknown
+field alongside it still points to `requests[i].body`. For
+`createDepartment`, a null extension value points to
+`requests[i].body.extensions` without revealing the extension key.
+
 Reject Unicode tag characters (U+E0000 through U+E007F), bidirectional
 formatting controls and control characters other than tabs, carriage returns
 and newlines in reviewed text. Check nested extension keys and values,
