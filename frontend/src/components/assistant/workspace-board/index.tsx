@@ -14,6 +14,7 @@ import { AssistantButton as Button } from "../ui/button";
 import { Capacity, ServiceWait } from "../workspace-capacity";
 import { card, focus } from "../workspace-map/canvas";
 import { WorkReview } from "../workspace-reviews";
+import { WorkspaceRefusal, type RefusedRead } from "../workspace-refusal";
 import { canAnswer, myAsk, waiting, type WaitViewer } from "../workspace-map/model";
 import { Avatar } from "../workspace-map/team";
 import { asksByItem, claims, columnOf, columns, defaultPeriod, finishedIn, latest, openStatuses, periods, sorted, type Column, type Period } from "./model";
@@ -27,6 +28,7 @@ const doneAtFirst = 20;
 
 type Props = {
   board: Board;
+  refused: RefusedRead[];
   work: WorkspacePages & { rows: Item[] };
   agents: { rows: Agent[] };
   departments: { rows: Department[] };
@@ -78,7 +80,7 @@ function Filter({ title, all, choices, value, change }: {
   </NativeSelect>;
 }
 
-export default function WorkspaceBoard({ board, work, agents, departments, viewer, who, label, reason, approves, problem }: Props) {
+export default function WorkspaceBoard({ board, refused, work, agents, departments, viewer, who, label, reason, approves, problem }: Props) {
   const desktop = useMediaQuery("(min-width: 768px)");
   const [filters, setFilters] = useState({ department: "", agent: "", goal: "", goals: false });
   const [chosen, choose] = useState<Column>();
@@ -101,7 +103,7 @@ export default function WorkspaceBoard({ board, work, agents, departments, viewe
     { ...groups, refused: useReadRefused(groups) },
   ];
   const errors = queries.filter(q => q.isError);
-  const denied = queries.filter(q => q.isEnabled && q.refused);
+  const denied = [...refused, ...queries.filter(q => q.refused)];
   const continued = [...open, waits, groups].filter(q => q.hasNextPage && !q.isError &&
     (q.data?.pages.length ?? 0) < limits.get(q)!);
   // Each cursor needs the page before it. Limit concurrent continuations to three.
@@ -113,9 +115,7 @@ export default function WorkspaceBoard({ board, work, agents, departments, viewe
     }
   });
 
-  if (denied.length) return <p role="alert">{problem(denied[0]!.error)}
-    <Button variant="quiet" onClick={() => denied.forEach(retryWorkspaceRead)}>{t("Retry")}</Button>
-  </p>;
+  if (denied.length) return <WorkspaceRefusal reads={denied} problem={problem} />;
   const items = latest([...work.rows, ...open.flatMap(q => q.rows), ...finished.flatMap(q => q.rows)]);
   const asks = asksByItem(waits.data?.pages.flatMap(p => p.items) ?? []);
   const teams = groups.data?.pages ?? [];

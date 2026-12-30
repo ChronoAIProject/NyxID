@@ -83,13 +83,17 @@ export function useShareReturn(session: Session, client_id?: string, return_to?:
 type ReadOptions = { enabled?: boolean; staleTime?: number };
 
 // A retry replaces the error but keeps the cached data, even after a refusal.
-export function useReadRefused({ error, isSuccess }: { error: unknown; isSuccess: boolean }, target = "") {
+export function useReadRefused(
+  { error, isSuccess, isEnabled }: { error: unknown; isSuccess: boolean; isEnabled: boolean },
+  { target = "", accessOnly = false }: { target?: string; accessOnly?: boolean } = {},
+) {
   const [refused, setRefused] = useState<string>();
-  const denied = error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 429;
+  const denied = error instanceof ApiError && (accessOnly ? error.status === 401 || error.status === 403
+    : error.status >= 400 && error.status < 500 && error.status !== 429);
   const hidden = denied || (refused === target && !isSuccess);
   const next = hidden ? target : undefined;
   if (next !== refused) setRefused(next);
-  return hidden;
+  return isEnabled && hidden;
 }
 
 export function useWorkspaceRead<T>(request: Request, schema: z.ZodType<T>, config?: ReadOptions) {

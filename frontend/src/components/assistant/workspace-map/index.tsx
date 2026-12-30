@@ -4,6 +4,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { MessageCircleOff } from "lucide-react";
 import { WorkspaceAgentChat } from "../workspace-chat";
+import { WorkspaceRefusal, type RefusedRead } from "../workspace-refusal";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { useOpenWorkspaceChat } from "../workspace-chat-context";
@@ -28,6 +29,7 @@ import { WorkDiagram } from "./work";
 
 type Props = {
   board: Board;
+  refused: RefusedRead[];
   workspace: Pick<ReturnType<typeof schema.workspace.parse>, "name" | "state" | "stopped" | "spend_unit" | "nyxid_runtime" | "escalation_contact">;
   work: ReturnType<typeof useWorkspacePages<schema.Item>>;
   role?: string;
@@ -52,7 +54,7 @@ function CreateDepartment({ board, ...props }: Omit<React.ComponentProps<typeof 
   return <DepartmentDialog board={board} departments={departments} editable {...props} />;
 }
 
-export default function WorkspaceMap({ board, workspace, organization, work, role, identity, canRespond, mode, tree, selected, header, back, problem, label }: Props) {
+export default function WorkspaceMap({ board, refused, workspace, organization, work, role, identity, canRespond, mode, tree, selected, header, back, problem, label }: Props) {
   const id = board.workspace;
   const navigate = useNavigate();
   const { outline, toggle } = useMapView(tree);
@@ -84,11 +86,12 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   const count = teamPages.reduce((n, page) => n + page.agents.length, 0);
   const errors = [...queries, identity, ...(showCost ? [detail] : [])].filter(q => q.isError);
   const denied = [
-    useReadRefused(detail, item) && detail, useReadRefused(plans, item) && plans,
+    ...refused,
+    useReadRefused(detail, { target: item }) && detail, useReadRefused(plans, { target: item }) && plans,
     useReadRefused(groups) && groups, useReadRefused(waits) && waits,
     useReadRefused(directory) && directory, useReadRefused(members) && members,
-    useReadRefused(departments) && departments, useReadRefused(identity) && identity,
-  ].filter(q => q !== false).filter(q => q.isEnabled);
+    useReadRefused(departments) && departments,
+  ].filter(q => q !== false);
   const pending = queries.filter(q => q.hasNextPage);
   const continuations = pending.filter(q => !q.isError &&
     (q.data?.pages.length ?? 0) < (q === work || q === waits ? recentPages : teamLimit) &&
@@ -101,9 +104,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
     }
   });
   if (live === "refused") return <>{back}<p role="alert">{t("You don’t have access to this workspace or action.")}</p></>;
-  if (denied.length) return <>{back}<p role="alert">{problem(denied[0]!.error)}
-    <Button variant="quiet" onClick={() => denied.forEach(retryWorkspaceRead)}>{t("Retry")}</Button>
-  </p></>;
+  if (denied.length) return <>{back}<WorkspaceRefusal reads={denied} problem={problem} /></>;
   const more = isTeam ? [] : pending;
   const loading = queries.some(q => q.isPending) || identity.isPending || (isTeam && !!continuations.length);
   // Older work can all be finished, and the work map loads a goal's parts by

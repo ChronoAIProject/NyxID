@@ -1057,8 +1057,11 @@ until the refused read succeeds, even if a retry fails for another reason.
 The same rule applies to each Board status, the Board’s open requests
 (`waits`) and claimants (`team`), search results and [Map reads](#map).
 A successful work list alone cannot restore them. **Retry** resumes a
-failed next page at its cursor. On the Board and Map, one click retries
-all refused reads active in the current view.
+failed next page at its cursor. The Board and Map show one alert for
+access refusals across the workspace, work list, identity, directory and
+current view. One click retries all refused reads together, including
+the Board's shared chat directory. Show **Loading…** until the retries
+finish, then show the remaining failure or restore the view.
 If the work ends meanwhile, the dialog says so and disables **Save**.
 
 **Start again with the new text** is selected by default during an active

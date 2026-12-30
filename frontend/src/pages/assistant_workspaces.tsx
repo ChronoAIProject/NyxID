@@ -9,6 +9,7 @@ import { startsRange, unlimitedStarts, useStartsMaximum } from "@/hooks/use-work
 import { WorkspaceCosts } from "@/components/assistant/workspace-costs";
 import { useOpenWorkspaceChat } from "@/components/assistant/workspace-chat-context";
 import { WorkspaceAgentChat, WorkspaceChatDirectory, WorkspaceChats } from "@/components/assistant/workspace-chat";
+import { WorkspaceRefusal, type RefusedRead } from "@/components/assistant/workspace-refusal";
 import { CopyWork, WorkspaceLifecycle } from "@/components/assistant/workspace-action";
 import { workspaceLimit } from "@/lib/assistant/workspace-limit";
 import { appointment, workspaceLabels } from "@/lib/assistant/workspace-labels";
@@ -419,13 +420,22 @@ function Workspace({ board, item, recurring }: { board: Board; item?: string; re
   const directory = useWorkspaceRead({ user: board.user, revision: board.revision, view: "mine" }, schema.directory);
   const info = useWorkspaceRead({ ...board, view: "workspace" }, schema.workspace);
   const work = useWorkspacePages({ ...board, view: "work", cacheScope: map === "team" ? "team" : undefined }, schema.workItem);
-  const workspaceRefused = useReadRefused(info);
-  const workRefused = useReadRefused(work);
   const identity = useWorkspaceRead({ ...board, view: "identity" }, schema.memberId.nullable(),
-    { enabled: !!info.data && !!work.data && !workspaceRefused && !workRefused });
+    { enabled: !!info.data && !!work.data });
+  const refused = [
+    useReadRefused(info) && info,
+    useReadRefused(work, { target: map === "team" ? "team" : "" }) && work,
+    useReadRefused(identity, { accessOnly: !map }) && identity,
+    useReadRefused(directory, { accessOnly: true }) && directory,
+  ].filter(query => query !== false);
+  // Keep the view's readers mounted so Retry can resume their failed cursors.
+  const overview = map || (tasks && !item && !activity);
+  if (refused.length && (!info.data || !work.data || !overview)) return <>
+    <Back>{translateUi("Workspaces")}</Back><WorkspaceRefusal reads={refused} problem={problem} />
+  </>;
   // These views report a failed next page themselves.
   const nextPage = (map || activity || tasks) && work.isFetchNextPageError;
-  if (!info.data || !work.data || workspaceRefused || workRefused) return <>
+  if (!info.data || !work.data) return <>
     <Back>{translateUi("Workspaces")}</Back><Feedback query={info} /><Feedback query={work} />
   </>;
   const role = directory.isSuccess ? directory.data.workspaces.find((place) => place.id === board.workspace)?.role : undefined;
@@ -435,17 +445,19 @@ function Workspace({ board, item, recurring }: { board: Board; item?: string; re
   const canRespond = (approval?: Item["approval_review"]) => canReview && state === "active" &&
     (!stopped || (!!approval && "conversation" in approval));
   return <>
-    <Feedback query={directory} />
-    {info.isError && <Feedback query={info} />}
-    {work.isError && !nextPage && !map && !activity && <Feedback query={work} />}
+    {!refused.length && <>
+      <Feedback query={directory} />
+      {info.isError && <Feedback query={info} />}
+      {work.isError && !nextPage && !map && !activity && <Feedback query={work} />}
+    </>}
     <CapacityVisible active={!stopped && state === "active"} canReview={canReview}>
     {map ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
-      <WorkspaceMap organization={directory.data?.organizations[info.data.owner.id ?? ""]} board={board} mode={map} tree={!!tree} selected={map === "work" ? item : undefined}
+      <WorkspaceMap refused={refused} organization={directory.data?.organizations[info.data.owner.id ?? ""]} board={board} mode={map} tree={!!tree} selected={map === "work" ? item : undefined}
         work={work} workspace={info.data} role={role} identity={identity} canRespond={canRespond} label={label} problem={problem}
         header={<><div className="min-w-0"><div className={secondary}>{ownerLabel(info.data.owner)}{role && ` · ${label(role)}`}{info.data.state !== "active" && ` · ${label(info.data.state)}`}</div>
           <h1 className={heading}>{info.data.name}</h1></div><BoardSwitch workspace={board.workspace} map /></>}
         back={<Back>{translateUi("Workspaces")}</Back>} />
-    </Suspense> : <BoardView board={board} item={item} recurring={recurring} work={work} initial={work.data?.pages[0]?.as_of}
+    </Suspense> : <BoardView board={board} refused={refused} item={item} recurring={recurring} work={work} initial={work.data?.pages[0]?.as_of}
       workspace={info.data} role={role} identity={identity} canRespond={canRespond} activity={!!activity} tasks={!!tasks && !activity}
       organization={directory.data?.organizations[info.data.owner.id ?? ""]} places={directory.data?.workspaces ?? []} />}
     </CapacityVisible>
@@ -454,8 +466,9 @@ function Workspace({ board, item, recurring }: { board: Board; item?: string; re
 
 type Names = (actor?: Actor | null) => string;
 type WorkspaceInfo = ReturnType<typeof schema.workspace.parse>;
-function BoardView({ board, work, item, recurring, initial, workspace, role, identity, canRespond, places, activity, tasks, organization }: {
+function BoardView({ board, refused, work, item, recurring, initial, workspace, role, identity, canRespond, places, activity, tasks, organization }: {
   board: Board; work: Pages & { rows: Item[] }; item?: string; recurring?: boolean; initial?: string | null;
+  refused: RefusedRead[];
   workspace: WorkspaceInfo; role?: string; places: Membership[]; activity: boolean; tasks: boolean; organization?: string;
   identity: ReturnType<typeof useWorkspaceRead<string | null>>; canRespond: WaitViewer["canRespond"];
 }) {
@@ -474,6 +487,14 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, ide
   const members = useWorkspacePages({ ...board, view: "members" }, schema.member);
   const departments = useWorkspacePages({ ...board, view: "departments" }, schema.department);
   const connections = useWorkspacePages({ ...board, view: "connections" }, schema.connection);
+  const boardRefused = [
+    ...refused,
+    useReadRefused(agents, { target: item, accessOnly: true }) && agents,
+    useReadRefused(members, { accessOnly: true }) && members,
+    useReadRefused(departments, { accessOnly: true }) && departments,
+    useReadRefused(connections, { accessOnly: true }) && connections,
+  ].filter(query => query !== false);
+  const blocked = tasks && !item && boardRefused.length > 0;
   const connect = useWorkspaceChange(board);
   const [q, search] = useState("");
   const matches = useWorkspacePages({ ...board, view: "work", filters: { q } }, schema.workItem,
@@ -538,15 +559,17 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, ide
           live === "live" ? translateUi("Live") : live === "connecting" ? translateUi("Connecting…") : translateUi("Reconnecting")}
       </span>
     </div>
-    <WorkspaceStop stopped={workspace.stopped} />
-    {changed && <p role="status" className="type-body">{changed}</p>}
-    <WorkspaceSharingIssues board={board} workspace={workspace} role={role} places={places} />
-    {identity.isError && <Feedback query={identity} />}
-    {participant && shareFrom && <WorkspaceAgentPicker board={board} workspace={workspace} places={places}
-      opener={shareFrom} refresh={agents.refetch} close={() => setShareFrom(null)} />}
-    <WorkspaceChatDirectory board={board}>
+    {!blocked && <>
+      <WorkspaceStop stopped={workspace.stopped} />
+      {changed && <p role="status" className="type-body">{changed}</p>}
+      <WorkspaceSharingIssues board={board} workspace={workspace} role={role} places={places} />
+      {identity.isError && <Feedback query={identity} />}
+      {participant && shareFrom && <WorkspaceAgentPicker board={board} workspace={workspace} places={places}
+        opener={shareFrom} refresh={agents.refetch} close={() => setShareFrom(null)} />}
+    </>}
+    <WorkspaceChatDirectory board={board} showFeedback={!tasks || !!item}>
     {item ? <Detail key={ask ?? item} board={board} id={item} picker={picker} writable={writable} identity={identity} /> : <>
-      <header className="flex flex-wrap items-center justify-between gap-3">
+      {!blocked && <header className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0"><div className={secondary}>{(activity && organization) || ownerLabel(owner)}{role && ` · ${label(role)}`}{workspace.state !== "active" && ` · ${label(workspace.state)}`}</div><h1 className={heading}>{name}</h1></div>
         <BoardSwitch workspace={board.workspace} activity={activity} tasks={tasks} />
         {!activity && <div className="flex flex-wrap items-center gap-2">
@@ -573,7 +596,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, ide
             !members.hasNextPage && members.rows.filter(m => m.active !== false).length === 1} />}
           {writable && <Change board={board} kind="create" picker={picker} />}
         </div>}
-      </header>
+      </header>}
       {listWaits && !tasks && !ask && needs &&
         <NeedsYou board={board} rows={needs.rows} partial={needs.partial || waits.isError} retry={() => retryWorkspaceRead(waits)} />}
       {ask && <WorkspaceQuestion key={ask} board={board} ask={ask} picker={picker} />}
@@ -582,7 +605,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, ide
           board={board} workspace={workspace} organization={organization} work={work} agents={agents}
           members={members} departments={departments} me={picker.member} problem={problem} />
       </Suspense> : tasks ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
-        <WorkspaceBoard viewer={{ member, people: labels.people, canRespond }}
+        <WorkspaceBoard refused={boardRefused} viewer={{ member, people: labels.people, canRespond }}
           board={board} work={work} agents={agents} departments={departments} who={who} label={label} problem={problem}
           reason={(entry) => [waitFor(entry, picker), offlineAssignee(entry, picker)].filter(Boolean).join(" · ")}
           approves={(entry) => !!picker.member && approver(entry, picker)?.id === picker.member} />
