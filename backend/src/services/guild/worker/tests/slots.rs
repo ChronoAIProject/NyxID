@@ -287,6 +287,35 @@ async fn workspace_parallel_goals_share_owner_places_only_for_coordinators_and_n
 }
 
 #[tokio::test]
+async fn workspace_former_coordinator_takes_no_turn_beside_its_running_goals() {
+    registration::TEST_READY
+        .scope((), async {
+            let db = same_agent("specialist", vec!["a"], 3).await;
+            let first = store::reserve(&db, &next_offer(&db).await)
+                .await
+                .unwrap()
+                .unwrap();
+            db.collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
+                .update_one(
+                    doc! {"_id":"lead"},
+                    doc! {"$set":{"coordinator_workspaces":[]}},
+                )
+                .await
+                .unwrap();
+            let next = next_offer(&db).await;
+            assert!(store::reserve(&db, &next).await.unwrap().is_none());
+            store::end(&db, &first, "submitted").await.unwrap();
+            let row = store::reserve(&db, &next_offer(&db).await)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(row.parked.is_none());
+            db.drop().await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn workspace_coordinator_needs_open_goals_and_cannot_claim_the_same_item_twice() {
     let db = same_agent("specialist", vec!["a"], 3).await;
     let first = store::reserve(&db, &next_offer(&db).await)

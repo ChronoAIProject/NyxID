@@ -631,8 +631,31 @@ async fn workspace_coordinator_returns_with_results_while_other_goals_run() {
 
                 let offer = another_offer(&state, &stub, &draft.workspace_id, 12).await;
                 assert!(store::reserve(db, &offer).await.unwrap().is_none());
-                // Both the older parent and the waiting offer now fit.
+                // Without the appointment, the marked goal holds the only turn.
                 slots::limit(db, &owner, 3).await;
+                let agents =
+                    db.collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME);
+                let appointed = async |list: Vec<String>, change: Document| {
+                    agents
+                        .update_one(
+                            doc! {"_id":&draft.agent_id},
+                            doc! {"$set":{"coordinator_workspaces":list}},
+                        )
+                        .await
+                        .unwrap();
+                    jobs(db)
+                        .update_one(store::local(&other), change)
+                        .await
+                        .unwrap();
+                };
+                appointed(
+                    vec![],
+                    doc! {"$set":{"parked":format!("turn:{}", other.id)}},
+                )
+                .await;
+                assert!(matches!(wait.check(&state, db).await.unwrap(), Step::Sleep));
+                appointed(vec![id("wsp")], doc! {"$unset":{"parked":1}}).await;
+                // Both the older parent and the waiting offer now fit.
                 let retry = acquire(&state).await;
                 assert_eq!(retry.id, offer.id);
                 assert!(store::reserve(db, &retry).await.unwrap().is_some());

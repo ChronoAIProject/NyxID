@@ -2553,8 +2553,9 @@ A goal waiting for parts or its own service job stores its own row ID in
 `parked`. An ordinary specialist holds its turn with the field absent.
 For NyxBot or a coordinator, reservation and parent readmission set
 `parked` to `turn:<row ID>` so each running goal uses a distinct index
-key and an owner place. An ordinary specialist's readmission removes the
-field. A stopped waiting goal keeps its row ID through final delivery.
+key and an owner place. When an appointment ends, goals that still run
+keep their marker and count as the specialist's one turn. An ordinary
+specialist's readmission removes the field. A stopped waiting goal keeps its row ID through final delivery.
 The active item stays unique.
 Treat admissions without a continuation marker as starts.
 

@@ -1152,6 +1152,11 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
         (row.workspace_id, Tools::Off, row.generation + 1)
     };
     let slots = super::capacity::slots(db, owner, Some(&mut *tx)).await?;
+    let turns = if super::worker::leads(db, &mut *tx, owner, id).await? {
+        slots
+    } else {
+        limits::TURNS_PER_AGENT
+    };
     let intent = audit_service::required::intent(
         Some(&change.actor),
         "assistant.guild.consent",
@@ -1170,7 +1175,7 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             "max_depth":limits::MAX_DEPTH, "max_children":limits::CHILDREN_PER_PARENT,
             "max_descendants":limits::DESCENDANTS_PER_ROOT, "starts_per_root":limits::STARTS_PER_ROOT,
             "starts_per_hour":allowance.work_hour, "starts_per_day":allowance.work_day,
-            "active_per_owner":slots, "active_per_agent":limits::TURNS_PER_AGENT,
+            "active_per_owner":slots, "active_per_agent":turns,
             "open_goals_per_agent":change.open_goals,
             "run_minutes":limits::RUN_MINUTES,
         })),

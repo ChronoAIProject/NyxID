@@ -94,6 +94,32 @@ fn turn_marker(row: &Run) -> String {
     format!("{TURN_PREFIX}{}", row.id)
 }
 
+// The appointment can end while goals run. Their markers still hold the
+// single turn of an ordinary specialist.
+fn holds_turn() -> Vec<Document> {
+    vec![
+        doc! {"parked":{"$exists":false}},
+        doc! {"parked":{"$regex":format!("^{TURN_PREFIX}")}},
+    ]
+}
+
+pub(in crate::services::guild) async fn leads(
+    db: &Database,
+    tx: &mut mongodb::ClientSession,
+    owner: &str,
+    agent: &str,
+) -> AppResult<bool> {
+    let mut filter = leaders(owner);
+    filter.insert("_id", agent);
+    Ok(db
+        .collection::<Document>(assistant_agent::COLLECTION_NAME)
+        .find_one(filter)
+        .projection(doc! {"_id":1})
+        .session(tx)
+        .await?
+        .is_some())
+}
+
 async fn allow_another_goal(db: &Database, row: &Run) -> AppResult<bool> {
     if row.phase != "offered"
         || db
@@ -523,7 +549,7 @@ async fn taken(
         doc! {"$match":{"user_id":owner,"active":true,"item":&text}},
         doc! {"$facet":{
             "items":[{"$project":{"_id":0,"workspace_id":1,"item":1}}],
-            "holders":[{"$match":{"parked":{"$exists":false}}},{"$project":{"agent_id":1}}],
+            "holders":[{"$match":{"$or":holds_turn()}},{"$project":{"agent_id":1}}],
             "returning":[{"$match":returning_parent()},{"$project":{"agent_id":1}}],
             "counts":[{"$group":{"_id":"$agent_id","n":{"$sum":1}}}]
         }},
@@ -965,21 +991,13 @@ async fn attempt_in_session(
             }
         }
     }
-    let mut agent = leaders(&row.user_id);
-    agent.insert("_id", &row.agent_id);
-    let leads = db
-        .collection::<Document>(assistant_agent::COLLECTION_NAME)
-        .find_one(agent)
-        .projection(doc! {"kind":1,"coordinator_workspaces":{"$slice":1}})
-        .session(&mut *tx)
-        .await?
-        .is_some();
+    let leads = leads(db, &mut *tx, &row.user_id, &row.agent_id).await?;
     if row.phase == "settled" && row.has_children {
         if free == 0
             || (!leads
                 && jobs
                     .count_documents(doc! {"active":true,"agent_id":&row.agent_id,
-                    "_id":{"$ne":&row.id},"parked":{"$exists":false}})
+                    "_id":{"$ne":&row.id},"$or":holds_turn()})
                     .limit(1)
                     .session(&mut *tx)
                     .await?
@@ -1022,8 +1040,9 @@ async fn attempt_in_session(
     if !open {
         conflicts.push(doc! {"agent_id":&row.agent_id});
     } else if !leads {
-        conflicts.push(doc! {"agent_id":&row.agent_id,
-        "$or":[{"parked":{"$exists":false}}, returning_parent()]});
+        let mut busy = holds_turn();
+        busy.push(returning_parent());
+        conflicts.push(doc! {"agent_id":&row.agent_id,"$or":busy});
     }
     if let Some(holder) = db
         .collection::<Document>(COLLECTION_NAME)
