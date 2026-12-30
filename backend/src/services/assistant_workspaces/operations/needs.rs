@@ -230,19 +230,21 @@ async fn permissions(
             continue;
         };
         let mut row = json!({"kind":"permission","created_at":card.since});
+        let mut shortened = false;
         card_sentence(
             &mut row,
             None,
             card.service.as_deref(),
             card.operation.as_ref(),
-            partial,
+            &mut shortened,
         );
-        work_fields(&mut row, w, partial);
+        work_fields(&mut row, w, &mut shortened);
         match reader {
             Reader::Page(_) => row["approval_review"] = review.clone(),
             Reader::Chat(m) => {
                 row["workspace_id"] = json!(ws);
-                row["workspace_name"] = json!(label(&m.info().name, 100, partial));
+                row["workspace_name"] = json!(label(&m.info().name, 100, &mut shortened));
+                *partial |= shortened;
                 row["review_url"] = json!(format!(
                     "{}/assistant/workspaces?workspace={ws}&item={}",
                     state.config.frontend_url.trim_end_matches('/'),
@@ -374,7 +376,7 @@ pub(crate) fn attribution(rows: &mut [Value], team: Option<&Team>, partial: &mut
             .iter()
             .find(|d| row["department_id"] == d.id.as_str());
         if let Some(d) = dept {
-            row["department"] = json!(label(&d.name, 100, partial));
+            row["department"] = json!(label(&d.name, 100, &mut false));
         } else if row["department_id"].is_string() {
             *partial = true;
         }
@@ -394,7 +396,7 @@ pub(crate) fn attribution(rows: &mut [Value], team: Option<&Team>, partial: &mut
             continue;
         };
         if let Some(a) = team.agents.iter().find(|a| id == a.id.as_str()) {
-            row["passed_by"] = json!(label(&a.name, 80, partial));
+            row["passed_by"] = json!(label(&a.name, 80, &mut false));
             row["passed_role"] = json!(role);
         } else {
             *partial = true;
@@ -442,6 +444,8 @@ pub(super) async fn page(
             partial = true;
         }
     }
+    // Shortened text is complete on the work page. It is not a failed check.
+    let mut shortened = false;
     for ask in &mine {
         let kind = match ask.body {
             AskBody::Question { .. } => "question",
@@ -466,12 +470,12 @@ pub(super) async fn page(
                     partial = true;
                     continue;
                 }
-                work_fields(&mut row, w, &mut partial);
+                work_fields(&mut row, w, &mut shortened);
             } else {
                 partial = true;
             }
         }
-        ask_fields(&mut row, ask, &mut partial);
+        ask_fields(&mut row, ask, &mut shortened);
         rows.push(row);
     }
     if rows.iter().any(needs_team) {
