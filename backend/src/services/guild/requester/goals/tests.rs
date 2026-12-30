@@ -758,7 +758,21 @@ async fn workspace_goal_preserves_the_request_and_only_its_stated_limits() {
 
 #[tokio::test]
 async fn owner_chat_request_time_in_the_held_briefing_requires_the_creation_record() {
-    for source in ["owner", "other", "agent", "system", "return", "wrong_ref"] {
+    for (source, expected) in [
+        ("owner", true),
+        ("other", false),
+        ("agent", false),
+        ("system", false),
+        ("return", false),
+        ("wrong_ref", false),
+        ("wrong_item", false),
+        ("future", false),
+        ("unsent", false),
+        ("channel", true),
+        ("dispatched", true),
+        ("ended", true),
+        ("previous", true),
+    ] {
         scenario(async |c| {
             *c.remote.coordinator.lock().unwrap() = Some(id("agt"));
             let args = c.goal().await;
@@ -776,14 +790,26 @@ async fn owner_chat_request_time_in_the_held_briefing_requires_the_creation_reco
                 }
                 "agent" => item["created_by"]["id"] = json!(other()),
                 "system" => item["created_by"] = json!({"type":"system"}),
-                "return" => {
+                "wrong_ref" => item["creator_ref"] = json!(Uuid::new_v4().to_string()),
+                "owner" => {}
+                _ => {
+                    let changes = match source {
+                        "return" => doc! {"source_event":true},
+                        "wrong_item" => doc! {"item":format!("wrk_{:026}",2)},
+                        "future" => doc! {"generation":link.generation+1},
+                        "previous" => doc! {"generation":link.generation-1},
+                        "ended" => doc! {"phase":"ended"},
+                        "unsent" | "dispatched" => doc! {"phase":"creating","item":null,
+                            "root":null,"dispatched":source=="dispatched"},
+                        "channel" => doc! {"destination":{"binding_hash":"private",
+                            "origin":{"nyxbot_channel_id":"bot","partition":"one","platform":"private"}}},
+                        _ => unreachable!(),
+                    };
                     links(db)
-                        .update_one(doc! {"_id":&link.id}, doc! {"$set":{"source_event":true}})
+                        .update_one(doc! {"_id":&link.id}, doc! {"$set":changes})
                         .await
                         .unwrap();
                 }
-                "wrong_ref" => item["creator_ref"] = json!(Uuid::new_v4().to_string()),
-                _ => {}
             }
             *c.remote.creator.lock().unwrap() = Some(item["created_by"].clone());
             c.remote.goals.lock().unwrap().push(item.clone());
@@ -803,14 +829,11 @@ async fn owner_chat_request_time_in_the_held_briefing_requires_the_creation_reco
             let (note, data) = reports[0].split_once('\n').unwrap();
             assert!(note.len() <= 1300);
             assert!(data.contains("1999"));
-            assert_eq!(
-                note.contains("your private chat"),
-                source == "owner",
-                "{source}"
-            );
+            assert_eq!(note.contains("your private chat"), expected, "{source}");
             assert_eq!(
                 note.contains(&link.created_at.to_chrono().to_rfc3339()),
-                source == "owner"
+                expected,
+                "{source}"
             );
             assert!(!reports[0].contains(&link.creator_ref));
             assert!(!reports[0].contains(&link.conversation_id));
