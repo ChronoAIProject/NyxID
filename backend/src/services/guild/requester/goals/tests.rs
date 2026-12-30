@@ -26,6 +26,7 @@ mod guidance;
 mod owner;
 mod reconnect;
 mod retry;
+mod review;
 mod several;
 
 async fn scenario(f: impl AsyncFnOnce(&Case)) {

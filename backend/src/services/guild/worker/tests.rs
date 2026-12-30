@@ -26,6 +26,7 @@ use guild_client::contract::{
     event::SCHEMA_BASE,
     signing::{ID_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER},
 };
+pub(in crate::services::guild) use rounds::coordinator_chat;
 pub(in crate::services::guild) use scenarios::complete_offer;
 use scenarios::reoffer;
 use serde_json::{Value, json};
@@ -323,6 +324,24 @@ impl Remote {
         if let Some(value) = self.part_data.lock().unwrap().get(&path) {
             assert_eq!(req.headers()["acting-as"], runtime);
             return Json(value.clone()).into_response();
+        }
+        if (path.ends_with("/runs") || path.ends_with("/asks"))
+            && let Some(query) = req.uri().query()
+        {
+            let pages = self.ask_data.lock().unwrap();
+            if query.contains("state=open")
+                && let Some(page) = pages.get(&format!("{path}?state=open"))
+            {
+                return Json(page.clone()).into_response();
+            }
+            if let Some((_, cursor)) =
+                url::form_urlencoded::parse(query.as_bytes()).find(|(key, _)| key == "cursor")
+                && let Some(page) = pages.get(&format!("{path}?cursor={cursor}"))
+            {
+                assert_eq!(req.headers()["acting-as"], id("agt"));
+                assert_eq!(req.headers()["acting-run"], id("run"));
+                return Json(page.clone()).into_response();
+            }
         }
         if let Some(value) = self.ask_data.lock().unwrap().get(&path) {
             assert_eq!(req.headers()["acting-as"], id("agt"));
