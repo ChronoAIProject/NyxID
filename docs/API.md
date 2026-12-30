@@ -408,6 +408,7 @@ Create a password account when `EMAIL_AUTH_ENABLED` is enabled. With SMTP delive
 | `display_name` | string | No       | User display name                         |
 | `invite_code`  | string | Conditional | Required when the invitation-code feature flag is enabled |
 | `from_mobile`  | boolean | No | Adds an app-return action to the verification page for the standard NyxID app |
+| `offer_id` | UUID | No | Carries the offer ID in the verification link fragment alongside `token`. |
 
 ```json
 {
@@ -894,7 +895,12 @@ Legacy first-party tokens without `sid` retain their existing compatibility beha
 
 Request a fresh password-account verification email. This public recovery route
 accepts `email` (a valid address, at most 254 characters) and optional
-`from_mobile` (boolean, default false). It is available independently of the
+`from_mobile` (boolean, default false) and `offer_id` (UUID). As at registration,
+the verification page receives `#token=…&offer_id=…` and can construct
+`/billing/offers/{id}` using only this ID. Verification does not create a
+session. A browser without a session can open the offer and sign in there.
+Social registration uses the existing trusted `return_to` for the same page.
+The resend route is available independently of the
 registration feature flag; delivery requires the configured registration SMTP
 mode. Unknown, inactive, verified, passwordless, deleting, and ineligible accounts
 receive the same HTTP 200 response:
@@ -11459,6 +11465,71 @@ Caller messages never grant owner authority. Specialist guest grants, live
 binding/session authority and catalog operation policy remain mandatory at
 execution. Provider retries do not automatically repeat uncertain effects.
 
+
+### Credit offers
+
+Offer IDs and request IDs are UUIDs. Times are RFC 3339 UTC strings with
+milliseconds. Amounts are decimal strings with up to twelve fractional digits.
+Success returns HTTP 200 with `Cache-Control: private, no-store`. Writes use
+a first-party browser session and trusted frontend origin. An access token
+or API key cannot claim credits or manage offers.
+
+| Route | Result |
+| --- | --- |
+| `GET /api/v1/billing/offers` | `enabled`, `refills` and `items`. Items are claimable views for the signed-in person. Signed-out callers get an empty list. Refills are unavailable and `refills` is false. |
+| `GET /api/v1/billing/offers/{id}` | Public view with personal state when signed in. Drafts and missing offers both return 404. Reading never issues credits. |
+| `POST /api/v1/billing/offers/{id}/claim` | Send only `version`. Returns the claimed view. Replays return the same personal receipt even after closure. |
+| `GET /api/v1/admin/credits/offers` | Page of offers, including drafts. |
+| `POST /api/v1/admin/credits/offers` | Send `request_id` and all terms. Returns a draft. Reusing the same request by the same administrator returns that offer. |
+| `PATCH /api/v1/admin/credits/offers/{id}` | Send `version` and either `state` or changed terms. Returns the updated offer. |
+| `GET /api/v1/admin/credits/offers/{id}/claims` | Page of claims with grant `id`, `user_id`, nullable `user_name` and `user_email`, and `claimed_at`. |
+
+The global `billing:claims-refills` flag defaults off. It requires allocation
+authoring, exact accounting and [fleet readiness](SECURITY_ROLLOUT_READINESS.md).
+The list returns both flags false and no items when unavailable. Other routes
+return 404 when disabled, 503 for missing serving readiness or 402 during
+accounting cutover.
+
+A public view has `id`, `version`, `title`, `amount`, `starts_at`, `ends_at`,
+`expiry`, `restricted`, `state` and `receipt`. Service selection or a service
+limit makes the grant restricted. The first matching state wins in this order:
+`claimed`, `ended`, `paused`, `not_started`, `all_claimed`, `signed_out`,
+`verify_email`, `not_eligible`, `claimable`. Only a claimant receives a
+non-null receipt with the grant `id`, `expires_at` and `pending`. Pending
+credits become spendable once issuance reaches the ledger.
+
+The detail and claim routes together allow 600 requests per client address
+per fixed minute. Each person has five claim attempts per minute across all
+offers. Existing receipts bypass both limits and consume neither. The list
+does not consume these budgets. A refusal returns 429 with `Retry-After`.
+
+Only platform admins can use the admin routes. Lists take optional `after`
+and `limit` (1 through 100, default 50). They return `items` newest first
+by creation or claim time then ID, both descending. Use the last ID in
+`next` as `after`. A null cursor ends the list.
+
+Admin offers include `id`, `version`, `state`, `count`, `created_at` and
+these terms.
+
+* `title` has 1 through 120 characters after trimming. `amount` is positive
+  and subject to the grant maximum.
+* `starts_at` precedes `ends_at`, which must be in the future. `expiry`
+  contains either `at` at or after the end, or `days` from 1 through 3650
+  in 24-hour intervals from the claim.
+* `audience` is `both`, `before` or `after`. Account creation at `join_at`
+  belongs to `after`. The default boundary is `starts_at`.
+* `max_claims` is a positive integer at least as large as `count`.
+  `service_refs` is empty exactly when `all_services` is true.
+  `service_limits` follows [allocation rules](#credit-allocations).
+
+A draft or paused offer can become active. An active offer can pause.
+Active and paused offers end permanently by hand or at the end time.
+Edits advance the version. A claim advances only the count and locks
+the amount and expiry. Invalid input returns 400. A missing session returns
+401. A 403 may require MFA or include `details.reason` of `verify_email`
+or `not_eligible`. A 409 identifies `paused`, `ended`, `not_started`,
+`all_claimed`, `locked`, `stale`, `invalid_state`, `key_reused` or `busy`
+in the same field. Refresh before retrying a stale version.
 
 ### Credit Allocations
 

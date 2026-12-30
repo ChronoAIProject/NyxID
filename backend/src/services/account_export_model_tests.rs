@@ -400,6 +400,7 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "browser_sso_grants" => roundtrip::<crate::services::browser_sso_provider::Grant>(row),
         "consents" => roundtrip::<crate::models::consent::Consent>(row),
         "credit_grants" => roundtrip::<crate::models::credit_grant::CreditGrant>(row),
+        "credit_offer_claims" => roundtrip::<crate::models::credit_offer::CreditOfferClaim>(row),
         "credit_schedule_recipients" => {
             roundtrip::<crate::models::credit_schedule_recipient::CreditScheduleRecipient>(row)
         }
@@ -700,6 +701,41 @@ fn every_export_path_exists_in_serialized_storage_models() {
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[tokio::test]
+async fn credit_offer_export_only_includes_own_claims() {
+    use crate::models::credit_offer::{CLAIMS_COLLECTION_NAME, COLLECTION_NAME};
+    let db = crate::test_utils::connect_transaction_test_database("export_credit_offer").await;
+    let owner = uuid::Uuid::new_v4().to_string();
+    db.collection("users")
+        .insert_one(crate::test_utils::test_user(
+            &owner,
+            crate::models::user::UserType::Person,
+        ))
+        .await
+        .unwrap();
+    let mut own = model_fixture(CLAIMS_COLLECTION_NAME);
+    own.insert("user_id", &owner);
+    let mut other = model_fixture(CLAIMS_COLLECTION_NAME);
+    other.insert("_id", "other");
+    db.collection(CLAIMS_COLLECTION_NAME)
+        .insert_many([own, other])
+        .await
+        .unwrap();
+    let export = build(&db, &owner).await.unwrap();
+    let claims = &export.sections["billing"][CLAIMS_COLLECTION_NAME];
+    assert_eq!(claims.total_count, 1);
+    assert_eq!(claims.items[0]["user_id"], owner);
+    assert!(!export.sections["billing"].contains_key(COLLECTION_NAME));
+    for name in [COLLECTION_NAME, CLAIMS_COLLECTION_NAME] {
+        assert_eq!(
+            personal_data_registry::find(name).unwrap().erasure,
+            personal_data_registry::Erasure::Retained(
+                personal_data_registry::RetainedCategory::FinancialBilling
+            )
+        );
+    }
 }
 
 #[tokio::test]

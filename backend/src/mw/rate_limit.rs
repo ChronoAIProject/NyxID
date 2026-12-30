@@ -1757,16 +1757,24 @@ pub async fn rate_limit_middleware(
 ) -> Result<Response, AppError> {
     let path = request.uri().path();
 
-    // Skip rate limiting for exempt paths (MCP has its own auth + session management)
-    if is_rate_limit_exempt(path) || is_client_ip_exempt(&request, &trusted_proxies, &exempt_ips.0)
+    let route = crate::mw::request_trace::route_label(request.extensions());
+    // Receipts must be resolved before admission. Both offer routes share
+    // a dedicated address budget and claims also enforce a personal limit.
+    let offer = matches!(
+        (request.method(), route),
+        (&axum::http::Method::GET, "/api/v1/billing/offers/{id}")
+            | (
+                &axum::http::Method::POST,
+                "/api/v1/billing/offers/{id}/claim"
+            )
+    );
+    if offer
+        || is_rate_limit_exempt(path)
+        || is_client_ip_exempt(&request, &trusted_proxies, &exempt_ips.0)
     {
         return Ok(next.run(request).await);
     }
-
     let client_ip = extract_client_ip(&request, trusted_proxies.as_slice());
-    let route = crate::mw::request_trace::route_label(request.extensions());
-
-    // Check per-IP rate limit first
     if !timed_store_call(Phase::PerIp, route, per_ip_limiter.check_shared(client_ip)).await? {
         tracing::warn!(path = %route, "Per-IP rate limit exceeded");
         return Err(AppError::RateLimited);

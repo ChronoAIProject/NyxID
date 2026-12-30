@@ -64,6 +64,7 @@ fn grant_and_allowance_target_dtos_preserve_new_fields_and_legacy_defaults() {
             revoke_requested_by: None,
             id: "grant".into(),
             batch_id: "batch".into(),
+            offer_id: None,
             schedule_origin: None,
             recipient_user_id: "person".into(),
             target_kind: grant.target_kind,

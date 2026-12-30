@@ -461,6 +461,7 @@ fn export_spec(collection: &str) -> Option<(&'static str, &'static str)> {
         "browser_sso_grants" => Some(("security", "browser_sso_grants")),
         "consents" => Some(("account", "consents")),
         "credit_grants" => Some(("billing", "credit_grants")),
+        "credit_offer_claims" => Some(("billing", "credit_offer_claims")),
         "credit_schedule_recipients" => Some(("billing", "credit_schedule_recipients")),
         "device_codes" => Some(("security", "device_codes")),
         "device_onboard_credentials" => Some(("account", "device_onboard_credentials")),
@@ -1122,6 +1123,7 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
             "expired_at",
             "revoked_at",
         ],
+        "credit_offer_claims" => &["offer_id", "user_id", "claimed_at"],
         "credit_schedule_recipients" => &[
             "schedule_id",
             "recipient_user_id",

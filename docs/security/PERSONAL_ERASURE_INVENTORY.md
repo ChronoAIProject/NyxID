@@ -501,6 +501,13 @@ alongside the job's progress.
 
 ## Ownership and lifecycle rules
 
+Retain `credit_offers` and `credit_offer_claims` as financial evidence.
+The offer contains shared policy and opaque creator attribution.
+The claim ID ties the grant to the permanent place consumed by that person.
+Erasure preserves both records. Export only claims matching the requesting
+`user_id` through the user-leading index. Exclude shared offers and other
+people's claims.
+
 Specialist proposals keep the memory inclusion bit under the existing pending
 ownership selectors and 24-hour expiry. The shared receipt retains the opaque
 source and destination specialist IDs, replay invitation ID, mapping digest and choice with the transfer ID. Erasure
@@ -744,6 +751,7 @@ nyxid-core/src/models/cli_pairing.rs: COLLECTION_NAME=cli_pairings | user_id
 nyxid-core/src/models/connect_link.rs: COLLECTION_NAME=connect_links | user_id
 nyxid-core/src/models/consent.rs: COLLECTION_NAME=consents | user_id
 nyxid-core/src/models/credit_grant.rs: COLLECTION_NAME=credit_grants | recipient_user_id
+nyxid-core/src/models/credit_offer.rs: COLLECTION_NAME=credit_offers, CLAIMS_COLLECTION_NAME=credit_offer_claims | created_by, user_id
 nyxid-core/src/models/credit_schedule.rs: COLLECTION_NAME=credit_schedules | created_by
 nyxid-core/src/models/credit_schedule_period.rs: COLLECTION_NAME=credit_schedule_periods | cursor_user_id
 nyxid-core/src/models/credit_schedule_recipient.rs: COLLECTION_NAME=credit_schedule_recipients, SCAN_COLLECTION_NAME=credit_schedule_recipient_scans | recipient_user_id, cursor_user_id

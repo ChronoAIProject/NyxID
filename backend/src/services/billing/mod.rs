@@ -24,6 +24,7 @@ pub mod metric_resolution;
 pub(crate) mod model_resolution;
 pub mod model_tariffs;
 pub mod model_usage;
+pub mod offers;
 pub mod owner_resolver;
 pub mod periods;
 mod plan_sync;

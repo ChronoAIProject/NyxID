@@ -1761,6 +1761,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::admin_billing::get_service)
                 .put(handlers::admin_billing::update_service_billing),
         )
+        .merge(handlers::billing_offers::admin_routes())
         .route(
             "/credits/allocations/summary",
             get(handlers::billing_credits::allocation_summary),
@@ -2438,6 +2439,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::billing::invoice_pdf),
         )
         .route("/benefits", get(handlers::billing_benefits::get))
+        .merge(handlers::billing_offers::public_routes())
         .route("/grants", get(handlers::billing_credits::user_list_grants))
         .route(
             "/allowances",

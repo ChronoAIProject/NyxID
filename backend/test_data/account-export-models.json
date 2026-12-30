@@ -2143,6 +2143,18 @@
       }
     }
   ],
+  "credit_offer_claims": [
+    {
+      "_id": "fixture-claim",
+      "offer_id": "fixture-offer",
+      "user_id": "fixture-value",
+      "claimed_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      }
+    }
+  ],
   "credit_schedule_recipients": [
     {
       "_id": "fixture-recipient",

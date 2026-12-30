@@ -75,6 +75,94 @@ pub(super) fn is_false(value: &bool) -> bool {
     !*value
 }
 
+pub(super) struct GrantTerms<'a> {
+    pub batch_id: &'a str,
+    pub amount: Credits,
+    pub scope: &'a BillingServiceScope,
+    pub service_limits: &'a [crate::models::credit_service_limit::CreditServiceLimit],
+    pub expires_at: Option<DateTime<Utc>>,
+    pub reason: Option<&'a str>,
+    pub granted_by: &'a str,
+}
+
+impl GrantTerms<'_> {
+    pub fn build(&self, id: String, recipient_user_id: String, now: DateTime<Utc>) -> CreditGrant {
+        CreditGrant {
+            id,
+            batch_id: self.batch_id.into(),
+            offer_id: None,
+            schedule_origin: None,
+            recipient_user_id,
+            target_kind: BillingTargetKind::SelectedUsers,
+            target_org_ids: Vec::new(),
+            target_group_ids: Vec::new(),
+            amount_credits: self.amount.display_whole(),
+            amount: self.amount,
+            remaining: self.amount,
+            reserved: Credits::ZERO,
+            scope: self.scope.clone(),
+            service_limits: self.service_limits.to_vec(),
+            expires_at: self.expires_at,
+            reason: self.reason.map(str::to_owned),
+            granted_by: self.granted_by.into(),
+            status: CreditGrantStatus::Active,
+            issued_ledgered_at: None,
+            terminal_ledgered_at: None,
+            allow_org_transfer: false,
+            transfer_origin: None,
+            transferred_out: Credits::ZERO,
+            terminal_amount: Credits::ZERO,
+            active_settlement: None,
+            created_at: now,
+            updated_at: now,
+            consumed_at: None,
+            expired_at: None,
+            revoked_at: None,
+            revoke_requested_at: None,
+            revoke_requested_by: None,
+        }
+    }
+}
+
+pub(super) async fn insert_grants(
+    db: &mongodb::Database,
+    grants: &[CreditGrant],
+    session: Option<&mut mongodb::ClientSession>,
+) -> AppResult<()> {
+    let rows = db.collection::<CreditGrant>(CREDIT_GRANTS);
+    let insert = rows.insert_many(grants);
+    match session {
+        Some(tx) => insert.session(tx).await?,
+        None => insert.await?,
+    };
+    Ok(())
+}
+
+pub(super) async fn journal_issuance(
+    db: &mongodb::Database,
+    grant: &mut CreditGrant,
+    now: DateTime<Utc>,
+) {
+    if super::ledger::record_grant_event(
+        db,
+        BillingLedgerEventType::GrantIssued,
+        &grant.recipient_user_id,
+        &grant.id,
+        grant.amount,
+        None,
+        format!("grant-issued:{}", grant.id),
+    )
+    .await
+    {
+        match mark_issued_ledgered(db, &grant.id, now).await {
+            Ok(()) => grant.issued_ledgered_at = Some(now),
+            Err(error) => {
+                tracing::warn!(grant_id = %grant.id, %error, "grant issuance ledger marker will retry");
+            }
+        }
+    }
+}
+
 pub async fn issue_grants(
     db: &mongodb::Database,
     input: IssueCreditGrantInput,
@@ -140,48 +228,32 @@ pub async fn issue_grants(
         .map(ToString::to_string);
     let retryable = input.request_id.is_some();
 
+    let terms = GrantTerms {
+        batch_id: &batch_id,
+        amount,
+        scope: &scope,
+        service_limits: &service_limits,
+        expires_at: input.expires_at,
+        reason: reason.as_deref(),
+        granted_by: &input.granted_by,
+    };
     let mut grants: Vec<CreditGrant> = recipients
         .into_iter()
-        .map(|recipient_user_id| CreditGrant {
-            id: if retryable {
+        .map(|recipient| {
+            let id = if retryable {
                 Uuid::new_v5(
                     &Uuid::NAMESPACE_OID,
-                    format!("{batch_id}:{recipient_user_id}").as_bytes(),
+                    format!("{batch_id}:{recipient}").as_bytes(),
                 )
             } else {
                 Uuid::new_v4()
-            }
-            .to_string(),
-            batch_id: batch_id.clone(),
-            schedule_origin: None,
-            recipient_user_id,
-            target_kind: input.target_kind,
-            target_org_ids: input.target_org_ids.clone(),
-            target_group_ids: input.target_group_ids.clone(),
-            amount_credits: amount.display_whole(),
-            amount,
-            remaining: amount,
-            reserved: Credits::ZERO,
-            scope: scope.clone(),
-            service_limits: service_limits.clone(),
-            expires_at: input.expires_at,
-            reason: reason.clone(),
-            granted_by: input.granted_by.clone(),
-            status: CreditGrantStatus::Active,
-            issued_ledgered_at: None,
-            terminal_ledgered_at: None,
-            allow_org_transfer: input.allow_org_transfer,
-            transfer_origin: None,
-            transferred_out: crate::models::credits::Credits::ZERO,
-            terminal_amount: Credits::ZERO,
-            active_settlement: None,
-            created_at: now,
-            updated_at: now,
-            consumed_at: None,
-            expired_at: None,
-            revoked_at: None,
-            revoke_requested_at: None,
-            revoke_requested_by: None,
+            };
+            let mut grant = terms.build(id.to_string(), recipient, now);
+            grant.target_kind = input.target_kind;
+            grant.target_org_ids = input.target_org_ids.clone();
+            grant.target_group_ids = input.target_group_ids.clone();
+            grant.allow_org_transfer = input.allow_org_transfer;
+            grant
         })
         .collect();
 
@@ -191,32 +263,13 @@ pub async fn issue_grants(
             super::schedules::insert_grant_chunk(db, chunk).await?;
         }
     } else {
-        db.collection::<CreditGrant>(CREDIT_GRANTS)
-            .insert_many(&grants)
-            .await?;
+        insert_grants(db, &grants, None).await?;
     }
     // Hash-chain appends serialize on the ledger head. Keep the admin request
     // bounded for platform-wide batches; remaining grants stay deliberately
     // unspendable until recover_unledgered_events journals them.
     for grant in grants.iter_mut().take(INLINE_ISSUANCE_LEDGER_LIMIT) {
-        if super::ledger::record_grant_event(
-            db,
-            BillingLedgerEventType::GrantIssued,
-            &grant.recipient_user_id,
-            &grant.id,
-            grant.amount,
-            None,
-            format!("grant-issued:{}", grant.id),
-        )
-        .await
-        {
-            match mark_issued_ledgered(db, &grant.id, now).await {
-                Ok(()) => grant.issued_ledgered_at = Some(now),
-                Err(error) => {
-                    tracing::warn!(grant_id = %grant.id, %error, "grant issuance ledger marker will retry");
-                }
-            }
-        }
+        journal_issuance(db, grant, now).await;
     }
     // Legacy requests have no stable retry identity. Preserve their original
     // successful response even if a later read would fail after the write.
@@ -1149,6 +1202,7 @@ mod tests {
             revoke_requested_by: None,
             id: "grant-due".to_string(),
             batch_id: "batch-1".to_string(),
+            offer_id: None,
             schedule_origin: None,
             recipient_user_id: "owner-1".to_string(),
             target_kind: BillingTargetKind::SelectedUsers,
@@ -1237,6 +1291,7 @@ mod tests {
                 revoke_requested_by: None,
                 id: format!("grant-expiry-budget-{index:04}"),
                 batch_id: "batch-expiry-budget".to_string(),
+                offer_id: None,
                 schedule_origin: None,
                 recipient_user_id: format!("owner-expiry-budget-{index:04}"),
                 target_kind: BillingTargetKind::SelectedUsers,
@@ -1305,6 +1360,7 @@ mod tests {
                 revoke_requested_by: None,
                 id: "grant-ledger-recovery".to_string(),
                 batch_id: "batch-ledger-recovery".to_string(),
+                offer_id: None,
                 schedule_origin: None,
                 recipient_user_id: "owner-ledger-recovery".to_string(),
                 target_kind: BillingTargetKind::SelectedUsers,

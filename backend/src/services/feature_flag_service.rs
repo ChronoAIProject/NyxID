@@ -56,6 +56,11 @@ const AI_ASSISTANT_FLAG: FeatureFlagDef = FeatureFlagDef {
 /// the billing surface, even when `BILLING_ENABLED` and Lago are configured.
 /// Off by default so charging can be piloted on a staff-selected org cohort.
 pub const BILLING_FLAG_KEY: &str = "experimental:billing";
+const CLAIMS_REFILLS_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: super::billing::offers::FLAG,
+    description: "Enable credit offers and claims on compatible billing servers.",
+    default_enabled: false,
+};
 const ORG_CREDIT_FUNDING_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: super::billing::transfers::FLAG,
     description: "Enable personal-to-organization credit contributions and linked funding.",
@@ -559,6 +564,7 @@ const CHANNEL_GUEST_ACCESS_FLAG: FeatureFlagDef = FeatureFlagDef {
 
 /// Flags resolved without a user or organization; only a global override applies.
 const GLOBAL_ONLY_FLAG_KEYS: &[&str] = &[
+    CLAIMS_REFILLS_FLAG.key,
     OAUTH_REFRESH_CLIENT_AUTH_FLAG_KEY,
     INVITATION_CODE_FLAG_KEY,
     OAUTH_EXACT_REDIRECTS_FLAG_KEY,
@@ -726,6 +732,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     VOICE_GROK_PLATFORM_FLAG,
     AI_ASSISTANT_FLAG,
     BILLING_FLAG,
+    CLAIMS_REFILLS_FLAG,
     ORG_CREDIT_FUNDING_FLAG,
     CMA_SANDBOX_BILLING_FLAG,
     CMA_SANDBOX_RATE_SYNC_FLAG,
@@ -826,6 +833,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     VOICE_GROK_PLATFORM_FLAG,
     AI_ASSISTANT_FLAG,
     BILLING_FLAG_TEST,
+    CLAIMS_REFILLS_FLAG,
     ORG_CREDIT_FUNDING_FLAG,
     CMA_SANDBOX_BILLING_FLAG,
     CMA_SANDBOX_RATE_SYNC_FLAG,
@@ -1735,6 +1743,10 @@ pub async fn oauth_exact_redirects_enforced(db: &mongodb::Database) -> AppResult
 
 pub(crate) async fn channel_guest_access_enabled(db: &mongodb::Database) -> AppResult<bool> {
     global_flag_enabled(db, &CHANNEL_GUEST_ACCESS_FLAG).await
+}
+
+pub(crate) async fn credit_offers_enabled(db: &mongodb::Database) -> AppResult<bool> {
+    global_flag_enabled(db, &CLAIMS_REFILLS_FLAG).await
 }
 
 async fn global_flag_enabled(db: &mongodb::Database, flag: &FeatureFlagDef) -> AppResult<bool> {
@@ -4463,6 +4475,7 @@ mod tests {
                 "assistant:voice-grok-platform",
                 "experimental:ai-assistant",
                 "experimental:billing",
+                "billing:claims-refills",
                 "experimental:org-credit-funding",
                 "experimental:cma-sandbox-billing",
                 "experimental:cma-sandbox-rate-sync",
