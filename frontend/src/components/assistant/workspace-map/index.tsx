@@ -7,7 +7,6 @@ import { WorkspaceAgentChat } from "../workspace-chat";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { useOpenWorkspaceChat } from "../workspace-chat-context";
-import { ApiError } from "@/lib/api-error";
 import {
   useReadRefused, useWorkspacePages, useWorkspaceRead, useWorkspaceSnapshot, useWorkspaceStream,
   type Board,
@@ -72,8 +71,6 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   const plans = useWorkspaceSnapshot({ ...board, view: "work_tree", item }, workTree, !isTeam && !!item);
   const showCost = !isTeam && !!item && workspace.spend_unit === "credit";
   const detail = useWorkspaceRead({ ...board, view: "item", item }, schema.workItem, { enabled: showCost });
-  const itemRefused = useReadRefused(detail);
-  const treeRefused = useReadRefused(plans);
   const departments = useWorkspaceSnapshot({ ...board, view: "departments" }, schema.page(schema.department), !isTeam && !!item);
   // The board list starts before these reads. Replay from that position so
   // changes while the lazy chunk or a snapshot loads also invalidate it.
@@ -85,9 +82,14 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   // across team, directory, owner, work and wait reads, including empty pages.
   const teamPages = isTeam ? groups.data?.pages ?? [] : [];
   const count = teamPages.reduce((n, page) => n + page.agents.length, 0);
-  const errors = [...queries, identity, ...(showCost ? [detail] : [])].filter(q => q.isError);
-  const denied = showCost && itemRefused ? detail : !isTeam && item && treeRefused ? plans :
-    errors.find(q => q.error instanceof ApiError && [401, 403].includes(q.error.status));
+  const reads = [...queries, identity, ...(showCost ? [detail] : [])];
+  const errors = reads.filter(q => q.isError);
+  const denied = [
+    useReadRefused(detail, item) && detail, useReadRefused(plans, item) && plans,
+    useReadRefused(groups) && groups, useReadRefused(waits) && waits,
+    useReadRefused(directory) && directory, useReadRefused(members) && members,
+    useReadRefused(departments) && departments, useReadRefused(identity) && identity,
+  ].find(q => q && q.isEnabled);
   const pending = queries.filter(q => q.hasNextPage);
   const continuations = pending.filter(q => !q.isError &&
     (q.data?.pages.length ?? 0) < (q === work || q === waits ? recentPages : teamLimit) &&
@@ -99,9 +101,13 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
       void query.fetchNextPage({ cancelRefetch: false });
     }
   });
+  function retry(query: typeof reads[number]) {
+    if ("isFetchNextPageError" in query && query.isFetchNextPageError) void query.fetchNextPage();
+    else void query.refetch();
+  }
   if (live === "refused") return <>{back}<p role="alert">{t("You don’t have access to this workspace or action.")}</p></>;
   if (denied) return <>{back}<p role="alert">{problem(denied.error)}
-    <Button variant="quiet" onClick={() => void denied.refetch()}>{t("Retry")}</Button>
+    <Button variant="quiet" onClick={() => retry(denied)}>{t("Retry")}</Button>
   </p></>;
   const more = isTeam ? [] : pending;
   const loading = queries.some(q => q.isPending) || identity.isPending || (isTeam && !!continuations.length);
@@ -119,7 +125,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
     ...labels.people,
     ...snapshot,
     ...labels.names,
-    ...(departments.data?.pages ?? []).flatMap(p => p.items).map(d => [d.id, d.name] as const),
+    ...(departments.isEnabled ? departments.data?.pages ?? [] : []).flatMap(p => p.items).map(d => [d.id, d.name] as const),
   ]);
   const who = (actor: schema.Actor) => names.get(actor.id ?? "") || (actor.type === "member" ? t("A person") : label(actor.type));
   const chat = (agent: Named) => canChat && agent.chat
@@ -157,12 +163,6 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   </Button>;
   const main = isTeam ? groups : item ? plans : null;
   const ready = !main?.isPending && (!isTeam || !loading);
-  function retry() {
-    for (const query of errors) {
-      if ("isFetchNextPageError" in query && query.isFetchNextPageError) void query.fetchNextPage();
-      else void query.refetch();
-    }
-  }
   const editable = !workspace.stopped && workspace.state === "active" && (role === "owner" || role === "admin");
   const viewer = { member: identity.isSuccess ? identity.data : null, people: labels.people, canRespond };
   function hierarchy() {
@@ -228,7 +228,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
     <header className="flex flex-wrap items-center justify-between gap-3">{header}</header>
     {!!errors.length && <div role="alert" className="flex items-center gap-2 type-secondary">
       {problem(errors[0]!.error)}
-      <Button variant="quiet" onClick={retry}>{t("Retry")}</Button>
+      <Button variant="quiet" onClick={() => errors.forEach(retry)}>{t("Retry")}</Button>
     </div>}
     <section className="min-w-0 md:overflow-hidden md:rounded-[18px] md:border md:border-line md:bg-background/75">
       {!ready || (main?.isError && !main.isFetchNextPageError) ? <div className="flex flex-wrap items-center gap-3 p-4">

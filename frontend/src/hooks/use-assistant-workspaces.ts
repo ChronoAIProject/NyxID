@@ -83,11 +83,12 @@ export function useShareReturn(session: Session, client_id?: string, return_to?:
 type ReadOptions = { enabled?: boolean; staleTime?: number };
 
 // A retry replaces the error but keeps the cached data, even after a refusal.
-export function useReadRefused({ error, isSuccess }: { error: unknown; isSuccess: boolean }) {
-  const [refused, setRefused] = useState(false);
+export function useReadRefused({ error, isSuccess }: { error: unknown; isSuccess: boolean }, target = "") {
+  const [refused, setRefused] = useState<string>();
   const denied = error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 429;
-  const hidden = denied || (refused && !isSuccess);
-  if (hidden !== refused) setRefused(hidden);
+  const hidden = denied || (refused === target && !isSuccess);
+  const next = hidden ? target : undefined;
+  if (next !== refused) setRefused(next);
   return hidden;
 }
 
