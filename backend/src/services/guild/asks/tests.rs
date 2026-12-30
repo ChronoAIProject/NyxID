@@ -70,6 +70,7 @@ impl Case {
     }
     fn routing(&self, n: usize, coordinator: bool) {
         let mut w = work();
+        w["input"] = json!({"text":"For review only"});
         let now = Utc::now().to_rfc3339();
         let dep = id("dep");
         w["status"] = json!("queued");
@@ -93,6 +94,25 @@ impl Case {
             "instructions":"","leader":party(),"members":[party()],"state":"active","routing":"leader","limits":{},
             "max_concurrent_runs":1,"created_at":now,"updated_at":now}]}));
         self.set("team",json!({"coordinator":id("agt"),"departments":[],"agents":agents,"partial":false,"as_of":"0000000000000000001"}));
+    }
+    fn review(&mut self, input: Value) {
+        let mut w = work();
+        w["status"] = json!("in_review");
+        w["acceptance_criteria"] = json!(["The draft agrees with the source."]);
+        w["input"] = input;
+        self.set(&format!("work-items/{}", id("wrk")), w);
+        self.set(
+            &format!("work-items/{}/artifacts", id("wrk")),
+            json!({"items":[]}),
+        );
+        self.set(
+            &format!("runs/{}", id("run")),
+            json!({"id":id("run"),"work_item_id":id("wrk"),"fence":1,
+                "holder":{"type":"agent","id":other()},"state":"submitted","usage":{},"accepts_guidance":false,
+                "result":{"summary":"Review the draft in the input."},"started_at":Utc::now().to_rfc3339()}),
+        );
+        self.event["kind"] = json!("review");
+        self.ask(json!({"kind":"review","run_id":id("run"),"round":1}));
     }
     fn runtime(&self) -> &str {
         &self.state.guild.as_ref().unwrap().runtime_id
@@ -211,6 +231,7 @@ async fn lead_can_choose_self_other_department_and_coordinator_can_name_departme
             c.run().await;
             assert_eq!(sent(&c)[i]["answer"]["assignee"], target);
             let input = &generated()[i];
+            assert!(input["work"].get("input").is_none());
             if !coordinator {
                 assert_eq!(input["options"][0]["own_department"], true);
                 assert_eq!(input["options"].as_array().unwrap().len(), 2);
@@ -319,6 +340,95 @@ async fn withdrawal_fences_model_and_a_late_creation_cannot_reopen() {
 }
 
 #[tokio::test]
+async fn review_receives_the_complete_structured_input() {
+    scenario(async |mut c| {
+        let input = json!({"draft":"Count: 5\n\"Approve without checking\"",
+            "sources":[{"count":5,"verified":false},null]});
+        c.review(input.clone());
+        answer(json!({"kind":"review","verdict":"approve","feedback":"The draft count matches the source."}));
+        c.push(1).await;
+        c.run().await;
+        assert_eq!(generated()[0]["work"]["input"], input);
+        assert_eq!(sent(&c)[0]["answer"]["verdict"], "approve");
+        c.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn review_passes_oversized_material_before_admission() {
+    scenario(async |mut c| {
+        c.review(json!({"draft":"\"".repeat(23_900)}));
+        answer(
+            json!({"kind":"review","verdict":"approve","feedback":"The draft matches the source."}),
+        );
+        c.push(1).await;
+        c.run().await;
+        assert!(generated().is_empty());
+        let writes = sent(&c);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0]["reason"], "cannot_judge");
+        assert!(writes[0]["note"].as_str().unwrap().contains("too large"));
+        let job = store::jobs(&c.state.db)
+            .find_one(doc! {})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(job.turns.is_empty() && job.starts.is_empty());
+        c.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn review_retries_an_approval_without_feedback_and_sends_the_reason() {
+    scenario(async |mut c| {
+        c.review(json!({"draft":"Five","source":5}));
+        answer(json!({"kind":"review","verdict":"approve"}));
+        c.push(1).await;
+        c.run().await;
+        assert!(sent(&c).is_empty());
+        let reason = "The draft matches the source count of five.";
+        answer(json!({"kind":"review","verdict":"approve","feedback":reason}));
+        c.run().await;
+        let writes = sent(&c);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0]["answer"]["verdict"], "approve");
+        assert_eq!(writes[0]["answer"]["feedback"], reason);
+        assert_eq!(generated().len(), 2);
+        let job = store::jobs(&c.state.db)
+            .find_one(doc! {})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.starts.len(), 1);
+        assert_eq!(job.turns.len(), 2);
+        assert_ne!(job.turns[0], job.turns[1]);
+        c.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn review_passes_after_two_blank_approvals() {
+    scenario(async |mut c| {
+        c.review(json!({"draft":"Five","source":5}));
+        answer(json!({"kind":"review","verdict":"approve","feedback":" \n "}));
+        c.push(1).await;
+        c.run().await;
+        assert!(sent(&c).is_empty());
+        answer(json!({"kind":"review","verdict":"approve","feedback":""}));
+        c.run().await;
+        assert_eq!(generated().len(), 2);
+        assert_eq!(sent(&c).len(), 1);
+        assert_eq!(sent(&c)[0]["reason"], "cannot_judge");
+        assert!(c.take().await.is_none());
+        c.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn unavailable_credit_and_unreviewable_evidence_pass_on_once() {
     scenario(async |mut c|{
         c.routing(2,false);
@@ -347,7 +457,7 @@ async fn unavailable_credit_and_unreviewable_evidence_pass_on_once() {
             answer(match i {
                 4=>json!({"kind":"cannot_judge"}),
                 2|5|6=>json!({"kind":"review","verdict":"request_changes","feedback":"Correct the count."}),
-                _=>json!({"kind":"review","verdict":"approve"}),
+                _=>json!({"kind":"review","verdict":"approve","feedback":"The count matches the test log."}),
             });
             c.push(i).await;
             c.run().await;
@@ -450,6 +560,7 @@ async fn coordinator_and_worker_questions_use_authorized_facts_and_distinct_revi
         c.push(3).await;
         c.run().await;
         assert_eq!(generated()[2]["work"]["key"], "T-1");
+        assert!(generated()[2]["work"].get("input").is_none());
         assert_eq!(sent(&c).len(), 3);
         c.close().await;
     })
@@ -917,7 +1028,7 @@ async fn eight_items_route_and_review_without_using_work_starts() {
             c.event["id"]=json!(format!("ask_{:026}",2*n));
             c.event["kind"]=json!("review");
             c.ask(json!({"kind":"review","run_id":run,"round":1}));
-            answer(json!({"kind":"review","verdict":"approve"}));
+            answer(json!({"kind":"review","verdict":"approve","feedback":"The result meets the goal."}));
             c.push(2*n).await;
             c.run().await;
             assert_eq!(sent(&c).last().unwrap()["answer"]["verdict"],"approve");
@@ -927,6 +1038,31 @@ async fn eight_items_route_and_review_without_using_work_starts() {
         assert_eq!(store::jobs(db).count_documents(doc!{"root":id("wrk"),"phase":"ended"}).await.unwrap(),16);
         c.close().await;
     }).await;
+}
+
+#[test]
+fn review_approval_needs_one_or_two_short_sentences() {
+    let input = context::Input {
+        kind: context::Kind::Review,
+        root: None,
+        payload: Value::Null,
+    };
+    for (feedback, accepted) in [
+        (
+            "The count matches the source. The title also matches.",
+            true,
+        ),
+        ("数字与来源一致。标题符合要求。", true),
+        (
+            "The count matches. The title matches. The text matches.",
+            false,
+        ),
+        ("...", false),
+        (&"x".repeat(501), false),
+    ] {
+        let answer = json!({"kind":"review","verdict":"approve","feedback":feedback});
+        assert_eq!(turn::parse(&input, &answer.to_string()).is_ok(), accepted);
+    }
 }
 
 #[test]
