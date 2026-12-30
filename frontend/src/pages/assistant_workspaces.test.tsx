@@ -5152,6 +5152,98 @@ it("reads the run’s own model independently of the current agent", async () =>
   expect(await screen.findByText("Chosen <model>")).toBeVisible();
 });
 
+const closedAt = "2026-12-24T10:15:30Z";
+const firstRun = { id: "run_00000000000000000000000001", state: "submitted", holder: editor,
+  started_at: "2026-12-24T09:00:00Z", ended_at: "2026-12-24T09:20:00Z" };
+
+it("times a closed item from the first agent across handoffs as the person loads the run history", async () => {
+  location.item = item;
+  status = "completed";
+  planning = { closed_at: closedAt };
+  const before = { ...firstRun, id: "run_00000000000000000000000000", holder: person,
+    started_at: "2026-12-24T08:30:00Z", ended_at: "2026-12-24T08:50:00Z" };
+  const handoff = { ...firstRun, id: "run_00000000000000000000000002", holder: person,
+    started_at: "2026-12-24T09:30:00Z", ended_at: "2026-12-24T09:35:00Z" };
+  const last = { ...firstRun, id: "run_00000000000000000000000003", holder: lead,
+    started_at: "2026-12-24T09:45:00Z", ended_at: "2026-12-24T10:00:00Z" };
+  mapResponses((view, params) => {
+    if (view !== "runs") return;
+    if (params.get("cursor") === "last") return { items: [handoff, last] };
+    if (params.has("cursor")) return { items: [firstRun], next_cursor: "last" };
+    return { items: [before], next_cursor: "next" };
+  });
+  show();
+  const more = { name: "Load more" };
+  const reads = () => seen.filter(url => url.includes("view=runs"));
+  const button = await screen.findByRole("button", more);
+  expect(screen.queryByText("Time taken")).toBeNull();
+  expect(reads()).toHaveLength(1);
+  await userEvent.click(button);
+  expect((await screen.findByText("Time taken")).parentElement).toHaveTextContent("1h 15m 30s");
+  expect(screen.queryByText("Working time")).toBeNull();
+  expect(screen.queryByText("Waiting")).toBeNull();
+  expect(reads()).toHaveLength(2);
+  await userEvent.click(screen.getByRole("button", more));
+  expect((await screen.findByText("Working time")).parentElement).toHaveTextContent("40m");
+  expect(screen.getByText("Waiting").parentElement).toHaveTextContent("35m 30s");
+  expect(reads()).toHaveLength(3);
+});
+
+it.each([
+  ["10:15:30.903", [["09:00:00.347", "09:20:00.812"], ["09:45:00.109", "10:00:00.522"]], ["1h 15m 30s", "35m", "40m 30s"]],
+  ["09:20:00.501", [["09:00:00.500", "09:20:00.500"]], ["20m", "20m", "0s"]],
+  ["09:00:01.400", [["09:00:00.000", "09:00:00.600"], ["09:00:00.800", "09:00:01.400"]], ["1s", "1s", "0s"]],
+] as const)("shows whole seconds that add up when work closes at %s", async (end, intervals, expected) => {
+  location.item = item;
+  status = "completed";
+  const at = (time: string) => `2026-12-24T${time}Z`;
+  planning = { closed_at: at(end) };
+  const items = intervals.map(([from, to], i) => ({
+    ...firstRun, id: `run_0000000000000000000000000${i}`, started_at: at(from), ended_at: at(to),
+  }));
+  mapResponses(view => view === "runs" ? { items } : undefined);
+  show();
+  await screen.findByText("Working time");
+  expect(["Time taken", "Working time", "Waiting"].map(label => screen.getByText(label).nextElementSibling?.textContent))
+    .toEqual(expected);
+});
+
+it.each([
+  ["missing end", [{ ...firstRun, ended_at: undefined }]],
+  ["invalid end", [{ ...firstRun, ended_at: "invalid" }]],
+  ["end before start", [{ ...firstRun, ended_at: "2026-12-24T08:59:59Z" }]],
+  ["end after closure", [{ ...firstRun, ended_at: "2026-12-24T10:16:00Z" }]],
+  ["overlap", [firstRun, { ...firstRun, id: "run_00000000000000000000000002", started_at: "2026-12-24T09:10:00Z" }]],
+] as const)("shows only elapsed time for a run history with %s", async (_, items) => {
+  location.item = item;
+  status = "failed";
+  planning = { closed_at: closedAt };
+  mapResponses(view => view === "runs" ? { items } : undefined);
+  show();
+  expect((await screen.findByText("Time taken")).parentElement).toHaveTextContent("1h 15m 30s");
+  expect(screen.queryByText("Working time")).toBeNull();
+  expect(screen.queryByText("Waiting")).toBeNull();
+});
+
+it.each([
+  ["open work", "working", undefined, firstRun],
+  ["missing closure", "completed", null, firstRun],
+  ["early closure", "completed", "2026-12-24T08:59:59Z", firstRun],
+  ["missing start", "completed", closedAt, { ...firstRun, started_at: undefined }],
+  ["invalid start", "completed", closedAt, { ...firstRun, started_at: "invalid" }],
+  ["person only", "completed", closedAt, { ...firstRun, holder: person }],
+] as const)("omits task timing for %s", async (_, state, closed_at, run) => {
+  location.item = item;
+  status = state;
+  planning = { closed_at };
+  mapResponses(view => view === "runs" ? { items: [{ ...run, note: "Run loaded" }] } : undefined);
+  show();
+  expect(await screen.findByText("Run loaded")).toBeVisible();
+  expect(screen.queryByText("Time taken")).toBeNull();
+  expect(screen.queryByText("Working time")).toBeNull();
+  expect(screen.queryByText("Waiting")).toBeNull();
+});
+
 it("shows the actual next recipient and the reason a routing question moved", async () => {
   login("first", true, true);
   location.item = item;

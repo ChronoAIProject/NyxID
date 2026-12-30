@@ -19,7 +19,9 @@ pub(super) fn part(n: usize) -> requester::create::Request {
     }
 }
 
-pub(super) async fn coordinator_chat(state: &AppState) -> (Run, acks::ChatAuthority, Value) {
+pub(in crate::services::guild) async fn coordinator_chat(
+    state: &AppState,
+) -> (Run, acks::ChatAuthority, Value) {
     let db = &state.db;
     let (held, session) = ready(state).await;
     modes::mode(db, &held.agent_id, "autopilot").await;

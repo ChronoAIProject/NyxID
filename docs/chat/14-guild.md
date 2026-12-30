@@ -2809,10 +2809,29 @@ Guild waits for a decision. Do not issue a new part for each round.
 
 The work detail and chat status identify the reviewer and round, preferring
 the current open ask after a handoff. Show the last answered review with its
-round and verdict separately. Chat joins a single newest-first page of up to
-200 answered asks to visible work under the same authority. Mark incomplete
-history and omit feedback from that summary. The page shows newest asks
-first and keeps earlier rounds available through pagination.
+round and verdict separately. Chat normally reads one newest-first page of
+up to 200 answered asks for visible work. Mark incomplete history and omit
+feedback from that summary. The page shows newest asks first and keeps
+earlier rounds available through pagination.
+
+When an agent holds a parent, `nyxid__guild_get_work` reports
+`review_approval` on completed items. Its status starts as `unverified`.
+Only a direct child of the held item in the same workspace with the same
+root and originator can qualify. NyxID reads the child's answered asks
+and runs under the parent's authority, following cursors through empty
+pages. Each history has a limit of five pages of 200 entries. A failed
+read, repeated cursor or further page leaves the status unverified and
+sets `details_incomplete`.
+
+A `verified` result identifies the review by `ask_id`, `run_id` and
+`round`. Earlier rounds must each request changes. The final round must
+explicitly approve the submitted run at the child's latest fence. Its
+full result must equal the child's result, including the exact text.
+`text_fields` lists the declared text fields with nonblank strings in
+`result.output.values`. Missing or conflicting evidence, no qualifying
+text field and administrative acceptance all leave the status unverified.
+The last verdict alone cannot establish approval. Ordinary dependencies
+still require only a completed sibling with a result.
 
 The item page sends `edit_work` with the item ID, displayed revision, optional
 `restart` and at least one of `title`, `goal` and `acceptance_criteria`.

@@ -7,20 +7,17 @@ use crate::crypto::aes::RecordContext;
 use crate::services::guild::owners::Names;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use guild_client::contract::{
-    ask::{Answer, Ask, AskBody, AskQuery, AskState},
+    ask::{Answer, Ask, AskBody, AskQuery, AskState, Choice, Verdict},
+    common::{Leader, Page, PageQuery},
     lifecycle::Status,
     operation::EventOrder,
-    org::{PeriodUse, PeriodUseQuery},
-    runtime::AgentQuery,
+    org::{Department, PeriodUse, PeriodUseQuery},
+    runtime::{Agent, AgentQuery, StartFor},
     view::Team,
     work::Hold,
 };
-use guild_client::contract::{
-    common::{Leader, Page},
-    org::Department,
-    runtime::{Agent, StartFor},
-};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 pub(in crate::services::guild) fn text(s: &str, max: usize) -> String {
     if team::workspace_credential(s).is_some() {
@@ -102,15 +99,35 @@ impl View<'_> {
             Self::Member(m, _) => m.agents(q).await.map_err(|_| unavailable()),
         }
     }
-    async fn verdicts(&self, query: &AskQuery) -> AppResult<Page<Ask>> {
-        match self {
-            Self::Agent(a) => a
-                .client
-                .list_asks(&a.workspace, query)
-                .await
-                .map_err(|e| a.error(e)),
-            Self::Member(m, _) => m.asks(query).await.map_err(|_| unavailable()),
+    async fn verdicts(&self, mut query: AskQuery, verify: Option<&Client>) -> AppResult<Page<Ask>> {
+        let a = match self {
+            Self::Member(m, _) => return m.asks(&query).await.map_err(|_| unavailable()),
+            Self::Agent(a) => a,
+        };
+        let client = verify.unwrap_or(&a.client);
+        let mut history = client
+            .list_asks(&a.workspace, &query)
+            .await
+            .map_err(|e| a.error(e))?;
+        if verify.is_some() {
+            let mut cursors = HashSet::new();
+            for _ in 1..HISTORY_PAGES {
+                let Some(cursor) = history.next_cursor.take() else {
+                    break;
+                };
+                if cursor.is_empty() || !cursors.insert(cursor.clone()) {
+                    return Err(unavailable());
+                }
+                query.cursor = Some(cursor);
+                let page = client
+                    .list_asks(&a.workspace, &query)
+                    .await
+                    .map_err(|e| a.error(e))?;
+                history.items.extend(page.items);
+                history.next_cursor = page.next_cursor;
+            }
         }
+        Ok(history)
     }
     async fn details(
         &self,
@@ -154,6 +171,7 @@ const FINISHED: &[Status] = &[
     Status::Rejected,
 ];
 const FINISHED_PAGES: usize = 5;
+const HISTORY_PAGES: usize = 5;
 #[derive(Default, Serialize, Deserialize)]
 struct Position {
     state: usize,
@@ -826,6 +844,7 @@ pub(super) async fn read(
         data
     } else {
         let detail = name == "guild_get_work";
+        let mut held = None;
         let items = if detail {
             let normalized =
                 operations::Search::normalized(args["item"].as_str().ok_or_else(invalid)?);
@@ -852,14 +871,18 @@ pub(super) async fn read(
             }
             let w = match view {
                 View::Agent(a) => {
-                    let w = a
-                        .client
-                        .get_work_item(&a.workspace, key)
-                        .await
-                        .map_err(|e| {
-                            a.directory.rejected(&e);
-                            unavailable()
-                        })?;
+                    if matches!(c.guild, Some(Authority::Worker(_))) {
+                        let parent = contacts::held(&state.db, thread, &a.share)
+                            .await?
+                            .ok_or_else(invalid)?;
+                        let client = a.client.during(&worker::held(&parent)?);
+                        held = Some((parent, client));
+                    }
+                    let client = held.as_ref().map_or(&a.client, |(_, client)| client);
+                    let w = client.get_work_item(&a.workspace, key).await.map_err(|e| {
+                        a.directory.rejected(&e);
+                        unavailable()
+                    })?;
                     if w.workspace_id != a.workspace
                         || (w.id.as_str() != key && w.key != key)
                         || !Box::pin(involved(state, c, a, &w)).await?
@@ -950,11 +973,19 @@ pub(super) async fn read(
         let mut page = Box::pin(describe(
             &view,
             &items,
+            held.as_ref(),
             detail,
             closed || search.is_some(),
             &state.config.frontend_url,
         ))
         .await?;
+        if held.is_some()
+            && let View::Agent(a) = &view
+        {
+            contacts::held(&state.db, thread, &a.share)
+                .await?
+                .ok_or_else(invalid)?;
+        }
         use crate::services::guild::capacity::{Surface, annotate};
         if search.is_some() {
             page["searched"] = json!(
@@ -1106,9 +1137,111 @@ fn question(to: Value, ask: &Ask, partial: &mut bool) -> Value {
     result
 }
 
+async fn review_approval(
+    client: &Client,
+    item: &WorkItem,
+    asks: &[Ask],
+) -> AppResult<Option<Value>> {
+    let Some(round) = item.revisions_requested.checked_add(1) else {
+        return Ok(None);
+    };
+    let mut approval = None;
+    let mut rounds = HashSet::new();
+    let mut reviewed = HashSet::new();
+    let mut ids = HashSet::new();
+    for ask in asks {
+        if ask.state != AskState::Answered
+            || ask.work_item_id.as_ref() != Some(&item.id)
+            || !ids.insert(&ask.id)
+        {
+            return Ok(None);
+        }
+        let AskBody::Review { run_id, round: n } = &ask.body else {
+            if matches!(
+                ask.answer,
+                Some(
+                    Answer::Decision {
+                        choice: Choice::Accept,
+                        ..
+                    } | Answer::Review { .. }
+                )
+            ) {
+                return Ok(None);
+            }
+            continue;
+        };
+        if *n == 0
+            || !rounds.insert(*n)
+            || !reviewed.insert(run_id)
+            || ask.answered_by.as_ref() != Some(&ask.to)
+        {
+            return Ok(None);
+        }
+        let Some(Answer::Review { verdict, .. }) = &ask.answer else {
+            return Ok(None);
+        };
+        match verdict {
+            Verdict::RequestChanges if *n < round => {}
+            Verdict::Approve if *n == round => approval = Some((run_id, &ask.id)),
+            _ => return Ok(None),
+        }
+    }
+    let (Some((run_id, ask_id)), Some(fence)) = (approval, item.fence) else {
+        return Ok(None);
+    };
+    let fields = create::text_fields(item);
+    if fields.is_empty() || rounds.len() != round as usize {
+        return Ok(None);
+    }
+    let mut query = PageQuery {
+        limit: Some(200),
+        cursor: None,
+    };
+    let mut matched = false;
+    let mut cursors = HashSet::new();
+    for _ in 0..HISTORY_PAGES {
+        let page = client
+            .list_runs(&item.workspace_id, &item.id, &query)
+            .await
+            .map_err(|_| unavailable())?;
+        if let Some(cursor) = &page.next_cursor
+            && (cursor.is_empty() || !cursors.insert(cursor.clone()))
+        {
+            return Err(unavailable());
+        }
+        for run in page.items {
+            if run.work_item_id != item.id || run.fence.0 > fence.0 {
+                return Ok(None);
+            }
+            if run.fence == fence || run.id == *run_id {
+                if matched
+                    || run.fence != fence
+                    || run.id != *run_id
+                    || run.state != RunState::Submitted
+                    || run.result != item.result
+                {
+                    return Ok(None);
+                }
+                matched = true;
+            }
+        }
+        query.cursor = page.next_cursor;
+        if query.cursor.is_none() {
+            return Ok(matched.then(|| {
+                json!({
+                    "status":"verified", "run_id":run_id, "round":round,
+                    "ask_id":ask_id, "text_fields":fields
+                })
+            }));
+        }
+    }
+    Err(unavailable())
+}
+
 async fn describe(
     view: &View<'_>,
     items: &[WorkItem],
+    held: Option<&(Run, Client)>,
     detail: bool,
     closed: bool,
     frontend: &str,
@@ -1162,8 +1295,14 @@ async fn describe(
         ))
         .await;
     }
-    // The open inbox omits earlier verdicts. Read one bounded page under
-    // the same authority and join only to items already visible here.
+    let verify = if let Some((parent, client)) = held
+        && items[0].status == Status::Completed
+    {
+        rows[0]["review_approval"] = json!({"status":"unverified"});
+        create::completed_child(parent, &items[0]).then_some(client)
+    } else {
+        None
+    };
     if items.iter().any(|w| {
         matches!(
             w.review,
@@ -1175,9 +1314,18 @@ async fn describe(
             order: Some(EventOrder::Newest),
             ..query.clone()
         };
-        match Box::pin(view.verdicts(&recent)).await {
+        match Box::pin(view.verdicts(recent, verify)).await {
             Ok(history) => {
                 incomplete |= history.next_cursor.is_some();
+                if let Some(client) = verify
+                    && history.next_cursor.is_none()
+                {
+                    match Box::pin(review_approval(client, &items[0], &history.items)).await {
+                        Ok(Some(approval)) => rows[0]["review_approval"] = approval,
+                        Ok(None) => {}
+                        Err(_) => incomplete = true,
+                    }
+                }
                 for (w, row) in items.iter().zip(&mut rows) {
                     if !row["review"].is_object() {
                         continue;
