@@ -1725,7 +1725,7 @@ mod tests {
             crate::services::service_endpoint_service::list_endpoints(&db, &twitter.id)
                 .await
                 .unwrap();
-        assert_eq!(twitter_endpoints.len(), 10);
+        assert_eq!(twitter_endpoints.len(), 11);
         for (name, method, path) in [
             (
                 "send_dm",
@@ -1733,6 +1733,7 @@ mod tests {
                 "/dm_conversations/with/{participant_id}/messages",
             ),
             ("get_tweet", "GET", "/tweets/{id}"),
+            ("get_user_mentions", "GET", "/users/{id}/mentions"),
             ("delete_tweet", "DELETE", "/tweets/{id}"),
             ("list_dm_events", "GET", "/dm_events"),
             (
@@ -1748,6 +1749,34 @@ mod tests {
             assert_eq!(endpoint.method, method);
             assert_eq!(endpoint.path, path);
             assert!(endpoint.is_active);
+        }
+        // A reader sees only what its tool declares: the interval it can ask for,
+        // and that a remaining page means an incomplete check.
+        for (name, declared) in [
+            (
+                "search_recent_tweets",
+                &["start_time", "end_time", "sort_order", "expansions"][..],
+            ),
+            (
+                "get_user_mentions",
+                &["since_id", "start_time", "pagination_token"][..],
+            ),
+        ] {
+            let endpoint = twitter_endpoints.iter().find(|e| e.name == name).unwrap();
+            let parameters = endpoint.parameters.as_ref().unwrap().as_array().unwrap();
+            for field in declared {
+                assert!(
+                    parameters.iter().any(|p| p["name"] == *field),
+                    "{name} {field}"
+                );
+            }
+            assert!(
+                endpoint
+                    .description
+                    .as_deref()
+                    .unwrap()
+                    .contains("next_token")
+            );
         }
 
         // Re-running must stay idempotent (same rows, no duplicates).
