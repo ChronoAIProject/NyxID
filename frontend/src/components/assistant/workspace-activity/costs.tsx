@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { ArrowDown, Bot, CalendarDays, Folder, Target } from "lucide-react";
 import { AssistantButton as Button } from "../ui/button";
+import { AgentSetup } from "../workspace-agent-setup";
 import { WorkspaceAgentChat } from "../workspace-chat";
 import { NativeSelect } from "@/components/ui/native-select";
 import { useWorkspaceSnapshot, type Board } from "@/hooks/use-assistant-workspaces";
@@ -68,6 +69,7 @@ function Amount({ row, unit, agent }: { row: Usage; unit?: string | null; agent?
 function Breakdown({ ctx, data, group, label }: {
   ctx: Context; data: ReturnType<typeof useReport>; group: Group; label: string;
 }) {
+  const directory = group === "agent" ? new Map(ctx.agents.rows.map(a => [a.id, a])) : undefined;
   const Glyph = group === "root" ? Target : group === "department" ? Folder : Bot;
   return <>
     {data.rows.map(row => <div key={row.id} className="grid min-w-0 gap-1 py-3 md:grid-cols-[2fr_1fr_1fr_1fr] md:items-center md:gap-4 md:py-2.5">
@@ -76,7 +78,10 @@ function Breakdown({ ctx, data, group, label }: {
         <span className="sr-only">{label}</span>
         {group === "root" ? <Link className="hover:underline focus-visible:outline-2 focus-visible:outline-violet-deep"
           to="/assistant/workspaces" search={{ workspace: ctx.board.workspace, item: row.id }}>
-          {row.key && row.key + " · "}{row.name || t("Goal")}</Link> : <span>{row.name || label}</span>}
+          {row.key && row.key + " · "}{row.name || t("Goal")}</Link> : <span className="min-w-0 [overflow-wrap:anywhere]">
+            {row.name || label}
+            {directory && <AgentSetup setup={directory.get(row.id)?.runs_with} />}
+          </span>}
         {group === "agent" && <WorkspaceAgentChat id={row.id} name={row.name || label} />}
       </div>
       <div className="flex justify-between gap-2 md:block md:text-right">

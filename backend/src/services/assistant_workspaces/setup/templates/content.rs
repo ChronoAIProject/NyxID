@@ -119,6 +119,7 @@ impl Content {
                 .is_some_and(|n| schema::starts(n).is_none())
             || self.plan.agents.iter().any(|a| {
                 a.title.trim().is_empty()
+                    || a.job.chars().count() > 240
                     || !valid(&a.title, 100)
                     || a.name
                         .as_ref()

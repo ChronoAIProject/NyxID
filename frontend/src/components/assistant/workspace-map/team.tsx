@@ -1,9 +1,10 @@
 import { useId, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, Circle, CircleDot, Clock3, Folder, Link2, Monitor, PauseCircle, Unplug, UserRound } from "lucide-react";
+import { AgentSetup } from "../workspace-agent-setup";
 import { AgentAvatar } from "../nyxbot-agent-avatar";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { AssistantButton as Button } from "../ui/button";
-import type { Item, LocalWait } from "@/schemas/assistant_workspaces";
+import type { Agent, Item, LocalWait } from "@/schemas/assistant_workspaces";
 import { Capacity, ServiceWait } from "../workspace-capacity";
 import { MapViewport, card, focus } from "./canvas";
 import { departmentTree, type Branch } from "@/lib/assistant/department-tree";
@@ -15,6 +16,7 @@ export type TeamAgent = {
   name: string;
   role: string;
   computer?: string;
+  runsWith?: Agent["runs_with"];
   product?: string;
   kind?: "specialist" | "nyxbot";
   activity?: Activity;
@@ -111,6 +113,7 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, showContr
         </Tooltip>}
         {agent.computer && !sharedComputer && <Computer name={agent.computer} />}
         {agent.product && <span className="block type-secondary text-text-tertiary">{agent.product}</span>}
+        <AgentSetup setup={agent.runsWith} />
         {personRequests(requests)}
         {job && (task?.(id, job) ?? job)}
         {activity && activity.tone !== "idle" && <Status activity={activity} />}

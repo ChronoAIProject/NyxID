@@ -32,6 +32,12 @@ fn label(name: &str) -> Option<String> {
     .then(|| name.to_owned())
 }
 
+pub(crate) fn profile_label(id: &str) -> Option<String> {
+    let mut alias = id.strip_prefix("nyxagent/")?.replace(['-', '_'], " ");
+    alias.get_mut(..1)?.make_ascii_uppercase();
+    label(&alias)
+}
+
 // Never fall back to a routing identifier, including a private connection ID.
 // Failure to resolve an optional name must not interfere with execution.
 pub(super) async fn model(
@@ -55,9 +61,7 @@ pub(super) async fn model(
         return Some("Default model".into());
     }
     if engine::valid_legacy_model(id) {
-        let mut alias = id.strip_prefix("nyxagent/")?.replace(['-', '_'], " ");
-        alias.get_mut(..1)?.make_ascii_uppercase();
-        return label(&alias);
+        return profile_label(id);
     }
     if !assistant_platform_model::valid_id(id) {
         return None;

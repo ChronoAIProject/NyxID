@@ -50,7 +50,7 @@ pub(super) use remote::{ends as denied, failure_text, held, start_allowed};
 use std::{sync::Arc, time::Duration};
 use store::{change, defer, end, jobs};
 pub(crate) use store::{ensure_indexes, slots_raised, wake_after_settlement};
-pub(super) use store::{live, schedule, share};
+pub(super) use store::{leads, live, schedule, share};
 use tokio::sync::broadcast;
 pub(crate) use turn::{
     admit, authorize, bind_model, bind_organization_route, check_turn, response_started, settled,

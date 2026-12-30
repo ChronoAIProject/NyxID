@@ -122,7 +122,10 @@ pub(super) async fn read(
             args,
         ))
         .await
-        .map_err(|_| failed())?
+        .map_err(|error| match error {
+            AppError::ValidationError(ref reason) if reason == facts::DEPARTMENT_CHANGED => error,
+            _ => failed(),
+        })?
     };
     Box::pin(reader.finish()).await.map_err(|_| failed())?;
     Ok(data)

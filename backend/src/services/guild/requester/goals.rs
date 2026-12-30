@@ -155,6 +155,8 @@ pub(crate) fn schema(name: &str) -> Value {
         _ => {
             if name == "guild_list_agents" {
                 properties["include_unavailable"] = json!({"type":"boolean","description":"Also explain why other agents cannot take this work."});
+                properties["view"] = json!({"type":"string","enum":["departments"],
+                    "description":"In private owner chat, departments shows who leads what, the members and each department's rules. Read it before you create a goal or answer how a department works. Omit for agents."});
             }
             if name == "guild_list_open_work" {
                 properties["finished"] =
@@ -195,7 +197,7 @@ pub(crate) fn description(name: &str) -> &'static str {
             "Start one workspace goal per call. Use separate goals for independent tasks (up to 10 per message). Keep parts of one task in one goal. In chat omit agent_id. It goes to the appointed coordinator or NyxBot. During assigned work give a child to an eligible agent_id. If review is required, set reviewer on the same work item. Requested changes go back to the writer. Do not create separate review and repair work. List each goal by title with its own key and Map link or pending receipt. Never poll or repeat a pending create."
         }
         "guild_list_agents" => {
-            "List agents, capabilities, expected_values support and load. In a private owner read, eligible is for the person. During assigned work it is for this agent. Read all departments first. Join continued guidance by ID. Use belongs_to to distinguish agents with the same name. Only say a computer is offline when the waiting note says so. Last seen is for display only. Use include_unavailable to explain exclusions. Follow next_cursor for more."
+            "List agents, capabilities, expected_values support and load. In private owner chat, eligible is for the person. Use view=departments for leads, members and rules before creating a goal or explaining a department. During assigned work, eligible is for this agent and departments are included. Read them first. Join continued rows by ID. Use belongs_to to distinguish agents with the same name. Only say a computer is offline when the waiting note says so. Last seen is for display only. Use include_unavailable to explain exclusions. Follow next_cursor with the same options."
         }
         "guild_list_open_work" => {
             "Open work. Check finished too for reports. q searches all states by title words or exact key only. Say what you searched. For private costs use month (UTC YYYY-MM) and by (workspace total, root or agent). Follow next_cursor with unchanged filters. Lead with waiting_for_you. In private use nyxid__workspace_answer with {} for all pending asks and choices. Draft a requested answer there for confirmation in chat. Report actions, reviews, limits (scope, used, maximum, room_again, settings link) and partial or failed reads. Never infer inactivity from those or chat."
@@ -658,13 +660,20 @@ async fn workspaces(
     let total = rows.len();
     let mut next = rows.get(25).map(|row| row["workspace"].clone());
     rows.truncate(25);
-    while rows.len() > 1 && json!(rows).to_string().len() > MAX_BYTES - 1024 {
+    // Private pages also need room for the department hint and goal tools.
+    let row_budget = MAX_BYTES - if owner.is_some() { 1536 } else { 1024 };
+    while rows.len() > 1 && json!(rows).to_string().len() > row_budget {
         next = rows.pop().map(|row| row["workspace"].clone());
         partial = true;
     }
     let mut result = workspace_choices(rows, partial || total > 25 || args.get("cursor").is_some());
     if let Some(cursor) = next.filter(|_| owner.is_some()) {
         result["next_cursor"] = cursor;
+    }
+    if owner.is_some() && total > 0 {
+        result["departments"] = json!(
+            "For a department's lead, members or rules, and before creating a goal, call nyxid__guild_list_agents with workspace and view=departments."
+        );
     }
     if !issues.is_empty() {
         result["instructions"] = json!(
@@ -686,7 +695,7 @@ async fn workspaces(
         // One contract for the whole page. The selection is still checked
         // at dispatch and the person cannot assign a child from chat.
         result["goal_tools"] = json!({
-            "nyxid__guild_list_agents": {"required":schema("guild_list_agents")["required"]},
+            "nyxid__guild_list_agents": {"required":schema("guild_list_agents")["required"],"view":"departments"},
             "nyxid__guild_create_work": {
                 "required":schema(CREATE)["required"],
                 "goal":schema(CREATE)["properties"]["goal"]["description"],

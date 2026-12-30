@@ -1073,7 +1073,7 @@ async fn held_publish() {
     assert!(stub.puts.lock().unwrap().is_empty());
     assert_eq!(state.db.collection::<bson::Document>("security_effect_intents").count_documents(doc!{
             "event.event_type":"assistant.guild.consent","event.event_data.requires_assignment_access":true,
-            "event.event_data.active_per_agent":1,"event.event_data.open_goals_per_agent":20,
+            "event.event_data.active_per_agent":3,"event.event_data.active_per_owner":3,"event.event_data.open_goals_per_agent":20,
             "event.event_data.held_parent_only":true,"event.event_data.ask_every_time_wins":true,
             "event.event_data.policy_version":3,"event.event_data.access":"owner","event.event_data.confirmation":"agent_mode",
             "event.event_data.card_required":"authorization_pause","event.event_data.child_without_card":true,"event.event_data.creation_class":"change"

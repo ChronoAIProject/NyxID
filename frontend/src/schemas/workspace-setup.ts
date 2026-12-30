@@ -71,14 +71,18 @@ export const inventory = resources.extend({
 const resolved = availability.extend({
   open: z.boolean().optional(), ref, kind, organization, name: id, job: id, id: id.nullable(), existing: access, added: access,
   cma_preset: z.enum(["guarded","autonomous"]).nullable().optional(),
+  appointment: z.object({ replaces: id.nullable(), replaces_unnamed: z.literal(true).optional() }).optional(),
   department: named.optional(), assigners: z.array(ref), payer: id, access: assignment.optional(),
   sharing: z.object({ description: z.string(), show_model: z.boolean(), show_skills: z.boolean(), tools: tools.optional() }).optional(),
 });
 const progress = z.object({
+  removal_review: id.optional(), coordinator_unavailable: z.boolean().optional(), coordinator_missing: z.boolean().optional(),
   suggested_prefix: z.string().regex(/^[A-Z][A-Z0-9]{1,9}$/).optional(),
   status: z.enum(["running","paused","complete","stopped"]), start_goal: z.boolean(),
   workspace_id: z.string().regex(/^wsp_[0-7][0-9a-hjkmnp-tv-z]{25}$/).nullable(),
   steps: z.array(z.object({
+    live_coordinator: z.boolean().optional(), share_pending: z.boolean().optional(),
+    active_share: z.object({ access: assignment, tools }).optional(),
     computer_agent: z.string().regex(/^agt_[0-7][0-9a-hjkmnp-tv-z]{25}$/).optional(),
     kind: z.enum(["workspace","connection","agent","consent","share","runtime","connect_runtime","register","bind","cma_permission","cma_registration","department_membership","hire_ready","department","coordinator","limits","goal"]),
     index: z.number().int().min(0).max(31).nullable(), status: z.enum(["done","running","pending","blocked"]),
@@ -129,21 +133,29 @@ export const proposal = reference.extend({
       card.agents.some(a => !!a.open !== vacancies.has(a.ref) || (a.open && (a.ready || a.id || a.kind !== "connected" || a.access)))) return false;
   if (card.plan.workspace_id) {
     return card.plan.workspace_id === card.audience.id && !card.plan.name && !card.plan.key_prefix &&
-      !card.plan.coordinator && !card.plan.goal && !card.plan.organization_id && !card.plan.departments.length &&
+      (!card.plan.coordinator || (!card.prepared_by && refs.has(card.plan.coordinator))) &&
+      !card.plan.goal && !card.plan.organization_id && !card.plan.departments.length &&
       (!card.can_return || !!card.prepared_by && !!card.progress) &&
       (!card.progress?.workspace_id || card.progress.workspace_id === card.plan.workspace_id) &&
       card.plan.agents.every((a, i) => {
         const row = card.agents[i];
-        return row && a.kind === "new_specialist" && row.kind === a.kind && a.ref === row.ref &&
-          !a.id && row.id === null && a.job === row.job && a.name === row.name && row.payer === card.payer &&
-          !!a.department_id && a.department_id === row.department?.id && !row.organization &&
-          (a.access === "workspace" || a.access === "department") && row.access === a.access;
+        if (!row || row.kind !== a.kind || a.ref !== row.ref || row.job !== a.job || row.organization ||
+            row.payer !== card.payer || !a.access || row.access !== a.access) return false;
+        const fresh = a.kind === "new_specialist" && !a.id && row.id === null && a.name === row.name;
+        if (a.ref === card.plan.coordinator) {
+          return !!row.appointment && !row.department && !a.department_id &&
+            row.sharing?.tools === "read_and_create" && row.sharing.description === a.job &&
+            !row.sharing.show_model && !row.sharing.show_skills &&
+            ((fresh && a.access !== "department") || (a.kind === "specialist" && !a.name && !!a.id && a.id === row.id));
+        }
+        return fresh && !row.appointment && !!a.department_id && a.department_id === row.department?.id &&
+          (a.access === "workspace" || a.access === "department");
       });
   }
   if (card.confirm_team && (!card.prepared_by ||
     !card.agents.every(a => a.id && (a.kind === "nyxbot" || a.kind === "connected")))) return false;
   return !card.can_return && !!card.plan.name && !!card.plan.key_prefix && refs.has(card.plan.coordinator) &&
-    card.plan.agents.every(a => !a.department_id) &&
+    card.plan.agents.every(a => !a.department_id) && card.agents.every(a => !a.appointment) &&
     card.plan.departments.every(d => refs.has(d.lead) && d.agents.every(r => refs.has(r))) &&
     card.plan.agents.every(a => card.agents.some(row => row.ref === a.ref && row.kind === a.kind &&
       row.id === (a.id ?? null) && row.job === a.job &&

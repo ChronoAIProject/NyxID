@@ -63,6 +63,14 @@ async fn keyed(w: &Work<'_>, ticket: &Ticket, s: &Step, mut request: Call) -> Re
     let bearer = w.person.bearer(w.state).await?;
     ticket.check_dispatch(w.state).await?;
     let answer = request.send_with(bearer).await;
+    // Only a dispatched appointment can have a lost reply. A readiness
+    // failure during preflight must leave the shares alone.
+    if s.kind == "coordinator"
+        && answer.as_ref().map_or_else(Error::uncertain, |_| true)
+        && let Some(ws) = result(w.run, "workspace", None)
+    {
+        crate::services::guild::coordinator_changed(w.state, ws).await;
+    }
     let answer = if s.send_external_id {
         contract::checked(w.state, answer).await
     } else {
@@ -86,10 +94,19 @@ async fn keyed(w: &Work<'_>, ticket: &Ticket, s: &Step, mut request: Call) -> Re
                     )
             ) =>
         {
-            ticket.refused(w.state, s, attempt).await?;
+            ticket.refused(w.state, s, Some(attempt)).await?;
             if s.kind == "workspace" && matches!(e, Error::Reason(_, "already_exists")) {
                 return Err(Error::Reason(StatusCode::CONFLICT, "prefix_taken"));
             }
+            Err(e)
+        }
+        // Some refusals (such as a throttle) keep the key for a retry.
+        Err(e)
+            if s.kind == "coordinator"
+                && !e.uncertain()
+                && !matches!(e, Error::Reason(_, "idempotency_in_flight")) =>
+        {
+            ticket.refused(w.state, s, None).await?;
             Err(e)
         }
         other => parse(&other?),
@@ -726,6 +743,9 @@ pub(in crate::services::assistant_workspaces) async fn execute(
         return Box::pin(create(w, ticket, s)).await;
     }
     let ws: WorkspaceId = id(&json!(result(w.run, "workspace", None)))?;
+    if s.kind == "hire_ready" {
+        return hire::verify(w, &ws, s).await;
+    }
     let (place, member) = if w.plan.workspace_id.is_some() {
         hire::workspace(w, &ws).await?
     } else {
@@ -733,14 +753,13 @@ pub(in crate::services::assistant_workspaces) async fn execute(
     };
     if matches!(
         s.kind.as_str(),
-        "department" | "coordinator" | "goal" | "department_membership" | "hire_ready"
+        "department" | "goal" | "department_membership"
     ) {
         let required = super::super::setup::apply::dependencies(w.plan, s);
-        Box::pin(workers(w, &ws, &member, &required, s.kind == "hire_ready")).await?;
+        Box::pin(workers(w, &ws, &member, &required, false)).await?;
     }
     match s.kind.as_str() {
         "department_membership" => hire::join(w, ticket, &ws, s).await,
-        "hire_ready" => hire::verify(w, &ws).await,
         "connection" | "connect_runtime" => {
             let private = if s.kind == "connect_runtime" {
                 Some(checked_runtime(w).await?)
@@ -771,11 +790,25 @@ pub(in crate::services::assistant_workspaces) async fn execute(
         "department" => Box::pin(department(w, ticket, &ws, s)).await,
         "coordinator" => {
             let target = agent(w, &w.plan.coordinator)?;
-            if place["coordinator"] == target.as_str() {
+            // A live match still needs the reviewed registration, but only
+            // a new appointment needs permission to start work.
+            let appointed = place["coordinator"] == target.as_str();
+            let required = super::super::setup::apply::dependencies(w.plan, s);
+            Box::pin(workers(
+                w,
+                &ws,
+                &member,
+                &required,
+                !appointed && w.plan.appoints(),
+            ))
+            .await?;
+            if appointed {
                 crate::services::guild::coordinator_changed(w.state, ws.as_str()).await;
                 return Ok(target.to_string());
             }
-            require(place["coordinator"].is_null())?;
+            // Existing-workspace hires have pinned this exact incumbent and
+            // revision in hire::workspace. New workspaces still require a vacancy.
+            require(w.plan.appoints() || place["coordinator"].is_null())?;
             may_write(s)?;
             let revision: Revision = id(&place["revision"])?;
             ticket.revision(w.state, s, revision.0 as i64).await?;
@@ -786,11 +819,7 @@ pub(in crate::services::assistant_workspaces) async fn execute(
                 coordinator_reads_all: true,
                 ..Default::default()
             });
-            let updated = keyed(w, ticket, s, req).await;
-            if updated.as_ref().map_or_else(Error::uncertain, |_| true) {
-                crate::services::guild::coordinator_changed(w.state, ws.as_str()).await;
-            }
-            let updated = updated?;
+            let updated = keyed(w, ticket, s, req).await?;
             require(updated["id"] == ws.as_str() && updated["coordinator"] == target.as_str())?;
             Ok(target.to_string())
         }
