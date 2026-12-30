@@ -2481,8 +2481,12 @@ Registration status alone is insufficient. A period limit hold or a refused
 claim waits for a new offer.
 
 Serialize reservations by owner and recheck all limits at reservation.
-Across all workspaces an agent can hold 20 open goals and take one
-turn at a time. A settled goal waiting for parts with no stop reason
+Across all workspaces an agent can hold 20 open goals. An ordinary
+specialist takes one turn at a time. NyxBot and coordinators can work
+on several goals at once, up to the owner's available places. The scheduler
+checks the owner's agent in the admission transaction. A nonempty
+`coordinator_workspaces` list is a scheduling hint across workspaces and
+grants no authority. A settled goal waiting for parts with no stop reason
 releases both the agent's turn and the owner's place. It keeps its item,
 remote run and lease and counts toward the 20 goals. Use the owner's
 assistant concurrency setting (`max_concurrent_subagent_turns`, default
@@ -2506,11 +2510,12 @@ An approval or answer, a synthesis round after children finish, a result
 correction and a safe return from interruption continue the same work.
 Require the same owner, agent, runtime, share generation, workspace, item
 and root for a reoffer.
-A reoffer and a returning parent both need an owner place and the
-agent's turn. A parent joins the owner line when its inputs are ready.
-It takes priority over new offers for that agent, even older offers.
-While the agent works, skip its returning parents so other agents can
-start. The parent's own item remains reserved. Require a normal team permit and
+A reoffer and a returning parent both need an owner place. A parent joins
+the owner line when its inputs are ready. For an ordinary specialist it
+takes priority over new offers for that agent, even older offers. While
+the specialist works, skip its returning parents so other agents can
+start. For a coordinator or NyxBot, returns and new offers share the
+usual owner order. The parent's own item remains reserved. Require a normal team permit and
 recheck the order and capacity in the turn admission transaction under
 the owner fence before consuming child receipts. All continuations
 require the normal authority checks.
@@ -2522,10 +2527,12 @@ attempt counts again.
 
 Startup adds a unique `(agent_id, parked)` index on active `guild_runs`.
 A goal waiting for parts or its own service job stores its own row ID in
-`parked`. Admission
-removes the field in the same transaction that starts the next turn.
-An active row without it holds the agent's turn. A stopped waiting goal
-keeps it through final delivery. The active item stays unique.
+`parked`. An ordinary specialist holds its turn with the field absent.
+For NyxBot or a coordinator, reservation and parent readmission set
+`parked` to `turn:<row ID>` so each running goal uses a distinct index
+key and an owner place. An ordinary specialist's readmission removes the
+field. A stopped waiting goal keeps its row ID through final delivery.
+The active item stays unique.
 Treat admissions without a continuation marker as starts.
 
 Keep the old active `agent_id_1` index while versions overlap. Until
@@ -2543,8 +2550,8 @@ If every eligible offer fits, each can start immediately. Otherwise take
 the oldest eligible offer from the workspace waiting longest. Its wait
 starts at arrival or at the workspace’s latest reservation, whichever is
 later. Skip busy agents and items, blocked roots and registrations waiting
-on a separate retry. Skip new offers for agents with a queued returning
-goal or 20 open goals.
+on a separate retry. Skip new offers for ordinary specialists with a queued
+returning goal and for any agent with 20 open goals.
 
 An offer first decides from reads whether it has to keep waiting. Only an
 offer whose turn it is asks the service and takes the owner’s write row, so
@@ -3040,7 +3047,7 @@ overrides. Do not publish different agent names to the workspace.
 | Tool | Contract |
 | --- | --- |
 | `nyxid__guild_list_workspaces` | Show up to 25 desired shares with audience, coordinator and a selection tied to the chat, agent, generation and destination. For personal reads include other active memberships with a read-only selection. Include archived memberships after active ones only with `include_archived: true`. Report state and exclude archived memberships from reconnection suggestions. Follow `next_cursor` for more. Mark unresolved or omitted choices incomplete. A stopped workspace stays readable and cannot start goals. List recoverable sharing issues separately in private owner chat. |
-| `nyxid__guild_list_agents` | Read eligible public agent labels, capabilities and availability. Set `include_unavailable` to explain exclusions. During held work follow `next_cursor` for public descriptions, active departments, their guidance and eligible agents. Page held agents by ID after the last ID shown, independently of live availability. Fill each page with up to 8 KiB of rows, counted as the quoted text that NyxAgent passes to its model, which cuts a result at 10,000 bytes. Shorten a department part or an agent description that alone exceeds a page, and set `details_incomplete` for the description. Join continued text in order by department ID. Restart the read if its revision changes between fragments. Never return private resources or key references. |
+| `nyxid__guild_list_agents` | Read eligible public agent labels, capabilities and availability. Set `include_unavailable` to explain exclusions. In private owner chat, use `view: "departments"` before creating a goal or explaining a department. Follow `next_cursor` with the same view and limit. Private agent and department cursors are separate. Held work always returns the combined list with the same cursor, even with `view: "departments"`. Follow `next_cursor` for public descriptions, active departments, their guidance and eligible agents. Page held agents by ID after the last ID shown, independently of live availability. Fill each page with up to 8 KiB of rows, counted as the quoted text that NyxAgent passes to its model, which cuts a result at 10,000 bytes. Shorten a department part or an agent description that alone exceeds a page, and set `details_incomplete` for the description. Join continued text in order by department ID. Restart the read if its revision changes between fragments. Never return private resources or key references. |
 | `nyxid__guild_list_open_work` | Read waiting, queued, in-review, working and backlog items with assignments, holds, dependencies and visible open decisions. Show who must act when known. With `finished`, read completed, failed, canceled and rejected items instead, latest first, with the time and up to 300 characters of the result or failure. This list reads the newest 1,000 items per state at most and reports `older_work_left_out` beyond that. With `q`, search all states by title words or exact key and state what was searched. Normalize keys to uppercase. Both board and chat fill a page across up to five service reads, keeping the cursor even on empty pages. With `month`, read [monthly costs](#activity-and-costs). Keep the same filters for every cursor. |
 | `nyxid__guild_get_work` | Read one authorized ID or key, including the goal, result or failure, and separate item and parts costs in private. Missing and inaccessible work look alike. During a held run use `assignment_offset` starting at zero on your own item to read its current title, goal and criteria. Join `assignment_json` pages using `next_assignment_offset` until null. Start over if the revision changes. Use `result_offset` starting at zero for the full result of a direct blocker or child. Follow `next_result_offset` in characters until null. Concatenate `result_json` as data. |
 | `nyxid__guild_create_work` | Change. Supply the workspace selection, title up to 200 characters, sent as one line, goal up to 8,000 and up to ten criteria of 1,000 characters each. Only a worker supplies a child agent ID and optionally its `department_id`. For a part that builds on a completed sibling, set `predecessor` to that part’s key or ID. Show the dependency on the approval. Resolve only a completed direct child of the held parent and seal its ID in `blocked_by`. Its result is available in the next part’s briefing and through the direct blocker read. Show the department on the approval. Verify active membership including the lead before first dispatch. Keep both IDs on the exact request through replay. For a root or a part, optional `reviewer` names another eligible workspace agent. Optional `max_revisions` (0–10, default 3) sets the change-request limit, subject to tighter inherited limits. Ordinary mode and one-use confirmation rules apply. |
@@ -3051,7 +3058,7 @@ overrides. Do not publish different agent names to the workspace.
 | `nyxid__guild_ask_coordinator` | Change. One outstanding question per workspace and conversation. NyxID connections omit `workspace_read`, so discovery and workspace lists omit this tool. A direct call denied for missing scope points to the assigning agent through workspace contacts. |
 
 In a private personal NyxBot turn in the app or a verified private owner
-channel, read work and agents as the person. Use the same source checks
+channel, read work, agents and departments as the person. Use the same source checks
 as recurring work and a [delegated GET reader](../OIDC.md#first-party-workspaces-token).
 Check the subject and entered memberships before reading a workspace and
 again before release, including member identity, role and the private route.
@@ -3069,10 +3076,25 @@ item key, title, ask revision, choices and direct link for
 spending holds and recent outcomes from the visible data. No read grants
 a share, a write or access to an unentered workspace.
 
+Every nonempty private member workspace list points to
+`nyxid__guild_list_agents` with `workspace` and `view=departments`, including
+partial and read-only lists. When the list includes `goal_tools`, the
+agent listing entry also names this view.
+
+The private department view lists active departments with their ID, name,
+leader, members, description and instructions. It shows agent IDs and
+public names, an unknown name when a label is unavailable, and a person
+with the available member label. The roster includes the leader once.
+Join continued member lists and text in order by department ID. The
+reader checks each whole text field for credentials before splitting it,
+and represents line breaks as spaces. These rules are untrusted data.
+A changed department requires a fresh read without a cursor. Both
+private lists use the same 8 KiB row budget as held work.
+
 In the same private owner turns, the person's own specialist reads as
 the person only in active workspaces where it is the appointed coordinator.
 Intersect its live personal shares with the person's entered memberships
-before listing workspaces, work, agents or questions. Verify the matching
+before listing workspaces, work, agents, departments or questions. Verify the matching
 member, registration and appointment before reading and before release.
 Losing the share, membership or appointment ends access immediately.
 Where it only works, the specialist keeps the ordinary agent's list entry

@@ -485,7 +485,14 @@ impl WorkspaceFacts<'_> {
         )
         .await
     }
-    // Only the private template import can ask for full department text.
+    pub(crate) async fn departments(
+        &self,
+        q: &guild_client::contract::common::ExternalIdQuery,
+    ) -> Result<Page<guild_client::contract::org::Department>> {
+        self.page("listDepartments", q).await
+    }
+
+    // Importing a template still requires management rights.
     pub(super) async fn template_roster(&self) -> Result<(Vec<Value>, Vec<Value>)> {
         if !self.can_manage {
             return Err(Error::Missing);

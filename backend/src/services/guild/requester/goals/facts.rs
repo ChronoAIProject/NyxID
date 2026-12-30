@@ -16,7 +16,8 @@ use guild_client::contract::{
     work::Hold,
 };
 use guild_client::contract::{
-    common::Page,
+    common::{Leader, Page},
+    org::Department,
     runtime::{Agent, StartFor},
 };
 use serde::{Deserialize, Serialize};
@@ -166,8 +167,7 @@ struct Position {
     departments: Departments,
 }
 
-// Only held work reads department guidance. Page it alongside the eligible
-// roster so a long instruction cannot crowd out an agent's description.
+// Both private department reads and held-work routing resume within a department.
 #[derive(Default, Serialize, Deserialize)]
 struct Departments {
     done: bool,
@@ -187,10 +187,68 @@ fn weight(row: &Value) -> usize {
     json!(row.to_string()).to_string().len()
 }
 
-async fn routing(
-    a: &Access,
+const ROW_BUDGET: usize = 8 * 1024;
+pub(super) const DEPARTMENT_CHANGED: &str =
+    "A department changed. Read the list again without a cursor.";
+
+// Membership comes from the department. A missing agent label must not
+// hide the lead, the roster or the department's rules.
+async fn department_agents(m: &delegated::WorkspaceFacts<'_>) -> Vec<Agent> {
+    let mut agents = Vec::new();
+    let mut query = AgentQuery {
+        limit: Some(200),
+        ..Default::default()
+    };
+    for _ in 0..5 {
+        let Ok(page) = m.agents(&query).await else {
+            break;
+        };
+        if page.items.len() > 200 {
+            break;
+        }
+        agents.extend(page.items);
+        query.cursor = page.next_cursor;
+        if query.cursor.is_none() {
+            break;
+        }
+    }
+    agents
+}
+
+fn roster(d: &Department, agents: &[Agent], names: &Names) -> (Value, Vec<Value>) {
+    let label = |party: &Party| match party {
+        Party::Agent(id) => {
+            let name = agents
+                .iter()
+                .find(|a| &a.id == id)
+                .map(|a| text(&a.name, 80))
+                .unwrap_or_else(|| "unknown".into());
+            json!({"id":id,"name":name})
+        }
+        Party::Member(id) => json!({"name":"a person","label":names.member(id.as_str())}),
+    };
+    let lead = match &d.leader {
+        Some(Leader::Agent(id)) => Some(Party::Agent(id.clone())),
+        Some(Leader::Member(id)) => Some(Party::Member(id.clone())),
+        _ => None,
+    };
+    let leader = lead
+        .as_ref()
+        .map(label)
+        .unwrap_or_else(|| json!({"name":"unknown"}));
+    let members = lead
+        .iter()
+        .chain(d.members.iter().filter(|p| Some(*p) != lead.as_ref()))
+        .map(label)
+        .collect();
+    (leader, members)
+}
+
+async fn department_rows(
+    view: &View<'_>,
     agents: &[Agent],
     pos: &mut Position,
+    limit: u32,
     budget: &mut usize,
 ) -> AppResult<Vec<Value>> {
     use guild_client::contract::{common::ExternalIdQuery, org::Lifecycle};
@@ -200,22 +258,24 @@ async fn routing(
         return Ok(rows);
     }
     let query = ExternalIdQuery {
-        limit: Some(10),
+        limit: Some(limit.min(10)),
         cursor: pos.cursor.clone(),
         ..Default::default()
     };
-    let page = a
-        .client
-        .list_departments(&a.workspace, &query)
-        .await
-        .map_err(|e| a.error(e))?;
+    let page = match view {
+        View::Agent(a) => a
+            .client
+            .list_departments(&a.workspace, &query)
+            .await
+            .map_err(|e| a.error(e))?,
+        View::Member(m, _) => m.departments(&query).await.map_err(|_| unavailable())?,
+    };
     let mut offset = 0;
     if let Some((id, revision, start)) = at.fragment.take() {
-        let d = page.items.get(at.skip).ok_or_else(unavailable)?;
-        if d.id.as_str() != id || d.revision.0 != revision || d.state != Lifecycle::Active {
-            return Err(AppError::ValidationError(
-                "A department changed. Read the list again without a cursor.".into(),
-            ));
+        if page.items.get(at.skip).is_none_or(|d| {
+            d.id.as_str() != id || d.revision.0 != revision || d.state != Lifecycle::Active
+        }) {
+            return Err(AppError::ValidationError(DEPARTMENT_CHANGED.into()));
         }
         offset = start;
     }
@@ -224,13 +284,28 @@ async fn routing(
             at.skip += 1;
             continue;
         }
-        let members: Vec<_> = agents
-            .iter()
-            .filter(|v| {
-                v.id != a.creator && a.allowed(v).is_ok() && access::department_member(d, &v.id)
-            })
-            .map(|v| &v.id)
-            .collect();
+        let (field, labels, members) = match view {
+            View::Agent(a) => {
+                let eligible: Vec<_> = agents
+                    .iter()
+                    .filter(|v| {
+                        v.id != a.creator
+                            && a.allowed(v).is_ok()
+                            && access::department_member(d, &v.id)
+                    })
+                    .map(|v| &v.id)
+                    .collect();
+                ("eligible_agents", json!(eligible), Vec::new())
+            }
+            View::Member(_, names) => {
+                let (leader, members) = roster(d, agents, names);
+                ("leader", leader, members)
+            }
+        };
+        // The sealed position counts members first, then text characters.
+        // A held-work row has no member prefix, so its cursor is unchanged.
+        let mut member = offset.min(members.len());
+        offset -= member;
         // Redact each field in full before splitting it across pages.
         const CHUNK: usize = 1400;
         let description = routing_text(&d.description, 2000);
@@ -239,18 +314,24 @@ async fn routing(
         let total = boundary + instructions.chars().count();
         let mut chunk = CHUNK;
         loop {
-            let continued = total > offset + chunk;
-            let description_chars = boundary.saturating_sub(offset).min(chunk);
-            let row = json!({"id":d.id,"name":text(&d.name,100),"eligible_agents":members,
-                "description":description.chars().skip(offset).take(chunk).collect::<String>(),
+            let end = (member + 12).min(members.len());
+            let take = if end < members.len() { 0 } else { chunk };
+            let continued = end < members.len() || total > offset + take;
+            let description_chars = boundary.saturating_sub(offset).min(take);
+            let mut row = json!({"id":d.id,"name":text(&d.name,100),
+                "description":description.chars().skip(offset).take(take).collect::<String>(),
                 "instructions":instructions.chars().skip(offset.saturating_sub(boundary))
-                    .take(chunk - description_chars).collect::<String>(),
+                    .take(take - description_chars).collect::<String>(),
                 "offset":offset,"continued":continued});
+            row[field] = labels.clone();
+            if matches!(view, View::Member(..)) {
+                row["members"] = json!(&members[member..end]);
+            }
             let size = weight(&row);
             if size > *budget {
                 if !rows.is_empty() {
-                    if offset > 0 {
-                        at.fragment = Some((d.id.to_string(), d.revision.0, offset));
+                    if member + offset > 0 {
+                        at.fragment = Some((d.id.to_string(), d.revision.0, member + offset));
                     }
                     return Ok(rows);
                 }
@@ -265,7 +346,8 @@ async fn routing(
             if !continued {
                 break;
             }
-            offset += chunk;
+            member = end;
+            offset += take;
         }
         offset = 0;
         at.skip += 1;
@@ -517,7 +599,13 @@ pub(super) async fn read(
         return Err(invalid());
     }
     let mut fields = vec![profile, name, binding];
-    if name == "guild_list_agents" && matches!(c.guild, Some(Authority::Worker(_))) {
+    // Held work always uses the combined roster and its original cursor.
+    let held = matches!(c.guild, Some(Authority::Worker(_)));
+    let departments_only = name == "guild_list_agents" && !held && args["view"] == "departments";
+    if departments_only {
+        fields.push("departments");
+    }
+    if name == "guild_list_agents" && held {
         fields.push("routing");
         if args["include_unavailable"] == true {
             fields.push("include_unavailable");
@@ -570,8 +658,25 @@ pub(super) async fn read(
         pos.cursor = cursor;
         more = pos.cursor.is_some();
         data
+    } else if departments_only {
+        let View::Member(m, _) = &view else {
+            return Err(invalid());
+        };
+        let agents = department_agents(m).await;
+        let mut budget = ROW_BUDGET;
+        let rows = Box::pin(department_rows(
+            &view,
+            &agents,
+            &mut pos,
+            limit,
+            &mut budget,
+        ))
+        .await?;
+        more = !pos.departments.done;
+        json!({"departments":rows})
     } else if name == "guild_list_agents" {
         use crate::services::guild::assignment;
+        let page_start = pos.cursor.clone();
         let mut agents = match view {
             View::Agent(a) => {
                 let work = Box::pin(a.start_for(&state.db, &a.share, c.guild.as_ref())).await?;
@@ -595,21 +700,23 @@ pub(super) async fn read(
             }
         };
         // The rest of what NyxAgent passes on is for the cursor and the frame.
-        let mut budget = 8 * 1024;
+        let mut budget = ROW_BUDGET;
         let departments = match view {
-            View::Agent(a) if matches!(c.guild, Some(Authority::Worker(_))) => {
+            View::Agent(_) if held => {
                 // A change in availability must not move a worker across the cursor.
                 agents.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
-                let rows = Box::pin(routing(a, &agents, &mut pos, &mut budget)).await?;
+                let rows =
+                    Box::pin(department_rows(&view, &agents, &mut pos, 10, &mut budget)).await?;
                 if let Some(after) = pos.after_agent.as_deref() {
                     agents.retain(|v| v.id.as_str() > after);
                 }
                 Some(rows)
             }
-            _ => {
+            View::Agent(_) => {
                 agents.sort_by_key(|v| (!assignment::connected(v), assignment::wait(v).is_some()));
                 None
             }
+            View::Member(..) => None,
         };
         let description_limit = if departments.is_some() { 2000 } else { 200 };
         let mut candidates = agents
@@ -698,6 +805,23 @@ pub(super) async fn read(
                 &mut data,
             ))
             .await?;
+            // Count the final rows, including capacity notes. Resume on the
+            // same service page in its original order before sorting for display.
+            let rows = data["agents"].as_array_mut().ok_or_else(invalid)?;
+            let mut used = 0;
+            let count = rows.iter().position(|row| {
+                used += weight(row);
+                used > ROW_BUDGET
+            });
+            if let Some(count) = count.map(|n| n.max(1)).filter(|&n| n < rows.len()) {
+                rows.truncate(count);
+                pos.cursor = page_start;
+                pos.state += count;
+                more = true;
+            } else {
+                pos.state = 0;
+            }
+            rows.sort_by_key(|v| (v["connected"] != true, !v["waiting"].is_null()));
         }
         data
     } else {

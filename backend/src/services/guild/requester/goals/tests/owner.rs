@@ -22,6 +22,8 @@ pub(super) struct Directory {
     failed: bool,
     closed_root: bool,
     missing_team: bool,
+    departments: Vec<Value>,
+    large_roster: bool,
     paged: bool,
     asks_failed: bool,
     calls: usize,
@@ -192,6 +194,18 @@ impl Directory {
                 {"reason":"spend_per_period","period_seconds":86400,"limit":98765,"used_up":false}
             ]})),
             "/members" => ok(json!({"items":[{"id":id("mem"),"display_name":"Me","active":true}]})),
+            "/departments" => ok(json!({"items":self.departments})),
+            "/agents" if self.large_roster => {
+                let items: Vec<_> = (1..=20)
+                    .map(|i| {
+                        let mut row = agent.clone();
+                        row["id"] = json!(format!("agt_{i:026}"));
+                        row["description"] = json!("📝".repeat(200));
+                        row
+                    })
+                    .collect();
+                ok(json!({"items":items}))
+            }
             "/agents" => ok(json!({"items":[agent]})),
             "/team" if self.missing_team => ResponseTemplate::new(503),
             "/team" => ok(
@@ -289,6 +303,136 @@ pub(super) async fn service(c: &mut Case) -> (MockServer, Arc<Mutex<Directory>>)
 
 const OPEN: &str = "guild_list_open_work";
 const GET: &str = "guild_get_work";
+
+const AGENTS: &str = "guild_list_agents";
+
+fn review_department() -> Value {
+    let leader = json!({"type":"agent","id":other()});
+    json!({"id":id("dep"),"revision":1,"name":"Review","description":"Review releases",
+        "instructions":"Read the diff.","leader":leader,"members":[leader,party()],
+        "state":"active","routing":"leader","limits":{},"max_concurrent_runs":1,
+        "created_at":Utc::now(),"updated_at":Utc::now()})
+}
+
+async fn check_department(c: &Case, args: &Value) {
+    let data = c.ok(AGENTS, args).await;
+    let row = &data["departments"][0];
+    assert_eq!(row["id"], id("dep"));
+    assert_eq!(row["name"], "Review");
+    assert_eq!(row["leader"], json!({"id":other(),"name":"Kai"}));
+    assert_eq!(
+        row["members"],
+        json!([row["leader"],{"id":id("agt"),"name":"unknown"}])
+    );
+    assert_eq!(row["description"], "Review releases");
+    assert_eq!(row["instructions"], "Read the diff.");
+    assert!(data.get("agents").is_none() && !data.to_string().contains("private"));
+}
+
+#[tokio::test]
+async fn private_owner_reads_active_departments_with_people_and_withheld_rules() {
+    scenario_with("Who leads Review?", async |c| {
+        let (_server, remote) = service(c).await;
+        let mut human = review_department();
+        human["id"] = json!(format!("dep_{:026}", 2));
+        human["leader"] = json!({"type":"member","id":id("mem")});
+        human["members"] = json!([]);
+        human["instructions"] = json!(format!("{}api_key=example{}", "a ".repeat(698), 1234));
+        let mut archived = review_department();
+        archived["state"] = json!("archived");
+        remote.lock().unwrap().departments = vec![archived, review_department(), human];
+        let args = json!({"workspace":c.goal().await["workspace"],"view":"departments"});
+        check_department(c, &args).await;
+        let page = c.ok(AGENTS, &args).await;
+        assert_eq!(page["departments"].as_array().unwrap().len(), 2);
+        let row = &page["departments"][1];
+        assert_eq!(row["leader"], json!({"name":"a person","label":"Me"}));
+        assert_eq!(row["members"], json!([row["leader"]]));
+        assert_eq!(row["instructions"], "[withheld]");
+        assert!(!page.to_string().contains("mem_"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn private_department_and_agent_pages_fit_and_reject_each_others_cursors() {
+    scenario_with("Read the rules", async |c| {
+        let (_server, remote) = service(c).await;
+        let rules = "Review \"all\".\n📝".repeat(800);
+        let mut dept = review_department();
+        dept["instructions"] = json!(rules);
+        dept["members"] = json!(
+            (1..=150)
+                .map(|i| json!({"type":"agent","id":format!("agt_{i:026}")}))
+                .collect::<Vec<_>>()
+        );
+        {
+            let mut d = remote.lock().unwrap();
+            d.departments = vec![dept];
+            d.large_roster = true;
+        }
+        let ws = c.goal().await["workspace"].clone();
+        let mut agents = json!({"workspace":ws,"limit":25});
+        let mut departments = json!({"workspace":ws,"view":"departments"});
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let page = c.ok(AGENTS, &agents).await;
+            assert!(json!(page.to_string()).to_string().len() < 10_000);
+            assert!(page.get("departments").is_none());
+            for row in page["agents"].as_array().unwrap() {
+                assert!(seen.insert(row["id"].clone()));
+            }
+            if page["next_cursor"].is_null() {
+                break;
+            }
+            agents["cursor"] = page["next_cursor"].clone();
+        }
+        assert_eq!(seen.len(), 20);
+        assert!(agents["cursor"].is_string());
+        let mut wrong = agents.clone();
+        wrong["view"] = json!("departments");
+        assert!(c.call(AGENTS, &wrong).await.1);
+        let mut text = String::new();
+        let mut members = Vec::new();
+        for n in 0..30 {
+            let page = c.ok(AGENTS, &departments).await;
+            assert!(json!(page.to_string()).to_string().len() < 10_000);
+            for row in page["departments"].as_array().unwrap() {
+                text.push_str(row["instructions"].as_str().unwrap());
+                members.extend(
+                    row["members"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v["id"].clone()),
+                );
+            }
+            if page["next_cursor"].is_null() {
+                break;
+            }
+            departments["cursor"] = page["next_cursor"].clone();
+            if n == 0 {
+                agents["cursor"] = departments["cursor"].clone();
+                assert!(c.call(AGENTS, &agents).await.1);
+                remote.lock().unwrap().departments[0]["revision"] = json!(2);
+                let (error, refused) = c.call(AGENTS, &departments).await;
+                assert!(refused && error.to_string().contains("without a cursor"));
+                remote.lock().unwrap().departments[0]["revision"] = json!(1);
+            }
+        }
+        assert!(departments["cursor"].is_string());
+        assert_eq!(text, rules.replace('\n', " "));
+        assert_eq!(members.len(), 150);
+        assert_eq!(
+            members
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            150
+        );
+    })
+    .await;
+}
 
 #[tokio::test]
 async fn open_work_follows_an_empty_page_and_marks_a_missing_department_partial() {

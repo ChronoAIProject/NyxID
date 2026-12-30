@@ -231,6 +231,94 @@ async fn workspace_raising_the_setting_wakes_work_in_backoff() {
     db.drop().await.unwrap();
 }
 
+async fn same_agent(kind: &str, coordinates: Vec<&str>, places: i32) -> Database {
+    let db = offered(&["a"; 4]).await;
+    limit(&db, "owner", places).await;
+    db.collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
+        .insert_one(
+            doc! {"_id":"lead","user_id":"owner","kind":kind,"coordinator_workspaces":coordinates},
+        )
+        .await
+        .unwrap();
+    jobs(&db)
+        .update_many(
+            doc! {},
+            doc! {"$set":{"agent_id":"lead","remote_id":"remote"}},
+        )
+        .await
+        .unwrap();
+    db
+}
+
+#[tokio::test]
+async fn workspace_parallel_goals_share_owner_places_only_for_coordinators_and_nyxbot() {
+    registration::TEST_READY
+        .scope((), async {
+            for (kind, coordinates, places, expected) in [
+                ("specialist", vec!["a"], 3, 3),
+                ("specialist", vec![], 3, 1),
+                ("specialist", vec!["a"], 1, 1),
+                ("nyxbot", vec![], 3, 3),
+            ] {
+                let leads = kind == "nyxbot" || !coordinates.is_empty();
+                let db = same_agent(kind, coordinates, places).await;
+                let mut running = vec![];
+                for n in 0..4 {
+                    let offer = next_offer(&db).await;
+                    assert_eq!(offer.id, n.to_string());
+                    if n < expected {
+                        assert!(!store::keeps_waiting(&db, &offer).await.unwrap());
+                        let row = store::reserve(&db, &offer).await.unwrap().unwrap();
+                        assert_eq!(row.parked, leads.then(|| format!("turn:{}", row.id)));
+                        running.push(row);
+                    } else {
+                        assert!(store::reserve(&db, &offer).await.unwrap().is_none());
+                    }
+                }
+                assert!(store::acquire(&db, "runtime").await.unwrap().is_none());
+                store::end(&db, &running[0], "submitted").await.unwrap();
+                let retry = next_offer(&db).await;
+                assert_eq!(retry.id, expected.to_string());
+                assert!(store::reserve(&db, &retry).await.unwrap().is_some());
+                db.drop().await.unwrap();
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn workspace_coordinator_needs_open_goals_and_cannot_claim_the_same_item_twice() {
+    let db = same_agent("specialist", vec!["a"], 3).await;
+    let first = store::reserve(&db, &next_offer(&db).await)
+        .await
+        .unwrap()
+        .unwrap();
+    let next = next_offer(&db).await;
+    assert!(store::reserve(&db, &next).await.unwrap().is_none());
+    registration::TEST_READY
+        .scope((), async {
+            jobs(&db)
+                .update_one(
+                    doc! {"_id":"2"},
+                    doc! {"$set":{"item":&first.item,"offer":2_i64}},
+                )
+                .await
+                .unwrap();
+            let duplicate = next_offer(&db).await;
+            assert_eq!(duplicate.item, first.item);
+            assert!(store::reserve(&db, &duplicate).await.unwrap().is_none());
+            assert_eq!(
+                jobs(&db)
+                    .count_documents(doc! {"active":true,"item":&first.item})
+                    .await
+                    .unwrap(),
+                1
+            );
+        })
+        .await;
+    db.drop().await.unwrap();
+}
+
 #[tokio::test]
 async fn workspace_twenty_open_goals_block_the_next_offer_until_one_ends() {
     registration::TEST_READY
@@ -293,7 +381,7 @@ async fn workspace_agent_index_allows_only_one_unparked_turn() {
 async fn workspace_open_goals_repair_both_generations_before_retiring_the_index() {
     use mongodb::{IndexModel, options::IndexOptions};
 
-    let db = offered(&["a", "a", "a", "b"]).await;
+    let db = offered(&["a", "a", "a", "b", "b"]).await;
     let runs = jobs(&db);
     runs.create_index(
         IndexModel::builder()
@@ -312,6 +400,12 @@ async fn workspace_open_goals_repair_both_generations_before_retiring_the_index(
     runs.update_one(
         doc! {"_id":"1"},
         doc! {"$set":{"active":true,"phase":"running","parked":"1"},"$unset":{"due_at":1}},
+    )
+    .await
+    .unwrap();
+    runs.update_one(
+        doc! {"_id":"4"},
+        doc! {"$set":{"user_id":"other","active":true,"phase":"running","parked":"turn:4"},"$unset":{"due_at":1}},
     )
     .await
     .unwrap();
@@ -351,6 +445,12 @@ async fn workspace_open_goals_repair_both_generations_before_retiring_the_index(
             );
             assert!(
                 runs.find_one(doc! {"_id":"1","parked":{"$exists":false}})
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                runs.find_one(doc! {"_id":"4","parked":"turn:4"})
                     .await
                     .unwrap()
                     .is_some()

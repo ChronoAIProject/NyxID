@@ -82,7 +82,7 @@ async fn product_roster() {
     roster_response(&stub, "departments", json!({"items":[charts,atlas]}));
     roster_response(&stub, "agents", json!({"items":[first,second]}));
     const LIST: &str = "nyxid__guild_list_agents";
-    let args = json!({"workspace":workspace,"limit":1});
+    let args = json!({"workspace":workspace,"limit":1,"view":"departments"});
     let (page, error) = Box::pin(execute_tool(&state, &chat, LIST, &args)).await;
     assert!(!error && page["next_cursor"].is_string());
     assert_eq!(page["agents"][0]["id"], a);
