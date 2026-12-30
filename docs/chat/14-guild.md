@@ -2859,8 +2859,9 @@ A `verified` result identifies the review by `ask_id`, `run_id` and
 explicitly approve the submitted run at the child's latest fence. Its
 full result must equal the child's result, including the exact text.
 `text_fields` lists the declared text fields with nonblank strings in
-`result.output.values`. Missing or conflicting evidence, no qualifying
-text field and administrative acceptance all leave the status unverified.
+`result.output.values`. It is empty when no field qualifies, and the
+approval of the result still counts. Missing or conflicting evidence and
+administrative acceptance leave the status unverified.
 The last verdict alone cannot establish approval. Ordinary dependencies
 still require only a completed sibling with a result.
 
