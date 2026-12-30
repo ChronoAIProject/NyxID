@@ -1069,6 +1069,8 @@ pub(crate) struct Create {
 pub(crate) struct JobRequest {
     pub version: i64,
     pub digest: String,
+    #[serde(default)]
+    pub draft_only: bool,
     pub key_prefix: Option<String>,
     pub removal_review: Option<String>,
 }

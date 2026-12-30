@@ -12,10 +12,11 @@ import { remainingLabel, URGENT_THRESHOLD_MS } from "./blocks/approval-card";
 import { AssistantButton as Button } from "./ui/button";
 import { ASSISTANT_PAGE_WIDTH } from "./ui/surfaces";
 import { RequestEntry } from "./workspace-request-entry";
+import { DecisionButton, PopupDone } from "./workspace-decision-button";
 
 export default function WorkspaceRequestPage() {
   const { id } = useParams({ from: "/assistantLayout/assistant/workspace-requests/$id" });
-  return <Review key={id} id={id} />;
+  return <RequestReview key={id} id={id} />;
 }
 
 function reviewWarning(entry: WorkspaceRequest["requests"][number], number: number) {
@@ -47,7 +48,7 @@ function failure({ reason_code, requests }: WorkspaceRequest) {
   }
 }
 
-function Deadline({ expires }: { expires: string }) {
+export function Deadline({ expires }: { expires: string }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 30_000);
@@ -59,9 +60,10 @@ function Deadline({ expires }: { expires: string }) {
   </time>;
 }
 
-function Review({ id }: { id: string }) {
+export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
   useUiTranslation();
-  const { review, decision, decide } = useWorkspaceRequest(id);
+  const { review, decision, decide, returnToApp } = useWorkspaceRequest(id, popup);
+  const compact = popup !== undefined;
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     if (decision.isSuccess || decision.isError) heading.current?.focus();
@@ -81,6 +83,10 @@ function Review({ id }: { id: string }) {
   }
 
   const { requester, digest, return_to, requests } = data;
+  if (popup && decision.isSuccess && (decision.variables.decision === "decline"
+    ? decision.data.status === "declined" : ["sending", "sent"].includes(decision.data.status))) {
+    return <PopupDone />;
+  }
   const status = expired && data.status === "waiting" ? "expired" : data.status;
   const waiting = status === "waiting";
   const warnings = waiting ? requests.map((entry, i) => reviewWarning(entry, i + 1)) : [];
@@ -93,17 +99,21 @@ function Review({ id }: { id: string }) {
   };
 
   return <div className={`w-full [overflow-wrap:anywhere] sm:pt-2.5 ${ASSISTANT_PAGE_WIDTH}`}>
-    <header className="mb-8">
-      <div className="mb-3 flex items-center gap-2.5 type-assistant-eyebrow text-faint after:h-px after:w-7 after:bg-line-strong">
+    <header className={compact ? "mb-4" : "mb-8"}>
+      {!compact && <div className="mb-3 flex items-center gap-2.5 type-assistant-eyebrow text-faint after:h-px after:w-7 after:bg-line-strong">
         {t("Workspace · Approvals")}
-      </div>
-      <h1 ref={heading} tabIndex={-1} className="type-assistant-headline outline-none">{t("Workspace setup requests")}</h1>
-      <p className="mt-3 type-assistant-intro text-muted-foreground">
+      </div>}
+      <h1 ref={heading} tabIndex={-1} className={compact ? "type-assistant-request-title-compact" : "type-assistant-headline outline-none"}>{t("Workspace setup requests")}</h1>
+      <p className={compact ? "mt-1 type-body-strong" : "mt-3 type-assistant-intro text-muted-foreground"}>
         {requester.kind === "nyxid" ? t("NyxID is asking for these changes.")
           : requester.kind === "app" ? t("The app {{name}} is asking for these changes.", { name: requester.name })
           : t("The agent key {{name}} is asking for these changes.", { name: requester.name })}
       </p>
-      <div role="status" className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1 type-body">
+      {compact && waiting && <div className="mt-2 space-y-1 type-secondary text-muted-foreground">
+        <p>{t("Setup starts no work. Personal agents use their owner’s credits. The workspace owner pays for workspace agents.")}</p>
+        <p>{t("The requester can read the outcome and each response, including any new signing secret.")}</p>
+      </div>}
+      <div role="status" className={`${compact ? "mt-3" : "mt-4"} flex flex-wrap items-center gap-x-4 gap-y-1 type-body`}>
         <span className={status === "sent" ? "text-done" : status === "failed" ? "text-stop" : undefined}>{labels[status]}</span>
         {waiting && <Deadline expires={data.expires_at} />}
         {status === "failed" && <span>{failure(data)}</span>}
@@ -116,22 +126,24 @@ function Review({ id }: { id: string }) {
     </header>
     <ol className="space-y-3">
       {requests.map((entry, i) => <li key={i}>
-        <RequestEntry number={i + 1} entry={entry} warning={warnings[i]} />
+        <RequestEntry compact={compact} number={i + 1} entry={entry} warning={warnings[i]} />
       </li>)}
     </ol>
-    {waiting ? <div className="mt-5 space-y-3">
+    {waiting ? <div key={digest} data-review-actions className={compact ? "mt-4 space-y-3" : "mt-5 space-y-3"}>
       <p className="type-body text-muted-foreground">
         {blocked || !digest ? t("You can’t approve this list yet. Reload to check for changes.")
           : t("Your decision applies to every request above. NyxID sends them in order if you approve.")}
       </p>
       <div className="flex flex-wrap items-center gap-2">
-        {digest && !blocked ? <Button disabled={decision.isPending} isLoading={decision.isPending && decision.variables.decision === "approve"}
-          onClick={() => decide({ decision: "approve", digest })}>{t("Approve")}</Button>
+        {digest && !blocked ? <DecisionButton review={compact} disabled={decision.isPending} isLoading={decision.isPending && decision.variables.decision === "approve"}
+          onClick={() => decide({ decision: "approve", digest })}>{t("Approve")}</DecisionButton>
           : <Button variant="quiet" disabled={decision.isPending} onClick={() => void review.refetch()}>{t("Reload")}</Button>}
-        <Button variant="deny" disabled={decision.isPending} isLoading={decision.isPending && decision.variables.decision === "decline"}
-          onClick={() => decide({ decision: "decline" })}>{t("Decline")}</Button>
+        <DecisionButton review={compact} variant="deny" disabled={decision.isPending} isLoading={decision.isPending && decision.variables.decision === "decline"}
+          onClick={() => decide({ decision: "decline" })}>{t("Decline")}</DecisionButton>
       </div>
-    </div> : status !== "expired" && return_to && isWorkspaceReturnTo(return_to) &&
-      <Button className="mt-5" onClick={() => window.location.assign(return_to)}>{t("Return to the connected app")}</Button>}
+    </div> : status !== "expired" && return_to && isWorkspaceReturnTo(return_to) && !returnToApp.error
+      ? <Button className="mt-5" disabled={returnToApp.isPending} onClick={() => returnToApp.mutate()}>{t("Return to the connected app")}</Button>
+      : compact && <Button className="mt-5" variant="quiet" onClick={() => window.history.back()}>{t("Back")}</Button>}
+    {returnToApp.error && <p role="alert" className="text-ask">{t("The return address is unavailable.")}</p>}
   </div>;
 }

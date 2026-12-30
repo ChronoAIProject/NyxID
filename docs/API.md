@@ -10709,7 +10709,8 @@ not have seen the key. `daily_starts` is optional and accepts
 1–100000 or `"unlimited"`. The default is 200. The server returns 201 with
 `id`, `url`, `status` (initially `waiting`) and `expires_at`, the original
 seven-day decision deadline. The URL opens a new private NyxBot chat on
-the configured frontend at `/assistant?c=<conversation_id>`.
+the configured frontend at `/assistant?c=<conversation_id>`. The optional
+`window_url` opens [just the decision](#connected-app-review-window).
 
 To add one or more new specialists to an existing workspace, send only
 the destination and the following fields. Replace the sample IDs with
@@ -10791,6 +10792,27 @@ handling, `reason` for display and `can_retry` for whether the person can
 continue. The stable codes are `selection_unavailable` (review),
 `setup_paused` (job), `decision_stopped` and `review_expired`.
 
+### Connected app review window
+
+The 201 receipts for plans and setup requests can include `window_url`.
+If absent, use `url` as before. Check the exact configured HTTPS origin
+(including the port), reject credentials, query and fragment, and match the
+path to the receipt ID and kind. Plans use `/assistant/review/plans/{id}`
+and requests use `/assistant/review/requests/{id}`.
+
+On the person's click, [open the review](examples/workspace-review.js).
+Append `?popup=1` and open a small centered `_blank` window. On a phone
+or when blocked, navigate to the same address
+without the query. Sign-in and MFA return to this decision. The owner can
+return to the app with the registered `return_to` where supported, or use
+browser Back. The server checks the exact address again on return.
+
+The popup tries to close after the server saves approval or decline.
+Closing it early decides nothing. It sends no messages. The browser can
+report a closed window while the review is still open. Read the authenticated
+result endpoint on focus and with increasing delays. Use one reader per ID
+because a setup request result can include a one-time secret.
+
 ## Workspace setup requests
 
 ### Submission and results
@@ -10838,9 +10860,10 @@ runtime leaves the request waiting until the person can review it.
 IDs, `principal`, `spend_reporter` and the delivery URL are one line with
 a visible character.
 
-The 201 receipt contains `id`, `url`, `status` and `expires_at`. Open `url`
-for the owner. A request waits up to 24 hours. During delivery, `expires_at`
-is the deadline for the first unresolved entry. Each entry must start less
+The 201 receipt contains `id`, `url`, `status`, `expires_at` and optional
+[`window_url`](#connected-app-review-window). A request waits up to 24 hours.
+During delivery, `expires_at` is the deadline for the first unresolved entry.
+Each entry must start less
 than seven days after approval. An entry in progress has seven days from
 its first token, with no retries in the final hour. A retry does not extend
 either deadline. If delivery times out, retention starts at the missed deadline.
@@ -10964,7 +10987,7 @@ view of the same connections.
 | POST `/{id}/approve` | Supply version, digest and confirm_coordinator set to true. Records approval only, permanently inert. |
 | POST `/{id}/create` | Supply version, digest, confirm_coordinator true and required boolean start_goal. Requires create_ready and all agent confirmations. When the card offers `confirm_team`, sending `confirm_team: true` confirms the displayed team in this same request. An empty goal requires `start_goal: false`. |
 | POST `/{id}/resume` | Supply version and digest. The same owner retries eligible paused steps with the original choice. Only a paused workspace step with `prefix_taken` requires and accepts a different `key_prefix`. It returns the next approved version with only this change. |
-| POST `/{id}/stop` | Supply version and digest. The same person can decline an undecided hire or permanently stop a running or paused setup. Returns the stopped card. |
+| POST `/{id}/stop` | Supply version and digest. The same person can decline an undecided hire or permanently stop a running or paused setup. Send `draft_only: true` to decline an undecided app plan, including a new workspace. This rejects a concurrent approval and never stops a job. Returns the stopped card. |
 | POST `/{id}/remove` | Send `version`, `digest` and the paused card's `progress.removal_review` as `removal_review` for every hire. Retires the reviewed specialists created by this job except the live coordinator, withdraws their shares and stops setup. A stale review returns the current card without removal for a new decision. Accepts no agent IDs. |
 | GET `/{id}/return` | After a decision, when the card offers `can_return`, fetch the checked `return_to` for this connected app. The request supplies no address. |
 | GET `/pending` | Up to 50 pending creations for this owner. Returns references with progress only. |

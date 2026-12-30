@@ -10,7 +10,8 @@ import { inventory, proposal, proposalList, type Plan, type Proposal, type Refer
 import type { User } from "@/types/api";
 import { nyxBotQueryKeys } from "./use-nyxbot-agents";
 
-export type Scope = { owner: string; conversation: string; revision: number };
+type Session = { owner: string; revision: number };
+export type Scope = Session & { conversation: string; review?: boolean };
 export type Change = { plan: Plan; daily_starts?: number } | { agent_ref: string; publication_version?: string; access?: import("@/schemas/workspace-setup").Assignment } | { confirm_coordinator: true; start_goal?: boolean; confirm_team?: true } | { resume: true; key_prefix?: string } | { stop: true } | { removal_review: string };
 
 export class PlanIssue extends Error {
@@ -30,7 +31,7 @@ export function planIssue(body: unknown) {
   if (/^[a-z_]{1,36}$/.test(reason)) return new PlanIssue(path, reason);
 }
 
-function enabled(user: User) {
+export function setupEnabled(user: User) {
   return userHasFeature(user, FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP) &&
     userHasFeature(user, FEATURE_FLAG.ASSISTANT_WORKSPACES) && userHasFeature(user, FEATURE_FLAG.NYXAGENT_ENGINE);
 }
@@ -47,7 +48,7 @@ export function workspaceSetupEnabled(user: User, thread: NyxAgentConversation) 
     // appointment and private source before returning an answer draft.
     return answersEnabled(user);
   }
-  return enabled(user) && thread.role === "orchestrator" && thread.agent.kind === "nyxbot";
+  return setupEnabled(user) && thread.role === "orchestrator" && thread.agent.kind === "nyxbot";
 }
 
 const base = "/assistant/nyxagent/workspaces/proposals";
@@ -57,13 +58,13 @@ export const pendingKey = (s: Scope) => [...nyxBotQueryKeys.root(s.owner), "work
 export const cardKey = (s: Scope, id: string, version?: number) =>
   [...nyxBotQueryKeys.root(s.owner), "workspace-card", s.conversation, s.revision, id, version ?? "current"];
 
-export function guard(scope: Scope, listing = false) {
+export function guard(scope: Session, listing = false) {
   const user = useAuthStore.getState().user;
-  if (!user || user.id !== scope.owner || (!enabled(user) && !(listing && answersEnabled(user))) || getAssistantIdentityRevision() !== scope.revision)
+  if (!user || user.id !== scope.owner || (!setupEnabled(user) && !(listing && answersEnabled(user))) || getAssistantIdentityRevision() !== scope.revision)
     throw new Error("403");
 }
 
-async function request(scope: Scope, path: string, signal?: AbortSignal, body?: unknown) {
+async function request(scope: Session, path: string, signal?: AbortSignal, body?: unknown) {
   const listing = !body && path.startsWith("?conversation_id=");
   try {
     return await assistantJson<unknown>(base + path, {
@@ -149,6 +150,23 @@ export function useProposal(scope: Scope, reference: Reference, version?: number
   });
 }
 
+const reviewKey = (session: Session, id: string) =>
+  [...nyxBotQueryKeys.root(session.owner), "workspace-review", session.revision, id];
+
+export function usePlanReview(session: Session, id: string) {
+  return useQuery({
+    ...options, queryKey: reviewKey(session, id),
+    queryFn: async ({ signal }) => {
+      const result = proposal.safeParse(await request(session, "/" + id, signal));
+      guard(session);
+      if (!result.success) throw new Error("unavailable");
+      const card = result.data;
+      if (card.proposal_id !== id || !card.prepared_by || card.version !== card.current_version) throw new Error("404");
+      return { card, saved: false };
+    },
+  });
+}
+
 export function useProposalChange(scope: Scope, card: Proposal) {
   const client = useQueryClient();
   return useMutation({
@@ -161,13 +179,13 @@ export function useProposalChange(scope: Scope, card: Proposal) {
       const status = card.progress?.status;
       const hire = !!card.plan.workspace_id;
       const allowed = remove ? hire && status === "paused" && !!change.removal_review && change.removal_review === card.progress?.removal_review
-        : stop ? status === "paused" || status === "running" || (hire && card.status === "draft")
+        : stop ? status === "paused" || status === "running" || ((hire || scope.review) && card.status === "draft")
         : resume ? status === "paused" : card.status === "draft";
       if (version !== card.current_version || !allowed) throw new Error("412");
       if (Date.parse(card.expires_at) <= Date.now()) throw new Error("410");
       const action = remove ? "remove" : stop ? "stop" : resume ? "resume" : "start_goal" in change ? "create" : "plan" in change ? "edit" : "agent_ref" in change ? "confirm" : "approve";
       const fields = resume ? { key_prefix: change.key_prefix }
-        : stop ? {} : change;
+        : stop ? scope.review ? { draft_only: true } : {} : change;
       const raw = await request(scope, "/" + proposal_id + "/" + action, undefined, { version, digest, ...fields });
       const next = parseCard(raw, card);
       const revised = action === "edit" || (resume && change.key_prefix !== undefined);
@@ -187,7 +205,16 @@ export function useProposalChange(scope: Scope, card: Proposal) {
         client.setQueryData(detail, card);
       }
     },
-    onSuccess: async next => {
+    onSuccess: async (next, change) => {
+      if (scope.review) {
+        guard(scope);
+        const saved = next.status === "approved" && !!next.progress && (
+          ("start_goal" in change && next.progress.status !== "stopped") ||
+          ("stop" in change && next.progress.status === "stopped")
+        );
+        client.setQueryData(reviewKey(scope, next.proposal_id), { card: next, saved });
+        return;
+      }
       const index = listKey(scope);
       const detail = [...cardKey(scope, next.proposal_id), next.version, next.status];
       const pending = pendingKey(scope);
@@ -217,7 +244,7 @@ export function usePendingSetups(scope: Scope) {
   const user = useAuthStore(s => s.user);
   return useQuery<Reference[]>({
     ...options, queryKey: pendingKey(scope),
-    enabled: !!user && enabled(user) && user.id === scope.owner,
+    enabled: !!user && setupEnabled(user) && user.id === scope.owner,
     refetchInterval: q => q.state.data?.some(p => p.progress?.status === "running") ? 3000 : false,
     queryFn: async ({ signal }) => proposalList.parse(await request(scope, "/pending", signal)).proposals,
   });

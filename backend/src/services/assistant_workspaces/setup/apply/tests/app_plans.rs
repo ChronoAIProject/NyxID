@@ -126,6 +126,11 @@ async fn workspace_plan_oauth_proxy_can_prepare_and_track_but_cannot_decide() {
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(response["status"], "waiting");
     let id = response["id"].as_str().unwrap();
+    let origin = f.state.config.frontend_url.trim_end_matches('/');
+    assert_eq!(
+        response["window_url"],
+        format!("{origin}/assistant/review/plans/{id}")
+    );
     let (status, info) = request("GET", &format!("{path}/{id}"), "", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(info["agents"], json!([{"ref":"boss","agent_id":null}]));
@@ -165,6 +170,29 @@ async fn workspace_plan_oauth_proxy_can_prepare_and_track_but_cannot_decide() {
     let own = send(&f, &first, "create", &body()).await.unwrap();
     assert_ne!(own["id"], response["id"]);
     assert_eq!(plans::get(&f.state, &first, id).await, Err(Error::Missing));
+}
+
+fn decline_draft(card: &Value) -> Request {
+    Request::Stop(
+        serde_json::from_value(json!({
+            "version":card["version"],"digest":card["digest"],"draft_only":true
+        }))
+        .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn app_plan_window_declines_a_new_workspace_without_creating_it() {
+    let (f, person) = fixture().await;
+    let auth = app(&f).await;
+    let receipt = send(&f, &auth, "new", &body()).await.unwrap();
+    let id = receipt["id"].as_str().unwrap();
+    let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    let declined = signed(&f, person, id, decline_draft(&card)).await.unwrap();
+    assert_eq!(declined["progress"]["status"], "stopped");
+    let outcome = plans::get(&f.state, &auth, id).await.unwrap();
+    assert_eq!(outcome["status"], "stopped");
+    assert!(outcome["workspace_id"].is_null());
 }
 
 #[tokio::test]
@@ -255,6 +283,10 @@ async fn workspace_plan_one_press_registers_new_keys_shares_bot_and_sets_departm
     assert!(records.lock().unwrap().writes.is_empty());
     signed(&f, person, id, click(&card, false)).await.unwrap();
     signed(&f, person, id, click(&card, false)).await.unwrap();
+    assert_eq!(
+        signed(&f, person, id, decline_draft(&card)).await,
+        Err(Error::Changed)
+    );
     let done = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let state = plans::get(&f.state, &auth, id).await.unwrap();
