@@ -513,11 +513,13 @@ pub(crate) async fn introspect(
     if c.client_id != config.client_id {
         return Ok(None);
     }
-    // A delegated read has no human session. Never accept either profile
+    // A delegated read has no human session. Never accept a delegated profile
     // with a missing or contradictory marker.
     if matches!(
         c.purpose.as_str(),
-        operations::delegated::RECURRING | operations::delegated::FACTS
+        operations::delegated::RECURRING
+            | operations::delegated::FACTS
+            | operations::delegated::ASK_NOTICE
     ) {
         if c.sid.is_some()
             || c.delegated != Some(true)
@@ -526,7 +528,12 @@ pub(crate) async fn introspect(
         {
             return Ok(None);
         }
-        if !operations::delegated::active(&state.db, &c.sub).await? {
+        let active = if c.purpose == operations::delegated::ASK_NOTICE {
+            super::guild::notices::enabled(&state.db, &c.sub).await?
+        } else {
+            operations::delegated::active(&state.db, &c.sub).await?
+        };
+        if !active {
             return Ok(None);
         }
         if state.shutdown.is_draining() {

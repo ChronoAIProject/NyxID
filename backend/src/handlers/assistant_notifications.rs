@@ -44,13 +44,13 @@ fn parse_rfc3339(value: &str, field: &str) -> AppResult<DateTime<Utc>> {
         .map_err(|_| AppError::BadRequest(format!("{field} must be an RFC 3339 timestamp")))
 }
 
-fn supports_agent_grants(headers: &HeaderMap) -> bool {
+fn supports(headers: &HeaderMap, capability: &str) -> bool {
     headers
         .get_all("x-nyxid-chat-capabilities")
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
-        .any(|token| token.trim() == "agent-grants-v1")
+        .any(|token| token.trim() == capability)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -86,7 +86,8 @@ pub async fn list(
         &state,
         &user_id,
         &ListQuery {
-            include_agent_grants: supports_agent_grants(&headers),
+            include_agent_grants: supports(&headers, "agent-grants-v1"),
+            include_workspace_asks: supports(&headers, "workspace-asks-v1"),
             cursor: params.cursor,
             limit,
             unread_only: params.unread_only.unwrap_or(false),
@@ -106,7 +107,13 @@ pub async fn summary(
 ) -> AppResult<Json<Summary>> {
     let user_id = require_feed(&state, &auth).await?;
     Ok(Json(
-        notifications::summary(&state.db, &user_id, supports_agent_grants(&headers)).await?,
+        notifications::human_summary(
+            &state,
+            &user_id,
+            supports(&headers, "agent-grants-v1"),
+            supports(&headers, "workspace-asks-v1"),
+        )
+        .await?,
     ))
 }
 
@@ -189,7 +196,8 @@ pub async fn read(
             .ok_or_else(|| AppError::BadRequest("all requires before".into()))?;
         ReadScope::All {
             before: parse_rfc3339(before, "before")?,
-            include_agent_grants: supports_agent_grants(&headers),
+            include_agent_grants: supports(&headers, "agent-grants-v1"),
+            include_workspace_asks: supports(&headers, "workspace-asks-v1"),
         }
     };
     let audit_all = matches!(scope, ReadScope::All { .. });
@@ -270,6 +278,7 @@ pub async fn list_for_tool(state: &AppState, user_id: &str, args: &Value) -> App
         user_id,
         &ListQuery {
             include_agent_grants: true,
+            include_workspace_asks: false,
             cursor: None,
             limit,
             unread_only,

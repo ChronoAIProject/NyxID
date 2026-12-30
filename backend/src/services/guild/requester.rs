@@ -1,6 +1,8 @@
 //! The signed push supplies references, never an address or authority.
 //! One leased link owns creation, steering and idle admission across replicas.
 mod access;
+pub(super) use access::private;
+pub(crate) use access::scheduled_destination;
 
 pub(crate) async fn answer_chat(
     db: &Database,

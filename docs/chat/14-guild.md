@@ -1753,12 +1753,44 @@ key and a fresh token. Report success only on a matching Guild receipt.
 
 ## Answering workspace asks
 
+A person receives a [Needs you notification](12-notifications.md) for
+an open question, review, routing request or decision addressed to their
+current member ID. The configured connection lacks `workspace_read`.
+Events about work between another runtime and a person can therefore be
+absent. A separate database lease on the notification tick rotates through
+connected workspaces, effective members and recipient-filtered pages of
+both item and workspace asks. A pass has 25 seconds for up to eight
+connections, eight members per workspace and 24 asks per member per
+scope. An empty connection or member page allows one more page.
+A pass also rechecks up to 64 existing rows, groups up to 64 due rows
+and recovers up to 64 pending posts. The service account supplies only
+directory facts. Match the active member's subject to a live personal account and
+verify the member again with the [delegated reader](../OIDC.md). Require
+the person's engine, notifications, Guild and Workspaces flags.
+A stop, archive, withdrawal, removed asker, expired request, departure,
+answer, cancellation or change of recipient ends visibility. Incomplete
+reads hide content and cannot establish removal.
+
+Allow a minute from discovery for a quick answer. Group a burst in
+the first minute once its requests have each waited a minute. Deliver
+one private message per person and workspace at most every ten minutes.
+The existing linked requester path retains its own reply codes and receipts. The
+new notice grants no answer authority. It names the requester and work,
+marks shortened questions and links to the exact answer controls. A
+verified private chat on an active personal bot of the person's own
+coordinator requires posting permission and listening mode off. Otherwise
+use that coordinator’s private home, or the person's NyxBot home when
+the coordinator is not theirs. Never post to an organization or group.
+The home event and delivery reservation commit together. A restart
+reuses the bound destination and channel planner receipts. An uncertain
+part never sends again. No notice starts a turn.
+
 An open ask of an unfamiliar kind addressed to a local agent passes on
 at its current revision with `other`. It consumes no model turn, slot or usage.
 
 A signed event projects one personal `guild_answers` row per runtime, workspace,
 ask and revision. Push wakes a separate processor. A local sweep recovers
-missed wakes. Never poll the workspace for asks. Require serving readiness
+missed wakes. The agent answer worker never polls for asks. Require serving readiness
 for `assistant:guild-answers-v1`, contextual encryption, a live personal
 share, owner, flags and exact agent binding. Recheck the addressed open
 revision before admission and publication. Immediately before generation,

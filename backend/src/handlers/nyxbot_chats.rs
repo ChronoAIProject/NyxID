@@ -2132,6 +2132,7 @@ pub(crate) async fn post_automation(
 
 #[derive(Clone)]
 pub(crate) struct PostTarget {
+    private_notice: bool,
     pub agent_id: Option<String>,
     pub channel: NyxbotChannel,
     pub thread: NyxbotThread,
@@ -2246,6 +2247,7 @@ pub(super) async fn load_post_with(
             updated_at: now,
         };
         Ok(PostTarget {
+            private_notice: false,
             agent_id: agent_id.map(str::to_owned),
             channel: row,
             thread: chat,
@@ -2572,6 +2574,15 @@ async fn revalidate_post_target(
         Some(&checked),
     )
     .await?;
+    if target.private_notice
+        && (!owner_destination(&channel, &thread, &target.bot)
+            || channel.owner_sender_ids != target.channel.owner_sender_ids
+            || channel.binding_id != target.channel.binding_id
+            || thread.partition != target.thread.partition
+            || thread.execution_policy_revision != target.thread.execution_policy_revision)
+    {
+        return Err(AppError::Forbidden("Private destination changed".into()));
+    }
     if channel.channel_bot_id != target.bot.id
         || channel.route_id != target.channel.route_id
         || channel.route_api_key_id != target.channel.route_api_key_id
@@ -3555,4 +3566,81 @@ pub(super) async fn setup_notice(
     )
     .await?;
     Ok(())
+}
+
+use crate::services::guild::{notices as workspace_notices, requester::scheduled_destination};
+
+pub(crate) struct WorkspacePosts;
+
+fn owner_destination(row: &NyxbotChannel, chat: &NyxbotThread, bot: &ChannelBot) -> bool {
+    chat.owner_chat
+        && chat.kind.as_deref() == Some("private")
+        && chat.user_id == row.user_id
+        && chat.channel_id == row.id
+        && row.bot_owner_id.is_none()
+        && row.org_specialist.is_none()
+        && !row.owner_sender_ids.is_empty()
+        && bot.user_id == row.user_id
+        && chat.platform_thread_id.is_none()
+        && chat.telegram_topic.is_none()
+        && !crate::services::channel_adapters::meta::is_meta(&bot.platform)
+}
+
+#[async_trait::async_trait]
+impl workspace_notices::Transport for WorkspacePosts {
+    async fn destination(
+        &self,
+        state: &AppState,
+        user: &str,
+        agent: &str,
+    ) -> AppResult<Option<workspace_notices::Destination>> {
+        let mut candidates=state.db.collection::<bson::Document>(THREADS)
+            .find(doc!{"user_id":user,"kind":"private","owner_chat":true,"allow_posts":true,
+                "record_scope":{"$ne":"platform_thread"},"platform_thread_id":null,"telegram_topic":null,
+                "agent_id":{"$in":[agent,null]}})
+            .sort(doc!{"last_message_at":-1,"_id":1}).projection(doc!{"_id":1}).limit(32).await?;
+        while let Some(candidate) = candidates.try_next().await? {
+            let Ok(chat) = candidate.get_str("_id") else {
+                continue;
+            };
+            if let Ok(binding) = scheduled_destination(&state.db, user, chat).await
+                && let Ok(target) = load_post(state, user, chat, Some(agent), false).await
+                && owner_destination(&target.channel, &target.thread, &target.bot)
+            {
+                return Ok(Some(workspace_notices::Destination {
+                    chat: chat.into(),
+                    binding,
+                    language: target.thread.notice_language.unwrap_or_default(),
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn send(&self, state: &AppState, post: workspace_notices::Post<'_>) -> AppResult<()> {
+        let chat = &post.destination.chat;
+        let mut target = prepare_post(state, post.user, chat, Some(post.agent)).await?;
+        if !owner_destination(&target.channel, &target.thread, &target.bot)
+            || scheduled_destination(&state.db, post.user, chat).await? != post.destination.binding
+        {
+            return Err(AppError::Forbidden("Private destination changed".into()));
+        }
+        target.private_notice = true;
+        send_post_planned(
+            state,
+            &target,
+            crate::services::channel_platform::OutboundReply {
+                text: Some(post.text.into()),
+                metadata: None,
+                attachments: Vec::new(),
+                reply_to_platform_message_id: None,
+            },
+            None,
+            post.occurrence,
+            None,
+            None,
+        )
+        .await?;
+        Ok(())
+    }
 }

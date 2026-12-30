@@ -2427,6 +2427,7 @@ async fn summary_bounds_activity_but_keeps_older_decisions_and_the_read_fence() 
 
     let mark = |before| ReadScope::All {
         before,
+        include_workspace_asks: false,
         include_agent_grants: false,
     };
     updates.store(0, Ordering::SeqCst);
@@ -2540,6 +2541,7 @@ async fn read_scopes_paging_pending_filter_and_summary_are_idempotent_and_fenced
             &f.owner,
             ReadScope::All {
                 before: as_of,
+                include_workspace_asks: false,
                 include_agent_grants: false
             }
         )
@@ -2553,6 +2555,7 @@ async fn read_scopes_paging_pending_filter_and_summary_are_idempotent_and_fenced
             &f.owner,
             ReadScope::All {
                 before: as_of,
+                include_workspace_asks: false,
                 include_agent_grants: false
             }
         )

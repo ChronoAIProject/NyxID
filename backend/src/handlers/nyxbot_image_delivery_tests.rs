@@ -4321,3 +4321,74 @@ async fn nyxbot_discord_renderer_v2_posts_and_automation_preserve_urls_with_loca
         f.state.db.drop().await.unwrap();
     }).await;
 }
+
+#[tokio::test]
+async fn workspace_notice_rechecks_owner_post_permission_and_never_replays_uncertain_part() {
+    use crate::services::guild::notices::{Post, Transport};
+    let (f, server) = image_fixture("telegram", "direct").await;
+    let posts = crate::handlers::nyxbot::chats::WorkspacePosts;
+    let agent = crate::services::assistant_team_service::ensure_nyxbot(&f.state.db, OWNER)
+        .await
+        .unwrap();
+    let destination = posts
+        .destination(&f.state, OWNER, &agent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let chats = f.state.db.collection::<bson::Document>(THREADS);
+    let filter = doc! {"_id":&f.thread_id};
+    for name in ["allow_posts", "owner_chat"] {
+        chats
+            .update_one(filter.clone(), doc! {"$set":{name:false}})
+            .await
+            .unwrap();
+        assert!(
+            posts
+                .destination(&f.state, OWNER, &agent.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        chats
+            .update_one(filter.clone(), doc! {"$set":{name:true}})
+            .await
+            .unwrap();
+    }
+    // A successful HTTP exchange with no parseable acknowledgement leaves
+    // the part in Sending. The same occurrence is safe on another server.
+    Mock::given(path("/bottoken/sendMessage"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("incomplete"))
+        .mount(&server)
+        .await;
+    let occurrence = Uuid::new_v4().to_string();
+    for _ in 0..2 {
+        assert!(
+            posts
+                .send(
+                    &f.state,
+                    Post {
+                        user: OWNER,
+                        agent: &agent.id,
+                        destination: &destination,
+                        text: "Workspace question",
+                        occurrence: &occurrence
+                    }
+                )
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    let journal = f
+        .state
+        .db
+        .collection::<bson::Document>(crate::models::channel_text_delivery::COLLECTION_NAME);
+    assert_eq!(
+        journal
+            .count_documents(doc! {"source_id":occurrence,"parts.0.state":"sending"})
+            .await
+            .unwrap(),
+        1
+    );
+    f.state.db.drop().await.unwrap();
+}

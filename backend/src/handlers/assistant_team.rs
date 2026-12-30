@@ -5263,6 +5263,8 @@ pub struct SettingsResponse {
     max_group_handoffs_limit: i32,
     max_group_handoffs_per_hour_limit: i32,
     specialist_access_requests: crate::models::assistant_settings::SpecialistAccessRequests,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_ask_chat: Option<bool>,
     notifications: crate::models::assistant_settings::NotificationPreferences,
 }
 impl SettingsResponse {
@@ -5273,10 +5275,14 @@ impl SettingsResponse {
     ) -> AppResult<Self> {
         let eligible =
             crate::services::assistant_system_skills_service::enabled(db, person).await?;
-        Ok(Self::new(row, eligible))
+        Ok(Self::new(row, eligible, false))
     }
 
-    fn new(row: crate::models::assistant_settings::AssistantSettings, eligible: bool) -> Self {
+    fn new(
+        row: crate::models::assistant_settings::AssistantSettings,
+        eligible: bool,
+        notices: bool,
+    ) -> Self {
         Self {
             voice: row.voice.map(Into::into),
             max_auto_continuations: row.max_auto_continuations,
@@ -5304,6 +5310,7 @@ impl SettingsResponse {
             max_group_handoffs_per_hour_limit:
                 crate::models::assistant_settings::MAX_GROUP_HANDOFFS_PER_HOUR_LIMIT,
             specialist_access_requests: row.specialist_access_requests,
+            workspace_ask_chat: notices.then_some(row.workspace_ask_chat),
             notifications: row.notifications,
             system_skills_for_specialists: eligible.then_some(row.system_skills_for_specialists),
         }
@@ -5395,6 +5402,7 @@ pub async fn get_settings(
     Ok(Json(SettingsResponse::new(
         settings::get(&state.db, &owner).await?,
         eligible,
+        crate::services::guild::notices::ready(&state).await?,
     )))
 }
 
@@ -5422,6 +5430,7 @@ pub struct SettingsRequest {
     specialist_access_requests: Option<crate::models::assistant_settings::SpecialistAccessRequests>,
     #[serde(default)]
     notifications: Option<crate::models::assistant_settings::NotificationPreferences>,
+    workspace_ask_chat: Option<bool>,
 }
 
 pub async fn update_settings(
@@ -5434,6 +5443,10 @@ pub async fn update_settings(
     engine::require_enabled(&state.db, &owner).await?;
     let system_skills_enabled =
         crate::services::assistant_system_skills_service::enabled(&state.db, &owner).await?;
+    let notices = crate::services::guild::notices::ready(&state).await?;
+    if body.workspace_ask_chat.is_some() && !notices {
+        return Err(AppError::SecurityReadinessUnavailable);
+    }
     if body.system_skills_for_specialists.is_some() && !system_skills_enabled {
         return Err(AppError::Forbidden(
             "System skills are not enabled for this rollout".into(),
@@ -5463,6 +5476,7 @@ pub async fn update_settings(
             max_group_handoffs_per_hour: body.max_group_handoffs_per_hour,
             specialist_access_requests: body.specialist_access_requests,
             notifications: body.notifications,
+            workspace_ask_chat: body.workspace_ask_chat,
             system_skills_for_specialists: body.system_skills_for_specialists,
         },
     )
@@ -5476,7 +5490,11 @@ pub async fn update_settings(
         Some(after.access_mode),
     )
     .await;
-    Ok(Json(SettingsResponse::new(after, system_skills_enabled)))
+    Ok(Json(SettingsResponse::new(
+        after,
+        system_skills_enabled,
+        notices,
+    )))
 }
 
 /// How often NyxID resolves watches and retries deferred wake-ups.
@@ -5581,7 +5599,10 @@ pub fn spawn_sweeps(state: AppState) {
     spawn_completion_handoff_sweep(state.clone());
     super::assistant_nyxagent::survivor::spawn(state.clone());
     crate::services::assistant_cma_reservation_recovery::spawn_worker(state.clone());
-    crate::services::assistant_notification_service::spawn_worker(state.clone());
+    crate::services::assistant_notification_service::spawn_worker(
+        state.clone(),
+        &super::nyxbot::chats::WorkspacePosts,
+    );
     crate::services::nyxbot_gateway_release_service::spawn_worker(
         state.clone(),
         &super::nyxbot::GatewayConnection,

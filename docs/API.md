@@ -10340,13 +10340,13 @@ rejected. Every read and preview uses the acting person's live source access.
 | `GET` and `POST /api/v1/assistant/nyxagent/workspaces/proposals…` | [Workspace setup proposals](#workspace-setup-proposals) in a private owner chat. |
 | `GET /api/v1/assistant/nyxagent/workspaces/events` | Workspaces SSE with `workspace` and optional 19-digit `after`. The page receives live, changed, progress, gap, capacity, refused and retry signals. Progress says that only the progress of runs moved, so the page reads the runs of an open item again and nothing else. Their data is a sequence, or `none` without one. A retry signal can carry a minimum wait in milliseconds instead. A capacity signal refreshes the board without moving the cursor. Resume after the last sequence. A full subscription pool returns 429 `stream_limit`. |
 | `POST /api/v1/assistant/nyxagent/workspaces/share-return` | [Check a return link](#open-the-sharing-choice-from-another-product) for the signed-in person. Read only. |
-| `GET /api/v1/assistant/nyxagent/notifications` | Cursor-paged list, `limit` 1–50, `unread_only`, `pending_only`, comma-separated `kind` filter; returns previews, canonical links, `next_cursor` and server `as_of` fence |
+| `GET /api/v1/assistant/nyxagent/notifications` | Cursor-paged list, `limit` 1–50, `unread_only`, `pending_only`, comma-separated `kind` filter; returns previews, canonical links, `next_cursor` and server `as_of` fence. Clients advertise `workspace-asks-v1` in `X-NyxID-Chat-Capabilities` for [workspace requests](chat/12-notifications.md#http-contract) on list, summary and mark-all. |
 | `GET /api/v1/assistant/nyxagent/notifications/summary` | [Unread counts](chat/12-notifications.md#http-contract), exact unread decisions and bounded source markers. `unread_count_truncated` signals a lower bound on activity. |
 | `POST /api/v1/assistant/nyxagent/notifications/read` | Exactly one of `ids` (at most 100), `source: {type,id}`, or `all: true` with server `before` fence; idempotent |
 | `GET /api/v1/assistant/nyxagent/settings/organizations` | Organization limits and live counts; [contract](ORG_AGENTS.md#specialist-limits) |
 | `PUT /api/v1/assistant/nyxagent/settings/organizations/{org_id}` | Update the live-specialist cap; closed `{max_live_subagents}`; [contract](ORG_AGENTS.md#specialist-limits) |
-| `GET /api/v1/assistant/nyxagent/settings` | Includes `notifications.push` preferences for all six kinds, default false |
-| `PUT /api/v1/assistant/nyxagent/settings` | Additively updates the complete `notifications: {push: {...}}` object |
+| `GET /api/v1/assistant/nyxagent/settings` | Includes `notifications.push` preferences for all six kinds, default false. When available, top-level `workspace_ask_chat` defaults to true. |
+| `PUT /api/v1/assistant/nyxagent/settings` | Accepts a complete `notifications: {push: {...}}` object and independently an optional `workspace_ask_chat` boolean when exposed by GET. Omitted settings retain their values. |
 
 Reading a pending decision marks it seen without resolving its card. Mark-all
 records only scope/count audit metadata. The existing live stream adds

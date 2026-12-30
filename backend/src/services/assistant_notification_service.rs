@@ -1,6 +1,7 @@
 //! NyxBot Notifications: the durable per-person feed behind the bell.
 //!
-//! Producers write inside the source transition's own MongoDB transaction
+//! Workspace asks are discovered remotely and revalidated at read time.
+//! Local producers write inside the source transition's own MongoDB transaction
 //! (turn settlement, trigger terminal, pause notice, card creation and
 //! decision, web-group replies, collaboration posts), so a row exists if and
 //! only if its source transition committed. Every producer first proves its
@@ -118,7 +119,7 @@ const PUSH_CONCURRENCY: usize = 4;
 const PUSH_SWEEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 const PUSH_WORKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const PUSH_WORKER_LEASE_SECONDS: i64 = 45;
-const PUSH_WORKER_STATE: &str = "assistant_notification_worker";
+pub(super) const PUSH_WORKER_STATE: &str = "assistant_notification_worker";
 /// Skipped run reasons the owner can act on (D3), taken from the scheduler's
 /// real terminal reasons: `grace_expired` is what a run deferred by budget,
 /// capacity or a busy thread settles as when its window closes. Other skips
@@ -312,7 +313,9 @@ async fn creation_push_plan(
 // ---------------------------------------------------------------------------
 
 fn feed_collection(source: &NotificationSource) -> &'static str {
-    if source.source_type == SourceType::AgentGrants {
+    if source.source_type == SourceType::WorkspaceAsk {
+        super::assistant_service_execution::COLLECTION
+    } else if source.source_type == SourceType::AgentGrants {
         GUEST_NOTIFICATIONS
     } else {
         COLLECTION_NAME
@@ -320,6 +323,7 @@ fn feed_collection(source: &NotificationSource) -> &'static str {
 }
 
 pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
+    super::guild::notices::ensure_indexes(db).await?;
     for collection_name in [COLLECTION_NAME, GUEST_NOTIFICATIONS] {
         ensure_feed_indexes(db, collection_name).await?;
     }
@@ -338,7 +342,7 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
     db.collection::<Document>(PUSH_SOURCES)
         .create_index(IndexModel::builder().keys(doc! {"user_id": 1}).build())
         .await?;
-    ensure_worker_state(db).await?;
+    ensure_worker_state(db, "push").await?;
     Ok(())
 }
 
@@ -585,6 +589,30 @@ async fn record_in_session(
         .session(&mut *session)
         .await?;
     Ok(())
+}
+
+pub(super) async fn record_ask(
+    db: &Database,
+    tx: &mut ClientSession,
+    user: &str,
+    id: &str,
+    source: NotificationSource,
+) -> AppResult<()> {
+    record_in_session(
+        db,
+        tx,
+        NewRow {
+            user_id: user,
+            id: Some(id.into()),
+            kind: NotificationKind::NeedsDecision,
+            reason: Some("workspace_ask".into()),
+            outcome: None,
+            source,
+            card_expires_at: None,
+            push: PushPlan::Pending,
+        },
+    )
+    .await
 }
 
 pub(crate) async fn record_workspace_limit(
@@ -1531,6 +1559,7 @@ fn rfc3339(at: DateTime<Utc>) -> String {
 #[derive(Clone, Debug, Default)]
 pub struct ListQuery {
     pub include_agent_grants: bool,
+    pub include_workspace_asks: bool,
     pub cursor: Option<String>,
     pub limit: usize,
     pub unread_only: bool,
@@ -1547,6 +1576,10 @@ pub struct SourceDto {
     pub source_type: &'static str,
     pub id: String,
     pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_item_id: Option<String>,
     pub conversation_id: Option<String>,
     pub group_id: Option<String>,
     pub channel_id: Option<String>,
@@ -1656,6 +1689,7 @@ pub async fn list(state: &AppState, user_id: &str, query: &ListQuery) -> AppResu
         clauses.push(doc! {"$or": [
             {fields::KIND: {"$ne": NotificationKind::NeedsDecision.as_str()}},
             {"card_expires_at": {"$gt": bson_date(as_of)}},
+            {"source.type":"workspace_ask"},
         ]});
     }
     if let Some(kinds) = query.kinds.as_ref().filter(|kinds| !kinds.is_empty()) {
@@ -1678,6 +1712,8 @@ pub async fn list(state: &AppState, user_id: &str, query: &ListQuery) -> AppResu
         filter.insert("$and", clauses);
     }
     let page_size = limit as i64 + 1;
+    let mut workspace = filter.clone();
+    workspace.extend(super::guild::notices::open_filter());
     let page = vec![
         doc! {"$match": filter},
         doc! {"$sort": {"updated_at": -1, "_id": -1}},
@@ -1690,6 +1726,15 @@ pub async fn list(state: &AppState, user_id: &str, query: &ListQuery) -> AppResu
             doc! {"$unionWith": {"coll": GUEST_NOTIFICATIONS, "pipeline": guest_page}},
             doc! {"$sort": {"updated_at": -1, "_id": -1}},
             doc! {"$limit": page_size},
+        ]);
+    }
+    if query.include_workspace_asks {
+        pipeline.extend([
+            doc! {"$unionWith":{"coll":super::assistant_service_execution::COLLECTION,"pipeline":[
+                {"$match":workspace},{"$sort":{"updated_at":-1,"_id":-1}},{"$limit":page_size}
+            ]}},
+            doc! {"$sort":{"updated_at":-1,"_id":-1}},
+            doc! {"$limit":page_size},
         ]);
     }
     let mut rows: Vec<AssistantNotification> = state
@@ -2318,6 +2363,12 @@ fn item(
             source_type: row.source.source_type.as_str(),
             id: row.source.id.clone(),
             label: label_text,
+            ask_id: row.source.workspace_ask.as_ref().map(|a| a.ask.clone()),
+            work_item_id: row
+                .source
+                .workspace_ask
+                .as_ref()
+                .and_then(|a| a.item.clone()),
             conversation_id: row.source.conversation_id.clone(),
             group_id: row.source.group_id.clone(),
             channel_id: row.source.channel_id.clone(),
@@ -2955,12 +3006,29 @@ pub async fn resolve_items(
         return Ok(Vec::new());
     }
     let db = &state.db;
+    let mut workspace = Box::pin(super::guild::notices::previews(state, user_id, &rows)).await?;
     let lookups = load_lookups(db, user_id, &rows).await?;
     let now = Utc::now();
     let mut items = Vec::with_capacity(rows.len());
     let mut purge_ids = HashMap::<String, Vec<String>>::new();
     let mut resolve: HashMap<&'static str, Vec<String>> = HashMap::new();
     for row in &rows {
+        if row.source.source_type == SourceType::WorkspaceAsk {
+            if let Some(view) = workspace.remove(&row.id) {
+                let mut built = item(
+                    row,
+                    view.title.clone(),
+                    view.title,
+                    preview_text(&view.question),
+                    view.url,
+                    false,
+                );
+                built.reason = Some(format!("workspace_{}", view.kind));
+                built.actor.name = view.sender;
+                items.push(built);
+            }
+            continue;
+        }
         match build(user_id, &state.config.frontend_url, row, &lookups, now) {
             Built::Item {
                 item: built,
@@ -3416,6 +3484,34 @@ pub async fn summary(
     })
 }
 
+pub(crate) async fn human_summary(
+    state: &AppState,
+    user: &str,
+    grants: bool,
+    asks: bool,
+) -> AppResult<Summary> {
+    let mut result = summary(&state.db, user, grants).await?;
+    if asks {
+        let counts = Box::pin(super::guild::notices::counts(state, user)).await?;
+        for (id, unread) in counts {
+            result.unread_count += unread;
+            result.needs_decision_count += unread;
+            *result.by_kind.entry("needs_decision".into()).or_default() += unread;
+            if result.by_source.len() < SUMMARY_SOURCES {
+                result.by_source.push(SourceUnread {
+                    source_type: "workspace_ask".into(),
+                    id,
+                    conversation_id: None,
+                    unread,
+                });
+            } else {
+                result.by_source_truncated = true;
+            }
+        }
+    }
+    Ok(result)
+}
+
 /// Which rows a read marks.
 #[derive(Clone, Debug)]
 pub enum ReadScope {
@@ -3428,6 +3524,7 @@ pub enum ReadScope {
     All {
         before: DateTime<Utc>,
         include_agent_grants: bool,
+        include_workspace_asks: bool,
     },
 }
 
@@ -3436,6 +3533,14 @@ pub async fn mark_read(db: &Database, user_id: &str, scope: ReadScope) -> AppRes
     let now = Utc::now();
     let mut filter = doc! {fields::USER_ID: user_id, "unread": true};
     filter.extend(public_notification_sources());
+    let asks = match &scope {
+        ReadScope::Ids(_) => true,
+        ReadScope::Source { source_type, .. } => *source_type == SourceType::WorkspaceAsk,
+        ReadScope::All {
+            include_workspace_asks,
+            ..
+        } => *include_workspace_asks,
+    };
     let include_agent_grants = match scope {
         ReadScope::Ids(ids) => {
             if ids.is_empty() || ids.len() > MAX_READ_IDS {
@@ -3459,7 +3564,10 @@ pub async fn mark_read(db: &Database, user_id: &str, scope: ReadScope) -> AppRes
                 SourceType::Group | SourceType::CollaborationGroup => {
                     matches.push(doc! {fields::SOURCE_GROUP_ID: &id});
                 }
-                SourceType::ChannelChat | SourceType::Trigger | SourceType::AgentGrants => {}
+                SourceType::ChannelChat
+                | SourceType::Trigger
+                | SourceType::AgentGrants
+                | SourceType::WorkspaceAsk => {}
             }
             filter.insert("$or", matches);
             source_type == SourceType::AgentGrants
@@ -3467,6 +3575,7 @@ pub async fn mark_read(db: &Database, user_id: &str, scope: ReadScope) -> AppRes
         ReadScope::All {
             before,
             include_agent_grants,
+            ..
         } => {
             filter.insert("updated_at", doc! {"$lte": bson_date(before)});
             include_agent_grants
@@ -3480,6 +3589,14 @@ pub async fn mark_read(db: &Database, user_id: &str, scope: ReadScope) -> AppRes
         count += db
             .collection::<Document>(collection)
             .update_many(filter.clone(), update.clone())
+            .await?
+            .modified_count;
+    }
+    if asks {
+        filter.extend(super::guild::notices::open_filter());
+        count += db
+            .collection::<Document>(super::assistant_service_execution::COLLECTION)
+            .update_many(filter, update)
             .await?
             .modified_count;
     }
@@ -3856,13 +3973,17 @@ pub(crate) async fn settle_push(
 
 /// Delivery and decision expiry have their own interval. Slow push transport
 /// cannot delay watches, execution recovery, or the shared assistant sweep.
-pub fn spawn_worker(state: AppState) {
+pub fn spawn_worker(state: AppState, posts: &'static dyn super::guild::notices::Transport) {
     state.shutdown.clone().spawn_recurring(DbJob::Notifications, async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let Some(_work) = state.shutdown.tick(&mut interval).await else { break; };
-            if sweep(&state).await.is_err() {
+            let (push, notices) = tokio::join!(
+                sweep(&state),
+                Box::pin(super::guild::notices::tick(&state, posts)),
+            );
+            if push.is_err() || notices.is_err() {
                 tracing::warn!(target: "nyxid::assistant_notifications", "Notification worker deferred");
             }
         }
@@ -3870,11 +3991,11 @@ pub fn spawn_worker(state: AppState) {
 }
 
 /// Initialize or restore the lease singleton without changing a live lease.
-async fn ensure_worker_state(db: &Database) -> mongodb::error::Result<()> {
+async fn ensure_worker_state(db: &Database, name: &str) -> mongodb::error::Result<()> {
     let seeded = db
         .collection::<Document>(PUSH_WORKER_STATE)
         .update_one(
-            doc! {"_id": "push"},
+            doc! {"_id": name},
             doc! {"$setOnInsert": {"lease_until": bson::DateTime::from_millis(0)}},
         )
         .upsert(true)
@@ -3891,13 +4012,13 @@ async fn ensure_worker_state(db: &Database) -> mongodb::error::Result<()> {
 /// One replica prepares a batch at a time. The database clock owns the lease;
 /// its 45s lifetime exceeds the worker's hard 30s deadline. Row attempt tokens
 /// remain authoritative even after a crash or a lease handover.
-async fn acquire_worker(db: &Database, token: &str) -> AppResult<bool> {
+async fn acquire_worker(db: &Database, name: &str, token: &str) -> AppResult<bool> {
     // Restores and partially completed startup must not silently disable pushes.
-    ensure_worker_state(db).await?;
+    ensure_worker_state(db, name).await?;
     Ok(db
         .collection::<Document>(PUSH_WORKER_STATE)
         .find_one_and_update(
-            doc! {"_id": "push", "$expr": {"$lte": ["$lease_until", "$$NOW"]}},
+            doc! {"_id": name, "$expr": {"$lte": ["$lease_until", "$$NOW"]}},
             vec![
                 doc! {"$set": {"token": &token, "lease_until": {"$dateAdd": {
                 "startDate": "$$NOW", "unit": "second", "amount": PUSH_WORKER_LEASE_SECONDS}}}},
@@ -3999,6 +4120,7 @@ where
     };
     with_worker_lease(
         &state.db,
+        "push",
         PUSH_WORKER_TIMEOUT,
         sweep_batch(state, concurrency, send).boxed(),
     )
@@ -4007,7 +4129,12 @@ where
 
 /// Keep the lease token outside the timed future, so cancellation during
 /// acquisition or delivery can always release our lease without touching a successor.
-async fn with_worker_lease<F>(db: &Database, timeout: std::time::Duration, work: F) -> AppResult<()>
+pub(super) async fn with_worker_lease<F>(
+    db: &Database,
+    name: &str,
+    timeout: std::time::Duration,
+    work: F,
+) -> AppResult<()>
 where
     F: std::future::Future<Output = AppResult<()>>,
 {
@@ -4015,12 +4142,12 @@ where
     let release = super::shutdown::process().register_release(super::shutdown::Release {
         safe_after_stop: true,
         db: db.clone(), collection: PUSH_WORKER_STATE,
-        filter: doc! {"_id": "push", "token": &token},
+        filter: doc! {"_id": name, "token": &token},
         update: doc! {"$set": {"lease_until": bson::DateTime::from_millis(0)}, "$unset": {"token": ""}},
     });
     let mut acquired = None;
     let result = match tokio::time::timeout(timeout, async {
-        let owns_lease = acquire_worker(db, &token).await?;
+        let owns_lease = acquire_worker(db, name, &token).await?;
         acquired = Some(owns_lease);
         if owns_lease { work.await } else { Ok(()) }
     })
@@ -4040,7 +4167,7 @@ where
     // prevent replay. Cleanup gets a separate bounded allowance.
     let released = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         db.collection::<Document>(PUSH_WORKER_STATE).update_one(
-            doc! {"_id": "push", "token": &token},
+            doc! {"_id": name, "token": &token},
             doc! {"$set": {"lease_until": bson::DateTime::from_millis(0)}, "$unset": {"token": ""}},
         ).await
     })
@@ -4067,19 +4194,24 @@ async fn due_pushes(db: &Database, now: DateTime<Utc>) -> AppResult<Vec<Assistan
     for collection in [
         db.collection::<AssistantNotification>(COLLECTION_NAME),
         db.collection::<AssistantNotification>(GUEST_NOTIFICATIONS),
+        db.collection::<AssistantNotification>(super::assistant_service_execution::COLLECTION),
     ] {
+        let mut scope = doc! {};
+        if collection.name() == super::assistant_service_execution::COLLECTION {
+            scope.insert("source.type", "workspace_ask");
+        }
         // A claim older than the window is ambiguous and never resent.
         collection
             .update_many(
-                doc! {"push.state": "sending", "push.claimed_at": {"$lte": bson_date(now - Duration::minutes(PUSH_SENDING_STALE_MINUTES))}},
+                doc! {"$and":[scope.clone(),{"push.state": "sending", "push.claimed_at": {"$lte": bson_date(now - Duration::minutes(PUSH_SENDING_STALE_MINUTES))}}]},
                 doc! {"$set": {"push.state": "unknown", "push.code": "push_delivery_unknown"}},
             )
             .await?;
         let rows: Vec<AssistantNotification> = collection
-            .find(doc! {"$or": [
+            .find(doc! {"$and":[scope,{"$or": [
                 {"push.state": "pending"},
                 {"push.state": "retrying", "push.retry_at": {"$lte": bson_date(now)}},
-            ]})
+            ]}]})
             .sort(doc! {"created_at": 1})
             .limit(PUSH_BATCH)
             .await?
@@ -4224,7 +4356,19 @@ async fn prepare_for_person(
     let mut ready = Vec::new();
     for row in rows {
         let Some(built) = prepared.remove(&row.id) else {
-            push_skip(db, &row, "source_unavailable").await?;
+            // A temporary Guild failure is not evidence of closure. A
+            // confirmed loss also marks the row resolved and unread=false.
+            if row.source.source_type == SourceType::WorkspaceAsk
+                && Utc::now() < push_retry_window(row.created_at)
+            {
+                // Leave room in the next global batch for other sources.
+                push_transition(db, &row, &["pending","retrying"], None, doc! {
+                    "push.state":"retrying",
+                    "push.retry_at":bson_date(Utc::now()+Duration::seconds(PUSH_RETRY_MIN_SECONDS))
+                }).await?;
+            } else {
+                push_skip(db, &row, "source_unavailable").await?;
+            }
             continue;
         };
         ready.push((row, built));

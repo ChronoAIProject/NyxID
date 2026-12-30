@@ -1,5 +1,5 @@
-//! Shared proof for a private personal turn. Neither delegated
-//! credential ever leaves its GET reader.
+//! Private chat and notice readers. Each delegated credential stays
+//! inside the GET reader for its purpose.
 use super::*;
 use crate::services::{
     assistant_acknowledgement_service::ChatAuthority, feature_flag_service as flags,
@@ -82,12 +82,16 @@ async fn check(
 }
 
 fn bearer(state: &AppState, chat: &ChatAuthority, purpose: &str) -> Result<header::HeaderValue> {
+    delegated_bearer(state, &chat.user_id, purpose)
+}
+
+fn delegated_bearer(state: &AppState, user: &str, purpose: &str) -> Result<header::HeaderValue> {
     let config = state.workspaces.as_ref().ok_or(Error::Refused)?;
     let iat = chrono::Utc::now().timestamp();
     let claims = workspaces::Claims {
         iss: state.config.jwt_issuer.clone(),
         aud: state.config.jwt_audience().to_owned(),
-        sub: chat.user_id.clone(),
+        sub: user.into(),
         name: None,
         sid: None,
         delegated: Some(true),
@@ -101,6 +105,109 @@ fn bearer(state: &AppState, chat: &ChatAuthority, purpose: &str) -> Result<heade
         purpose: purpose.into(),
     };
     workspaces::secret_header(workspaces::sign(state, &claims)?).map_err(Error::from)
+}
+
+pub(crate) const ASK_NOTICE: &str = "workspace_ask_notice";
+
+// Keep the credential inside this narrow GET reader. No caller-selected
+// operation, URL, agent, session, write or general-purpose facts handle.
+pub(crate) struct AskReader<'a> {
+    state: &'a AppState,
+    token: header::HeaderValue,
+    workspace: WorkspaceId,
+    member: MemberId,
+}
+
+impl<'a> AskReader<'a> {
+    pub(crate) async fn open(
+        state: &'a AppState,
+        user: &str,
+        workspace: &WorkspaceId,
+        member: &MemberId,
+    ) -> Result<Self> {
+        if !crate::services::guild::notices::enabled(&state.db, user).await? {
+            return Err(Error::Refused);
+        }
+        let token = delegated_bearer(state, user, ASK_NOTICE)?;
+        let me: Directory = Facts::get(state, &token, "getMe", None, None, &()).await?;
+        if me.person_present || me.subject != user || me.memberships.len() > 1000 {
+            return Err(Error::Unavailable);
+        }
+        let mut entries = me
+            .memberships
+            .iter()
+            .filter(|m| &m.workspace_id == workspace);
+        let Some(entry) = entries.next() else {
+            return Err(if me.partial {
+                Error::Unavailable
+            } else {
+                Error::Missing
+            });
+        };
+        if entries.next().is_some() {
+            return Err(Error::Unavailable);
+        }
+        if &entry.member_id != member
+            || !matches!(entry.role, Role::Member | Role::Admin | Role::Owner)
+        {
+            return Err(Error::Refused);
+        }
+        Ok(Self {
+            state,
+            token,
+            workspace: workspace.clone(),
+            member: member.clone(),
+        })
+    }
+
+    pub(crate) async fn page(
+        &self,
+        wide: bool,
+        cursor: Option<String>,
+        limit: u32,
+    ) -> Result<Page<Ask>> {
+        let query = AskQuery {
+            to_id: Some(self.member.to_string()),
+            to_coordinator: wide,
+            state: Some(AskState::Open),
+            limit: Some(limit),
+            cursor,
+            ..Default::default()
+        };
+        Facts::get(
+            self.state,
+            &self.token,
+            "listAsks",
+            Some(&self.workspace),
+            None,
+            &query,
+        )
+        .await
+    }
+
+    pub(crate) async fn ask(&self, id: &AskId) -> Result<Ask> {
+        Facts::get(
+            self.state,
+            &self.token,
+            "getAsk",
+            Some(&self.workspace),
+            Some(Resource::Ask(id)),
+            &(),
+        )
+        .await
+    }
+
+    pub(crate) async fn item(&self, id: &WorkItemId) -> Result<WorkItem> {
+        Facts::get(
+            self.state,
+            &self.token,
+            "getWorkItem",
+            Some(&self.workspace),
+            Some(Resource::Item(id)),
+            &(),
+        )
+        .await
+    }
 }
 
 pub(super) async fn check_recurring(
@@ -657,6 +764,55 @@ impl WorkspaceFacts<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn workspace_ask_notice_introspection_rechecks_personal_flags_and_rejects_sessions() {
+        use crate::services::assistant_workspaces::tests::{client, fixture, flag};
+        let (state, auth) = fixture("https://example.invalid").await;
+        crate::services::security_readiness_service::ready_test_replica(&state.db).await;
+        let user = auth.user_id.to_string();
+        for feature in [
+            flags::NYXAGENT_ENGINE_FLAG_KEY,
+            flags::ASSISTANT_GUILD_FLAG_KEY,
+            crate::services::assistant_notification_service::FLAG_KEY,
+        ] {
+            flags::set_platform_override(
+                &state.db,
+                feature,
+                &flags::FlagTarget::User(user.clone()),
+                true,
+                &user,
+            )
+            .await
+            .unwrap();
+        }
+        let (caller, _) = client(&state, "receiver").await.unwrap();
+        let header = delegated_bearer(&state, &user, ASK_NOTICE).unwrap();
+        let token = header.to_str().unwrap().strip_prefix("Bearer ").unwrap();
+        let mut claims = workspaces::introspect(&state, &caller, token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(claims.sid.is_none() && claims.delegated == Some(true));
+        assert!(claims.name.is_none() && claims.authorization_details.is_none());
+        assert_eq!(claims.exp - claims.iat, TTL);
+        claims.sid = auth.session_id;
+        let contradictory = workspaces::sign(&state, &claims).unwrap();
+        assert!(
+            workspaces::introspect(&state, &caller, &contradictory)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        flag(&state, &auth, false).await;
+        assert!(
+            workspaces::introspect(&state, &caller, token)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        state.db.drop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn workspace_facts_reader_refuses_writes_and_other_gets_before_transport() {
         use crate::services::assistant_workspaces::tests::{client, fixture};
