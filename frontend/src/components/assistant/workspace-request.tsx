@@ -141,9 +141,9 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
         <DecisionButton review={compact} variant="deny" disabled={decision.isPending} isLoading={decision.isPending && decision.variables.decision === "decline"}
           onClick={() => decide({ decision: "decline" })}>{t("Decline")}</DecisionButton>
       </div>
-    </div> : status !== "expired" && return_to && isWorkspaceReturnTo(return_to) && !returnToApp.error
+    </div> : !popup && (status !== "expired" && return_to && isWorkspaceReturnTo(return_to) && !returnToApp.error
       ? <Button className="mt-5" disabled={returnToApp.isPending} onClick={() => returnToApp.mutate()}>{t("Return to the connected app")}</Button>
-      : compact && <Button className="mt-5" variant="quiet" onClick={() => window.history.back()}>{t("Back")}</Button>}
+      : compact && <Button className="mt-5" variant="quiet" onClick={() => window.history.back()}>{t("Back")}</Button>)}
     {returnToApp.error && <p role="alert" className="text-ask">{t("The return address is unavailable.")}</p>}
   </div>;
 }

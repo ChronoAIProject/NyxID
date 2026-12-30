@@ -193,10 +193,12 @@ function Root() {
       const [, , foundRoute] = router.getMatchedRoutes(path);
       if (foundRoute && !isPublicBrowserEntry(path)) {
         preserveTelegramClaimForLogin();
+        const review = workspaceReviewPath(path, window.location.search);
         router.navigate({
           to: "/login",
+          replace: !!review,
           search: {
-            return_to: window.location.origin + (workspaceReviewPath(path, window.location.search) ?? path + window.location.search),
+            return_to: window.location.origin + (review ?? path + window.location.search),
           },
         });
       }

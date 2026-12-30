@@ -652,6 +652,8 @@
   "Waiting for {{organization}} credit": "Waiting for {{organization}} credit",
   "Waiting time": "Waiting",
   "Waiting won’t free up room.": "Waiting won’t free up room.",
+  "We couldn’t decline this plan. Try again in a moment.": "We couldn’t decline this plan. Try again in a moment.",
+  "We couldn’t refresh this plan. Try again in a moment.": "We couldn’t refresh this plan. Try again in a moment.",
   "We couldn’t remove the specialists. Try again in a moment.": "We couldn’t remove the specialists. Try again in a moment.",
   "We couldn’t verify the coordinator after removal. Check Workspace settings.": "We couldn’t verify the coordinator after removal. Check Workspace settings.",
   "What this role needs": "What this role needs",

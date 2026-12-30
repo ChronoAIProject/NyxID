@@ -162,6 +162,8 @@ pub(crate) struct Edit {
     pub plan: Plan,
     #[serde(default)]
     pub daily_starts: Option<u32>,
+    #[serde(default)]
+    pub refresh_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -491,6 +493,7 @@ impl Edit {
             let fields = &mut spec["properties"];
             fields.as_object_mut().unwrap().remove("proposal_id");
             fields["daily_starts"] = starts_spec();
+            fields["refresh_only"] = json!({"type":"boolean"});
             fields["plan"]["properties"]["agents"]["items"]["properties"]["mode"]["enum"] =
                 json!(["nyxmode", "ask_every_time", "autopilot"]);
             spec["required"] = json!(["version", "digest", "plan"]);

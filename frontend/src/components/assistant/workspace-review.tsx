@@ -50,7 +50,11 @@ function PlanReview({ id, session, popup }: { id: string; session: Pick<Scope, "
   if (expired) return <Problem error={new Error("410")} />;
   const scope = { ...session, conversation: card.conversation_id, review: true };
   if (card.status === "approved") {
-    return popup && query.data?.saved ? <PopupDone /> : <PlanOutcome card={card} scope={scope} />;
+    if (popup && query.data?.saved) return <PopupDone />;
+    return <>
+      <p role="status">{card.progress?.status === "stopped" ? t("Stopped") : t("Approved")}</p>
+      {!popup && <PlanReturn card={card} scope={scope} />}
+    </>;
   }
   return <>
     <p className="type-secondary"><Deadline expires={card.expires_at} /></p>
@@ -60,10 +64,9 @@ function PlanReview({ id, session, popup }: { id: string; session: Pick<Scope, "
   </>;
 }
 
-function PlanOutcome({ card, scope }: { card: Proposal; scope: Scope }) {
+function PlanReturn({ card, scope }: { card: Proposal; scope: Scope }) {
   const link = useReturnToApp(scope, card);
   return <>
-    <p role="status">{card.progress?.status === "stopped" ? t("Stopped") : t("Approved")}</p>
     {card.can_return && !link.error
       ? <Button disabled={link.isPending} onClick={() => link.mutate()}>{t("Return to the connected app")}</Button>
       : <Button variant="quiet" onClick={() => window.history.back()}>{t("Back")}</Button>}

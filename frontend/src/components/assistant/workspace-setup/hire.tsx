@@ -10,6 +10,7 @@ import { WorkspaceAssignment } from "../workspace-assignment";
 import { DecisionButton } from "../workspace-decision-button";
 import { Blocked, Problem } from "./common";
 import { Additions } from "./edit";
+import { reviewRetry } from "./labels";
 import { Progress } from "./progress";
 import { HireTools, TeamAccess } from "./review";
 
@@ -48,7 +49,8 @@ export function Hire({ card, scope, refresh }: Props & { refresh: () => void }) 
   const draft = card.status === "draft" && card.version === card.current_version && !card.progress;
   const pending = change.isPending;
   const title = card.plan.coordinator ? t("Appoint coordinator") : t("Add specialists");
-  if (scope.review && change.error) return <Problem error={change.error} retry={refresh} />;
+  const retry = scope.review && reviewRetry(change.error, change.variables);
+  if (scope.review && change.error && !retry) return <Problem error={change.error} retry={refresh} />;
   return <article aria-label={title} className="space-y-3 rounded-[20px] border border-line bg-box p-4 type-secondary shadow-box">
     <header className="space-y-1">
       <h2 className="type-section-heading">{title} · <bdi>{card.audience.name}</bdi></h2>
@@ -63,6 +65,7 @@ export function Hire({ card, scope, refresh }: Props & { refresh: () => void }) 
     {draft && !editing && <>
       {card.agents.filter(a => !a.ready).map(a => <Blocked key={a.ref} agent={a} />)}
       {card.needs_review && <p role="alert" className="text-ask">{t("The reviewed settings or access changed. Check them before finishing this step.")}</p>}
+      {retry && <p role="alert" className="text-ask">{retry}</p>}
       <div data-review-actions className="flex flex-wrap items-center gap-2">
         <p className="w-full">{t("NyxID will connect to this workspace if needed to manage agents and run and create work.")}</p>
         {card.needs_review || card.refresh_required
@@ -84,6 +87,6 @@ export function Hire({ card, scope, refresh }: Props & { refresh: () => void }) 
       {t("Return to the connected app")}
     </Button>}
     {returnTo.error && <p role="alert" className="text-ask">{t("The return address is unavailable.")}</p>}
-    {change.error && <Problem error={change.error} retry={refresh} />}
+    {!scope.review && change.error && <Problem error={change.error} retry={refresh} />}
   </article>;
 }

@@ -1370,6 +1370,7 @@ async fn creation_stop_and_resume_reuses_keys_survives_draft_expiry_and_skips_go
     let id = proposal_id(&initial);
     let limit = |daily_starts| {
         Request::Edit(Edit {
+            refresh_only: false,
             version: 1,
             digest: initial["digest"].as_str().unwrap().into(),
             plan: serde_json::from_value(p.clone()).unwrap(),

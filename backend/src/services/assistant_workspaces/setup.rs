@@ -560,6 +560,11 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
     if let Request::Edit(mut edit) = request {
         if edit.plan.workspace_id != plan.workspace_id
             || plan.workspace_id.is_some() && edit.daily_starts.is_some()
+            || edit.refresh_only
+                && (head.app_plan.is_none()
+                    || plan.workspace_id.is_some()
+                    || edit.daily_starts.is_some()
+                    || json!(edit.plan) != json!(plan))
         {
             return Err(Error::Invalid);
         }
@@ -593,17 +598,16 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
                     && a.kind == b.kind
                     && a.department_id == b.department_id
             });
-        plan = edit.plan;
-        templates::restore(state, &mut plan, &payload, &head.user_id).await?;
-        let next = Box::pin(inventory::author(
-            state,
-            actor,
-            &mut plan,
-            Some(&payload["resolved"]),
-        ))
-        .await?;
+        let previous = Some(&payload["resolved"]);
+        let next = if edit.refresh_only {
+            Box::pin(plans::resolve(state, actor, &plan, previous)).await?
+        } else {
+            plan = edit.plan;
+            templates::restore(state, &mut plan, &payload, &head.user_id).await?;
+            Box::pin(inventory::author(state, actor, &mut plan, previous)).await?
+        };
         let mut revised = revision(&plan, next, Some(&payload), actor, ready, edit.daily_starts)?;
-        if settings_only {
+        if edit.refresh_only || settings_only {
             for field in ["receipt", "prepared_by", "return_link"] {
                 if let Some(value) = payload.get(field) {
                     revised[field] = value.clone();

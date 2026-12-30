@@ -10812,9 +10812,10 @@ and requests use `/assistant/review/requests/{id}`.
 On the person's click, [open the review](examples/workspace-review.js).
 Append `?popup=1` and open a small centered `_blank` window. On a phone
 or when blocked, navigate to the same address
-without the query. Sign-in and MFA return to this decision. The owner can
-return to the app with the registered `return_to` where supported, or use
-browser Back. The server checks the exact address again on return.
+without the query. Sign-in and MFA return to this decision. On a full page,
+the owner can return to the app with the registered `return_to` where
+supported, or use browser Back. The server checks the exact address again
+on return.
 
 The popup tries to close after the server saves approval or decline.
 Closing it early decides nothing. It sends no messages. The browser can
@@ -11000,6 +11001,17 @@ view of the same connections.
 | POST `/{id}/remove` | Send `version`, `digest` and the paused card's `progress.removal_review` as `removal_review` for every hire. Retires the reviewed specialists created by this job except the live coordinator, withdraws their shares and stops setup. A stale review returns the current card without removal for a new decision. Accepts no agent IDs. |
 | GET `/{id}/return` | After a decision, when the card offers `can_return`, fetch the checked `return_to` for this connected app. The request supplies no address. |
 | GET `/pending` | Up to 50 pending creations for this owner. Returns references with progress only. |
+
+For a connected app's new workspace, send `refresh_only: true` to `/edit`
+with the current version, digest and unchanged plan. Omit `daily_starts`.
+The server resolves current access for the saved plan, clears confirmations
+and returns the next draft. The app keeps its receipt and the original
+deadline. A private edit still ends the app's access to results.
+
+During a rolling update, an older server can reject `refresh_only` or
+`draft_only` with 400. Keep the card available for a manual retry with
+the same flag. Dropping it can turn a refresh into a private edit or
+a decline into a stop after someone else approved the draft.
 
 An [existing workspace plan](#workspace-plans-from-a-connected-app)
 has `plan.workspace_id`. The card identifies the workspace in `audience`

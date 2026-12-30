@@ -466,6 +466,7 @@ async fn workspace_plan_private_edits_keep_app_names_only_for_the_same_keys() {
             person,
             id,
             Request::Edit(Edit {
+                refresh_only: false,
                 version,
                 digest: card["digest"].as_str().unwrap().into(),
                 plan: serde_json::from_value(plan.clone()).unwrap(),
@@ -648,6 +649,7 @@ async fn workspace_plan_mixed_team_needs_individual_review_and_edits_detach_the_
         person,
         id,
         Request::Edit(Edit {
+            refresh_only: false,
             version: 1,
             digest: card["digest"].as_str().unwrap().into(),
             plan: serde_json::from_value(edited).unwrap(),

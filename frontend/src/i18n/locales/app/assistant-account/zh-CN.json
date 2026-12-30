@@ -652,6 +652,8 @@
   "Waiting for {{organization}} credit": "正在等待 {{organization}} 补充点数",
   "Waiting time": "等待时间",
   "Waiting won’t free up room.": "等待不会释放额度。",
+  "We couldn’t decline this plan. Try again in a moment.": "未能拒绝此计划。请稍后重试。",
+  "We couldn’t refresh this plan. Try again in a moment.": "未能刷新此计划。请稍后重试。",
   "We couldn’t remove the specialists. Try again in a moment.": "未能移除专家。请稍后重试。",
   "We couldn’t verify the coordinator after removal. Check Workspace settings.": "移除后无法确认当前协调员。请查看工作区设置。",
   "What this role needs": "角色需求",

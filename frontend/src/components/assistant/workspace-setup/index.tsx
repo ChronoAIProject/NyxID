@@ -15,7 +15,7 @@ import { translateUi as t, useUiTranslation } from "@/i18n/use-ui-translation";
 import type { Proposal, Reference } from "@/schemas/workspace-setup";
 import { AssistantButton as Button } from "../ui/button";
 import { DecisionButton } from "../workspace-decision-button";
-import { draft, payerName } from "./labels";
+import { draft, payerName, reviewRetry } from "./labels";
 import { Blocked, Problem } from "./common";
 import { Changes, Diagram } from "./diagram";
 import { Editor } from "./edit";
@@ -181,12 +181,14 @@ export function Card({ card, scope, view, refresh }: {
       onSettled() { lock.current = false; },
     });
   }
-  if (change.error && (scope.review || change.error.message !== "400")) return <Problem error={change.error} retry={() => {
+  const retry = scope.review && reviewRetry(change.error, change.variables);
+  if (change.error && !retry && (scope.review || change.error.message !== "400")) return <Problem error={change.error} retry={() => {
     show(undefined);
     refresh();
     change.reset();
   }} />;
-  const error = change.error && <Problem error={change.error} />;
+  const error = retry ? <p role="alert" className="text-ask">{retry}</p> : change.error && <Problem error={change.error} />;
+  const refreshReview = () => submit(scope.review ? { plan, refresh_only: true } : { plan });
   const startGoal = !chief.open && plan.goal && <Label className="mb-4 flex items-start gap-2">
     <input type="checkbox" className="mt-1 accent-violet-deep" checked={start} onChange={e => setStart(e.target.checked)} />
     {t("Start the goal now")}
@@ -233,7 +235,7 @@ export function Card({ card, scope, view, refresh }: {
       {!card.create_ready && card.daily_starts && <p>{t("Daily limit")} · {card.daily_starts < unlimitedStarts ? t("{{count}} starts in 24 hours", { count: card.daily_starts }) : t("No limit")}</p>}
       {card.needs_review && <div className="space-y-2 text-ask" role="alert">
         <p>{t("Review changes to access or settings for these agents.")} {card.agents.filter(a => card.changed_agents?.includes(a.ref)).map(a => a.name).join(", ")}</p>
-        {editable && <Button variant="quiet" disabled={pending} onClick={scope.review ? refresh : () => submit({ plan })}>{t("Refresh review")}</Button>}
+        {editable && <Button variant="quiet" disabled={pending} onClick={refreshReview}>{t("Refresh review")}</Button>}
       </div>}
       {!approved && <TeamAccess card={card} owner={scope.owner} />}
       {approved && card.agents.filter(a => a.kind === "connected" && a.ready).map(a => <p key={a.ref}>{a.name} · {t("Starts when its runner is connected")}</p>)}
@@ -242,7 +244,7 @@ export function Card({ card, scope, view, refresh }: {
         {canEditPlan && <Button variant="quiet" onClick={() => open({ type: "edit", ref: a.ref })}>{t("Replace agent")}</Button>}
       </div>)}
       {!panel && error}
-      {editable && !card.needs_review && card.refresh_required && <Button variant="quiet" disabled={pending} onClick={scope.review ? refresh : () => submit({ plan })}>{t("Refresh review")}</Button>}
+      {editable && !card.needs_review && card.refresh_required && <Button variant="quiet" disabled={pending} onClick={refreshReview}>{t("Refresh review")}</Button>}
       {card.progress && <Progress card={card} scope={scope} />}
       {!!card.open_roles?.length && <details className="space-y-2" open>
         <summary className="type-body-strong">{t("Open roles")}</summary>

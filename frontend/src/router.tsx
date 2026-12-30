@@ -64,7 +64,7 @@ import { workspaceChatSearch } from "@/lib/assistant/workspace-chat";
 import { ASSISTANT_LAYOUT_ID } from "@/lib/assistant/shell-routes";
 import { parseSkillGallerySearch } from "@/lib/assistant/skill-templates";
 import { discardUnrelatedSkillSetup } from "@/lib/assistant/skill-template-handoff";
-import { resolveTrustedAuthReturnTo, workspaceReviewPath } from "@/lib/return-url";
+import { resumeAuthReturnTo, workspaceReviewPath } from "@/lib/return-url";
 import { parseAuthDeviceSearch } from "@/schemas/auth-device";
 import { nyxbotSearchSchema } from "@/schemas/nyxbot-onboarding";
 import {
@@ -213,12 +213,7 @@ const authLayout = createRoute({
         location.pathname === "/register" && user?.social_provider &&
         (confirmation === "provider" || confirmation === "empty")
       ) return;
-      const returnTo = params.get("return_to");
-      const trusted = resolveTrustedAuthReturnTo(returnTo ?? undefined);
-      if (trusted) {
-        window.location.assign(trusted);
-        return;
-      }
+      if (resumeAuthReturnTo(params.get("return_to") ?? undefined)) return;
       throw redirect({ to: "/assistant" });
     }
   },
