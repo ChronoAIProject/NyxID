@@ -104,6 +104,20 @@ async fn deletion_at_receipt_or_before_permission_ends_setup() {
 }
 
 #[tokio::test]
+async fn deleted_without_parent_ends_a_new_sandbox_job_before_registration() {
+    let t = Box::pin(Case::new()).await;
+    let id = Box::pin(t.new_box()).await;
+    let agent = json!({"id":"writer","owner_id":t.p.user.to_string(),"status":"deleted"});
+    Mock::given(path("/api/v1/agents/writer"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(agent))
+        .with_priority(1)
+        .mount(&t.server)
+        .await;
+    assert_deleted(&t.tick(&id).await);
+    t.assert_no_permission();
+}
+
+#[tokio::test]
 async fn deletion_while_opening_or_accepting_review_closes_the_job() {
     for status in ["deleting", "deleted"] {
         for accepting in [false, true] {

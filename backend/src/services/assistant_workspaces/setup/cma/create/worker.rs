@@ -245,6 +245,20 @@ pub(super) async fn create(
         }
     }
     set.insert("cma.operation", &operation);
+    // A deleted agent may already have lost its parent. Check the exact
+    // owner and ID before journal enrichment requires the parent to exist.
+    let exact = if let Some(id) = &agent {
+        let exact = links.agent(id).await?;
+        if deleted(&exact) {
+            return Err(failed(AGENT_DELETED));
+        }
+        if !parent_matches(form, owner, id, &exact) {
+            return Err(Error::Unavailable);
+        }
+        Some(exact)
+    } else {
+        None
+    };
     if agent.is_some() || value["agent_id"].is_null() {
         // A pending ID is never a permission target. Defer journal enrichment
         // until the successful receipt above, including stored POST replies.
@@ -285,14 +299,7 @@ pub(super) async fn create(
     {
         set.extend(doc! {"cma.action":"sign_in","creation.steps.1.reason":SIGN_IN});
     }
-    if let Some(id) = &agent {
-        let exact = links.agent(id).await?;
-        if deleted(&exact) {
-            return Err(failed(AGENT_DELETED));
-        }
-        if !parent_matches(form, owner, id, &exact) {
-            return Err(Error::Unavailable);
-        }
+    if let (Some(id), Some(exact)) = (&agent, exact) {
         set.insert("cma.parent", parent(&exact));
         if matches!(form.parent, Parent::New {}) {
             let saved = journal(db, h, wire, &links.deployment)
@@ -578,19 +585,20 @@ pub(in crate::services::assistant_workspaces::setup) async fn drive(
     };
     let (active, current) = parts(&after)?;
     let stage = Stage::of(active, current);
-    let observed =
-        if outcome.is_err() && matches!(p.revalidate(state).await, Err(AppError::Forbidden(_))) {
-            Observation::SessionLost
-        } else if stage == Stage::Agent
-            && slot == 2
-            && matches!(outcome, Err(Error::Changed))
-            && h.approved_at
-                .is_none_or(|t| Utc::now() >= t + chrono::Duration::minutes(30))
-        {
-            Observation::ConsentExpired
-        } else {
-            Observation::Attempt(outcome)
-        };
+    let observed = if matches!(outcome, Err(Error::Reason(_, AGENT_DELETED))) {
+        Observation::Attempt(outcome)
+    } else if outcome.is_err() && matches!(p.revalidate(state).await, Err(AppError::Forbidden(_))) {
+        Observation::SessionLost
+    } else if stage == Stage::Agent
+        && slot == 2
+        && matches!(outcome, Err(Error::Changed))
+        && h.approved_at
+            .is_none_or(|t| Utc::now() >= t + chrono::Duration::minutes(30))
+    {
+        Observation::ConsentExpired
+    } else {
+        Observation::Attempt(outcome)
+    };
     let mut kick = false;
     match decide(
         stage,
