@@ -357,6 +357,7 @@ pub(super) struct Prepared {
     pub native: Native,
     pub url: String,
     pub body: Value,
+    pub claude_prefix: Option<super::claude::Prefix>,
 }
 fn vertex_base(project: &str, location: &str) -> String {
     let host = if location == "global" {
@@ -594,11 +595,15 @@ pub(super) fn prepare_with_signatures(
     };
     super::certification::certify(native, &route.target, tariff, request.has_images())?;
     super::certification::request_limits(native, &request.images)?;
+    let mut claude_prefix = None;
     let mut body = match native {
         Native::Gemini => gemini_request(request, signatures)?,
         Native::Claude => {
-            crate::services::pool_ai_service::validate_translated_chat(&request.body, true)?;
             let mut body = crate::services::pool_ai_service::anthropic_request(&request.body)?;
+            super::claude::options(&native_model, &mut body)?;
+            if super::certification::family_contract(&tariff.contract) {
+                claude_prefix = Some(super::claude::restore(&mut body, route, signatures)?);
+            }
             body["max_tokens"] = json!(request.max_output);
             if matches!(route.target, RouteTarget::VertexPublisher { .. }) {
                 body.as_object_mut()
@@ -649,7 +654,12 @@ pub(super) fn prepare_with_signatures(
     {
         return Err(unsupported());
     }
-    Ok(Prepared { native, url, body })
+    Ok(Prepared {
+        native,
+        url,
+        body,
+        claude_prefix,
+    })
 }
 
 pub(super) fn evidence(native: Native, usage: &Value) -> AppResult<Evidence> {
@@ -721,6 +731,7 @@ pub(super) struct Output {
     pub text: String,
     pub calls: Vec<Value>,
     pub signatures: super::signatures::Signatures,
+    pub claude_turn: Option<super::claude::Turn>,
     pub finish: &'static str,
 }
 pub(super) fn gemini_call_signature(
@@ -763,6 +774,7 @@ pub(super) fn output(
         text: String::new(),
         calls: vec![],
         signatures: Default::default(),
+        claude_turn: None,
         finish: "stop",
     };
     let mut call = |name: &Value, args: Value, signature: Option<&str>| -> AppResult<()> {
@@ -789,25 +801,34 @@ pub(super) fn output(
             if body["type"] != "message" {
                 return Err(invalid_response());
             }
-            out.finish = match body["stop_reason"].as_str() {
-                Some("end_turn" | "stop_sequence") => "stop",
-                Some("tool_use") => "tool_calls",
-                Some("max_tokens") => "length",
-                _ => return Err(invalid_response()),
-            };
+            out.finish = super::claude::finish(&body["stop_reason"])?;
+            if body["stop_reason"] == "schema_enforcement_failed" {
+                return Ok(out);
+            }
             let parts = body["content"].as_array().ok_or_else(invalid_response)?;
-            let has_tool = parts.iter().any(|p| p["type"] == "tool_use");
+            let mut thinking = false;
             for p in parts {
                 match p["type"].as_str() {
                     Some("text") => out
                         .text
                         .push_str(p["text"].as_str().ok_or_else(invalid_response)?),
-                    Some("thinking" | "redacted_thinking") if family_contract && !has_tool => {}
-                    Some("tool_use") if p["input"].is_object() => {
+                    Some("thinking" | "redacted_thinking") if family_contract => thinking = true,
+                    Some(kind)
+                        if body["stop_reason"] == "pause_turn"
+                            && super::claude::server_block(kind) => {}
+                    // Never execute partial or refused tools.
+                    Some("tool_use") if matches!(out.finish, "content_filter" | "length") => {}
+                    Some("tool_use") if out.finish == "tool_calls" && p["input"].is_object() => {
                         call(&p["name"], p["input"].clone(), None)?
                     }
                     _ => return Err(invalid_response()),
                 }
+            }
+            if out.finish == "tool_calls" && out.calls.is_empty() {
+                return Err(invalid_response());
+            }
+            if thinking && !out.calls.is_empty() {
+                out.claude_turn = Some(super::claude::Turn::capture(parts, &out)?);
             }
         }
         Native::Responses => {

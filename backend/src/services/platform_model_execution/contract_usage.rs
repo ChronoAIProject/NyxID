@@ -8,9 +8,38 @@ pub(super) fn parse(bytes: &[u8]) -> AppResult<Value> {
     crate::unique_json::from_slice(bytes).map_err(|_| invalid_response())
 }
 
+const CLAUDE_CACHE_COUNTERS: [&str; 2] = ["cache_read_input_tokens", "cache_creation_input_tokens"];
+
+/// A null update leaves the cumulative value unchanged. Remove only the
+/// nullable counters before validating the individual snapshot.
+pub(super) fn claude_stream_update(event: &mut Value) {
+    let usage = match event["type"].as_str() {
+        Some("message_start") => event.pointer_mut("/message/usage"),
+        Some("message_delta") => event.get_mut("usage"),
+        _ => None,
+    };
+    if let Some(fields) = usage.and_then(Value::as_object_mut) {
+        for key in CLAUDE_CACHE_COUNTERS.into_iter().chain(["input_tokens"]) {
+            if fields.get(key).is_some_and(Value::is_null) {
+                fields.remove(key);
+            }
+        }
+    }
+}
+
 fn object<'a>(v: &'a Value, allowed: &[&str]) -> AppResult<&'a serde_json::Map<String, Value>> {
     let o = v.as_object().ok_or_else(invalid_response)?;
-    if o.keys().any(|k| !allowed.contains(&k.as_str())) {
+    if let Some(key) = o.keys().find(|k| !allowed.contains(&k.as_str())) {
+        // Provider keys are untrusted. Log only short schema identifiers.
+        let field = if key.len() <= 64
+            && key.starts_with(|c: char| c.is_ascii_alphabetic())
+            && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            key.as_str()
+        } else {
+            "invalid_identifier"
+        };
+        tracing::warn!(field, "platform_model_unknown_usage_field");
         return Err(invalid_response());
     }
     Ok(o)
@@ -105,18 +134,27 @@ pub(super) fn validate(native: Native, usage: &Value) -> AppResult<()> {
                     "speed",
                 ],
             )?;
-            optional_counters(
-                usage,
-                "cache_creation",
-                &["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"],
-            )?;
-            optional_counters(usage, "output_tokens_details", &["thinking_tokens"])?;
-            if let Some(tools) = usage.get("server_tool_use") {
+            if let Some(cache) = usage.get("cache_creation").filter(|v| !v.is_null()) {
+                counters(
+                    cache,
+                    &["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"],
+                )?;
+            }
+            if let Some(details) = usage.get("output_tokens_details").filter(|v| !v.is_null()) {
+                counters(details, &["thinking_tokens"])?;
+            }
+            if let Some(tools) = usage.get("server_tool_use").filter(|v| !v.is_null()) {
                 zero_counters(tools, &["web_search_requests", "web_fetch_requests"])?;
             }
-            metadata(usage, "service_tier", &["standard"])?;
-            metadata(usage, "speed", &["standard"])?;
-            metadata(usage, "inference_geo", &["global", "us", "eu"])?;
+            for (key, values) in [
+                ("service_tier", &["standard"][..]),
+                ("speed", &["standard"]),
+                ("inference_geo", &["global", "us", "eu"]),
+            ] {
+                if !usage[key].is_null() {
+                    metadata(usage, key, values)?;
+                }
+            }
             &[
                 "input_tokens",
                 "output_tokens",
@@ -261,18 +299,7 @@ pub(super) fn final_response(native: Native, body: &Value, family_contract: bool
     let terminal = match native {
         Native::Responses => matches!(body["status"].as_str(), Some("completed" | "incomplete")),
         Native::Claude => {
-            body["type"] == "message"
-                && matches!(
-                    body["stop_reason"].as_str(),
-                    Some(
-                        "end_turn"
-                            | "max_tokens"
-                            | "stop_sequence"
-                            | "tool_use"
-                            | "pause_turn"
-                            | "refusal"
-                    )
-                )
+            body["type"] == "message" && super::claude::finish(&body["stop_reason"]).is_ok()
         }
         Native::Gemini => {
             body["candidates"].as_array().is_some_and(|c| c.len() == 1)
@@ -295,6 +322,17 @@ pub(super) fn evidence(
     if !super::certification::family_contract(c) {
         return adapters::evidence(native, usage);
     }
+    // Stream updates have already omitted null counters. In a complete JSON
+    // response only explicit cache nulls denote zero. Missing keys stay absent.
+    let mut normalized = std::borrow::Cow::Borrowed(usage);
+    if native == Native::Claude {
+        for key in CLAUDE_CACHE_COUNTERS {
+            if usage.get(key).is_some_and(Value::is_null) {
+                normalized.to_mut()[key] = Value::from(0);
+            }
+        }
+    }
+    let usage = normalized.as_ref();
     validate(native, usage)?;
     let mut e = adapters::evidence(native, usage).map_err(|_| invalid_response())?;
     match native {

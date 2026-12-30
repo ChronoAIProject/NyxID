@@ -2,6 +2,7 @@
 //! gateway; there is no generic proxy target or client-selected route.
 pub(crate) mod adapters;
 pub(crate) mod certification;
+mod claude;
 mod contract_usage;
 mod refusal;
 mod review;
@@ -123,13 +124,19 @@ impl Plan {
             )
             .await?;
         }
-        let mut routes: Vec<_> = routing
-            .routes
-            .into_iter()
-            .filter(|r| r.enabled && adapters::prepare(&model, r, tariff.tariff(), request).is_ok())
-            .collect();
+        let mut routes = Vec::new();
+        let mut rejection = None;
+        for route in routing.routes.into_iter().filter(|r| r.enabled) {
+            match adapters::prepare(&model, &route, tariff.tariff(), request) {
+                Ok(_) => routes.push(route),
+                Err(AppError::BadRequest(message)) if message == claude::FORCED_TOOL_ERROR => {
+                    rejection = Some(AppError::BadRequest(message));
+                }
+                Err(_) => {}
+            }
+        }
         if routes.is_empty() {
-            return Err(adapters::unsupported());
+            return Err(rejection.unwrap_or_else(adapters::unsupported));
         }
         // Priority first, weighted sampling without replacement inside each tier.
         routes.sort_by_key(|r| r.priority);
@@ -301,6 +308,8 @@ pub(crate) struct Accepted {
     lease_lost: CancellationToken,
     response: reqwest::Response,
     native: adapters::Native,
+    claude_prefix: Option<claude::Prefix>,
+    defer_text: bool,
     metered: billing::MeteredProxyContext,
     deadline: Instant,
     _slot: tokio::sync::OwnedSemaphorePermit,
@@ -553,6 +562,7 @@ pub(crate) async fn dispatch(
                         route,
                         prepared.native,
                         certification::family_contract(&plan.tariff.tariff().contract),
+                        request.streaming,
                     )
                     .await;
                     if !refusal.zero_consumption {
@@ -619,6 +629,9 @@ pub(crate) async fn dispatch(
                         lease_lost: lease_lost.clone(),
                         response,
                         native: prepared.native,
+                        claude_prefix: prepared.claude_prefix,
+                        defer_text: prepared.native == adapters::Native::Claude
+                            && claude::enforces_schema(&prepared.body),
                         metered,
                         deadline,
                         _slot: slot,
@@ -626,6 +639,11 @@ pub(crate) async fn dispatch(
                     });
                 }
             }
+        }
+        if last_refusal == Some(404) {
+            return Err(AppError::NotFound(
+                "This model is not available yet.".into(),
+            ));
         }
         if last_refusal == Some(403) {
             return Err(AppError::Forbidden(
@@ -764,6 +782,8 @@ pub(crate) async fn consume(
         lease_lost,
         response,
         native,
+        claude_prefix,
+        defer_text,
         metered,
         deadline,
         _slot,
@@ -790,7 +810,12 @@ pub(crate) async fn consume(
     let mut upstream = response.bytes_stream();
     let read = async {
         while let Some(chunk) = upstream.next().await {
-            let chunk = chunk.map_err(|_| adapters::invalid_response())?;
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                // message_stop completes Messages independently of transport EOF.
+                Err(_) if native == adapters::Native::Claude && decoder.terminal => break,
+                Err(_) => return Err(adapters::invalid_response()),
+            };
             size = size
                 .checked_add(chunk.len())
                 .filter(|n| *n <= maximum)
@@ -819,6 +844,9 @@ pub(crate) async fn consume(
                     checkpoints
                         .model_observation(protocol, evidence, final_report, charges)
                         .await;
+                }
+                if defer_text {
+                    continue;
                 }
                 for text in texts {
                     if text.is_empty() {
@@ -978,11 +1006,29 @@ pub(crate) async fn consume(
     let public = public_usage(&evidence, native)?;
     result?;
     let unavailable = |_| AppError::BillingProviderUnavailable("model_response_unavailable".into());
-    let out = out.map_err(unavailable)?;
+    let mut out = out.map_err(unavailable)?;
+    if let Some(turn) = out.claude_turn.take() {
+        turn.bind(
+            claude_prefix.ok_or_else(adapters::invalid_response)?,
+            &mut out.signatures,
+        )
+        .map_err(unavailable)?;
+    }
     signatures::retain(ctx, &plan.model.public_id, &out.signatures)
         .await
         .map_err(unavailable)?;
     if let Some(sender) = sender {
+        if defer_text && !out.text.is_empty() {
+            sender
+                .send(Ok(adapters::chunk(
+                    json!({"content":out.text}),
+                    None,
+                    &plan.model.public_id,
+                    &ctx.request_id,
+                )))
+                .await
+                .map_err(|_| AppError::ClientDisconnected)?;
+        }
         if !out.calls.is_empty() {
             let calls: Vec<_> = out
                 .calls
