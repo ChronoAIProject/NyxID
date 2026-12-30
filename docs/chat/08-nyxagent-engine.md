@@ -1530,7 +1530,17 @@ Optional per-model `input_modalities` are omitted when unknown. Image planning
 uses the same cache; see [per-model image support](10-uploads.md#per-model-image-support).
 Discovery does not provision a key: users without one initially see the default
 profile. The browser refreshes profiles after a send; a cached fallback can
-remain until its minute expires. No new NyxID environment variable is introduced.
+remain until its minute expires. Concurrent misses for the same database and
+owner share a refresh. A cancelled refresh releases the next waiter.
+
+When restart enrollment is active, a successful first-party model list refresh
+also starts a best-effort capabilities lookup with the existing credential and
+a two-second deadline. This runs outside the list response and skips services
+with billing configuration. When proxy policy requires interactive approval,
+the warmup stops before creating an approval request or sending a notification.
+Foreground requests retain their normal approval checks.
+Cache hits, failed discovery and missing credentials
+schedule no work. Turn admission retains its own deadline and fallback.
 
 ## Steering a running web turn (0.68.0)
 
@@ -1546,7 +1556,10 @@ with image capability discovery, keyed by database, catalog service and base URL
 Only successful deployment metadata is cached; every operation still checks live
 owner/key authority. A failed lookup affects only that turn, keeps its explicit
 image fallback notice, and never disables images or steering for other owners.
-Lookups run outside the cache lock and log only failure class/status metadata.
+Concurrent cold reads for the same owner and destination share successful
+refreshes. Public execution uses its own key scope. A failed or cancelled
+lookup lets a waiter retry with its own credential. Lookups run outside the
+cache lock and log only failure class/status metadata.
 No additional upstream lookup runs on ordinary text turns. Missing/unknown
 steering capability preserves the existing blocked composer and `turn_active`
 response. Existing image protocol fields are unchanged.

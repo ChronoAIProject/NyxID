@@ -122,6 +122,7 @@ pub(crate) async fn cancel(state: &AppState, row: &AssistantConversation) {
                     None,
                     None,
                     TurnOrigin::User,
+                    None,
                 )
                 .await
             }

@@ -489,6 +489,11 @@ pub(super) struct WorkspaceEngine {
 #[derive(Clone)]
 pub(super) struct NyxAgentSubscriberControl;
 
+/// An optional discovery request may only proceed against an unpriced service.
+/// This marker can only reject work, never exempt a request from metering.
+#[derive(Clone, Copy)]
+pub(super) struct CapabilityWarmup;
+
 /// Only the permission engine's transport can construct this in-process ingress.
 #[derive(Clone)]
 struct PermissionIngress {
@@ -3740,6 +3745,11 @@ async fn execute_proxy_inner(
             .get::<crate::services::platform_manager_contract::NyxAgentDestination>(
         ) {
             destination.verify(&resolved.target.service.id, &resolved.target.base_url)?;
+            if request.extensions().get::<CapabilityWarmup>().is_some()
+                && resolved.target.service.billing.is_some()
+            {
+                return Err(AppError::AssistantModelUnavailable);
+            }
         }
         super::invocation_diagnostics::Target::record_request(
             &request,
@@ -4545,6 +4555,7 @@ async fn execute_resolved_proxy_inner<'a>(
         .extensions()
         .get::<crate::services::agent_skill_service::PublicationDispatch>()
         .cloned();
+    let capability_warmup = request.extensions().get::<CapabilityWarmup>().is_some();
     let ornn_preflight = request
         .extensions()
         .get::<super::agent_skills::OrnnSkillPreflight>()
@@ -5897,6 +5908,14 @@ async fn execute_resolved_proxy_inner<'a>(
             }
             return Err(AppError::Forbidden(
                 "Operation denied by approval policy".to_string(),
+            ));
+        }
+        // Speculative discovery never asks the owner to approve a background
+        // request. A later foreground lookup still evaluates normal policy.
+        approval_service::ApprovalOutcome::NeedsApproval(_) if capability_warmup => {
+            request_audit.denied(403);
+            return Err(AppError::Forbidden(
+                "Capability warmup requires approval".into(),
             ));
         }
         approval_service::ApprovalOutcome::NeedsApproval(_) if durable_candidate => {}
