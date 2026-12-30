@@ -884,10 +884,11 @@ each run separate.
 
 **Chat** opens a right-hand panel over the current workspace. The workspace
 keeps its selection, filters, scroll, map position and live updates. The map
-remains interactive beside the panel on desktop. On phones the panel fills
-the available height and traps focus. Close, Escape and Back dismiss it and
-restore focus to the last opener when it still exists. **Open in full page**
-opens the same chat in the assistant.
+remains interactive beside the panel on desktop. Links between the directory,
+workspaces, tasks and views keep the same chat open. On phones the panel fills
+the available height and traps focus. Close, Escape and Back dismiss the panel
+without leaving the current view and restore focus to the last opener when it
+still exists. **Open in full page** opens the same chat in the assistant.
 
 Each panel send or retry uses the current route's `workspace` and, when
 open, `item` for the [private turn](14-guild.md#assistant-workspaces).
