@@ -2274,6 +2274,10 @@ async fn open_children_reconciles_once_and_advances_key_after_signed_closure() {
             remote::settle(&state, db, &row, None).await.unwrap();
             let row = acquire(&state).await;
             assert_eq!(row.finish_attempt, 1);
+            // The part can take longer than the turn that found it.
+            let wait = row.deadline.unwrap().to_chrono() - Utc::now();
+            assert!(wait > chrono::TimeDelta::hours(23), "{wait}");
+            assert_eq!(expired(&row), None);
             let current = remote::Session::resume(&state, db, &row)
                 .await
                 .unwrap()

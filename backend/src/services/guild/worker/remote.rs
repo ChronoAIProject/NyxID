@@ -954,11 +954,14 @@ async fn send_finish(state: &AppState, db: &Database, row: &Run, first: bool) ->
             {
                 // This key is definitively refused. Return to the held lease,
                 // without restarting the model or repeating that submission.
+                // Someone else added the open part, so this turn has no children
+                // of its own. Waiting for that part gets the same time as theirs.
                 let refused = change(
                     db,
                     row,
                     doc! {"phase":"settled","sealed":null,
-                    "open_children":null,"delivery_wait_at":null,"finish_attempt":i64::from(row.finish_attempt)+1},
+                    "open_children":null,"delivery_wait_at":null,"finish_attempt":i64::from(row.finish_attempt)+1,
+                    "deadline":DateTime::from_chrono(Utc::now()+limits::CHILD_WAIT)},
                 )
                 .await?;
                 return defer(db, &refused, Duration::ZERO).await;

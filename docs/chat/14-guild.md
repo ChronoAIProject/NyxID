@@ -3021,7 +3021,9 @@ wait releases the local worker between heartbeats. Show that wait on the
 item and end the wait after 24 hours. Renew the remote lease even for
 an unanswered submission, preserving its exact key and result. A new
 window requires progress under the active share, such as a confirmed
-submission refusal for open children. A heartbeat or a brief return of
+submission refusal for open children. After such a refusal a personal
+goal waits for the open part, which somebody else added, for up to 24 hours,
+the same time as for its own parts. A heartbeat or a brief return of
 the active status alone cannot extend it. A sealed submission that still
 has no answer at expiry ends locally as unknown. Never replace it with
 a different remote operation. Keep both leases, the
