@@ -591,10 +591,11 @@ pub(super) fn timing_query(
         "by":by,"from":args["from"],"to":args["to"],"all":args["all"]
     }))
     .map_err(|_| invalid())?;
+    let bounded = query.all == Some(false);
     query.all = query.all.filter(|all| *all);
     let dated = query.all.is_some() || query.from.is_some() || query.to.is_some();
     if let Some(first) = first {
-        if dated && json!(query) != json!(first) {
+        if (dated && json!(query) != json!(first)) || (bounded && first.all.is_some()) {
             return Err(invalid());
         }
         return Ok(Some(first));

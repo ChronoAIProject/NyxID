@@ -177,7 +177,11 @@ impl Directory {
                     page["next_cursor"] = json!("next");
                 }
                 if second {
-                    page["items"][0]["id"] = json!(format!("dep_{:026}", 2));
+                    page["items"][0]["id"] = json!(if department {
+                        format!("dep_{:026}", 2)
+                    } else {
+                        format!("agt_{:026}", 3)
+                    });
                 }
                 ok(page)
             }
@@ -825,7 +829,7 @@ async fn timing_report_keeps_the_period_and_checks_membership_after_each_page() 
             }
             for next in [same, copied] {
                 let next = c.ok(OPEN, &next).await;
-                assert_eq!(next["items"][0]["id"], format!("dep_{:026}", 2));
+                assert_eq!(next["items"][0]["id"], format!("agt_{:026}", 3));
                 assert_eq!(next.get("from"), page.get("from"));
                 assert_eq!(next.get("to"), page.get("to"));
             }
@@ -862,6 +866,12 @@ fn a_timing_report_keeps_its_default_period_across_midnight() {
     assert_eq!(json!(next), json!(first));
     args["to"] = json!("2026-12-31");
     assert!(timing_query(&args, first, after_midnight).is_err());
+    // An all-time report stays one until its last page.
+    let mut args = json!({"timing":"agent","all":true});
+    let all_time = timing_query(&args, None, after_midnight).unwrap();
+    assert!(timing_query(&args, all_time.clone(), after_midnight).is_ok());
+    args["all"] = json!(false);
+    assert!(timing_query(&args, all_time, after_midnight).is_err());
 }
 
 #[tokio::test]
