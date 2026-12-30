@@ -820,31 +820,69 @@ fn due() -> Document {
     "creation.due_at":{"$lte":bson::DateTime::now()}}
 }
 
-pub(super) async fn sweep(state: &AppState) -> Result<()> {
-    let ordinary = sweep_phase(state, "head").await;
-    let creation = sweep_phase(state, cma::create::PHASE).await;
-    ordinary.and(creation)
-}
-async fn sweep_phase(state: &AppState, phase: &str) -> Result<()> {
+async fn candidates(db: &Database, phase: &str) -> Result<Vec<Document>> {
     let mut filter = due();
     filter.insert("phase", phase);
-    // Use the paused / complete / due_at index. No readiness or claim
-    // traffic on an idle replica.
-    let candidate = state
-        .db
+    Ok(db
         .collection::<Document>(COLLECTION_NAME)
-        .find_one(filter)
-        .sort(doc! {"creation.due_at":1})
+        .find(filter)
+        .sort(doc! {"creation.due_at":1,"_id":1})
         .projection(doc! {"_id":1})
-        .await?;
-    if let Some(row) = candidate {
-        security_readiness_service::require_serving(&state.db, CREATE_READY).await?;
-        if !state.shutdown.is_draining() {
-            let id = row.get_str("_id").map_err(|_| Error::Changed)?;
-            kick(state, id);
+        .limit(4)
+        .await?
+        .try_collect()
+        .await?)
+}
+
+pub(super) async fn sweep(state: &AppState) -> Result<()> {
+    let db = transaction_service::durable_database(&state.db);
+    let mut result = Ok(());
+    let mut checked = false;
+    for phase in ["head", cma::create::PHASE] {
+        let batch = match candidates(&db, phase).await {
+            Ok(rows) if rows.is_empty() => continue,
+            Ok(rows) => rows,
+            Err(error) => {
+                result = Err(error);
+                continue;
+            }
+        };
+        // Idle replicas never check readiness or claim. Dispatch retains
+        // its own live checks. One bad row cannot starve the rest of a batch.
+        if !checked {
+            security_readiness_service::require_serving(&db, CREATE_READY).await?;
+            checked = true;
+        }
+        if phase == cma::create::PHASE {
+            security_readiness_service::require_serving(&db, cma::create::READY).await?;
+        }
+        for row in batch {
+            if state.shutdown.is_draining() {
+                return result;
+            }
+            let Ok(id) = row.get_str("_id") else {
+                result = Err(Error::Changed);
+                continue;
+            };
+            let mut filter = due();
+            filter.extend(doc! {"phase":phase,"_id":id});
+            match claim_due(&db, filter).await {
+                Ok(Some(head)) => {
+                    let worker = state.clone();
+                    state
+                        .shutdown
+                        .spawn_recurring(DbJob::WorkspaceSetup, async move {
+                            if let Some(_work) = worker.shutdown.background() {
+                                let _ = Box::pin(process_claim(&worker, &head)).await;
+                            }
+                        });
+                }
+                Ok(None) => {}
+                Err(error) => result = Err(error),
+            }
         }
     }
-    Ok(())
+    result
 }
 
 async fn claim(db: &Database, id: Option<&str>) -> Result<Option<Proposal>> {
@@ -858,6 +896,10 @@ async fn claim(db: &Database, id: Option<&str>) -> Result<Option<Proposal>> {
         }
         filter.insert("_id", id);
     }
+    claim_due(db, filter).await
+}
+
+async fn claim_due(db: &Database, filter: Document) -> Result<Option<Proposal>> {
     Ok(db
         .collection::<Proposal>(COLLECTION_NAME)
         .find_one_and_update(
@@ -1601,10 +1643,15 @@ async fn process(state: &AppState, id: Option<&str>) -> Result<()> {
     let Some(head) = claim(&db, id).await? else {
         return Ok(());
     };
+    process_claim(state, &head).await
+}
+
+async fn process_claim(state: &AppState, head: &Proposal) -> Result<()> {
+    let db = transaction_service::durable_database(&state.db);
     if head.phase == cma::create::PHASE {
-        return Box::pin(cma::create::drive(state, &head)).await;
+        return Box::pin(cma::create::drive(state, head)).await;
     }
-    if let Err(error) = Box::pin(drive(state, &head)).await {
+    if let Err(error) = Box::pin(drive(state, head)).await {
         if matches!(error, Error::Reason(_, "workspace_stopped")) {
             return Ok(());
         }
@@ -1614,7 +1661,7 @@ async fn process(state: &AppState, id: Option<&str>) -> Result<()> {
         if let Some(run) = &head.creation {
             db.collection::<Proposal>(COLLECTION_NAME)
                 .update_one(
-                    held(&head, run),
+                    held(head, run),
                     doc! {"$set":{"creation.paused":true,"creation.session_id":""}},
                 )
                 .await?;

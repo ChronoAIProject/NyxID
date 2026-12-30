@@ -259,7 +259,7 @@ pub async fn creation_places(
 pub async fn creation_jobs(
     State(state): State<AppState>,
     auth: AuthUser,
-    q: CreationQuery,
+    q: Result<Query<creation::Jobs>, QueryRejection>,
 ) -> Response {
     let Ok(p) = Person::authenticated(&auth) else {
         return reply(Err(Error::Refused));

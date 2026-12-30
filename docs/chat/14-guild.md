@@ -613,9 +613,19 @@ The existing leased job uses a distinct `cma_create` pointer. It seals the
 person, workspace and membership, connection decision, deployment and runtime,
 name, exact prompt, rules, duration, owner access, payer, place, creation bytes,
 nonce and confirmation time. A permanent owner and form key receipt prevents a
-second job. The worker connects only as reviewed. Its next step submits
+second job. At most three jobs per person may be in progress across all
+workspaces, including sign-in and review waits. Confirmation checks the key
+first, then counts unfinished, unstopped jobs under the existing owner write
+fence in the insertion transaction. A full account creates no bot, chat or job.
+Each sweep selects up to four oldest due jobs per phase. Empty scans skip
+readiness checks and claims.
+
+The worker connects only as reviewed. Its next step submits
 [agent creation](12-cma-sessions.md#sandbox-trust-confirmation-and-stranded-requests) and observes one operation.
-Only the resulting ID can receive permission. A matching name or an early ID
+Persist the successful receipt ID before looking up the agent. After an
+uncertain send, settle the original key even if the workspace name, owner
+or role changed. A timeout, throttle or upstream server error retries with
+backoff. Only the resulting ID can receive permission. A matching name or an early ID
 cannot identify success. No model, app, key or ordinary setup proposal can
 authorize the worker to grant access.
 
@@ -626,7 +636,10 @@ membership, role, deployment, runtime, connection and switches. On change or
 loss of session require the signed-in owner to review current details.
 Automatic permission expires 30 minutes after confirmation, including time
 waiting for CMA sign-in. Creation continues. A fresh decision binds the
-current session and review to this job. It can acknowledge an active grant.
+current session and review to this job. Store the digest of the reviewed
+workspace facts and selected place separately. A further change needs a
+fresh review. A review before creation never approves a future grant. A
+review with the agent present can acknowledge an active grant.
 
 Immediately before granting access, the worker conditionally spends the
 confirmation once under the live lease, owner and session fences. This write
@@ -635,7 +648,12 @@ that wins first prevents the grant. After spend use read-back only. Require
 the same active owner grant, agent, workspace, mapping version and expiry.
 An uncertain result cannot authorize another send. Ready requires the current
 grant and one active, enabled owner-only registration for the same member,
-runtime and share with an affirmative start check and no obstacles.
+runtime and share with the Guild start decision for new work. Wait-only
+obstacles such as offline are compatible with registration. A missing,
+partial, ambiguous or blocked result needs another read. Only a complete
+read proving no active permission for the exact mapping can end this step
+early. On session loss after spend or grant, ask only to continue checking
+the job with the new session. Keep the approval time and permission intact.
 
 If confirmation expires or the job is cancelled after mapping and before
 permission, the active mapping remains. It grants no access. A fresh review

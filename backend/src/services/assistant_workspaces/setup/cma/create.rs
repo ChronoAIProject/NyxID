@@ -15,6 +15,7 @@ pub(in crate::services::assistant_workspaces::setup) use worker::drive;
 #[cfg(test)]
 mod tests;
 
+const MAX_OPEN_CREATIONS: u64 = 3;
 pub(crate) const PHASE: &str = "cma_create";
 pub(crate) const READY: &str = "assistant:workspace-cma-agent-create-v1";
 pub(crate) const SLOT: &str = "cma_sandbox_account_slot_occupied";
@@ -339,7 +340,6 @@ pub(crate) async fn confirm(
         if current_choice(state, p, &ctx, &facts, &form, None).await?["review"] != form.review {
             return Err(Error::Changed);
         }
-        let bot = team::ensure_nyxbot(db, &owner).await?;
         let mut head = store::initial_for(
             &owner,
             &format!("nyxa-{}", Uuid::new_v4().simple()),
@@ -372,27 +372,40 @@ pub(crate) async fn confirm(
         });
         head.creation = Some(apply::steps_for(&head, &Plan::default(), p, false, nonce));
         let title = format!("New agent: {}", form.name);
-        let input = (
-            state, db, p, &lookup, &head, &version, &receipt, &bot, &title,
-        );
+        let input = (state, db, p, &lookup, &head, &version, &receipt, &title);
         let (created, r) = transaction_service::run_db_only(
             db,
             &input,
-            |tx, &(state, db, p, lookup, h, v, r, bot, title)| {
+            |tx, &(state, db, p, lookup, h, v, r, title)| {
                 Box::pin(async move {
                     store::recheck(tx, db, &h.user_id, Actor::Human(p)).await?;
                     let rows = db.collection::<Proposal>(COLLECTION_NAME);
                     if let Some(saved) = rows.find_one(lookup.clone()).session(&mut *tx).await? {
-                        return Ok((false, saved));
+                        return Ok(Some((false, saved)));
                     }
-                    Box::pin(plans::chat(state, tx, h, bot, title, "")).await?;
+                    // recheck writes this person's erasure fence. Concurrent
+                    // confirms retry the transaction with a fresh count.
+                    if rows
+                        .count_documents(open_filter(&h.user_id))
+                        .session(&mut *tx)
+                        .await?
+                        >= MAX_OPEN_CREATIONS
+                    {
+                        return Ok(None);
+                    }
+                    let bot = team::ensure_nyxbot_in_session(db, &h.user_id, tx).await?;
+                    Box::pin(plans::chat(state, tx, h, &bot, title, "")).await?;
                     rows.insert_many([h, v, r]).session(&mut *tx).await?;
                     store::audit_plan(tx, db, None, h, "workspace_cma_create").await?;
-                    Ok((true, r.clone()))
+                    Ok(Some((true, r.clone())))
                 })
             },
         )
-        .await?;
+        .await?
+        .ok_or(Error::Reason(
+            StatusCode::CONFLICT,
+            "cma_creation_limit_reached",
+        ))?;
         accepted = created;
         r
     };
@@ -427,6 +440,10 @@ fn parts(h: &Proposal) -> Result<(&Creation, &CmaSetup)> {
 
 async fn progress(state: &AppState, h: &Proposal) -> Result<Value> {
     let (_, payload) = store::open(state, h, 1).await?;
+    describe(state, h, &payload).await
+}
+
+async fn describe(state: &AppState, h: &Proposal, payload: &Value) -> Result<Value> {
     let (run, c) = parts(h)?;
     let step = run
         .steps
@@ -447,13 +464,10 @@ async fn progress(state: &AppState, h: &Proposal) -> Result<Value> {
         "running"
     };
     let login = if c.action.as_deref() == Some("sign_in") {
-        let (deployment, url) =
-            crate::services::assistant_cma_gateway::credential_setup_deployment(
-                &state.db, &h.user_id,
-            )
+        crate::services::assistant_cma_gateway::credential_setup_deployment(&state.db, &h.user_id)
             .await
-            .ok_or(Error::Unavailable)?;
-        (payload["facts"]["deployment"] == deployment).then_some(url)
+            .filter(|(deployment, _)| payload["facts"]["deployment"] == *deployment)
+            .map(|(_, url)| url)
     } else {
         None
     };
@@ -495,12 +509,29 @@ async fn progress(state: &AppState, h: &Proposal) -> Result<Value> {
     )
 }
 
-pub(crate) async fn jobs(state: &AppState, p: Person, q: Query) -> Result<Value> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Jobs {
+    workspace: Option<WorkspaceId>,
+    cursor: Option<String>,
+    open: Option<bool>,
+}
+
+fn open_filter(owner: &str) -> Document {
+    doc! {"user_id":owner,"phase":PHASE,"creation.complete":false,"creation.stopped":{"$ne":true}}
+}
+
+pub(crate) async fn jobs(state: &AppState, p: Person, q: Jobs) -> Result<Value> {
     p.revalidate(state).await?;
-    if q.sandbox.is_some() {
-        return Err(Error::Invalid);
-    }
-    let mut filter = doc! {"user_id":p.user.to_string(),"phase":PHASE,"cma.workspace":q.workspace.as_str(),"expires_at":{"$gt":bson::DateTime::now()}};
+    let owner = p.user.to_string();
+    let open = q.open == Some(true);
+    let mut filter = match (open, q.workspace) {
+        (true, None) if q.cursor.is_none() => open_filter(&owner),
+        (false, Some(ws)) => {
+            doc! {"user_id":&owner,"phase":PHASE,"cma.workspace":ws.as_str(),"expires_at":{"$gt":bson::DateTime::now()}}
+        }
+        _ => return Err(Error::Invalid),
+    };
     if let Some(cursor) = q.cursor {
         let h = load(state, p, &cursor).await?;
         let t = bson::DateTime::from_chrono(h.created_at);
@@ -514,14 +545,26 @@ pub(crate) async fn jobs(state: &AppState, p: Person, q: Query) -> Result<Value>
         .collection::<Proposal>(COLLECTION_NAME)
         .find(filter)
         .sort(doc! {"created_at":-1,"_id":-1})
-        .limit(21)
+        .limit(if open { 0 } else { 21 })
         .await?
         .try_collect()
         .await?;
     let mut items = vec![];
-    for row in rows.iter().take(20) {
-        let view = progress(state, row).await?;
-        items.push(json!({"job":row.id,"name":view["name"],"status":view["status"],"check_first":view["check_first"],"started_at":row.created_at}));
+    for row in rows.iter().take(if open { rows.len() } else { 20 }) {
+        let (_, payload) = store::open(state, row, 1).await?;
+        let view = describe(state, row, &payload).await?;
+        let mut item = json!({"job":row.id,"name":view["name"],"status":view["status"],"started_at":row.created_at});
+        if open {
+            item["workspace"] = view["workspace"].clone();
+            item["workspace_name"] = payload["facts"]["name"].clone();
+            item["can_cancel"] = view["can_cancel"].clone();
+        } else {
+            item["check_first"] = view["check_first"].clone();
+        }
+        items.push(item);
+    }
+    if open {
+        return Ok(json!({"limit":MAX_OPEN_CREATIONS,"jobs":items}));
     }
     Ok(json!({"jobs":items,"next_cursor":(rows.len()>20).then(||&rows[19].id)}))
 }
