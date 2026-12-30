@@ -268,7 +268,7 @@ pub(crate) async fn lookup(
 }
 
 #[cfg(test)]
-pub(super) fn fixture_response(row: &AssistantCmaCreation, result: Value) -> Value {
+pub(in crate::services) fn fixture_response(row: &AssistantCmaCreation, result: Value) -> Value {
     let id = identity(row).unwrap();
     serde_json::json!({"version":1,"deployment":row.deployment_fingerprint,"operation":id.operation,"identity_digest":id.digest,"result":result})
 }

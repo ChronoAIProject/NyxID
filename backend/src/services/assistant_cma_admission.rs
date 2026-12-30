@@ -1354,6 +1354,15 @@ fn creation_refusal_confirms_no_resource(path: &str, status: u16, value: &Value)
         }
 }
 
+pub(super) fn agent_limit_refusal(value: &Value) -> bool {
+    value["status"] == 429
+        && value["code"] == "sandbox_limit_reached"
+        && value["type"] == "https://spec.chrono-ai.fun/cma/1.0/problems/resource-limit-reached"
+        && ["id", "operation_id", "agent_id", "sandbox_id"]
+            .into_iter()
+            .all(|field| value[field].is_null())
+}
+
 /// CMA caches the Sandbox body verdict and owner limit under the exact key and
 /// wire digest. Authentication, budget and buffering failures can precede that
 /// ledger. The Agent lifecycle also decodes the body before consulting its ledger.
@@ -1377,7 +1386,7 @@ fn creation_refusal(
         if creation.covered_key.is_some() {
             return None;
         }
-        serde_json::from_slice(body).ok()?
+        crate::unique_json::from_slice(body).ok()?
     };
     let path = creation.path.as_str();
     if creation_refusal_confirms_no_resource(path, status, &value) {
@@ -1408,6 +1417,11 @@ fn creation_refusal(
         }
         (429, "resource-limit-reached", "sandbox_limit_reached") if sandbox => {
             RefusalEvidence::KeyedOutcome
+        }
+        // POST /agents checks capacity before admission. This proves absence
+        // only for the original dispatch, never for an uncertain earlier one.
+        (429, _, _) if creation.method == "POST" && agent_limit_refusal(&value) => {
+            RefusalEvidence::ThisAttempt
         }
         (415, "json_content_type_required", "json_content_type_required")
         | (422 | 400, "invalid_json", "invalid_json") => RefusalEvidence::ThisAttempt,
@@ -1555,6 +1569,9 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
                     change_creation(&self.db, creation, CreationChange::Receipt(receipt.clone()))
                         .await?;
                 let observed = match receipt {
+                    // The form checkpoints the exact successful receipt under
+                    // its lease before allowing observation to read an agent.
+                    CreationReceipt::Lifecycle(_) if self.setup.is_some() => Ok(()),
                     CreationReceipt::Lifecycle(operation) => {
                         record_creation_observation(
                             &self.db,
@@ -1578,7 +1595,8 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
                 {
                     return Err(error);
                 }
-            } else if (status != http::StatusCode::SERVICE_UNAVAILABLE || same_destination)
+            } else if (status != http::StatusCode::SERVICE_UNAVAILABLE
+                || (same_destination && self.setup.is_none()))
                 && let Some(change) = creation_refusal(creation, status.as_u16(), &headers, &bytes)
             {
                 change_creation(&self.db, creation, change).await?;

@@ -647,6 +647,16 @@ requires `succeeded` for that exact operation. A failed receipt cannot supply
 a grant target. Poll at increasing intervals up to 60 seconds. Credential
 waits keep the same operation and never extend the form's permission.
 
+Use [CMA_CREATION_OUTCOME_EPOCH](../ENV.md) for new Sandbox requests so that
+failure can trigger immediate outcome lookup. Failure and cancellation both
+withdraw an undispatched reservation. A covered cancellation asks CMA to
+cancel and reconcile. Without coverage, the exact first POST /agents 429
+problem of type `resource-limit-reached` with code `sandbox_limit_reached`
+and no IDs proves refusal before admission. A throttle, a refusal on a later
+attempt or a failed lifecycle cannot prove that no Sandbox exists. Keep the
+unproven place held and report `cma_sandbox_slot_held` on the job and choice.
+A confirmed Sandbox instead uses `cma_sandbox_account_slot_occupied`.
+
 When the exact Agent creation operation reports `waiting_for_connection`
 and `connection.services` includes `cma-credentials`, the held, still-creating
 Sandbox includes `setup_requirement: { "kind": "cma_credentials", "login_url": "https://cma.example/auth/login" }`

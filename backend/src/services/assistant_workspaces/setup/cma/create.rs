@@ -18,6 +18,7 @@ mod tests;
 pub(crate) const PHASE: &str = "cma_create";
 pub(crate) const READY: &str = "assistant:workspace-cma-agent-create-v1";
 pub(crate) const SLOT: &str = "cma_sandbox_account_slot_occupied";
+pub(crate) const HELD: &str = "cma_sandbox_slot_held";
 const PARENT: &str = "cma_parent_unavailable";
 const LIMIT: &str = "sandbox_limit_reached";
 const SIGN_IN: &str = "sandbox_credential_setup_required";
@@ -131,6 +132,52 @@ fn choice(
     json!({"parent":parent,"label":label,"blocked_by":block.into_iter().collect::<Vec<_>>(),"review":review})
 }
 
+async fn slot(
+    db: &Database,
+    owner: &str,
+    exclude: Option<&str>,
+    only: Option<&str>,
+) -> Result<Option<&'static str>> {
+    let mut filter = sandboxes::created_filter(owner);
+    filter.insert("occupies_account_slot", true);
+    if let Some(key) = exclude {
+        filter.insert("idempotency_key", doc! {"$ne":key});
+    }
+    if let Some(key) = only {
+        filter.insert("idempotency_key", key);
+    }
+    let row = transaction_service::durable_database(db)
+        .collection::<Document>(crate::models::assistant_cma_sandbox::COLLECTION_NAME)
+        .find_one(filter)
+        .projection(doc! {"cma_sandbox_id":1,"admission_state":1})
+        .await?;
+    Ok(row.map(|r| {
+        if r.get_str("cma_sandbox_id").is_err()
+            && matches!(
+                r.get_str("admission_state"),
+                Ok("reserved" | "creating" | "unknown")
+            )
+        {
+            HELD
+        } else {
+            SLOT
+        }
+    }))
+}
+
+fn same_identity(facts: &Value, original: &Value) -> bool {
+    ["subject", "workspace", "deployment", "runtime"]
+        .iter()
+        .all(|&k| !facts[k].is_null() && facts[k] == original[k])
+}
+
+fn reviewed(c: &CmaSetup, facts: &Value, original: &Value) -> bool {
+    c.reviewed_facts.as_ref().map_or_else(
+        || facts == original,
+        |digest| canonical_digest(facts) == *digest,
+    )
+}
+
 async fn choices(
     state: &AppState,
     p: Person,
@@ -168,16 +215,7 @@ async fn choices(
         out["choices"] = json!(places);
     } else {
         let owner = p.user.to_string();
-        let mut filter = sandboxes::created_filter(&owner);
-        filter.insert("occupies_account_slot", true);
-        if let Some(key) = own_key {
-            filter.insert("idempotency_key", doc! {"$ne":key});
-        }
-        let used = state
-            .db
-            .collection::<Document>(crate::models::assistant_cma_sandbox::COLLECTION_NAME)
-            .count_documents(filter)
-            .await?;
+        let occupied = slot(&state.db, &owner, own_key, None).await?;
         let enabled = flags::personal_flag_enabled(
             &state.db,
             &owner,
@@ -187,14 +225,14 @@ async fn choices(
         let quota = quota(&ctx.links.quota().await.unwrap_or_default());
         let block = if !enabled {
             Some("cma_not_available")
-        } else if used > 0 {
-            Some(SLOT)
-        } else if let Some(q) = &quota {
-            (q["free"] == 0).then_some(LIMIT)
         } else {
-            Some("cma_quota_unavailable")
+            occupied.or_else(|| {
+                quota
+                    .as_ref()
+                    .and_then(|q| (q["free"] == 0).then_some(LIMIT))
+            })
         };
-        out["slot"] = json!({"used":used,"limit":1});
+        out["slot"] = json!({"used":u8::from(occupied.is_some()),"limit":1});
         out["quota"] = json!(quota);
         out["manage_url"] = json!(ctx.links.manage_url().await?);
         out["choices"] = json!([choice(
@@ -208,14 +246,14 @@ async fn choices(
     Ok(out)
 }
 
-async fn check_choice(
+async fn current_choice(
     state: &AppState,
     p: Person,
     ctx: &Context<'_>,
     facts: &Value,
     form: &Form,
     key: Option<&str>,
-) -> Result<()> {
+) -> Result<Value> {
     let sandbox = match &form.parent {
         Parent::Workspace { sandbox_id, .. } => Some(sandbox_id.as_str()),
         _ => None,
@@ -229,26 +267,23 @@ async fn check_choice(
     let selected = matches
         .next()
         .ok_or(Error::Reason(StatusCode::CONFLICT, PARENT))?;
-    for reason in [
-        SLOT,
-        LIMIT,
-        PARENT,
-        "cma_not_available",
-        "cma_quota_unavailable",
-    ] {
+    for reason in [SLOT, HELD, LIMIT, PARENT, "cma_not_available"] {
         if selected["blocked_by"][0] == reason {
-            let status = if matches!(reason, SLOT | LIMIT | PARENT) {
+            let status = if matches!(reason, SLOT | HELD | LIMIT | PARENT) {
                 StatusCode::CONFLICT
             } else {
                 StatusCode::SERVICE_UNAVAILABLE
             };
+            if key.is_some() && reason == "cma_not_available" {
+                return Err(Error::Reason(status, "cma_feature_disabled"));
+            }
             return Err(Error::Reason(status, reason));
         }
     }
-    if matches.next().is_some() || selected["review"] != form.review {
+    if matches.next().is_some() {
         return Err(Error::Changed);
     }
-    Ok(())
+    Ok(selected.clone())
 }
 
 pub(crate) async fn options(state: &AppState, p: Person, q: Query, places: bool) -> Result<Value> {
@@ -301,7 +336,9 @@ pub(crate) async fn confirm(
         if connects != form.connects {
             return Err(Error::Changed);
         }
-        check_choice(state, p, &ctx, &facts, &form, None).await?;
+        if current_choice(state, p, &ctx, &facts, &form, None).await?["review"] != form.review {
+            return Err(Error::Changed);
+        }
         let bot = team::ensure_nyxbot(db, &owner).await?;
         let mut head = store::initial_for(
             &owner,
@@ -423,7 +460,26 @@ async fn progress(state: &AppState, h: &Proposal) -> Result<Value> {
     let poll = (!run.complete && c.action.as_deref() != Some("review"))
         .then_some(step.retry.as_ref().map_or(3, |r| r.delay_seconds));
     let end = c.finished.map(|v| v.to_chrono()).unwrap_or_else(Utc::now);
-    let permission = if c.grant.is_some() {
+    let agent = run.steps[1].result.as_ref().or(c.agent.as_ref());
+    let slot_reason =
+        if run.complete && status != "ready" && payload["form"]["parent"]["kind"] == "new" {
+            slot(&state.db, &h.user_id, None, Some(&run.steps[1].key))
+                .await?
+                .filter(|&reason| reason == HELD)
+        } else {
+            None
+        };
+    let check_first = status != "ready"
+        && ((agent.is_some() && run.complete)
+            || slot_reason.is_some()
+            || (run.steps[1].attempted_at.is_some()
+                && (matches!(
+                    step.reason.as_deref(),
+                    Some("expired" | "creation_cancellation_unavailable")
+                ) || (!run.complete && c.operation.is_none()))));
+    let permission = if step.reason.as_deref() == Some("cma_permission_absent") {
+        "none"
+    } else if c.grant.is_some() {
         "granted"
     } else if c.spent.is_some() {
         "unknown"
@@ -434,7 +490,7 @@ async fn progress(state: &AppState, h: &Proposal) -> Result<Value> {
         json!({"job":h.id,"workspace":c.workspace,"name":payload["form"]["name"],"revision":run.epoch,"status":status,
         "step":step.kind,"phase":c.phase,"started_at":h.created_at,"elapsed_seconds":(end-h.created_at).num_seconds().max(0),
         "poll_after_seconds":poll,"can_cancel":!run.complete && c.spent.is_none() && c.grant.is_none(),"action":c.action,
-        "reason":step.reason,"login_url":login,"agent_id":run.steps[1].result,"registration_id":run.steps[3].result,
+        "reason":step.reason,"slot_reason":slot_reason,"check_first":check_first,"login_url":login,"agent_id":agent,"registration_id":run.steps[3].result,
         "permission":permission,"expires_at":c.expiry}),
     )
 }
@@ -465,7 +521,7 @@ pub(crate) async fn jobs(state: &AppState, p: Person, q: Query) -> Result<Value>
     let mut items = vec![];
     for row in rows.iter().take(20) {
         let view = progress(state, row).await?;
-        items.push(json!({"job":row.id,"name":view["name"],"status":view["status"],"started_at":row.created_at}));
+        items.push(json!({"job":row.id,"name":view["name"],"status":view["status"],"check_first":view["check_first"],"started_at":row.created_at}));
     }
     Ok(json!({"jobs":items,"next_cursor":(rows.len()>20).then(||&rows[19].id)}))
 }

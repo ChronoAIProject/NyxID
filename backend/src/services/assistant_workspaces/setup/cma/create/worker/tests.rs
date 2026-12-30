@@ -43,3 +43,47 @@ fn failures_cannot_supply_a_receipt() {
         Err(failed("cma_creation_failed"))
     );
 }
+
+#[test]
+fn uncertainty_waits_at_every_stage() {
+    use decision::{Decision::*, Observation::*, Stage::*};
+    for stage in [Before, Sent, Agent, Permission] {
+        for e in [
+            Error::Unavailable,
+            Error::Busy,
+            Error::Invalid,
+            Error::Reason(StatusCode::CONFLICT, "partial"),
+        ] {
+            assert!(matches!(
+                decide(stage, Attempt(Err(e)), false, false),
+                Retry(_)
+            ));
+        }
+        assert_eq!(
+            decide(stage, Attempt(Ok(None)), true, false),
+            Fail("expired")
+        );
+        for status in [429, 500, 502, 503, 504] {
+            assert_eq!(
+                receipt(&json!({"code":LIMIT}), None, status),
+                Err(Error::Unavailable)
+            );
+        }
+    }
+    assert!(matches!(
+        decide(Sent, Attempt(Err(Error::Changed)), false, false),
+        Retry(_)
+    ));
+    assert!(matches!(
+        decide(Permission, Attempt(Err(Error::Changed)), false, true),
+        Retry(_)
+    ));
+    assert_eq!(decide(Permission, Cancel, false, true), Reject);
+    assert_eq!(
+        decide(Permission, SessionLost, false, true),
+        Review("session_review_required")
+    );
+    let body = json!({"id":"other","status":"failed","failure":{"code":LIMIT}});
+    assert_eq!(receipt(&body, Some("op"), 200), Err(Error::Changed));
+    assert_eq!(receipt(&body, Some("op"), 503), Err(Error::Unavailable));
+}

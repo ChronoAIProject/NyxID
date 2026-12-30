@@ -119,6 +119,8 @@ pub(crate) struct Grant {
 struct Page<T> {
     items: Vec<T>,
     next: Option<String>,
+    #[serde(default)]
+    partial: bool,
 }
 
 fn valid(s: &str) -> bool {
@@ -161,6 +163,16 @@ impl Grant {
         self.state == Status::Unknown
             || self.access == Access::Unknown
             || self.end.as_ref().is_some_and(|e| e.phase == Phase::Unknown)
+    }
+    pub fn ended_for(&self, share: &Share) -> bool {
+        self.ended()
+            && !self.unavailable()
+            && self.mapping_version == share.mapping_version
+            && self.agent_id == share.current_agent_id
+            && self
+                .end
+                .as_ref()
+                .is_some_and(|end| end.phase == Phase::Done)
     }
     pub fn ended(&self) -> bool {
         self.state == Status::Ended
@@ -391,8 +403,12 @@ impl<'a> Links<'a> {
         )
         .await
         .map_err(|e| match e {
-            AppError::CmaSandboxSlotOccupied { .. } => {
-                Error::Reason(StatusCode::CONFLICT, create::SLOT)
+            AppError::CmaSandboxSlotOccupied { details, .. } => {
+                let reason = match details["holding"].as_str() {
+                    Some("creation_unknown" | "creation_in_progress") => create::HELD,
+                    _ => create::SLOT,
+                };
+                Error::Reason(StatusCode::CONFLICT, reason)
             }
             other => other.into(),
         })?;
@@ -459,7 +475,7 @@ impl<'a> Links<'a> {
             (200 | 201, _) => Ok((status, body.map_err(gateway_error)?)),
             (404, _) | (403, Some("guild_share_owner_session_required")) => Err(NOT_READY),
             (409, _) => Err(Error::Changed),
-            (400 | 401 | 403 | 422 | 503, _) => Err(REFUSED),
+            (400 | 401 | 403 | 422, _) => Err(REFUSED),
             _ => Err(Error::Unavailable),
         }
     }
@@ -515,7 +531,7 @@ impl<'a> Links<'a> {
                 )
                 .await?;
             let page: Page<Share> = decode(body)?;
-            if page.items.len() > 100 {
+            if page.partial || page.items.len() > 100 {
                 return Err(Error::Unavailable);
             }
             for share in page.items {
@@ -615,7 +631,7 @@ impl<'a> Links<'a> {
             )
             .await?;
         let mut page: Page<Grant> = decode(body)?;
-        if page.items.len() > 1 || (page.items.is_empty() && page.next.is_some()) {
+        if page.partial || page.items.len() > 1 || (page.items.is_empty() && page.next.is_some()) {
             return Err(Error::Unavailable);
         }
         page.items.pop().map(|g| g.checked(share)).transpose()

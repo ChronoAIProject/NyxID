@@ -57,6 +57,12 @@ pub struct Proposal {
 pub struct CmaSetup {
     pub workspace: String,
     pub operation: Option<String>,
+    /// A successful receipt is durable before checking its parent or the journal.
+    pub agent: Option<String>,
+    pub reviewed_facts: Option<String>,
+    pub reviewed_connects: Option<bool>,
+    pub reviewed_choice: Option<String>,
+    pub grant_version: Option<i64>,
     pub parent: Option<String>,
     pub phase: Option<String>,
     pub action: Option<String>,

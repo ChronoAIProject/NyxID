@@ -38,13 +38,13 @@ async fn snapshot<'a>(
     {
         return Err(Error::Missing);
     }
-    if facts["deployment"] != original["deployment"]
-        || facts["runtime"] != original["runtime"]
-        || (connects && run.steps[0].result.is_some())
-    {
+    if !same_identity(&facts, original) {
+        return Err(Error::Unavailable);
+    }
+    if connects && run.steps[0].result.is_some() {
         return Err(Error::Changed);
     }
-    let mut view = json!({"workspace":form.workspace,"workspace_name":facts["name"],"payer":"self","access":"owner",
+    let mut view = json!({"session_only":false,"owner":facts["owner"],"role":facts["role"],"place":null,"workspace":form.workspace,"workspace_name":facts["name"],"payer":"self","access":"owner",
         "agent_id":null,"name":form.name,"preset":form.preset,"duration_days":form.duration_days,
         "connects":connects,"active_until":null,"can_confirm":true});
     let mut share = None;
@@ -62,6 +62,7 @@ async fn snapshot<'a>(
         {
             return Err(Error::Changed);
         }
+        view["place"] = json!(agent.workspace_id);
         view["agent_id"] = json!(id);
         view["name"] = json!(agent.name.as_deref().ok_or(Error::Changed)?);
         view["preset"] = json!(links::preset(&agent).ok_or(Error::Changed)?);
@@ -97,27 +98,63 @@ pub(crate) async fn review(
     gate(state, p).await?;
     let h = load(state, p, id).await?;
     let (run, c) = parts(&h)?;
-    if c.action.as_deref() != Some("review") || run.complete || c.spent.is_some() {
+    if c.action.as_deref() != Some("review") || run.complete {
         return Err(Error::Conflict);
     }
-    let (_, payload) = store::open(state, &h, 1).await?;
-    let form = serde_json::from_value(payload["form"].clone()).map_err(|_| Error::Changed)?;
-    let mut view = snapshot(state, p, &h, &form, &payload["facts"]).await?.view;
-    let digest = view["review"].take();
-    view["review"] = json!(canonical_digest(&json!([digest, run.epoch])));
-    let Some(accept) = accept else {
-        return Ok(view);
-    };
-    if view["can_confirm"] != true
-        || view["review"] != accept.review
-        || accept.duration_days != view["active_until"].is_null().then_some(form.duration_days)
-    {
-        return Err(Error::Changed);
-    }
     let mut filter = apply::identity(&h);
-    filter.extend(doc!{"creation.epoch":run.epoch,"cma.action":"review","cma.spent":null,"created_at":{"$gt":apply::later(-86400)}});
-    let set = doc! {"approved_at":bson::DateTime::now(),"cma.review":digest.as_str().ok_or(Error::Changed)?,"cma.action":null,
-    "creation.due_at":bson::DateTime::now(),"creation.session_id":p.sid.to_string(),"creation.steps.2.reason":null};
+    filter.extend(doc!{"creation.epoch":run.epoch,"cma.action":"review","created_at":{"$gt":apply::later(-86400)}});
+    let slot = run
+        .steps
+        .iter()
+        .position(|s| s.result.is_none())
+        .ok_or(Error::Conflict)?;
+    let mut set = doc! {"cma.action":null,"creation.due_at":bson::DateTime::now(),"creation.session_id":p.sid.to_string(),format!("creation.steps.{slot}.reason"):null};
+    if c.spent.is_some() || c.grant.is_some() {
+        // Only rebind the session. A lost answer, changed share or new login
+        // cannot reset the spend or prolong the permission.
+        let token = canonical_digest(&json!([
+            h.user_id, h.id, run.epoch, p.sid, c.spent, c.grant, c.expiry
+        ]));
+        let Some(accept) = accept else {
+            return Ok(json!({"workspace":c.workspace,"session_only":true,"review":token}));
+        };
+        if accept.review != token || accept.duration_days.is_some() {
+            return Err(Error::Changed);
+        }
+        filter.extend(doc! {"cma.spent":&c.spent,"cma.grant":&c.grant,"cma.expiry":&c.expiry});
+    } else {
+        let (_, payload) = store::open(state, &h, 1).await?;
+        let form: Form =
+            serde_json::from_value(payload["form"].clone()).map_err(|_| Error::Changed)?;
+        let Snapshot {
+            ctx,
+            facts,
+            mut view,
+            ..
+        } = snapshot(state, p, &h, &form, &payload["facts"]).await?;
+        let choice = if run.steps[1].attempted_at.is_none() && c.operation.is_none() {
+            let choice =
+                current_choice(state, p, &ctx, &facts, &form, Some(&run.steps[1].key)).await?;
+            view["place"] = choice["label"].clone();
+            Some(choice["review"].as_str().ok_or(Error::Changed)?.to_owned())
+        } else {
+            None
+        };
+        let digest = view["review"].take();
+        view["review"] = json!(canonical_digest(&json!([digest, run.epoch, choice, view])));
+        let Some(accept) = accept else {
+            return Ok(view);
+        };
+        if view["can_confirm"] != true
+            || view["review"] != accept.review
+            || accept.duration_days != view["active_until"].is_null().then_some(form.duration_days)
+        {
+            return Err(Error::Changed);
+        }
+        filter.extend(doc! {"cma.spent":null,"cma.grant":null});
+        set.extend(doc!{"approved_at":bson::DateTime::now(),"cma.review":digest.as_str().ok_or(Error::Changed)?,
+            "cma.reviewed_facts":canonical_digest(&facts),"cma.reviewed_connects":view["connects"].as_bool(),"cma.reviewed_choice":choice});
+    }
     let saved = transaction_service::durable_database(&state.db)
         .collection::<Proposal>(COLLECTION_NAME)
         .update_one(filter, doc! {"$set":set,"$inc":{"creation.epoch":1_i64}})
@@ -229,12 +266,34 @@ pub(super) async fn execute(
         grant,
         review,
     } = snapshot(state, p, h, form, original).await?;
-    let (share_id, grant_id, until) = if let (Some(s), Some(g)) = (&share, &grant) {
+    if (c.spent.is_some() || c.grant.is_some())
+        && let Some(s) = &share
+    {
+        let exact = if let Some(spent) = &c.spent {
+            spent.get_str("share").ok() == Some(s.share_id.as_str())
+                && spent.get_i64("version").ok() == Some(s.mapping_version as i64)
+        } else {
+            run.steps[2].result.as_ref() == Some(&s.share_id)
+                && c.grant_version == Some(s.mapping_version as i64)
+        };
+        if exact && s.state == State::Active && grant.as_ref().is_none_or(|g| g.ended_for(s)) {
+            return Err(Error::Reason(StatusCode::CONFLICT, "cma_permission_absent"));
+        }
+    }
+    let (share_id, grant_id, until, version) = if let (Some(s), Some(g)) = (&share, &grant) {
         if view["active_until"].is_null() {
             return Err(Error::Changed);
         }
         if let Some(saved) = &c.grant {
-            if saved != &g.grant_id || run.steps[2].result.as_ref() != Some(&s.share_id) {
+            if saved != &g.grant_id
+                || run.steps[2].result.as_ref() != Some(&s.share_id)
+                || c.grant_version
+                    .is_some_and(|v| v != s.mapping_version as i64)
+                || json!(c.expiry) != json!(g.expires_at)
+                || c.spent
+                    .as_ref()
+                    .is_some_and(|spent| !recovered(spent, s, g))
+            {
                 return Err(Error::Changed);
             }
             return ctx.registration(&s.share_id).await.map(Some);
@@ -251,7 +310,12 @@ pub(super) async fn execute(
         {
             return Err(Error::Changed);
         }
-        (s.share_id.clone(), g.grant_id.clone(), json!(g.expires_at))
+        (
+            s.share_id.clone(),
+            g.grant_id.clone(),
+            json!(g.expires_at),
+            s.mapping_version as i64,
+        )
     } else {
         if c.spent.is_some() || c.grant.is_some() {
             return Err(Error::Changed);
@@ -309,8 +373,11 @@ pub(super) async fn execute(
                 .ok_or(Error::Unavailable)?
                 .into(),
             reply["grant"]["expires_at"].clone(),
+            reply["share"]["mapping_version"]
+                .as_i64()
+                .ok_or(Error::Unavailable)?,
         )
     };
-    set.extend(doc! {"cma.grant":grant_id,"cma.expiry":until.as_str().ok_or(Error::Unavailable)?});
+    set.extend(doc! {"cma.grant":grant_id,"cma.grant_version":version,"cma.expiry":until.as_str().ok_or(Error::Unavailable)?});
     Ok(Some(share_id))
 }

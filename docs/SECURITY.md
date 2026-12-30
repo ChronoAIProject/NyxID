@@ -380,7 +380,11 @@ The single owner-only permission is limited to the agent returned by this
 job's creation request. Recheck current authority after mapping and spend
 the decision once within 30 minutes of confirmation. An expired or revoked
 session cannot give access. Require a new signed-in review when needed.
-A lost reply permits read-back only. Existing-agent links still require
+A lost permission reply permits read-back only. After spend or an observed
+grant a session review binds the new live session to the same job. It cannot
+change consent, duration, mapping, grant or expiry. Before spend, reviews
+bind current workspace facts separately from the sealed request. Deployment,
+runtime, workspace ID and person stay fixed. Existing-agent links still require
 foreground decisions.
 
 The [destination rule](#identity-assertion-destination) still applies. A linked connection must resolve to the catalog base URL before any catalog-defined target selection. A private endpoint override, custom connection or another owner's node cannot acquire the new fields. The same checks apply before direct and node dispatch for HTTP, WebSocket and MCP. Shared connections still require identity propagation to be disabled. Standalone LLM gateway requests do not send an identity token. Model calls through the proxy use its normal policy. Request-bound resource proofs remain separate.

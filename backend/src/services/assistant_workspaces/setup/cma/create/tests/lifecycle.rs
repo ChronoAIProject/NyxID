@@ -21,6 +21,10 @@ struct Remote {
     grant_calls: usize,
     grant_time: Option<chrono::DateTime<Utc>>,
     lost: bool,
+    grant_unavailable: bool,
+    limit: bool,
+    signed_in: bool,
+    created: std::collections::HashSet<String>,
     lose_creation: bool,
     changed: bool,
     waiting: bool,
@@ -37,6 +41,7 @@ impl Remote {
         let route = r.url.path().strip_prefix("/api/v1/").unwrap();
         match (method, route) {
             ("GET", "account/quota") => ok(json!({"sandboxes":self.quota})),
+            ("GET", "sandboxes") if self.limit && !self.signed_in => ok(json!({"items":[]})),
             ("GET", "sandboxes") => ok(json!({"items":[sandbox]})),
             ("GET", "sandboxes/box") => ok(sandbox),
             ("GET", "sandboxes/box/workspaces") => {
@@ -53,6 +58,13 @@ impl Remote {
                     r.headers["idempotency-key"].to_str().unwrap().into(),
                     r.body.clone(),
                 ));
+                if self.limit {
+                    return ResponseTemplate::new(429).set_body_json(json!({
+                        "type":"https://spec.chrono-ai.fun/cma/1.0/problems/resource-limit-reached",
+                        "status":429,"code":"sandbox_limit_reached"}));
+                }
+                self.created
+                    .insert(self.creations.last().unwrap().0.clone());
                 if self.lose_creation && self.creations.len() == 1 {
                     return ResponseTemplate::new(502);
                 }
@@ -106,7 +118,9 @@ impl Remote {
                     "access":"owner","state":"active","end":null,"expires_at":body["expires_at"],"granted_at":now,
                     "mapping_version":1,"used_today":0,"used_total":0,"resets_at":now}),
                 );
-                if self.lost {
+                if self.grant_unavailable {
+                    ResponseTemplate::new(503)
+                } else if self.lost {
                     ResponseTemplate::new(201).set_body_string("{")
                 } else {
                     ok(self.grant.clone().unwrap())
@@ -377,15 +391,12 @@ async fn occupied_slot_and_unknown_quota_still_offer_existing_places() {
     };
     let view = first().await.unwrap();
     assert_eq!(view["quota"], Value::Null);
-    assert_eq!(
-        view["choices"][0]["blocked_by"],
-        json!(["cma_quota_unavailable"])
-    );
+    assert_eq!(view["choices"][0]["blocked_by"], json!([]));
     assert_eq!(t.remote.lock().unwrap().place_reads, 0);
     t.remote.lock().unwrap().quota = Some(json!({"used":5,"limit":8,"available":3}));
     let db = &t.state.db;
     db.collection::<Document>(crate::models::assistant_cma_sandbox::COLLECTION_NAME)
-        .insert_one(doc!{"source":sandboxes::NYXID_CREATED_SOURCE,"user_id":t.p.user.to_string(),"occupies_account_slot":true}).await.unwrap();
+        .insert_one(doc!{"source":sandboxes::NYXID_CREATED_SOURCE,"user_id":t.p.user.to_string(),"occupies_account_slot":true,"cma_sandbox_id":"box","admission_state":"associated"}).await.unwrap();
     let view = first().await.unwrap();
     assert_eq!(view["slot"]["used"], 1);
     assert_eq!(view["choices"][0]["blocked_by"], json!([SLOT]));
@@ -688,3 +699,5 @@ async fn cancel_between_mapping_and_dispatch_leaves_no_permission() {
     assert_eq!(remote.share.as_ref().unwrap()["state"], "active");
     assert_eq!(remote.grant_calls, 0);
 }
+
+mod repairs;

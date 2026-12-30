@@ -164,8 +164,15 @@ async fn collect(
         } else {
             answer?
         };
-        let page: Page<Value> = parse(&bytes)?;
-        if page.items.len() > PAGE_SIZE {
+        #[derive(Deserialize)]
+        struct ReadPage {
+            #[serde(default)]
+            partial: bool,
+            #[serde(flatten)]
+            page: Page<Value>,
+        }
+        let ReadPage { partial, page } = parse(&bytes)?;
+        if partial || page.items.len() > PAGE_SIZE {
             return Err(Error::Unavailable);
         }
         rows.extend(page.items);

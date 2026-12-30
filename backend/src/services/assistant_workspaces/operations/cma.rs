@@ -108,6 +108,9 @@ async fn membership(
             .send(state, person)
             .await?,
     )?;
+    if me.partial && publishing {
+        return Err(Error::Reason(StatusCode::CONFLICT, "partial"));
+    }
     if me.subject != person.user.to_string() || !me.person_present {
         return Err(Error::Refused);
     }
@@ -240,8 +243,10 @@ impl<'a> Context<'a> {
             .and_then(|w| w.cma_runtime.as_ref())
             .ok_or(Error::Changed)?;
         if row["runtime_id"] != runtime.as_str()
-            || row["may_start"]["allowed"] != true
-            || row["may_start"]["obstacles"] != json!([])
+            || !crate::services::guild::assignment::allows_start(
+                &serde_json::from_value(row["may_start"].clone())
+                    .map_err(|_| Error::Unavailable)?,
+            )
         {
             return Err(Error::Changed);
         }
@@ -798,7 +803,15 @@ pub(in crate::services::assistant_workspaces) async fn change_from(
     } else {
         expires
     };
-    let grant = give(&ctx, &share, opened, last.as_ref(), review, expires).await?;
+    let grant = give(
+        &ctx,
+        &share,
+        opened && permit.is_none(),
+        last.as_ref(),
+        review,
+        expires,
+    )
+    .await?;
     remember(
         &state.db,
         &ctx.person.user.to_string(),
