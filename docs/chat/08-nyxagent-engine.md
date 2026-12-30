@@ -24,7 +24,8 @@ separately. For perceived latency, compare the server's first nonblank
 text, and a response header alone does not indicate either milestone.
 
 For a direct slug proxy callback, `Proxy exchange phase diagnostics` reports
-integer milliseconds. `authentication_ms` measures the extractor before the
+integer milliseconds for the original phases. `authentication_ms` measures
+the extractor before the
 handler starts `target_resolution_admission_ms`. That interval ends at the
 forwarding marker. It includes `connection_resolution_ms`,
 `execution_permission_ms`, `assistant_admission_ms`, `billing_admission_ms`,
@@ -35,6 +36,12 @@ Two measurements overlap those phases. `credential_load_ms` totals platform
 rate limiting and credential decryption, including reloads during revalidation.
 `funding_transaction_ms` measures the transaction within billing admission.
 Skipped phases report zero. The final send guards run in the downstream interval.
+Direct model response diagnostics also report `model_http_attempts` and optional
+`model_final_revalidate_us`, `model_dispatch_permit_us` and
+`model_http_headers_us` in microseconds. These are totals for completed
+operations since the last forwarding marker. A missing field means there
+was no completed observation. HTTP time includes all followed redirects
+and does not establish when the model generated its first token.
 Streaming responses retain the timing snapshot through termination.
 The [private metrics contract](../SERVICE_MONITORING.md#listener-and-metric-contract)
 defines MongoDB command counts and cumulative client time for these phases.
