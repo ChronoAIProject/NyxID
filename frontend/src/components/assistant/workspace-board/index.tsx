@@ -1,6 +1,7 @@
 import { useEffect, useId, useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { CheckCircle2, CircleAlert, CircleDashed, CircleDot, CircleSlash2, Clock3, FileCheck2, Hand } from "lucide-react";
+import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/native-select";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { useWorkspacePages, useWorkspaceSnapshot, type Board, type WorkspacePages } from "@/hooks/use-assistant-workspaces";
@@ -16,7 +17,7 @@ import { card, focus } from "../workspace-map/canvas";
 import { WorkReview } from "../workspace-reviews";
 import { myAsk, waiting } from "../workspace-map/model";
 import { Avatar } from "../workspace-map/team";
-import { asksByItem, claims, columnOf, columns, latest, openStatuses, sorted, type Column } from "./model";
+import { asksByItem, claims, columnOf, columns, defaultPeriod, finishedIn, latest, openStatuses, periods, sorted, type Column, type Period } from "./model";
 
 const route = "/assistant/workspaces";
 const secondary = "type-secondary text-text-tertiary";
@@ -52,6 +53,16 @@ function heading(column: Column) {
   }
 }
 
+function periodName(period: Period) {
+  switch (period) {
+    case "1": return t("Last 24 hours");
+    case "7": return t("Last 7 days");
+    case "30": return t("Last 30 days");
+    case "date": return t("Since a date");
+    case "": return t("Any time");
+  }
+}
+
 function useWork(board: Board, status: string) {
   return useWorkspacePages({ ...board, view: "work", filters: { status } }, workItem);
 }
@@ -73,6 +84,8 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
   const [filters, setFilters] = useState({ department: "", agent: "", goal: "", goals: false });
   const [chosen, choose] = useState<Column>();
   const [shown, show] = useState(doneAtFirst);
+  const [period, setPeriod] = useState<Period>(defaultPeriod);
+  const [day, setDay] = useState("");
   const headings = useId();
   const [backlog, queued, working, paused, review] = [
     useWork(board, openStatuses[0]), useWork(board, openStatuses[1]), useWork(board, openStatuses[2]),
@@ -122,6 +135,8 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
   const filtered = !!(filters.department || filters.agent || filters.goal || filters.goals);
   const lanes = new Map<Column, Item[]>(columns.map(column => [column, []]));
   for (const item of visible) lanes.get(columnOf(item, mine(item)))!.push(item);
+  const everFinished = lanes.get("done")!;
+  lanes.set("done", everFinished.filter(finishedIn(period, day)));
 
   const byName = (a: [string, string], b: [string, string]) => a[1].localeCompare(b[1]);
   const groupChoices = [...new Set(every.map(group))].filter(id => id !== undefined)
@@ -194,6 +209,7 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
     let body: ReactNode = null;
     if (rows.length) body = <ul className="space-y-2">{visibleRows.map(item => entry(item, column))}</ul>;
     else if (loading) body = <p role="status" className={`px-1 ${secondary}`}>{t("Loading…")}</p>;
+    else if (column === "done" && everFinished.length) body = <p className={`px-1 ${secondary}`}>{t("Nothing finished in this time")}</p>;
     else if (!unread(column)) body = <p className={`px-1 ${secondary}`}>{t("Nothing here")}</p>;
     return <section key={column} aria-labelledby={headings + column}
       className="flex min-w-0 flex-col gap-2 rounded-[18px] bg-quiet p-2 md:w-64 md:shrink-0">
@@ -201,6 +217,9 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
         <Icon aria-hidden className={`size-4 ${tone}`} />{title}
         <span className={secondary}>{rows.length}{unread(column) && "+"}</span>
       </h2>
+      {column === "done" && period && (period !== "date" || day) && <p className={`px-1 ${secondary}`}>
+        {period === "date" ? t("Since {{date}}", { date: new Date(day + "T00:00").toLocaleDateString(getFormattingLocale()) }) : periodName(period)}
+      </p>}
       {body}
       {(hidden || (!!next.length && (column === "done" || !continued.length))) && <Button variant="quiet"
         disabled={next.some(q => q.isFetchingNextPage)}
@@ -225,6 +244,12 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
         change={next => setFilters({ ...filters, goal: next })} />
       <Button variant={filters.goals ? "tint" : "quiet"} aria-pressed={filters.goals}
         onClick={() => setFilters({ ...filters, goals: !filters.goals })}>{t("Goals only")}</Button>
+      <NativeSelect aria-label={t("Finished in")} value={period} onChange={e => { setPeriod(e.target.value as Period); show(doneAtFirst); }}
+        className={`assistant-ui max-w-60 truncate rounded-full border-none bg-quiet type-secondary-emphasis focus-visible:outline-solid ${focus}`}>
+        {periods.map(choice => <option key={choice} value={choice}>{t("Done: {{time}}", { time: periodName(choice) })}</option>)}
+      </NativeSelect>
+      {period === "date" && <Input type="date" aria-label={t("Finished since")} value={day} className="assistant-ui w-auto"
+        onChange={e => { setDay(e.target.value); show(doneAtFirst); }} />}
       {filtered && <Button variant="text" onClick={() => setFilters({ department: "", agent: "", goal: "", goals: false })}>{t("Clear filters")}</Button>}
     </div>
     {!!errors.length && <p role="alert" className="flex flex-wrap items-center gap-2 type-secondary">

@@ -1364,6 +1364,9 @@ and **Done**. An item is in one column only. It is in **Needs you** while
 someone asked this person about it or they can give the pending permission.
 Only the personal agent's owner gets `approval_agent` with the item.
 Failed, canceled and rejected work is in **Done** with its own mark.
+**Done** shows the last 7 days until the person chooses the last 24 hours,
+the last 30 days, a first day or any time in the filter row. The other
+columns have no age limit, and work without a known end stays visible.
 
 On the Board, List, Map and work page, **Review** opens the exact personal
 permission card. Back returns to the previous page. For an organization
