@@ -4473,7 +4473,7 @@ it("stops at 200 agents even when the last page crosses the limit", async () => 
   expect(screen.queryByText("Load more")).toBeNull();
 });
 
-it.each(["team", "waits", "agents", "members", "identity", "departments"])(
+it.each(["team", "waits", "work_stats", "agents", "members", "identity", "departments"])(
   "keeps the map hidden until the refused %s read succeeds", async view => {
     location.map = view === "departments" ? "work" : "team";
     location.tree = true;
