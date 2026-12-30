@@ -120,9 +120,13 @@ beforeEach(() => {
       if (path.endsWith("/edit") && current.plan.workspace_id) {
         current.current_version = ++current.version;
         current.digest = "server-" + current.version;
-        current.plan = data.plan;
+        current.plan = structuredClone(data.plan);
         current.agents[0]!.access = data.plan.agents[0].access;
-        if (current.agents[0]!.sharing) current.agents[0]!.sharing.tools = data.plan.agents[0].tools;
+        if (current.agents[0]!.sharing) {
+          const agent = current.plan.agents[0]!;
+          if (agent.access === "owner") agent.tools ??= "off";
+          current.agents[0]!.sharing.tools = agent.tools;
+        }
         current.agents[0]!.added.services = access.services;
       } else if (path.endsWith("/edit")) current = fixture(current.version + 1, data.plan);
       if (path.endsWith("/confirm")) {
@@ -1461,6 +1465,21 @@ it("confirms the revised assignment and tools only after a fresh review", async 
   expect(writes[1]?.data).toMatchObject({ version: 2, digest: "server-2", confirm_team: true, confirm_hire_access: true });
 });
 
+it("keeps the legacy edit and confirmation format when only department assignment changes", async () => {
+  current = hiring();
+  current.can_choose_department = true;
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Edit access" }));
+  await u.selectOptions(screen.getByRole("combobox", { name: "Who can assign work" }), "department");
+  await u.click(click("Refresh review"));
+  const create = await screen.findByRole("button", { name: "Create and share" });
+  expect(writes[0]?.data.plan).toHaveProperty("agents.0.access", "department");
+  expect(writes[0]?.data.plan).not.toHaveProperty("agents.0.tools");
+  await u.click(create);
+  expect(writes[1]?.data).toMatchObject({ confirm_team: true, version: 2 });
+  expect(writes[1]?.data).not.toHaveProperty("confirm_hire_access");
+});
+
 it("offers Only me even when the department choice is unavailable", async () => {
   current = hiring();
   const u = mount();
@@ -1469,7 +1488,11 @@ it("offers Only me even when the department choice is unavailable", async () => 
   await u.selectOptions(screen.getByRole("combobox", { name: "Who can assign work" }), "owner");
   await u.click(click("Refresh review"));
   expect(await screen.findByText("Only me")).toBeVisible();
-  expect(writes[0]?.data.plan).toMatchObject({ agents: [{ access: "owner", tools: "off" }] });
+  expect(writes[0]?.data.plan).toHaveProperty("agents.0.access", "owner");
+  expect(writes[0]?.data.plan).not.toHaveProperty("agents.0.tools");
+  expect(screen.getByText("Receive work only")).toBeVisible();
+  await u.click(click("Create and share"));
+  expect(writes[1]?.data.confirm_hire_access).toBe(true);
 });
 
 function appointment(existing = false) {
