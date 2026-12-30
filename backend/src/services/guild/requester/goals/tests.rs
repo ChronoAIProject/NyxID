@@ -470,12 +470,27 @@ fn question_reviews_keep_exact_text_separate_from_messages() {
 async fn workspace_goal_sets_an_independent_reviewer_and_revision_limit() {
     scenario(async |c| {
         let mut args = c.goal().await;
-        args["department_id"] = json!(id("dep"));
-        assert!(c.call(CREATE, &args).await.1);
-        args.as_object_mut().unwrap().remove("department_id");
-        args["predecessor"] = json!("T-1");
-        assert!(c.call(CREATE, &args).await.1);
-        args.as_object_mut().unwrap().remove("predecessor");
+        for (field, value) in [
+            ("department_id", json!(id("dep"))),
+            ("predecessor", json!("T-1")),
+            ("predecessors", json!(["T-1"])),
+            ("copy_input", json!(true)),
+            ("max_attempts", json!(1)),
+            ("max_returns", json!(0)),
+            (
+                "not_before",
+                json!(Utc::now() + chrono::TimeDelta::hours(1)),
+            ),
+            ("due_at", json!(Utc::now() + chrono::TimeDelta::hours(2))),
+        ] {
+            args[field] = value;
+            let (response, error) = c.call(CREATE, &args).await;
+            assert!(
+                error && response.to_string().contains("in chat"),
+                "{field}: {response}"
+            );
+            args.as_object_mut().unwrap().remove(field);
+        }
         args["reviewer"] = json!(id("agt"));
         args["max_revisions"] = json!(2);
         assert!(c.call(CREATE, &args).await.1);
