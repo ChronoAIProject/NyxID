@@ -582,7 +582,8 @@ fn timing_query(args: &Value) -> AppResult<Option<WorkStatsQuery>> {
         "by":by,"from":args["from"],"to":args["to"],"all":args["all"]
     }))
     .map_err(|_| invalid())?;
-    if query.all != Some(true) && query.from.is_none() && query.to.is_none() {
+    query.all = query.all.filter(|all| *all);
+    if query.all.is_none() && query.from.is_none() && query.to.is_none() {
         let today = Utc::now().date_naive();
         let date = |d: chrono::NaiveDate| {
             d.to_string()

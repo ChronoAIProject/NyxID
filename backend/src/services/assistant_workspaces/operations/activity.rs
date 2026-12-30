@@ -136,7 +136,7 @@ pub(super) async fn read(state: &AppState, person: Person, q: Read) -> Result<Va
                 by,
                 from: q.from,
                 to: q.to,
-                all: q.all,
+                all: q.all.filter(|all| *all),
                 id: None,
                 limit: Some(q.limit.unwrap_or(PAGE_SIZE as u32)),
                 cursor: q.cursor,
@@ -206,7 +206,7 @@ pub(super) async fn work_stats(
         .ok_or(Error::Invalid)?;
     match (query.from, query.to) {
         (None, None) => {}
-        (Some(from), Some(to)) if from <= to && query.all != Some(true) => {}
+        (Some(from), Some(to)) if from <= to && query.all.is_none() => {}
         _ => return Err(Error::Invalid),
     }
     let mut request = call(state, WORK_STATS, Some(ws), None)?;

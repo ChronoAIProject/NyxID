@@ -701,6 +701,7 @@ mod tests {
         assert!(allowed("listWorkItems"));
         assert!(allowed("getPeriodUse"));
         assert!(allowed("getUsage"));
+        assert!(allowed(activity::WORK_STATS));
         for name in [
             "createWorkItem",
             "answerAsk",

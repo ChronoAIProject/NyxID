@@ -729,6 +729,7 @@ failure or missing figure leaves the amount hidden. Never infer totals.
   without parts by closure date. The default covers today and the previous
   six UTC days. Send inclusive `from` and `to` dates for 30 days or a custom
   period, or `all=true` for all dates. Keep the filters across pages.
+  Omitting `all` and sending `all=false` select the same period.
   Each row has an `id`, a current `name` when known and numeric counts
   `completed`, `timed`, `failed`, `canceled` and `rejected`. Only completed
   tasks with a valid first agent start and closure contribute to `timed`,
