@@ -11,7 +11,7 @@ import type { User } from "@/types/api";
 import { nyxBotQueryKeys } from "./use-nyxbot-agents";
 
 export type Scope = { owner: string; conversation: string; revision: number };
-export type Change = { plan: Plan; daily_starts?: number } | { agent_ref: string; publication_version?: string; access?: import("@/schemas/workspace-setup").Assignment } | { confirm_coordinator: true; start_goal?: boolean; confirm_team?: true } | { resume: true; key_prefix?: string } | { stop: true } | { remove: true };
+export type Change = { plan: Plan; daily_starts?: number } | { agent_ref: string; publication_version?: string; access?: import("@/schemas/workspace-setup").Assignment } | { confirm_coordinator: true; start_goal?: boolean; confirm_team?: true } | { resume: true; key_prefix?: string } | { stop: true } | { removal_review: string };
 
 export class PlanIssue extends Error {
   readonly path: string;
@@ -157,21 +157,35 @@ export function useProposalChange(scope: Scope, card: Proposal) {
       const { version, digest, proposal_id } = card;
       const resume = "resume" in change;
       const stop = "stop" in change;
-      const remove = "remove" in change;
+      const remove = "removal_review" in change;
       const status = card.progress?.status;
       const hire = !!card.plan.workspace_id;
-      const allowed = remove ? hire && status === "paused"
+      const allowed = remove ? hire && status === "paused" && !!change.removal_review && change.removal_review === card.progress?.removal_review
         : stop ? status === "paused" || status === "running" || (hire && card.status === "draft")
         : resume ? status === "paused" : card.status === "draft";
       if (version !== card.current_version || !allowed) throw new Error("412");
       if (Date.parse(card.expires_at) <= Date.now()) throw new Error("410");
       const action = remove ? "remove" : stop ? "stop" : resume ? "resume" : "start_goal" in change ? "create" : "plan" in change ? "edit" : "agent_ref" in change ? "confirm" : "approve";
-      const fields = resume ? { key_prefix: change.key_prefix } : (stop || remove) ? {} : change;
+      const fields = resume ? { key_prefix: change.key_prefix }
+        : stop ? {} : change;
       const raw = await request(scope, "/" + proposal_id + "/" + action, undefined, { version, digest, ...fields });
       const next = parseCard(raw, card);
       const revised = action === "edit" || (resume && change.key_prefix !== undefined);
       if (next.version !== (revised ? version + 1 : version) || (!revised && next.digest !== digest)) throw new Error("412");
       return next;
+    },
+    onError: async (error, change) => {
+      if (!("removal_review" in change) || error.message !== "400") return;
+      const detail = [...cardKey(scope, card.proposal_id), card.version, card.status];
+      await client.refetchQueries({ queryKey: detail });
+      const latest = client.getQueryData<Proposal>(detail);
+      const progress = latest?.progress;
+      // A legacy server can also answer the GET. Keep the entire reviewed
+      // card for a manual retry. Never attach its review to another list.
+      if (latest?.digest === card.digest && progress?.status === "paused" && !progress.removal_review &&
+          !progress.coordinator_unavailable && !progress.steps.some(step => step.live_coordinator)) {
+        client.setQueryData(detail, card);
+      }
     },
     onSuccess: async next => {
       const index = listKey(scope);

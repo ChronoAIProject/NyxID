@@ -74,7 +74,7 @@ export function failure(error: Error) {
       case "scopes_disabled": return t("Operation selection is unavailable for this account.");
       case "already_granted": return t("The agent already has this access. Remove the addition.");
       case "invalid_goal": return t("Enter a goal of up to 2,000 characters.");
-      case "invalid_job": return t("Enter a one-line job of up to 240 characters.");
+      case "invalid_job": return t("Enter a one-line job of up to 2,000 characters.");
       case "invalid_name": return t("Enter a valid, unique name.");
       case "invalid_count": return error.path === "daily_starts" ? startsRange(dailyStarts) : t("Select fewer items.");
       default: return t("Check this field and try again.");

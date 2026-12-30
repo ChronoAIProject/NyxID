@@ -10965,7 +10965,7 @@ view of the same connections.
 | POST `/{id}/create` | Supply version, digest, confirm_coordinator true and required boolean start_goal. Requires create_ready and all agent confirmations. When the card offers `confirm_team`, sending `confirm_team: true` confirms the displayed team in this same request. An empty goal requires `start_goal: false`. |
 | POST `/{id}/resume` | Supply version and digest. The same owner retries eligible paused steps with the original choice. Only a paused workspace step with `prefix_taken` requires and accepts a different `key_prefix`. It returns the next approved version with only this change. |
 | POST `/{id}/stop` | Supply version and digest. The same person can decline an undecided hire or permanently stop a running or paused setup. Returns the stopped card. |
-| POST `/{id}/remove` | Supply version and digest for a paused hire. Retires all specialists created by this job, withdraws their shares and stops setup. Accepts no agent IDs. |
+| POST `/{id}/remove` | Send `version`, `digest` and the paused card's `progress.removal_review` as `removal_review` for every hire. Retires the reviewed specialists created by this job except the live coordinator, withdraws their shares and stops setup. A stale review returns the current card without removal for a new decision. Accepts no agent IDs. |
 | GET `/{id}/return` | After a decision, when the card offers `can_return`, fetch the checked `return_to` for this connected app. The request supplies no address. |
 | GET `/pending` | Up to 50 pending creations for this owner. Returns references with progress only. |
 
@@ -10979,6 +10979,39 @@ joins the departments (`department_membership`) and checks assignment
 (`hire_ready`). It leaves the workspace, coordinator, limits and goals in
 place. A removed agent step has reason `removed`.
 
+On paused or stopped hires, a signed-in card's `agent` steps can include
+`active_share` with the current `tools` and `access`, or `share_pending`.
+On a pause, `live_coordinator` marks an agent excluded from removal.
+`progress.coordinator_unavailable` prevents offering removal if this check
+fails. The opaque `progress.removal_review` binds the displayed list of
+eligible new specialists to this pause. A resume invalidates it even when
+the plan version and digest stay the same. Clients offer removal only
+with a review. If an older server rejects the field with HTTP 400, read
+the card again and let the person retry. Never retry without the field.
+The server accepts a missing review from an older page only for a plan
+without an appointment. An appointment plan returns the current card
+without removal if the review is missing.
+
+Removal checks the current coordinator again. If another administrator
+appoints a specialist after that check, the reviewed removal proceeds.
+On a stopped card after removal, a fresh workspace read sets
+`progress.coordinator_missing` when
+the role is empty or still points to a removed hire. A failed read sets
+`progress.coordinator_unavailable` instead. Stop works independently and
+keeps completed appointments and shares.
+
+A private NyxBot proposal for an existing workspace can additionally set
+`plan.coordinator` to a single agent ref. That agent has no `department_id`.
+Use `new_specialist` with `name` or `specialist` with a personal inventory
+`id`. The resolved row includes `appointment.replaces` (previous name or
+null) and `sharing.tools=read_and_create`. When there is an incumbent but
+no readable name, `appointment.replaces_unnamed=true` distinguishes the
+replacement from a vacancy. The same signed-in team confirmation
+authorizes sharing and the `coordinator` step, which checks the reviewed
+incumbent and workspace revision. The final appointment check matches the
+live workspace and coordinator IDs even after a rename or later revision.
+Connected app submissions keep the department-only shape.
+
 An open draft prepared before creation became available has
 `refresh_required` while the capability is active. Save a new version and
 review it before creating. A reference with `creating` has a creation job.
@@ -10991,8 +11024,12 @@ and ordered steps (kind, index, status and safe reason). A prefix conflict
 includes `progress.suggested_prefix` when another version is possible. References include
 this status as `setup_status`, null before creation. Changed or unknown
 steps need human review and are excluded from retries. Stop preserves
-completed work and reports any uncertain dispatch. It removes the job from
-pending, revokes its lease and retains the result for seven days. Repeating
+completed work and reports any uncertain dispatch. A stopped `coordinator`
+step has reason `unknown` if the appointment was sent without a confirmed
+result or a definite refusal of the latest dispatch under the current
+worker claim. A refusal from a previous claim or a failed verification
+read leaves the outcome uncertain. Stop removes the job from pending,
+revokes its lease and retains the result for seven days. Repeating
 Stop with the same decision is safe. A stopped job cannot resume.
 A reviewed personal agent can include `sharing` with its job as the public
 `description` and both `show_model` and `show_skills` false. Create uses
@@ -11001,7 +11038,7 @@ description. Connected rows can omit id when waiting for a key request. A live s
 
 The plan is at most 64 KiB and contains name, key_prefix, optional
 organization_id, optional goal, coordinator, agents and departments. An agent has
-a unique local `ref`, a one-line job and a kind. Omitting `id` on `nyxbot`
+a unique local `ref`, a one-line job of up to 2,000 characters and a kind. Omitting `id` on `nyxbot`
 selects the person’s own NyxBot. Use `id` for
 `specialist`, `cma` or `connected` (parent key) and `name` for `new_specialist`. Optional additions are services (id and optional endpoint_ids),
 skill_ids, machine_ids, model and mode. Only omission of `endpoint_ids`

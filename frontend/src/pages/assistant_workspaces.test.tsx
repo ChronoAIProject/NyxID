@@ -18,7 +18,7 @@ import { captureWorkspaceInvite, clearWorkspaceInvite, workspaceLink } from "@/l
 import { WorkspaceAgentPage, WorkspaceSharePage, WorkspacesPage } from "./assistant_workspaces";
 
 const navigate = vi.hoisted(() => vi.fn());
-const location = vi.hoisted(() => ({ workspace: "", item: "" } as { ask?: string; comment?: string; recurring?: string; agent?: string; tab?: string; client_id?: string; return_to?: string; workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1; board?: 1 }));
+const location = vi.hoisted(() => ({ workspace: "", item: "" } as { ask?: string; comment?: string; recurring?: string; agent?: string; tab?: string; client_id?: string; return_to?: string; workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1; board?: 1; settings?: 1 }));
 vi.mock("@tanstack/react-router", async (load) => ({
   ...await load<typeof import("@tanstack/react-router")>(),
   useSearch: () => location,
@@ -119,6 +119,7 @@ beforeEach(() => {
   delete location.tree;
   delete location.activity;
   delete location.board;
+  delete location.settings;
   login("first");
   seen.length = 0;
   keys.length = 0;
@@ -3166,6 +3167,19 @@ it("shows the creation grant before appointing a lead and blocks unavailable spe
   await u.click(save);
   await waitFor(() => expect(actions).toEqual([{ kind: "create_department", grant: grant.review,
     fields: { name: "Design", description: "", leader: pixel.id, members: [], routing: "leader" } }]));
+});
+
+it("opens the coordinator choice from a setup link without making a change", async () => {
+  role = "owner";
+  location.settings = 1;
+  const u = userEvent.setup();
+  show();
+  const dialog = within(await screen.findByRole("dialog", { name: "Workspace settings" }));
+  expect(dialog.getByLabelText("Coordinator")).toBeVisible();
+  await u.click(dialog.getByRole("button", { name: "Back" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(navigate).toHaveBeenCalledWith({ to: "/assistant/workspaces", search: { workspace }, replace: true });
+  expect(actions).toEqual([]);
 });
 
 it.each([

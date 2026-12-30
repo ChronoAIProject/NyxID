@@ -1054,24 +1054,85 @@ all serving replicas. Match the person's entered, active owner or admin
 membership through the service directory at submission. A chat draft uses
 the private delegated facts reader. Neither path grants workspace authority.
 The signed-in review binds the workspace, owner, member, names and active
-departments. Recheck these facts on the click, on resume and before each
-job step. Only the person chooses access, at their expense. Changing access
+departments. Recheck these facts on the click, on resume and before
+writing to the workspace. Only the person chooses access, at their expense. Changing access
 alone keeps the receipt for the same ordered identities, duties and destinations.
 Declining records a stopped receipt. A return link stays in the sealed
 review and requires the active submitting client's exact registered URI
 both at submission and when the person chooses to return.
 
 Use the existing leased creation job, local specialist transaction and
-share publication worker. Skip workspace creation, coordinator, limits and
-goal writes. Merge each specialist into the current department roster at
+share publication worker. Skip workspace creation, limits and goal writes.
+Merge each department hire into the current department roster at
 its revision, preserving the lead and other members. Reconcile a lost
 reply by reading membership before retrying. Check active registrations,
 runtime, owner, access, department membership and permission to start new
 work for the whole team before returning any agent ID to the app. Require
-a positive assignment decision without a known refusal. Retry transient
-failures under the existing setup policy. The person can resume a
-paused job or retire all personal specialists created by that job. Removal
-uses the sealed job's creation keys and the ordinary share withdrawal path.
+a positive assignment decision without a known refusal. When a published
+share with the same consent generation and registration is pending or
+retrying, the worker waits and repeats the checks under the setup retry
+policy. A withdrawal or a replacement still invalidates the review. The
+person can resume a paused job or stop without withdrawing any share or
+undoing any appointment.
+A paused or stopped card lists completed appointments and the current
+personal shares with their tool grants and assignment settings. If Stop
+leaves an appointment unconfirmed after dispatch, the stopped card says
+that the appointment may have succeeded and links to Workspace settings.
+Only a refusal of the latest appointment write under the current worker
+claim rules out this warning. A failed verification read can explain a
+pause but cannot establish a refusal. The worker records the claim epoch
+with a refusal and clears it on each dispatch under that claim. All
+workers advance the epoch on takeover, so an older worker can retry
+without carrying forward a previous worker's refusal. Stop treats a
+missing or mismatched refusal epoch as uncertain. The first dispatch
+time still sets the replay deadline.
+
+On a paused job, removal uses the sealed creation keys and the ordinary
+share withdrawal path. It excludes pre-existing specialists and the
+workspace's live coordinator. Read the appointment again at removal, even
+for department-only hires. If the coordinator cannot be checked, removal
+is unavailable. The signed-in card binds `removal_review` to the job,
+its current pause and the displayed list of eligible specialists. The
+page sends this review for every removal. A stale review returns the
+updated card for a fresh decision without removing anyone, even for
+department hires whose version and digest stay the same across pauses.
+Only a plan without an appointment accepts an older page's request
+without a review. The person must choose another coordinator
+before removing the current one. If an administrator appoints a reviewed
+specialist after that check, the owner's removal still takes effect.
+The signed-in stopped card reads the workspace again after removal. An
+empty appointment or one pointing to a retired hire leaves the workspace
+without a coordinator. The card links to Workspace settings to choose one.
+If the read fails, the card reports that the coordinator is unverified.
+
+In a private NyxBot chat an existing workspace plan may also name one
+`coordinator` by agent reference. The person can appoint a new personal
+specialist by name or an existing one by inventory ID. The coordinator has
+no department in the plan. Chat follows team pages for the incumbent's
+name. If the name is unavailable the review still says the current
+coordinator will be replaced. It shows the new coordinator's access to
+all work, the public job and the grant to read and create work. A new share defaults to owner
+assignment. An existing share retains its assignment choice and binds the
+review to its generation and remote ID. Existing personal settings stay
+unchanged. A connected app can propose only department hires here.
+
+The signed-in person confirms the team and appointment together. Pin the
+workspace revision, incumbent ID and any displayed name in the sealed
+review. Recheck membership, role, destination and the reviewed registration
+before applying.
+After the share is active with `read_and_create`, appoint the exact published
+agent with the reviewed revision and acknowledgement of full workspace
+visibility. The worker checks permission to start new work before writing
+the appointment. After a lost reply it first checks the live coordinator
+against the published agent ID. A match records the appointment even if
+permission to start work has since changed.
+A competing change cannot authorize another replacement. Once appointed,
+verify that the same published agent still coordinates that workspace.
+A new name or later revision does not undo the receipt or block completion.
+Department hires still require their membership and assignment checks.
+Refresh the specialist's local tool discovery hint after verifying the
+appointment.
+Without a coordinator reference the job leaves the current appointment alone.
 
 The [proposal routes](../API.md#workspace-setup-proposals) use a closed plan.
 An omitted NyxBot ID selects the owner's NyxBot. Omit `goal` to set up a
@@ -1083,8 +1144,14 @@ for `assistant:workspace-plans-v1` before writing these versions or accepting
 app plans.
 NyxBot keeps `goal` in the owner's words and language, with at most light
 editing. It never invents dates, budgets or rules. Timelines and first tasks
-the owner supplies go in the coordinator agent's `job` on the card. Starting
-the goal sends only `goal` as the work request.
+the owner supplies go in the coordinator agent's `job` on the card. A plan
+job takes one line of up to 2,000 characters, the public description limit.
+Saved template roles retain their 240-character job limit. Appointments and
+jobs exceeding 240 characters require fleet support for
+`assistant:workspace-plan-coordinator-v1`. Check support again before each
+step. A loss of support blocks dispatch and uses the normal temporary
+retry window. If it persists, resume the paused job after support returns.
+Starting the goal sends only `goal` as the work request.
 
 The team contains 1–32 agents. An existing specialist from the organization
 that owns the workspace may join that team's proposal. An unavailable
@@ -1275,6 +1342,9 @@ The owner can stop a running or paused
 job. Stop advances the epoch, clears the session, preserves receipts, removes
 the job from pending and records a metadata-only audit in one transaction.
 The final dispatch check and every local commit require an intact lease.
+The worker rechecks the plan's fleet requirements after preflight, before
+recording dispatch intent. Missing support schedules a retry with the
+same key and leaves the first dispatch time unset.
 A request already sent can finish. Report uncertain results for verification.
 Never retry a changed or unknown step. Completed and stopped records expire
 after seven days.
@@ -1284,7 +1354,10 @@ checking publication about every three seconds and releases it on drain.
 A temporary service failure, timeout, throttle or pending CMA registration
 gets five minutes per affected step before asking for attention. Retry after
 three seconds, doubling up to a minute, and respect a longer `Retry-After`.
-Store the deadline, next check and delay with the step. Independent steps
+Store the deadline, next check and delay with the step. A worker taking
+over an approved job checks plan support inside the same retry window.
+Missing coordinator support keeps the session and any existing deadline
+until the step can run or the window expires. Independent steps
 can proceed. A manual retry opens a fresh window and honors any outstanding
 service delay. A paused CMA agent still requires attention.
 Every 15 seconds the recovery sweep looks for a due job using the creation
@@ -1357,9 +1430,13 @@ roles with their duties, needs, department names and leadership positions.
 The setup card records the vacancies at creation. For the current list,
 inspect the workspace for hiring or request `open_roles` with the workspace
 ID. A completed hire closes a single-department member vacancy with the
-same role reference, duty and department ID. A computer, a vacant lead,
-the coordinator or a role across several departments needs separate setup.
-Hiring a specialist alone cannot supply that computer or assign leadership.
+same role reference, duty and department ID. A personal coordinator appointment
+closes the matching non-computer coordinator vacancy with the same reference
+and duty when the worker records the appointment. This receipt updates
+the existing vacancy even while the template library is hidden. Template
+access still requires the flag and serving support. A later failure in
+another step leaves the vacancy filled. Computer roles, vacant leads and roles across several
+departments need separate setup.
 
 ### Development team
 
