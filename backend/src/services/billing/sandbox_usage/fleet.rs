@@ -83,6 +83,12 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(removed.deleted_count, 1);
+            assert_eq!(
+                security_readiness_service::sandbox_finance_activated_in_session(&db, &mut tx)
+                    .await
+                    .unwrap(),
+                collection == security_replica::COLLECTION_NAME
+            );
             assert!(matches!(
                 require_raw_financial_fleet_in_session(&db, &mut tx).await,
                 Err(AppError::SecurityReadinessUnavailable)

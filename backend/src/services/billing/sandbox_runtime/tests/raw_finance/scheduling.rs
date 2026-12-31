@@ -5,6 +5,59 @@ use crate::services::billing::sandbox_usage::{
 };
 
 #[tokio::test]
+async fn competing_claim_skips_the_event_until_the_next_pass() {
+    use super::hold_trace::HoldTrace;
+    use crate::services::transaction_service::begin_journaled;
+    use tracing::instrument::WithSubscriber;
+
+    let f = fixture("sandbox_event_claim").await;
+    let (_, billing, event, _, _) = super::super::raw_eligibility::ready_fact(&f).await;
+    let events = f.db.collection::<EventRecord>(EVENTS);
+    let row = raw_event_status(&events, event["event_id"].as_str().unwrap()).await;
+    let mut owner = begin_journaled(&f.db).await.unwrap();
+    assert!(hold::claim(&events, &row, &mut owner).await.unwrap());
+
+    // The owner is still writing. Other readers still see the event as due.
+    let mut pass = ApplicationPass::default();
+    let trace = HoldTrace::default();
+    hold::with_test_warnings(async {
+        assert!(
+            billing
+                .apply_sandbox_usage_in_pass(&mut pass)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !billing
+                .apply_sandbox_usage_in_pass(&mut pass)
+                .await
+                .unwrap()
+        );
+    })
+    .with_subscriber(trace.subscriber())
+    .await;
+    trace.assert_attempts(&[]);
+    owner.abort_transaction().await.unwrap();
+
+    // Pin another worker's snapshot before the next pass commits the booking.
+    let mut stale = begin_journaled(&f.db).await.unwrap();
+    let pending = events
+        .find_one(doc! {"_id":&row.receipt_id})
+        .session(&mut stale)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.financial_status, FinancialStatus::Pending);
+    assert_eq!(pending.next_attempt_at, row.next_attempt_at);
+    assert!(pending.hold_reason.is_none());
+    assert!(billing.apply_sandbox_usage().await.unwrap());
+    assert!(!hold::claim(&events, &pending, &mut stale).await.unwrap());
+    stale.abort_transaction().await.unwrap();
+    assert!(!billing.apply_sandbox_usage().await.unwrap());
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn retry_schedule_follows_the_current_reason() {
     let f = fixture("sandbox_retry_schedule").await;
     let (_, billing, event, _, _) = super::super::raw_eligibility::ready_fact(&f).await;

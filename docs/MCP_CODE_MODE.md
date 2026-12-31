@@ -179,7 +179,11 @@ and wait audit with that card. A failed commit cannot publish a wait.
 
 * For a single text block parse the complete text once as JSON, including
   numbers, strings, booleans and null. If parsing fails, return the exact
-  string including whitespace and line endings.
+  string including whitespace and line endings. Do the same for JSON that
+  has duplicate keys, a number outside ±(2^53 - 1) or more than 64 nested
+  objects and arrays, so a long ID never loses digits on its way into a
+  program. Inside a program, `JSON.parse` throws a `SyntaxError` for such
+  duplicate keys and numbers.
 * For any other content shape return the ordered array of public blocks.
   A caller receiving only an image note gets the same note.
 * A known `isError: true` result rejects with
@@ -319,6 +323,8 @@ Persist every answer or rejection before supplying it to the engine.
 Rebuild the run from its original source, input, bindings and ordered
 history under section 8. Compare the entire recorded prefix before
 dispatching anything new. Reuse every settled member of a partial batch.
+Save the number of entries that each replay covered before appending new
+requests, and store the input on its own.
 Fill an interrupted read with its rejection and check a waiting decision
 through its original owner. Only never-entered positions and authorized
 unsent continuations may invoke the handler. Replay creates no cards,
@@ -440,7 +446,12 @@ The host hands in three separate kinds of data. `input` is the caller's
 value and visible to the program. `bindings` carries the names from section 6
 to the prelude and is gone before the program starts. The prelude is fixed
 JavaScript of NyxID. It checks that arguments are one JSON object and
-names an unknown tool in its error.
+names an unknown tool in its error. A failure while the prelude loads is a
+host error. A failure inside a call of the program is a fault of the program
+at the line of that call.
+
+Every value crosses the border as compact JSON text in the order of its
+properties (`Data` in the crate). Its size in bytes is what the limits count.
 
 The crate defines exactly two profiles. `Contract` uses the complete
 Contract limits table in the pinned crate unchanged. That table is authoritative for workflow contracts. NyxID selects
@@ -491,16 +502,17 @@ code loading, timers, shared memory or access to host objects.
    position.
    An uncaught program exception or unhandled program rejection gives
    `uncaught`. Preserve a tool rejection as described in section 3.
-   A finished body with outstanding requests fails with `unsettled` before
-   dispatching them. A suspended body with neither jobs nor requests also
+   A turn that ends hands out none of its requests. A finished body with
+   outstanding requests fails with `unsettled` before dispatching them. A suspended body with neither jobs nor requests also
    fails with `unsettled`.
 
 The fuel allowance starts afresh on **each replay**, including the cost of
 reconstructing the entire prefix. The host also adds up the fuel of all
-replays of one run and stops with `fuel_limit` above 10,000,000,000. The
-interpreter's main loop is charged for every instruction, so a simple loop
-costs far more fuel than its time suggests. Save fuel and engine identity
-for each boundary. A history check runs the current engine against the recorded source,
+replays of one run and stops with `fuel_limit` above 10,000,000,000. Fuel
+follows the work that an instruction does: starting costs about 4,000,000
+units and one step of a simple loop about 600 to 1,000. When the engine
+returns a host error instead of a result, charge the whole allowance of that
+replay. Save fuel and engine identity for each boundary. A history check runs the current engine against the recorded source,
 input and bindings. It requires identical results, states and order,
 including open positions, exact requests, canonical arguments, answers,
 faults and logs. Compare fuel only when engine identities match.

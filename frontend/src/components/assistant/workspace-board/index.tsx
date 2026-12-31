@@ -15,7 +15,7 @@ import { Capacity, ServiceWait } from "../workspace-capacity";
 import { card, focus } from "../workspace-map/canvas";
 import { WorkReview } from "../workspace-reviews";
 import { WorkspaceRefusal, type RefusedRead } from "../workspace-refusal";
-import { WorkTime } from "../workspace-work";
+import { WorkFailure, WorkTime } from "../workspace-work";
 import { canAnswer, myAsk, waiting, type WaitViewer } from "../workspace-map/model";
 import { Avatar } from "../workspace-map/team";
 import { asksByItem, claims, columnOf, columns, defaultPeriod, finishedIn, latest, openParts, openStatuses, periods, sorted, type Column, type Period } from "./model";
@@ -68,7 +68,7 @@ function periodName(period: Period) {
 
 function useWork(board: Board, status: string) {
   const query = useWorkspacePages({ ...board, view: "work", filters: { status } }, workItem);
-  return { ...query, refused: useReadRefused(query) };
+  return { ...query, workStatus: status, refused: useReadRefused(query) };
 }
 
 function Filter({ title, all, choices, value, change }: {
@@ -119,7 +119,11 @@ export default function WorkspaceBoard({ board, refused, work, agents, departmen
   });
 
   if (denied.length) return <WorkspaceRefusal reads={denied} problem={problem} />;
-  const items = latest([...work.rows, ...open.flatMap(q => q.rows), ...finished.flatMap(q => q.rows)]);
+  // A move can put a task beyond the loaded pages of its new status.
+  // Use List only until the corresponding Board list has loaded.
+  const lists = [...open, ...finished];
+  const loaded = new Set(lists.filter(q => q.data).map(q => q.workStatus));
+  const items = latest([...work.rows.filter(row => !loaded.has(row.status)), ...lists.flatMap(q => q.rows)]);
   const asks = asksByItem(waits.data?.pages.flatMap(p => p.items) ?? []);
   const teams = groups.data?.pages ?? [];
   const held = claims(teams);
@@ -213,6 +217,7 @@ export default function WorkspaceBoard({ board, refused, work, agents, departmen
       {ended && <p className={`flex items-center gap-1.5 type-secondary ${item.status === "failed" ? "text-stop" : "text-text-tertiary"}`}>
         {item.status === "failed" ? <CircleAlert aria-hidden className="size-3.5" /> : <CircleSlash2 aria-hidden className="size-3.5" />}{label(item.status)}
       </p>}
+      {column === "done" && <WorkFailure item={item} />}
       {!!lines.length && <p className={`type-secondary ${column === "you" ? "text-warning" : "text-text-secondary"}`}>{lines.join(" · ")}</p>}
       {column !== "done" && <>{!item.approval_review && <Capacity wait={item.local_wait} />}<ServiceWait job={item.service_wait} /></>}
       {column === "you" && <WorkReview key={item.approval_review?.card} board={board} item={item.id}

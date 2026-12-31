@@ -1,13 +1,17 @@
 use super::raw_custody::{ISSUER, NAMESPACE, call_raw, call_raw_bytes, opening_event};
 use super::*;
-use crate::models::sandbox_billing_settings::COLLECTION_NAME as SETTINGS;
+use crate::models::{
+    sandbox_billing_settings::COLLECTION_NAME as SETTINGS,
+    security_capability_activation::COLLECTION_NAME as ROLLOUTS,
+};
 use crate::services::{
     billing::{
         sandbox_standing as standing,
-        sandbox_usage::{Config, READ_SCOPE},
+        sandbox_usage::{Config, READ_SCOPE, fleet::CAPABILITY},
     },
     feature_flag_service::{self as flags, FlagTarget},
     identity_event_service::COLLECTION_NAME as OUTBOX,
+    security_readiness_service as readiness,
 };
 use axum::{Router, http::StatusCode};
 use serde_json::json;
@@ -988,9 +992,131 @@ async fn restriction_start_matches_the_hint_through_races_outage_and_recovery() 
     f.db.drop().await.unwrap();
 }
 
+async fn activate_finance(f: &Fixture) {
+    readiness::ready_test_replica(&f.db).await;
+    readiness::stop_test_replica(&f.db).await;
+}
+
+async fn take_activation(f: &Fixture) -> Document {
+    f.db.collection::<Document>(ROLLOUTS)
+        .find_one_and_delete(doc! {"capability":CAPABILITY})
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn add_v3_replica(f: &Fixture) {
+    let sibling = readiness::overlapping_test_replica(&f.db).await;
+    readiness::remove_test_replica_capability(&f.db, &sibling, CAPABILITY).await;
+}
+
+async fn stored_wallet(f: &Fixture) -> Document {
+    // The typed history synthesizes a period for a legacy restriction.
+    f.db.collection::<Document>(WALLETS)
+        .find_one(doc! {"owner_id":&f.owner})
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn standing_adopts_an_unchanged_restriction_after_finance_activation() {
+    let (f, router, token) = setup("standing_adoption").await;
+    enable(&f).await;
+    change(&f, doc! {"balance_credits":Credits::ZERO}).await;
+    let path = format!("/standing/{}", f.owner);
+    let read = || call_raw(&router, Some(&token), "GET", &path, vec![]);
+    let (status, body) = read().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["reason_code"], "credits_exhausted");
+    assert_eq!(body["standing_revision"], "1");
+    assert_eq!(body["restricted_since_revision"], "1");
+    let mut worker = Worker::default();
+    worker.pass(&f.billing).await.unwrap();
+    let before = stored_wallet(&f).await;
+    assert!(!before.contains_key("cma_restrictions"));
+    assert_eq!(count(&f).await, 1);
+
+    activate_finance(&f).await;
+    // An incompatible live replica blocks debit but cannot interrupt history.
+    add_v3_replica(&f).await;
+    worker.pass(&f.billing).await.unwrap();
+    let adopted = stored_wallet(&f).await;
+    assert_eq!(adopted.get("cma_standing"), before.get("cma_standing"));
+    let expected = doc! {"cma_restrictions":[{"start_ms":0_i64,"end_ms":null}]};
+    assert_eq!(
+        adopted.get("cma_restrictions"),
+        expected.get("cma_restrictions")
+    );
+    assert_eq!(count(&f).await, 1);
+
+    // Even with an existing period, recovery publishes independently.
+    let activation = take_activation(&f).await;
+    change(&f, doc! {"balance_credits":Credits::from_whole(10)}).await;
+    assert_eq!(read().await.1["reason_code"], "ok");
+    assert_eq!(
+        stored_wallet(&f).await.get("cma_restrictions"),
+        adopted.get("cma_restrictions")
+    );
+    f.db.collection::<Document>(ROLLOUTS)
+        .insert_one(activation)
+        .await
+        .unwrap();
+    assert_eq!(read().await.1["standing_revision"], "2");
+    let history = standing::RestrictionHistory::read(&f.db, None, &f.owner)
+        .await
+        .unwrap();
+    assert_eq!(history.periods.len(), 1);
+    assert!(history.periods[0].end_ms.is_some());
+    assert_eq!(count(&f).await, 2);
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn standing_publishes_rollout_exit_for_a_nonpayer_before_activation() {
+    let (f, router, token) = setup_debit("standing_other_owner").await;
+    select_payer(&f).await;
+    let path = format!("/standing/{}", f.owner);
+    let read = || call_raw(&router, Some(&token), "GET", &path, vec![]);
+    let activation = take_activation(&f).await;
+    assert_eq!(read().await.0, StatusCode::SERVICE_UNAVAILABLE);
+
+    // The owner was restricted on v3. A different payer is selected now.
+    change(
+        &f,
+        doc! {"cma_standing":{"reason":"credits_exhausted","revision":1_i64,
+        "restricted_since_revision":1_i64,"watch":true}},
+    )
+    .await;
+    f.db.collection::<Document>(SETTINGS)
+        .update_one(
+            doc! {},
+            doc! {"$set":{"fixture_payer":Uuid::new_v4().to_string()}},
+        )
+        .await
+        .unwrap();
+    let (status, body) = read().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["reason_code"], "not_billed");
+    assert_eq!(body["standing_revision"], "2");
+    assert_eq!(body["restricted_since_revision"], serde_json::Value::Null);
+    assert!(!stored_wallet(&f).await.contains_key("cma_restrictions"));
+    assert_eq!(count(&f).await, 1);
+
+    f.db.collection::<Document>(ROLLOUTS)
+        .insert_one(activation)
+        .await
+        .unwrap();
+    select_payer(&f).await;
+    add_v3_replica(&f).await;
+    assert_eq!(read().await.0, StatusCode::SERVICE_UNAVAILABLE);
+    f.db.drop().await.unwrap();
+}
+
 #[tokio::test]
 async fn standing_retains_each_stop_and_closes_an_unpublished_crossing() {
     let (f, router, token) = setup("standing_multiple_stops").await;
+    activate_finance(&f).await;
     enable(&f).await;
     active(&f).await;
     let path = format!("/standing/{}", f.owner);
@@ -1048,8 +1174,7 @@ mod crossing;
 
 async fn setup_debit(name: &str) -> (Fixture, Router, String) {
     let mut f = fixture(name).await;
-    crate::services::security_readiness_service::ready_test_replica(&f.db).await;
-    crate::services::security_readiness_service::stop_test_replica(&f.db).await;
+    activate_finance(&f).await;
     Arc::make_mut(&mut f.billing.config).sandbox_usage.debit = true;
     let (f, router, token) = configure(f).await;
     enable(&f).await;

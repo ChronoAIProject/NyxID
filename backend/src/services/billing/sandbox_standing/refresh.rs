@@ -5,6 +5,7 @@ use super::{crossing::Baseline, *};
 use crate::models::{
     billing_wallet::BillingWallet,
     credit_grant::{COLLECTION_NAME as GRANTS, CreditGrant},
+    sandbox_billing_settings::COLLECTION_NAME as SETTINGS,
 };
 use futures::TryStreamExt;
 

@@ -97,6 +97,16 @@ test("rollback preflight on a local replica set", async (suite) => {
     });
   }
 
+  await suite.test("restricted standing alone permits a v3 downgrade", () => {
+    writeFixture(`
+      db.billing_wallet.insertOne({_id:"standing",cma_standing:{
+        reason:"credits_exhausted",revision:1,restricted_since_revision:1,watch:true
+      }});
+    `);
+    preflight(0, { compatibility: "compatible", restrictionPeriodCount: 0 });
+    writeFixture('db.billing_wallet.deleteOne({_id:"standing"})');
+  });
+
   await suite.test("count all periods still available to late disk facts", () => {
     writeFixture('db.billing_wallet.insertOne({_id:"old",owner_id:"private-owner",cma_restrictions:[]})');
     preflight(0, { restrictionPeriodCount: 0 });

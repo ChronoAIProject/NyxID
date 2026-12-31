@@ -967,6 +967,7 @@ impl LagoClient {
         body: Option<Value>,
         window: Option<&DispatchWindow>,
     ) -> Result<Value, LagoError> {
+        let is_read = method == reqwest::Method::GET;
         let mut builder = self.request(method, path);
         if let Some(body) = body {
             builder = builder.json(&body);
@@ -978,8 +979,22 @@ impl LagoClient {
         }
         let response = builder.send().await.map_err(LagoError::from_reqwest)?;
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        let json = parse_lago_json(&text).unwrap_or(Value::Null);
+        let text = match response.text().await {
+            Ok(text) => text,
+            // An answer to a read that did not arrive whole says nothing. A write
+            // was accepted by its status, so its caller decides what is missing.
+            Err(error) if is_read && status.is_success() => {
+                return Err(LagoError::from_reqwest(error));
+            }
+            Err(_) => String::new(),
+        };
+        let json = match parse_lago_json(&text) {
+            Ok(json) => json,
+            Err(_) if is_read && status.is_success() => {
+                return Err(LagoError::retry("Lago answered a read without valid JSON"));
+            }
+            Err(_) => Value::Null,
+        };
 
         if status.is_success() {
             Ok(json)
@@ -2789,7 +2804,16 @@ pub fn classify_lago_failure(
     code: Option<&str>,
     body: &Value,
 ) -> LagoErrorKind {
-    if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+    // These say nothing about the event itself: our access, a timeout or load.
+    if status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::REQUEST_TIMEOUT
+                | StatusCode::TOO_MANY_REQUESTS
+        )
+    {
         return LagoErrorKind::Retry;
     }
 
@@ -3385,6 +3409,54 @@ mod tests {
             axum::serve(listener, app).await.expect("mock Lago server");
         });
         format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn a_read_without_valid_json_is_unknown_and_not_empty() {
+        use axum::routing::get;
+        let app = axum::Router::new()
+            .route("/api/v1/broken", get(|| async { "{\"customer_usage\":{" }))
+            .route("/api/v1/empty", get(|| async { "" }).post(|| async { "" }))
+            .route(
+                "/api/v1/short",
+                get(|| async {
+                    let chunks = [
+                        Ok(axum::body::Bytes::from_static(b"{\"customer_usage\":{}}")),
+                        Err(std::io::Error::other("connection lost")),
+                    ];
+                    axum::body::Body::from_stream(futures::stream::iter(chunks))
+                }),
+            )
+            .route("/api/v1/new", get(|| async { "{\"customer_usage\":{}}" }));
+        let client = LagoClient::new(spawn_lago_mock(app).await, "test-key".into()).unwrap();
+        for path in ["broken", "empty", "short"] {
+            let error = client
+                .json_request(reqwest::Method::GET, path, None)
+                .await
+                .expect_err(path);
+            assert!(
+                matches!(
+                    error.kind,
+                    LagoErrorKind::Retry | LagoErrorKind::Unavailable
+                ),
+                "{path}: {error:?}"
+            );
+        }
+        // A customer without usage has an object without an amount, and that is zero.
+        let usage = client
+            .json_request(reqwest::Method::GET, "new", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            super::extract_current_usage_credits(&usage).unwrap(),
+            Credits::ZERO
+        );
+        // The status alone accepts a write, as before.
+        let accepted = client
+            .json_request(reqwest::Method::POST, "empty", Some(json!({})))
+            .await
+            .unwrap();
+        assert_eq!(accepted, Value::Null);
     }
 
     fn service_price_sync() -> ServicePriceSync {
@@ -4526,10 +4598,18 @@ mod tests {
 
     #[test]
     fn rate_limit_and_server_errors_retry() {
-        assert_eq!(
-            classify_lago_failure(StatusCode::TOO_MANY_REQUESTS, None, &json!({})),
-            LagoErrorKind::Retry
-        );
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            assert_eq!(
+                classify_lago_failure(status, None, &json!({})),
+                LagoErrorKind::Retry,
+                "{status}"
+            );
+        }
         assert_eq!(
             classify_lago_failure(StatusCode::BAD_GATEWAY, None, &json!({})),
             LagoErrorKind::Retry

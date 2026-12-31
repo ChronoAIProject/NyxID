@@ -12,7 +12,7 @@ pub(in crate::services::billing) struct ApplicationPass {
     first_attempts: usize,
     producers: BTreeMap<Option<String>, usize>,
     owners: BTreeMap<Option<String>, usize>,
-    failed_ids: Vec<Bson>,
+    skipped_ids: Vec<Bson>,
     first_drained: bool,
     retries_drained: bool,
 }
@@ -20,6 +20,10 @@ pub(in crate::services::billing) struct ApplicationPass {
 impl ApplicationPass {
     pub(in crate::services::billing) const LIMIT: usize = 32;
     const HALF: usize = Self::LIMIT / 2;
+
+    pub(in crate::services::billing) fn skip(&mut self, row: &EventRecord) {
+        self.skipped_ids.push(Bson::String(row.receipt_id.clone()));
+    }
 
     pub(in crate::services::billing) async fn next(
         &mut self,
@@ -75,8 +79,8 @@ impl ApplicationPass {
         filter.extend(
             doc! {"validation_status":"validated","next_attempt_at":{"$lte":DateTime::now()}},
         );
-        if !self.failed_ids.is_empty() {
-            filter.insert("_id", doc! {"$nin":&self.failed_ids});
+        if !self.skipped_ids.is_empty() {
+            filter.insert("_id", doc! {"$nin":&self.skipped_ids});
         }
         Ok(events
             .clone_with_type::<Document>()
@@ -88,7 +92,7 @@ impl ApplicationPass {
     fn decode(&mut self, row: Document) -> Result<EventRecord, Error> {
         let id = row.get("_id").cloned().ok_or(Error::Invalid)?;
         bson::from_document(row).map_err(|error| {
-            self.failed_ids.push(id);
+            self.skipped_ids.push(id);
             Error::Database(error.into())
         })
     }

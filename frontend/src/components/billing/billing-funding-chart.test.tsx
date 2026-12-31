@@ -21,6 +21,16 @@ const freeFunding = {
 const legendAmount = { selector: ".funding-legend-item strong" };
 
 describe("BillingFundingChart", () => {
+  it.each(["0", "1", "3"])("shows a wallet return alongside %s grant credits without shares", (grant) => {
+    render(<BillingFundingChart rows={[billingRow({
+      wallet_credits: "-1", grant_credits: grant, estimated_credits: String(Number(grant) - 1),
+    })]} />);
+    const chart = screen.getByRole("img");
+    expect(chart).toHaveAccessibleName(/Wallet: -1 credits/);
+    expect(chart.getAttribute("aria-label")).not.toContain("%");
+    expect(chart.querySelector(".funding-segment")).toBeNull();
+  });
+
   it("hides provisional shares until the whole selection settles", () => {
     const settled = billingRow({ funding_pending: false, allowance_credits: "1" });
     const pending = billingRow({ funding_pending: true, wallet_credits: "0.0081705" });

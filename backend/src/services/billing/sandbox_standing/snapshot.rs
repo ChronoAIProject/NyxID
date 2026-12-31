@@ -13,7 +13,7 @@ use crate::{
         usage_meter::COLLECTION_NAME as METER,
         user::COLLECTION_NAME as USERS,
     },
-    services::feature_flag_service as flags,
+    services::{feature_flag_service as flags, security_readiness_service},
 };
 use futures::TryStreamExt;
 use serde::Deserialize;
@@ -32,12 +32,13 @@ pub(super) struct Decision {
     pub previous: Previous,
     pub answer: rules::Answer,
     pub history: RestrictionHistory,
+    pub write_period: bool,
 }
 
 impl Decision {
     pub fn needs_observation(&self) -> bool {
         self.changed()
-            || self.history.needs_transition(self.answer.reason)
+            || self.write_period
             || self.history.resolved_crossing(self.answer.reason).is_some()
     }
 
@@ -226,6 +227,7 @@ pub(super) async fn evaluate(
     }
     let mut recheck = None;
     let mut evaluations = HashMap::new();
+    let mut periods_active = None;
     for &owner in owners {
         let mut evaluate_one = || -> AppResult<Evaluation> {
             let mut row = wallets.remove(owner).unwrap_or_default();
@@ -294,12 +296,24 @@ pub(super) async fn evaluate(
                 previous,
                 answer,
                 history,
+                write_period: false,
             })))
         };
-        evaluations.insert(
-            owner.to_owned(),
-            evaluate_one().unwrap_or(Evaluation::Unknown),
-        );
+        let mut evaluation = evaluate_one().unwrap_or(Evaluation::Unknown);
+        if let Evaluation::Ready(decision) = &mut evaluation
+            && decision.history.needs_transition(decision.answer.reason)
+        {
+            // Share one activation read within this snapshot only. A worker
+            // preview never supplies evidence to the publishing transaction.
+            if periods_active.is_none() {
+                periods_active = Some(
+                    security_readiness_service::sandbox_finance_activated_in_session(db, tx)
+                        .await?,
+                );
+            }
+            decision.write_period = periods_active == Some(true);
+        }
+        evaluations.insert(owner.to_owned(), evaluation);
     }
     Ok(Page {
         evaluations,

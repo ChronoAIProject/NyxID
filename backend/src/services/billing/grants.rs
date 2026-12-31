@@ -111,6 +111,7 @@ impl GrantTerms<'_> {
             allow_org_transfer: false,
             transfer_origin: None,
             transferred_out: Credits::ZERO,
+            written_off_returns: Credits::ZERO,
             terminal_amount: Credits::ZERO,
             active_settlement: None,
             created_at: now,
@@ -444,7 +445,7 @@ async fn request_reclaim_tree(
     grant_id: &str,
     actor: Option<&str>,
     immediate: bool,
-) -> AppResult<Vec<CreditGrant>> {
+) -> AppResult<(Vec<CreditGrant>, bool)> {
     use crate::services::transaction_service;
     let context = (grant_id.to_owned(), actor.map(str::to_owned));
     transaction_service::run_db_only(db, &context, |session, context| {
@@ -483,25 +484,28 @@ async fn request_reclaim_tree(
             let mut consumed = filter.clone();
             consumed.insert("status", "consumed");
             consumed.insert("reclaim_revision", doc! {"$in":[null,0_i64]});
-            grants
+            let fenced = grants
                 .update_many(consumed, doc! {"$set":{"reclaim_revision":1_i64}})
                 .session(&mut *session)
                 .await?;
             if affected.is_empty() {
-                return Ok(affected);
+                return Ok((affected, fenced.modified_count > 0));
             }
-            if immediate {
+            let updated = if immediate {
                 grants.update_many(filter, vec![doc! {"$set":{
                     "status":"revoked","terminal_amount":"$remaining","remaining":Credits::ZERO,
                     "reserved":Credits::ZERO,"revoked_at":now,"updated_at":now
-                }}]).session(&mut *session).await?;
+                }}]).session(&mut *session).await?
             } else {
                 filter.insert("revoke_requested_at", Bson::Null);
                 grants.update_many(filter, doc! {"$set":{
                     "revoke_requested_at":now,"revoke_requested_by":&context.1,"updated_at":now
-                }}).session(&mut *session).await?;
-            }
-            Ok(affected)
+                }}).session(&mut *session).await?
+            };
+            Ok((
+                affected,
+                fenced.modified_count > 0 || updated.modified_count > 0,
+            ))
         })
     })
     .await
@@ -510,9 +514,9 @@ async fn request_reclaim_tree(
 pub async fn revoke_grant_immediate(
     db: &mongodb::Database,
     grant_id: &str,
-) -> AppResult<CreditGrant> {
+) -> AppResult<(CreditGrant, bool)> {
     super::exact_migration::require_ready(db).await?;
-    let affected = request_reclaim_tree(db, grant_id, None, true).await?;
+    let (affected, changed) = request_reclaim_tree(db, grant_id, None, true).await?;
     for grant in affected {
         if super::ledger::record_grant_event(
             db,
@@ -529,29 +533,33 @@ pub async fn revoke_grant_immediate(
             tracing::warn!(grant_id = %grant.id, %error, "grant revocation ledger marker will retry");
         }
     }
-    db.collection::<CreditGrant>(CREDIT_GRANTS)
+    let grant = db
+        .collection::<CreditGrant>(CREDIT_GRANTS)
         .find_one(doc! {"_id":grant_id})
         .await?
-        .ok_or_else(|| AppError::Internal("revoked credit grant disappeared".into()))
+        .ok_or_else(|| AppError::Internal("revoked credit grant disappeared".into()))?;
+    Ok((grant, changed))
 }
 
 pub async fn request_revoke_grant(
     db: &mongodb::Database,
     grant_id: &str,
     actor: Option<&str>,
-) -> AppResult<CreditGrant> {
+) -> AppResult<(CreditGrant, bool)> {
     super::exact_migration::require_ready(db).await?;
-    let affected = request_reclaim_tree(db, grant_id, actor, false).await?;
+    let (affected, mut changed) = request_reclaim_tree(db, grant_id, actor, false).await?;
     for grant in affected {
-        finalize_reclaim(db, &grant.id).await?;
+        changed |= finalize_reclaim(db, &grant.id).await?;
     }
-    db.collection::<CreditGrant>(CREDIT_GRANTS)
+    let grant = db
+        .collection::<CreditGrant>(CREDIT_GRANTS)
         .find_one(doc! {"_id": grant_id})
         .await?
-        .ok_or_else(|| AppError::NotFound("Credit allocation not found".into()))
+        .ok_or_else(|| AppError::NotFound("Credit allocation not found".into()))?;
+    Ok((grant, changed))
 }
 
-pub async fn finalize_reclaim(db: &mongodb::Database, grant_id: &str) -> AppResult<()> {
+pub async fn finalize_reclaim(db: &mongodb::Database, grant_id: &str) -> AppResult<bool> {
     let now = Utc::now();
     let previous = db
         .collection::<CreditGrant>(CREDIT_GRANTS)
@@ -566,6 +574,7 @@ pub async fn finalize_reclaim(db: &mongodb::Database, grant_id: &str) -> AppResu
         )
         .return_document(ReturnDocument::Before)
         .await?;
+    let changed = previous.is_some();
     if let Some(grant) = previous
         && super::ledger::record_grant_event(
             db,
@@ -580,7 +589,7 @@ pub async fn finalize_reclaim(db: &mongodb::Database, grant_id: &str) -> AppResu
     {
         mark_terminal_ledgered(db, grant_id, now).await?;
     }
-    Ok(())
+    Ok(changed)
 }
 
 async fn finalize_pending_reclaims(
@@ -1229,6 +1238,7 @@ mod tests {
             allow_org_transfer: false,
             transfer_origin: None,
             transferred_out: crate::models::credits::Credits::ZERO,
+            written_off_returns: crate::models::credits::Credits::ZERO,
             terminal_amount: Credits::ZERO,
             active_settlement: None,
             created_at: now - chrono::Duration::days(1),
@@ -1318,6 +1328,7 @@ mod tests {
                 allow_org_transfer: false,
                 transfer_origin: None,
                 transferred_out: crate::models::credits::Credits::ZERO,
+                written_off_returns: crate::models::credits::Credits::ZERO,
                 terminal_amount: Credits::ZERO,
                 active_settlement: None,
                 created_at: now - chrono::Duration::days(1),
@@ -1387,6 +1398,7 @@ mod tests {
                 allow_org_transfer: false,
                 transfer_origin: None,
                 transferred_out: crate::models::credits::Credits::ZERO,
+                written_off_returns: crate::models::credits::Credits::ZERO,
                 terminal_amount: crate::models::credits::Credits::from_micros(2_500_000),
                 active_settlement: None,
                 created_at: now - chrono::Duration::minutes(1),

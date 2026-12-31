@@ -1,7 +1,7 @@
 import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import type { AdminCreditGrant } from "@/schemas/billing-credits";
+import { adminCreditGrantSchema, type AdminCreditGrant } from "@/schemas/billing-credits";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CreditGrantsTable } from "./credit-grants-table";
 import { rolloutWarningMessage } from "./credit-grant-visibility";
@@ -54,6 +54,22 @@ it.each(["revoked", "expired"] as const)(
     ).toBeInTheDocument();
   },
 );
+it.each(["revoked", "expired", "consumed"] as const)(
+  "uses exact net consumption for a %s allocation after a return",
+  (status) => {
+    const terminal = status === "consumed" ? "0" : "2";
+    const row = adminCreditGrantSchema.parse(grant({
+      status, amount: status === "consumed" ? "10" : "12", remaining: "0",
+      terminal_amount: terminal, used: "7.999999999999",
+    }));
+    history(row);
+    expect(screen.getByText("Used:").parentElement).toHaveTextContent("7.999999999999 credits");
+  },
+);
+it("keeps transferred credit out of used amounts on older servers", () => {
+  history(grant({ amount: "12", remaining: "1", terminal_amount: "0", transferred_out: "3" }));
+  expect(screen.getByText("Used:").parentElement).toHaveTextContent("8 credits");
+});
 it("shows exact used, reclaimed and matching group held value inline", () => {
   history(
     grant({

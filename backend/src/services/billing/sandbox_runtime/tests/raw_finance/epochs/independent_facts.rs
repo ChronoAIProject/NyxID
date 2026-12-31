@@ -164,6 +164,57 @@ async fn held_debit_allows_correction_refund() {
 }
 
 #[tokio::test]
+async fn parallel_events_for_one_payer_settle_once_each() {
+    let f = fixture("sandbox_parallel_events").await;
+    let stream = Stream::open(&f).await;
+    stream.first_epoch(&f).await;
+    let first = stream.fact(&f, 0);
+    let (previous, _) = submit_fact(&f, &stream, &first, None).await;
+    let mut second = stream.fact(&f, 60_000);
+    second["sequence"] = number(3);
+    second["previous_event_digest"] = json!(previous);
+    second["source_refs"][0]["revision"] = number(2);
+    submit_fact(&f, &stream, &second, None).await;
+
+    // Give each worker a different due event for the same wallet.
+    let mut other = sandbox_usage::ApplicationPass::default();
+    let oldest = other.next(&f.db.collection(EVENTS)).await.unwrap().unwrap();
+    other.skip(&oldest);
+    let (a, b) = tokio::join!(
+        stream.billing.apply_sandbox_usage(),
+        stream.billing.apply_sandbox_usage_in_pass(&mut other),
+    );
+    assert!(matches!(a, Ok(true)) || matches!(b, Ok(true)));
+    let rows = [event_row(&f, &first).await, event_row(&f, &second).await];
+    assert!(
+        rows.iter()
+            .any(|r| r.financial_status == FinancialStatus::Applied)
+    );
+    for row in rows {
+        if row.financial_status == FinancialStatus::Held {
+            assert!(row.hold_reason.is_some());
+            retry_raw_event(&f, &row.event_id).await;
+            assert!(stream.billing.apply_sandbox_usage().await.unwrap());
+        }
+    }
+    for event in [&first, &second] {
+        let row = event_row(&f, event).await;
+        assert_eq!(row.financial_status, FinancialStatus::Applied);
+        assert!(
+            row.hold_reason.is_none()
+                && row.hold_delay_ms.is_none()
+                && row.untried_siblings.is_none()
+        );
+        assert_eq!(applications(&f, event).await.len(), 3);
+    }
+    assert_eq!(
+        wallet(&f).await.pending_lago_debits.pico(),
+        FULL_CHARGE / 2 + FULL_CHARGE
+    );
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn restart_between_facts_and_replay() {
     for starts in [[0, 60_000], [60_000, 0]] {
         verify_restart_order(starts).await;
@@ -226,7 +277,7 @@ async fn verify_restart_order(starts: [i64; 2]) {
         }
         assert!(restarted.apply_sandbox_usage().await.unwrap());
         release.notify_one();
-        assert!(matches!(stale.await, Err(Error::Unavailable)));
+        assert!(stale.await.unwrap());
     } else {
         assert!(restarted.apply_sandbox_usage().await.unwrap());
     }
@@ -234,6 +285,7 @@ async fn verify_restart_order(starts: [i64; 2]) {
     let row = event_row(&f, &event).await;
     assert_eq!(row.financial_status, FinancialStatus::Applied);
     assert_eq!(row.next_application_fact, 2);
+    assert!(row.hold_reason.is_none());
     assert!(row.has_applied_facts);
     assert!(
         !sandbox_usage::custody::accept(&f.db, &stream.producer, &bytes)

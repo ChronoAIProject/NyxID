@@ -15,7 +15,7 @@ use crate::{
         },
         service_billing::BillingMetric,
     },
-    services::billing::sandbox_runtime::METRICS,
+    services::{billing::sandbox_runtime::METRICS, security_readiness_service},
 };
 
 use super::super::{
@@ -165,12 +165,37 @@ async fn first_epoch(
         .ok_or(Error::Unavailable)
 }
 
-pub(super) async fn latest_readiness_sample(
+pub(super) async fn readiness_sample(
     db: &Database,
     service_id: &str,
     namespace: &str,
     payer: &str,
 ) -> Result<PolicyEpoch, Error> {
+    let Some(active_since) =
+        security_readiness_service::sandbox_finance_active_since(db, None).await?
+    else {
+        tracing::error!(
+            "Sandbox debit startup refused because raw finance v4 activation is missing"
+        );
+        return Err(Error::Unavailable);
+    };
+    // A change of producer does not restart the account's pricing timeline.
+    let first = find_epoch(
+        db,
+        doc! {"account_ref":payer,"service_id":service_id},
+        doc! {"effective_at_ms":1},
+        None,
+    )
+    .await?
+    .ok_or(Error::Unavailable)?;
+    let earliest_ms =
+        active_since.timestamp_millis() + chrono::Duration::minutes(10).num_milliseconds();
+    if first.effective_at_ms < earliest_ms {
+        tracing::error!(
+            "Sandbox debit startup refused because the first epoch precedes the ten-minute cutoff after raw finance v4 activation"
+        );
+        return Err(Error::Unavailable);
+    }
     find_epoch(
         db,
         doc! {

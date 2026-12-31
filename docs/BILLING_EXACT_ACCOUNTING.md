@@ -244,6 +244,12 @@ False means the included meters have finished funding, independent of Lago
 acknowledgement. It does not guarantee all turn activity has arrived or
 make historical rate estimates exact. An absent flag gives no settlement signal.
 
+The personal usage page includes signed Sandbox corrections on their posting
+day and sums them with earlier charges for the selected period. A negative
+funding source is shown as an amount without a percentage or bar width.
+An unpriced return makes the total unavailable because the known subtotal
+could exceed the eventual charge.
+
 Owner usage groups sum the same exact credit values as the billing rows.
 `credits` is the known subtotal and `unpriced_rows` counts detail rows with an
 unknown price. Model requests, input, cached input, output and tool calls use
@@ -263,7 +269,23 @@ Ordinary and durable public/pool/managed admission commit total/rule holds, allo
 
 `revoke_requested_at` immediately fences new holds and unreserved extra usage. Existing holds and acquired durable locks finish. Finalization requires zero reservations and no resource lock, atomically captures exact remaining value as `terminal_amount`, and confirms the existing balanced `grant-revoked:{id}` journal movement once. Release, settlement and reconciliation retry it. Reclaim never debits another allocation or wallet. Expiry uses its own terminal movement and remains distinct from reclaim. Effective `held` includes unapplied extra lock commitments; raw `reserved` fields remain unchanged, including per-rule responses.
 
+The reclaim audit covers the allocation and all its transferred children.
+The first request for a consumed grant records a reclaim request when it sets
+the reclaim revision. A retry that finalizes a child also counts as a change.
+Only a successful call with no changes anywhere in the tree records
+`billing.credit_grant.reclaim_unchanged`. Immediate reclaim requires at least
+one active allocation in the tree and rejects a repeat once none remain.
+
 Sandbox corrections reverse the original consumption. A return that the original allocation can no longer accept goes to the corresponding write-off account. Its wallet share is calculated separately.
+
+The grant response reports exact net consumption in `used`. A return to an
+open allocation increases `remaining`. A return to a closed allocation adds
+to `written_off_returns` in the same transaction as the write-off. This
+counter defaults to zero and leaves the original `terminal_amount` intact
+for recovery. Net consumption is the issued amount less remaining credit,
+transfers out, the original terminal movement and returns sent to write-off.
+The table uses the previous balance calculation only for older responses
+without `used`.
 
 Resource lock acquisition checks durable operation history and writes the usage row under its immutable invocation claim in the same transaction. Takeover drains locks for the usage, including exhausted resources, before recomputing coverage. Allowance and grant coverage comes from recorded histories, so a competing consumer reducing an extra operation cannot reduce wallet funding incorrectly. New admissions cannot create a hold without recoverable usage intent. Dropping the last request owner before forwarding releases its hold immediately;
 the abandonment sweep remains the backstop. Never-forwarded cancellation and abandonment commit the terminal meter transition and exact tax-inclusive wallet hold release in one transaction; benefit release then resumes through its existing operation locks and history. Old binaries retain the separate-write release gap during rollout or rollback. The account runner also compares reservation counters with live meter holds; it returns a persistent, unlocked wallet excess after two unchanged scheduled observations as described below.

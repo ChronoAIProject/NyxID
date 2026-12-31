@@ -4,6 +4,7 @@ import { Input } from "@/components/ui/input";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import type { Item, Run } from "@/schemas/assistant_workspaces";
 import { creditHelp, creditNote, duration, spend } from "./workspace-activity/format";
+import { failureMessage } from "./workspace-failure";
 
 export function WorkSearch({ value, search, comments }: { value: string; search: (q: string) => void; comments?: boolean }) {
   const { t } = useUiTranslation();
@@ -20,6 +21,13 @@ export function WorkSearch({ value, search, comments }: { value: string; search:
       {t("Clear search")}
     </Button>}
   </form>;
+}
+
+/** Why a task failed, in short. The task itself shows the whole text. */
+export function WorkFailure({ item }: { item: Item }) {
+  if (item.status !== "failed" || !item.failure?.message) return null;
+  const why = failureMessage(item.failure);
+  return <p dir="auto" title={why} className="line-clamp-3 type-secondary text-text-secondary [overflow-wrap:anywhere]">{why}</p>;
 }
 
 function workingSeconds(runs: Run[], firstAgent: number, closed: number) {
