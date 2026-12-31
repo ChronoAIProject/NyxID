@@ -35,9 +35,32 @@ struct Provider {
     attempts: AtomicUsize,
     wallet_checks: AtomicUsize,
     events: Mutex<std::collections::BTreeMap<String, LagoEvent>>,
+    reversals: Mutex<Vec<(String, String, i64)>>,
 }
 #[async_trait]
 impl LagoApi for Provider {
+    async fn record_external_credit_refund(
+        &self,
+        _: &BillingWallet,
+        purchase: &str,
+        refund: &external_purchases::ExternalReversal<'_>,
+        _: &str,
+    ) -> AppResult<String> {
+        assert!(!refund.cancel_only);
+        assert_eq!(refund.provider_id, "re_fixture");
+        self.reversals.lock().unwrap().push((
+            purchase.to_owned(),
+            refund.decision_id.to_owned(),
+            refund.protected_minor,
+        ));
+        let mut pair = self.pair.lock().unwrap();
+        let wallet = pair.as_mut().unwrap();
+        wallet.settled = wallet
+            .settled
+            .checked_sub(Credits::from_whole(refund.credits))?;
+        Ok(refund.decision_id.to_owned())
+    }
+
     async fn ensure_customer(&self, _: &OwnerProvisionInput) -> AppResult<String> {
         panic!("must not provision")
     }
@@ -369,6 +392,7 @@ async fn fixture_with_rates(db: Database, rate: impl Fn(BillingMetric) -> Credit
         attempts: AtomicUsize::new(0),
         wallet_checks: AtomicUsize::new(0),
         events: Mutex::new(Default::default()),
+        reversals: Mutex::default(),
     });
     super::super::sandbox_rates::ensure_indexes(&db)
         .await

@@ -1,3 +1,4 @@
+use super::super::sandbox_usage::delivery;
 use super::*;
 use crate::models::billing_topup_session::{
     StripeFinanceCorrection, StripeReversal, StripeReversalAction, StripeReversalDecision,
@@ -397,16 +398,16 @@ pub(super) fn pending(reversals: &[StripeReversal]) -> bool {
     })
 }
 
-// Only a new void on a wallet with raw history needs a wallet write in
-// the order transaction to detect delivery during the provider usage read.
-async fn claim_dispatch(
+// A raw wallet write orders each dispatch, including a retry, against
+// delivery during the provider usage read.
+pub(in crate::services::billing) async fn claim_dispatch(
     db: &Database,
     order_id: &str,
     authority: &bson::Document,
-    raw_wallet: Option<&BillingWallet>,
+    raw_wallet: Option<(&BillingWallet, bool)>,
 ) -> AppResult<bool> {
     let mut expected = authority.clone();
-    if raw_wallet.is_some() {
+    if let Some((_, false)) = raw_wallet {
         expected.insert("decision.dispatch_started", false);
     }
     let filter = doc! {
@@ -415,7 +416,7 @@ async fn claim_dispatch(
         "stripe_purchase.reversals": {"$elemMatch": expected},
     };
     let update = doc! {"$set": {"stripe_purchase.reversals.$.decision.dispatch_started": true}};
-    let Some(wallet) = raw_wallet else {
+    let Some((wallet, _)) = raw_wallet else {
         return Ok(sessions(db).update_one(filter, update).await?.matched_count == 1);
     };
     let mut tx = transaction_service::begin_journaled(db).await?;
@@ -433,8 +434,10 @@ async fn claim_dispatch(
             "stripe_enrollment.reversal_holds": order_id,
             "active_topup_expiry": null,
             "reserved_credits": {"$in": [0_i64, null]},
-            "pending_lago_debits": {"$in": [0_i64, null]},
-            "$expr": {"$eq": [{"$ifNull": ["$snapshot_generation", 0_i64]}, wallet.snapshot_generation]},
+            "$expr": {"$and": [
+                {"$eq": [{"$ifNull": ["$pending_lago_debits", 0_i64]}, wallet.pending_lago_debits]},
+                {"$eq": [{"$ifNull": ["$snapshot_generation", 0_i64]}, wallet.snapshot_generation]},
+            ]},
         };
         let fenced = db
             .collection::<BillingWallet>(WALLETS)
@@ -442,7 +445,9 @@ async fn claim_dispatch(
             .session(&mut tx)
             .await?;
         if fenced.matched_count == 0 {
-            return Err(AppError::Conflict("Wallet changed before credit reversal".into()));
+            return Err(AppError::Conflict(
+                "Wallet changed before credit reversal".into(),
+            ));
         }
         Ok(true)
     }
@@ -450,7 +455,7 @@ async fn claim_dispatch(
     transaction_service::finish(&mut tx, result).await
 }
 
-pub(super) async fn apply(
+pub(in crate::services::billing) async fn apply(
     db: &Database,
     lago: &dyn LagoApi,
     stripe: &Stripe,
@@ -507,32 +512,36 @@ pub(super) async fn apply(
             authority.insert("decision.dispatch_started", false);
             (StripeReversalState::Refused, None)
         } else {
-            let new_raw_void = raw_history && !decision.dispatch_started;
+            let raw_void = raw_history && !cancel_only;
             let protected_minor = if cancel_only {
                 0
             } else {
                 if fresh.credits_available_at.is_none() {
                     continue;
                 }
-                if new_raw_void {
+                let local = if raw_history {
                     let raw = wallets
                         .find_one(doc! {"_id": &wallet.id, "owner_id": &order.owner_id,
                         "lago_wallet_id": &order.lago_wallet_id})
                         .await?
                         .ok_or_else(unavailable)?;
                     wallet = super::super::recovery_batch::decode(&raw)?;
-                    if !super::super::sandbox_usage::delivery::can_start_void(db, &wallet, &raw)
-                        .await?
-                    {
+                    if !delivery::can_start_void(db, &wallet, &raw).await? {
                         continue;
                     }
-                }
+                    // Local refunds count towards pending but cannot fund a
+                    // provider void until the provider has counted them.
+                    let mut session = db.client().start_session().await?;
+                    delivery::resting_totals(db, &mut session, &wallet).await?
+                } else {
+                    delivery::RestingTotals::default()
+                };
                 if !wallet
                     .stripe_enrollment
                     .as_ref()
                     .is_some_and(|e| e.reversal_holds.contains(&order.id))
                     || wallet.reserved_credits != Credits::ZERO
-                    || wallet.pending_lago_debits != Credits::ZERO
+                    || wallet.pending_lago_debits != local.pending
                     || wallet.active_topup_expiry.is_some()
                 {
                     return Err(AppError::Conflict(
@@ -547,12 +556,14 @@ pub(super) async fn apply(
                     .current_usage(&wallet.lago_customer_id, subscription)
                     .await?;
                 let protected =
-                    super::super::lago_client::extract_current_usage_credits(&usage.raw)?;
+                    super::super::lago_client::extract_current_usage_credits(&usage.raw)?
+                        .checked_add(local.charges)?;
                 let cent = crate::models::credits::SCALE / 100;
                 i64::try_from((protected.pico().max(0) + cent - 1) / cent)
                     .map_err(|_| unavailable())?
             };
-            if !claim_dispatch(db, &order.id, &authority, new_raw_void.then_some(&wallet)).await? {
+            let fence = raw_void.then_some((&wallet, decision.dispatch_started));
+            if !claim_dispatch(db, &order.id, &authority, fence).await? {
                 continue;
             }
             let input = super::super::lago_client::external_purchases::ExternalReversal {
@@ -706,7 +717,7 @@ mod tests {
             .unwrap();
         let authority = doc! {"provider_id":"re_1","decision.state":"pending"};
         assert!(matches!(
-            claim_dispatch(&db, "order", &authority, Some(&wallet)).await,
+            claim_dispatch(&db, "order", &authority, Some((&wallet, false))).await,
             Err(AppError::Conflict(_))
         ));
         assert_eq!(
@@ -725,7 +736,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            claim_dispatch(&db, "order", &authority, Some(&latest))
+            claim_dispatch(&db, "order", &authority, Some((&latest, false)))
                 .await
                 .unwrap()
         );

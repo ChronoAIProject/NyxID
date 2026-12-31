@@ -847,17 +847,31 @@ For each wallet, the provider balance and local exposure follow these rules.
 - On a wallet with raw history, a provider response naming another wallet
   or external customer cannot publish a balance or release a restriction.
   Missing consumption alone leaves the balance usable without a pair.
-- New purchased-credit expiries and Stripe reversal voids wait for a wallet
-  refresh while a raw acknowledgement awaits reconciliation or a raw send
-  is open or uncertain. Existing operations retain their recovery path.
+- New purchased-credit expiries and Stripe reversal voids, including void
+  retries, wait while a raw acknowledgement needs a full refresh or a raw
+  send is open or uncertain. A definite local refusal alone permits a
+  reversal. Pending must equal the signed sum of local rows, with no
+  reservations. The void protects current provider usage plus each positive
+  local charge. A local refund cannot reduce that protection. Each attempt
+  checks the wallet generation and pending amount when claiming dispatch
+  and retains the original purchase, refund and decision IDs.
+- If an unanswered send later receives `closed_period`, automatic delivery
+  stops. Balance publication, top-ups, purchased-credit expiry and Stripe
+  reversals wait. Finance checks the transaction ID at the provider. There
+  is no supported resolution yet. Nobody edits the database by hand. See
+  [Integrity actions](BILLING_OPERATIONS.md#raw-sandbox-delivery-recovery).
 - A definite refusal also commits the receipt, meter and generation together.
   A read begun before booking, dispatch, refusal or acknowledgement cannot
   publish across that transition. A recovered acknowledgement queues a
   fresh wallet read in the same transaction.
 - After acknowledgement, Lago may still be counting an accepted event.
   With 10 credits and a charge of 1, a lagging full read can show 10 instead
-  of 9. As for other accepted usage, the selected payer's positive snapshot
-  is rechecked after 60 seconds. That interval does not bound provider lag.
+  of 9. The selected payer's positive snapshot triggers a recheck after
+  60 seconds. If another raw acknowledgement sets the mark, the recheck
+  cannot publish until ordinary usage is acknowledged too. This can take
+  until the next maintenance pass (`BILLING_RECONCILE_INTERVAL_SECS`,
+  300 seconds by default). Backlog, continuing usage and provider lag
+  can extend the wait.
 
 After a raw financial application sets `sandbox_financial_revision` on a wallet,
 provider balance refresh for that wallet defers while fleet readiness is lost.
@@ -1009,9 +1023,11 @@ after writing these units does not make rollback to old readers safe.
 Before enabling raw Sandbox debit, include all serving API processes, standing,
 delivery and reconciliation workers and all provider balance writers
 sharing the database in the declared, drained fleet. Each process advertises
-`billing:sandbox-raw-finance-v4`. Keep debit disabled through drain and until
-fresh observations match the complete v4 roster and the capability is durably
-activated. Cursor rotation, shadow settlement, delivery and balance publication
+`billing:sandbox-raw-finance-v5`. Keep debit disabled through drain and until
+fresh observations match the complete v5 roster and the capability is durably
+activated. A v4 server blocks readiness. A stored v4 activation grants no v5
+authority. Existing meter rows, receipts and periods remain readable.
+Cursor rotation, shadow settlement, delivery and balance publication
 for marked wallets require this fleet evidence. Settlement checks readiness
 before provider calls and again at the start of the fact transaction.
 The selected payer's observation and balance refresh check live support
@@ -1022,7 +1038,7 @@ removes any saved pair, clears a recovered crossing and installs no new
 evidence.
 
 With debit off or for anyone outside the selection, standing remains
-available during rollout. Before durable v4 activation, the writer publishes
+available during rollout. Before durable v5 activation, the writer publishes
 standing, revisions, `restricted_since_revision` and hints as on v3.
 It leaves `cma_restrictions` untouched. Resolution of a crossing remains
 independent of period storage. Opening or closing a period requires the
@@ -1034,14 +1050,15 @@ alone leaves the revision and hint count unchanged.
 
 A stop that ended before activation leaves no period. The first pricing
 epoch for each account and service must take effect at least ten minutes
-after durable v4 activation. Debit-enabled startup refuses a missing activation
+after durable v5 activation. Debit-enabled startup refuses a missing activation
 or an earlier first epoch, even if a later epoch uses a new producer namespace.
 
-1. Deploy v4 everywhere with debit off. Wait for the complete fleet to be
-   ready and for `billing:sandbox-raw-finance-v4` to show `activated=true`
+1. Deploy v5 everywhere with debit off. Wait for the complete fleet to be
+   ready and for `billing:sandbox-raw-finance-v5` to show `activated=true`
    in [security readiness](SECURITY_ROLLOUT_READINESS.md#reading-the-report).
-2. Publish the selected payer's first epoch with an effective time at or
-   after `active_since` plus ten minutes. Round up to a whole second if needed.
+2. Only then select the first payer and publish the first priced epoch.
+   Set its effective time at or after v5 `active_since` plus ten minutes.
+   Round up to a whole second if needed.
 3. Wait until the epoch is effective. With the payer selected and the low
    limit covering the prepaid buffer, enable debit on every server.
 4. Set the standing receiver only once debit is active everywhere.
@@ -1054,7 +1071,7 @@ below the financial floor.
 Raw activation requires verified enforcement by the reviewed release controller.
 The controller must run the primary, majority-read
 `scripts/mongodb/check-sandbox-usage-rollback.js` preflight before replacing
-any image with a candidate that lacks v4, including v3. This
+any image with a candidate that lacks v5, including v4. This
 includes automatic rollback and manual recovery. The controller uses reviewed
 candidate-build capability evidence and serializes this decision with raw
 financial activation. The preflight refuses on any durable financial floor, raw
@@ -1065,7 +1082,7 @@ and corrections have no final cutoff, so even a closed period can still
 waive disk. An empty array contributes zero. The refusal persists after
 either raw switch is turned off and after the delivery queue drains. Keep debit
 disabled throughout a clean downgrade. Resume partially settled events under
-v4 with their existing evidence and floor. No historical usage is backcharged.
+v5 with their existing evidence and floor. No historical usage is backcharged.
 
 The CMA lifecycle adapter is a separate required change: persist generation and
 owner intent, consume these receipts, fence provider `shutdownTime` to coverage,

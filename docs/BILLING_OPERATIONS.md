@@ -609,9 +609,10 @@ apply to both regular queues and the separate retry step.
 1. Match the transaction ID to the frozen receipt and original subscription,
    metric, signed quantity and usage second. Check the provider's event and
    actual charge for that period. Record the evidence in the billing case.
-2. For `sandbox_delivery_unsent`, a pre-send check failed and the meter is at
-   least 15 minutes old. Verify the original wallet, subscription, metric and
-   pinned price. The age is measured from creation, even on repeated failures.
+2. For `sandbox_delivery_unsent`, the meter is at least 15 minutes old and
+   has never been sent. Check that a worker is picking up rows, then verify
+   the original wallet, subscription, metric and pinned price. The age is
+   measured from creation, even on repeated pre-send failures.
 3. For `sandbox_delivery_retry`, restore the original provider configuration.
    Check both raw switches, credentials, rate limits and fleet readiness.
    HTTP 401, 403 and 429 close a raw attempt as refused. A row becomes due
@@ -627,9 +628,13 @@ apply to both regular queues and the separate retry step.
 5. For `sandbox_delivery_closed` or any `closed_period` reason, automatic
    delivery stops. Have Finance verify the invoice, credit notes and any
    late posting. Record its decision on correcting or writing off the amount
-   and refer it to Billing for audited resolution. There is no automatic
-   release of this debt. Never edit the meter or wallet, force an
-   acknowledgement, change the event date or resubmit under a new ID.
+   and refer it to Billing. A definite refusal keeps the signed amount
+   pending locally. If an unanswered send preceded `closed_period`, Finance
+   checks the original transaction ID at the provider. Balance publication,
+   top-ups, purchased-credit expiry and Stripe reversals wait indefinitely.
+   There is no supported action to resolve this case yet. Nobody edits the
+   database by hand. Never force an acknowledgement, change the event date
+   or resubmit under a new ID.
 
 ## Billing inventories on Integrity
 
@@ -795,9 +800,15 @@ debug logging for `nyxid` (`RUST_LOG=nyxid=debug,tower_http=info`) to see
 For failures, check `wallet_balances` in Integrity's `billing_reconcile_steps`
 diagnostic and the provider error logs. Check active
 settlement, transfer or expiry operations and outstanding deliveries. For raw
-Sandbox wallets, also check `billing:sandbox-raw-finance-v4` in
+Sandbox wallets, also check `billing:sandbox-raw-finance-v5` in
 `GET /api/v1/admin/security-readiness`. Webhooks can refresh eligible wallets
 independently of the scan. [Sandbox delivery and wallet publication](CMA_BILLING.md#ledger-and-provider-recovery)
+
+Wait for strict v5 readiness and durable v5 activation before selecting
+the first payer or publishing the first priced epoch. Its effective time
+must be at least ten minutes after v5 `active_since`. Keep debit off until
+then. A v4 activation cannot satisfy this check. Run the rollback preflight
+for every candidate without v5, including v4.
 
 Set the standing receiver only after raw debit is active on every server
 for the selected person, and clear it before the first server disables debit.
@@ -817,7 +828,9 @@ raw rows. Check `sandbox_application`, `sandbox_delivery` and the separate
 A wallet with `raw_ack_pending_refresh` waits for a full provider refresh
 before another partial publication. Never clear this mark manually. On a
 wallet with raw history, the mark and open or uncertain sends also defer
-new purchased-credit expiry and Stripe reversal voids. Check the original
+new purchased-credit expiry and Stripe reversal voids, including retries.
+The selected payer's 60-second recheck can wait for ordinary delivery on
+the next maintenance pass (300 seconds by default). Check the original
 provider wallet and external customer if refresh keeps deferring after
 delivery resolves. A pending `cma_crossing` means the producer gets 503
 until verification succeeds.

@@ -165,7 +165,7 @@ async fn transition(
 
 /// A refund counted at Lago can still offset a local charge or reservation in
 /// signed pending. Both callers fence wallets with raw history by generation
-/// when claiming a new void. Existing operations recover under their original IDs.
+/// when claiming a void. Retries retain their original IDs.
 pub(in crate::services::billing) async fn can_start_void(
     db: &Database,
     wallet: &BillingWallet,
@@ -233,17 +233,35 @@ pub(in crate::services::billing) async fn publishable_pending(
     if !clear {
         return Ok(Some(wallet.pending_lago_debits));
     }
-    let mut local = rows
+    Ok(Some(resting_totals(db, session, wallet).await?.pending))
+}
+
+#[derive(Default)]
+pub(in crate::services::billing) struct RestingTotals {
+    pub pending: Credits,
+    pub charges: Credits,
+}
+
+pub(in crate::services::billing) async fn resting_totals(
+    db: &Database,
+    session: &mut ClientSession,
+    wallet: &BillingWallet,
+) -> AppResult<RestingTotals> {
+    let mut local = db
+        .collection::<Document>(COLLECTION_NAME)
         .find(resting(wallet))
         .projection(doc! {"amount":"$funding.wallet_charge_credits"})
         .session(&mut *session)
         .await?;
-    let mut pending = Credits::ZERO;
+    let mut totals = RestingTotals::default();
     while let Some(row) = local.next(&mut *session).await.transpose()? {
         let amount = Credits::from_bson(row.get("amount").cloned().unwrap_or_default(), SCALE)?;
-        pending = pending.checked_add(amount)?;
+        totals.pending = totals.pending.checked_add(amount)?;
+        if amount > Credits::ZERO {
+            totals.charges = totals.charges.checked_add(amount)?;
+        }
     }
-    Ok(Some(pending))
+    Ok(totals)
 }
 
 pub(in crate::services::billing) async fn diagnostics(
@@ -254,7 +272,7 @@ pub(in crate::services::billing) async fn diagnostics(
         (
             "unsent",
             doc! {"raw_refusal":{"$exists":false}, "raw_attempt":{"$exists":false},
-            "raw_uncertain":{"$ne":true}, "attempt":{"$gt":0},
+            "raw_uncertain":{"$ne":true},
             "created_at":{"$lte":DateTime::from_chrono(Utc::now()-Duration::minutes(15))}},
             "Check the pinned subscription, wallet and metric rates. No event has been sent.",
         ),

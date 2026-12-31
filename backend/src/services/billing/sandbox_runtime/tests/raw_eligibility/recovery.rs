@@ -21,6 +21,8 @@ use crate::{
 
 const METRIC: &str = "billable_metric_not_found";
 
+mod reversals;
+
 async fn priced(cpu: &str) -> Fixture {
     let db = crate::test_utils::connect_transaction_test_database("raw_delivery_recovery").await;
     let f = fixture_with_rates(db, |metric| {
@@ -710,6 +712,29 @@ async fn first_send_and_booking_each_invalidate_an_earlier_provider_read() {
         wallet(&f).await.available_credits().unwrap(),
         Credits::from_whole(8)
     );
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn unsent_delivery_uses_creation_time_even_before_the_first_attempt() {
+    let f = charged().await;
+    let rows = f.db.collection::<Document>(USAGE);
+    let untouched = doc! {"lago_acked":false,"attempt":0};
+    let created = |minutes| bson::DateTime::from_chrono(Utc::now() - Duration::minutes(minutes));
+    for (minutes, expected) in [(14, ""), (16, "unsent")] {
+        let changed = rows
+            .update_many(
+                untouched.clone(),
+                doc! {"$set":{"created_at":created(minutes)}},
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed.matched_count, 2);
+        alarm(&f, expected).await;
+    }
+    age(&f, 45).await;
+    assert_eq!(push(&f).await, 2);
+    alarm(&f, "").await;
     f.db.drop().await.unwrap();
 }
 

@@ -653,20 +653,26 @@ expiry leave the mark alone, even if they move `balance_synced_at`.
 
 A refund already counted by Lago can offset a local charge or reservation
 in signed pending. Before starting a purchased-credit expiry or dispatching
-a new Stripe credit reversal, wallets with raw history queue a refresh and
+a Stripe credit reversal, wallets with raw history queue a refresh and
 defer the void while the mark is set or a raw send is open or uncertain.
 On these wallets both claims compare the generation used for the decision.
-The first reversal dispatch advances it in the transaction that marks the
-order. For wallets without raw history, reversal dispatch updates only the
-order. Already claimed expiry, reversal recovery and cancellation keep
-their original operation identities.
+For a reversal, reservations must be zero and pending must equal the signed
+total of [local raw rows](CMA_BILLING.md#ledger-and-provider-recovery).
+Protect current provider usage plus the positive local charges, rounding
+up once to cents. Every void dispatch, including a retry, compares pending
+and advances the generation in the transaction that marks the order.
+The pending decision and payment hold allow a full balance refresh.
+For wallets without raw history, reversal dispatch still requires zero
+pending and updates only the order. Already claimed expiry, reversal
+recovery and cancellation keep their original operation identities.
 
 A rejected read changes no balance or ledger entry. Webhook and reconcile
 callers request a fresh read, the deferred worker retains its existing request,
 and expiry retries from its stored
 operation/receipt without creating a refresh request. Old binaries ignore the
 field; their balance writes and acknowledgements are not fenced. Ordering is
-complete only once every replica runs this release; rollback needs no data change.
+complete only once every replica runs this release. For raw Sandbox wallets,
+follow the [rollback preflight](CMA_BILLING.md#rollout-and-remaining-launch-work).
 
 Purchased credits expire independently after 365 days. The Lago void boundary
 floors at five decimal places. Residue remains spendable in the provider purchase
