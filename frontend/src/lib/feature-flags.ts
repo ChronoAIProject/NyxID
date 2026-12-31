@@ -29,6 +29,7 @@ export const FEATURE_FLAG = {
   MOBILE_NEW_DOMAINS: "mobile:new-domains",
   AI_ASSISTANT: "experimental:ai-assistant",
   BILLING: "experimental:billing",
+  CLAIMS_REFILLS: "billing:claims-refills",
   ORG_CREDIT_FUNDING: "experimental:org-credit-funding",
   CMA_SANDBOX_BILLING: "experimental:cma-sandbox-billing",
   CMA_SANDBOX_RATE_SYNC: "experimental:cma-sandbox-rate-sync",
@@ -117,6 +118,7 @@ const GLOBAL_ONLY_FLAGS: readonly string[] = [
   FEATURE_FLAG.APP_TOKEN_MANAGEMENT,
   FEATURE_FLAG.MOBILE_NEW_DOMAINS,
   FEATURE_FLAG.CMA_SANDBOX_RATE_SYNC,
+  FEATURE_FLAG.CLAIMS_REFILLS,
 ];
 
 export function isGlobalOnlyFlag(key: string): boolean {

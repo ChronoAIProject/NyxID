@@ -1607,6 +1607,34 @@ pub(super) async fn ensure_billing_indexes(db: &Database) -> mongodb::error::Res
         )
         .await?;
 
+    use crate::models::credit_offer;
+    let offers = db.collection::<Document>(credit_offer::COLLECTION_NAME);
+    let claims = db.collection::<Document>(credit_offer::CLAIMS_COLLECTION_NAME);
+    offers
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! {"state":1,"ends_at":1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"created_at":-1,"_id":-1})
+                .build(),
+        ])
+        .await?;
+    claims
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! {"offer_id":1,"user_id":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"offer_id":1,"claimed_at":-1,"_id":-1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"user_id":1,"claimed_at":-1,"_id":-1})
+                .build(),
+        ])
+        .await?;
+
     // ── credit_grants ──
     let credit_grants = db.collection::<Document>(CREDIT_GRANTS);
     credit_grants

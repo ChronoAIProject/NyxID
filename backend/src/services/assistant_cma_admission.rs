@@ -458,6 +458,75 @@ async fn fence_parent(
     Ok(parent)
 }
 
+// The caller holds the owner fence and has written the exact parent in this transaction.
+async fn store_creation_in_session(
+    db: &Database,
+    candidate: &AssistantCmaCreation,
+    tx: &mut mongodb::ClientSession,
+) -> AppResult<AssistantCmaCreation> {
+    let collection = db.collection::<AssistantCmaCreation>(COLLECTION_NAME);
+    let key = doc! {"user_id":&candidate.user_id,"idempotency_key":&candidate.idempotency_key};
+    let Some(previous) = collection.find_one(key).session(&mut *tx).await? else {
+        collection.insert_one(candidate).session(tx).await?;
+        return Ok(candidate.clone());
+    };
+    same_request(&previous, candidate)?;
+    if previous.submission_state != "confirmed_not_created" {
+        return Ok(previous);
+    }
+    // Only publish the candidate envelope under the ID used to seal it.
+    if candidate.id != previous.id || previous.covered_key.is_some() {
+        return Err(drift());
+    }
+    let mut next = previous.clone();
+    next.sandbox_generation = candidate.sandbox_generation;
+    next.submission_generation = previous
+        .submission_generation
+        .checked_add(1)
+        .ok_or_else(drift)?;
+    next.submission_state = "pending".into();
+    next.released_by_inventory = false;
+    next.credential_refusal = false;
+    next.request_ciphertext = candidate.request_ciphertext.clone();
+    next.request_context_version = candidate.request_context_version;
+    next.recovery_checked_at = None;
+    next.first_dispatched_at = None;
+    next.updated_at = Utc::now();
+    next.revision = next.revision.checked_add(1).ok_or_else(drift)?;
+    collection
+        .find_one_and_replace(revision_filter(&previous), next)
+        .return_document(ReturnDocument::After)
+        .session(tx)
+        .await?
+        .ok_or_else(drift)
+}
+
+pub(super) struct ReservationJournal<'a> {
+    build: &'a (dyn Fn(&AssistantCmaSandbox) -> AssistantCmaCreation + Send + Sync),
+    pub(super) setup: Option<&'a SetupTicket>,
+}
+
+impl ReservationJournal<'_> {
+    pub(super) async fn reserve(
+        &self,
+        db: &Database,
+        tx: &mut mongodb::ClientSession,
+        parent: &AssistantCmaSandbox,
+    ) -> AppResult<()> {
+        let candidate = (self.build)(parent);
+        if let Some(ticket) = self.setup {
+            ticket.reserve_creation(db, tx, parent.generation).await?;
+            store_creation_in_session(db, &candidate, tx).await?;
+        } else {
+            db.collection::<AssistantCmaCreation>(COLLECTION_NAME)
+                .insert_one(candidate)
+                .session(tx)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
 /// Insert/reacquire one immutable creation identity under the account erasure
 /// fence. An exact replay returns the winner of the owner/key race.
 async fn store_creation(
@@ -470,34 +539,10 @@ async fn store_creation(
             super::erasure_admission::fence_in_session(db, &candidate.user_id, tx).await?;
             let parent = fence_parent(db, candidate, tx).await?;
             require_available_parent(&parent)?;
-            let collection = db.collection::<AssistantCmaCreation>(COLLECTION_NAME);
-            if let Some(previous) = collection.find_one(doc! {"user_id":&candidate.user_id,"idempotency_key":&candidate.idempotency_key}).session(&mut *tx).await? {
-                same_request(&previous, candidate)?;
-                if previous.submission_state == "confirmed_not_created" {
-                    // Only publish the candidate envelope under the ID used to seal it.
-                    if candidate.id != previous.id || previous.covered_key.is_some() {
-                        return Err(drift());
-                    }
-                    let mut next = previous.clone();
-                    next.sandbox_generation = candidate.sandbox_generation;
-                    next.submission_generation = previous.submission_generation.checked_add(1).ok_or_else(drift)?;
-                    next.submission_state = "pending".into();
-                    next.released_by_inventory = false;
-                    next.request_ciphertext = candidate.request_ciphertext.clone();
-                    next.request_context_version = candidate.request_context_version;
-                    next.recovery_checked_at = None;
-                    next.first_dispatched_at = None;
-                    next.updated_at = Utc::now();
-                    next.revision = next.revision.checked_add(1).ok_or_else(drift)?;
-                    return collection.find_one_and_replace(revision_filter(&previous), next)
-                        .return_document(ReturnDocument::After).session(tx).await?.ok_or_else(drift);
-                }
-                return Ok(previous);
-            }
-            collection.insert_one(candidate).session(tx).await?;
-            Ok(candidate.clone())
+            store_creation_in_session(db, candidate, tx).await
         })
-    }).await;
+    })
+    .await;
     match result {
         Err(error) if duplicate(&error) => {
             let previous = db.collection::<AssistantCmaCreation>(COLLECTION_NAME)
@@ -522,6 +567,8 @@ enum CreationReceipt {
 enum RefusalEvidence {
     KeyedOutcome,
     ThisAttempt,
+    // Preserve the existing NoResource settlement, including after a lost reply.
+    LegacyNoResource,
 }
 
 #[derive(Clone)]
@@ -533,6 +580,7 @@ enum CreationChange {
     Refused {
         evidence: RefusalEvidence,
         status: u16,
+        code: String,
     },
     Confirm {
         sandbox_id: String,
@@ -735,6 +783,25 @@ pub(super) async fn withdraw_pending(db: &Database, row: &AssistantCmaCreation) 
         .await
         .map(|_| ())
 }
+
+pub(super) async fn record_cancel_agent(
+    db: &Database,
+    row: &AssistantCmaCreation,
+    operation: &str,
+    agent: String,
+) -> AppResult<()> {
+    if row.path != "/api/v1/agents" || row.operation_id.as_deref() != Some(operation) {
+        return Err(drift());
+    }
+    change_creation(
+        db,
+        row,
+        CreationChange::Receipt(CreationReceipt::Agent(agent)),
+    )
+    .await
+    .map(|_| ())
+}
+
 async fn change_creation(
     db: &Database,
     expected: &AssistantCmaCreation,
@@ -753,7 +820,9 @@ async fn change_with_ticket(
     super::transaction_service::run_db_only(db, &context, |tx, (db, expected, change, ticket)| {
         Box::pin(async move {
             super::erasure_admission::fence_in_session(db, &expected.user_id, tx).await?;
-            if let Some(ticket) = ticket {
+            if matches!(change, CreationChange::Dispatch)
+                && let Some(ticket) = ticket
+            {
                 ticket.mark_creation(db, tx).await?;
             }
             let collection = db.collection::<AssistantCmaCreation>(COLLECTION_NAME);
@@ -784,6 +853,14 @@ async fn change_with_ticket(
             let mut next = current.clone();
             let mut next_parent = parent.clone();
             apply_creation_change(&mut next, &mut next_parent, change)?;
+            // Stop can win before the worker saves the sign-in wait. Keep
+            // this proof with the release, separate from the key's audit history.
+            if let CreationChange::Refused { evidence: RefusalEvidence::ThisAttempt, status: 422, code } = change
+                && code == "connection_required"
+                && ticket.is_some_and(|t| !t.earlier_creation_uncertain)
+            {
+                next.credential_refusal = true;
+            }
             if matches!(
                 change,
                 CreationChange::Dispatch | CreationChange::Receipt(_) | CreationChange::NoResource | CreationChange::WithdrawPending | CreationChange::Refused { .. }
@@ -802,8 +879,11 @@ async fn change_with_ticket(
                     return Err(drift());
                 }
             }
-            if let CreationChange::Refused { status, .. } = change
+            // Only form submissions retry automatically throughout a sign-in wait.
+            // The journal survives reopening, and commits with the audit event.
+            if let CreationChange::Refused { status, code, .. } = change
                 && current.creates_sandbox && parent.occupies_account_slot
+                && (ticket.is_none() || next.audited_refusals.insert(code.clone()))
             {
                 super::audit_service::log_actor_event_in_transaction(db, tx,
                     &super::audit_service::AuditActor { user_id: parent.user_id.clone(),
@@ -1106,6 +1186,8 @@ pub(crate) async fn admit<'a>(
             submission_generation: pending_creation
                 .as_ref()
                 .map_or(0, |row| row.submission_generation),
+            audited_refusals: Default::default(),
+            credential_refusal: false,
             recovery_checked_at: None,
             first_dispatched_at: None,
             request_ciphertext: Some(request_ciphertext.clone()),
@@ -1116,9 +1198,10 @@ pub(crate) async fn admit<'a>(
         db.collection::<AssistantCmaCreation>(COLLECTION_NAME)
             .create_indexes(indexes())
             .await?;
+        let joint_reservation = new_covered_intent || (creates_sandbox && permit.setup.is_some());
         let sandbox = match existing_parent {
             Some(parent) => parent,
-            None if new_covered_intent => {
+            None if joint_reservation => {
                 sandboxes::begin_creation_with_journal(
                     &db,
                     keys,
@@ -1126,7 +1209,10 @@ pub(crate) async fn admit<'a>(
                     owner,
                     idempotency_key,
                     body,
-                    Some(&journal_for),
+                    Some(&ReservationJournal {
+                        build: &journal_for,
+                        setup: permit.setup.as_ref(),
+                    }),
                 )
                 .await?
             }
@@ -1142,8 +1228,18 @@ pub(crate) async fn admit<'a>(
             }
         }
         let mut candidate = journal_for(&sandbox);
-        let creation = if new_covered_intent {
+        let creation = if joint_reservation {
             if let Some(saved) = reservation_admin::creation_for_sandbox(&db, &sandbox).await? {
+                // A form retry reopened the journal in the reservation transaction.
+                if let Some(previous) = &pending_creation
+                    && previous.submission_state == "confirmed_not_created"
+                    && previous.sandbox_generation != sandbox.generation
+                {
+                    candidate.submission_generation = previous
+                        .submission_generation
+                        .checked_add(1)
+                        .ok_or_else(drift)?;
+                }
                 same_request(&saved, &candidate)?;
                 saved
             } else {
@@ -1288,6 +1384,13 @@ pub(super) fn require_available_parent(row: &AssistantCmaSandbox) -> AppResult<(
     Ok(())
 }
 
+fn refusal_code(value: &Value) -> Option<&str> {
+    value
+        .get("code")
+        .or_else(|| value.get("error"))
+        .and_then(Value::as_str)
+}
+
 fn creation_refusal_confirms_no_resource(path: &str, status: u16, value: &Value) -> bool {
     // CMA 68f26f17: sandbox trust validation precedes resource admission, but
     // follows generic idempotency reservation (which caches this refusal).
@@ -1314,10 +1417,7 @@ fn creation_refusal_confirms_no_resource(path: &str, status: u16, value: &Value)
     {
         return true;
     }
-    let code = value
-        .get("code")
-        .or_else(|| value.get("error"))
-        .and_then(Value::as_str);
+    let code = refusal_code(value);
     if status == 409 && code == Some("sandbox_credential_setup_required") {
         return true;
     }
@@ -1371,6 +1471,7 @@ fn creation_refusal(
     status: u16,
     response_headers: &http::HeaderMap,
     body: &[u8],
+    form: bool,
 ) -> Option<CreationChange> {
     // Covered keys otherwise settle only from CMA's durable outcome lookup.
     let value = if status == 503 {
@@ -1390,6 +1491,14 @@ fn creation_refusal(
     };
     let path = creation.path.as_str();
     if creation_refusal_confirms_no_resource(path, status, &value) {
+        if form && creation.creates_sandbox && path == "/api/v1/agents" {
+            // The legacy credential 409 uses "error" instead of "code".
+            return Some(CreationChange::Refused {
+                evidence: RefusalEvidence::LegacyNoResource,
+                status,
+                code: refusal_code(&value)?.to_owned(),
+            });
+        }
         return Some(CreationChange::NoResource);
     }
     if !creation.creates_sandbox
@@ -1443,7 +1552,11 @@ fn creation_refusal(
         }
         _ => return None,
     };
-    Some(CreationChange::Refused { evidence, status })
+    Some(CreationChange::Refused {
+        evidence,
+        status,
+        code: code.to_owned(),
+    })
 }
 
 #[async_trait::async_trait]
@@ -1606,9 +1719,15 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
                 }
             } else if (status != http::StatusCode::SERVICE_UNAVAILABLE
                 || (same_destination && self.setup.is_none()))
-                && let Some(change) = creation_refusal(creation, status.as_u16(), &headers, &bytes)
+                && let Some(change) = creation_refusal(
+                    creation,
+                    status.as_u16(),
+                    &headers,
+                    &bytes,
+                    self.setup.is_some(),
+                )
             {
-                change_creation(&self.db, creation, change).await?;
+                change_with_ticket(&self.db, creation, change, self.setup.as_ref()).await?;
             }
         } else if status.is_success()
             && let Some(operation) = self.path.strip_prefix("/api/v1/agent-lifecycle/")
@@ -2369,6 +2488,7 @@ mod tests {
                 status,
                 &http::HeaderMap::new(),
                 body.to_string().as_bytes(),
+                true,
             )
         };
         let mut row = creation();
@@ -2376,8 +2496,9 @@ mod tests {
             classify(&row, 422, &problem),
             Some(CreationChange::Refused {
                 evidence: RefusalEvidence::ThisAttempt,
-                status: 422
-            })
+                status: 422,
+                code,
+            }) if code == "connection_required"
         ));
         for (field, value) in [
             ("services", json!(["cma-credentials", "other"])),
@@ -2431,6 +2552,8 @@ mod tests {
             cma_sandbox_id: None,
             revision: 0,
             submission_generation: 0,
+            audited_refusals: Default::default(),
+            credential_refusal: false,
             recovery_checked_at: None,
             first_dispatched_at: None,
             request_ciphertext: Some(vec![1, 2, 3]),

@@ -176,6 +176,7 @@ describe("Studio breadcrumbs", () => {
     ["/admin/credits", "grants", "Credit grants"],
     ["/admin/credits", "allowances", "Free allowances"],
     ["/admin/credits", "schedules", "Schedules"],
+    ["/admin/credits", "offers", "Offers"],
     ["/admin/billing", "overview", "Services"],
     ["/admin/billing", "rates", "Rate cache"],
     ["/admin/billing", "settings", "Settings"],

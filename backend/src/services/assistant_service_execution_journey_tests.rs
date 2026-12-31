@@ -593,6 +593,73 @@ async fn actual_new_and_rotated_key_turns_capture_selection_and_reset() {
 }
 
 #[tokio::test]
+async fn implicit_gateway_exhausts_permitted_personal_routes_before_org() {
+    let f = orchestrator_fixture("implicit_tier_fallback").await;
+    let db = &f.state.db;
+    let c = catalog(&f).await;
+    provider(&f, &c).await;
+    let owner = org(&f).await;
+    let older = connection(&f, &f.owner, "older", Some(&c)).await;
+    let first = connection(&f, &f.owner, "first", Some(&c)).await;
+    let fallback = connection(&f, &owner, "fallback", Some(&c)).await;
+    db.collection::<Document>("service_preferences").insert_one(doc! {
+        "_id":&f.owner,"ordered":[&first,&fallback,&older],"created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
+    }).await.unwrap();
+    let mut caller = f.auth.clone();
+    caller.assistant_chat = Some(std::sync::Arc::new(f.chat.clone()));
+    let headers = HeaderMap::new();
+    let projection = HttpProjection::default();
+    let path = "/v1/chat/completions";
+    let body = serde_json::to_vec(&generation("tier fallback")).unwrap();
+    let resolve = async |actor: &crate::mw::auth::AuthUser| {
+        Box::pin(resolution::resolve_implicit_for_request(
+            &f.state,
+            actor,
+            &c,
+            Some(("POST", path, None, &body, &headers, &projection)),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let preferred = resolve(&caller).await;
+    assert_eq!(preferred.user_service_id, first);
+    let mut restricted = caller.clone();
+    restricted.assistant_operation_scopes = bson::from_document(doc! {
+        &first: {"revision":1_i64,"catalog_service_id":&c,"operations":[{"rule":{"method":"GET","path_template":"/only"}}]},
+        &older: {"revision":1_i64,"catalog_service_id":&c,"operations":[{"rule":{"method":"GET","path_template":"/only"}}]}
+    }).unwrap();
+    assert_eq!(resolve(&restricted).await.user_service_id, fallback);
+
+    let mut op = request_identity::raw_identity(
+        &preferred.target,
+        "POST",
+        path,
+        None,
+        &body,
+        &headers,
+        &projection,
+    )
+    .unwrap();
+    op["input_admission"] = json!("original");
+    let admission = gate(&f, &first, &f.owner, &op, None)
+        .await
+        .admission
+        .unwrap();
+    admission
+        .record_unavailable(db, &f.chat, "pre_dispatch")
+        .await
+        .unwrap();
+    assert_eq!(resolve(&caller).await.user_service_id, older);
+    db.collection::<Document>("user_services")
+        .update_one(doc! {"_id": &older}, doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    assert_eq!(resolve(&caller).await.user_service_id, fallback);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn real_gateway_connect_failure_records_evidence_and_selects_next_preference() {
     let f = orchestrator_fixture("gateway_real_fallback").await;
     let c = catalog(&f).await;
