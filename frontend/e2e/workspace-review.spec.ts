@@ -747,8 +747,10 @@ test("two windows keep the saved writer visible when the editor window also appr
   const editor = await choose(choices[0]!);
   const writer = await choose(choices[1]!);
   const closed = writer.waitForEvent("close");
+  await writer.locator("[data-review-actions]").scrollIntoViewIfNeeded();
   await writer.getByRole("button", { name: "Approve" }).click();
   await closed;
+  await editor.locator("[data-review-actions]").scrollIntoViewIfNeeded();
   await editor.getByRole("button", { name: "Approve" }).click();
   await expect(editor.getByText("Already decided: writer")).toBeVisible();
   await expect(editor.getByRole("article")).toContainText("writer");
@@ -838,6 +840,52 @@ test("a waiting review asks once at its deadline and again on focus", async ({ p
   await expect(page.getByText("Active", { exact: true })).toBeVisible();
   expect(state.reads).toHaveLength(3);
   expect(state.closes).toBe(0);
+});
+
+test("a fast clock still allows one approval after the server confirms waiting", async ({ page }) => {
+  const state = await setup(page);
+  Object.assign(state.request, { expires_at: new Date(Date.now() - 60_000).toISOString(),
+    requests: [specialistRequest("shareSpecialist")] });
+  await page.goto(path("requests") + "?popup=1");
+  await expect.poll(() => state.reads.length).toBe(2);
+  await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+  await page.getByRole("button", { name: "Approve" }).click();
+  await expect.poll(() => state.closes).toBe(1);
+  expect(state.writes).toEqual([{ path: base + "requests/" + id + "/decide", body: { decision: "approve", digest: "first" } }]);
+});
+
+test("a focus check keeps the preview visible and replaces an unavailable pick", async ({ page }) => {
+  const state = await setup(page);
+  const share = specialistRequest("shareSpecialist");
+  const writer = { id: "b", name: "writer" };
+  const editor = { id: share.agent_id, name: share.agent_name };
+  Object.assign(state.request, { requests: [{ ...share, choices: [editor, writer] }] });
+  await page.setViewportSize({ width: 360, height: 640 });
+  await page.goto(path("requests"));
+  const approve = page.getByRole("button", { name: "Approve" });
+  await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+  await expect(approve).toBeEnabled();
+  const scroll = await page.evaluate(() => window.scrollY);
+  let resume!: () => void;
+  const pending = new Promise<void>(resolve => { resume = resolve; });
+  await page.route("**/requests/" + id, async route => {
+    await pending;
+    await route.fulfill({ json: { ...request(), digest: undefined, requests: [{
+      operation: share.operation, workspace_id: share.workspace_id, workspace_name: share.workspace_name,
+      body: share.body, choices: [{ ...editor, unavailable: true }, writer],
+    }] } });
+  });
+  const check = page.waitForRequest("**/requests/" + id, { timeout: 5000 });
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await check;
+  await expect(approve).toBeDisabled();
+  await expect(page.getByRole("article")).toContainText("editor");
+  expect(await page.evaluate(() => window.scrollY)).toBe(scroll);
+  resume();
+  await expect(approve).toHaveCount(0);
+  await expect(page.getByRole("option", { name: /editor/ })).toBeDisabled();
+  await expect(page.getByRole("option", { name: "writer" })).toBeEnabled();
+  expect(state.writes).toEqual([]);
 });
 
 test("an ended session hides the specialist and decision controls", async ({ page }) => {

@@ -74,3 +74,16 @@ it.each(["saved", "active"])("keeps the %s sharing status distinct from delivery
   expect(workspaceRequest.parse({ ...appReview, status }).status).toBe(status);
   expect(workspaceRequest.safeParse({ ...review, status }).success).toBe(false);
 });
+
+it("keeps approval acknowledgements, pauses and retained choices in their own states", () => {
+  const saved = { ...appReview, status: "saved", approved_digest: "approved" };
+  expect(workspaceRequest.parse(saved)).toEqual(saved);
+  expect(workspaceRequest.safeParse({ ...saved, status: "waiting" }).success).toBe(false);
+  const paused = { ...appReview, requests: [{ ...specialist, unavailable: true }] };
+  expect(workspaceRequest.parse(paused)).toEqual(paused);
+  expect(workspaceRequest.safeParse({ ...paused, digest: "stale" }).success).toBe(false);
+  const refused = { ...appReview, status: "failed", reason_code: "registration_refused",
+    requests: [{ ...specialist, retained: specialist.current }] };
+  expect(workspaceRequest.parse(refused)).toEqual(refused);
+  expect(workspaceRequest.safeParse({ ...refused, reason_code: "superseded" }).success).toBe(false);
+});

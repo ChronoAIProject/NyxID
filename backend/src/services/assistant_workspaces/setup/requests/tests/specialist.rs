@@ -779,65 +779,82 @@ async fn mixed_changes_keep_only_restrictions_on_refusal_and_timeout() {
     }
 }
 
-#[tokio::test]
-async fn a_private_preview_can_be_replaced_after_withdrawal_pause_deletion_or_model_loss() {
-    for cause in ["withdrawn", "paused", "deleted", "model"] {
-        let s = Sharing::new().await;
-        let writer = s.writer().await;
-        s.manual(0).await;
-        let id = s.choose().await;
-        let preview = s.pick(&id, &s.agent).await.unwrap();
-        match cause {
-            "withdrawn" => {
-                registration::update(&s.c.state, &test_auth_user(&s.owner), &s.agent, None)
-                    .await
-                    .unwrap();
-            }
-            "paused" => s
-                .service
-                .list_specialist(&s.agent, Assignment::Workspace, "paused"),
-            _ => {
-                let change = if cause == "deleted" {
-                    doc! {"destroyed_at":bson::DateTime::now()}
-                } else {
-                    doc! {"model_choice":"missing-model"}
-                };
-                s.c.state
-                    .db
-                    .collection::<Document>(assistant_agent::COLLECTION_NAME)
-                    .update_one(doc! {"_id":&s.agent}, doc! {"$set":change})
-                    .await
-                    .unwrap();
-            }
+async fn replace_private_preview(cause: &str) {
+    let s = Sharing::new().await;
+    let writer = s.writer().await;
+    s.manual(0).await;
+    let id = s.choose().await;
+    let preview = s.pick(&id, &s.agent).await.unwrap();
+    match cause {
+        "withdrawn" => {
+            registration::update(&s.c.state, &test_auth_user(&s.owner), &s.agent, None)
+                .await
+                .unwrap();
         }
-        let view = s.c.review(&id).await;
-        assert_eq!(view["status"], "waiting", "{cause}");
-        assert!(view.get("digest").is_none());
-        let entry = &view["requests"][0];
-        assert!(entry.get("agent_id").is_none(), "{cause}");
-        assert!(
-            entry["choices"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|c| c["id"] == writer)
-        );
-        if cause == "paused" {
-            assert_eq!(entry["choices"][0]["unavailable"], true);
-            s.service
-                .list_specialist(&s.agent, Assignment::Workspace, "active");
+        "paused" => s
+            .service
+            .list_specialist(&s.agent, Assignment::Workspace, "paused"),
+        _ => {
+            let change = if cause == "deleted" {
+                doc! {"destroyed_at":bson::DateTime::now()}
+            } else {
+                doc! {"model_choice":"missing-model"}
+            };
+            s.c.state
+                .db
+                .collection::<Document>(assistant_agent::COLLECTION_NAME)
+                .update_one(doc! {"_id":&s.agent}, doc! {"$set":change})
+                .await
+                .unwrap();
         }
-        assert!(s.c.review(&id).await.get("digest").is_none());
-        assert!(matches!(
-            s.approve(&id, &preview).await,
-            Err(Error::Changed)
-        ));
-        let next = s.pick(&id, &writer).await.unwrap();
-        let saved = s.approve(&id, &next).await.unwrap();
-        assert_eq!(saved["status"], "saved");
-        assert_eq!(saved["requests"][0]["agent_id"], writer);
-        assert!(!s.c.result(&id).await.to_string().contains(&writer));
     }
+    let view = s.c.review(&id).await;
+    assert_eq!(view["status"], "waiting", "{cause}");
+    assert!(view.get("digest").is_none());
+    let entry = &view["requests"][0];
+    assert!(entry.get("agent_id").is_none(), "{cause}");
+    assert!(
+        entry["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == writer)
+    );
+    if cause == "paused" {
+        assert_eq!(entry["choices"][0]["unavailable"], true);
+        s.service
+            .list_specialist(&s.agent, Assignment::Workspace, "active");
+    }
+    assert!(s.c.review(&id).await.get("digest").is_none());
+    assert!(matches!(
+        s.approve(&id, &preview).await,
+        Err(Error::Changed)
+    ));
+    let next = s.pick(&id, &writer).await.unwrap();
+    let saved = s.approve(&id, &next).await.unwrap();
+    assert_eq!(saved["status"], "saved");
+    assert_eq!(saved["requests"][0]["agent_id"], writer);
+    assert!(!s.c.result(&id).await.to_string().contains(&writer));
+}
+
+#[tokio::test]
+async fn replace_a_withdrawn_private_pick() {
+    replace_private_preview("withdrawn").await;
+}
+
+#[tokio::test]
+async fn replace_a_paused_private_pick() {
+    replace_private_preview("paused").await;
+}
+
+#[tokio::test]
+async fn replace_a_deleted_private_pick() {
+    replace_private_preview("deleted").await;
+}
+
+#[tokio::test]
+async fn replace_a_private_pick_after_model_loss() {
+    replace_private_preview("model").await;
 }
 
 #[tokio::test]
@@ -857,6 +874,19 @@ async fn a_named_specialist_can_resume_after_a_pause_but_deletion_ends_the_revie
     s.service
         .list_specialist(&s.agent, Assignment::Workspace, "active");
     assert!(s.c.review(&id).await["digest"].is_string());
+    s.c.state
+        .db
+        .collection::<Share>(crate::models::guild_share::COLLECTION_NAME)
+        .update_one(
+            doc! {"agent_id":&s.agent},
+            doc! {"$set":{"status":"disabled"}},
+        )
+        .await
+        .unwrap();
+    let disabled = s.c.review(&id).await;
+    assert_eq!(disabled["status"], "waiting");
+    assert_eq!(disabled["requests"][0]["unavailable"], true);
+    assert!(disabled.get("digest").is_none());
     s.c.state
         .db
         .collection::<Document>(assistant_agent::COLLECTION_NAME)
