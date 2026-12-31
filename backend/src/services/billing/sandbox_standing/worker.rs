@@ -86,7 +86,7 @@ impl Worker {
             .evaluations
             .into_iter()
             .filter_map(|(id, result)| match result {
-                Evaluation::Ready(d) if d.changed() => Some(id),
+                Evaluation::Ready(d) if d.needs_observation() => Some(id),
                 Evaluation::Refresh(_) => Some(id),
                 _ => None,
             });

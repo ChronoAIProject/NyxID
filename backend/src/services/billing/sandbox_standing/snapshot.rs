@@ -31,9 +31,14 @@ pub(super) struct Previous {
 pub(super) struct Decision {
     pub previous: Previous,
     pub answer: rules::Answer,
+    pub history: RestrictionHistory,
 }
 
 impl Decision {
+    pub fn needs_observation(&self) -> bool {
+        self.changed() || self.history.needs_transition(self.answer.reason)
+    }
+
     pub fn changed(&self) -> bool {
         self.answer.reason != self.previous.reason
             || self.answer.threshold.is_some() != self.previous.threshold.is_some()
@@ -215,6 +220,7 @@ pub(super) async fn evaluate(
     for &owner in owners {
         let mut evaluate_one = || -> AppResult<Evaluation> {
             let mut row = wallets.remove(owner).unwrap_or_default();
+            let history = RestrictionHistory::from_wallet(&row)?;
             let previous: Previous = match row.remove("cma_standing") {
                 Some(v) => bson::from_bson(v).map_err(|_| unknown())?,
                 None => Previous::default(),
@@ -250,7 +256,11 @@ pub(super) async fn evaluate(
                 )?
                 .answer(at, *spent, limit, previous.threshold)?
             };
-            Ok(Evaluation::Ready(Decision { previous, answer }))
+            Ok(Evaluation::Ready(Decision {
+                previous,
+                answer,
+                history,
+            }))
         };
         evaluations.insert(
             owner.to_owned(),

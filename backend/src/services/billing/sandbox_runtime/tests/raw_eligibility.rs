@@ -683,3 +683,151 @@ async fn full_price_guard_precedes_gifts_and_grant_holds_are_quiet() {
     );
     f.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn parallel_zero_stamps_the_stop_in_the_winning_debit() {
+    use crate::services::billing::sandbox_standing::RestrictionHistory;
+    let f = fixture("sandbox_crossing").await;
+    let (_, billing, _, _, _) = ready_fact(&f).await;
+    f.db.collection::<Document>(WALLETS)
+        .update_one(
+            doc! {"owner_id":&f.owner},
+            doc! {"$set":{"balance_credits":Credits::from_pico(1).unwrap()}},
+        )
+        .await
+        .unwrap();
+    let start = Utc::now().timestamp_millis();
+    let (a, b) = tokio::join!(billing.apply_sandbox_usage(), billing.apply_sandbox_usage());
+    assert!(matches!(a, Ok(true)) || matches!(b, Ok(true)));
+    // No standing worker or GET ran. A rapid top-up cannot erase the start.
+    let end = Utc::now().timestamp_millis();
+    assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 12_560_000);
+    f.db.collection::<Document>(WALLETS)
+        .update_one(
+            doc! {"owner_id":&f.owner},
+            doc! {"$set":{"balance_credits":Credits::from_whole(1)}},
+        )
+        .await
+        .unwrap();
+    let history = RestrictionHistory::read(&f.db, None, &f.owner)
+        .await
+        .unwrap();
+    assert_eq!(history.periods.len(), 1);
+    assert!((start..=end).contains(&history.periods[0].start_ms));
+    assert!(history.periods[0].end_ms.is_none());
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn late_disk_waived_correction_and_running_replacement() {
+    use crate::models::sandbox_usage::Application;
+    let f = fixture("sandbox_late_disk").await;
+    let (producer, billing) = setup_authority(&f).await;
+    let stream = Uuid::new_v4().to_string();
+    let opening = serde_json::to_vec(&opening_event(&f.owner, &stream)).unwrap();
+    setup_epoch(&f, &stream, &digest(&opening)).await;
+    accept_event(&f, &producer, &opening).await;
+    let wallets = f.db.collection::<Document>(WALLETS);
+    wallets
+        .update_one(
+            doc! {"owner_id":&f.owner},
+            doc! {"$set":{"cma_restrictions":[
+                {"start_ms":1999_i64,"end_ms":3000_i64},{"start_ms":5000_i64,"end_ms":6000_i64}
+            ]}},
+        )
+        .await
+        .unwrap();
+    let mut event = allocated_v2(&f.owner, &stream, digest(&opening));
+    let home = json!({"id":"home-fixture","generation":"1"});
+    let mut previous = Vec::new();
+    let mut proof = Vec::new();
+    for (revision, disk, running) in [(1_u64, 8, false), (2, 4, false), (3, 4, true)] {
+        if revision > 1 {
+            revise_event(&mut event, &previous, revision, u64::from(running), 0);
+        }
+        let fact = &mut event["facts"][0];
+        fact["resource"]["home_id"] = home["id"].clone();
+        fact["resource"]["home_generation"] = home["generation"].clone();
+        let uptime = if running { "2000" } else { "0" };
+        fact["lifecycle_state"] = json!(if running { "active" } else { "paused" });
+        fact["allocation"] = json!({"cpu_millis":u64::from(running).to_string(),"memory_mib":"0","disk_gib":disk.to_string()});
+        fact["quantities"] = json!({"sandbox_cpu_millis_seconds":(u64::from(running)*2).to_string(),"sandbox_memory_mib_seconds":"0","sandbox_disk_gib_seconds":(disk*2).to_string()});
+        fact["audit_time"] = json!({"compute_uptime_ms":uptime,"paused_ms":if running {"0"} else {"2000"},"retained_home_ms":"2000"});
+        for (key, time) in [("cpu", uptime), ("memory", uptime), ("disk", "2000")] {
+            fact["coverage"][key]["covered_binding_ms"] = json!(time);
+            fact["coverage"][key]["expected_binding_ms"] = json!(time);
+        }
+        previous = serde_json::to_vec(&event).unwrap();
+        accept_event(&f, &producer, &previous).await;
+        let mut statement = if revision == 1 {
+            completeness_statement(&event, &previous)
+        } else {
+            corrected_statement(&event, &previous, &proof, revision)
+        };
+        let mut contribution = statement["contributions"][0].clone();
+        contribution["dimension"] = json!("disk");
+        contribution["resource"] = home.clone();
+        statement["timeline"][0]["home"] = home.clone();
+        if !running {
+            statement["timeline"][0]["compute"] = Value::Null;
+            statement["contributions"] = json!([]);
+        }
+        statement["contributions"]
+            .as_array_mut()
+            .unwrap()
+            .push(contribution);
+        proof = accept_statement(&f, &producer, &statement).await;
+        assert!(billing.apply_sandbox_usage().await.unwrap());
+        let saved =
+            f.db.collection::<Application>(APPLICATIONS)
+                .find_one(
+                    doc! {"metric":"sandbox_disk_gib_seconds","evidence_revision":revision as i64},
+                )
+                .await
+                .unwrap()
+                .unwrap();
+        let charge = &saved.cumulative[0];
+        assert_eq!(charge.quantity, disk);
+        if !running {
+            assert_eq!(
+                charge.waived_reason.as_deref(),
+                Some("paused_disk_while_restricted")
+            );
+            assert_eq!(
+                charge.gross_waived_base.unwrap().pico(),
+                i128::from(disk) * 10_000
+            );
+            assert_eq!((charge.base, charge.tax), (Credits::ZERO, Credits::ZERO));
+            assert!(saved.deliveries.is_empty());
+            for name in [USAGE, "billing_ledger"] {
+                assert_eq!(
+                    f.db.collection::<Document>(name)
+                        .count_documents(doc! {})
+                        .await
+                        .unwrap(),
+                    0
+                );
+            }
+            assert_eq!(wallet(&f).await.pending_lago_debits, Credits::ZERO);
+            // Even without the original window the paused correction is sticky.
+            wallets
+                .update_one(doc! {}, doc! {"$unset":{"cma_restrictions":""}})
+                .await
+                .unwrap();
+        } else {
+            assert!(charge.waived_reason.is_none());
+            assert_eq!(saved.deliveries[0].quantity, 4);
+            assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 50_000);
+        }
+        let saved = SettlementState::capture(&f).await;
+        assert!(
+            !sandbox_usage::custody::accept(&f.db, &producer, &previous)
+                .await
+                .unwrap()
+                .0
+        );
+        assert!(!billing.apply_sandbox_usage().await.unwrap());
+        saved.assert_unchanged(&f).await;
+    }
+    f.db.drop().await.unwrap();
+}

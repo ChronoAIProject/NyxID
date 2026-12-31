@@ -15,6 +15,7 @@ use crate::{
 };
 
 use super::{ApplicationContext, Error, Hold, Reason, pricing};
+use crate::services::billing::sandbox_standing::{RestrictionHistory, rules::is_usage_waived};
 
 #[derive(Serialize)]
 pub(super) struct MetricPlan {
@@ -124,7 +125,7 @@ pub(super) async fn plan_metric(
         let occupied = heads.find_one(doc! {
             "producer_namespace":&event.producer_namespace,"source_keys":{"$in":&source_keys},
         });
-        let occupied = match session {
+        let occupied = match session.as_deref_mut() {
             Some(session) => occupied.session(session).await?,
             None => occupied.await?,
         };
@@ -132,13 +133,30 @@ pub(super) async fn plan_metric(
             return Err(Error::PayloadConflict);
         }
     }
-    let cumulative = pricing::price(
+    let mut cumulative = pricing::price(
         fact.start_ms.bson(),
         fact.end_ms.bson(),
         pricing::quantity(fact, metric)?,
         pinned,
     )
     .hold(Reason::FactOverBuffer)?;
+    if metric == BillingMetric::SandboxDiskGibSeconds && !cumulative.is_empty() {
+        let history = RestrictionHistory::read(db, session, owner).await?;
+        if is_usage_waived(
+            fact.allocated.ok_or(Error::Invalid)?,
+            fact.uptime_ms,
+            fact.start_ms.bson(),
+            fact.end_ms.bson(),
+            &history.periods,
+            previous.iter().any(|p| p.waived_reason.is_some()),
+        ) {
+            for priced in &mut cumulative {
+                priced.gross_waived_base = Some(std::mem::take(&mut priced.base));
+                priced.gross_waived_tax = Some(std::mem::take(&mut priced.tax));
+                priced.waived_reason = Some("paused_disk_while_restricted".into());
+            }
+        }
+    }
     let status = if cumulative.is_empty() {
         FactApplicationStatus::Shadow
     } else {
@@ -197,9 +215,17 @@ pub(super) fn delta(
     priced: &PricedQuantity,
     before: Option<&PricedQuantity>,
 ) -> AppResult<(i64, Credits, Credits)> {
-    let quantity = priced
-        .quantity
-        .checked_sub(before.map_or(0, |row| row.quantity))
+    // Keep the full reported quantity in the application. Delivery and
+    // corrections use only what was billed, including when runtime is added.
+    let billed = |p: &PricedQuantity| {
+        if p.waived_reason.is_some() {
+            0
+        } else {
+            p.quantity
+        }
+    };
+    let quantity = billed(priced)
+        .checked_sub(before.map_or(0, billed))
         .ok_or_else(pricing::invalid_price)?;
     let base = priced
         .base

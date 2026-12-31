@@ -70,8 +70,23 @@ pub struct PriceSegment {
 pub struct PricedQuantity {
     pub price: PriceSegment,
     pub quantity: i64,
+    /// Billed base and wallet tax. Both are zero for waived disk.
     #[serde(with = "crate::models::credits::whole")]
     pub base: Credits,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::models::credits::whole::optional"
+    )]
+    pub gross_waived_base: Option<Credits>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::models::credits::whole::optional"
+    )]
+    pub gross_waived_tax: Option<Credits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waived_reason: Option<String>,
     #[serde(with = "crate::models::credits::whole")]
     pub tax: Credits,
     /// Cumulative funding in consumption order. Older segments are wallet-only.

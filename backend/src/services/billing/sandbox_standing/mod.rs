@@ -284,10 +284,16 @@ async fn publish(
         revision,
     )?;
     let low = answer.threshold.is_some();
+    if decision.needs_observation()
+        && let Some(producer) = producer
+    {
+        sandbox_runtime::fence_producer(db, tx, producer).await?;
+    }
+    decision
+        .history
+        .observe(db, tx, owner, answer.reason, at.timestamp_millis())
+        .await?;
     if decision.changed() {
-        if let Some(producer) = producer {
-            sandbox_runtime::fence_producer(db, tx, producer).await?;
-        }
         let mut filter = doc! {"owner_id":owner};
         if decision.previous.revision == 0 {
             filter.insert("cma_standing", doc! {"$exists":false});
@@ -297,6 +303,7 @@ async fn publish(
         let mut state = doc! {
             "service_id": &binding.service,
             "revision": revision,
+            "observed_at_ms":at.timestamp_millis(),
             "reason": bson::to_bson(&answer.reason).map_err(|_| unknown())?,
             "threshold": answer.threshold,
             "watch": low || answer.reason.is_restricted(),
@@ -335,4 +342,80 @@ async fn publish(
         observed_at_ms: at.timestamp_millis(),
         valid_until_ms: answer.until.timestamp_millis(),
     })
+}
+
+/// Stored beside the latest standing revision, independent of outbox TTL.
+/// Serialize transitions with the same wallet write as the debit or answer.
+#[derive(Default, serde::Deserialize)]
+pub(super) struct RestrictionHistory {
+    #[serde(default, rename = "cma_restrictions")]
+    pub periods: Vec<rules::Restriction>,
+}
+
+impl RestrictionHistory {
+    fn from_wallet(wallet: &Document) -> AppResult<Self> {
+        match wallet.get("cma_restrictions") {
+            Some(periods) => Ok(Self {
+                periods: bson::from_bson(periods.clone()).map_err(|_| unknown())?,
+            }),
+            None => Ok(Self::default()),
+        }
+    }
+
+    pub async fn read(
+        db: &Database,
+        tx: Option<&mut ClientSession>,
+        owner: &str,
+    ) -> AppResult<Self> {
+        let wallets = db.collection::<Self>(WALLETS);
+        let read = wallets
+            .find_one(doc! {"owner_id":owner})
+            .projection(doc! {"cma_restrictions":1});
+        match tx {
+            Some(tx) => read.session(tx).await?,
+            None => read.await?,
+        }
+        .ok_or_else(unknown)
+    }
+
+    fn needs_transition(&self, reason: Reason) -> bool {
+        reason != Reason::NotBilled
+            && self.periods.last().is_some_and(|p| p.end_ms.is_none())
+                != (reason == Reason::CreditsExhausted)
+    }
+
+    pub async fn observe(
+        &self,
+        db: &Database,
+        tx: &mut ClientSession,
+        owner: &str,
+        reason: Reason,
+        at: i64,
+    ) -> AppResult<()> {
+        if !self.needs_transition(reason) {
+            return Ok(());
+        }
+        let update = if reason == Reason::CreditsExhausted {
+            doc! {"$push":{"cma_restrictions":{"start_ms":at,"end_ms":null}}}
+        } else {
+            let index = self.periods.len() - 1;
+            let mut fields = doc! {};
+            fields.insert(
+                format!("cma_restrictions.{index}.end_ms"),
+                at.max(self.periods[index].start_ms.saturating_add(1)),
+            );
+            doc! {"$set":fields}
+        };
+        if db
+            .collection::<Document>(WALLETS)
+            .update_one(doc! {"owner_id":owner}, update)
+            .session(tx)
+            .await?
+            .matched_count
+            != 1
+        {
+            return Err(unknown());
+        }
+        Ok(())
+    }
 }

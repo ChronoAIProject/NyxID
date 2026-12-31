@@ -984,3 +984,47 @@ async fn restriction_start_matches_the_hint_through_races_outage_and_recovery() 
     );
     f.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn standing_retains_each_stop_and_closes_an_unpublished_crossing() {
+    let (f, router, token) = setup("standing_multiple_stops").await;
+    enable(&f).await;
+    active(&f).await;
+    let path = format!("/standing/{}", f.owner);
+    let read = || call_raw(&router, Some(&token), "GET", &path, vec![]);
+    let start = Utc::now();
+    for (i, balance) in [0, 1, 0, 10].into_iter().enumerate() {
+        let at = start + Duration::seconds(i as i64);
+        change(&f, doc! {"balance_credits":Credits::from_whole(balance)}).await;
+        assert_eq!(standing::CLOCK.scope(at, read()).await.0, StatusCode::OK);
+    }
+    let periods = standing::RestrictionHistory::read(&f.db, None, &f.owner)
+        .await
+        .unwrap()
+        .periods;
+    assert_eq!(periods.len(), 2);
+    for (i, p) in periods.iter().enumerate() {
+        assert_eq!(p.start_ms, start.timestamp_millis() + 2000 * i as i64);
+        assert_eq!(p.end_ms, Some(p.start_ms + 1000));
+    }
+    let revision = count(&f).await;
+    f.db.collection::<Document>(WALLETS).update_one(doc!{"owner_id":&f.owner},
+        doc!{"$push":{"cma_restrictions":{"start_ms":start.timestamp_millis()+4000,"end_ms":null}}}).await.unwrap();
+    standing::CLOCK
+        .scope(
+            start + Duration::seconds(5),
+            Worker::default().pass(&f.billing),
+        )
+        .await
+        .unwrap();
+    assert_eq!(count(&f).await, revision);
+    let history = standing::RestrictionHistory::read(&f.db, None, &f.owner)
+        .await
+        .unwrap();
+    assert_eq!(history.periods.len(), 3);
+    assert_eq!(
+        history.periods[2].end_ms,
+        Some(start.timestamp_millis() + 5000)
+    );
+    f.db.drop().await.unwrap();
+}

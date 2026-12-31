@@ -15,7 +15,9 @@ use crate::{
         lago_carry::cumulative_quantity,
         sandbox_runtime::eligibility::require_paid_wallet,
         sandbox_settings::CMA_SLUG,
-        sandbox_standing::{rules, unsupported_allowances},
+        sandbox_standing::{
+            Reason as StandingReason, RestrictionHistory, rules, unsupported_allowances,
+        },
         sandbox_usage::hold::contention,
         service_limits::{available_for_service, matching_rule},
         taxes::tax_half_up,
@@ -162,11 +164,14 @@ impl FactPlan {
             .stream(&mut *tx)
             .try_collect()
             .await?;
-        let mut pool = if self.increases() {
-            rules::plan_cma(now, service, &wallet, &active)?.grants
-        } else {
-            Vec::new()
+        let sources = match rules::plan_cma(now, service, &wallet, &active) {
+            Ok(plan) => Some(plan),
+            Err(error) if self.increases() => return Err(error.into()),
+            // A stale snapshot cannot prevent returning funds.
+            Err(_) => None,
         };
+        let settled = sources.as_ref().map(|plan| plan.wallet);
+        let mut pool = sources.map_or_else(Vec::new, |plan| plan.grants);
         self.adjustment = Credits::ZERO;
         let mut gift = Credits::ZERO;
         for metric in self.metrics.iter_mut().filter(|m| !m.replayed) {
@@ -210,6 +215,27 @@ impl FactPlan {
         if !authorized && (gift > Credits::ZERO || self.adjustment > Credits::ZERO) {
             // A gift appeared after a wallet-only refund was admitted. Reprove.
             return Err(Error::Unavailable);
+        }
+        if let Some(settled) = settled {
+            // The pool already contains restored live gifts. Only remaining
+            // support counts, and a grant expiring during the write cannot
+            // keep the lease alive.
+            let at = Utc::now();
+            let gifts = Credits::checked_sum(
+                pool.iter()
+                    .filter(|(g, _)| g.expires_at.is_none_or(|end| end > at))
+                    .map(|(_, left)| *left),
+            )?;
+            let after = settled.checked_sub(self.adjustment)?.checked_add(gifts)?;
+            let reason = if after > Credits::ZERO {
+                StandingReason::Ok
+            } else {
+                StandingReason::CreditsExhausted
+            };
+            RestrictionHistory::read(db, Some(&mut *tx), owner)
+                .await?
+                .observe(db, tx, owner, reason, at.timestamp_millis())
+                .await?;
         }
         Ok(())
     }
