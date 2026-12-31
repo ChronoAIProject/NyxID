@@ -260,7 +260,6 @@ async fn standing(
     RawQuery(query): RawQuery,
     body: Body,
 ) -> Result<Response> {
-    use crate::services::billing::sandbox_standing::Reason;
     let auth = standing_principal(auth)?;
     if query.is_some() {
         return Err(Error::Invalid.into());
@@ -275,7 +274,7 @@ async fn standing(
             &owner,
         )
         .await?;
-    let restricted = answer.reason == Reason::CreditsExhausted;
+    let restricted = answer.reason.is_restricted();
     let mut allowed_actions = Vec::new();
     if !restricted {
         allowed_actions.extend([

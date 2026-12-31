@@ -111,8 +111,12 @@ wallet history and retire pending hints before downgrading.
 Only active people in both personal billing and Sandbox billing rollouts can
 be restricted. Unknown, organizational and excluded owners get the same
 `normal/not_billed` answer with low false. The initial revision is zero.
-A missing or incomplete billed wallet, suspension, past due, a future sync or
-a failed refresh gives unknown. Automatic wallet setup runs independently.
+Disabled or deleted accounts are outside the active personal rollout and
+receive `normal/not_billed`. Standing says nothing about whether the account
+can still be used. The receiver learns that from identity events.
+
+A missing or incomplete billed wallet, a future sync or a failed refresh
+gives unknown. Automatic wallet setup runs independently.
 At 300 seconds refresh from the provider outside the publication transaction
 and reread. A deferred refresh cannot justify a restriction.
 
@@ -121,7 +125,9 @@ expiry first, up to each applicable service limit less settled consumption.
 Add positive wallet credit after pending debits, expiry and outgoing transfers.
 Ignore reservations, overdraft and prepaid buffers. A matching Sandbox unit
 allowance yields unknown until unit funding is supported. Other metrics have
-no bearing on eligibility. Positive credit gives `normal/ok`, otherwise
+no bearing on eligibility. A suspended wallet or a collection state other
+than good, including past due, gives `restricted/wallet_on_hold`. Otherwise
+positive credit gives `normal/ok` and exhausted credit gives
 `restricted/credits_exhausted`. The answer expires in at most five minutes,
 by wallet sync plus five minutes and by loss of the last supporting grant.
 A positive wallet alone survives all grant expiries.
@@ -142,7 +148,7 @@ increments the retained wallet revision and enqueues one
 [identity event](SECURITY.md#identity-events) in the same transaction.
 The wallet, read and hint share `restricted_since_revision` for one notice
 and pause per restriction. It stays at the first restricted revision across
-low changes and outages. A normal answer, including rollout exit, clears it
+reason changes, low changes and outages. A normal answer, including rollout exit, clears it
 from the wallet and returns `null`. A later restriction uses its new revision.
 A restricted record missing its start gives unknown until credit is back.
 Time renewal alone leaves the revision unchanged. Revisions survive rollout
@@ -738,6 +744,9 @@ contain client-supplied rates. The seed is deployment configuration only;
 charge paths always read the persisted effective version.
 
 ## Rollout and remaining launch work
+
+**Before a downgrade, stop enforcement, clear the standing receiver and
+let pending hints drain.** Preserve the wallet history.
 
 Finance's rollout condition ([PR #2204](https://github.com/ChronoAIProject/NyxID/pull/2204#issuecomment-6651534655))
 allows merging/deploying and an internal-team pilot with the current card.

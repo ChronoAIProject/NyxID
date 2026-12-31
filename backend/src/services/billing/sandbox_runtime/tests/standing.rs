@@ -228,8 +228,9 @@ async fn standing_unknown_never_publishes_and_refresh_precedes_restriction() {
         .await
         .unwrap();
     for fields in [
-        doc! {"collection_state":"past_due"},
-        doc! {"collection_state":"suspended"},
+        doc! {"collection_state":"past_due","lago_wallet_id":null},
+        doc! {"collection_state":"suspended","lago_wallet_id":"test-wallet","lago_subscription_id":""},
+        doc! {"lago_subscription_id":"test-subscription","balance_synced_at":bson::DateTime::from_chrono(Utc::now()-Duration::seconds(300))},
         doc! {"collection_state":"good","balance_synced_at":bson::DateTime::from_chrono(Utc::now()+Duration::seconds(60))},
         doc! {"balance_credits":Credits::ZERO,"balance_synced_at":bson::DateTime::from_chrono(Utc::now()-Duration::seconds(300))},
     ] {
@@ -271,6 +272,67 @@ async fn standing_unknown_never_publishes_and_refresh_precedes_restriction() {
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(count(&f).await, 1);
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn standing_wallet_hold_and_recovery_publish_once_even_without_usage() {
+    let (f, router, token) = setup("standing_wallet_hold").await;
+    enable(&f).await;
+    let path = format!("/standing/{}", f.owner);
+    let read = || call_raw(&router, Some(&token), "GET", &path, vec![]);
+    assert_eq!(read().await.1["reason_code"], "ok");
+    assert_eq!(count(&f).await, 1);
+    change(&f, doc! {"suspended":true}).await;
+    for _ in 0..2 {
+        let (status, body) = read().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["funding_state"], "restricted");
+        assert_eq!(body["reason_code"], "wallet_on_hold");
+        assert_eq!(
+            body["allowed_actions"],
+            json!(["read_history", "download_files", "delete_sandbox", "top_up"])
+        );
+        assert_eq!(body["restricted_since_revision"], "2");
+        assert_eq!(body["low"], false);
+        assert_eq!(count(&f).await, 2);
+    }
+    // No recent receipt and no low credit. The hold itself keeps the watch.
+    change(&f, doc! {"suspended":false}).await;
+    Worker::default().pass(&f.billing).await.unwrap();
+    assert_eq!(count(&f).await, 3);
+    let (_, normal) = read().await;
+    assert_eq!(normal["funding_state"], "normal");
+    assert_eq!(normal["reason_code"], "ok");
+    assert_eq!(normal["restricted_since_revision"], serde_json::Value::Null);
+    assert_eq!(count(&f).await, 3);
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn standing_reason_changes_preserve_one_restriction() {
+    let (f, router, token) = setup("standing_hold_episode").await;
+    enable(&f).await;
+    let path = format!("/standing/{}", f.owner);
+    for (state, reason, revision) in [
+        ("good", "credits_exhausted", 1),
+        ("past_due", "wallet_on_hold", 2),
+        ("suspended", "wallet_on_hold", 2),
+        ("good", "credits_exhausted", 3),
+    ] {
+        change(
+            &f,
+            doc! {"balance_credits":Credits::ZERO, "collection_state":state},
+        )
+        .await;
+        let (status, body) = call_raw(&router, Some(&token), "GET", &path, vec![]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["funding_state"], "restricted");
+        assert_eq!(body["reason_code"], reason);
+        assert_eq!(body["standing_revision"], revision.to_string());
+        assert_eq!(body["restricted_since_revision"], "1");
+        assert_eq!(count(&f).await, revision);
+    }
     f.db.drop().await.unwrap();
 }
 

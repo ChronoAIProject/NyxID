@@ -1,7 +1,7 @@
 //! Page reads share one snapshot. Only a single-owner transaction can publish.
 use super::super::{
     grants,
-    sandbox_runtime::{METRICS, eligibility::require_paid_wallet},
+    sandbox_runtime::{METRICS, eligibility::require_provisioned_wallet},
     targets,
 };
 use super::*;
@@ -234,7 +234,7 @@ pub(super) async fn evaluate(
                     return Ok(Evaluation::Unknown);
                 }
                 let wallet: BillingWallet = bson::from_document(row).map_err(|_| unknown())?;
-                require_paid_wallet(&wallet)?;
+                require_provisioned_wallet(&wallet)?;
                 if at.signed_duration_since(wallet.balance_synced_at) >= Duration::minutes(5) {
                     return Ok(Evaluation::Refresh(Box::new(wallet)));
                 }

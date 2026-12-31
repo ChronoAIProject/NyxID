@@ -23,6 +23,13 @@ pub(crate) enum Reason {
     NotBilled,
     Ok,
     CreditsExhausted,
+    WalletOnHold,
+}
+
+impl Reason {
+    pub(crate) fn is_restricted(self) -> bool {
+        matches!(self, Self::CreditsExhausted | Self::WalletOnHold)
+    }
 }
 
 /// Only a published return to normal ends the current restriction. A lost start
@@ -33,13 +40,13 @@ pub(super) fn restriction_start(
     next: Reason,
     revision: i64,
 ) -> AppResult<Option<i64>> {
-    match (previous, next) {
-        (Reason::CreditsExhausted, Reason::CreditsExhausted) => start
+    match (previous.is_restricted(), next.is_restricted()) {
+        (true, true) => start
             .filter(|s| (1..=revision).contains(s))
             .map(Some)
             .ok_or_else(unknown),
-        (_, Reason::CreditsExhausted) => Ok(Some(revision)),
-        _ => Ok(None),
+        (false, true) => Ok(Some(revision)),
+        (_, false) => Ok(None),
     }
 }
 
@@ -63,6 +70,7 @@ impl Answer {
 pub(super) struct Plan<'a> {
     grants: Vec<(&'a CreditGrant, Credits)>,
     wallet: Credits,
+    on_hold: bool,
     fresh_until: DateTime<Utc>,
 }
 
@@ -108,6 +116,7 @@ pub(super) fn plan_cma<'a>(
     Ok(Plan {
         grants: eligible,
         wallet: settled.max(Credits::ZERO),
+        on_hold: super::super::sandbox_runtime::eligibility::wallet_on_hold(wallet),
         fresh_until,
     })
 }
@@ -145,7 +154,9 @@ impl Plan<'_> {
             None => low.then_some(threshold),
         };
         Ok(Answer {
-            reason: if credit > Credits::ZERO {
+            reason: if self.on_hold {
+                Reason::WalletOnHold
+            } else if credit > Credits::ZERO {
                 Reason::Ok
             } else {
                 Reason::CreditsExhausted

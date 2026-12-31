@@ -297,7 +297,7 @@ async fn publish(
             "revision": revision,
             "reason": bson::to_bson(&answer.reason).map_err(|_| unknown())?,
             "threshold": answer.threshold,
-            "watch": low || answer.reason == Reason::CreditsExhausted,
+            "watch": low || answer.reason.is_restricted(),
         };
         if let Some(start) = restricted_since_revision {
             state.insert("restricted_since_revision", start);

@@ -11909,6 +11909,10 @@ and `continue_compute`. Its reason is `ok` or `not_billed`. Compare revisions
 numerically. Millisecond timestamps are UTC and the end is exclusive.
 `restricted_since_revision` is always present and gives the decimal string
 of the first revision of the current restriction, or `null` while normal.
+A suspended wallet or a collection state other than good gives
+`restricted/wallet_on_hold` with the same actions as `credits_exhausted`.
+A change between these reasons advances `standing_revision` and keeps
+`restricted_since_revision`. Incomplete or unavailable wallet data gives 503.
 Malformed input returns 400, missing credentials 401, insufficient authority 403
 and throttling 429 with Retry-After. **Treat 404 (disabled, including an empty
 receiver) and 503 (unavailable) as unknown, never as a refusal.** Only a fresh

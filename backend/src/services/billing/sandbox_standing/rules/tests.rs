@@ -153,5 +153,7 @@ fn restriction_start_tracks_only_transitions_into_restriction() {
     }
     for lost in [None, Some(0), Some(4)] {
         assert!(restriction_start(CreditsExhausted, lost, CreditsExhausted, 3).is_err());
+        assert!(restriction_start(WalletOnHold, lost, CreditsExhausted, 3).is_err());
+        assert!(restriction_start(CreditsExhausted, lost, WalletOnHold, 3).is_err());
     }
 }
