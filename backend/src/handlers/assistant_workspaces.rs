@@ -686,7 +686,17 @@ fn frame(
     let (name, position) = match notice {
         Notice::Live => ("live", None),
         Notice::Capacity => ("capacity", None),
-        Notice::Changed(seq) => ("changed", Some(seq)),
+        Notice::Changed(seq, hints) => {
+            let event = axum::response::sse::Event::default().event("changed");
+            let event = if !hints.is_empty()
+                && let Ok(id) = serde_json::to_string(&hints)
+            {
+                event.id(id)
+            } else {
+                event
+            };
+            return event.data(String::from(seq));
+        }
         Notice::Progress(seq) => ("progress", Some(seq)),
         Notice::Gap(seq) => ("gap", seq),
         Notice::Refused => ("refused", None),
@@ -785,7 +795,7 @@ mod tests {
         let notices = [
             Notice::Live,
             Notice::Capacity,
-            Notice::Changed(Sequence::new(5).unwrap()),
+            Notice::Changed(Sequence::new(5).unwrap(), Vec::new()),
             Notice::Progress(Sequence::new(6).unwrap()),
             Notice::Gap(Sequence::new(8)),
             Notice::Gap(None),
