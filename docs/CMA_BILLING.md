@@ -947,10 +947,12 @@ sharing the database in the declared, drained fleet. Each process advertises
 `billing:sandbox-raw-finance-v4`. Keep debit disabled through drain and until
 fresh observations match the complete v4 roster and the capability is durably
 activated. Cursor rotation, shadow settlement, delivery and balance publication
-for marked wallets require this fleet evidence. The selected payer's
-observation and balance refresh check live support and durable activation
-in the writing transaction. While readiness is missing, standing returns
-503 and an unmarked wallet can refresh without installing its first pair.
+for marked wallets require this fleet evidence. Settlement checks readiness
+before provider calls and again at the start of the fact transaction.
+The selected payer's observation and balance refresh check live support
+and durable activation in the writing transaction. While readiness is
+missing, standing returns 503 and an unmarked wallet can refresh without
+installing its first pair.
 The first raw financial transaction writes the permanent
 `sandbox_raw_financial_protocol_v3` floor. Waivers, refunds and net-zero facts with
 delivery components also establish the floor. Shadow-only applications stay

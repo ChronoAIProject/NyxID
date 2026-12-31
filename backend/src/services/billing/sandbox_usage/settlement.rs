@@ -216,7 +216,6 @@ impl BillingService {
         } else {
             None
         };
-        require_settlement_fleet(db).await?;
         let mut session = durable_transaction(db).await?;
         let result = self
             .apply_fact_in_session(
@@ -246,6 +245,9 @@ impl BillingService {
         proof: &Proof,
         admission: FactAdmission<'_>,
     ) -> Result<(), Error> {
+        super::fleet::require_raw_financial_fleet_in_session(db, session)
+            .await
+            .hold(Reason::FleetUnready)?;
         let events = db.collection::<EventRecord>(EVENTS);
         let key = hold::attempt_filter(row);
         if events
