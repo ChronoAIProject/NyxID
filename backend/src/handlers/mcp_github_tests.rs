@@ -86,44 +86,68 @@ async fn private_workspace_search_with_github_fits_the_chat_budget() {
         .await.unwrap();
     let create = "nyxid__guild_create_work";
     let draft = "nyxid__draft_workspace";
-    let mut misses = Vec::new();
-    for (query, expected, limit) in [
-        ("create an agent", "nyxid__spawn_subagent", 1),
-        ("create a new agent", "nyxid__spawn_subagent", 1),
-        ("create_issue", "personal__create_issue", 1),
-        ("start a new goal", create, 3),
-        ("hand work to", create, 3),
-        ("give work to", create, 3),
-        ("assign", create, 3),
-        ("delegate", create, 3),
-        ("ask an agent to do", create, 3),
-        ("new task", create, 3),
-        ("new goal", create, 3),
-        ("new work", create, 3),
-        ("issue", create, 3),
-        ("ticket", create, 3),
-        ("who is working on what", "nyxid__guild_list_open_work", 3),
-        ("what is waiting for me", "nyxid__workspace_answer", 3),
-        ("add an agent", draft, 3),
-        ("add a department", draft, 3),
-        ("change the coordinator", draft, 3),
-        ("make a schedule", "nyxid__workspace_recurring", 3),
+    let answer = "nyxid__workspace_answer";
+    let list = "nyxid__guild_list_workspaces";
+    let workspace = &[answer, list, "nyxid__workspace_recurring"];
+    let schedules = &[
+        "nyxid__create_schedule",
+        "nyxid__list_schedules",
+        "nyxid__update_schedule",
+        "nyxid__delete_schedule",
+    ];
+    let cases: &[(&str, &[&str])] = &[
+        ("workspace", workspace),
+        ("my workspace", workspace),
+        ("schedule", schedules),
+        ("my schedule", schedules),
+        ("create a new workspace", &[draft]),
+        ("create an agent", &["nyxid__spawn_subagent"]),
+        ("create a new agent", &["nyxid__spawn_subagent"]),
+        ("create_issue", &["personal__create_issue"]),
+        ("list workspaces", &[list]),
+        (
+            "list agents",
+            &["nyxid__list_subagents", "nyxid__guild_list_agents"],
+        ),
+        ("start a goal", &["nyxid__remember", list, create]),
+        ("start a new goal", &[create]),
+        ("start workspace work", &[list, create]),
+        ("hand work to", &[create]),
+        ("give work to", &[answer, create]),
+        ("assign", &["personal__add_assignees", create]),
+        ("delegate", &[create]),
+        ("ask an agent to do", &[create]),
+        ("new task", &[create]),
+        ("new goal", &[create]),
+        ("new work", &[create]),
+        ("issue", &["personal__list_repo_issues", create]),
+        ("ticket", &[create]),
+        ("who is working on what", &["nyxid__guild_list_open_work"]),
+        ("what is waiting for me", &[answer]),
+        ("what needs me", &[answer]),
+        ("what do you need from me", &[answer]),
+        ("add an agent", &[draft]),
+        ("add a department", &[draft]),
+        ("change the coordinator", &[draft]),
+        ("make a schedule", &["nyxid__workspace_recurring"]),
         (
             "Which tools can you use to hand work to an agent in a workspace?",
-            create,
-            3,
+            &[create],
         ),
-    ] {
+    ];
+    let mut misses = Vec::new();
+    for &(query, required) in cases {
         let response = direct_call(&f, &auth, "nyx__search_tools", json!({"query":query})).await;
         let found = result(response, false).await;
         let names: Vec<_> = found["matches"]
             .as_array()
             .unwrap()
             .iter()
+            .take(3.max(required.len()))
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        if !names.iter().take(limit).any(|&name| name == expected) {
-            misses.push(format!("{query:?} expected {expected}, got {names:?}"));
+        if names.first() != required.first() || !required.iter().all(|name| names.contains(name)) {
+            misses.push(format!("{query:?} expected {required:?}, got {names:?}"));
         }
     }
     assert!(misses.is_empty(), "{}", misses.join("\n"));
