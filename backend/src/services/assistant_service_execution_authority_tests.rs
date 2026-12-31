@@ -930,6 +930,49 @@ async fn model_projection_reads_live_authority_across_confirmation_modes() {
 }
 
 #[tokio::test]
+async fn direct_tool_revalidation_requires_current_grants_and_binding() {
+    let f = orchestrator_fixture("direct_tool_authority").await;
+    let db = &f.state.db;
+    let id = connection(&f, &f.owner, "records", None).await;
+    let admission = gate(&f, &id, &f.owner, &json!({"path":"/read"}), None)
+        .await
+        .admission
+        .unwrap();
+    admission.revalidate(db, &id, None).await.unwrap();
+    let keys = db.collection::<Document>("api_keys");
+    keys.update_one(
+        doc! {"_id": &f.chat.api_key_id},
+        doc! {"$set": {
+            "allow_all_services": false,
+            "allowed_service_ids": [],
+            "allow_auto_connected_services": false,
+        }},
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        admission.revalidate(db, &id, None).await,
+        Err(AppError::ApiKeyScopeForbidden(_))
+    ));
+    keys.update_one(
+        doc! {"_id":&f.chat.api_key_id},
+        doc! {"$set":{"allow_all_services":true,"allow_auto_connected_services":true}},
+    )
+    .await
+    .unwrap();
+    admission.revalidate(db, &id, None).await.unwrap();
+    db.collection::<Document>("user_services")
+        .update_one(doc! {"_id":&id}, doc! {"$inc":{"state_version":1_i64}})
+        .await
+        .unwrap();
+    assert!(matches!(
+        admission.revalidate(db, &id, None).await,
+        Err(AppError::Conflict(_))
+    ));
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn personal_model_revalidation_reloads_each_turn_and_fences_the_original_key() {
     let f = orchestrator_fixture("model_live_key_revalidation").await;
     let db = &f.state.db;
@@ -974,6 +1017,10 @@ async fn personal_model_revalidation_reloads_each_turn_and_fences_the_original_k
         .await
         .unwrap();
     assert!(matches!(revalidate().await, Err(AppError::Unauthorized(_))));
+    assert!(matches!(
+        personal_authority(db, &original, "assistant.service_egress", Some(&id), true).await,
+        Err(AppError::Unauthorized(_))
+    ));
     // The original version also cannot cover a current key below the floor.
     let mut newer = original.clone();
     newer.key_version += 1;

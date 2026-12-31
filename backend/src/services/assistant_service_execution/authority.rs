@@ -315,6 +315,18 @@ pub(crate) async fn checkpoint_binding_matches(
     Ok(&digest(projection) == binding)
 }
 
+/// The caller has just loaded this exact active service by ID and
+/// verified local owner access. Load all remaining authority inputs live.
+pub(super) async fn direct_execution_binding(
+    db: &Database,
+    service: UserService,
+    key: &str,
+) -> AppResult<String> {
+    Ok(digest(
+        projection_for_service(db, service, key, Projection::Execution).await?,
+    ))
+}
+
 /// Preserve the persisted action/consent digest for rolling compatibility.
 pub fn connection_binding<'a>(
     db: &'a Database,

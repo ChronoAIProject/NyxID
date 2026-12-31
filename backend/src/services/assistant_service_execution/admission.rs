@@ -309,6 +309,13 @@ impl Admission {
             self.operation_identity["kind"] == "raw_inference" && !is_shared_chat(&self.chat);
         let binding_matches = if let Some(watch) = &self.async_continuation {
             self.binding == watch.binding(db).await?
+        } else if !model
+            && self.chat.org_agent_access.is_none()
+            && !self.chat.guest
+            && service.user_id == self.chat.user_id
+        {
+            self.binding
+                == super::authority::direct_execution_binding(db, service, &self.api_key_id).await?
         } else if model
             && self.chat.org_agent_access.is_none()
             && !self.chat.guest

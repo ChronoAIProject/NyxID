@@ -63,8 +63,10 @@ async fn reload_authority(
     if key.expires_at.is_some_and(|at| at <= Utc::now()) {
         return Err(AppError::Forbidden("Assistant credential expired".into()));
     }
-    let personal_model = !require_service_grant
-        && !bound_skill_read
+    // With an unrestricted owner key both the ordinary tool grant and the
+    // model transport check below are local. Reuse only this authentication's
+    // verified thread, never an earlier request's execution permission.
+    let personal_execution = !bound_skill_read
         && connection.is_some()
         && key.allow_all_services
         && key.assistant_agent_owner_id.is_none()
@@ -73,12 +75,14 @@ async fn reload_authority(
         && original.org_agent_access.is_none()
         && !original.guest
         && original.channel_guest.is_none();
-    let auth = if personal_model {
-        Box::pin(crate::mw::auth::api_key_auth_user_for_model_revalidation(
-            db,
-            &key,
-            original.key_version,
-        ))
+    let auth = if personal_execution {
+        Box::pin(
+            crate::mw::auth::api_key_auth_user_for_execution_revalidation(
+                db,
+                &key,
+                original.key_version,
+            ),
+        )
         .await?
     } else {
         Box::pin(crate::mw::auth::api_key_auth_user(
@@ -143,7 +147,7 @@ async fn reload_authority(
     // authorization above are local. Authentication just loaded this same
     // thread and agent. Never substitute a newer key for the original version.
     let authenticated = auth.assistant_chat.filter(|chat| {
-        personal_model
+        personal_execution
             && auth.org_agent_access.is_none()
             && chat.org_agent_access.is_none()
             && !chat.guest
