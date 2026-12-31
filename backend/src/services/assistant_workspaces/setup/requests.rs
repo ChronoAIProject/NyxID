@@ -416,7 +416,7 @@ pub(crate) async fn post(
     key: Option<&str>,
     raw: Option<&RawValue>,
 ) -> Result<Value> {
-    let requester = caller(state, auth).await?;
+    let mut requester = caller(state, auth).await?;
     let owner = auth.user_id.to_string();
     let key = canonical_digest(&json!(plans::valid_key(key)?));
     let client = requester.client();
@@ -489,6 +489,9 @@ pub(crate) async fn post(
             ),
         )
     } else {
+        if requester.kind == "app" && requester.name.is_empty() {
+            requester.name = "A connected app".into();
+        }
         (input::entries(submission.requests)?, None)
     };
     let data = Payload {

@@ -129,7 +129,7 @@
   "Checking credentials…": "正在檢查憑證...",
   "Checking health…": "正在檢查健康狀態…",
   "Choose a name to identify this bot in NyxID.": "選擇一個名稱以在 NyxID 中識別此機器人。",
-  "Choose a specialist": "選擇專員",
+  "Choose a specialist": "選擇專家",
   "Choose an audience": "選擇閱聽對象",
   "Choose another channel": "選擇另一個頻道",
   "Choose where this bot lives. Org bots are visible to every org admin and can be bound to org-owned agent keys.": "選擇此機器人所在的位置。組織機器人對每個組織管理員都是可見的，並且可以繫結到組織擁有的代理程式金鑰。",

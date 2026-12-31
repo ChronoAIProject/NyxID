@@ -33,13 +33,17 @@ const specialist = z.strictObject({
   model: z.string().min(1).optional(),
   mode: nyxAgentAccessModeSchema.optional(),
   current: grant.nullable().optional(),
+  retained: grant.optional(),
+  unavailable: z.literal(true).optional(),
   changed: z.boolean().optional(),
 });
 const sharing = z.discriminatedUnion("operation", [
   specialist.extend({
     operation: z.literal("shareSpecialist"),
     body: grant,
-    choices: z.array(z.strictObject({ id: z.string().min(1), name: z.string().min(1) })).optional(),
+    choices: z.array(z.strictObject({
+      id: z.string().min(1), name: z.string().min(1), unavailable: z.literal(true).optional(),
+    })).optional(),
   }),
   specialist.extend({
     operation: z.literal("changeSpecialistTools"),
@@ -68,16 +72,20 @@ export const workspaceRequest = z.strictObject({
   }),
   requests: z.array(z.union([entry, sharing])).min(1).max(10),
   digest: z.string().min(1).optional(),
+  approved_digest: z.string().min(1).optional(),
   return_to: z.string().optional(),
 }).refine(review => {
   const item = review.requests.find(isSpecialistRequest);
-  if (!item) return review.status !== "active" && review.status !== "saved";
+  if (!item) return !review.approved_digest && review.status !== "active" && review.status !== "saved";
   if (review.requests.length !== 1 || review.requester.kind !== "app"
     || review.status === "sending" || review.status === "sent") return false;
   if (review.digest && review.status !== "waiting") return false;
+  if (review.approved_digest && review.status !== "saved") return false;
+  if (item.unavailable && (review.digest || review.status !== "waiting")) return false;
+  if (item.retained && (review.status !== "failed" || review.reason_code !== "registration_refused" || !item.current)) return false;
   if (item.operation === "shareSpecialist" && item.choices) {
     if (review.status !== "waiting") return false;
-    if (review.digest && !item.choices.some(choice => choice.id === item.agent_id && choice.name === item.agent_name)) return false;
+    if (review.digest && !item.choices.some(choice => !choice.unavailable && choice.id === item.agent_id && choice.name === item.agent_name)) return false;
   }
   if (!review.digest && review.status !== "saved" && review.status !== "active") return true;
   return !!item.agent_id && !!item.agent_name && !!item.model && !!item.mode && item.current !== undefined;

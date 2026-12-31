@@ -65,6 +65,12 @@ const person: User = {
     enabled_features: [FEATURE_FLAG.NYXAGENT_ENGINE],
   },
 };
+// Only the browser suite can generate trusted presses on visible controls.
+vi.mock(import("@/components/assistant/workspace-decision-button"), async importOriginal => {
+  const original = await importOriginal();
+  return { ...original, DecisionButton: props => <original.DecisionButton {...props} review={false} /> };
+});
+
 vi.mock("@/lib/mock-data", () => ({
   isMockMode: () => state.mock,
   getMockUser: () => state.mockUser,

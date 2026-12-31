@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useEffectEvent } from "react";
 import { ApiError } from "@/lib/api-error";
 import { assistantJson } from "@/lib/assistant/assistant-http";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
@@ -51,9 +52,23 @@ export function useWorkspaceRequest(id: string, popup = false) {
     },
   });
 
+  const deadline = review.data?.status === "waiting" ? review.data.expires_at : undefined;
+  const refresh = useEffectEvent(() => {
+    if (!client.isMutating({ mutationKey: queryKey })) void review.refetch({ cancelRefetch: false });
+  });
+  useEffect(() => {
+    if (!deadline) return;
+    window.addEventListener("focus", refresh);
+    const timer = window.setTimeout(refresh, Math.max(0, Date.parse(deadline) - Date.now()));
+    return () => {
+      window.removeEventListener("focus", refresh);
+      window.clearTimeout(timer);
+    };
+  }, [deadline]);
+
   function decide(body: WorkspaceDecision) {
     const current = review.data;
-    if (!current || current.status !== "waiting" || Date.parse(current.expires_at) <= Date.now()
+    if (!current || current.status !== "waiting" || client.isFetching({ queryKey })
       || client.isMutating({ mutationKey: queryKey }) || client.getQueryData(queryKey) !== current) return;
     decision.mutate(body);
   }

@@ -77,6 +77,8 @@ pub(crate) struct Workspace {
     pub runtime: String,
     pub binding: String,
     pub listed: Option<Listing>,
+    #[serde(skip)]
+    pub roster: std::collections::HashMap<String, Listing>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -157,47 +159,93 @@ async fn resolve(
     state: &AppState,
     owner: &str,
     proposal: &Proposal,
-    picked: Option<&str>,
+    original: Option<&Facts>,
+    preview: Option<&str>,
 ) -> Result<Facts> {
-    let db = &state.db;
-    let selected = proposal.agent_id.as_deref().or(picked);
-    let previous = match selected {
-        Some(id) => registration::current(db, owner, id, proposal.workspace_id.as_str()).await?,
-        None => None,
-    };
-    let listed = proposal
-        .agent_id
-        .as_deref()
-        .or_else(|| picked.filter(|_| previous.as_ref().is_some_and(|s| s.desired)));
-    let workspace = registration::request_target(state, owner, &proposal.workspace_id, listed)
-        .await?
-        .ok_or(Error::Missing)?;
+    let named = proposal.agent_id.as_deref();
+    let mut workspace = registration::request_target(
+        state,
+        owner,
+        &proposal.workspace_id,
+        named,
+        original.is_some() && named.is_none(),
+    )
+    .await?
+    .ok_or(Error::Missing)?;
     if !schema::visible_name(&workspace.name, 100) {
         return Err(Error::Unavailable);
     }
-    let Some(id) = selected else {
-        return Ok(Facts {
-            workspace,
-            selection: None,
-        });
+    let prior = original.and_then(|facts| facts.selection.as_ref());
+    let selected = named.or(preview).or_else(|| prior.map(|s| s.id.as_str()));
+    let selection = if let Some(id) = selected {
+        if named.is_none() {
+            workspace.listed = workspace.roster.get(id).cloned();
+        }
+        let require_share = proposal.operation == Operation::ChangeSpecialistTools
+            || (preview.is_none() && prior.is_some_and(|s| s.current.is_some()));
+        match Box::pin(select(
+            state,
+            owner,
+            &proposal.workspace_id,
+            &workspace,
+            id,
+            require_share,
+        ))
+        .await
+        {
+            Err(Error::Missing | Error::Unavailable | Error::Refused) if named.is_none() => None,
+            other => other?,
+        }
+    } else {
+        None
     };
+    Ok(Facts {
+        workspace,
+        selection,
+    })
+}
+
+async fn select(
+    state: &AppState,
+    owner: &str,
+    workspace_id: &WorkspaceId,
+    workspace: &Workspace,
+    id: &str,
+    require_share: bool,
+) -> Result<Option<Selection>> {
+    let db = &state.db;
     let agent = db
         .collection::<AssistantAgent>(assistant_agent::COLLECTION_NAME)
         .find_one(doc! {"_id":id,"user_id":owner,"kind":"specialist","destroyed_at":null})
         .await?
         .filter(specialist)
         .ok_or(Error::Missing)?;
+    let previous = registration::current(db, owner, id, workspace_id.as_str()).await?;
     let generation = previous.as_ref().map_or(0, |s| s.generation);
-    let current = if let Some(s) = previous.filter(|s| s.desired) {
+    let existing = previous.filter(|s| s.desired);
+    if require_share && existing.is_none() {
+        return Err(Error::Missing);
+    }
+    if workspace
+        .listed
+        .as_ref()
+        .is_some_and(|listing| !listing.active)
+    {
+        return Ok(None);
+    }
+    let current = if let Some(s) = existing {
+        if matches!(s.status, Status::Disabled | Status::Paused) {
+            return Ok(None);
+        }
         if matches!(s.status, Status::Pending | Status::Retrying) {
             return Err(Error::Unavailable);
         }
-        if !live_share(&s, &workspace) {
+        if !live_share(&s, workspace) {
             return Err(Error::Missing);
         }
         let remote = s.remote_id.ok_or(Error::Missing)?;
         let listing = workspace.listed.as_ref().ok_or(Error::Missing)?;
-        if listing.id != remote || !listing.active {
+        if listing.id != remote {
             return Err(Error::Missing);
         }
         if listing.access != crate::services::guild::assignment::remote(s.access) {
@@ -211,11 +259,8 @@ async fn resolve(
     } else {
         None
     };
-    if current.is_none() && proposal.operation == Operation::ChangeSpecialistTools {
-        return Err(Error::Missing);
-    }
     let (model, mode, resources) = Box::pin(inventory::sharing_resources(state, &agent)).await?;
-    let selection = Some(Selection {
+    Ok(Some(Selection {
         authority: authority(&agent),
         id: agent.id,
         name: agent.name,
@@ -224,11 +269,7 @@ async fn resolve(
         model,
         mode,
         resources,
-    });
-    Ok(Facts {
-        workspace,
-        selection,
-    })
+    }))
 }
 
 fn authority(agent: &AssistantAgent) -> String {
@@ -273,7 +314,10 @@ pub(super) async fn prepare(
         .await?
         .ok_or(Error::Refused)?;
     let consent = consent_service::protected_reference(&consent)?;
-    let initial = resolve(state, owner, &proposal, None).await?;
+    let initial = resolve(state, owner, &proposal, None, None).await?;
+    if proposal.agent_id.is_some() && initial.selection.is_none() {
+        return Err(Error::Missing);
+    }
     Ok(Request {
         proposal,
         consent,
@@ -296,6 +340,11 @@ async fn view(
     let sharing = request(data)?;
     let mut entry = json!(sharing.proposal);
     entry["workspace_name"] = json!(facts.workspace.name);
+    if data.reason_code.as_deref() == Some("registration_refused")
+        && let Some((tools, access)) = sharing.rollback()
+    {
+        entry["retained"] = json!({"tools":tools, "access":access});
+    }
     if let Some(s) = &facts.selection {
         entry["agent_id"] = json!(s.id);
         entry["agent_name"] = json!(s.name);
@@ -331,7 +380,13 @@ async fn view(
             choices
                 .iter()
                 .filter(|a| specialist(a) && !unavailable.contains(&a.id))
-                .map(|a| json!({"id":a.id,"name":a.name}))
+                .map(|a| {
+                    let mut choice = json!({"id":a.id,"name":a.name});
+                    if facts.workspace.roster.get(&a.id).is_some_and(|l| !l.active) {
+                        choice["unavailable"] = json!(true);
+                    }
+                    choice
+                })
                 .collect::<Vec<_>>()
         );
     }
@@ -412,14 +467,14 @@ pub(super) async fn decide(
         return view(state, &row, &data, original, false).await;
     }
     let proposal = &sharing.proposal;
-    let picked = match &decision {
+    let preview = match &decision {
         Some(Decision::Preview { agent_id }) => {
             if proposal.agent_id.is_some() || !schema::visible_name(agent_id, 256) {
                 return Err(Error::Invalid);
             }
             Some(agent_id.as_str())
         }
-        _ => original.selection.as_ref().map(|s| s.id.as_str()),
+        _ => None,
     };
     if let Err(error) = sharing.operation().ready(&state.db).await {
         if decision.is_none() {
@@ -427,24 +482,26 @@ pub(super) async fn decide(
         }
         return Err(error.into());
     }
-    let facts = match Box::pin(resolve(state, &row.user_id, proposal, picked)).await {
-        Ok(facts)
-            if matches!(decision, Some(Decision::Preview { .. }))
-                || original
-                    .selection
-                    .as_ref()
-                    .is_none_or(|s| s.current.is_none())
-                || facts
-                    .selection
-                    .as_ref()
-                    .is_some_and(|s| s.current.is_some()) =>
-        {
-            facts
-        }
-        Ok(_) | Err(Error::Missing) => {
-            if matches!(decision, Some(Decision::Preview { .. })) {
+    let facts = match Box::pin(resolve(
+        state,
+        &row.user_id,
+        proposal,
+        Some(original),
+        preview,
+    ))
+    .await
+    {
+        Ok(facts) if preview.is_some() && facts.selection.is_none() => return Err(Error::Changed),
+        Ok(facts) if proposal.agent_id.is_some() && facts.selection.is_none() => {
+            if decision.is_some() {
                 return Err(Error::Changed);
             }
+            let mut paused = view(state, &row, &data, original, false).await?;
+            paused["requests"][0]["unavailable"] = json!(true);
+            return Ok(paused);
+        }
+        Ok(facts) => facts,
+        Err(Error::Missing) => {
             let original = original.clone();
             data.reason_code = Some("selection_unavailable".into());
             finish(&mut row, State::Failed, Utc::now());
@@ -460,18 +517,21 @@ pub(super) async fn decide(
         Err(_) if decision.is_none() => return view(state, &row, &data, original, false).await,
         Err(error) => return Err(error),
     };
-    let app = plans::app_name(&state.db, Some(&data.requester.id)).await?;
-    data.requester.name = app;
+    let lost_pick = sharing.reviewed.is_some() && facts.selection.is_none();
+    data.requester.name = plans::app_name(&state.db, Some(&data.requester.id)).await?;
     let sharing = data.sharing.as_mut().ok_or(Error::Unavailable)?;
-    if matches!(decision, Some(Decision::Preview { .. })) {
-        sharing.reviewed = Some(facts.clone());
-        save(
-            state,
-            &mut row,
-            &data,
-            Some((person, "workspace_request_selected")),
-        )
-        .await?;
+    if preview.is_some() || lost_pick {
+        let event = if lost_pick {
+            sharing.reviewed = None;
+            "workspace_request_selection_cleared"
+        } else {
+            sharing.reviewed = Some(facts.clone());
+            "workspace_request_selected"
+        };
+        save(state, &mut row, &data, Some((person, event))).await?;
+        if lost_pick && decision.is_some() {
+            return Err(Error::Changed);
+        }
         return view(state, &row, &data, &facts, true).await;
     }
     let review = view(state, &row, &data, &facts, true).await?;
@@ -507,7 +567,9 @@ pub(super) async fn decide(
             }
             other => other.into(),
         })?;
-    view(state, &row, &data, &facts, false).await
+    let mut saved = view(state, &row, &data, &facts, false).await?;
+    saved["approved_digest"] = json!(digest);
+    Ok(saved)
 }
 
 pub(crate) struct ApprovalReview<'a> {
@@ -641,7 +703,13 @@ impl Request {
     }
 
     pub(super) fn expiry_reason(&self) -> &'static str {
-        if self.rollback().is_some() {
+        if self.rollback().is_some()
+            || self
+                .reviewed
+                .as_ref()
+                .and_then(|f| f.selection.as_ref())
+                .is_some_and(|s| s.current.is_none())
+        {
             "registration_refused"
         } else {
             "outcome_unknown"

@@ -6,13 +6,14 @@ import type { SpecialistRequest } from "@/schemas/workspace-request";
 import { ASSISTANT_BOX } from "./ui/surfaces";
 import { WorkspaceAssignment } from "./workspace-assignment";
 
-export function SpecialistReview({ entry, waiting, pending, pick }: {
+export function SpecialistReview({ entry, waiting, pending, refused, pick }: {
   entry: SpecialistRequest;
   waiting: boolean;
   pending: boolean;
+  refused: boolean;
   pick: (id: string) => void;
 }) {
-  const { current, body } = entry;
+  const { current, body, retained } = entry;
   const tools = { off: t("Receive work only"), read: t("Read work and agents"), read_and_create: t("Read and create work") };
   const labels = assignmentLabels();
   const access = entry.operation === "shareSpecialist" ? entry.body.access : entry.current.access;
@@ -30,7 +31,9 @@ export function SpecialistReview({ entry, waiting, pending, pick }: {
       <span>{t("Choose a specialist")}</span>
       <NativeSelect value={entry.agent_id ?? ""} disabled={pending} onChange={event => pick(event.target.value)}>
         <option value="" disabled>{t("Choose a specialist")}</option>
-        {choices.map(choice => <option key={choice.id} value={choice.id}>{choice.name}</option>)}
+        {choices.map(choice => <option key={choice.id} value={choice.id} disabled={choice.unavailable}>
+          {choice.unavailable ? t("{{name}} (not available now)", { name: choice.name }) : choice.name}
+        </option>)}
       </NativeSelect>
     </Label> : <p>{t("No specialists are available to share.")}</p>)}
     {waiting && current !== undefined && <div className="border-t border-line pt-3">
@@ -42,10 +45,17 @@ export function SpecialistReview({ entry, waiting, pending, pick }: {
     </div>}
     <div className="space-y-1 border-t border-line pt-3">
       {waiting && <h3 className="type-body-strong">{t("Proposed change")}</h3>}
-      <p>{t("Workspace tools")} · {tools[body.tools]}</p>
+      {refused && !retained && <>
+        {current === null && <p>{t("Not shared with this workspace")}</p>}
+        <h3 className="type-body-strong">{t("Not applied")}</h3>
+      </>}
+      {retained && <h3 className="type-body-strong">{t("Saved in NyxID")}</h3>}
+      <p>{t("Workspace tools")} · {tools[retained?.tools ?? body.tools]}</p>
+      {retained && retained.tools !== body.tools && <p>{t("Not applied")} · {tools[body.tools]}</p>}
       {waiting && entry.operation === "changeSpecialistTools" && <p>{t("Only the workspace tools will change.")}</p>}
       {waiting ? <WorkspaceAssignment value={access} nyxbot={false} />
-        : <p>{t("Who can assign work")} · {labels[access]}</p>}
+        : <p>{t("Who can assign work")} · {labels[retained?.access ?? access]}</p>}
+      {retained && retained.access !== access && <p>{t("Not applied")} · {labels[access]}</p>}
     </div>
     {waiting && <div className="space-y-2 type-body text-text-secondary">
       {body.tools === "read_and_create" ? <p>{t("It can look up agents, read work and assign parts of its tasks to other agents.")}</p>

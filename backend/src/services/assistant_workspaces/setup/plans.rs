@@ -58,7 +58,10 @@ async fn caller(state: &AppState, auth: &AuthUser) -> Result<Caller> {
     }
     let owner = auth.user_id.to_string();
     active(state, &owner, None).await?;
-    let name = app_name(&state.db, auth.oauth_client_id.as_deref()).await?;
+    let mut name = app_name(&state.db, auth.oauth_client_id.as_deref()).await?;
+    if name.is_empty() {
+        name = "A connected app".into();
+    }
     Ok(Caller {
         owner,
         name,
@@ -94,7 +97,7 @@ pub(super) fn display_name(client: &Document) -> &str {
         .get_str("client_name")
         .ok()
         .filter(|s| !s.is_empty() && schema::visible_name(s, 100))
-        .unwrap_or("A connected app")
+        .unwrap_or_default()
 }
 
 pub(super) async fn app_name(db: &Database, client: Option<&str>) -> Result<String> {

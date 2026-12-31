@@ -566,6 +566,7 @@ pub(crate) async fn request_target(
     owner: &str,
     workspace: &WorkspaceId,
     listed: Option<&str>,
+    picker: bool,
 ) -> AppResult<Option<sharing::Workspace>> {
     use guild_client::contract::runtime::{AgentQuery, AgentState};
     let runtime = &state.guild.as_ref().ok_or_else(absent)?.runtime_id;
@@ -591,10 +592,11 @@ pub(crate) async fn request_target(
             runtime: runtime.clone(),
             binding: binding_revision(&binding),
             listed: None,
+            roster: Default::default(),
         };
-        let Some(agent) = listed else {
+        if listed.is_none() && !picker {
             return Ok(Some(target));
-        };
+        }
         let mut query = AgentQuery {
             limit: Some(200),
             ..Default::default()
@@ -605,23 +607,27 @@ pub(crate) async fn request_target(
                 .list_agents(workspace, &query)
                 .await
                 .map_err(|e| directory.rejected(&e))?;
-            if let Some(found) = page.items.into_iter().find(|a| {
+            for found in page.items.into_iter().filter(|a| {
                 a.runtime_id.as_str() == runtime.as_str()
-                    && a.external_id == agent
+                    && listed.is_none_or(|id| a.external_id == id)
                     && a.owner == binding.owner
                     && a.state != AgentState::Archived
             }) {
-                target.listed = Some(sharing::Listing {
+                let listing = sharing::Listing {
                     id: found.id.to_string(),
                     revision: found.revision.0,
                     active: found.enabled && found.state == AgentState::Active,
                     access: found.access,
-                });
-                return Ok(Some(target));
+                };
+                if listed.is_some() {
+                    target.listed = Some(listing);
+                    return Ok(Some(target));
+                }
+                target.roster.insert(found.external_id, listing);
             }
             query.cursor = page.next_cursor;
             if query.cursor.is_none() {
-                return Ok(None);
+                return Ok(listed.is_none().then_some(target));
             }
         }
         Err(DirectoryError::Unavailable)

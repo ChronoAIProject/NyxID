@@ -1197,14 +1197,22 @@ An app can name only a live personal specialist on that workspace’s
 roster. If the app omits the specialist, only the owner sees the eligible
 choices, including unlisted specialists, and can switch between previews
 until approval. Check an existing share against the live roster even
-when the owner picked it. Each preview
-replaces the previous selection and digest. Keep a temporarily stopped
-workspace waiting without an approval digest.
+when the owner picked it. Each preview replaces the previous selection
+and digest. If a private selection is withdrawn, deleted, switched off or
+loses its model, clear that selection and let the owner choose again.
+Disable paused roster entries in the picker. A temporarily stopped
+workspace or a paused specialist named by the app stays waiting without
+an approval digest. A missing named specialist or lost membership ends
+the review.
 Resolve the workspace, membership, connection, local share, model,
 permission mode, payer and service bindings again for approval. Bind
 the displayed names, IDs, revisions, compiled operations and exact
 choices into the digest. An incomplete review has no digest. A stale
-approval requires a fresh review and press.
+approval requires a fresh review and press. Both request URLs require
+settled, visible controls. Keep the review visible and block decisions
+during focus and deadline checks. Use the server’s status for expiry.
+Only the response to the successful save echoes the approved digest to
+the owner. A second window shows the saved specialist and stays open.
 
 Save through [personal sharing](#personal-sharing-and-consent) with the
 live session, consent revision, active client, expiry, erasure and request
@@ -2327,7 +2335,9 @@ parents waiting for parts and open questions on the same binding. Resume
 them under the permissions confirmed for the surviving choice, including
 after a manual replacement.
 
-On refusal or timeout, withdraw a new share. For an existing share, keep
+On refusal or timeout, withdraw a new share and report
+`registration_refused`. For an existing share, show the owner which
+changes were rejected and which choices remain saved. Keep
 the narrower of the old and proposed tools and the narrower assignment.
 If either choice widened, withdraw that increase, report
 `registration_refused` and retry the remaining choice as an ordinary save.

@@ -10833,7 +10833,12 @@ the owner can return to the app with the registered `return_to` where
 supported, or use browser Back. The server checks the exact address again
 on return.
 
-The popup tries to close after the server saves approval or decline.
+The popup tries to close after the server saves its decision. If another
+window already approved a specialist, the popup stays open and shows who
+was saved. The ordinary request link and the popup both require a fresh
+press after the decision area is fully visible and has stopped moving.
+While waiting, the page checks again on focus and at the review deadline.
+Only the server determines expiry.
 Closing it early decides nothing. It sends no messages. The browser can
 report a closed window while the review is still open. Read the authenticated
 result endpoint on focus and with increasing delays. Use one reader per ID
@@ -10897,7 +10902,11 @@ foreign and unlisted IDs return the same 404. Only `shareSpecialist`
 allows omission of `agent_id`. The owner then chooses privately in the
 [review window](#connected-app-review-window). The owner can preview a
 different specialist until approval. Each selection requires a fresh
-review and press. A temporary workspace stop leaves the review open.
+review and press. If a private choice becomes unavailable, NyxID clears
+the preview and offers the remaining choices. A paused specialist stays
+visible in the picker but cannot be selected. A temporary workspace stop
+or a pause of the specialist named by the app leaves the review open.
+Losing membership or deleting the named specialist ends the request.
 Supply `tools` as `off` (receive work only), `read` or `read_and_create`.
 Sharing requires `access` of `owner` (Only me), `department` or `workspace`.
 A tools change requires a live share, rejects `access` and preserves the
@@ -10925,7 +10934,8 @@ choice had widened, NyxID withdraws that increase, reports
 save. A change that only restricts access stays `saved` through refusals.
 After seven days without confirmation its result is `outcome_unknown`.
 The restrictions remain in place and registration continues without
-changing that result. A new share without confirmation is withdrawn.
+changing that result. NyxID withdraws a new share and reports
+`registration_refused` on refusal or after seven days without confirmation.
 Compatible work and questions wait for registration before resuming.
 
 The following delivery rules apply to the five setup operations in the
@@ -11006,6 +11016,10 @@ For a specialist operation the same owner routes show the current and
 proposed tools, assignment access and payer. If the app omitted the ID,
 send `{"decision":"preview","agent_id":"…"}` to `/decide` to review a
 choice. A preview grants nothing. Approval requires a complete review.
+Only the owner response that commits approval includes `approved_digest`.
+Later decisions return the saved specialist without that acknowledgement.
+On a refused increase, `retained` shows the tools and assignment kept for
+an existing share. These fields never appear in the app receipt.
 On 412, fetch the review again and ask for a new press on the updated
 details. The [sharing decision](chat/14-guild.md#personal-sharing-and-consent)
 is saved locally and the registration worker confirms it.
