@@ -2101,11 +2101,14 @@ it.each([
 it("shows open work above finished work, whatever came last", async () => {
   const request = globalThis.__nyxidAssistantHttpMock!;
   const rows = ["completed", "working", "failed", "completed", "new_status"].map((state, n) => ({
-    ...entry, id: `wrk_${String(n).padStart(26, "0")}`, key: `PR-${n}`, title: `Task ${n}`, status: state }));
+    ...entry, id: `wrk_${String(n).padStart(26, "0")}`, key: `PR-${n}`, title: `Task ${n}`, status: state,
+    failure: state === "failed" ? { message: "This work reached its time limit." } : null }));
   globalThis.__nyxidAssistantHttpMock = (args) =>
     /view=work&/.test(args.endpoint) ? Response.json({ items: rows, as_of: position }) : request(args);
   show();
   await screen.findByText("Task 0");
+  // A failed task says why without being opened.
+  expect(within(screen.getByRole("link", { name: /Task 2/ })).getByText(/^This work reached its time limit\. Check the progress/)).toBeVisible();
   const headings = screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent);
   expect(headings.filter((h) => /\d$/.test(h ?? ""))).toEqual(["In progress1", "Unknown1", "Completed2", "Failed1"]);
 });
@@ -6413,7 +6416,8 @@ it("shows on the board who claimed what, what waits and what needs this person, 
     boardWork(3, { status: "waiting", waiting_for: { type: "asks" }, assignee: editor }),
     boardWork(4, { status: "queued", holds: ["blocked"], assignee: editor }),
     boardWork(5, { status: "in_review", assignee: lead }),
-    boardWork(6, { status: "failed", assignee: lead, closed_at: daysAgo(2) }),
+    boardWork(6, { status: "failed", assignee: lead, closed_at: daysAgo(2),
+      failure: { code: "cannot_complete", message: "The repair moved to another task." } }),
   ];
   boardResponses(() => rows, name => name === "waits" ? { as_of: position, items: [
     { item: boardWork(3).id, kind: "question", to: person, pass_reason: "needs_person" },
@@ -6432,6 +6436,7 @@ it("shows on the board who claimed what, what waits and what needs this person, 
   expect(lane("To do").getByText(/Blocked/)).toBeVisible();
   expect(lane("In review").getByText(/Waiting for Pixel of .+ · Review the result/)).toBeVisible();
   expect(lane("Done").getByText("Failed")).toBeVisible();
+  expect(lane("Done").getByText("The repair moved to another task.")).toBeVisible();
 
   rows = rows.map(row => row.key === "PR-2" ? { ...row, revision: 2, status: "completed", closed_at: new Date().toISOString() } : row);
   act(() => { event("live"); event("changed", next); });

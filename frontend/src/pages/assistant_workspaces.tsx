@@ -15,7 +15,8 @@ import { workspaceLimit } from "@/lib/assistant/workspace-limit";
 import { appointment, workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { Capacity, CapacityVisible, ServiceWait } from "@/components/assistant/workspace-capacity";
 import { WorkspaceCmaAgents } from "@/components/assistant/workspace-cma-agents";
-import { WorkCost, WorkSearch, WorkTime } from "@/components/assistant/workspace-work";
+import { failureMessage } from "@/components/assistant/workspace-failure";
+import { WorkCost, WorkFailure, WorkSearch, WorkTime } from "@/components/assistant/workspace-work";
 import { WORKSPACE_TAB_WIDTH } from "@/components/assistant/ui/surfaces";
 import { WorkspaceStop } from "@/components/assistant/workspace-stop";
 import { WorkspaceReply } from "@/components/assistant/workspace-guidance";
@@ -140,18 +141,6 @@ function label(code: string): string {
     agent: translateUi("Agent"), department: translateUi("Department"), system: translateUi("System"), unknown: translateUi("Unknown"),
   };
   return Object.hasOwn(labels, code) ? labels[code]! : translateUi("Unknown");
-}
-
-function failureMessage(failure: NonNullable<Item["failure"]>) {
-  if (failure.code === "delivery_timeout")
-    return translateUi("The organization agent could not deliver its result within 24 hours. Check the agent’s settings before starting again.");
-  switch (failure.message) {
-    case "The agent could not provide the requested result fields.": return translateUi("The agent could not provide the requested result fields. Check the required fields and try again.");
-    case "This work needed confirmation. The action was not taken.": return translateUi("This work needed confirmation. The action was not taken. Review the work details before starting again.");
-    case "This work reached its time limit.": return translateUi("This work reached its time limit. Check the progress before trying again.");
-    case "This work could not be completed safely.": return translateUi("This work could not be completed safely. Check the instructions and agent permissions before trying again.");
-    default: return failure.message;
-  }
 }
 
 function problem(error: unknown, command?: Command | "new_workspace" | "reviewer") {
@@ -857,6 +846,7 @@ function ItemLink({ board, item, picker, writable }: { board: Board; item: Item;
       <div className="min-w-0 flex-1 [&>*]:max-w-[80ch]">
         <div className="flex flex-wrap items-baseline gap-x-2"><span className={secondary}>{item.key}</span><span className="type-secondary-emphasis">{item.title}</span></div>
         <p className={secondary}>{[picker.who(item.assignee), waitFor(item, picker)].filter(Boolean).join(" · ")}</p>
+        <WorkFailure item={item} />
         <WorkTime item={item} />
         {away && <OfflineWork label={away} until={item.unclaimed_until} />}
         {!item.assignee && ["backlog", "queued"].includes(item.status) && <Unassigned />}
