@@ -98,8 +98,9 @@ async fn unavailable(
     if !chat.turn_live || chat.turn_stopped {
         return Ok(false);
     }
-    // Most turns have no outage evidence. A miss cannot authorize
-    // fallback, so reserve the full live binding for a possible match.
+    // Only implicit resolution has already resolved the candidate. For an
+    // exact call, building the preferred candidate's binding also detects
+    // broken endpoints and credentials, even if there is no outage entry.
     let exact = digest(operation.clone());
     let mut identity = if selection {
         doc! {"$or":[{"operation":exact},{"selection_operation":selection_fingerprint(operation)}]}
@@ -114,11 +115,12 @@ async fn unavailable(
         Ok(filter)
     };
     let evidence = db.collection::<Document>(COLLECTION);
-    if evidence
-        .find_one(filter(identity.clone())?)
-        .projection(doc! {"_id":1})
-        .await?
-        .is_none()
+    if selection
+        && evidence
+            .find_one(filter(identity.clone())?)
+            .projection(doc! {"_id":1})
+            .await?
+            .is_none()
     {
         return Ok(false);
     }

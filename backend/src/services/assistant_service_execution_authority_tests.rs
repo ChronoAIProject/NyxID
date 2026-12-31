@@ -151,6 +151,50 @@ async fn owner_selection_rejects_changed_catalog_but_leaves_other_families_unpin
 }
 
 #[tokio::test]
+async fn missing_preferred_endpoint_does_not_admit_another_account() {
+    let f = orchestrator_fixture("missing_preferred_endpoint").await;
+    let db = &f.state.db;
+    let catalog = catalog(&f).await;
+    let first = connection(&f, &f.owner, "first", Some(&catalog)).await;
+    let second = connection(&f, &f.owner, "second", Some(&catalog)).await;
+    let org = org(&f).await;
+    let third = connection(&f, &org, "third", Some(&catalog)).await;
+    db.collection::<Document>("service_preferences").insert_one(doc! {
+        "_id":&f.owner,"ordered":[&first,&second,&third],"created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
+    }).await.unwrap();
+    let service = crate::services::user_service_service::find_user_service_by_id(db, &first)
+        .await
+        .unwrap()
+        .unwrap();
+    db.collection::<Document>("user_endpoints")
+        .delete_one(doc! {"_id":service.endpoint_id})
+        .await
+        .unwrap();
+    for (id, owner) in [(&second, &f.owner), (&third, &org)] {
+        let decision = check(
+            db,
+            &f.state.node_ws_manager,
+            &f.chat,
+            id,
+            owner,
+            &json!({"kind":"raw_inference","model":"m","provider":catalog}),
+            acks::ActionFacts::of(acks::OwnerActionClass::Read),
+            None,
+            "model",
+            false,
+            None,
+            false,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(decision, Err(AppError::NotFound(message)) if message == "Service destination unavailable")
+        );
+    }
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn selection_outage_requires_current_binding_and_cannot_exempt_an_exact_call() {
     let f = orchestrator_fixture("selection_evidence").await;
     let db = &f.state.db;
@@ -311,6 +355,40 @@ async fn held_admission_expires_with_elapsed_key_or_current_turn_stop() {
         }
         assert!(admission.revalidate(&f.state.db, &id, None).await.is_err());
     }
+}
+
+#[tokio::test]
+async fn exact_priority_uses_live_service_allowlist_before_ranking() {
+    let f = orchestrator_fixture("priority_live_allowlist").await;
+    let db = &f.state.db;
+    let c = catalog(&f).await;
+    let first = connection(&f, &f.owner, "first", Some(&c)).await;
+    let second = connection(&f, &f.owner, "second", Some(&c)).await;
+    db.collection::<Document>("service_preferences").insert_one(doc! {
+        "_id":&f.owner,"ordered":[&first,&second],"created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
+    }).await.unwrap();
+    let op = json!({"kind":"inference","model":"m","provider":c});
+    let keys = db.collection::<Document>("api_keys");
+    let key = doc! {"_id":&f.chat.api_key_id};
+    keys.update_one(key.clone(), doc! {"$set":{
+        "allow_all_services":false,"allow_auto_connected_services":false,"allowed_service_ids":[&second]
+    }}).await.unwrap();
+    assert!(
+        gate(&f, &second, &f.owner, &op, None)
+            .await
+            .admission
+            .is_some()
+    );
+    keys.update_one(key, doc! {"$addToSet":{"allowed_service_ids":&first}})
+        .await
+        .unwrap();
+    let refusal = gate(&f, &second, &f.owner, &op, None)
+        .await
+        .refusal
+        .unwrap();
+    assert_eq!(refusal["error"], "service_priority_required");
+    assert_eq!(refusal["preferred_connection_id"], first);
+    db.drop().await.unwrap();
 }
 
 #[tokio::test]

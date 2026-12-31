@@ -793,15 +793,17 @@ async fn check_inner(
                     automatic: None,
                 });
             }
-            let endpoint = super::service_history::collection::<UserEndpoint>(db, "user_endpoints")
-                .find_one(doc! {"_id": &candidate.endpoint_id, "user_id": &candidate.user_id})
-                .await?;
-            let proposed = super::service_history::collection::<UserEndpoint>(db, "user_endpoints")
-                .find_one(doc! {"_id": &service.endpoint_id, "user_id": &service.user_id})
-                .await?;
-            if !endpoint
-                .zip(proposed)
-                .is_some_and(|(a, b)| a.url == b.url && a.openapi_spec_url == b.openapi_spec_url)
+            let endpoints =
+                super::service_history::collection::<UserEndpoint>(db, "user_endpoints");
+            let load = async |row: &UserService| {
+                endpoints
+                    .find_one(doc! {"_id": &row.endpoint_id, "user_id": &row.user_id})
+                    .await?
+                    .ok_or_else(|| AppError::NotFound("Service destination unavailable".into()))
+            };
+            let (endpoint, proposed) = tokio::try_join!(load(&candidate), load(&service))?;
+            if endpoint.url != proposed.url
+                || endpoint.openapi_spec_url != proposed.openapi_spec_url
             {
                 continue;
             }
