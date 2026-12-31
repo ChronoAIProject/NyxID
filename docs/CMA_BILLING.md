@@ -351,16 +351,19 @@ open the period at the recorded time, remove the marker and publish once.
 Only continuing `credits_exhausted` with a valid pair can reuse a fresh
 snapshot. Moving from `wallet_on_hold` to exhaustion requires a new check
 and keeps the same restriction start revision. A partial refresh cannot
-renew or close a published restriction. Return 503 until a full refresh
-restores the pair. A stale wallet with unsent usage can verify a follow-up
+renew a restriction. If credit is still exhausted, return 503 until a full
+refresh restores the pair. A stale wallet with unsent usage can verify a follow-up
 GET the same way as the initial confirmation.
 This check leaves the shared balance and sync time untouched.
 
-A missing pair, a difference or provider failure queues a normal refresh.
-While confirmation is pending, return 503. Before a restriction is
-published, positive local credit in good standing clears the candidate
-immediately, including during backoff or a partial refresh. This takes no
-provider read. A stale answer still requires its usual refresh.
+When confirmation is needed, a missing pair, a difference or provider
+failure queues a normal refresh. Return 503 while confirmation is pending.
+Positive local credit in good standing clears any pending crossing, even
+during backoff. The next GET or worker observation immediately releases
+a published restriction and closes its disk waiver. This needs no pair or
+provider read, including after a partial refresh that retains all pending
+debits. A stale answer still requires its usual refresh.
+
 Lago can still be counting when a snapshot first looks positive. Once that
 snapshot is 60 seconds old, the worker requests another for the selected
 payer even without new usage. If credit is exhausted then, a new crossing

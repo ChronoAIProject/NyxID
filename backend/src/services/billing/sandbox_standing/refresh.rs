@@ -9,7 +9,6 @@ use crate::models::{
 use futures::TryStreamExt;
 
 pub(in crate::services::billing) struct Refresh {
-    published: bool,
     had_pair: bool,
     crossing: bool,
 }
@@ -25,13 +24,6 @@ impl Refresh {
             return None;
         }
         Some(Self {
-            published: row
-                .get_document("cma_standing")
-                .ok()
-                .and_then(|state| state.get("reason"))
-                .is_some_and(|value| {
-                    bson::from_bson::<Reason>(value.clone()).is_ok_and(Reason::is_restricted)
-                }),
             had_pair,
             crossing: row.contains_key("cma_crossing"),
         })
@@ -70,9 +62,7 @@ impl Refresh {
                 unset.remove("cma_wallet_pair");
             }
             if self.crossing {
-                if (!self.published || pair.is_some())
-                    && recovered(db, tx, &service, wallet, now()).await?
-                {
+                if recovered(db, tx, &service, wallet, now()).await? {
                     unset.insert("cma_crossing", "");
                 } else if pair.is_some() {
                     unset.insert("cma_crossing.refresh_required", "");

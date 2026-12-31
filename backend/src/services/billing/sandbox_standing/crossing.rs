@@ -87,7 +87,6 @@ pub(super) struct Check {
     wallet: BillingWallet,
     baseline: Option<Baseline>,
     crossing: Crossing,
-    restricted: bool,
     renewal: Option<i64>,
 }
 
@@ -138,8 +137,7 @@ impl Check {
     /// No transaction is open here. Only an unchanged pair can bypass the
     /// ordinary refresh and its delivery fences, even for a recent balance.
     pub async fn verify(&self, billing: &BillingService) -> Result<(), Error> {
-        if self.restricted
-            && !self.crossing.refresh_required
+        if !self.crossing.refresh_required
             && let Some(baseline) = &self.baseline
             && let Some(lago) = billing.lago.as_deref()
             && let Ok(Ok(reading)) = tokio::time::timeout(
@@ -189,7 +187,6 @@ impl Check {
             && self.wallet.lago_customer_id == current.wallet.lago_customer_id
             && self.wallet.lago_subscription_id == current.wallet.lago_subscription_id
             && self.baseline == current.baseline
-            && current.restricted
     }
 }
 
@@ -204,12 +201,11 @@ impl RestrictionHistory {
         proof: Option<&Check>,
     ) -> AppResult<Option<Box<Check>>> {
         let reason = plan.current_reason()?;
-        let baseline = baseline.and_then(|b| b.valid(wallet));
-        if reason == Reason::Ok
-            && (!previous.reason.is_restricted() || (self.crossing.is_none() && baseline.is_some()))
-        {
+        // Recovery never needs provider evidence, even during a retry.
+        if reason == Reason::Ok {
             return Ok(None);
         }
+        let baseline = baseline.and_then(|b| b.valid(wallet));
         // The episode can continue across a reason change. The evidence
         // for a hold cannot confirm exhaustion, even on a recent snapshot.
         let renewal = self.crossing.is_none()
@@ -229,7 +225,6 @@ impl RestrictionHistory {
                 .crossing
                 .clone()
                 .unwrap_or_else(|| Crossing::new(at.timestamp_millis())),
-            restricted: reason.is_restricted(),
             renewal: renewal.then_some(previous.revision),
         };
         if let Some(proof) = proof {

@@ -301,6 +301,15 @@ async fn partial_refresh_invalidates_pair_and_four_credits_survive_full_refresh(
     f.db.drop().await.unwrap();
 }
 
+async fn issue_gift(f: &Fixture, now: bson::DateTime) {
+    f.db.collection::<Document>("credit_grants").insert_one(doc!{
+        "_id":Uuid::new_v4().to_string(),"batch_id":"standing","recipient_user_id":&f.owner,"target_kind":"selected_users",
+        "amount_credits":10_i64,"amount":Credits::from_whole(10),"remaining":Credits::from_whole(10),
+        "scope":{"all_services":true},"status":"active","issued_ledgered_at":now,"reserved":Credits::ZERO,
+        "granted_by":"admin","created_at":now,"updated_at":now,
+    }).await.unwrap();
+}
+
 #[tokio::test]
 async fn local_recovery_cancels_before_retry_even_when_the_answer_does_not_change() {
     for gift in [true, false] {
@@ -323,12 +332,7 @@ async fn local_recovery_cancels_before_retry_even_when_the_answer_does_not_chang
         );
         assert!(history(&f).await.crossing.is_some());
         if gift {
-            f.db.collection::<Document>("credit_grants").insert_one(doc!{
-                "_id":Uuid::new_v4().to_string(),"batch_id":"standing","recipient_user_id":&f.owner,"target_kind":"selected_users",
-                "amount_credits":10_i64,"amount":Credits::from_whole(10),"remaining":Credits::from_whole(10),
-                "scope":{"all_services":true},"status":"active","issued_ledgered_at":now,"reserved":Credits::ZERO,
-                "granted_by":"admin","created_at":now,"updated_at":now,
-            }).await.unwrap();
+            issue_gift(&f, now).await;
             assert_eq!(standing::CLOCK.scope(at, read()).await, StatusCode::OK);
         } else {
             change(&f, doc! {"suspended":false}).await;
@@ -500,39 +504,120 @@ async fn exhaustion_after_hold_requires_a_new_read_in_the_same_episode() {
 }
 
 #[tokio::test]
-async fn published_restriction_waits_for_a_full_pair_after_partial_refresh() {
-    for settled in [10, 20] {
+async fn partial_refresh_releases_positive_credit_but_cannot_renew_exhaustion() {
+    for (settled, waiting) in [(10, false), (20, false), (20, true)] {
         let (f, router, token) = setup_debit("crossing_renewal").await;
         select_payer(&f).await;
         baseline(&f, 10).await;
         pending(&f, Utc::now().timestamp_millis()).await;
-        let read = || status(&router, &token, &f);
-        assert_eq!(read().await, StatusCode::OK);
-        f.db.collection::<Document>(USAGE)
-            .insert_one(delivery_row(&wallet(&f).await, BillingMetric::Requests))
+        let path = format!("/standing/{}", f.owner);
+        let read = || call_raw(&router, Some(&token), "GET", &path, vec![]);
+        let (code, first) = read().await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(first["reason_code"], "credits_exhausted");
+        assert_eq!(first["standing_revision"], "1");
+        let rows = f.db.collection::<Document>(USAGE);
+        rows.insert_one(delivery_row(&wallet(&f).await, BillingMetric::Requests))
             .await
             .unwrap();
+        if waiting {
+            refresh(&f, 0).await;
+            assert_eq!(read().await.0, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(history(&f).await.crossing.is_some());
+        }
         provider(&f, settled, 0);
         refresh(&f, 0).await;
         assert!(!has_pair(&f).await);
-        assert_eq!(read().await, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(count(&f).await, 1);
-        assert!(history(&f).await.periods[0].end_ms.is_none());
-        f.db.collection::<Document>(USAGE)
-            .update_many(doc! {}, doc! {"$set":{"lago_acked":true}})
+        assert_eq!(
+            wallet(&f).await.pending_lago_debits,
+            Credits::from_whole(10)
+        );
+        let at = Utc::now() + Duration::seconds(1);
+        let reads = f.provider.reads.load(Ordering::SeqCst);
+        let usage_reads = f.provider.usage_reads.load(Ordering::SeqCst);
+        if settled > 10 {
+            // Refresh itself clears any pending claim, before the next GET.
+            assert!(history(&f).await.crossing.is_none());
+        }
+        let (code, body) = standing::CLOCK.scope(at, read()).await;
+        let after = history(&f).await;
+        assert_eq!(after.periods.len(), 1);
+        if settled > 10 {
+            assert_eq!(code, StatusCode::OK, "{body}");
+            assert_eq!(body["reason_code"], "ok");
+            assert_eq!(body["standing_revision"], "2");
+            assert_eq!(
+                body.get("restricted_since_revision"),
+                Some(&serde_json::Value::Null)
+            );
+            assert_eq!(after.periods[0].end_ms, Some(at.timestamp_millis()));
+            assert_eq!(count(&f).await, 2);
+        } else {
+            assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(count(&f).await, 1);
+            assert!(after.periods[0].end_ms.is_none());
+        }
+        assert_eq!(f.provider.reads.load(Ordering::SeqCst), reads);
+        assert_eq!(f.provider.usage_reads.load(Ordering::SeqCst), usage_reads);
+        rows.update_many(doc! {}, doc! {"$set":{"lago_acked":true}})
             .await
             .unwrap();
         refresh(&f, 10).await;
         assert!(has_pair(&f).await);
+        let (code, body) = standing::CLOCK
+            .scope(at + Duration::seconds(6), read())
+            .await;
+        assert_eq!(code, StatusCode::OK);
         assert_eq!(
-            standing::CLOCK
-                .scope(Utc::now() + Duration::seconds(6), read())
-                .await,
-            StatusCode::OK
+            body["standing_revision"],
+            if settled > 10 { "2" } else { "1" }
         );
-        assert_eq!(history(&f).await.periods[0].end_ms.is_some(), settled > 10);
+        assert_eq!(history(&f).await.periods[0].end_ms, after.periods[0].end_ms);
+        assert_eq!(count(&f).await, if settled > 10 { 2 } else { 1 });
         f.db.drop().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn gift_releases_a_published_restriction_without_a_pair_during_outage() {
+    let (f, router, token) = setup_debit("crossing_gift_release").await;
+    select_payer(&f).await;
+    baseline(&f, 10).await;
+    pending(&f, Utc::now().timestamp_millis()).await;
+    let path = format!("/standing/{}", f.owner);
+    let read = || call_raw(&router, Some(&token), "GET", &path, vec![]);
+    assert_eq!(read().await.1["reason_code"], "credits_exhausted");
+    f.db.collection::<Document>(USAGE)
+        .insert_one(delivery_row(&wallet(&f).await, BillingMetric::Requests))
+        .await
+        .unwrap();
+    refresh(&f, 0).await;
+    assert!(!has_pair(&f).await);
+    f.provider.balance_readback.store(false, Ordering::SeqCst);
+    let reads = f.provider.reads.load(Ordering::SeqCst);
+    let usage_reads = f.provider.usage_reads.load(Ordering::SeqCst);
+    let at = Utc::now() + Duration::seconds(1);
+    assert_eq!(
+        standing::CLOCK.scope(at, read()).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(history(&f).await.crossing.is_some());
+    issue_gift(&f, bson::DateTime::from_chrono(at)).await;
+    let (code, body) = standing::CLOCK.scope(at, read()).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["reason_code"], "ok");
+    assert_eq!(body["standing_revision"], "2");
+    assert_eq!(
+        body.get("restricted_since_revision"),
+        Some(&serde_json::Value::Null)
+    );
+    let after = history(&f).await;
+    assert!(after.crossing.is_none());
+    assert_eq!(after.periods[0].end_ms, Some(at.timestamp_millis()));
+    assert_eq!(f.provider.reads.load(Ordering::SeqCst), reads);
+    assert_eq!(f.provider.usage_reads.load(Ordering::SeqCst), usage_reads);
+    assert_eq!(count(&f).await, 2);
+    f.db.drop().await.unwrap();
 }
 
 #[tokio::test]
