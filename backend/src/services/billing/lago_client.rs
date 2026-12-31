@@ -2721,7 +2721,16 @@ pub fn classify_lago_failure(
     code: Option<&str>,
     body: &Value,
 ) -> LagoErrorKind {
-    if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+    // These say nothing about the event itself: our access, a timeout or load.
+    if status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::REQUEST_TIMEOUT
+                | StatusCode::TOO_MANY_REQUESTS
+        )
+    {
         return LagoErrorKind::Retry;
     }
 
@@ -4340,10 +4349,18 @@ mod tests {
 
     #[test]
     fn rate_limit_and_server_errors_retry() {
-        assert_eq!(
-            classify_lago_failure(StatusCode::TOO_MANY_REQUESTS, None, &json!({})),
-            LagoErrorKind::Retry
-        );
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            assert_eq!(
+                classify_lago_failure(status, None, &json!({})),
+                LagoErrorKind::Retry,
+                "{status}"
+            );
+        }
         assert_eq!(
             classify_lago_failure(StatusCode::BAD_GATEWAY, None, &json!({})),
             LagoErrorKind::Retry
