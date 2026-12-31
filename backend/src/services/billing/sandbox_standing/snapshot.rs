@@ -102,7 +102,7 @@ async fn hourly(
     Ok(totals)
 }
 
-async fn unsupported_allowances(
+pub(in crate::services::billing) async fn unsupported_allowances(
     db: &Database,
     tx: &mut ClientSession,
     service: &str,

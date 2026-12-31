@@ -95,18 +95,26 @@ impl BillingService {
         else {
             return Ok(false);
         };
-        let mut retry = None;
-        let (result, reason) = hold::capture(self.apply_sandbox_fact(&db, &row, &mut retry)).await;
-        if result.is_err() {
-            if let Some(retry) = &mut retry
-                && require_raw_financial_fleet(&db).await.is_err()
-            {
-                retry.next_cursor = row.next_application_fact;
-                retry.more_above = false;
-            }
-            hold::persist(&events, &row, reason, retry).await?;
-        }
-        result.map(|()| true)
+        hold::CONTENTION
+            .scope(std::cell::Cell::new(false), async {
+                let mut retry = None;
+                let (result, reason) =
+                    hold::capture(self.apply_sandbox_fact(&db, &row, &mut retry)).await;
+                if result.is_err() {
+                    if let Some(retry) = &mut retry
+                        && require_raw_financial_fleet(&db).await.is_err()
+                    {
+                        retry.next_cursor = row.next_application_fact;
+                        retry.more_above = false;
+                    }
+                    hold::persist(&events, &row, reason, retry).await?;
+                    if hold::CONTENTION.with(std::cell::Cell::get) {
+                        return Ok(true);
+                    }
+                }
+                result.map(|()| true)
+            })
+            .await
     }
 
     async fn apply_sandbox_fact(
@@ -174,7 +182,8 @@ impl BillingService {
             )?,
         )
         .await?;
-        let prepaid_buffer = if plan.adjustment() > Credits::ZERO {
+        plan.check_buffer(proof.prepaid.buffer)?;
+        let prepaid_buffer = if plan.needs_authority(db, &proof.owner_id).await? {
             let buffer = self.prove_raw_debit(db, &proof, &row.receipt_id).await?;
             Some(buffer)
         } else {
@@ -231,7 +240,7 @@ impl BillingService {
             &self.config.jwt_issuer,
         )
         .await?;
-        let plan = FactPlan::read(
+        let mut plan = FactPlan::read(
             db,
             Some(session),
             admission.context,
@@ -253,6 +262,14 @@ impl BillingService {
         }
         if plan.has_new_financial_application() {
             let target = proof.target.as_ref().ok_or(Error::Unavailable)?;
+            plan.check_buffer(proof.prepaid.buffer)?;
+            plan.fund(
+                db,
+                session,
+                admission.context,
+                admission.prepaid_buffer.is_some(),
+            )
+            .await?;
             sandbox_financial_revision::apply_pending_in_session(
                 db,
                 session,

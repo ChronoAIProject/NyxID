@@ -2,6 +2,7 @@
 //! never reserves or consumes funds.
 pub(super) mod rules;
 mod snapshot;
+pub(super) use snapshot::unsupported_allowances;
 mod worker;
 #[cfg(test)]
 pub(crate) use worker::Worker;

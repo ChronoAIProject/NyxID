@@ -44,6 +44,7 @@ hold_reasons! {
     LineageInvalid => "lineage_invalid",
     FleetUnready => "fleet_unready",
     ProviderUnproven => "provider_unproven",
+    FactOverBuffer => "fact_over_buffer",
     DebitIneligible => "debit_ineligible",
     InternalRetry => "internal_retry",
 }
@@ -54,6 +55,13 @@ const _: () = assert!(
 );
 
 tokio::task_local! { static ATTEMPT: Cell<Option<Reason>>; }
+
+tokio::task_local! { pub(super) static CONTENTION: Cell<bool>; }
+
+pub(in crate::services::billing) fn contention() -> AppError {
+    let _ = CONTENTION.try_with(|cell| cell.set(true));
+    AppError::Conflict("Sandbox funding temporarily reserved".into())
+}
 
 pub(super) async fn capture(
     future: impl Future<Output = Result<(), Error>>,
@@ -127,7 +135,9 @@ pub(in crate::services::billing) async fn persist(
     reason: Reason,
     retry: Option<Retry>,
 ) -> Result<(), Error> {
-    let delay = if retry.is_some_and(|fact| fact.more_above) {
+    let delay = if !CONTENTION.try_with(Cell::get).unwrap_or(false)
+        && retry.is_some_and(|fact| fact.more_above)
+    {
         0
     } else {
         RETRY_MS
@@ -142,7 +152,7 @@ pub(in crate::services::billing) async fn persist(
             }},
         )
         .await?;
-    if updated.matched_count == 1 {
+    if updated.matched_count == 1 && !CONTENTION.try_with(Cell::get).unwrap_or(false) {
         let warn = |limiter: &WarningLimiter| {
             limiter.warn(
                 Instant::now(),

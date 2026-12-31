@@ -14,11 +14,12 @@ use crate::{
     },
 };
 
-use super::{ApplicationContext, Error, pricing};
+use super::{ApplicationContext, Error, Hold, Reason, pricing};
 
 #[derive(Serialize)]
 pub(super) struct MetricPlan {
     pub(super) replayed: bool,
+    pub(super) previous: Vec<PricedQuantity>,
     pub(super) application: Application,
     pub(super) head: Option<FactHead>,
     pub(super) source_keys: Vec<String>,
@@ -80,6 +81,7 @@ pub(super) async fn plan_metric(
         }
         return Ok(MetricPlan {
             replayed: true,
+            previous: Vec::new(),
             application: saved,
             head,
             source_keys,
@@ -135,7 +137,8 @@ pub(super) async fn plan_metric(
         fact.end_ms.bson(),
         pricing::quantity(fact, metric)?,
         pinned,
-    )?;
+    )
+    .hold(Reason::FactOverBuffer)?;
     let status = if cumulative.is_empty() {
         FactApplicationStatus::Shadow
     } else {
@@ -171,6 +174,9 @@ pub(super) async fn plan_metric(
         adjustment = adjustment.checked_add(base.checked_add(tax)?)?;
         application.deliveries.push(ApplicationDelivery {
             row_id: String::new(),
+            grants: Vec::new(),
+            wallet_quantity_micros: None,
+            carry_id: None,
             segment: index,
             quantity,
             base,
@@ -179,6 +185,7 @@ pub(super) async fn plan_metric(
     }
     Ok(MetricPlan {
         replayed: false,
+        previous,
         application,
         head,
         source_keys,
@@ -197,8 +204,20 @@ pub(super) fn delta(
     let base = priced
         .base
         .checked_sub(before.map_or(Credits::ZERO, |row| row.base))?;
-    let tax = priced
-        .tax
-        .checked_sub(before.map_or(Credits::ZERO, |row| row.tax))?;
+    // Admission compares like-for-like all-wallet prices. The committed
+    // wallet tax is computed again on the live split after admission.
+    let prior_tax = match before {
+        Some(p) if p.wallet_base.is_some() => crate::services::billing::taxes::tax_half_up(
+            p.base,
+            p.price
+                .tax
+                .as_ref()
+                .ok_or_else(pricing::invalid_price)?
+                .rate_percent,
+        )?,
+        Some(p) => p.tax,
+        None => Credits::ZERO,
+    };
+    let tax = priced.tax.checked_sub(prior_tax)?;
     Ok((quantity, base, tax))
 }

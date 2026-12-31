@@ -2520,6 +2520,9 @@ impl LagoEvent {
             .as_ref()
             .and_then(|funding| funding.lago_billable_quantity_micros)
         {
+            Some(micros) if super::sandbox_usage::delivery::is_raw_origin(row) => {
+                decimal_quantity_value(micros)
+            }
             Some(micros) => decimal_quantity_value(micros.max(0)),
             None if super::sandbox_usage::delivery::is_raw_origin(row) => {
                 serde_json::Value::from(quantity)
@@ -2568,9 +2571,10 @@ fn decimal_quantity_value(micros: i64) -> serde_json::Value {
     // https://getlago.com/docs/api-reference/events/create
     // Keep whole quantities as JSON numbers for backward compatibility, but
     // use a string for fractional units so no precision passes through f64.
-    let whole = micros / 1_000_000;
-    let fractional = micros % 1_000_000;
-    serde_json::Value::String(format!("{whole}.{fractional:06}"))
+    let sign = if micros < 0 { "-" } else { "" };
+    let whole = micros.unsigned_abs() / 1_000_000;
+    let fractional = micros.unsigned_abs() % 1_000_000;
+    serde_json::Value::String(format!("{sign}{whole}.{fractional:06}"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

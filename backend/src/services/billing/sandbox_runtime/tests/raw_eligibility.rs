@@ -476,3 +476,210 @@ impl LagoApi for EntitlementProbe {
         }
     }
 }
+
+fn gift(f: &Fixture, limit: Credits) -> Document {
+    let now = bson::DateTime::now();
+    doc! {
+        "_id":"gift","batch_id":"fixture","recipient_user_id":&f.owner,"target_kind":"selected_users",
+        "amount_credits":1_i64,"amount":Credits::from_whole(1),"remaining":Credits::from_whole(1),"reserved":Credits::ZERO,
+        "scope":{"all_services":true,"service_ids":[],"service_slugs":[]},
+        "service_limits":[{"key":"cap","service_ids":[&f.service.id],"service_slugs":["cma"],
+            "limit":limit,"consumed":Credits::ZERO,"reserved":Credits::ZERO}],
+        "status":"active","issued_ledgered_at":now,"granted_by":"admin","created_at":now,"updated_at":now,
+    }
+}
+
+async fn ready_fact(
+    f: &Fixture,
+) -> (
+    sandbox_usage::Producer,
+    BillingService,
+    Value,
+    Vec<u8>,
+    Vec<u8>,
+) {
+    let (producer, billing) = setup_authority(f).await;
+    let stream = Uuid::new_v4().to_string();
+    let opening = serde_json::to_vec(&opening_event(&f.owner, &stream)).unwrap();
+    setup_epoch(f, &stream, &digest(&opening)).await;
+    accept_event(f, &producer, &opening).await;
+    let event = allocated_v2(&f.owner, &stream, digest(&opening));
+    let bytes = serde_json::to_vec(&event).unwrap();
+    accept_event(f, &producer, &bytes).await;
+    let statement = accept_statement(f, &producer, &completeness_statement(&event, &bytes)).await;
+    (producer, billing, event, bytes, statement)
+}
+
+#[tokio::test]
+async fn gift_race_split_replay_and_fractional_refund() {
+    use crate::models::credit_grant::{COLLECTION_NAME as GRANTS, CreditGrant};
+    let f = fixture("sandbox_split_race").await;
+    let (producer, billing, mut event, bytes, statement) = ready_fact(&f).await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let probe = EntitlementProbe::new(
+        &f,
+        EntitlementProof::WaitForCommit {
+            entered: entered.clone(),
+            release: release.clone(),
+        },
+    );
+    let worker = BillingService::new_with_lago(f.db.clone(), billing.config.clone(), probe);
+    let cap = Credits::from_pico(9_995_000).unwrap();
+    let add_gift = async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+            .await
+            .unwrap();
+        f.db.collection::<Document>(GRANTS)
+            .insert_one(gift(&f, cap))
+            .await
+            .unwrap();
+        release.notify_one();
+    };
+    let (settled, ()) = tokio::join!(worker.apply_sandbox_usage(), add_gift);
+    assert!(settled.unwrap());
+    let grants = f.db.collection::<CreditGrant>(GRANTS);
+    let after = grants.find_one(doc! {}).await.unwrap().unwrap();
+    assert_eq!(after.service_limits[0].consumed, cap);
+    assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 2_565_000);
+    let rows = f.db.collection::<UsageMeterRow>(USAGE);
+    let cpu = rows
+        .find_one(doc! {"quantity":1000})
+        .await
+        .unwrap()
+        .unwrap();
+    let funding = cpu.funding.as_ref().unwrap();
+    assert_eq!(funding.grant_funded, Some(cap));
+    assert_eq!(funding.wallet_funded.unwrap().pico(), 5000);
+    assert_eq!(
+        LagoEvent::from_usage_row(&cpu, None)
+            .unwrap()
+            .properties
+            .quantity,
+        json!("0.500000")
+    );
+    let saved = SettlementState::capture(&f).await;
+    assert!(
+        !sandbox_usage::custody::accept(&f.db, &producer, &bytes)
+            .await
+            .unwrap()
+            .0
+    );
+    assert!(!billing.apply_sandbox_usage().await.unwrap());
+    saved.assert_unchanged(&f).await;
+    revise_event(&mut event, &bytes, 2, 800, 256);
+    let correction = serde_json::to_vec(&event).unwrap();
+    accept_event(&f, &producer, &correction).await;
+    accept_statement(
+        &f,
+        &producer,
+        &corrected_statement(&event, &correction, &statement, 2),
+    )
+    .await;
+    assert!(billing.apply_sandbox_usage().await.unwrap());
+    let after = grants.find_one(doc! {}).await.unwrap().unwrap();
+    assert_eq!(after.service_limits[0].consumed.pico(), 8_000_000);
+    assert_eq!(
+        after.amount.checked_sub(after.remaining).unwrap().pico(),
+        8_000_000
+    );
+    let refund = rows
+        .find_one(doc! {"quantity":-200})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        LagoEvent::from_usage_row(&refund, None)
+            .unwrap()
+            .properties
+            .quantity,
+        json!("-0.500000")
+    );
+    assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 2_560_000);
+    assert_eq!(
+        f.db.collection::<Document>("billing_ledger")
+            .count_documents(doc! {"movement":"grant_consumed"})
+            .await
+            .unwrap(),
+        2
+    );
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn full_price_guard_precedes_gifts_and_grant_holds_are_quiet() {
+    use super::raw_finance::hold_trace::HoldTrace;
+    use tracing::instrument::WithSubscriber;
+    let f = fixture("sandbox_gift_cap").await;
+    let (_, billing, event, _, _) = ready_fact(&f).await;
+    let id = event["event_id"].as_str().unwrap();
+    let grants = f.db.collection::<Document>("credit_grants");
+    let original = gift(&f, Credits::from_whole(1));
+    grants.insert_one(original.clone()).await.unwrap();
+    let policies = f.db.collection::<Document>(PREPAID_POLICIES);
+    policies
+        .update_one(
+            doc! {},
+            doc! {"$set":{"buffer_credits":Credits::from_pico(12_559_999).unwrap()}},
+        )
+        .await
+        .unwrap();
+    let before = SettlementState::capture(&f).await;
+    assert!(billing.apply_sandbox_usage().await.is_err());
+    before.assert_unchanged(&f).await;
+    assert_eq!(
+        raw_event_status(&f.db.collection(EVENTS), id)
+            .await
+            .hold_reason
+            .as_deref(),
+        Some("fact_over_buffer")
+    );
+    assert_eq!(grants.find_one(doc! {}).await.unwrap().unwrap(), original);
+    policies
+        .update_one(
+            doc! {},
+            doc! {"$set":{"buffer_credits":Credits::from_pico(12_560_000).unwrap()}},
+        )
+        .await
+        .unwrap();
+    grants
+        .update_one(
+            doc! {},
+            doc! {"$set":{"service_limits.0.reserved":Credits::from_whole(1)}},
+        )
+        .await
+        .unwrap();
+    retry_raw_event(&f, id).await;
+    let trace = HoldTrace::default();
+    let at = bson::DateTime::now().timestamp_millis();
+    assert!(
+        billing
+            .apply_sandbox_usage()
+            .with_subscriber(trace.subscriber())
+            .await
+            .unwrap()
+    );
+    trace.assert_attempts(&[]);
+    let held = raw_event_status(&f.db.collection(EVENTS), id).await;
+    assert_eq!(held.hold_reason.as_deref(), Some("internal_retry"));
+    assert!(held.next_attempt_at.timestamp_millis() >= at + 5000);
+    before.assert_unchanged(&f).await;
+    grants
+        .update_one(
+            doc! {},
+            doc! {"$set":{"service_limits.0.reserved":Credits::ZERO}},
+        )
+        .await
+        .unwrap();
+    retry_raw_event(&f, id).await;
+    assert!(billing.apply_sandbox_usage().await.unwrap());
+    assert_eq!(wallet(&f).await.pending_lago_debits, Credits::ZERO);
+    assert_eq!(
+        f.db.collection::<Document>(USAGE)
+            .count_documents(doc! {"lago_acked":true})
+            .await
+            .unwrap(),
+        2
+    );
+    f.db.drop().await.unwrap();
+}

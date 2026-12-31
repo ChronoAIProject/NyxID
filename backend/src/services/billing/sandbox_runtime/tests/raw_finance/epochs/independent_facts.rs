@@ -113,7 +113,7 @@ async fn held_debit_allows_correction_refund() {
         assert!(stream.billing.apply_sandbox_usage().await.unwrap());
     }
     let pending = wallet(&f).await.pending_lago_debits;
-    set_balance(&f, pending).await;
+    set_balance(&f, pending.checked_sub(Credits::from_whole(4)).unwrap()).await;
     let mut corrected = correction(&original, 3, 2);
     set_cpu(&mut corrected, 0, 2_000 + UNITS);
     set_cpu(&mut corrected, 1, UNITS);
