@@ -970,9 +970,9 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
     // provider's shared credentials and never fall through "both"-mode
     // precedence to the user's own BYO row. Reconnect inherits this because it
     // threads the same connection_id.
-    let image_request = image_request.filter(|_| provider.slug == "twitter");
     if let Some((_, key)) = image_request
-        && (on_behalf_of.is_some()
+        && (provider.slug != "twitter"
+            || on_behalf_of.is_some()
             || app_return_uri.is_some()
             || key.user_id != user_id
             || key.provider_config_id.as_deref() != Some(provider_id))
@@ -1053,11 +1053,12 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
     let image_consent = if let Some((service_id, key)) = image_request {
         Some(
             image_consent::prepare(
+                db,
                 encryption_keys,
                 &provider,
                 service_id,
                 key,
-                &resolved.client_id,
+                &resolved,
                 &mut scope_param,
             )
             .await?,

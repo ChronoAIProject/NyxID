@@ -4,6 +4,7 @@ use crate::models::oauth_state::ImageConsent;
 use crate::models::user_api_key::default_credential_epoch;
 use crate::services::channel_adapters::x;
 use crate::services::credential_record_service::{CredentialRecord, exact_source_filter};
+use crate::services::scope_catalog::{canonical_scope, granted_scopes};
 use std::collections::BTreeSet;
 
 pub(super) const PREFIX: &str = "2cc_";
@@ -14,17 +15,21 @@ pub(super) fn changed() -> AppError {
     )
 }
 
-fn scopes(raw: &str) -> BTreeSet<&str> {
-    raw.split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|s| !s.is_empty())
-        .map(|s| if s == "media.write" { "media" } else { s })
-        .collect()
-}
-
-fn required(key: &UserApiKey) -> BTreeSet<&str> {
-    let mut required = scopes(key.token_scopes.as_deref().unwrap_or_default());
-    required.extend(["tweet.read", "users.read", "tweet.write", "media"]);
-    required
+fn required(key: &UserApiKey) -> AppResult<BTreeSet<&str>> {
+    let mut grants = granted_scopes("twitter", key.token_scopes.as_deref().unwrap_or_default());
+    if !["tweet.read", "users.read", "tweet.write"]
+        .iter()
+        .all(|s| grants.contains(s))
+    {
+        return Err(AppError::BadRequest(
+            "Text permissions are missing or unknown. Use the regular reconnect option first."
+                .into(),
+        ));
+    }
+    if !grants.insert(canonical_scope("twitter", "media")) {
+        return Err(changed());
+    }
+    Ok(grants)
 }
 
 async fn account(provider: &ProviderConfig, token: &str) -> AppResult<String> {
@@ -60,26 +65,128 @@ async fn account(provider: &ProviderConfig, token: &str) -> AppResult<String> {
         .ok_or_else(changed)
 }
 
+async fn refresh(
+    db: &mongodb::Database,
+    keys: &EncryptionKeys,
+    key: &UserApiKey,
+    app: &user_credentials_service::ResolvedOAuthCredentials,
+) -> AppResult<UserApiKey> {
+    let refresh = key.refresh_token_encrypted.as_deref().ok_or_else(changed)?;
+    // A legacy refresh token can be shared. Rotate under the provider lease
+    // in that case, but copy the result only to this connection.
+    if key.connection_id.is_none()
+        && let Some(token) = db
+            .collection::<UserProviderToken>(COLLECTION_NAME)
+            .find_one(
+                doc! {"user_id":&key.user_id, "provider_config_id":&key.provider_config_id,
+                "connection_id":null, "token_type":"oauth2", "status":{"$in":["active","expired"]}},
+            )
+            .await?
+        && let Some(shared) = token.refresh_token_encrypted.as_deref()
+        && CredentialRecord::token(&token)
+            .text(keys, "refresh_token_encrypted", shared)
+            .await?
+            == CredentialRecord::key(key)
+                .text(keys, "refresh_token_encrypted", refresh)
+                .await?
+    {
+        if token.credential_user_id != app.credential_user_id {
+            return Err(changed());
+        }
+        refresh_provider_token_with_runtime(
+            db,
+            keys,
+            &token,
+            coordination_service::cluster_lease_runtime(),
+            true,
+        )
+        .await?;
+        let current = load_provider_token(db, &token.id).await?;
+        if current.state_version != token.state_version
+            || current.status != "active"
+            || current.token_type != "oauth2"
+            || current.connection_id.is_some()
+            || current.user_id != key.user_id
+            || current.provider_config_id != token.provider_config_id
+            || current.credential_user_id != token.credential_user_id
+            || current
+                .expires_at
+                .is_some_and(|expiry| expiry <= Utc::now())
+        {
+            return Err(changed());
+        }
+        let mut set =
+            crate::services::user_api_key_service::rebound_provider_fields(keys, &current, key)
+                .await?;
+        set.insert(
+            "expires_at",
+            current.expires_at.map(bson::DateTime::from_chrono),
+        );
+        set.insert("updated_at", bson::DateTime::now());
+        return crate::services::service_history::collection::<UserApiKey>(db, USER_API_KEYS)
+            .find_one_and_update(
+                doc! {
+                    "_id": &key.id, "user_id": &key.user_id, "provider_config_id": &key.provider_config_id,
+                    "connection_id": null, "status": "active", "credential_type": "oauth2",
+                    "updated_at": bson::DateTime::from_chrono(key.updated_at),
+                    "$expr": { "$eq": [{"$ifNull": ["$credential_epoch", default_credential_epoch()]}, key.credential_epoch] },
+                },
+                doc! {"$set": set},
+            )
+            .routine_refresh()
+            .return_document(ReturnDocument::After)
+            .await?
+            .ok_or_else(changed);
+    }
+    if app.credential_user_id.is_some() && key.user_oauth_client_id_encrypted.is_none() {
+        return Err(changed());
+    }
+    refresh_user_api_key_in_place(db, keys, key, None).await
+}
+
 pub(super) async fn prepare(
+    db: &mongodb::Database,
     keys: &EncryptionKeys,
     provider: &ProviderConfig,
     service_id: &str,
     key: &UserApiKey,
-    client_id: &str,
+    app: &user_credentials_service::ResolvedOAuthCredentials,
     requested: &mut Option<String>,
 ) -> AppResult<ImageConsent> {
-    let required = required(key);
+    let mut expected = required(key)?;
     if !provider.supports_pkce
         || key.status != "active"
         || key.credential_type != "oauth2"
         || key.id == service_id
         || (key.credential_source.as_deref() == Some("platform")
             && key.user_oauth_client_id_encrypted.is_some())
-        || scopes(requested.as_deref().unwrap_or_default()) != required
+        || granted_scopes("twitter", requested.as_deref().unwrap_or_default()) != expected
     {
         return Err(changed());
     }
-    *requested = Some(required.into_iter().collect::<Vec<_>>().join(" "));
+    let renewed;
+    let key = if key.expires_at.is_some_and(|expiry| expiry <= Utc::now()) {
+        renewed = refresh(db, keys, key, app).await?;
+        if renewed.user_id != key.user_id
+            || renewed.provider_config_id != key.provider_config_id
+            || renewed.credential_epoch != key.credential_epoch
+            || renewed.connection_id != key.connection_id
+            || renewed.status != "active"
+            || renewed.credential_type != "oauth2"
+            || renewed
+                .expires_at
+                .is_some_and(|expiry| expiry <= Utc::now())
+            || required(&renewed)? != expected
+        {
+            return Err(changed());
+        }
+        &renewed
+    } else {
+        key
+    };
+    expected.remove(canonical_scope("twitter", "media"));
+    expected.insert("media");
+    *requested = Some(expected.into_iter().collect::<Vec<_>>().join(" "));
     let token = CredentialRecord::key(key)
         .text(
             keys,
@@ -92,7 +199,7 @@ pub(super) async fn prepare(
         key_id: key.id.clone(),
         credential_epoch: key.credential_epoch,
         key_updated_ms: key.updated_at.timestamp_millis(),
-        client_fingerprint: hash_token(client_id),
+        client_fingerprint: hash_token(&app.client_id),
         account_fingerprint: account(provider, &token).await?,
     })
 }
@@ -150,7 +257,7 @@ pub(super) async fn verify(
     scope: Option<&str>,
     token: &str,
 ) -> AppResult<()> {
-    if scopes(scope.ok_or_else(changed)?) != required(key)
+    if granted_scopes("twitter", scope.ok_or_else(changed)?) != required(key)?
         || account(provider, token).await? != consent.account_fingerprint
     {
         return Err(changed());

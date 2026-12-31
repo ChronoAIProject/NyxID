@@ -83,6 +83,8 @@ pub struct OAuthInitiateResponse {
 #[into_params(parameter_in = Query)]
 pub struct OAuthInitiateQuery {
     pub flow: Option<String>,
+    /// Only the personal connection's Allow images button sets this flag.
+    pub allow_images: Option<bool>,
     pub app_return_uri: Option<String>,
     pub redirect_path: Option<String>,
     /// Optional comma- or space-separated list of additional OAuth scopes
@@ -451,16 +453,33 @@ pub async fn initiate_oauth_connect(
     .await?;
     let connection_id = flow_key.as_ref().and_then(|key| key.connection_id.clone());
 
-    let image_request = if flow_kind == Some(OAuthFlowKind::ChatConnect)
-        && scope_override.as_ref().is_some_and(|scopes| {
-            scopes
-                .iter()
-                .any(|s| matches!(s.as_str(), "media" | "media.write"))
-        })
-        && let (Some(service_id), Some(key)) = (query.key_id.as_deref(), flow_key.as_ref())
-        && key.status == "active"
-    {
+    let image_request = if query.allow_images == Some(true) {
         super::login_client_context::require_first_party_human(&auth_user)?;
+        let (Some(service_id), Some(key)) = (query.key_id.as_deref(), flow_key.as_ref()) else {
+            return Err(AppError::BadRequest(
+                "Select an existing connection to allow images.".into(),
+            ));
+        };
+        if flow_kind != Some(OAuthFlowKind::ChatConnect)
+            || target_org_user_id.is_some()
+            || scope_override.is_none()
+            || query.scope.is_some()
+        {
+            return Err(AppError::BadRequest(
+                "Invalid image consent request.".into(),
+            ));
+        }
+        let (allowed, retry_after) = crate::mw::rate_limit::PerKeyRateLimiter::with_db(
+            state.db.clone(),
+            "image_consent",
+            10,
+            3600,
+        )
+        .check_shared_with_retry(&user_id_str)
+        .await?;
+        if !allowed {
+            return Err(AppError::RateLimitedWithRetry { retry_after });
+        }
         Some((service_id, key))
     } else {
         None

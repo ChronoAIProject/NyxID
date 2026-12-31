@@ -115,6 +115,10 @@ impl EntryCredentialSnapshot {
         {
             return Err(changed());
         }
+        let grants = super::scope_catalog::granted_scopes(
+            provider_slug,
+            connection.token_scopes.as_deref().unwrap_or_default(),
+        );
         if connection.credential_type != "oauth2"
             || connection.status != "active"
             || connection.provider_config_id.as_deref() != Some(provider_id)
@@ -122,12 +126,7 @@ impl EntryCredentialSnapshot {
             || connection.user_oauth_client_id_encrypted.is_some()
             || connection.credential_epoch <= 0
             || required_scopes.iter().any(|scope| {
-                !connection
-                    .token_scopes
-                    .as_deref()
-                    .unwrap_or_default()
-                    .split_whitespace()
-                    .any(|granted| granted == *scope)
+                !grants.contains(super::scope_catalog::canonical_scope(provider_slug, scope))
             })
         {
             return Err(changed());
@@ -139,12 +138,7 @@ impl EntryCredentialSnapshot {
         let mut connection_guard = identity.clone();
         // Refresh providers may reorder, repeat or space the same granted set.
         // Identity is semantic; the transaction still guards the exact snapshot.
-        let scopes = connection
-            .token_scopes
-            .as_deref()
-            .unwrap_or_default()
-            .split_whitespace()
-            .collect::<std::collections::BTreeSet<_>>()
+        let scopes = grants
             .into_iter()
             .map(|scope| Bson::String(scope.to_owned()))
             .collect::<Vec<_>>();

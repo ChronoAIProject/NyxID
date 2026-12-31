@@ -152,6 +152,7 @@ export function useInitiateOAuth() {
             readonly keyId?: string;
             /** Popup completion routing discriminator. Omit for legacy callers. */
             readonly flow?: OAuthFlowKind;
+            readonly allowImages?: boolean;
           },
     ): Promise<OAuthInitiateResponse> => {
       const params = typeof input === "string" ? { providerId: input } : input;
@@ -179,6 +180,9 @@ export function useInitiateOAuth() {
       }
       if (params.flow) {
         query.set("flow", params.flow);
+      }
+      if (params.allowImages) {
+        query.set("allow_images", "true");
       }
       const queryString = query.toString();
       const suffix = queryString ? `?${queryString}` : "";

@@ -109,15 +109,14 @@ fn validate_connection(
             "Connection must use the platform OAuth application",
         ));
     }
-    let grants = key.token_scopes.as_deref().unwrap_or_default();
-    if scopes.iter().any(|scope| {
-        !grants
-            .split(|c: char| c.is_whitespace() || c == ',')
-            .any(|granted| {
-                granted == *scope
-                    || (provider.slug == "twitter" && *scope == "media.write" && granted == "media")
-            })
-    }) {
+    let grants = super::scope_catalog::granted_scopes(
+        &provider.slug,
+        key.token_scopes.as_deref().unwrap_or_default(),
+    );
+    if scopes
+        .iter()
+        .any(|scope| !grants.contains(super::scope_catalog::canonical_scope(&provider.slug, scope)))
+    {
         return Err(reconnect(
             "Connection is missing required permissions; renewed consent is required",
         ));

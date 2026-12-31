@@ -622,24 +622,30 @@ custom, gateway-URL and node-routed destinations retain their existing rules.
 
 ### Image consent on an existing X connection
 
-A personal OAuth connection needs `tweet.read`, `users.read`, `tweet.write` and
-either `media` or the earlier `media.write` grant. The connection card shows
-**This connection cannot send images yet** and **Allow images** when any grant
-is missing or unknown. Provider defaults do not establish access.
+An active personal X OAuth connection must already have all three text
+permissions (`tweet.read`, `users.read`, `tweet.write`). Only when these are
+recorded and neither `media` nor `media.write` is granted does the card show
+**This connection cannot send images yet** and **Allow images**. Use ordinary
+reconnect for missing or unknown text grants. Provider defaults stay unchanged.
 
-The [OAuth launch](API.md#get-apiv1providersprovider_idconnectoauth) uses PKCE.
-The server checks the requested union against the selected key, preserves
-existing scopes including `offline.access` and requests `media` once. It binds
-the attempt to the owner, service, key, credential revision, provider and OAuth
-app. Only the latest attempt can replace the credential. Its versioned nonce
-cannot match an older callback writer's bare nonce.
+The [OAuth launch](API.md#get-apiv1providersprovider_idconnectoauth) uses PKCE
+and an explicit `allow_images=true` flag. Ordinary reconnects keep their existing
+behavior. The server limits image consent to ten starts per person per hour
+across servers. It preserves every existing grant, including `offline.access`,
+and adds only `media` once. It binds the attempt to the owner, service, key,
+credential revision, provider and OAuth app. Only the latest attempt can
+replace the credential. Its versioned nonce cannot match an older callback
+writer's bare nonce.
 
-Before redirect and after token exchange, the server reads `GET /2/users/me`.
-Both responses must identify the same account by `data.id`. Missing or partial
-grants, account mismatch, denial and stale callbacks leave the working tokens
-and grants intact. Success updates only the selected key, keeping its refresh
-token if the response omits one. A legacy key gains its staged connection ID
-at that write. Its siblings and the shared provider token stay unchanged.
+The server refreshes expired access before checking the account, including for
+legacy connections. It calls `GET /2/users/me` at most once before redirect and
+once after token exchange. Both responses must identify the same account by
+`data.id`. Missing or partial grants, account mismatch, denial and stale
+callbacks leave the working tokens and grants intact. Success updates only the
+selected key, keeping its refresh token if the response omits one. A legacy
+key gains its staged connection ID at that write. Consent leaves sibling keys unchanged. The credential version
+increases on success, so the owner must grant any permanent agent permissions
+for this connection again.
 
 ### Legacy provider credentials
 

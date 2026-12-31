@@ -1620,6 +1620,7 @@ function OAuthStep({
       const response = await initiateOAuthAsync({
         providerId: catalogEntry.provider_config_id,
         scopeOverride: submittedScopes,
+        ...(imageConsentKey ? { allowImages: true } : {}),
         keyId: pendingKeyId,
         flow,
         ...(targetOrgId ? { targetOrgId } : {}),
@@ -1774,6 +1775,7 @@ function OAuthStep({
         providerId: catalogEntry.provider_config_id,
         ...(launch === "popup" ? {} : { redirectPath: `/keys/${key.id}` }),
         scopeOverride: submittedScopes,
+        ...(imageConsentKey ? { allowImages: true } : {}),
         // Multi-connection: thread the placeholder's id so the OAuth
         // callback writes the resulting tokens straight onto THIS
         // `UserApiKey` (via its `connection_id`) instead of taking
@@ -1975,7 +1977,7 @@ function OAuthStep({
         iconUrl={catalogEntry?.icon_url}
         title={reconnectMode ? translateUi("Reconnect to {{service}}", { service: catalogEntry.name }) : translateUi("Connect to {{service}}", { service: catalogEntry.name })}
         description={imageConsentKey
-          ? translateUi("Sign in to the same account to allow images. No post will be sent.")
+          ? translateUi("Sign in to the same account to allow images. No post will be sent. This updates the connection version, so you’ll need to grant agents permanent permissions again for this connection.")
           : translateUi("This service uses OAuth to authenticate. Click the button below to connect your account.")}
       />
 

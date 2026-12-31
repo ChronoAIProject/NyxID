@@ -1,15 +1,21 @@
 import type { KeyInfo } from "@/types/keys";
 
-const required = ["tweet.read", "users.read", "tweet.write", "media"];
+const textScopes = ["tweet.read", "users.read", "tweet.write"];
+
+function canPostText(scopes?: readonly string[] | null) {
+  return textScopes.every((scope) => scopes?.includes(scope));
+}
 
 export function imageScopes(scopes: readonly string[]) {
-  return [...new Set([...scopes.filter((s) => s !== "media.write"), ...required])];
+  return [...new Set([...scopes, "media"])];
+}
+
+function hasMedia(scopes?: readonly string[] | null) {
+  return scopes?.includes("media") || scopes?.includes("media.write");
 }
 
 export function hasImageGrant(scopes?: readonly string[] | null) {
-  return required.every((s) =>
-    scopes?.includes(s) || (s === "media" && scopes?.includes("media.write")),
-  );
+  return canPostText(scopes) && hasMedia(scopes);
 }
 
 export function needsImageConsent(key: KeyInfo) {
@@ -25,6 +31,7 @@ export function needsImageConsent(key: KeyInfo) {
     key.credential_binding !== "platform" &&
     key.credential_source?.type !== "org" &&
     key.can_edit_configuration !== false &&
-    !hasImageGrant(key.granted_scopes)
+    canPostText(key.granted_scopes) &&
+    !hasMedia(key.granted_scopes)
   );
 }

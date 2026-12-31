@@ -44,11 +44,12 @@ const SEEDED_USER_CREDENTIAL_OAUTH_PROVIDER_SLUGS: &[&str] = &[
 const TWITTER_DEFAULT_SCOPES: &[&str] = &[
     "tweet.read",
     "tweet.write",
-    "media",
+    "media.write",
     "users.read",
     "offline.access",
     "dm.read",
     "dm.write",
+    "media.write",
 ];
 
 /// OAuth providers with fixed authorization and token endpoints. These
@@ -1602,6 +1603,12 @@ pub async fn seed_default_providers(
                 auth: "inherit".to_string(),
                 revokes_grant: false,
             }),
+            // Write access is intentional: NyxID is a credential broker, so delegated
+            // clients commonly need to post on behalf of users. Admins can customise
+            // scopes per deployment. `media.write` is included so delegated clients can
+            // attach images/video to posts via `POST /2/media/upload`; without it that
+            // endpoint returns 403 and there is currently no scope input in the CLI pair
+            // wizard to add it after the fact.
             default_scopes: Some(
                 TWITTER_DEFAULT_SCOPES
                     .iter()
@@ -1662,6 +1669,50 @@ pub async fn seed_default_providers(
         tracing::info!(
             slug = "twitter",
             "Migrated existing Twitter provider token_endpoint_auth_method to client_secret_basic"
+        );
+    }
+
+    // Migration: ensure the existing Twitter provider's default_scopes include `media.write`.
+    // The seed already lists it, but the seed only runs for a not-yet-existing provider, so an
+    // already-seeded provider (from before media.write was added) never gets it — and the CLI
+    // pair wizard exposes no scope input to add it after connecting. Without media.write,
+    // `POST /2/media/upload` returns 403. `$ne` makes this a no-op once present; `$addToSet`
+    // appends without disturbing existing scopes.
+    let twitter_media_write_migration = collection
+        .update_one(
+            doc! { "slug": "twitter", "default_scopes": { "$ne": "media.write" } },
+            doc! {
+                "$addToSet": { "default_scopes": "media.write" },
+                "$set": { "updated_at": bson::DateTime::from_chrono(Utc::now()) },
+            },
+        )
+        .await?;
+    if twitter_media_write_migration.modified_count > 0 {
+        tracing::info!(
+            slug = "twitter",
+            "Migrated existing Twitter provider default_scopes to include media.write"
+        );
+    }
+
+    // DM operations require dm.read/dm.write (X returns 403 without them).
+    // Add missing defaults without overwriting admin scopes or duplicating entries.
+    let twitter_dm_migration = collection
+        .update_one(
+            doc! { "slug": "twitter", "$or": [
+                { "default_scopes": { "$ne": "dm.read" } },
+                { "default_scopes": { "$ne": "dm.write" } },
+                { "default_scopes": { "$ne": "media.write" } },
+            ] },
+            doc! {
+                "$addToSet": { "default_scopes": { "$each": ["dm.read", "dm.write", "media.write"] } },
+                "$set": { "updated_at": bson::DateTime::from_chrono(Utc::now()) },
+            },
+        )
+        .await?;
+    if twitter_dm_migration.modified_count > 0 {
+        tracing::info!(
+            slug = "twitter",
+            "Migrated Twitter default_scopes to include DM scopes"
         );
     }
 
@@ -3625,19 +3676,9 @@ pub async fn seed_default_providers(
             required_scopes,
         } = adapter.credential_resolution()
         {
-            let mut scopes =
-                doc! { "$setUnion": [{ "$ifNull": ["$default_scopes", []] }, required_scopes] };
-            if provider_slug == "twitter" {
-                scopes = doc! { "$setUnion": [{ "$setDifference": [scopes, ["media.write"]] }, ["media"]] };
-            }
-            collection
-                .update_one(
-                    doc! { "slug": provider_slug },
-                    vec![doc! { "$set": {
-                        "default_scopes": scopes,
-                    } }],
-                )
-                .await?;
+            collection.update_one(doc! { "slug": provider_slug }, vec![doc! { "$set": {
+                "default_scopes": { "$setUnion": [{ "$ifNull": ["$default_scopes", []] }, required_scopes] },
+            } }]).await?;
         }
     }
 

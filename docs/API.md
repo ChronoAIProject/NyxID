@@ -3715,10 +3715,17 @@ its backing credential under the effective owner. `scope` adds to the defaults.
 `scope_override` replaces them with a complete comma- or space-separated list.
 An empty override omits the upstream scope parameter.
 
-For **Allow images** on a personal X connection, the first-party browser sends
-`flow=cc`, `key_id` and `scope_override`. Include every existing grant plus
-`tweet.read users.read tweet.write media`. Use `media` once, including when the
-stored grant says `media.write`. Do not add direct-message scopes.
+For **Allow images**, send `allow_images=true`, `flow=cc`, `key_id` and
+`scope_override` from the first-party browser. Only the owner of an active
+personal X OAuth connection with recorded `tweet.read`, `users.read` and
+`tweet.write` grants can add image access. If either `media` or `media.write`
+is already granted, image access is already present. For unknown or incomplete
+text grants, use ordinary reconnect first (400). Keep every existing scope,
+including `offline.access` when present, and add only `media`, once.
+The limit is ten image consent starts per person per hour across servers.
+Further starts return 429 with `Retry-After` in seconds. Omitting the flag keeps
+the ordinary OAuth flow even if a media permission appears in the scope list.
+
 The browser receives only `authorization_url` and `attempt_nonce` in the response
 body. Open the URL only when its state is `2cc_` followed by that nonce.
 An older server's ordinary popup response requires a fresh start.

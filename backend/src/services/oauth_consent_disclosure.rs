@@ -251,7 +251,9 @@ pub async fn list(
     )?;
     let scope_catalogs: HashMap<_, _> = providers
         .into_iter()
-        .filter_map(|row| scope_catalog::for_provider(&row.slug).map(|scopes| (row.id, scopes)))
+        .filter_map(|row| {
+            scope_catalog::for_recorded_grants(&row.slug).map(|scopes| (row.id, scopes))
+        })
         .collect();
     let operations: HashMap<_, _> = operations
         .into_iter()
@@ -575,6 +577,7 @@ mod tests {
         let grants = oauth.upstream_scopes.as_ref().unwrap();
         assert_eq!(grants.len(), 2);
         for grant in grants {
+            assert!(grant.scope == "media" || grant.scope == "media.write");
             assert_eq!(grant.label.as_deref(), Some("Upload media"));
             assert_eq!(grant.sensitive, Some(true));
         }
