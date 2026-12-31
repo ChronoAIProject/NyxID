@@ -71,8 +71,8 @@ impl BillingService {
         let service = sandbox_settings::resolve_service(&self.db).await?;
         let namespace = self.config.sandbox_usage.namespace()?;
         let payer = debit_payer(&self.db, &service.id, None).await?;
-        let epoch =
-            epoch::latest_readiness_sample(&self.db, &service.id, namespace, &payer).await?;
+        let db = durable_database(&self.db);
+        let epoch = epoch::readiness_sample(&db, &service.id, namespace, &payer).await?;
         let card = sandbox_rates::effective(&self.db, Utc::now()).await?;
         if self.config.billing_fail_closed
             || self.lago.is_none()

@@ -356,8 +356,8 @@ Check the historical policy and lineage again in the transaction.
 ### Confirming a crossing
 
 Settlement uses local gifts and wallet entries regardless of sync age.
-Without a receiver settlement saves no crossing. After activation the
-first read or worker pass that observes exhaustion records its own time.
+Without a receiver settlement saves no crossing. Once the receiver is set,
+the first read or worker pass that observes exhaustion records its own time.
 Clearing the receiver atomically removes pending crossings and retains
 published periods. With a receiver, when a debit exhausts the selected
 person's credit with no open restriction,
@@ -438,9 +438,10 @@ Include in-flight work. Recalculate on changes to prices, tax, allocations,
 quota or timing. Preview must show the minimum and publication must refuse
 a smaller buffer or a low limit below the proposed buffer.
 
-Debit-enabled startup checks provider readiness using the selected payer's
-latest effective epoch for the service and producer namespace. Each fact still
-establishes its own account, epoch and stream authority at settlement.
+Debit-enabled startup checks the [first epoch cutoff](#rollout-and-remaining-launch-work)
+on the selected payer's service timeline. It checks provider readiness using
+the latest effective epoch for that service and producer namespace. Each fact
+still establishes its own account, epoch and stream authority at settlement.
 
 Both raw usage switches default off. Before opting in, run the one-shot
 `nyxid-server migrate-sandbox-usage` command. It installs the versioned indexes
@@ -977,10 +978,19 @@ next GET or worker observation adopts a restriction inherited from v3
 with a start time of zero, even when the answer is unchanged. Adoption
 alone leaves the revision and hint count unchanged.
 
-A stop that ended before activation leaves no period. Start an account's
-first pricing epoch at least ten minutes after both v4 activation and that
-account's first `ok` standing under the debit selection. One fact covers at
-most a minute, so no priced fact can then overlap an unrecorded stop.
+A stop that ended before activation leaves no period. The first pricing
+epoch for each account and service must take effect at least ten minutes
+after durable v4 activation. Debit-enabled startup refuses a missing activation
+or an earlier first epoch, even if a later epoch uses a new producer namespace.
+
+1. Deploy v4 everywhere with debit off. Wait for the complete fleet to be
+   ready and for `billing:sandbox-raw-finance-v4` to show `activated=true`
+   in [security readiness](SECURITY_ROLLOUT_READINESS.md#reading-the-report).
+2. Publish the selected payer's first epoch with an effective time at or
+   after `active_since` plus ten minutes. Round up to a whole second if needed.
+3. Wait until the epoch is effective. With the payer selected and the low
+   limit covering the prepaid buffer, enable debit on every server.
+4. Set the standing receiver only once debit is active everywhere.
 
 The first raw financial transaction writes the permanent
 `sandbox_raw_financial_protocol_v3` floor. Waivers, refunds and net-zero facts with

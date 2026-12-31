@@ -810,9 +810,18 @@ pub(crate) async fn sandbox_finance_activated_in_session(
     db: &Database,
     session: &mut ClientSession,
 ) -> AppResult<bool> {
+    Ok(sandbox_finance_active_since(db, Some(session))
+        .await?
+        .is_some())
+}
+
+pub(crate) async fn sandbox_finance_active_since(
+    db: &Database,
+    session: Option<&mut ClientSession>,
+) -> AppResult<Option<DateTime<Utc>>> {
     let capability = super::billing::sandbox_usage::fleet::CAPABILITY;
-    let (_, activations) = read_rollout_state(db, &[capability], Some(session)).await?;
-    Ok(activations.contains_key(capability))
+    let (_, activations) = read_rollout_state(db, &[capability], session).await?;
+    Ok(activations.get(capability).copied())
 }
 
 /// Use the wallet writer's snapshot for both live membership and activation.
