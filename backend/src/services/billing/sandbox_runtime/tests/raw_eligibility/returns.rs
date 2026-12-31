@@ -10,6 +10,81 @@ use futures::TryStreamExt;
 use std::collections::BTreeMap;
 
 #[tokio::test]
+async fn correction_authority_follows_wallet_tax_on_retained_shares() {
+    use crate::services::billing::taxes;
+
+    let rates = super::super::rates::approved();
+    for (cpu, initial, revised) in [(1001, 277_631_i128, 277_632_i128), (1000, 266_744, 266_744)] {
+        let db = crate::test_utils::connect_transaction_test_database("sandbox_wallet_tax").await;
+        let f = fixture_with_rates(db, |metric| rates[metric.as_str()].parse().unwrap()).await;
+        let (producer, billing, mut event, mut bytes, mut statement) =
+            ready_fact_with_allocation(&f, cpu, 240).await;
+        *f.provider.tax_percent.lock().unwrap() = "8.875".parse().unwrap();
+        taxes::invalidate_owner(&f.db, &f.owner)
+            .await
+            .unwrap()
+            .unwrap();
+        issue(
+            &f,
+            Credits::from_whole(1),
+            Credits::from_pico(9_995_000).unwrap(),
+        )
+        .await;
+        assert!(billing.apply_sandbox_usage().await.unwrap());
+        assert_eq!(wallet(&f).await.pending_lago_debits.pico(), initial);
+        let grants = f.db.collection::<Document>(GRANTS);
+        let retained = grants.find_one(doc! {"_id":"gift"}).await.unwrap().unwrap();
+        let checks = f.provider.wallet_checks.load(Ordering::SeqCst);
+        let needs_proof = revised > initial;
+        let disable_at = if needs_proof { 3 } else { 2 };
+        for (revision, cpu, memory, expected) in
+            [(2, cpu + 1, 230, revised), (3, 1000, 200, 223_194)]
+        {
+            if revision == disable_at {
+                set_rollout(&f, CMA_SANDBOX_BILLING_FLAG_KEY, false).await;
+            }
+            revise_event(&mut event, &bytes, revision, cpu, memory);
+            bytes = serde_json::to_vec(&event).unwrap();
+            accept_event(&f, &producer, &bytes).await;
+            statement = accept_statement(
+                &f,
+                &producer,
+                &corrected_statement(&event, &bytes, &statement, revision),
+            )
+            .await;
+            assert!(billing.apply_sandbox_usage().await.unwrap());
+            assert_eq!(
+                raw_status(&f, event["event_id"].as_str().unwrap()).await,
+                FinancialStatus::Applied
+            );
+            assert_eq!(wallet(&f).await.pending_lago_debits.pico(), expected);
+            assert_eq!(
+                f.provider.wallet_checks.load(Ordering::SeqCst),
+                checks + usize::from(needs_proof)
+            );
+            assert_eq!(
+                grants.find_one(doc! {"_id":"gift"}).await.unwrap().unwrap(),
+                retained
+            );
+            assert_eq!(
+                balances(&f).await[&format!("wallet:{}", f.owner)],
+                -expected
+            );
+            let booked = SettlementState::capture(&f).await;
+            assert!(
+                !sandbox_usage::custody::accept(&f.db, &producer, &bytes)
+                    .await
+                    .unwrap()
+                    .0
+            );
+            assert!(!billing.apply_sandbox_usage().await.unwrap());
+            booked.assert_unchanged(&f).await;
+        }
+        f.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn taxed_fractional_delivery_agrees_with_the_ledger_after_a_repeated_return() {
     use crate::models::billing_usage_delivery::COLLECTION_NAME as DELIVERIES;
     use crate::services::billing::{

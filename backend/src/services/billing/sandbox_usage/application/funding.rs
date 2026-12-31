@@ -85,17 +85,23 @@ impl FactPlan {
         if !self.increases() {
             return Ok(false);
         }
-        // Mixed corrections can move cost between sources even at zero net.
-        // This read only requests proof. It never commits a funding choice.
-        if self.adjustment > Credits::ZERO {
-            return Ok(true);
-        }
+        // Keep previous shares until a release or new allocation needs proof.
+        let mut adjustment = Credits::ZERO;
         for metric in self.metrics.iter().filter(|m| !m.replayed) {
-            for (price, prior) in metric.application.cumulative.iter().zip(&metric.previous) {
-                if grant_excess(&prior.grants, price.base)? > Credits::ZERO {
+            for delta in &metric.application.deliveries {
+                let price = &metric.application.cumulative[delta.segment];
+                let prior = metric.previous.get(delta.segment);
+                let retained = prior.map(|p| p.grants.as_slice()).unwrap_or_default();
+                let Some(split) = wallet_split(price, prior, retained)? else {
                     return Ok(true);
-                }
+                };
+                adjustment = adjustment
+                    .checked_add(split.base_change)?
+                    .checked_add(split.tax_change)?;
             }
+        }
+        if adjustment > Credits::ZERO {
+            return Ok(true);
         }
         let FundingSnapshot { wallet, now } = snapshot(db, ctx.owner_id, None).await?;
         let active = grants::list_active_for_user(db, ctx.owner_id, now.to_chrono()).await?;
@@ -151,7 +157,7 @@ impl FactPlan {
             }
             for delta in &mut metric.application.deliveries {
                 let price = &mut metric.application.cumulative[delta.segment];
-                let mut excess = grant_excess(&price.grants, price.base)?;
+                let mut excess = -wallet_base(price.base, &price.grants)?;
                 while excess > Credits::ZERO {
                     let last = price.grants.last_mut().ok_or(Error::Unavailable)?;
                     let amount = excess.min(last.amount);
@@ -237,29 +243,32 @@ impl FactPlan {
     }
 }
 
-fn grant_excess(shares: &[Share], base: Credits) -> Result<Credits, Error> {
-    Ok(Credits::checked_sum(shares.iter().map(|g| g.amount))?.checked_sub(base)?)
+fn wallet_base(base: Credits, shares: &[Share]) -> Result<Credits, Error> {
+    Ok(base.checked_sub(Credits::checked_sum(shares.iter().map(|g| g.amount))?)?)
 }
 
-fn finish_split(
-    price: &mut PricedQuantity,
+struct WalletSplit {
+    base: Credits,
+    tax: Credits,
+    base_change: Credits,
+    tax_change: Credits,
+}
+
+// None means that some of the prior grant allocation must be returned.
+fn wallet_split(
+    price: &PricedQuantity,
     prior: Option<&PricedQuantity>,
-    delta: &mut ApplicationDelivery,
-) -> Result<(), Error> {
-    let wallet = price
-        .base
-        .checked_sub(Credits::checked_sum(price.grants.iter().map(|g| g.amount))?)?;
-    if wallet < Credits::ZERO {
-        return Err(Error::Unavailable);
+    shares: &[Share],
+) -> Result<Option<WalletSplit>, Error> {
+    let base = wallet_base(price.base, shares)?;
+    if base < Credits::ZERO {
+        return Ok(None);
     }
-    if !price.grants.is_empty() || price.wallet_base.is_some() {
-        price.wallet_base = Some(wallet);
-    }
-    price.tax = if wallet == Credits::ZERO {
+    let tax = if base == Credits::ZERO {
         Credits::ZERO
     } else {
         tax_half_up(
-            wallet,
+            base,
             price
                 .price
                 .tax
@@ -268,11 +277,27 @@ fn finish_split(
                 .rate_percent,
         )?
     };
-    delta.base =
-        wallet.checked_sub(prior.map_or(Credits::ZERO, |p| p.wallet_base.unwrap_or(p.base)))?;
-    delta.tax = price
-        .tax
-        .checked_sub(prior.map_or(Credits::ZERO, |p| p.tax))?;
+    Ok(Some(WalletSplit {
+        base,
+        tax,
+        base_change: base
+            .checked_sub(prior.map_or(Credits::ZERO, |p| p.wallet_base.unwrap_or(p.base)))?,
+        tax_change: tax.checked_sub(prior.map_or(Credits::ZERO, |p| p.tax))?,
+    }))
+}
+
+fn finish_split(
+    price: &mut PricedQuantity,
+    prior: Option<&PricedQuantity>,
+    delta: &mut ApplicationDelivery,
+) -> Result<(), Error> {
+    let split = wallet_split(price, prior, &price.grants)?.ok_or(Error::Unavailable)?;
+    if !price.grants.is_empty() || price.wallet_base.is_some() {
+        price.wallet_base = Some(split.base);
+    }
+    price.tax = split.tax;
+    delta.base = split.base_change;
+    delta.tax = split.tax_change;
     Ok(())
 }
 

@@ -269,8 +269,9 @@ difference. Missing or inconsistent lineage holds the correction. The existing
 wallet, meter, delivery and audit ledger record the same transaction. The balance
 calculation subtracts pending Lago exposure until provider reconciliation. Financial
 application requires fresh fleet readiness before provider proof and again
-before starting the MongoDB transaction. Turning either raw switch off pauses
-raw application and delivery and preserves pending wallet exposure and receipts.
+at the start of the MongoDB transaction, in the writer's snapshot. Turning
+either raw switch off pauses raw application and delivery and preserves
+pending wallet exposure and receipts.
 The pause applies to the raw meter rows defined in
 [Ledger and provider recovery](#ledger-and-provider-recovery).
 
@@ -312,6 +313,10 @@ taxes only each remaining wallet share. A matching Sandbox unit allowance
 holds a new charge. Model allowances have no effect.
 
 Admission and payment use the same grant eligibility and service ceilings.
+For a correction that increases any segment, retain the previous grant
+shares and round tax on the remaining wallet base per segment. Require
+debit authorization if the resulting wallet adjustment is positive, a
+share must be released, or an eligible gift is available.
 A grant for another service or an exhausted CMA ceiling does not require
 debit authorization for a wallet-only correction that returns funds or
 leaves net exposure unchanged. Gift selection and the crossing timestamp

@@ -257,8 +257,8 @@ pub(super) fn delta(
     let base = priced
         .base
         .checked_sub(before.map_or(Credits::ZERO, |row| row.base))?;
-    // Admission compares like-for-like all-wallet prices. The committed
-    // wallet tax is computed again on the live split after admission.
+    // The price plan compares both revisions at all-wallet prices.
+    // Funding computes wallet tax on the retained and final shares.
     let prior_tax = match before {
         Some(p) if p.wallet_base.is_some() => crate::services::billing::taxes::tax_half_up(
             p.base,

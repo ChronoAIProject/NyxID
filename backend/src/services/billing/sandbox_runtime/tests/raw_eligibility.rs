@@ -188,8 +188,12 @@ fn revise_event(event: &mut Value, previous: &[u8], revision: u64, cpu: u64, mem
     event["event_id"] = json!(Uuid::new_v4().to_string());
     event["sequence"] = json!((revision + 1).to_string());
     event["previous_event_digest"] = json!(digest(previous));
+    event["facts"][0]["evidence_revision"] = json!(revision.to_string());
+    set_allocation(event, cpu, memory);
+}
+
+fn set_allocation(event: &mut Value, cpu: u64, memory: u64) {
     let fact = &mut event["facts"][0];
-    fact["evidence_revision"] = json!(revision.to_string());
     fact["allocation"]["cpu_millis"] = json!(cpu.to_string());
     fact["allocation"]["memory_mib"] = json!(memory.to_string());
     fact["quantities"]["sandbox_cpu_millis_seconds"] = json!((cpu * 2).to_string());
@@ -546,12 +550,27 @@ pub(super) async fn ready_fact(
     Vec<u8>,
     Vec<u8>,
 ) {
+    ready_fact_with_allocation(f, 1000, 256).await
+}
+
+async fn ready_fact_with_allocation(
+    f: &Fixture,
+    cpu: u64,
+    memory: u64,
+) -> (
+    sandbox_usage::Producer,
+    BillingService,
+    Value,
+    Vec<u8>,
+    Vec<u8>,
+) {
     let (producer, billing) = setup_authority(f).await;
     let stream = Uuid::new_v4().to_string();
     let opening = serde_json::to_vec(&opening_event(&f.owner, &stream)).unwrap();
     setup_epoch(f, &stream, &digest(&opening)).await;
     accept_event(f, &producer, &opening).await;
-    let event = allocated_v2(&f.owner, &stream, digest(&opening));
+    let mut event = allocated_v2(&f.owner, &stream, digest(&opening));
+    set_allocation(&mut event, cpu, memory);
     let bytes = serde_json::to_vec(&event).unwrap();
     accept_event(f, &producer, &bytes).await;
     let statement = accept_statement(f, &producer, &completeness_statement(&event, &bytes)).await;

@@ -230,6 +230,10 @@ async fn fixture(name: &str) -> Fixture {
 }
 
 async fn fixture_with_database(db: Database) -> Fixture {
+    fixture_with_rates(db, |_| "0.00000001".parse().unwrap()).await
+}
+
+async fn fixture_with_rates(db: Database, rate: impl Fn(BillingMetric) -> Credits) -> Fixture {
     super::super::ledger::init_billing_ledger_hmac_key(zeroize::Zeroizing::new(
         super::super::ledger::TEST_BILLING_LEDGER_HMAC_KEY,
     ));
@@ -287,7 +291,7 @@ async fn fixture_with_database(db: Database) -> Fixture {
         .map(|metric| SandboxPriceSnapshot {
             metric,
             lago_metric_code: format!("cma_{}_v1", metric.as_str()),
-            credits_per_unit: "0.00000001".parse().unwrap(),
+            credits_per_unit: rate(metric),
         })
         .collect::<Vec<_>>();
     let mut rates = vec![];
