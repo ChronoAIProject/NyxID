@@ -193,11 +193,12 @@ function problem(error: unknown, command?: Command | "new_workspace" | "reviewer
 }
 
 type Load = { isPending: boolean; isError: boolean; error: unknown; refetch: () => Promise<unknown> };
-function Feedback({ query }: { query: Load }) {
+function Feedback({ query, question }: { query: Load; question?: boolean }) {
   if (query.isPending) return <p role="status" className={secondary}>{translateUi("Loading…")}</p>;
   if (!query.isError) return null;
   return <div role="alert" className="flex flex-wrap items-center gap-2 type-secondary">
-    {problem(query.error)}
+    {question && query.error instanceof ApiError && query.error.status === 404
+      ? translateUi("This question could not be found.") : problem(query.error)}
     <Button type="button" size="sm" onClick={() => retryWorkspaceRead(query)}>{translateUi("Retry")}</Button>
   </div>;
 }
@@ -976,7 +977,7 @@ function ReportedFacts({ item }: { item: Item }) {
 function WorkspaceQuestion({ board, ask, picker }: { board: Board; ask: string; picker: Picker }) {
   const selected = useWorkspacePages({ ...board, view: "questions", filters: { ask } }, schema.question);
   const question = selected.rows.find(q => q.id === ask && q.body.kind === "question");
-  if (!question) return <Feedback query={selected} />;
+  if (!question) return <Feedback question query={selected} />;
   return <Ask linked board={board} question={question} picker={picker}
     answerable={picker.canRespond() && !!picker.member && question.state === "open" && question.to.type === "member" && question.to.id === picker.member} />;
 }
@@ -1162,7 +1163,7 @@ function Detail({ board, id, picker, writable, identity }: { board: Board; id: s
           <WorkspaceText text={item.failure ? failureMessage(item.failure) : item.result!.summary} />
         </section>}
         <ReportedFacts item={item} />
-        {ask && <Feedback query={selected} />}
+        {ask && <Feedback question query={selected} />}
         <Section title={translateUi("Questions and reviews")} query={questions} empty={translateUi("No questions yet.")}>
           {rows.map((q) => <Ask key={q.id} itemKey={item.key} now={now} linked={q.id === ask} board={board} question={q} picker={picker} unknownReview={item.unknown_review}
             dialog={{ open: activeAsk === q.id, onOpen: value => setActiveAsk(value ? q.id : undefined) }}

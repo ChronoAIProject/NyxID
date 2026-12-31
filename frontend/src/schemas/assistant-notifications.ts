@@ -23,6 +23,7 @@ export const NOTIFICATION_SOURCE_TYPES = [
   "group",
   "channel_chat",
   "agent_grants",
+  "workspace_ask",
   "collaboration_group",
   "trigger",
 ] as const;
@@ -37,6 +38,10 @@ export const notificationSourceSchema = z.object({
   type: notificationSourceTypeSchema,
   id: z.string(),
   label: z.string().default(""),
+  ask_id: z.string().optional(),
+  sender_fallback: z.boolean().optional(),
+  title_fallback: z.boolean().optional(),
+  work_item_id: z.string().optional(),
   /** Set for threads and channel chats (which are conversations too). */
   conversation_id: optionalId,
   group_id: optionalId,

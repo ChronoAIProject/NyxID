@@ -352,6 +352,18 @@ async fn classified_graph_response(
         .get("retry-after")
         .and_then(|value| value.to_str().ok())
         .map(String::from);
+    let refusal = || GraphRequestFailure {
+        error: AppError::RateLimitedWithRetry {
+            retry_after: retry_after
+                .as_deref()
+                .and_then(super::retry_seconds)
+                .unwrap_or(1),
+        },
+        confirmed_refusal: true,
+    };
+    if super::workspace_post() && status == StatusCode::TOO_MANY_REQUESTS {
+        return Err(refusal());
+    }
     let too_large = || AppError::ChannelPlatformError(GRAPH_RESPONSE_TOO_LARGE_MESSAGE.into());
     if response
         .content_length()
@@ -389,6 +401,9 @@ async fn classified_graph_response(
                             | 80007
                     )
                 }));
+        if super::workspace_post() && confirmed_refusal && matches!(code, Some(130429 | 80007)) {
+            return Err(refusal());
+        }
         return Err(GraphRequestFailure {
             error: graph_error(status, &body, retry_after.as_deref()),
             confirmed_refusal,
@@ -658,6 +673,18 @@ async fn send_component(
         Ok(response) => response,
         Err(failure) => {
             *uncertain = !failure.confirmed_refusal;
+            if super::workspace_post() {
+                if !failure.confirmed_refusal || !components.is_empty() {
+                    return Err(crate::services::channel_text_delivery::unconfirmed());
+                }
+                // The private planner journals this as Refused. Keep a
+                // rate refusal's structured delay on the pending part.
+                if failure.error.retry_after_seconds().is_none() {
+                    return Err(AppError::ChannelConversationNotReachable(
+                        "WhatsApp refused the message".into(),
+                    ));
+                }
+            }
             return Err(failure.error);
         }
     };

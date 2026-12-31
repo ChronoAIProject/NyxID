@@ -3474,6 +3474,34 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
                 .layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
         .route(
+            "/nyxagent/workspaces/cma-creations",
+            get(handlers::assistant_workspaces::creation_options)
+                .post(handlers::assistant_workspaces::creation_confirm)
+                .layer(DefaultBodyLimit::max(65536)),
+        )
+        .route(
+            "/nyxagent/workspaces/cma-creations/places",
+            get(handlers::assistant_workspaces::creation_places),
+        )
+        .route(
+            "/nyxagent/workspaces/cma-creations/jobs",
+            get(handlers::assistant_workspaces::creation_jobs),
+        )
+        .route(
+            "/nyxagent/workspaces/cma-creations/{id}",
+            get(handlers::assistant_workspaces::creation_get),
+        )
+        .route(
+            "/nyxagent/workspaces/cma-creations/{id}/cancel",
+            post(handlers::assistant_workspaces::creation_cancel).layer(DefaultBodyLimit::max(64)),
+        )
+        .route(
+            "/nyxagent/workspaces/cma-creations/{id}/review",
+            get(handlers::assistant_workspaces::creation_review)
+                .post(handlers::assistant_workspaces::creation_accept)
+                .layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
             "/nyxagent/workspaces/cma-agents",
             get(handlers::assistant_workspaces::cma_agents)
                 .post(handlers::assistant_workspaces::cma_change)

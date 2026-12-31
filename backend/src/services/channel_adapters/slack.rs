@@ -762,14 +762,19 @@ impl PlatformAdapter for SlackAdapter {
                     ))
                 })?;
 
+            let delay = super::retry_after(&response);
             // Rate-limit signal #1: HTTP 429 with a Retry-After header.
             // https://api.slack.com/docs/rate-limits
             if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                if super::workspace_post() {
+                    return Err(AppError::RateLimitedWithRetry { retry_after: delay });
+                }
                 let retry_after = parse_retry_after(response.headers().get("retry-after"));
                 return Err(slack_rate_limited("HTTP 429", retry_after));
             }
 
             let status = response.status();
+            super::workspace_response(status)?;
             let resp: serde_json::Value = response.json().await.map_err(|e| {
                 AppError::ChannelPlatformError(format!(
                     "Slack chat.postMessage response parse failed: {}",
@@ -804,9 +809,20 @@ impl PlatformAdapter for SlackAdapter {
                 // "error":"ratelimited"}` with HTTP 200 on some endpoints.
                 // `response_metadata.messages` may carry a human-readable hint.
                 if error == "ratelimited" || error == "rate_limited" {
+                    if super::workspace_post()
+                        && status == reqwest::StatusCode::OK
+                        && resp["ok"] == false
+                    {
+                        return Err(AppError::RateLimitedWithRetry { retry_after: delay });
+                    }
                     return Err(slack_rate_limited(error, None));
                 }
 
+                if super::workspace_post()
+                    && (resp["ok"] != false || !UNREACHABLE_TARGET_MARKERS.contains(&error))
+                {
+                    return Err(crate::services::channel_text_delivery::unconfirmed());
+                }
                 return Err(
                     crate::services::channel_platform::classify_upstream_refusal(
                         "Slack",

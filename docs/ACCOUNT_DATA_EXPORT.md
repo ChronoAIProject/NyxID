@@ -238,8 +238,8 @@ Every declared registry export view has one subsection; a source collection may 
 | `assistant` | `assistant_notifications` | `user_id`, `kind`, `created_at`, `updated_at`, `expires_at` |
 | `assistant` | `assistant_onboarding` | `intro_version`, `outcome`, `topics`, `work_style`, `created_at`, `updated_at` |
 | `assistant` | `assistant_resources` | `user_id`, `conversation_id`, `created_at`, `expires_at` |
-| `assistant` | `assistant_service_execution` | `user_id`, `conversation_id` |
-| `assistant` | `assistant_settings` | `access_mode`, `skip_destructive_confirmation`, `timezone`, `voice.model`, `voice.language`, `voice.voice`, `voice.input_mode`, `notifications.push.automation_result`, `notifications.push.automation_problem`, `notifications.push.needs_decision`, `notifications.push.agent_update`, `notifications.push.chat_update`, `notifications.push.group_mention`, `updated_at` |
+| `assistant` | `assistant_service_execution` | `user_id`, `conversation_id`, `kind`, `source.type`, `source.id`, `source.workspace_ask.ask`, `source.workspace_ask.item`, `source.workspace_ask.revision`, `unread`, `created_at`, `updated_at`, `read_at`, `resolved_at`, `expires_at` |
+| `assistant` | `assistant_settings` | `access_mode`, `skip_destructive_confirmation`, `timezone`, `voice.model`, `voice.language`, `voice.voice`, `voice.input_mode`, `notifications.push.automation_result`, `notifications.push.automation_problem`, `notifications.push.needs_decision`, `notifications.push.agent_update`, `notifications.push.chat_update`, `notifications.push.group_mention`, `workspace_ask_chat`, `updated_at` |
 | `assistant` | `assistant_skill_draft_attempts` | `user_id`, `conversation_id`, `created_at` |
 | `assistant` | `assistant_tool_results` | `actor_id`, `conversation_id`, `expires_at` |
 | `assistant` | `assistant_voice_announcements` | `user_id`, `conversation_id`, `state`, `text`, `created_at`, `expires_at` |
@@ -440,7 +440,7 @@ They intentionally omit unknown fields during round-trip validation.
 | `assistant_learning_migrations` | `assistant_agent_learning_review::backfill_package_format`: global migration marker. |
 | `assistant_notification_push_budgets` | `assistant_notification_service::claim_push`: reservation timestamp array. |
 | `assistant_notification_push_sources` | `assistant_notification_service::claim_push`: deduplication reservation. |
-| `assistant_service_execution` | `assistant_service_execution::check_inner/attach_org_offer`: acknowledgement-to-execution binding envelope. |
+| `assistant_service_execution` | `assistant_service_execution::check_inner/attach_org_offer`: acknowledgement-to-execution binding envelope. Workspace requests in the same collection use the notification model. Only these rows include the workspace, request, optional item, revision, read state and timestamps. Member, runtime, delivery and cursor details stay private. |
 | `encrypted_record_migration_findings` | `encrypted_record_migration::advance`: keyed diagnostic document, excluded from export. |
 | `encrypted_record_migration_runs` | `encrypted_record_migration::start`: migration coordination document, excluded from export. |
 | `machine_orphan_inventory` | Retained read-only diagnostic investigation document (no active writer; historical rows remain exportable). |

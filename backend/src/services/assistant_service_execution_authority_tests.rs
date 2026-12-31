@@ -1009,6 +1009,133 @@ async fn model_projection_reads_live_authority_across_confirmation_modes() {
 }
 
 #[tokio::test]
+async fn final_tool_projection_rejects_stale_binding_and_new_node() {
+    let f = orchestrator_fixture("tool_final_resolution").await;
+    let db = &f.state.db;
+    let id = connection(&f, &f.owner, "records", None).await;
+    let held = target(&f, &id).await;
+    let admit = async || {
+        check(
+            db,
+            &f.state.node_ws_manager,
+            &f.chat,
+            &id,
+            &f.owner,
+            &json!({"kind":"http","path":"/read"}),
+            acks::ActionFacts::of(acks::OwnerActionClass::Read),
+            None,
+            "Read records",
+            false,
+            Some(&held),
+            false,
+            None,
+        )
+        .await
+        .unwrap()
+        .admission
+        .unwrap()
+    };
+    let admission = admit().await;
+    let guard = admission
+        .http_egress(db, &f.state.encryption_keys, &held, "GET", "/read")
+        .routed(None);
+    guard.revalidate().await.unwrap();
+    assert!(matches!(
+        admission
+            .revalidate_inner(db, &id, Some(&held), Some("different"))
+            .await,
+        Err(AppError::Conflict(message)) if message == "Service selection changed; request a new exact confirmation"
+    ));
+    db.collection::<Document>("user_services")
+        .update_one(doc! {"_id": &id}, doc! {"$set":{"node_id":"now-routed"}})
+        .await
+        .unwrap();
+    assert!(guard.revalidate().await.is_err());
+
+    // This admission already includes the node, so both binding digests
+    // agree. The missing route itself must still prevent a server send.
+    let routed = admit().await;
+    let result = routed
+        .http_egress(db, &f.state.encryption_keys, &held, "GET", "/read")
+        .routed(None)
+        .revalidate()
+        .await;
+    assert!(
+        matches!(result, Err(AppError::Conflict(message)) if message == "Resolved credential node route changed")
+    );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn direct_tool_revalidation_requires_current_grants_and_binding() {
+    let f = orchestrator_fixture("direct_tool_authority").await;
+    let db = &f.state.db;
+    let id = connection(&f, &f.owner, "records", None).await;
+    let admission = gate(&f, &id, &f.owner, &json!({"path":"/read"}), None)
+        .await
+        .admission
+        .unwrap();
+    admission.revalidate(db, &id, None).await.unwrap();
+    let binding = authority::action_binding(db, &f.chat, &id).await.unwrap();
+    assert_eq!(
+        binding,
+        connection_binding(db, &id, &f.chat.api_key_id)
+            .await
+            .unwrap()
+    );
+    let keys = db.collection::<Document>("api_keys");
+    keys.update_one(
+        doc! {"_id": &f.chat.api_key_id},
+        doc! {"$set": {
+            "allow_all_services": false,
+            "allowed_service_ids": [],
+            "allow_auto_connected_services": false,
+        }},
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        admission.revalidate(db, &id, None).await,
+        Err(AppError::ApiKeyScopeForbidden(_))
+    ));
+    keys.update_one(
+        doc! {"_id":&f.chat.api_key_id},
+        doc! {"$set":{"allow_all_services":true,"allow_auto_connected_services":true}},
+    )
+    .await
+    .unwrap();
+    admission.revalidate(db, &id, None).await.unwrap();
+    let original = super::super::super::assistant_settings_service::get(db, &f.owner)
+        .await
+        .unwrap()
+        .access_mode;
+    let changed = match original {
+        AccessMode::Autopilot => AccessMode::Nyxmode,
+        _ => AccessMode::Autopilot,
+    };
+    mode(&f, changed).await;
+    assert_ne!(
+        binding,
+        authority::action_binding(db, &f.chat, &id).await.unwrap()
+    );
+    assert!(matches!(
+        admission.revalidate(db, &id, None).await,
+        Err(AppError::Conflict(_))
+    ));
+    mode(&f, original).await;
+    admission.revalidate(db, &id, None).await.unwrap();
+    db.collection::<Document>("user_services")
+        .update_one(doc! {"_id":&id}, doc! {"$inc":{"state_version":1_i64}})
+        .await
+        .unwrap();
+    assert!(matches!(
+        admission.revalidate(db, &id, None).await,
+        Err(AppError::Conflict(_))
+    ));
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn personal_model_revalidation_reloads_each_turn_and_fences_the_original_key() {
     let f = orchestrator_fixture("model_live_key_revalidation").await;
     let db = &f.state.db;
@@ -1053,6 +1180,10 @@ async fn personal_model_revalidation_reloads_each_turn_and_fences_the_original_k
         .await
         .unwrap();
     assert!(matches!(revalidate().await, Err(AppError::Unauthorized(_))));
+    assert!(matches!(
+        personal_authority(db, &original, "assistant.service_egress", Some(&id), true).await,
+        Err(AppError::Unauthorized(_))
+    ));
     // The original version also cannot cover a current key below the floor.
     let mut newer = original.clone();
     newer.key_version += 1;

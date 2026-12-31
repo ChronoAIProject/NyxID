@@ -494,3 +494,12 @@ it.each([
   await appI18n.changeLanguage(language);
   expect(describeEventNotice("Team [A] prepared this team.").summary).toBe(expected);
 });
+
+it.each([
+  ["en", "Follow agent setup in the workspace."],
+  ["zh-CN", "在工作区查看智能体的设置进度。"],
+  ["zh-TW", "在工作區查看代理程式的設定進度。"],
+])("translates the agent setup event in %s", async (language, expected) => {
+  await appI18n.changeLanguage(language);
+  expect(describeEventNotice("Follow agent setup in the workspace.").summary).toBe(expected);
+});

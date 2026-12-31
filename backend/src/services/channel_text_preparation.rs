@@ -16,6 +16,10 @@ pub const MANAGER_LEASE_SECS: i64 = 120;
 
 #[derive(Clone)]
 pub enum Parent {
+    Workspace {
+        user: String,
+        claim: String,
+    },
     SavedReply {
         id: String,
         claim: String,
@@ -33,6 +37,7 @@ pub enum Parent {
 impl Parent {
     fn collection(&self) -> &'static str {
         match self {
+            Self::Workspace { .. } => super::assistant_service_execution::COLLECTION,
             Self::SavedReply { .. } => crate::models::assistant_message::COLLECTION_NAME,
             Self::Manager { .. } => crate::models::platform_manager_delivery::COLLECTION_NAME,
             Self::Scheduled { .. } => crate::models::trigger_run::COLLECTION_NAME,
@@ -40,6 +45,10 @@ impl Parent {
     }
     fn filter(&self) -> Document {
         match self {
+            Self::Workspace { user, claim } => doc! {
+                "user_id":user, "kind":"workspace_ask_chat", "occurrence":claim,
+                "$expr":{"$gt":["$pending_at","$$NOW"]}
+            },
             Self::SavedReply { id, claim, source } => {
                 let mut checks = vec![doc! {"$gt":["$handoff_delivery_due_at","$$NOW"]}];
                 checks.extend(
@@ -65,6 +74,7 @@ impl Parent {
             Self::SavedReply { .. } => {
                 return vec![doc! {"$set":{"handoff_delivery_due_at":{"$add":["$$NOW",120_000]}}}];
             }
+            Self::Workspace { .. } => "effect_at",
             Self::Manager { .. } => "updated_at",
             Self::Scheduled { .. } => "result_delivery.effect_checked_at",
         };

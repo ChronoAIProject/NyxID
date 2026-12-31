@@ -41,7 +41,7 @@ beforeEach(() => {
       const body = JSON.parse(init.body as string) as { notifications: { push: Record<string, boolean> } };
       puts.push(body);
       if (saveStatus !== 200) return json({ error: "boom", message: "Settings are read-only right now", error_code: 5000 }, saveStatus);
-      settings = { ...settings, notifications: body.notifications };
+      settings = { ...settings, ...body };
       return json(settings);
     }
     throw new Error(`Unexpected request: ${init.method ?? "GET"} ${endpoint}`);
@@ -102,6 +102,21 @@ it("shows one push switch per kind, off by default, and saves the whole set afte
   });
   await waitFor(() => expect(screen.queryByRole("button", { name: "Save notifications" })).not.toBeInTheDocument());
   expect(within(form).getByRole("switch", { name: "Push for decisions waiting for you" })).toHaveAttribute("aria-checked", "true");
+});
+
+it("saves private workspace reminders independently of push on capable servers", async () => {
+  signIn([FEATURE_FLAG.NYXAGENT_ENGINE, FEATURE_FLAG.ASSISTANT_NOTIFICATIONS, FEATURE_FLAG.ASSISTANT_WORKSPACES, FEATURE_FLAG.ASSISTANT_GUILD]);
+  settings.workspace_ask_chat = true;
+  const user = userEvent.setup();
+  renderPreferences();
+  const control = await screen.findByRole("switch", { name: "Workspace requests in chat" });
+  expect(control).toHaveAttribute("aria-checked", "true");
+  await user.click(control);
+  await user.click(await screen.findByRole("button", { name: "Save notifications" }));
+  await confirmChanges();
+  await waitFor(() => expect(puts).toEqual([{ workspace_ask_chat: false }]));
+  expect(control).toHaveAttribute("aria-checked", "false");
+  expect(screen.getByRole("switch", { name: "Push for chat updates" })).toHaveAttribute("aria-checked", "true");
 });
 
 it("keeps the draft and shows the error when saving fails", async () => {

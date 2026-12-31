@@ -21,6 +21,33 @@ export function notificationRunTarget(
   return null;
 }
 
+/** Workspaces has a browser answer page. Rebuild only its validated IDs
+ * on the configured frontend, never on an origin supplied by a push. */
+export function workspaceAskUrl(path: string, query: URLSearchParams, frontend: string): string | null {
+  if (path !== "/assistant/workspaces") return null;
+  const target = new URL(path, frontend);
+  for (const [key, prefix] of [["workspace", "wsp"], ["item", "wrk"], ["ask", "ask"]] as const) {
+    const values = query.getAll(key);
+    if (!values.length && key === "item") continue;
+    const id = values[0];
+    if (values.length !== 1 || !id || !new RegExp(`^${prefix}_[0-7][0-9a-hjkmnp-tv-z]{25}$`).test(id)) return null;
+    target.searchParams.set(key, id);
+  }
+  return target.href;
+}
+
+export function workspaceAskFromRefs(
+  workspace: string, ask: string, item: string | null | undefined, frontend: string,
+): string | null {
+  const query = new URLSearchParams({ workspace, ask });
+  if (item != null) query.set("item", item);
+  try {
+    return workspaceAskUrl("/assistant/workspaces", query, frontend);
+  } catch {
+    return null;
+  }
+}
+
 /** Normalize server browser destinations before passing them to the native router. */
 export function nativeNotificationUrl(
   value: string | null | undefined,

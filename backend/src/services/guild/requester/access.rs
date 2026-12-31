@@ -29,7 +29,7 @@ pub(super) fn matches(row: &Link, thread: &AssistantConversation) -> bool {
         })
 }
 
-pub(super) fn private(thread: &AssistantConversation, worker: bool) -> bool {
+pub(in crate::services::guild) fn private(thread: &AssistantConversation, worker: bool) -> bool {
     thread.agent_owner_id.is_none()
         && !thread.shared_agent_thread
         && !thread.guest_turn
@@ -87,7 +87,7 @@ pub(super) async fn destination(
     })
 }
 
-pub(super) async fn scheduled_destination(
+pub(crate) async fn scheduled_destination(
     db: &Database,
     owner: &str,
     chat_id: &str,

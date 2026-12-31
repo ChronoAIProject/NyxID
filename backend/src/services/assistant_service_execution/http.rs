@@ -210,7 +210,7 @@ pub(super) async fn resolve_projected(
         } else if compare_model {
             super::authority::model_resolution_digest(db, id, chat).await
         } else {
-            connection_binding(db, id, &chat.api_key_id).await
+            super::authority::action_binding(db, chat, id).await
         }
     };
     let before = binding().await?;
@@ -285,7 +285,10 @@ pub(super) async fn resolve_projected(
     let binding_matches = if let Some(admission) = final_admission {
         // The final admission already rebuilds every binding field after
         // materialization. Compare both snapshots there, across no dispatch.
-        if !compare_model || admission.chat.api_key_id != chat.api_key_id {
+        if continuation.is_some()
+            || admission.chat.api_key_id != chat.api_key_id
+            || model != (admission.operation_identity["kind"] == "raw_inference")
+        {
             return Err(AppError::AssistantModelAuthorityChanged);
         }
         Box::pin(admission.revalidate_inner(db, id, Some(actual), Some(&before))).await?;

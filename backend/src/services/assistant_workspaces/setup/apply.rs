@@ -38,7 +38,7 @@ pub(super) fn prepare(head: &Proposal, plan: &Plan, person: Person, start_goal: 
     steps_for(head, plan, person, start_goal, Uuid::new_v4().to_string())
 }
 
-fn steps_for(
+pub(super) fn steps_for(
     head: &Proposal,
     plan: &Plan,
     person: Person,
@@ -61,6 +61,9 @@ fn steps_for(
         })
     };
     add("workspace", None);
+    if head.phase == cma::create::PHASE {
+        add("cma_agent", Some(0));
+    }
     if plan
         .agents
         .iter()
@@ -114,7 +117,10 @@ fn steps_for(
             add("department", Some(i as i32));
         }
     }
-    if plan.workspace_id.is_some() {
+    if head.phase == cma::create::PHASE {
+        add("cma_permission", Some(0));
+        add("cma_registration", Some(0));
+    } else if plan.workspace_id.is_some() {
         if plan.appoints() {
             add("coordinator", None);
         }
@@ -408,7 +414,7 @@ pub(super) async fn pending(db: &Database, owner: &str) -> Result<Value> {
 }
 
 pub(super) fn identity(head: &Proposal) -> Document {
-    doc! {"_id":&head.id,"phase":"head","user_id":&head.user_id,"generation":head.generation,"digest":&head.digest,
+    doc! {"_id":&head.id,"phase":&head.phase,"user_id":&head.user_id,"generation":head.generation,"digest":&head.digest,
     "approved_at":{"$type":"date"},"creation.complete":false}
 }
 
@@ -815,7 +821,7 @@ fn encode(value: &impl serde::Serialize) -> Result<bson::Bson> {
     bson::to_bson(value).map_err(|_| Error::Unavailable)
 }
 
-fn later(secs: i64) -> bson::DateTime {
+pub(super) fn later(secs: i64) -> bson::DateTime {
     bson::DateTime::from_chrono(Utc::now() + chrono::Duration::seconds(secs))
 }
 
@@ -824,31 +830,86 @@ fn due() -> Document {
     "creation.due_at":{"$lte":bson::DateTime::now()}}
 }
 
-async fn sweep(state: &AppState) -> Result<()> {
-    // Use the paused / complete / due_at index. No readiness or claim
-    // traffic on an idle replica.
-    let candidate = state
-        .db
+async fn candidates(db: &Database, phase: &str) -> Result<Vec<Document>> {
+    let mut filter = due();
+    filter.insert("phase", phase);
+    Ok(db
         .collection::<Document>(COLLECTION_NAME)
-        .find_one(due())
-        .sort(doc! {"creation.due_at":1})
+        .find(filter)
+        .sort(doc! {"creation.due_at":1,"_id":1})
         .projection(doc! {"_id":1})
-        .await?;
-    if let Some(row) = candidate {
-        security_readiness_service::require_serving(&state.db, CREATE_READY).await?;
-        if !state.shutdown.is_draining() {
-            let id = row.get_str("_id").map_err(|_| Error::Changed)?;
-            kick(state, id);
+        .limit(4)
+        .await?
+        .try_collect()
+        .await?)
+}
+
+pub(super) async fn sweep(state: &AppState) -> Result<()> {
+    let db = transaction_service::durable_database(&state.db);
+    let mut result = Ok(());
+    let mut checked = false;
+    for phase in ["head", cma::create::PHASE] {
+        let batch = match candidates(&db, phase).await {
+            Ok(rows) if rows.is_empty() => continue,
+            Ok(rows) => rows,
+            Err(error) => {
+                result = Err(error);
+                continue;
+            }
+        };
+        // Idle replicas never check readiness or claim. Dispatch retains
+        // its own live checks. One bad row cannot starve the rest of a batch.
+        if !checked {
+            security_readiness_service::require_serving(&db, CREATE_READY).await?;
+            checked = true;
+        }
+        if phase == cma::create::PHASE {
+            security_readiness_service::require_serving(&db, cma::create::READY).await?;
+        }
+        for row in batch {
+            if state.shutdown.is_draining() {
+                return result;
+            }
+            let Ok(id) = row.get_str("_id") else {
+                result = Err(Error::Changed);
+                continue;
+            };
+            let mut filter = due();
+            filter.extend(doc! {"phase":phase,"_id":id});
+            match claim_due(&db, filter).await {
+                Ok(Some(head)) => {
+                    let worker = state.clone();
+                    state
+                        .shutdown
+                        .spawn_recurring(DbJob::WorkspaceSetup, async move {
+                            if let Some(_work) = worker.shutdown.background() {
+                                let _ = Box::pin(process_claim(&worker, &head)).await;
+                            }
+                        });
+                }
+                Ok(None) => {}
+                Err(error) => result = Err(error),
+            }
         }
     }
-    Ok(())
+    result
 }
 
 async fn claim(db: &Database, id: Option<&str>) -> Result<Option<Proposal>> {
     let mut filter = due();
     if let Some(id) = id {
+        if security_readiness_service::require_serving(db, cma::create::READY)
+            .await
+            .is_ok()
+        {
+            filter.insert("phase", doc! {"$in":["head",cma::create::PHASE]});
+        }
         filter.insert("_id", id);
     }
+    claim_due(db, filter).await
+}
+
+async fn claim_due(db: &Database, filter: Document) -> Result<Option<Proposal>> {
     Ok(db
         .collection::<Proposal>(COLLECTION_NAME)
         .find_one_and_update(
@@ -874,11 +935,19 @@ pub(crate) struct Ticket {
 }
 impl Ticket {
     fn new(head: &Proposal, run: &Creation, slot: usize, person: Person, plan: &Plan) -> Self {
+        let mut ticket = Self::lease(head, run, slot, person);
+        ticket.requirements = templates::PlanRequirements::for_plan(plan);
+        ticket
+    }
+    pub(super) fn lease(head: &Proposal, run: &Creation, slot: usize, person: Person) -> Self {
         let mut filter = identity(head);
         filter.extend(doc!{"creation.epoch":run.epoch,"creation.paused":false,"creation.session_id":&run.session_id,
             format!("creation.steps.{slot}.result"):null, format!("creation.steps.{slot}.key"):&run.steps[slot].key});
+        if head.phase == cma::create::PHASE {
+            filter.insert("creation.stopped", false);
+        }
         Self {
-            requirements: templates::PlanRequirements::for_plan(plan),
+            requirements: Default::default(),
             filter,
             observed: None,
             attempted_at: run.steps[slot].attempted_at,
@@ -887,9 +956,12 @@ impl Ticket {
             person,
         }
     }
-    fn live(&self) -> Document {
+    pub(super) fn live(&self) -> Document {
         let mut filter = self.filter.clone();
         filter.insert("creation.due_at", doc! {"$gt":bson::DateTime::now()});
+        if filter.get_str("phase") == Ok(cma::create::PHASE) {
+            filter.insert("created_at", doc! {"$gt":later(-86400)});
+        }
         filter
     }
     // Final dispatch fence after receiver lookups and credential minting.
@@ -898,6 +970,9 @@ impl Ticket {
         &self,
         state: &AppState,
     ) -> Result<()> {
+        if self.filter.get_str("phase") == Ok(cma::create::PHASE) {
+            cma::create::gate(state, self.person).await?;
+        }
         self.requirements.check(state).await?;
         // Commit intent against the same document as Stop. An interrupted
         // read-only preflight must not start the seven-day replay window.
@@ -913,6 +988,35 @@ impl Ticket {
             );
         }
         self.update(state, set).await
+    }
+    pub(crate) async fn mark_creation(
+        &self,
+        db: &Database,
+        tx: &mut ClientSession,
+    ) -> AppResult<()> {
+        store::recheck(
+            tx,
+            db,
+            &self.person.user.to_string(),
+            Actor::Human(self.person),
+        )
+        .await?;
+        let mut filter = self.live();
+        filter.insert("cma.operation", bson::Bson::Null);
+        // A lost reply to this dispatch must follow normal outcome recovery.
+        let set = doc! {format!("creation.steps.{}.attempted_at",self.slot):bson::DateTime::now(),
+        "cma.credential_retry":false};
+        if db
+            .collection::<Proposal>(COLLECTION_NAME)
+            .update_one(filter, doc! {"$set":set})
+            .session(tx)
+            .await?
+            .matched_count
+            != 1
+        {
+            return Err(invalid());
+        }
+        Ok(())
     }
     pub(crate) async fn commit(
         &self,
@@ -1042,7 +1146,11 @@ fn unconfirmed_dispatch(s: &Step, epoch: i64) -> bool {
 
 const RETRY_WINDOW: i64 = 300;
 
-fn backoff(previous: Option<&StepRetry>, error: &Error, now: bson::DateTime) -> Option<StepRetry> {
+pub(super) fn backoff(
+    previous: Option<&StepRetry>,
+    error: &Error,
+    now: bson::DateTime,
+) -> Option<StepRetry> {
     let minimum = match error {
         Error::RetryAfter(_, _, delay) => *delay,
         Error::Unavailable | Error::Reason(_, "cma_waiting" | "idempotency_in_flight") => {
@@ -1302,7 +1410,7 @@ async fn notify(
     Ok(())
 }
 
-async fn expire_version(
+pub(super) async fn expire_version(
     db: &Database,
     tx: &mut ClientSession,
     head: &Proposal,
@@ -1547,7 +1655,15 @@ async fn process(state: &AppState, id: Option<&str>) -> Result<()> {
     let Some(head) = claim(&db, id).await? else {
         return Ok(());
     };
-    if let Err(error) = Box::pin(drive(state, &head)).await {
+    process_claim(state, &head).await
+}
+
+async fn process_claim(state: &AppState, head: &Proposal) -> Result<()> {
+    let db = transaction_service::durable_database(&state.db);
+    if head.phase == cma::create::PHASE {
+        return Box::pin(cma::create::drive(state, head)).await;
+    }
+    if let Err(error) = Box::pin(drive(state, head)).await {
         if matches!(error, Error::Reason(_, "workspace_stopped")) {
             return Ok(());
         }
@@ -1557,7 +1673,7 @@ async fn process(state: &AppState, id: Option<&str>) -> Result<()> {
         if let Some(run) = &head.creation {
             db.collection::<Proposal>(COLLECTION_NAME)
                 .update_one(
-                    held(&head, run),
+                    held(head, run),
                     doc! {"$set":{"creation.paused":true,"creation.session_id":""}},
                 )
                 .await?;

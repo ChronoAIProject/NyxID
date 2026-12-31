@@ -58,6 +58,7 @@ function setup(options: {
       jsx: (type: unknown, props: unknown) => ({ type, props }),
       jsxs: (type: unknown, props: unknown) => ({ type, props }),
     },
+    "expo-web-browser": { openBrowserAsync: async (url: string) => opened.push(url) },
     "react-native": {
       Alert: { alert: (_title: string, _message: undefined, buttons: typeof alerts[number]) => alerts.push(buttons) },
       ActionSheetIOS: { showActionSheetWithOptions: (options: any, select: (index: number) => void) => { sheet = { options, select }; } },
