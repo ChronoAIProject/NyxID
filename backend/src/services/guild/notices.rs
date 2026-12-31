@@ -32,7 +32,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use guild_client::contract::{
     ask::{Ask, AskBody, AskState},
     common::{Actor, PageQuery, Party},
-    ids::{AgentId, AskId, MemberId, RuntimeId, WorkspaceId},
+    ids::{AgentId, AskId, MemberId, RuntimeId, WorkItemId, WorkspaceId},
     org::{Lifecycle, Role, Workspace},
     runtime::{Agent, AgentOwner, AgentState, Scope},
 };
@@ -125,7 +125,7 @@ async fn close(db: &Database, mut filter: Document) -> AppResult<()> {
             filter,
             doc! {
                 "$set":{"unread":false,"resolution":"closed","resolved_at":DateTime::now()},
-                "$unset":{"chat_due":1,"chat_try":1,"check_at":1}
+                "$unset":{"chat_due":1,"chat_try":1,"chat_cutoffs":1,"check_at":1}
             },
         )
         .await?;
@@ -199,7 +199,8 @@ async fn refresh(state: &AppState, dir: &Directory) -> AppResult<()> {
             doc! {"$set":{"check_at":DateTime::from_chrono(Utc::now()+TimeDelta::seconds(12))}},
         )
         .await?;
-    join(state, dir, &rows).await?;
+    // Refresh retains one reader and one in-flight check per workspace.
+    join(state, dir, &rows, 1).await?;
     Ok(())
 }
 
@@ -527,11 +528,18 @@ pub(crate) fn push_previews<'a>(
     })
 }
 
+const PREVIEW_BATCH: usize = 8;
+
+// A missing entry means a temporary failure. An explicit None means
+// confirmed closure.
 async fn visible(
     state: &AppState,
     dir: &Directory,
     rows: &[&Row],
-) -> AppResult<HashMap<String, Preview>> {
+    concurrency: usize,
+) -> AppResult<HashMap<String, Option<Preview>>> {
+    use crate::services::assistant_workspaces::operations::delegated::TTL;
+    use tokio::time::{Instant, timeout_at};
     let mut result = HashMap::new();
     let first = rows[0];
     let source = first
@@ -539,25 +547,35 @@ async fn visible(
         .workspace_ask
         .as_ref()
         .ok_or_else(unavailable)?;
-    let audience = Audience::open(state, dir, &first.user_id, &first.source.id, source).await?;
+    // Expiration uses whole seconds. Allow for rounding down at issue time.
+    let until = Instant::now() + Duration::from_secs((TTL - 1) as u64);
+    let open = Audience::open(state, dir, &first.user_id, &first.source.id, source);
+    let Ok(Ok(audience)) = timeout_at(until, open).await else {
+        return Ok(result);
+    };
+    let jobs = rows
+        .iter()
+        .map(|row| {
+            let audience = audience.as_ref();
+            async move {
+                let view = match audience {
+                    Some(a) => a.preview(row.source.workspace_ask.as_ref()?).await.ok()?,
+                    None => None,
+                };
+                Some((&row.id, view))
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut reads = stream::iter(jobs).buffer_unordered(concurrency);
     let mut closed = Vec::new();
-    for row in rows {
-        let Some(reference) = &row.source.workspace_ask else {
-            continue;
-        };
-        let preview = match &audience {
-            Some(access) => match access.preview(reference).await {
-                Ok(view) => view,
-                Err(_) => continue,
-            },
-            None => None,
-        };
-        if let Some(view) = preview {
-            result.insert(row.id.clone(), view);
-        } else {
-            closed.push(row.id.clone());
+    while let Ok(Some(item)) = timeout_at(until, reads.next()).await {
+        let Some((id, view)) = item else { continue };
+        if view.is_none() {
+            closed.push(id);
         }
+        result.insert(id.clone(), view);
     }
+    drop(reads);
     if !closed.is_empty() {
         close(
             &state.db,
@@ -572,7 +590,8 @@ async fn join(
     state: &AppState,
     dir: &Directory,
     rows: &[Row],
-) -> AppResult<HashMap<String, Preview>> {
+    concurrency: usize,
+) -> AppResult<HashMap<String, Option<Preview>>> {
     let mut groups = BTreeMap::new();
     for row in rows {
         if row.source.source_type == SourceType::WorkspaceAsk
@@ -587,14 +606,12 @@ async fn join(
     }
     let jobs = groups
         .into_values()
-        .map(|group| async move { Box::pin(visible(state, dir, &group)).await })
+        .map(|group| async move { Box::pin(visible(state, dir, &group, concurrency)).await })
         .collect::<Vec<_>>();
     let mut reads = stream::iter(jobs).buffer_unordered(4);
     let mut result = HashMap::new();
     while let Some(batch) = reads.next().await {
-        if let Ok(items) = batch {
-            result.extend(items);
-        }
+        result.extend(batch?);
     }
     Ok(result)
 }
@@ -612,10 +629,76 @@ pub(crate) async fn previews(
     {
         return Ok(HashMap::new());
     }
-    let Ok(dir) = Directory::connect(state).await else {
-        return Ok(HashMap::new());
-    };
-    Box::pin(join(state, &dir, rows)).await
+    let mut views = HashMap::new();
+    if let Ok(dir) = Directory::connect(state).await {
+        // Split before grouping so the cap covers all workspaces and
+        // each group opens a fresh reader for at most eight previews.
+        for batch in rows.chunks(PREVIEW_BATCH) {
+            views.extend(Box::pin(join(state, &dir, batch, PREVIEW_BATCH)).await?);
+        }
+    }
+    let mut result = HashMap::new();
+    let mut checked = false;
+    for row in rows {
+        let Some(reference) = &row.source.workspace_ask else {
+            continue;
+        };
+        if row.source.source_type != SourceType::WorkspaceAsk
+            || row.resolved_at.is_some()
+            || state
+                .guild
+                .as_ref()
+                .is_none_or(|cfg| cfg.runtime_id != reference.runtime)
+        {
+            continue;
+        }
+        let view = match views.remove(&row.id) {
+            Some(Some(view)) => view,
+            Some(None) => continue,
+            None => {
+                // A failed directory connection may precede the reader's
+                // access check. Never return workspace content on failure.
+                if !checked && !enabled(&state.db, user).await? {
+                    return Ok(HashMap::new());
+                }
+                checked = true;
+                unavailable_preview(state, row, reference)?
+            }
+        };
+        result.insert(row.id.clone(), view);
+    }
+    Ok(result)
+}
+
+fn unavailable_preview(
+    state: &AppState,
+    row: &Row,
+    reference: &WorkspaceAsk,
+) -> AppResult<Preview> {
+    let workspace = WorkspaceId::try_from(row.source.id.clone()).map_err(|_| unavailable())?;
+    let item = reference
+        .item
+        .clone()
+        .map(WorkItemId::try_from)
+        .transpose()
+        .map_err(|_| unavailable())?;
+    let ask = AskId::try_from(reference.ask.clone()).map_err(|_| unavailable())?;
+    Ok(Preview {
+        title: "Workspace".into(),
+        title_fallback: true,
+        sender: "The workspace".into(),
+        sender_fallback: true,
+        kind: "unavailable",
+        question: "Workspace details unavailable".into(),
+        url: requester::goals::inbox::link(
+            &state.config.frontend_url,
+            &workspace,
+            item.as_ref(),
+            &ask,
+        ),
+        root: None,
+        shortened: false,
+    })
 }
 
 pub(crate) async fn counts(state: &AppState, user: &str) -> AppResult<BTreeMap<String, i64>> {

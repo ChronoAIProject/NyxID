@@ -1788,10 +1788,13 @@ coordinator requires posting permission and listening mode off. Otherwise
 use that coordinator’s private home, or the person's NyxBot home when
 the coordinator is not theirs. Never post to an organization or group.
 
-Check due questions in order, eight at a time. Each has two seconds for
-the question, work item, sender and linked delivery check together.
-When formation time ends, group the eligible results already in hand.
-Leave unfinished checks due. Within the 25-second pass and 45-second
+Before looking up a workspace, move its due questions back 60 seconds
+in one write so another workspace can go first on the next pass. Check
+eight at a time in due order. Each has two seconds for the question,
+work item, sender and linked delivery check together. Completed checks
+replace that provisional time. At the cutoff, group the eligible results
+already in hand. Two consecutive cutoffs on a question count as one
+failed attempt. Within the 25-second pass and 45-second
 worker lease, reserve six seconds for preparation including access tokens
 and another six for an in-flight message, plus time to claim and settle.
 A late group waits. Home-only delivery can spend the send allowance on
@@ -1809,12 +1812,15 @@ the open question remains in the bell alone.
 Any sent or possibly sent part finishes the whole group, even if a later
 part is refused. Only this outcome or a home delivery starts the ten-minute
 wait. A restart settles an interrupted attempt from the first part's
-receipt. It never sends from that attempt. The short-lived claim stores
-no text or list of questions.
+receipt. It never sends from that attempt. The short-lived claim retains
+the original agent, home and language without text or a question list.
+For a sent or uncertain post, recovery writes one neutral event in the
+settlement transaction if the original home is still private and belongs
+to the person.
 
 A home-only delivery records the event when the group commits. For a
 bot delivery the worker records it on settlement of a sent or uncertain
-post. The private transcript retains readable text and
+post. During live delivery the private transcript retains readable text and
 [structured request fields](../API.md) for web and mobile. When a label
 is unavailable the sender is **The workspace**, **A workspace agent** or
 **A workspace member**, and the title starts with **Workspace** if the

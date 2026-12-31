@@ -63,6 +63,9 @@ struct Remote {
     fail_second: AtomicBool,
     workspace_ms: AtomicUsize,
     question_ms: AtomicUsize,
+    preview_tokens: Mutex<BTreeMap<String, usize>>,
+    active_reads: AtomicUsize,
+    peak_reads: AtomicUsize,
 }
 
 async fn respond(State(s): State<Arc<Remote>>, r: Request) -> Response {
@@ -74,7 +77,9 @@ async fn respond(State(s): State<Arc<Remote>>, r: Request) -> Response {
         .find(|ws| path.contains(ws.as_str()))
         .cloned()
         .unwrap_or_else(|| id("wsp"));
-    let delay = if path.ends_with(&ws) {
+    let delay = if ws != id("wsp") {
+        0
+    } else if path.ends_with(&ws) {
         s.workspace_ms.load(SeqCst)
     } else if path.contains("/asks/") {
         s.question_ms.load(SeqCst)
@@ -82,7 +87,10 @@ async fn respond(State(s): State<Arc<Remote>>, r: Request) -> Response {
         0
     };
     if delay > 0 {
+        let active = s.active_reads.fetch_add(1, SeqCst) + 1;
+        s.peak_reads.fetch_max(active, SeqCst);
         tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+        s.active_reads.fetch_sub(1, SeqCst);
     }
     let member = id("mem");
     let runtime = &s.runtime;
@@ -94,6 +102,13 @@ async fn respond(State(s): State<Arc<Remote>>, r: Request) -> Response {
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .unwrap();
     let delegated = claims["purpose"] == "workspace_ask_notice";
+    if delegated && path.contains("/asks/") {
+        let jti = claims["jti"].as_str().unwrap().to_owned();
+        *s.preview_tokens.lock().unwrap().entry(jti).or_default() += 1;
+        if claims["exp"].as_i64().unwrap() <= Utc::now().timestamp() {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+    }
     let person = claims["sub"].as_str().unwrap();
     let m = if person == s.owner {
         member.clone()
@@ -499,7 +514,13 @@ async fn all_ask_kinds_change_recipient_cancel_expire_or_lose_access() {
                         .any(|i| i.url.contains(&format!("workspace={}&ask=", id("wsp"))))
                 );
                 f.remote.offline.store(true, SeqCst);
-                assert!(f.list(user).await.is_empty());
+                let hidden = f.list(user).await;
+                assert_eq!(hidden.len(), 5);
+                assert!(
+                    hidden
+                        .iter()
+                        .all(|item| item.preview == "Workspace details unavailable")
+                );
                 assert_eq!(f.queue().count_documents(open_filter()).await.unwrap(), 5);
                 f.remote.offline.store(false, SeqCst);
                 {
@@ -552,7 +573,10 @@ async fn membership_stop_disconnect_and_withdrawal_close_without_chat() {
                     .update_one(doc! {"_id":"share"}, doc! {"$set":{"status":"retrying"}})
                     .await
                     .unwrap();
-                assert!(f.list(&s.owner).await.is_empty());
+                assert_eq!(
+                    f.list(&s.owner).await[0].preview,
+                    "Workspace details unavailable"
+                );
                 assert_eq!(f.queue().count_documents(open_filter()).await.unwrap(), 1);
                 shares
                     .update_one(doc! {"_id":"share"}, doc! {"$set":{"status":"active"}})
@@ -949,13 +973,16 @@ async fn notice_review_new_revision_survives_stale_close_and_reopens() {
                 assert!(items[0].preview.contains("Edited 3") && !items[0].read);
                 change(4);
                 discovery::scan(&f.state, &dir).await.unwrap();
-                join(&f.state, &dir, &old).await.unwrap();
+                join(&f.state, &dir, &old, 1).await.unwrap();
                 let live = f.list(&f.remote.owner).await;
                 assert_eq!(live.len(), 1);
                 assert!(live[0].preview.contains("Edited 4"));
                 change(3);
                 discovery::scan(&f.state, &dir).await.unwrap();
-                assert!(f.list(&f.remote.owner).await.is_empty());
+                assert_eq!(
+                    f.list(&f.remote.owner).await[0].preview,
+                    "Workspace details unavailable"
+                );
                 change(4);
                 assert_eq!(f.list(&f.remote.owner).await.len(), 1);
                 assert_eq!(f.open_rows().await.len(), 1);
@@ -1507,7 +1534,7 @@ async fn notice_round3_recovery_never_splits_a_possibly_sent_group() {
                 chat::sweep(&f.state, &dir, &posts).await.unwrap();
                 assert!(posts.attempts.lock().unwrap().is_empty());
                 assert!(f.pending().await.is_none());
-                assert!(f.messages().await.is_empty());
+                assert_eq!(f.messages().await.len(), 1);
                 f.state.db.drop().await.unwrap();
             }),
         )
@@ -1591,7 +1618,9 @@ async fn notice_round4_full_group_keeps_finished_questions_at_deadline() {
                 assert!((1..64).contains(&count));
                 assert_eq!(
                     f.queue()
-                        .count_documents(doc! {"chat_due":{"$lte":DateTime::now()}})
+                        .count_documents(
+                            doc! {"chat_due":{"$gt":DateTime::now()},"chat_tries":null}
+                        )
                         .await
                         .unwrap(),
                     (64 - count) as u64
@@ -1865,6 +1894,199 @@ async fn notice_round4_refusal_after_sent_prefix_finishes_every_question() {
                 chat::sweep(&f.state, &dir, &posts).await.unwrap();
                 assert!(posts.attempts.lock().unwrap().is_empty());
                 assert_eq!(f.open_rows().await.len(), 2);
+                f.state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn notice_round5_slow_oldest_rotates_before_lookup_and_alternate_cutoffs_count() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let f = Fixture::new(vec![remote_question(1, false)]).await;
+                f.local().await;
+                f.place(2, vec![remote_question(2, false)]);
+                let dir = f.dir().await;
+                discovery::scan(&f.state, &dir).await.unwrap();
+                f.due().await;
+                f.queue()
+                    .update_one(
+                        doc! {"source.id":other("wsp")},
+                        doc! {"$set":{"chat_due":DateTime::from_millis(1)}},
+                    )
+                    .await
+                    .unwrap();
+                f.remote.workspace_ms.store(10_000, SeqCst);
+                f.remote.question_ms.store(1_600, SeqCst);
+                let posts = Capture::default();
+                let start = DateTime::now().timestamp_millis();
+                chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                assert!(f.messages().await.is_empty());
+                let slow = doc! {"source.id":id("wsp")};
+                let row = f.queue().find_one(slow.clone()).await.unwrap().unwrap();
+                chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                let sent = f.messages().await;
+                assert_eq!(sent.len(), 1, "oldest workspace occupied both passes");
+                assert!(sent[0].get_str("text").unwrap().contains("Request 2?"));
+                let due = row.get_datetime("chat_due").unwrap().timestamp_millis();
+                assert!((start + 60_000..start + 65_000).contains(&due));
+                assert!(!row.contains_key("chat_tries"));
+                // Force the same cutoff with a shorter remaining pass budget.
+                let rows = f.open_rows().await;
+                assert_eq!(rows[0].source.id, id("wsp"));
+                for n in 2..=24 {
+                    f.due().await;
+                    let until = tokio::time::Instant::now() + Duration::from_millis(100);
+                    chat::reserve(&f.state, &dir, &posts, &rows[..1], until)
+                        .await
+                        .unwrap();
+                    let row = f.queue().find_one(slow.clone()).await.unwrap().unwrap();
+                    assert_eq!(row.get_i32("chat_tries").unwrap(), n / 2);
+                    assert_eq!(row.contains_key("chat_due"), n < 24);
+                }
+                assert_eq!(f.open_rows().await.len(), 2);
+                assert!(posts.attempts.lock().unwrap().is_empty());
+                f.state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn notice_round5_bell_checks_twenty_four_slow_questions_with_fresh_readers() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let f = Fixture::new((1..=24).map(|n| remote_question(n, false)).collect()).await;
+                discovery::scan(&f.state, &f.dir().await).await.unwrap();
+                f.remote.question_ms.store(1000, SeqCst);
+                let user = &f.remote.owner;
+                let summary = Box::pin(feed::human_summary(&f.state, user, false, true))
+                    .await
+                    .unwrap();
+                let page = Box::pin(feed::list(
+                    &f.state,
+                    user,
+                    &feed::ListQuery {
+                        limit: 30,
+                        include_workspace_asks: true,
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .unwrap();
+                assert_eq!((summary.unread_count, page.items.len()), (24, 24));
+                assert!(page.next_cursor.is_none());
+                assert!(page.items.iter().all(|i| i.preview.starts_with("Request ")));
+                let sizes = f
+                    .remote
+                    .preview_tokens
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .copied()
+                    .collect::<Vec<_>>();
+                assert_eq!(sizes, vec![8; 6]);
+                assert_eq!(f.remote.peak_reads.load(SeqCst), 8);
+                f.state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn notice_round5_bell_counts_unavailable_and_keeps_its_place() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let f = Fixture::ready_pair().await;
+                f.remote.fail_first.store(true, SeqCst);
+                let user = &f.remote.owner;
+                let summary = feed::human_summary(&f.state, user, false, true)
+                    .await
+                    .unwrap();
+                assert_eq!(summary.unread_count, 2);
+                let items = f.list(user).await;
+                assert_eq!(items.len(), 2);
+                let hidden = items
+                    .iter()
+                    .find(|item| item.url.ends_with(&id("ask")))
+                    .unwrap();
+                assert_eq!(hidden.preview, "Workspace details unavailable");
+                assert_eq!(hidden.reason.as_deref(), Some("workspace_unavailable"));
+                assert_eq!(hidden.actor.name, "The workspace");
+                assert_eq!(hidden.title, "Workspace");
+                assert!(items.iter().any(|item| item.preview == "Request 2?"));
+                f.remote.fail_first.store(false, SeqCst);
+                assert!(
+                    f.list(user)
+                        .await
+                        .iter()
+                        .any(|item| item.preview == "Request 1?")
+                );
+                f.state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn notice_round5_restart_after_acceptance_records_one_neutral_event() {
+    use crate::models::channel_text_delivery::TextPartState;
+    use crate::services::channel_text_delivery as journal;
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let posts = Capture::default();
+                let f = Fixture::reserved(&posts).await;
+                let gate = f.pending().await.unwrap();
+                let occurrence = gate.get_str("occurrence").unwrap();
+                let db = &f.state.db;
+                let plan =
+                    journal::begin(db, "accepted", &f.remote.owner, occurrence, "original", 1)
+                        .await
+                        .unwrap();
+                let journal::PartClaim::Send(first) = journal::claim(db, &plan, 0).await.unwrap()
+                else {
+                    panic!()
+                };
+                journal::finish(
+                    db,
+                    &plan,
+                    0,
+                    &first,
+                    TextPartState::Sent,
+                    Some("sent"),
+                    Some("outbound"),
+                )
+                .await
+                .unwrap();
+                let dir = f.dir().await;
+                let (a, b) = tokio::join!(
+                    Box::pin(chat::sweep(&f.state, &dir, &posts)),
+                    Box::pin(chat::sweep(&f.state, &dir, &posts))
+                );
+                a.unwrap();
+                b.unwrap();
+                chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                let messages = f.messages().await;
+                assert_eq!(messages.len(), 1);
+                let event = &messages[0];
+                assert_eq!(event.get_str("_id").unwrap(), occurrence);
+                assert_eq!(event.get_str("user_id").unwrap(), f.remote.owner);
+                assert_eq!(
+                    event.get_str("text").unwrap(),
+                    "A workspace reminder was sent."
+                );
+                assert!(!event.contains_key("turn_metadata"));
+                assert!(posts.attempts.lock().unwrap().is_empty());
+                assert!(f.pending().await.is_none());
                 f.state.db.drop().await.unwrap();
             }),
         )

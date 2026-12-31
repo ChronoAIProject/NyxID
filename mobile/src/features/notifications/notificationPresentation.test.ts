@@ -318,3 +318,11 @@ test("workspace request sender and title fallbacks use the current language", ()
     setAppTranslationLanguage("en");
   }
 });
+
+test("localizes unavailable workspace previews in the bell", (t) => {
+  t.after(() => setAppTranslationLanguage("en"));
+  setAppTranslationLanguage("zh-CN");
+  const item = row({ kind: "needs_decision", reason: "workspace_unavailable",
+    source: { type: "workspace_ask", id: "w" }, preview: "Workspace details unavailable" });
+  assert.equal(notificationPreview(item), "工作区详细信息不可用");
+});

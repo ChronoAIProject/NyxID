@@ -48,7 +48,11 @@ Reading or closing a revision prevents rediscovery of that same revision.
 The queue stores no title or preview.
 Open asks have no card deadline. The worker renews their retention while
 they remain open. List, summary, push and chat recheck the current
-recipient and source. The activity window does not limit ask counts.
+recipient and source. List and summary check up to eight previews at a
+time. Each batch gets a fresh delegated credential and stops before it
+expires. A temporary failure keeps the open row in place and preserves
+its unread count. It exposes only the stored references and generic
+labels, with no question text. The activity window does not limit ask counts.
 
 A workspace limit uses `agent_update` with reason `workspace_limit`.
 Its source is the fixed event in the agent owner's private NyxBot conversation.
@@ -197,7 +201,8 @@ With `workspace-asks-v1`, a live workspace request has `source.type`
 of `workspace_ask`, the workspace in `source.id`, `source.ask_id` and
 optional `source.work_item_id`. Its reason is `workspace_question`,
 `workspace_review`, `workspace_routing`, `workspace_decision` or
-`workspace_detail` for a decision with free text. Optional
+`workspace_detail` for a decision with free text. A temporary failure
+uses `workspace_unavailable` and “Workspace details unavailable”. Optional
 `source.sender_fallback` and `source.title_fallback` identify generic
 workspace labels for localization. The accessible row name includes
 the question or localized request preview.

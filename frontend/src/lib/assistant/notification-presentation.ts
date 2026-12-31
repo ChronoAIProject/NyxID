@@ -160,6 +160,7 @@ export function workspaceNames(
 }
 
 export function workspaceQuestion(kind: string, question: string, t = translateUi) {
+  if (kind === "unavailable") return t("Workspace details unavailable");
   if (kind === "review") return t("Review the result");
   if (kind === "routing") return t("Choose a worker");
   if (kind === "decision") return t("Decision needed");

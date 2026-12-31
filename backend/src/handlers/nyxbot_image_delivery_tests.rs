@@ -4424,6 +4424,10 @@ async fn notice_round4_each_refused_payload_has_one_immutable_plan() {
         .expect(65)
         .mount(&server)
         .await;
+    let journal = f
+        .state
+        .db
+        .collection::<bson::Document>(crate::models::channel_text_delivery::COLLECTION_NAME);
     for n in 0..65 {
         let occurrence = Uuid::new_v4().to_string();
         workspace_claim(&f, &occurrence).await;
@@ -4448,13 +4452,24 @@ async fn notice_round4_each_refused_payload_has_one_immutable_plan() {
             send(text).await.unwrap_err().retry_after_seconds(),
             Some(31)
         );
-        assert!(send("Changed").await.is_err());
+        // A live refusal delay also blocked replacement in the old planner.
+        let expired = journal
+            .update_one(
+                doc! {"source_id":&occurrence,"retry_at":{"$gt":bson::DateTime::now()}},
+                doc! {"$set":{"retry_at":bson::DateTime::from_millis(0)}},
+            )
+            .await
+            .unwrap();
+        assert_eq!(expired.modified_count, 1);
+        assert!(
+            matches!(
+                send("Changed").await,
+                Err(crate::errors::AppError::Conflict(_))
+            ),
+            "an expired refusal must not allow a new plan under the old key"
+        );
     }
     server.verify().await;
-    let journal = f
-        .state
-        .db
-        .collection::<bson::Document>(crate::models::channel_text_delivery::COLLECTION_NAME);
     assert_eq!(
         journal
             .count_documents(
@@ -4507,9 +4522,11 @@ async fn notice_round3_workspace_rate_refusals_defer_the_exact_journal_part() {
             .mount(&server)
             .await;
         Mock::given(path(path_name))
-            .respond_with(
-                ResponseTemplate::new(503).set_body_json(json!({"ok":false,"error":"ratelimited"})),
-            )
+            .respond_with(ResponseTemplate::new(503).set_body_json(match platform {
+                "slack" => json!({"ok":false,"error":"is_archived"}),
+                "discord" => json!({"code":50001,"message":"Missing Access"}),
+                _ => json!({"code":230002}),
+            }))
             .expect(1)
             .mount(&server)
             .await;

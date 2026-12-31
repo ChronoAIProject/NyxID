@@ -407,12 +407,10 @@ for sent, uncertain, refused and unattempted parts. A fully delivered status
 requires a confirmed receipt for every text part.
 
 A [private workspace reminder](chat/14-guild.md#answering-workspace-asks)
-can lose questions while a post waits. Only when every part remains
-pending without a preparation claim and any retry delay has elapsed can
-the worker atomically refuse the first part and record a single successor
-plan for the same owner, occurrence and bound chat. The original key, hash
-and receipts stay intact. Older workers see a refused first part. A sent,
-sending or uncertain part prevents replacement.
+uses one immutable plan per attempt. A confirmed non-send of the first
+part dissolves the group. Each open question can join a fresh attempt
+after its own delay. The original key and payload stay bound even after
+the delay expires. Any sent or possibly sent part ends the group.
 
 Saved manager replies (personal, public and FAQ) and scheduled chat results keep
 text parts `pending` while preparing. An additive preparation holds an exact

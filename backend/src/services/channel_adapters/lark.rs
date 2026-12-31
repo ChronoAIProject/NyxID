@@ -1378,6 +1378,7 @@ impl PlatformAdapter for LarkFamilyAdapter {
                 ))
             })?;
         let status = response.status();
+        super::workspace_response(status)?;
         let retry_after = super::retry_after(&response);
         if super::workspace_post() && status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             return Err(AppError::RateLimitedWithRetry { retry_after });
@@ -1392,11 +1393,12 @@ impl PlatformAdapter for LarkFamilyAdapter {
 
         // Lark success: { "code": 0, "data": { "message_id": "..." } }
         let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-        if super::workspace_post()
-            && (status.is_success() || status.is_client_error())
-            && matches!(code, 230020 | 99991400)
-        {
-            return Err(AppError::RateLimitedWithRetry { retry_after });
+        if super::workspace_post() {
+            match code {
+                230020 | 99991400 => return Err(AppError::RateLimitedWithRetry { retry_after }),
+                0 | 230002 => {}
+                _ => return Err(crate::services::channel_text_delivery::unconfirmed()),
+            }
         }
         if code != 0 {
             let msg = resp

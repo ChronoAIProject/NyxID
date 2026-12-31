@@ -673,11 +673,17 @@ async fn send_component(
         Ok(response) => response,
         Err(failure) => {
             *uncertain = !failure.confirmed_refusal;
-            if super::workspace_post()
-                && !components.is_empty()
-                && failure.error.retry_after_seconds().is_some()
-            {
-                return Err(crate::services::channel_text_delivery::unconfirmed());
+            if super::workspace_post() {
+                if !failure.confirmed_refusal || !components.is_empty() {
+                    return Err(crate::services::channel_text_delivery::unconfirmed());
+                }
+                // The private planner journals this as Refused. Keep a
+                // rate refusal's structured delay on the pending part.
+                if failure.error.retry_after_seconds().is_none() {
+                    return Err(AppError::ChannelConversationNotReachable(
+                        "WhatsApp refused the message".into(),
+                    ));
+                }
             }
             return Err(failure.error);
         }

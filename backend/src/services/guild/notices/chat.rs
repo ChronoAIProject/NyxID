@@ -50,6 +50,12 @@ struct Gate {
     workspace: String,
     occurrence: String,
     pending_at: DateTime,
+    #[serde(default)]
+    agent: String,
+    #[serde(default)]
+    home: String,
+    #[serde(default)]
+    language: NoticeLanguage,
 }
 
 impl Audience<'_> {
@@ -199,7 +205,10 @@ async fn check(audience: &Audience<'_>, row: &Row) -> AppResult<Option<Preview>>
     };
     if linked(db, row, &view).await? {
         db.collection::<Document>(COLLECTION)
-            .update_one(doc! {"_id":&row.id}, doc! {"$unset":{"chat_due":1}})
+            .update_one(
+                doc! {"_id":&row.id},
+                doc! {"$unset":{"chat_due":1,"chat_cutoffs":1}},
+            )
             .await?;
         return Ok(None);
     }
@@ -212,28 +221,38 @@ fn retry(floor: DateTime) -> Vec<Document> {
     let wait = doc! {"$arrayElemAt":[[30,60,120,240,480,960],{"$min":[5,{"$subtract":["$chat_tries",1]}]}]};
     vec![
         doc! {"$set":{"chat_tries":{"$add":[{"$ifNull":["$chat_tries",0]},1]}}},
-        doc! {"$set":{"chat_try":"$$REMOVE","chat_due":{"$cond":[
+        doc! {"$set":{"chat_try":"$$REMOVE","chat_cutoffs":"$$REMOVE","chat_due":{"$cond":[
             {"$gte":["$chat_tries",MAX_TRIES]},"$$REMOVE",
             {"$max":[floor,{"$dateAdd":{"startDate":DateTime::now(),"unit":"second","amount":wait}}]}
         ]}}},
     ]
 }
 
-async fn postpone(db: &Database, ids: Vec<&String>) -> AppResult<()> {
-    let mut filter = due();
+async fn postpone(db: &Database, ids: Vec<&String>, cutoff: Option<DateTime>) -> AppResult<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut filter = open_filter();
     filter.insert("_id", doc! {"$in":ids});
+    if let Some(at) = cutoff {
+        // The first interruption leaves the provisional time in place.
+        filter.extend(doc! {"chat_due":at,"chat_cutoffs":{"$gte":2}});
+    } else {
+        filter.insert("chat_cutoffs", doc! {"$exists":true});
+    }
     db.collection::<Document>(COLLECTION)
-        .update_many(filter, retry(DateTime::now()))
+        .update_many(filter, retry(cutoff.unwrap_or_else(DateTime::now)))
         .await?;
     Ok(())
 }
 
-// Keep completed checks in the original order. Dropping an unfinished
-// future at the cutoff leaves that question due, without charging a try.
+// Keep completed checks in the original order and charge interruptions
+// only to the questions we could not finish.
 async fn eligible(
     audience: &Audience<'_>,
     rows: &[Row],
     until: Instant,
+    rotated: DateTime,
 ) -> AppResult<Option<(Preview, Vec<String>)>> {
     let jobs = rows
         .iter()
@@ -248,7 +267,9 @@ async fn eligible(
     let mut checks = stream::iter(jobs).buffer_unordered(8);
     let mut ready = BTreeMap::new();
     let mut failed = Vec::new();
+    let mut unfinished = rows.iter().map(|r| Some(&r.id)).collect::<Vec<_>>();
     while let Ok(Some((i, result))) = timeout_at(until, checks.next()).await {
+        unfinished[i] = None;
         match result {
             Ok(Ok(Some(view))) => {
                 ready.insert(i, view);
@@ -257,9 +278,14 @@ async fn eligible(
             _ => failed.push(&rows[i].id),
         }
     }
-    if !failed.is_empty() {
-        postpone(&audience.state.db, failed).await?;
-    }
+    let db = &audience.state.db;
+    postpone(db, failed, None).await?;
+    postpone(
+        db,
+        unfinished.into_iter().flatten().collect(),
+        Some(rotated),
+    )
+    .await?;
     let ids = ready.keys().map(|i| rows[*i].id.clone()).collect();
     Ok(ready.into_values().next().map(|view| (view, ids)))
 }
@@ -282,7 +308,7 @@ pub(super) async fn reserve(
     filter.extend(doc! {"user_id":user,"source.id":workspace,"_id":{"$in":&candidates}});
     if !settings::get(db, user).await?.workspace_ask_chat {
         queue
-            .update_many(filter, doc! {"$unset":{"chat_due":1}})
+            .update_many(filter, doc! {"$unset":{"chat_due":1,"chat_cutoffs":1}})
             .await?;
         return Ok(None);
     }
@@ -299,7 +325,7 @@ pub(super) async fn reserve(
     // its last member. Never include a question that might close in 60s.
     let mut young = open_filter();
     young.extend(doc! {
-        "user_id":user,"source.id":workspace,"chat_tries":null,"chat_due":{"$gt":DateTime::now()},
+        "user_id":user,"source.id":workspace,"chat_tries":null,"chat_cutoffs":null,"chat_due":{"$gt":DateTime::now()},
         "created_at":{"$gt":DateTime::from_chrono(Utc::now()-TimeDelta::minutes(1)),"$lt":DateTime::from_chrono(first.created_at+TimeDelta::minutes(1))}
     });
     if let Some(last) = queue.find_one(young).sort(doc! {"chat_due":-1}).await? {
@@ -314,9 +340,20 @@ pub(super) async fn reserve(
         .workspace_ask
         .as_ref()
         .ok_or_else(unavailable)?;
-    // A timeout while opening the shared source affects all candidates.
-    // Once question checks start there is no group timeout that can
-    // discard their results or charge unvisited rows.
+    // Save the rotation before any remote read. A completed check or
+    // claim clears the provisional cutoff count for that question.
+    let rotated = DateTime::from_chrono(Utc::now() + TimeDelta::seconds(60));
+    let moved = queue
+        .update_many(
+            filter,
+            doc! {
+                "$set":{"chat_due":rotated},"$inc":{"chat_cutoffs":1}
+            },
+        )
+        .await?;
+    if moved.matched_count == 0 {
+        return Ok(None);
+    }
     let prepare = async {
         let Some(audience) = Audience::open(state, dir, user, workspace, source).await? else {
             return Ok(None);
@@ -341,10 +378,11 @@ pub(super) async fn reserve(
         .await?;
         Ok(Some((audience, agent, destination, home)))
     };
-    let Some((audience, agent, destination, home)) = timeout_at(until, Box::pin(prepare))
-        .await
-        .map_err(|_| unavailable())??
-    else {
+    let Ok(prepared) = timeout_at(until, Box::pin(prepare)).await else {
+        postpone(db, candidates.iter().collect(), Some(rotated)).await?;
+        return Ok(None);
+    };
+    let Some((audience, agent, destination, home)) = prepared? else {
         close(db, doc! {"_id":{"$in":candidates}}).await?;
         return Ok(None);
     };
@@ -354,7 +392,7 @@ pub(super) async fn reserve(
     } else {
         until + SEND
     };
-    let Some((view, ids)) = eligible(&audience, rows, cutoff).await? else {
+    let Some((view, ids)) = eligible(&audience, rows, cutoff, rotated).await? else {
         return Ok(None);
     };
     let language = destination
@@ -387,19 +425,14 @@ pub(super) async fn reserve(
         workspace: workspace.clone(),
         occurrence: Uuid::new_v4().to_string(),
         pending_at: DateTime::from_chrono(Utc::now() + TimeDelta::seconds(30)),
+        agent: agent.id,
+        home: home.id,
+        language,
     };
-    let mut thread = team::thread_filter_for(user, &agent);
-    thread
-        .extend(doc! {"_id":&home.id,"channel":null,"gallery_skill":null,"gallery_skillset":null});
-    let mut selected = due();
-    selected.extend(doc! {"user_id":user,"_id":{"$in":&ids}});
-    let agent_filter =
-        doc! {"_id":&agent.id,"user_id":user,"destroyed_at":null,"home_conversation_id":&home.id};
+    let mut selected = open_filter();
+    selected.extend(doc! {"user_id":user,"_id":{"$in":&ids},"chat_due":rotated});
     let attempt = Attempt {
         gate,
-        thread,
-        agent_filter,
-        agent: agent.id,
         destination,
         text,
         notice,
@@ -414,9 +447,6 @@ pub(super) async fn reserve(
 
 pub(super) struct Attempt {
     gate: Gate,
-    thread: Document,
-    agent_filter: Document,
-    agent: String,
     destination: Option<Destination>,
     text: String,
     notice: assistant_message::WorkspaceAskNotice,
@@ -439,15 +469,11 @@ impl Attempt {
         if disabled.is_some() {
             return Ok(false);
         }
-        let agent = db
-            .collection::<Document>(assistant_agent::COLLECTION_NAME)
-            .find_one(self.agent_filter.clone())
-            .projection(doc! {"_id":1})
-            .session(&mut *tx)
-            .await?;
-        if agent.is_none() {
-            return Err(unavailable());
-        }
+        let home = self
+            .gate
+            .private_thread(db, tx)
+            .await?
+            .ok_or_else(unavailable)?;
 
         let queue = db.collection::<Document>(COLLECTION);
         let id = &self.gate.id;
@@ -460,10 +486,13 @@ impl Attempt {
             claim.insert("kind", GATE);
             (
                 claim,
-                doc! {"$set":{"chat_try":&self.gate.occurrence},"$unset":{"chat_due":1}},
+                doc! {"$set":{"chat_try":&self.gate.occurrence},"$unset":{"chat_due":1,"chat_cutoffs":1}},
             )
         } else {
-            (self.gate.cooldown(), doc! {"$unset":{"chat_due":1}})
+            (
+                self.gate.cooldown(),
+                doc! {"$unset":{"chat_due":1,"chat_cutoffs":1}},
+            )
         };
         queue
             .replace_one(doc! {"_id":id}, claim)
@@ -477,47 +506,10 @@ impl Attempt {
         if consumed.matched_count != u64::from(self.notice.count) {
             return Err(unavailable());
         }
-        if external {
-            let home = db
-                .collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
-                .find_one(self.thread.clone())
-                .session(&mut *tx)
-                .await?
-                .ok_or_else(unavailable)?;
-            if !private_home(&home) {
-                return Err(unavailable());
-            }
-        } else {
-            self.record(db, tx).await?;
+        if !external {
+            self.gate.record(db, tx, &home, Some(self)).await?;
         }
         Ok(true)
-    }
-
-    async fn record(&self, db: &Database, tx: &mut mongodb::ClientSession) -> AppResult<()> {
-        let user = &self.gate.user_id;
-        let home = db
-            .collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
-            .find_one_and_update(
-                self.thread.clone(),
-                doc! {"$inc":{"message_count":1_i64},"$currentDate":{"updated_at":true}},
-            )
-            .session(&mut *tx)
-            .await?
-            .ok_or_else(unavailable)?;
-        if !private_home(&home) {
-            return Err(unavailable());
-        }
-        db.collection::<Document>(assistant_message::COLLECTION_NAME)
-            .insert_one(doc! {
-                "_id":&self.gate.occurrence,"user_id":user,"conversation_id":home.id,
-                "turn_id":&self.gate.occurrence,"seq":home.message_count+1,
-                "role":"event","origin":"event","status":"completed","created_at":DateTime::now(),
-                "turn_metadata":{"workspace_ask":bson::to_document(&self.notice).map_err(|_|unavailable())?},
-                "text":&self.text,"activities":[],"activity_total":0_i64,"attachments":[]
-            })
-            .session(tx)
-            .await?;
-        Ok(())
     }
 
     pub(super) async fn deliver(
@@ -537,7 +529,7 @@ impl Attempt {
                 state,
                 Post {
                     user: &self.gate.user_id,
-                    agent: &self.agent,
+                    agent: &self.gate.agent,
                     destination: self.destination.as_ref().ok_or_else(unavailable)?,
                     text: &self.text,
                     occurrence: &self.gate.occurrence,
@@ -564,6 +556,76 @@ fn private_home(home: &AssistantConversation) -> bool {
 }
 
 impl Gate {
+    async fn private_thread(
+        &self,
+        db: &Database,
+        tx: &mut mongodb::ClientSession,
+    ) -> AppResult<Option<AssistantConversation>> {
+        let user = &self.user_id;
+        let Some(agent) = db
+            .collection::<assistant_agent::AssistantAgent>(assistant_agent::COLLECTION_NAME)
+            .find_one(doc! {
+                "_id": &self.agent, "user_id": user,
+                "destroyed_at": null, "home_conversation_id": &self.home,
+            })
+            .session(&mut *tx)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let mut filter = team::thread_filter_for(user, &agent);
+        filter.extend(
+            doc! {"_id":&self.home,"channel":null,"gallery_skill":null,"gallery_skillset":null},
+        );
+        Ok(db
+            .collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
+            .find_one(filter)
+            .session(tx)
+            .await?
+            .filter(private_home))
+    }
+
+    async fn record(
+        &self,
+        db: &Database,
+        tx: &mut mongodb::ClientSession,
+        home: &AssistantConversation,
+        attempt: Option<&Attempt>,
+    ) -> AppResult<()> {
+        db.collection::<Document>(assistant_conversation::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":&home.id, "user_id":&self.user_id},
+                doc! {"$inc":{"message_count":1_i64},"$currentDate":{"updated_at":true}},
+            )
+            .session(&mut *tx)
+            .await?;
+        let mut event = doc! {
+            "_id":&self.occurrence,"user_id":&self.user_id,"conversation_id":&home.id,
+            "turn_id":&self.occurrence,"seq":home.message_count+1,
+            "role":"event","origin":"event","status":"completed","created_at":DateTime::now(),
+            "activities":[],"activity_total":0_i64,"attachments":[]
+        };
+        let text = if let Some(a) = attempt {
+            event.insert(
+                "turn_metadata",
+                doc! {"workspace_ask":bson::to_document(&a.notice).map_err(|_|unavailable())?},
+            );
+            a.text.as_str()
+        } else {
+            match self.language {
+                NoticeLanguage::English => "A workspace reminder was sent.",
+                NoticeLanguage::Simplified => "已发送一条工作区提醒。",
+                NoticeLanguage::Traditional => "已傳送一則工作區提醒。",
+            }
+        };
+        event.insert("text", text);
+        db.collection::<Document>(assistant_message::COLLECTION_NAME)
+            .insert_one(event)
+            .session(tx)
+            .await?;
+        Ok(())
+    }
+
     fn cooldown(&self) -> Document {
         let now = Utc::now();
         doc! {"_id":&self.id,"kind":GATE,"user_id":&self.user_id,"workspace":&self.workspace,
@@ -638,9 +700,11 @@ impl Gate {
                 .update_many(filter, doc! {"$unset":{"chat_try":1}})
                 .session(&mut *tx)
                 .await?;
-            if let Some(attempt) = attempt {
-                erasure_admission::fence_in_session(db, &self.user_id, tx).await?;
-                attempt.record(db, tx).await?;
+            // A competing settlement loses the gate write. Never recreate
+            // a deleted home or redirect the receipt to another thread.
+            erasure_admission::fence_in_session(db, &self.user_id, tx).await?;
+            if let Some(home) = self.private_thread(db, tx).await? {
+                self.record(db, tx, &home, attempt).await?;
             }
         }
         Ok(())
@@ -714,7 +778,7 @@ pub(super) async fn sweep_until(
             }
             Ok(None) => {}
             Err(_) => {
-                postpone(db, rows.iter().map(|r| &r.id).collect()).await?;
+                postpone(db, rows.iter().map(|r| &r.id).collect(), None).await?;
                 result = Err(unavailable());
             }
         }

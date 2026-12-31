@@ -734,6 +734,7 @@ impl PlatformAdapter for DiscordAdapter {
                 e.without_url()
             ))
         })?;
+        super::workspace_response(response.status())?;
         if super::workspace_post() && response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             let delay = super::retry_after(&response);
             let body = response
@@ -752,6 +753,14 @@ impl PlatformAdapter for DiscordAdapter {
             ))
         })?;
 
+        // Text creation can fail for an unknown channel, missing access,
+        // a closed DM or missing permissions. Ignore unrelated error prose.
+        if super::workspace_post()
+            && resp.get("code").is_some()
+            && !matches!(resp["code"].as_i64(), Some(10003 | 50001 | 50007 | 50013))
+        {
+            return Err(crate::services::channel_text_delivery::unconfirmed());
+        }
         // Discord returns the message object on success with an `id` field.
         // On error it returns `{ "code": ..., "message": "..." }`.
         if let Some(error_msg) = resp.get("message").filter(|_| resp.get("code").is_some()) {

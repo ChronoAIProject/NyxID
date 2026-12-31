@@ -774,6 +774,7 @@ impl PlatformAdapter for SlackAdapter {
             }
 
             let status = response.status();
+            super::workspace_response(status)?;
             let resp: serde_json::Value = response.json().await.map_err(|e| {
                 AppError::ChannelPlatformError(format!(
                     "Slack chat.postMessage response parse failed: {}",
@@ -817,6 +818,11 @@ impl PlatformAdapter for SlackAdapter {
                     return Err(slack_rate_limited(error, None));
                 }
 
+                if super::workspace_post()
+                    && (resp["ok"] != false || !UNREACHABLE_TARGET_MARKERS.contains(&error))
+                {
+                    return Err(crate::services::channel_text_delivery::unconfirmed());
+                }
                 return Err(
                     crate::services::channel_platform::classify_upstream_refusal(
                         "Slack",

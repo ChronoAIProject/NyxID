@@ -494,13 +494,16 @@ text part. Slack, Discord, Lark, Feishu, WhatsApp and X DM preserve HTTP
 the response body. X also reports a reset time. Slack can reject with
 `ok: false` and `ratelimited` or `rate_limited` on HTTP 200. Lark and
 Feishu report frequency codes 230020 and 99991400. WhatsApp reports
-130429 or 80007 on a client error. Telegram and Telegram New use
-`ok: false` and the Bot API retry delay. A part stays pending through
-credential preparation, including the Lark or Feishu token exchange.
-Only a confirmed non-send of the first part permits a fresh group.
-After message dispatch, a transport failure, 5xx or uncertain acceptance
-ends the attempt. A sent prefix also ends the group even if a later part
-is refused. Ordinary relay responses are unchanged.
+130429 or 80007 on a client error. Other confirmed WhatsApp client
+refusals before any accepted component release the group as well.
+Telegram and Telegram New use `ok: false` and the Bot API retry delay.
+A part stays pending through credential preparation, including the Lark
+or Feishu token exchange. Only a confirmed non-send of the first part
+permits a fresh group. After dispatch, confirmation requires a recognized
+refusal on a 2xx or 4xx response. A transport failure, 5xx (regardless
+of the body) or uncertain acceptance ends the attempt. A sent prefix
+also ends the group even if a later part is refused. Ordinary relay
+responses are unchanged.
 
 Audit event `channel_message_initiated` contains only `conversation_id`, `platform`, `channel_bot_id`, and `agent_api_key_id`. `channel.reply_sent` telemetry uses `reply_mode: "initiated"` with the existing 10% conversation-hash sampling. Neither audit, claims, logs, nor message rows retain text, cards, or metadata bodies (ADR-013).
 

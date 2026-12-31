@@ -10353,7 +10353,8 @@ in conversation history includes a readable `text` and optional
 `turn_metadata.workspace_ask`. This object contains `workspace`, optional
 `item`, `ask`, `count`, `kind`, `sender`, `title`, `question`, `shortened`,
 `sender_fallback` and `title_fallback`. The page builds the answer link from
-the IDs and localizes the fixed labels. The event grants no access.
+the IDs and localizes the fixed labels. Recovery after an interrupted
+send can record a neutral text-only event. The event grants no access.
 
 Reading a pending decision marks it seen without resolving its card. Mark-all
 records only scope/count audit metadata. The existing live stream adds
