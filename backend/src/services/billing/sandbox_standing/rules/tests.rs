@@ -145,7 +145,13 @@ fn restriction_start_tracks_only_transitions_into_restriction() {
             restriction_start(normal, None, CreditsExhausted, 5).unwrap(),
             Some(5)
         );
-        assert!(restriction_start(CreditsExhausted, None, normal, 4).is_err());
+        // A lost start must not keep a person with credit restricted.
+        assert_eq!(
+            restriction_start(CreditsExhausted, None, normal, 4).unwrap(),
+            None
+        );
     }
-    assert!(restriction_start(CreditsExhausted, None, CreditsExhausted, 3).is_err());
+    for lost in [None, Some(0), Some(4)] {
+        assert!(restriction_start(CreditsExhausted, lost, CreditsExhausted, 3).is_err());
+    }
 }

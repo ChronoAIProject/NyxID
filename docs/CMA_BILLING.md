@@ -144,7 +144,7 @@ The wallet, read and hint share `restricted_since_revision` for one notice
 and pause per restriction. It stays at the first restricted revision across
 low changes and outages. A normal answer, including rollout exit, clears it
 from the wallet and returns `null`. A later restriction uses its new revision.
-A restricted record missing its start gives unknown.
+A restricted record missing its start gives unknown until credit is back.
 Time renewal alone leaves the revision unchanged. Revisions survive rollout
 exit and re-entry. Record the highest revision before acknowledging delivery.
 Reread before pausing, using an unexpired answer at most ten seconds old and

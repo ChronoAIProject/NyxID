@@ -219,11 +219,7 @@ pub(super) async fn evaluate(
                 Some(v) => bson::from_bson(v).map_err(|_| unknown())?,
                 None => Previous::default(),
             };
-            if previous.revision < 0
-                || previous
-                    .restricted_since_revision
-                    .is_some_and(|start| start > previous.revision)
-            {
+            if previous.revision < 0 {
                 return Err(unknown());
             }
             let answer = if !billed.contains(owner) {

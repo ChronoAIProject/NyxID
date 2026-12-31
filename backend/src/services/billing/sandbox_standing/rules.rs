@@ -25,21 +25,22 @@ pub(crate) enum Reason {
     CreditsExhausted,
 }
 
-/// Only a published return to normal ends the current restriction.
+/// Only a published return to normal ends the current restriction. A lost start
+/// is never guessed, and it never keeps a person with credit restricted.
 pub(super) fn restriction_start(
     previous: Reason,
     start: Option<i64>,
     next: Reason,
     revision: i64,
 ) -> AppResult<Option<i64>> {
-    if previous == Reason::CreditsExhausted && start.is_none_or(|s| s <= 0 || s > revision) {
-        return Err(unknown());
+    match (previous, next) {
+        (Reason::CreditsExhausted, Reason::CreditsExhausted) => start
+            .filter(|s| (1..=revision).contains(s))
+            .map(Some)
+            .ok_or_else(unknown),
+        (_, Reason::CreditsExhausted) => Ok(Some(revision)),
+        _ => Ok(None),
     }
-    Ok(match (previous, next) {
-        (Reason::CreditsExhausted, Reason::CreditsExhausted) => start,
-        (_, Reason::CreditsExhausted) => Some(revision),
-        _ => None,
-    })
 }
 
 #[derive(Clone, Copy)]

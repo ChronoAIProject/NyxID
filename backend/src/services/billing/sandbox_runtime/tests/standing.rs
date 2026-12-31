@@ -785,5 +785,14 @@ async fn restriction_start_matches_the_hint_through_races_outage_and_recovery() 
         .unwrap();
     assert_eq!(read().await.0, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(count(&f).await, 4);
+    // Credit ends the restriction even when its start was lost.
+    change(&f, doc! {"balance_credits":Credits::from_whole(10)}).await;
+    let (status, body) = read().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["funding_state"], "normal");
+    assert_eq!(
+        body.get("restricted_since_revision"),
+        Some(&serde_json::Value::Null)
+    );
     f.db.drop().await.unwrap();
 }
