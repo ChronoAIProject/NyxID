@@ -1,4 +1,4 @@
-//! Bounded, metadata-only outcome classification for chat service tool calls.
+//! In-memory service answers and bounded outcome metadata for chat.
 //!
 //! Every `ServiceToolOutcome` is constructed through this module so stages come
 //! from a closed enum, `downstream_status` is restricted to wire responses,
@@ -10,6 +10,92 @@ use serde_json::Value;
 use crate::errors::{AppError, PoolAttemptTransportKind};
 use crate::models::assistant_conversation::ServiceToolOutcome;
 use crate::services::assistant_nyxagent::MAX_ACTIVITY_LABEL_CHARS;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ContinuationOwner {
+    Caller,
+    ExecutionProposal,
+    Workspace,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct PendingDecision {
+    pub reason: &'static str,
+    pub id: String,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub owner: ContinuationOwner,
+}
+
+impl std::fmt::Debug for PendingDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PendingDecision([REDACTED])")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopReason {
+    Denied,
+    Expired,
+    Cancelled,
+}
+
+#[derive(Debug, Default)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum Disposition {
+    Answer,
+    ToolError,
+    Waiting(PendingDecision),
+    NotSent,
+    #[default]
+    Failed,
+}
+
+#[derive(Default)]
+pub(crate) struct ServiceToolResult {
+    pub disposition: Disposition,
+    pub stop_reason: Option<StopReason>,
+    pub effects: Option<super::assistant_acknowledgement_service::ActionFacts>,
+    pub content: Vec<Value>,
+    pub is_error: bool,
+    pub message: Option<String>,
+}
+
+impl std::fmt::Debug for ServiceToolResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceToolResult")
+            .field("disposition", &self.disposition)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ProgramCall {
+    pub result: ServiceToolResult,
+    pub pending: Option<PendingDecision>,
+}
+
+tokio::task_local! {
+    pub(crate) static PROGRAM_CALL: std::cell::RefCell<ProgramCall>;
+}
+
+pub(crate) fn program_active() -> bool {
+    PROGRAM_CALL.try_with(|_| ()).is_ok()
+}
+
+pub(super) fn pending_decision(
+    reason: &'static str,
+    id: &str,
+    expires_at: chrono::DateTime<chrono::Utc>,
+) {
+    let _ = PROGRAM_CALL.try_with(|slot| {
+        slot.borrow_mut().pending = Some(PendingDecision {
+            reason,
+            id: id.to_owned(),
+            expires_at,
+            owner: ContinuationOwner::Caller,
+        })
+    });
+}
 
 /// Maximum downstream error body inspected for a safe machine error code.
 pub const MAX_DOWNSTREAM_ERROR_BODY_BYTES: usize = 64 * 1024;
@@ -47,7 +133,7 @@ impl ServiceToolStage {
 }
 
 /// Complete service and proxy responses use the same refusal rule.
-pub(super) fn workspace_response_settled(ok: bool, status: u16) -> bool {
+pub(crate) fn workspace_response_settled(ok: bool, status: u16) -> bool {
     match status {
         200..=299 => ok,
         400..=407 | 409..=499 => true,

@@ -164,8 +164,18 @@ point of construction. Never strip similarly named provider fields or
 reassemble an answer from chat pages. Keep transport headers, control
 handles, receipts, traces and internal diagnostics on the host.
 
-The handler returns a typed disposition to the coordinator. A wait carries
-the existing decision reference, expiry and owner of continuation. A
+The handler-owned [program adapter](../backend/src/handlers/mcp_transport/program.rs)
+returns a `ServiceToolResult` with `Answer`, `ToolError`, `Waiting`, `NotSent`
+or `Failed`. Its `effects` come from the prepared operation when available.
+`program_answer` returns the byte count with the value or rejection. The
+public failure message travels separately so the coordinator can preserve
+it unchanged. Waits and pre-send refusals have no program value.
+
+A wait carries the existing decision reference, expiry and owner of
+continuation. A chat program cannot supply an `acknowledgement_id`.
+An unsent connected wait records denial, expiry or cancellation in
+`stop_reason`. The coordinator consumes the original ordered `content`
+blocks, including unparsed text, independently of conversion. A
 pre-send refusal requires positive evidence. A known answer carries the
 business blocks, public failure message if any, and `isError`. Any other
 outcome is indeterminate. Never infer the disposition from status 200,

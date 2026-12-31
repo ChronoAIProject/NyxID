@@ -322,6 +322,13 @@ async fn activity_card(
 ) -> AppResult<Value> {
     super::assistant_activity_decision::bind(db, chat, "shared_consent", &row.id, false, None)
         .await?;
+    if let Some(expires_at) = row.expires_at.filter(|at| *at > Utc::now()) {
+        super::service_tool_outcome::pending_decision(
+            "shared_connection_consent_required",
+            &row.id,
+            expires_at,
+        );
+    }
     Ok(card(row))
 }
 

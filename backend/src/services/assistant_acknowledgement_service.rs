@@ -4557,6 +4557,13 @@ pub fn presentation_status(row: &AssistantAcknowledgement) -> &str {
 
 pub fn refusal(row: &AssistantAcknowledgement) -> Value {
     let status = presentation_status(row);
+    if status == "pending" {
+        super::service_tool_outcome::pending_decision(
+            "acknowledgement_required",
+            &row.id,
+            row.expires_at,
+        );
+    }
     let review_path = super::assistant_links::AssistantPage::ReviewCard {
         conversation: &row.conversation_id,
         card: &row.id,

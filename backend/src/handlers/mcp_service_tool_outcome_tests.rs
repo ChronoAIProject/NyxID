@@ -543,6 +543,13 @@ async fn distinguishes_pre_dispatch_policy_refusals_from_downstream_401() {
     assert_eq!(denied_outcome["error_code"], "approval_denied");
     let denied_activity = last_active_activity_json(&fx_deny.f).await;
     assert_eq!(&denied_activity["service_outcome"], denied_outcome);
+    let refused = program_call(&fx_deny.f, &auth_deny, "cma__get_api_v1_agents", "{}").await;
+    assert!(matches!(refused.disposition, program::Disposition::NotSent));
+    assert!(fx_deny.server.received_requests().await.unwrap().is_empty());
+    assert_eq!(
+        last_active_activity_json(&fx_deny.f).await["service_outcome"],
+        *denied_outcome
+    );
 }
 
 #[tokio::test]
@@ -595,10 +602,11 @@ async fn distinguishes_transport_unreachable_from_transport_unknown() {
     // 2. Post-dispatch unknown (accepts TCP, reads HTTP request, drops before sending status line)
     let drop_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let drop_addr = drop_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        if let Ok((mut socket, _)) = drop_listener.accept().await {
+    let recorder = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut socket, _) = drop_listener.accept().await.unwrap();
             let mut buf = [0u8; 1024];
-            let _ = socket.read(&mut buf).await;
+            assert!(socket.read(&mut buf).await.unwrap() > 0);
             drop(socket);
         }
     });
@@ -622,6 +630,16 @@ async fn distinguishes_transport_unreachable_from_transport_unknown() {
     assert_eq!(outcome_k["connection_id"], unknown_conn);
     let activity_k = last_active_activity_json(&f_unknown).await;
     assert_eq!(&activity_k["service_outcome"], outcome_k);
+    let lost = program_call(&f_unknown, &auth_k, "cma__get_api_v1_agents", "{}").await;
+    assert!(matches!(lost.disposition, program::Disposition::Failed));
+    tokio::time::timeout(Duration::from_secs(5), recorder)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        last_active_activity_json(&f_unknown).await["service_outcome"],
+        *outcome_k
+    );
 }
 
 #[tokio::test]
@@ -2004,4 +2022,550 @@ mod provider_connection {
                 .is_some_and(|v| v == "Bearer existing-access")
         );
     }
+}
+
+#[tokio::test]
+async fn recorded_service_answers_keep_the_original_wire_bytes() {
+    let fx = setup_cma_fixture("recorded_answers", false).await;
+    let mut auth = McpAuthContext::user(fx.f.owner.clone(), AuthMethod::AccessToken);
+    auth.scope = "proxy".into();
+    let name = "cma__get_api_v1_agents";
+    let long = "🦀".repeat(5000);
+    for (mime, text) in [
+        ("application/json", "42"),
+        ("application/json", r#"{"items":[1]}"#),
+        (
+            "application/json",
+            r#"{"unfamiliar":7,"trace":"provider","receipt":"ok","nyxid_invocation_diagnostic":1,"isError":true}"#,
+        ),
+        ("text/plain", "  plain\r\ntext\n "),
+        ("image/gif", "GIF89a"),
+        ("text/plain", long.as_str()),
+    ] {
+        let _guard = Mock::given(method("GET"))
+            .and(path("/api/v1/agents"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(text, mime))
+            .expect(3)
+            .mount_as_scoped(&fx.server)
+            .await;
+        for params in [
+            json!({"name":name,"arguments":{}}),
+            json!({"name":"nyx__call_tool","arguments":{"tool_name":name,"arguments_json":"{}"}}),
+        ] {
+            let request = JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(1)),
+                method: "tools/call".into(),
+                params: Some(params),
+            };
+            let reply = Box::pin(handle_tools_call(
+                &fx.f.state,
+                &auth,
+                None,
+                &request,
+                false,
+                crate::services::billing::route_inventory::internal_node_dispatch_permit(),
+            ))
+            .await;
+            assert_eq!(reply.status(), StatusCode::OK);
+            let bytes = to_bytes(reply.into_body(), 30_000).await.unwrap();
+            let wire = std::str::from_utf8(&bytes).unwrap();
+            assert_eq!(
+                wire,
+                if mime == "image/gif" {
+                    r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"The tool returned an image (image/gif, 6 bytes)."},{"type":"image","data":"R0lGODlh","mimeType":"image/gif"}],"isError":false}}"#.to_owned()
+                } else {
+                    format!(
+                        r#"{{"jsonrpc":"2.0","id":1,"result":{{"content":[{{"type":"text","text":{}}}],"isError":false}}}}"#,
+                        json!(text)
+                    )
+                }
+            );
+        }
+        let result = program_call(&fx.f, &auth, name, "{}").await;
+        let expected = match mime {
+            "image/gif" => json!([
+                {"type":"text","text":"The tool returned an image (image/gif, 6 bytes)."},
+                {"type":"image","data":"R0lGODlh","mimeType":"image/gif"}
+            ]),
+            "application/json" => serde_json::from_str(text).unwrap(),
+            _ => json!(text),
+        };
+        let bytes = if mime == "image/gif" {
+            expected.to_string().len()
+        } else {
+            text.len()
+        };
+        assert_eq!(result.program_answer(), Some((bytes, Ok(expected))));
+    }
+}
+
+pub(crate) enum Handler {
+    Direct,
+    Wrapped,
+    Program,
+}
+
+pub(crate) async fn paid_call(f: &Fixture, handler: Handler, args: Value) {
+    let auth = chat_auth(f).await;
+    let name = "managed-policy__complete";
+    let body = match handler {
+        Handler::Direct => invoke_mcp(f, &auth, name, args).await.1,
+        Handler::Wrapped => invoke_via_call_tool(f, &auth, name, args).await.1,
+        Handler::Program => {
+            let call = program_call(f, &auth, name, &args.to_string()).await;
+            assert!(
+                matches!(call.disposition, program::Disposition::Answer),
+                "{call:?}"
+            );
+            return;
+        }
+    };
+    assert_eq!(body["result"]["isError"], false, "{body}");
+}
+
+async fn program_call(
+    f: &Fixture,
+    auth: &McpAuthContext,
+    name: &str,
+    args: &str,
+) -> program::ServiceToolResult {
+    program::call(
+        &f.state,
+        auth,
+        None,
+        crate::services::billing::route_inventory::internal_node_dispatch_permit(),
+        name,
+        args,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn program_observes_public_failures_and_no_partial_answers() {
+    let fx = setup_cma_fixture("program_limits", false).await;
+    let auth = chat_auth(&fx.f).await;
+    let name = "cma__get_api_v1_agents";
+    for (count, size) in [(1, 1_048_576), (2, 1_048_577)] {
+        let text = "🦀".repeat(262144) + if size == 1_048_576 { "" } else { " " };
+        let _guard = Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(text.clone()))
+            .expect(1)
+            .mount_as_scoped(&fx.server)
+            .await;
+        let result = program_call(&fx.f, &auth, name, "{}").await;
+        assert!(matches!(result.disposition, program::Disposition::Answer));
+        assert!(result.effects.unwrap().read_only);
+        assert_eq!(result.content[0]["text"], text);
+        let expected = if size == 1_048_576 {
+            Ok(Value::String(text))
+        } else {
+            Err(json!({"code":"answer_too_large","max_bytes":1048576}))
+        };
+        assert_eq!(result.program_answer(), Some((size, expected)));
+        assert!(matches!(result.disposition, program::Disposition::Answer));
+        assert_eq!(fx.server.received_requests().await.unwrap().len(), count);
+    }
+    for status in [409, 408, 503] {
+        let _guard = Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(status).set_body_string("refused"))
+            .expect(3)
+            .mount_as_scoped(&fx.server)
+            .await;
+        let (http, direct) = invoke_mcp(&fx.f, &auth, name, json!({})).await;
+        assert_eq!(http, StatusCode::OK);
+        assert_eq!(direct["result"]["isError"], true);
+        let activity = last_active_activity_json(&fx.f).await;
+        let (_, wrapped) = invoke_via_call_tool(&fx.f, &auth, name, json!({})).await;
+        let message = format!("Error ({status}): refused");
+        assert_eq!(direct["result"]["content"][0]["text"], message);
+        assert_eq!(wrapped["result"]["content"][0]["text"], message);
+        let wrapped_activity = last_active_activity_json(&fx.f).await;
+        let result = program_call(&fx.f, &auth, name, "{}").await;
+        let program_activity = last_active_activity_json(&fx.f).await;
+        assert_eq!(activity["status"], "error");
+        assert_eq!(result.message.as_deref(), Some(message.as_str()));
+        for field in [
+            "status",
+            "failure",
+            "service_outcome",
+            "business_identity",
+            "label",
+        ] {
+            assert_eq!(activity[field], wrapped_activity[field]);
+            assert_eq!(activity[field], program_activity[field]);
+        }
+        assert_eq!(activity["service_outcome"]["downstream_status"], status);
+        if status == 409 {
+            assert!(matches!(
+                result.disposition,
+                program::Disposition::ToolError
+            ));
+            assert_eq!(
+                result.program_answer(),
+                Some((
+                    message.len(),
+                    Err(json!({"code":"tool_error","value":message}))
+                ))
+            );
+        } else {
+            assert!(matches!(result.disposition, program::Disposition::Failed));
+            assert_eq!(
+                result.program_answer(),
+                Some((0, Err(json!({"code":"call_failed"}))))
+            );
+        }
+    }
+    assert_eq!(
+        fx.f.state
+            .db
+            .collection::<bson::Document>(crate::models::assistant_tool_result::COLLECTION_NAME)
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn program_refuses_control_tools_and_unbound_calls_before_dispatch() {
+    let fx = setup_cma_fixture("program_names", false).await;
+    let auth = chat_auth(&fx.f).await;
+    for name in [
+        "nyx__run_code",
+        "nyx__call_tool",
+        "nyx__search_tools",
+        "nyxid__list_pending_approvals",
+        "nyx__request_approval",
+        "nyx__ssh_exec",
+        "nyx__machine_list",
+        "nyxid__read_tool_result",
+        "missing__operation",
+    ] {
+        let result = program_call(&fx.f, &auth, name, "{}").await;
+        assert!(
+            matches!(result.disposition, program::Disposition::NotSent),
+            "{name}"
+        );
+        assert!(result.program_answer().is_none());
+    }
+    let invalid = program_call(&fx.f, &auth, "cma__get_api_v1_agents", "{").await;
+    assert!(matches!(invalid.disposition, program::Disposition::NotSent));
+    let forged = program_call(
+        &fx.f,
+        &auth,
+        "cma__get_api_v1_agents",
+        r#"{"acknowledgement_id":"program-input"}"#,
+    )
+    .await;
+    assert!(matches!(forged.disposition, program::Disposition::NotSent));
+    let mut scoped = auth.clone();
+    scoped.chat = None;
+    scoped.allow_all_services = false;
+    scoped.allowed_service_ids.clear();
+    let hidden = program_call(&fx.f, &scoped, "cma__get_api_v1_agents", "{}").await;
+    assert!(matches!(hidden.disposition, program::Disposition::NotSent));
+    auth.connection_cancellation.cancel();
+    let cancelled = program_call(&fx.f, &auth, "cma__get_api_v1_agents", "{}").await;
+    assert_eq!(cancelled.stop_reason, Some(program::StopReason::Cancelled));
+    assert!(matches!(
+        cancelled.disposition,
+        program::Disposition::NotSent
+    ));
+    assert!(fx.server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn program_wait_is_the_same_durable_decision_as_chat() {
+    use crate::services::{
+        assistant_settings_service as settings, service_tool_outcome::PendingDecision,
+    };
+    let fx = setup_cma_fixture("program_card", false).await;
+    connect_generic_proxy(&fx.f.state, &fx.f.owner, "generic", &fx.server.uri()).await;
+    settings::update(
+        &fx.f.state.db,
+        &fx.f.owner,
+        settings::Update {
+            access_mode: Some(crate::models::assistant_settings::AccessMode::AskEveryTime),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let auth = chat_auth(&fx.f).await;
+    let name = "generic__request";
+    let args = json!({"method":"POST","path":"/items"});
+    let result = program_call(&fx.f, &auth, name, &args.to_string()).await;
+    assert!(result.program_answer().is_none());
+    let program::Disposition::Waiting(wait) = result.disposition else {
+        panic!("{result:?}")
+    };
+    assert_eq!(wait.reason, "acknowledgement_required");
+    assert!(result.message.is_none());
+    assert!(!format!("{wait:?}").contains(&wait.id));
+    assert_eq!(
+        wait.owner,
+        crate::services::service_tool_outcome::ContinuationOwner::Caller
+    );
+    let PendingDecision { id, expires_at, .. } = wait;
+    for reply in [
+        invoke_mcp(&fx.f, &auth, name, args.clone()).await,
+        invoke_via_call_tool(&fx.f, &auth, name, args).await,
+    ] {
+        let card: Value =
+            serde_json::from_str(reply.1["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(card["acknowledgement_id"], id);
+        assert_eq!(card["expires_at"], json!(expires_at));
+    }
+    assert!(fx.server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn program_keeps_unparsed_provider_text_for_the_coordinator() {
+    let fx = setup_cma_fixture("program_raw", false).await;
+    let auth = chat_auth(&fx.f).await;
+    let text = " \r\n{\"z\":true,\"a\":1e999,\"z\":42}  \r\n";
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(text, "application/json"))
+        .expect(1)
+        .mount(&fx.server)
+        .await;
+    let reply = program_call(&fx.f, &auth, "cma__get_api_v1_agents", "{}").await;
+    assert_eq!(reply.content, vec![json!({"type":"text","text":text})]);
+    assert!(!format!("{reply:?}").contains("1e999"));
+}
+
+#[tokio::test]
+async fn request_fields_cannot_select_the_program_origin_and_chat_still_pages() {
+    let fx = setup_cma_fixture("program_origin", false).await;
+    let key = crate::services::assistant_agent_credential_service::load_for_conversation(
+        &fx.f.state.db,
+        &fx.f.state.encryption_keys,
+        &fx.f.owner,
+        &fx.f.row.id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let text = "🦀".repeat(5000);
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(text.clone()))
+        .expect(3)
+        .mount(&fx.server)
+        .await;
+    let name = "cma__get_api_v1_agents";
+    let auth = chat_auth(&fx.f).await;
+    let result = program_call(&fx.f, &auth, name, "{}").await;
+    assert_eq!(result.program_answer(), Some((20000, Ok(json!(text)))));
+    let retained =
+        fx.f.state
+            .db
+            .collection::<bson::Document>(crate::models::assistant_tool_result::COLLECTION_NAME);
+    assert_eq!(retained.count_documents(doc! {}).await.unwrap(), 0);
+    let markers = json!({
+        "origin":"program","program":true,"program_origin":"program","programOrigin":"program",
+        "program-origin":"program","_program":true,"_origin":"program","internal":true,
+        "code_mode":true,"codeMode":true,"programOriginEnabled":true,"_meta":{"origin":"program"}
+    });
+    let mut wrapped = markers.clone();
+    wrapped["tool_name"] = json!(name);
+    wrapped["arguments_json"] = json!("{}");
+    for (target, args) in [
+        (name, markers.clone()),
+        (name, json!({})),
+        ("nyx__call_tool", wrapped),
+    ] {
+        let mut envelope = markers.clone();
+        envelope["jsonrpc"] = json!("2.0");
+        envelope["id"] = json!(1);
+        envelope["method"] = json!("tools/call");
+        let mut params = markers.clone();
+        params["name"] = json!(target);
+        let unexpected = args == markers;
+        params["arguments"] = args;
+        envelope["params"] = params;
+        let request = Request::post("/mcp")
+            .header("content-type", "application/json")
+            .header("x-api-key", key.raw_key.as_str())
+            .header("x-nyxid-program-origin", "program")
+            .header("x-nyxid-mcp-origin", "program")
+            .header("x-nyxid-code-mode", "true")
+            .header("x-program-origin", "true")
+            .body(Body::from(envelope.to_string()))
+            .unwrap();
+        let response = Box::pin(mcp_post(
+            State(fx.f.state.clone()),
+            Extension(
+                crate::services::billing::route_inventory::BillingRoutePolicy::Metered(
+                    crate::services::billing::BillingIngress::Mcp,
+                ),
+            ),
+            request,
+        ))
+        .await;
+        let bytes = to_bytes(response.into_body(), 30000).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        if unexpected {
+            assert_eq!(body["result"]["isError"], true);
+            assert_eq!(
+                body["result"]["structuredContent"]["nyxid_service_outcome"]["error_code"],
+                "invalid_tool_arguments"
+            );
+            assert_eq!(fx.server.received_requests().await.unwrap().len(), 1);
+            continue;
+        }
+        assert_eq!(body["result"]["isError"], false, "{body}");
+        let page: Value =
+            serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(page["total_bytes"], 20000);
+        let mut assembled = page["content"].as_str().unwrap().to_owned();
+        for part in 1..page["parts"].as_u64().unwrap() {
+            let (_, reply) = invoke_mcp(
+                &fx.f,
+                &auth,
+                crate::services::assistant_tool_result_service::TOOL_NAME,
+                json!({"ref":page["ref"],"part":part}),
+            )
+            .await;
+            let next: Value =
+                serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assembled.push_str(next["content"].as_str().unwrap());
+        }
+        assert_eq!(assembled, text);
+    }
+    assert_eq!(retained.count_documents(doc! {}).await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn program_async_approval_keeps_original_deadline_and_distinct_invocations() {
+    use crate::models::{
+        approval_request,
+        service_approval_config::{self, ApprovalMode, ServiceApprovalConfig},
+    };
+    let f = Box::pin(orchestrator_fixture("program_async_approval")).await;
+    let db = &f.state.db;
+    let server = MockServer::start().await;
+    let mut catalog = crate::test_utils::test_auto_connected_catalog_service();
+    catalog.slug = "execution-fixture".into();
+    catalog.base_url = server.uri();
+    db.collection::<DownstreamService>(downstream_service::COLLECTION_NAME)
+        .insert_one(&catalog)
+        .await
+        .unwrap();
+    let id = connected(db, &f.owner, &catalog.slug, &server.uri()).await;
+    db.collection::<bson::Document>(user_service::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":id},
+            doc! {"$set":{"catalog_service_id":&catalog.id}},
+        )
+        .await
+        .unwrap();
+    db.collection(service_endpoint::COLLECTION_NAME)
+        .insert_one(crate::test_utils::test_service_endpoint(
+            &catalog.id,
+            "status",
+            "GET",
+            "/status",
+        ))
+        .await
+        .unwrap();
+    let created = crate::services::key_service::create_api_key(
+        db,
+        &f.owner,
+        "Service test",
+        "proxy",
+        None,
+        None,
+        None,
+        None,
+        Some(true),
+        Some(false),
+        Some(true),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let now = chrono::Utc::now();
+    db.collection(service_approval_config::COLLECTION_NAME)
+        .insert_one(ServiceApprovalConfig {
+            disabled: false,
+            grant_expiry_days: None,
+            approvers: Default::default(),
+            id: Uuid::new_v4().to_string(),
+            user_id: f.owner.clone(),
+            service_id: catalog.id,
+            service_name: catalog.name,
+            approval_required: true,
+            approval_mode: ApprovalMode::PerRequest,
+            rules: vec![],
+            default_effect: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    crate::services::execution_permission_dispatch::phase_b_tests::enroll(db, &f.owner).await;
+    let mut headers = HeaderMap::new();
+    headers.insert("x-api-key", created.full_key.parse().unwrap());
+    headers.insert("x-nyxid-approval-mode", HeaderValue::from_static("async"));
+    let auth = Box::pin(authenticate_mcp(&f.state, &headers, false))
+        .await
+        .unwrap();
+    let mut decisions = Vec::new();
+    for _ in 0..2 {
+        let reply = tokio::time::timeout(
+            Duration::from_secs(15),
+            program_call(&f, &auth, "execution-fixture__status", "{}"),
+        )
+        .await
+        .unwrap();
+        let program::Disposition::Waiting(wait) = reply.disposition else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(wait.reason, "approval_required");
+        assert_eq!(
+            wait.owner,
+            crate::services::service_tool_outcome::ContinuationOwner::ExecutionProposal
+        );
+        let stored = db
+            .collection::<approval_request::ApprovalRequest>(approval_request::COLLECTION_NAME)
+            .find_one(doc! {"_id":&wait.id,"status":"pending"})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wait.expires_at, stored.expires_at);
+        decisions.push(wait.id);
+    }
+    assert_ne!(decisions[0], decisions[1]);
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn program_preserves_text_attachments_without_retention_handles() {
+    let fx = setup_cma_fixture("program_attachment", false).await;
+    let auth = chat_auth(&fx.f).await;
+    let text = " provider attachment_id\r\n ";
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(text, "application/octet-stream")
+                .insert_header("content-disposition", "attachment; filename=sample.txt"),
+        )
+        .expect(2)
+        .mount(&fx.server)
+        .await;
+    let name = "cma__get_api_v1_agents";
+    let (_, wire) = invoke_via_call_tool(&fx.f, &auth, name, json!({})).await;
+    let note = wire["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        note.starts_with(text) && note.contains("nyx__attachment_read"),
+        "{note}"
+    );
+    let result = program_call(&fx.f, &auth, name, "{}").await;
+    assert_eq!(result.program_answer(), Some((text.len(), Ok(json!(text)))));
 }
