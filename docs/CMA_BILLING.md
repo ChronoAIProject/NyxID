@@ -110,8 +110,12 @@ function currently selects nobody in production. Leave debit off until policy
 administration is available. A missing selection or insufficient low limit
 makes standing unavailable and prevents debit. With a valid selection, other
 people receive `normal/not_billed`.
-To disable, stop enforcement and clear the receiver. Preserve
-wallet history and retire pending hints before downgrading.
+
+Set the standing receiver only after raw debit is active on every server
+for the selected person, and clear it before the first server disables debit.
+Without an active debit a restriction would skip the wallet confirmation.
+Stop enforcement before clearing the receiver. Preserve wallet history and
+retire pending hints before downgrading.
 
 Only active people in both personal billing and Sandbox billing rollouts can
 be restricted. Unknown, organizational and excluded owners get the same

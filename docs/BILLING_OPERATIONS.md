@@ -764,6 +764,10 @@ Sandbox wallets, also check `billing:sandbox-raw-finance-v4` in
 `GET /api/v1/admin/security-readiness`. Webhooks can refresh eligible wallets
 independently of the scan. [Sandbox delivery and wallet publication](CMA_BILLING.md#ledger-and-provider-recovery)
 
+Set the standing receiver only after raw debit is active on every server
+for the selected person, and clear it before the first server disables debit.
+Without an active debit a restriction would skip the wallet confirmation.
+
 With raw debit enabled, the one-second pass shares the maintenance lease.
 It checks for a new crossing after settlement and sends up to 100 raw rows.
 Check `sandbox_application` and `sandbox_delivery` separately. A pending
