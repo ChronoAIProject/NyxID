@@ -58,7 +58,9 @@ async fn read<T: DeserializeOwned + Send + Sync>(
 
 // A write fence makes a concurrent change to a reviewed resource conflict with
 // the approval transaction. This counter does not change credential_epoch:
-// approval does not replace credential material.
+// approval does not replace credential material. It shares the counter of the
+// execution coordinator, which every binding of a running task leaves out, so
+// approving a key does not look like a changed service to other tasks.
 async fn fence(
     db: &Database,
     collection: &str,
@@ -69,7 +71,7 @@ async fn fence(
         .collection::<Document>(collection)
         .update_one(
             doc! {"_id": id},
-            doc! {"$inc": {"login_consent_fence": 1_i64}},
+            doc! {"$inc": {"execution_dispatch_fence": 1_i64}},
         )
         .session(session)
         .await?;
