@@ -346,7 +346,8 @@ fn machine_discovery_search_budget_handles_escaped_text_and_one_oversized_schema
     let name = "nyx__machine_exec";
     let response = json!({"matches":[
         {"name":name, "description":"Run code", "inputSchema":{"description":"\\\"雪".repeat(10000)}},
-        {"name":"lower_rank", "description":"Other tool", "inputSchema":{}}
+        {"name":"lower_rank", "description":"Other tool", "inputSchema":{},
+            "executable":false, "preference_rank":2}
     ], "count":2});
     let text = bounded_chat_search_result(response);
     let wire = json!({"content":[{"type":"text","text":&text}], "isError":false});
@@ -359,6 +360,8 @@ fn machine_discovery_search_budget_handles_escaped_text_and_one_oversized_schema
     assert_eq!(result["count"], 2);
     assert_eq!(result["omitted"], 0);
     assert_eq!(result["matches"][1]["name"], "lower_rank");
+    assert_eq!(result["matches"][1]["executable"], false);
+    assert_eq!(result["matches"][1]["preference_rank"], 2);
     // Bounds include JSON escaping, even for malformed legacy metadata.
     let text = bounded_chat_search_result(json!({"matches": [{
         "name": "\0".repeat(1024), "description": "\0".repeat(512), "inputSchema": {}
