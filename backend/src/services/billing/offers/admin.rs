@@ -164,6 +164,12 @@ async fn validate(
     let inputs = limits
         .into_iter()
         .map(|l| {
+            if l.label
+                .as_deref()
+                .is_some_and(|v| v.trim().encode_utf16().count() > 120)
+            {
+                return Err(invalid());
+            }
             Ok(CreditServiceLimitInput {
                 amount: amount(&l.amount)?,
                 label: l.label,
@@ -211,14 +217,7 @@ pub async fn create(
     }
     let starts_at = parse_time(&body.starts_at)?;
     let ends_at = parse_time(&body.ends_at)?;
-    let now = db
-        .aggregate([doc! {"$documents":[{}]}, doc! {"$project":{"now":"$$NOW"}}])
-        .await?
-        .try_next()
-        .await?
-        .and_then(|row| row.get_datetime("now").ok().copied())
-        .ok_or_else(|| AppError::Internal("Missing database time".into()))?
-        .to_chrono();
+    let now = super::super::database_now(&db).await?;
     if ends_at <= now {
         return Err(invalid());
     }
@@ -278,11 +277,13 @@ pub async fn edit(
     id: &str,
     body: EditCreditOffer,
 ) -> AppResult<CreditOffer> {
-    let mut offer = db
-        .collection::<CreditOffer>(OFFERS)
+    let snapshot = transaction_service::durable_database(db)
+        .collection::<OfferSnapshot>(OFFERS)
         .find_one(doc! {"_id":id})
+        .projection(OfferSnapshot::projection())
         .await?
         .ok_or_else(missing)?;
+    let mut offer = effective_offer(snapshot);
     if offer.state == OfferState::Ended {
         return Err(AppError::CreditOfferConflict("ended"));
     }

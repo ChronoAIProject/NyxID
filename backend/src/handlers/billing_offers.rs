@@ -130,10 +130,13 @@ fn id(raw: &str) -> AppResult<String> {
 }
 
 async fn admit(state: &AppState, namespace: &str, key: &str, limit: u64) -> AppResult<()> {
-    let window =
-        RateWindowStore::admit(&state.db, namespace, key, limit, Duration::from_secs(60)).await?;
+    let minute = Duration::from_secs(60);
+    let window = RateWindowStore::admit(&state.db, namespace, key, limit, minute).await?;
     if !window.allowed {
-        let retry_after = (window.reset_at - offers::app_now()).num_seconds().max(0) as u64 + 1;
+        let remaining = (window.reset_at - window.updated_at)
+            .num_milliseconds()
+            .max(0) as u64;
+        let retry_after = remaining.div_ceil(1_000).clamp(1, minute.as_secs());
         return Err(AppError::RateLimitedWithRetry { retry_after });
     }
     Ok(())
@@ -264,6 +267,11 @@ pub(crate) async fn get_credit_offer(
     }
     admit_address(&state, &headers, peer).await?;
     let (offer, status) = offers::viewer_state(&state.db, &id, user_id.as_deref()).await?;
+    if let Some(user) = &user_id
+        && let Some(grant) = offers::receipt(&state.db, &id, user).await?
+    {
+        return Ok(Json(view(offer, ClaimState::Claimed, Some(grant))?));
+    }
     Ok(Json(view(offer, status, None)?))
 }
 

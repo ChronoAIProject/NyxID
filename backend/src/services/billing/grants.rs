@@ -402,10 +402,10 @@ pub async fn list_grants(
 pub async fn list_active_for_user(
     db: &mongodb::Database,
     user_id: &str,
-    now: DateTime<Utc>,
+    as_of: impl Into<Option<DateTime<Utc>>>,
 ) -> AppResult<Vec<CreditGrant>> {
     db.collection::<CreditGrant>(CREDIT_GRANTS)
-        .find(active_for_user_filter(user_id, now))
+        .find(active_for_user_filter(user_id, as_of.into()))
         .sort(doc! { "created_at": 1 })
         .await?
         .try_collect()
@@ -413,19 +413,27 @@ pub async fn list_active_for_user(
         .map_err(Into::into)
 }
 
-pub(crate) fn active_for_user_filter(user_id: &str, now: DateTime<Utc>) -> Document {
-    doc! {
-            "recipient_user_id": user_id,
-            "status": "active",
-            "revoke_requested_at": Bson::Null,
-            "issued_ledgered_at": { "$type": "date" },
-            "remaining": { "$gt": 0_i64 },
-            "$or": [
-                { "expires_at": Bson::Null },
-                { "expires_at": { "$exists": false } },
-                { "expires_at": { "$gt": bson::DateTime::from_chrono(now) } },
-            ],
-    }
+pub(super) fn unexpired_filter(as_of: Option<DateTime<Utc>>) -> Document {
+    let now = as_of.map_or_else(
+        || Bson::String("$$NOW".into()),
+        |at| Bson::DateTime(bson::DateTime::from_chrono(at)),
+    );
+    doc! {"$or": [
+        {"expires_at": Bson::Null},
+        {"$expr": {"$gt": ["$expires_at", now]}},
+    ]}
+}
+
+pub(crate) fn active_for_user_filter(user_id: &str, as_of: Option<DateTime<Utc>>) -> Document {
+    let mut filter = unexpired_filter(as_of);
+    filter.extend(doc! {
+        "recipient_user_id": user_id,
+        "status": "active",
+        "revoke_requested_at": Bson::Null,
+        "issued_ledgered_at": { "$type": "date" },
+        "remaining": { "$gt": 0_i64 },
+    });
+    filter
 }
 
 /// Reclaim a root allocation and every unspent one-hop contribution under

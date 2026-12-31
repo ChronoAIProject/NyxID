@@ -1260,7 +1260,7 @@ async fn credit_offer_reservation_and_extra_usage_ignore_a_fast_clock() {
         .unwrap();
     layers[0].estimated_quantity = 1;
     layers[0].reserved_credits = pico(2);
-    super::super::offers::TEST_APP_NOW
+    super::super::TEST_APP_NOW
         .scope(Utc::now() + Duration::minutes(2), async {
             let hold = reserve_and_open_ordinary(&db, &ctx, &wallet, layers)
                 .await

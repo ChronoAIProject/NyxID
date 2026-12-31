@@ -11503,12 +11503,16 @@ state wins in this order:
 that fails the personal account checks gets `not_eligible` if the offer
 is otherwise available. Only a claimant receives a
 non-null receipt with the grant `id`, `expires_at` and `pending`. Pending
-credits become spendable once issuance reaches the ledger.
+credits become spendable once issuance reaches the ledger. MongoDB time
+determines when the grant reaches `expires_at`. Reservations made before
+that deadline can still settle afterward.
 
 The detail and claim routes together allow 600 requests per client address
 per fixed minute. Each person has five claim attempts per minute across all
 offers. Existing receipts bypass both limits and consume neither. The list
-does not consume these budgets. A refusal returns 429 with `Retry-After`.
+does not consume these budgets. A refusal returns 429 with `Retry-After`
+set to the seconds left in the MongoDB window, rounded up to a whole
+second (1 through 60).
 
 Only platform admins can use the admin routes. Lists take optional `after`
 and `limit` (1 through 100, default 50). They return `items` newest first
@@ -11520,8 +11524,8 @@ record no longer exists.
 Admin offers include `id`, `version`, `state`, `count`, `created_at` and
 these terms.
 
-* `title` has 1 through 120 characters after trimming. `amount` is positive
-  and subject to the grant maximum.
+* `title` has 1 through 120 Unicode code points after trimming. `amount`
+  is positive and subject to the grant maximum.
 * `starts_at` precedes `ends_at`, which must be in the future. `expiry`
   contains either `at` at or after the end, or `days` from 1 through 3650
   in 24-hour intervals from the claim.
@@ -11532,15 +11536,17 @@ these terms.
   must fit the exact credit range.
   `service_refs` is empty exactly when `all_services` is true.
   `service_limits` follows [allocation rules](#credit-allocations).
+  Each trimmed offer limit `label` can contain up to 120 UTF-16 code units.
 
 A draft or paused offer can become active before its deadline. An activation
 at or after the deadline returns 409 with reason `ended`. An administrator
 can set a new future deadline on an expired draft. An active offer can pause.
 Active and paused offers end permanently by hand or at the end time.
 Edits advance the version. A claim advances only the count and locks
-the amount and expiry. Once the deadline passes, edits to those terms
-return `ended` even if a claim already locked them. Invalid input returns
-400. A missing session returns 401. A 403 may require MFA or include
+the amount and expiry. Once an active or paused offer reaches its deadline,
+edits return `ended` even if the version is stale or the terms are locked.
+This applies before the expiry sweep runs. Invalid input returns 400.
+A missing session returns 401. A 403 may require MFA or include
 `details.reason` of `verify_email` or `not_eligible`. A 409 identifies
 `paused`, `ended`, `not_started`,
 `all_claimed`, `locked`, `stale`, `invalid_state`, `key_reused` or `busy`

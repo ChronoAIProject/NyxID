@@ -122,7 +122,7 @@ async fn prepare_runtime_window_funding(
             super::complete_allowance_lock(db, &period.id, &period.allowance_id, lock).await?;
         }
     }
-    for grant in super::super::grants::list_active_for_user(db, owner_id, now).await? {
+    for grant in super::super::grants::list_active_for_user(db, owner_id, None).await? {
         if super::super::grants::service_scope_applies(
             &grant.scope,
             runtime_service_id,
@@ -294,16 +294,7 @@ pub async fn reserve_runtime_window_in_session(
     let mut remaining_cost = super::super::amounts::cost(rate, remaining)?;
     let grants_collection = db.collection::<CreditGrant>(GRANTS);
     let mut cursor = grants_collection
-        .find(doc! {
-            "recipient_user_id": owner_id,
-            "status": "active",
-            "issued_ledgered_at": { "$type": "date" },
-            "remaining": { "$gt": Credits::ZERO },
-            "$or": [
-                { "expires_at": Bson::Null },
-                { "expires_at": { "$gt": bson::DateTime::from_chrono(now) } },
-            ],
-        })
+        .find(super::super::grants::active_for_user_filter(owner_id, None))
         .session(&mut *session)
         .await?;
     let mut grants: Vec<CreditGrant> = crate::db::read_documents(&mut cursor, session).await?;
@@ -321,9 +312,6 @@ pub async fn reserve_runtime_window_in_session(
     for grant in grants {
         if remaining_cost == Credits::ZERO {
             break;
-        }
-        if grant.revoke_requested_at.is_some() {
-            continue;
         }
         if super::super::service_limits::available_for_service(
             &grant,

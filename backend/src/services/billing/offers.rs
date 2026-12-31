@@ -26,19 +26,6 @@ use crate::{
 
 pub mod admin;
 
-#[cfg(test)]
-tokio::task_local! {
-    pub(crate) static TEST_APP_NOW: DateTime<Utc>;
-}
-
-pub(crate) fn app_now() -> DateTime<Utc> {
-    #[cfg(test)]
-    if let Ok(now) = TEST_APP_NOW.try_with(|at| *at) {
-        return now;
-    }
-    Utc::now()
-}
-
 pub const FLAG: &str = "billing:claims-refills";
 pub const READINESS: &str = "billing:claims-refills-v1";
 
@@ -376,7 +363,7 @@ pub async fn claim(
         .await?
         .ok_or_else(|| AppError::Internal("Missing offer receipt".into()))?;
     if grant.issued_ledgered_at.is_none() {
-        grants::journal_issuance(&db, &mut grant, app_now()).await;
+        grants::journal_issuance(&db, &mut grant, super::app_now()).await;
     }
     Ok((offer, grant))
 }

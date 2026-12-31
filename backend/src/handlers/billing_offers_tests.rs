@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::{
     models::user::{COLLECTION_NAME as USERS, UserType},
     services::{
-        billing::{grants, offers},
+        billing::{TEST_APP_NOW, grants, offers},
         feature_flag_service::{self, FlagTarget},
         role_service, security_readiness_service, token_service,
     },
@@ -1164,7 +1164,7 @@ async fn offer_window_and_grant_use_database_time_despite_clock_skew() {
     for days in [-3, 3] {
         let (user, session) = f.person().await;
         let skewed = Utc::now() + Duration::days(days);
-        offers::TEST_APP_NOW
+        TEST_APP_NOW
             .scope(skewed, async {
                 assert_eq!(
                     f.ok("GET", &path, &session, Value::Null).await["state"],
@@ -1290,7 +1290,7 @@ async fn credit_offer_grant_survives_a_fast_reconciler_and_api() {
     );
     let fast = expires + Duration::minutes(2);
     for now in [Utc::now(), fast] {
-        offers::TEST_APP_NOW
+        TEST_APP_NOW
             .scope(now, async {
                 for path in ["/api/v1/billing/grants", "/api/v1/billing/benefits"] {
                     let res = f.response("GET", path, &session, Value::Null).await;
@@ -1307,7 +1307,7 @@ async fn credit_offer_grant_survives_a_fast_reconciler_and_api() {
             })
             .await;
     }
-    let stats = offers::TEST_APP_NOW
+    let stats = TEST_APP_NOW
         .scope(fast, reconciler.run_once())
         .await
         .unwrap();
@@ -1405,7 +1405,7 @@ async fn offer_retry_after_uses_the_database_minute_with_a_slow_api_clock() {
             for (elapsed, seconds) in [(0, "60"), (29_500, "31"), (30_000, "30"), (59_999, "1")] {
                 let now = bson::DateTime::from_millis(minute + elapsed);
                 TEST_RATE_WINDOW_NOW.with(|clock| clock.set(now));
-                let res = offers::TEST_APP_NOW
+                let res = TEST_APP_NOW
                     .scope(
                         now.to_chrono() - Duration::minutes(2),
                         f.response("POST", &path, &f.admin, json!({"version":2})),

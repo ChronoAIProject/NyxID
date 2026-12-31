@@ -381,6 +381,7 @@ pub async fn admin_list_grants(
         u64::from((page - 1).saturating_mul(per_page)),
     )
     .await?;
+    let now = billing::database_now(&state.db).await?;
     let users = users_for_grants(&state.db, &grants).await?;
     let rollout_by_recipient = rollout_for_users(&state.db, &users).await?;
     let parent_ids: Vec<_> = grants
@@ -410,7 +411,7 @@ pub async fn admin_list_grants(
                         .unwrap_or(false),
                 );
                 let count = child_counts.get(&grant.id).copied().unwrap_or(0);
-                let mut response = grant_response(grant, user, recipient_billing_enabled)?;
+                let mut response = grant_response(grant, user, recipient_billing_enabled, now)?;
                 response.active_transferred_children_count = count;
                 Ok(response)
             })
@@ -474,7 +475,8 @@ pub async fn revoke_grant(
         .collection::<CreditGrant>(crate::models::credit_grant::COLLECTION_NAME)
         .count_documents(doc! {"transfer_origin.source_grant_id":&grant.id,"status":"active"})
         .await?;
-    let mut response = grant_response(grant, None, None)?;
+    let now = billing::database_now(&state.db).await?;
+    let mut response = grant_response(grant, None, None, now)?;
     response.active_transferred_children_count = count;
     Ok(Json(response))
 }
@@ -499,17 +501,13 @@ pub async fn user_list_grants(
         .resolve_for_benefit_read(&actor_id, query.owner_id.as_deref())
         .await?;
     super::billing::ensure_billing_rollout(&state, &owner.owner_id, &actor_id).await?;
-    let grants = billing::grants::list_active_for_user(
-        &state.db,
-        &owner.owner_id,
-        billing::offers::app_now(),
-    )
-    .await?;
+    let now = billing::database_now(&state.db).await?;
+    let grants = billing::grants::list_active_for_user(&state.db, &owner.owner_id, now).await?;
     let total = grants.len() as u64;
     Ok(Json(CreditGrantListResponse {
         grants: grants
             .into_iter()
-            .map(|grant| grant_response(grant, None, None))
+            .map(|grant| grant_response(grant, None, None, now))
             .collect::<AppResult<Vec<_>>>()?,
         page: 1,
         per_page: total.min(u64::from(u32::MAX)) as u32,
@@ -769,6 +767,7 @@ pub(super) fn grant_response(
     grant: CreditGrant,
     user: Option<&User>,
     recipient_billing_enabled: Option<bool>,
+    now: DateTime<Utc>,
 ) -> AppResult<CreditGrantResponse> {
     let activation_state = activation_state(&grant);
     let schedule_id = grant
@@ -783,9 +782,7 @@ pub(super) fn grant_response(
     let available = if grant.status == CreditGrantStatus::Active
         && grant.issued_ledgered_at.is_some()
         && grant.revoke_requested_at.is_none()
-        && grant
-            .expires_at
-            .is_none_or(|expiry| expiry > billing::offers::app_now())
+        && grant.expires_at.is_none_or(|expiry| expiry > now)
     {
         billing::service_limits::realizable(&grant)?
     } else {
@@ -1419,7 +1416,12 @@ pub async fn allocation_summary(
             .await
             .is_ok(),
         schedule_seeding: true,
-        summary: billing::summaries::allocations(&state.db, None, Utc::now()).await?,
+        summary: billing::summaries::allocations(
+            &state.db,
+            None,
+            billing::database_now(&state.db).await?,
+        )
+        .await?,
     }))
 }
 #[utoipa::path(post, path = "/api/v1/admin/credits/allocations", tag = "Admin Credits", request_body = IssueGrantRequest, responses((status = 200, body = IssueGrantResponse)), security(("bearer_auth" = [])))]

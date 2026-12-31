@@ -172,7 +172,7 @@ fn reserve_and_open_durable_once<'a>(
     Box::pin(async move {
         let preparation = BillingPhase::FundingPrepare.start();
         let service_id = ctx.catalog_service_id.as_deref().map(str::to_owned);
-        let now = super::offers::app_now();
+        let now = super::app_now();
         // Discover candidates before creating any periods or helping a settlement.
         // Reservation still checks live availability in the transaction below.
         let eligible = |layer: &LayerReservation| {
@@ -196,7 +196,7 @@ fn reserve_and_open_durable_once<'a>(
                 ctx.service_slug.as_deref(),
                 &metrics,
             ),
-            super::grants::list_active_for_user(db, &ctx.billing_owner_id, now),
+            super::grants::list_active_for_user(db, &ctx.billing_owner_id, None),
         )?;
         // Keep a slot for every layer, including free and resale layers with
         // the same metric as an eligible platform component.
@@ -276,7 +276,7 @@ fn reserve_and_open_durable_once<'a>(
         super::contention::transaction_retry(&mut transaction_attempt).await;
         drop(retry);
         let result: AppResult<super::reservation::BillingReservation> = async {
-            let now = super::offers::app_now();
+            let now = super::app_now();
             if let Some(work)=&ctx.workspace {
                 if work.owner()!=ctx.billing_owner_id || work.owner()!=ctx.actor_user_id {return Err(AppError::AssistantTurnRequired)}
                 work.check_snapshot(&db,session).await?;
@@ -719,20 +719,12 @@ async fn recover_resource_settlement_locks(
     Ok(recovered)
 }
 
-pub(super) fn spendable_grant_filter(
-    grant_id: &str,
-    amount: Credits,
-    now: DateTime<Utc>,
-) -> Document {
+pub(super) fn spendable_grant_filter(grant_id: &str, amount: Credits) -> Document {
     doc! {
         "_id": grant_id,
         "status": "active",
         "$and": [
-            { "$or": [
-                { "expires_at": Bson::Null },
-                { "expires_at": { "$exists": false } },
-                { "expires_at": { "$gt": bson::DateTime::from_chrono(now) } },
-            ] },
+            super::grants::unexpired_filter(None),
             { "$expr": {
                 "$gte": [
                     { "$subtract": ["$remaining", "$reserved"] },
@@ -1050,9 +1042,8 @@ pub fn settle_usage_funding<'a>(
         }
 
         if !reserved_only && !wallet_only && grant_covered < charge_after_allowance {
-            let now = super::offers::app_now();
             let mut grants =
-                super::grants::list_active_for_user(db, &claimed.billing_owner_id, now).await?;
+                super::grants::list_active_for_user(db, &claimed.billing_owner_id, None).await?;
             grants.retain(|grant| {
                 super::grants::service_scope_applies(
                     &grant.scope,
@@ -1610,9 +1601,19 @@ async fn settle_grant_resource(
         if attempt > 0 && !budget.retry().await {
             break;
         }
+        let mut lookup = doc! {"_id": grant_id};
+        if !honor_reservation {
+            lookup.insert(
+                "$or",
+                vec![
+                    doc! {"active_settlement": {"$ne": Bson::Null}},
+                    super::grants::unexpired_filter(None),
+                ],
+            );
+        }
         let Some(mut grant) = db
             .collection::<CreditGrant>(CREDIT_GRANTS)
-            .find_one(doc! { "_id": grant_id })
+            .find_one(lookup)
             .await?
         else {
             return Ok(false);
@@ -1644,12 +1645,7 @@ async fn settle_grant_resource(
         }
         let mut lock = proposed_lock.clone();
         if !honor_reservation {
-            if grant.revoke_requested_at.is_some()
-                || grant.issued_ledgered_at.is_none()
-                || grant
-                    .expires_at
-                    .is_some_and(|end| end <= super::offers::app_now())
-            {
+            if grant.revoke_requested_at.is_some() || grant.issued_ledgered_at.is_none() {
                 return Ok(false);
             }
             lock.consume = lock
@@ -1686,16 +1682,7 @@ async fn settle_grant_resource(
             },
         };
         if !honor_reservation {
-            filter.insert(
-                "$and",
-                vec![doc! { "$or": [
-                    { "expires_at": Bson::Null },
-                    { "expires_at": { "$exists": false } },
-                    { "expires_at": { "$gt": bson::DateTime::from_chrono(super::offers::app_now()) } },
-                ] }],
-            );
-        }
-        if !honor_reservation {
+            filter.insert("$and", vec![super::grants::unexpired_filter(None)]);
             filter.insert("revoke_requested_at", Bson::Null);
             filter.insert("issued_ledgered_at", doc! { "$type": "date" });
         }

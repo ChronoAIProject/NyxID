@@ -179,7 +179,7 @@ async fn reserve_prepared(
                     WALLET,
                     &candidates,
                     layer(seconds),
-                    crate::services::billing::offers::app_now(),
+                    crate::services::billing::app_now(),
                 )
                 .await?;
                 db.collection::<UsageMeterRow>("usage_meter")
@@ -1040,7 +1040,7 @@ async fn credit_offer_machine_hold_uses_the_database_deadline() {
         )
         .await
         .unwrap();
-    let hold = crate::services::billing::offers::TEST_APP_NOW
+    let hold = crate::services::billing::TEST_APP_NOW
         .scope(
             Utc::now() + chrono::Duration::minutes(2),
             reserve(&db, 5, "runtime"),

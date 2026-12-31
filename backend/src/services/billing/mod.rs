@@ -80,6 +80,29 @@ pub use owner_resolver::BillingOwnerResolver;
 pub use route_context::{BillingRouteContext, NodeIntent};
 pub use route_inventory::BillingIngress;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_APP_NOW: DateTime<Utc>;
+}
+
+pub(crate) fn app_now() -> DateTime<Utc> {
+    #[cfg(test)]
+    if let Ok(now) = TEST_APP_NOW.try_with(|at| *at) {
+        return now;
+    }
+    Utc::now()
+}
+
+pub(crate) async fn database_now(db: &mongodb::Database) -> AppResult<DateTime<Utc>> {
+    crate::services::transaction_service::durable_database(db)
+        .aggregate([doc! {"$documents":[{}]}, doc! {"$project":{"now":"$$NOW"}}])
+        .await?
+        .try_next()
+        .await?
+        .and_then(|row| row.get_datetime("now").ok().map(|at| at.to_chrono()))
+        .ok_or_else(|| crate::errors::AppError::Internal("Missing database time".into()))
+}
+
 #[derive(Clone, Debug)]
 pub struct BillingStartupDiagnostic {
     pub code: String,

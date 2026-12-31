@@ -453,12 +453,12 @@ impl BillingReconciler {
         if !continue_reconcile() {
             return Ok(stats);
         }
-        stats.grants_expired += report
-            .record(
-                "grant_expiry",
-                super::grants::expire_due_grants(&self.db, super::offers::app_now()).await,
-            )
-            .unwrap_or_default();
+        let expired = async {
+            let now = super::database_now(&self.db).await?;
+            super::grants::expire_due_grants(&self.db, now).await
+        }
+        .await;
+        stats.grants_expired += report.record("grant_expiry", expired).unwrap_or_default();
         if !continue_reconcile() {
             return Ok(stats);
         }
