@@ -590,6 +590,7 @@ describe("NyxBot agents in the sidebar", () => {
   ) {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
     const handlers = {
+      onHome: vi.fn(),
       onSelectAgent: vi.fn(),
       onNewThread: vi.fn(),
       onNewAgent: vi.fn(),
@@ -1257,6 +1258,7 @@ describe("NyxBot agents in the sidebar", () => {
               agents,
               selectedAgentId: "agent-nyxbot",
               threads: [own, ...chats],
+              onHome: vi.fn(),
               onSelectAgent: vi.fn(),
               onNewThread: vi.fn(),
               onNewAgent: vi.fn(),
@@ -1305,6 +1307,7 @@ describe("NyxBot agents in the sidebar", () => {
             agents,
             selectedAgentId: "agent-nyxbot",
             threads: [own, ...chats],
+            onHome: vi.fn(),
             onSelectAgent: vi.fn(),
             onNewThread: vi.fn(),
             onNewAgent: vi.fn(),
@@ -1362,6 +1365,7 @@ describe("NyxBot agents in the sidebar", () => {
             agents,
             selectedAgentId,
             threads: [thread],
+            onHome: vi.fn(),
             onSelectAgent: setSelectedAgentId,
             onNewThread: vi.fn(),
             onNewAgent: vi.fn(),
@@ -1402,6 +1406,7 @@ describe("NyxBot agents in the sidebar", () => {
             agents,
             selectedAgentId: chat ? "agent-nyxbot" : undefined,
             threads: [],
+            onHome: vi.fn(),
             onSelectAgent: () => setChat(true),
             onNewThread: vi.fn(),
             onNewAgent: vi.fn(),
@@ -1434,6 +1439,7 @@ describe("NyxBot agents in the sidebar", () => {
             agents,
             selectedAgentId: "agent-nyxbot",
             threads: [thread],
+            onHome: vi.fn(),
             onSelectAgent: vi.fn(),
             onNewThread: vi.fn(),
             onNewAgent: vi.fn(),
