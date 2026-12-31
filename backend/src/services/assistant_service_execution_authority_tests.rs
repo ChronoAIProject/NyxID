@@ -1018,6 +1018,13 @@ async fn direct_tool_revalidation_requires_current_grants_and_binding() {
         .admission
         .unwrap();
     admission.revalidate(db, &id, None).await.unwrap();
+    let binding = authority::action_binding(db, &f.chat, &id).await.unwrap();
+    assert_eq!(
+        binding,
+        connection_binding(db, &id, &f.chat.api_key_id)
+            .await
+            .unwrap()
+    );
     let keys = db.collection::<Document>("api_keys");
     keys.update_one(
         doc! {"_id": &f.chat.api_key_id},
@@ -1039,6 +1046,25 @@ async fn direct_tool_revalidation_requires_current_grants_and_binding() {
     )
     .await
     .unwrap();
+    admission.revalidate(db, &id, None).await.unwrap();
+    let original = super::super::super::assistant_settings_service::get(db, &f.owner)
+        .await
+        .unwrap()
+        .access_mode;
+    let changed = match original {
+        AccessMode::Autopilot => AccessMode::Nyxmode,
+        _ => AccessMode::Autopilot,
+    };
+    mode(&f, changed).await;
+    assert_ne!(
+        binding,
+        authority::action_binding(db, &f.chat, &id).await.unwrap()
+    );
+    assert!(matches!(
+        admission.revalidate(db, &id, None).await,
+        Err(AppError::Conflict(_))
+    ));
+    mode(&f, original).await;
     admission.revalidate(db, &id, None).await.unwrap();
     db.collection::<Document>("user_services")
         .update_one(doc! {"_id":&id}, doc! {"$inc":{"state_version":1_i64}})

@@ -326,21 +326,12 @@ impl Admission {
         }
         let binding_matches = if let Some(watch) = &self.async_continuation {
             self.binding == watch.binding(db).await?
-        } else if !model
-            && self.chat.org_agent_access.is_none()
+        } else if self.chat.org_agent_access.is_none()
             && !self.chat.guest
+            && self.api_key_id == self.chat.api_key_id
             && service.user_id == self.chat.user_id
         {
-            self.binding
-                == super::authority::direct_execution_binding(db, service, &self.api_key_id).await?
-        } else if model
-            && self.chat.org_agent_access.is_none()
-            && !self.chat.guest
-            && service.user_id == self.chat.user_id
-        {
-            // Direct owner access above is local. The active row just read for
-            // this revalidation is also the first input to the live projection.
-            super::authority::personal_model_bindings_match(db, service, &self.chat, expected)
+            super::authority::direct_binding_matches(db, service, &self.chat, model, expected)
                 .await?
         } else if model {
             super::authority::model_bindings_match(db, connection, &self.chat, expected).await?

@@ -220,7 +220,11 @@ account/project and idempotency headers do.
 Each unrestricted personal NyxBot service revalidation checks the current key
 and the original key version against the same live thread. Direct-owner binding
 and catalog route checks use the active connection loaded within that check.
-Explicit tool grants still apply. No input is carried across revalidations.
+Action checks on either side of credential resolution independently read
+the active key, thread and agent together and retain the current confirmation
+mode. A route without node candidates needs no configured node list. The
+primary node and key are still checked. Explicit tool grants still apply.
+No input is carried across revalidations.
 The held resolved target and configured primary/fallback routes are compared with
 fresh authoritative resolution immediately before dispatch, after approval,
 billing and other awaits. Owner NyxBot platform model comparisons read the active

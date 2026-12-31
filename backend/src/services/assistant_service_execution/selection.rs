@@ -71,10 +71,7 @@ async fn reload_authority(
         && key.allow_all_services
         && key.assistant_agent_owner_id.is_none()
         && key.assistant_group_id.is_none()
-        && original.is_orchestrator()
-        && original.org_agent_access.is_none()
-        && !original.guest
-        && original.channel_guest.is_none();
+        && super::authority::personal_reader(original);
     let auth = if personal_execution {
         Box::pin(
             crate::mw::auth::api_key_auth_user_for_execution_revalidation(

@@ -210,7 +210,7 @@ pub(super) async fn resolve_projected(
         } else if compare_model {
             super::authority::model_resolution_digest(db, id, chat).await
         } else {
-            connection_binding(db, id, &chat.api_key_id).await
+            super::authority::action_binding(db, chat, id).await
         }
     };
     let before = binding().await?;

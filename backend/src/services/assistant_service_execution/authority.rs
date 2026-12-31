@@ -3,6 +3,7 @@ use crate::models::async_service_operation::AsyncServiceOperation;
 
 enum Projection<'a> {
     Execution,
+    Action(&'a acks::ChatAuthority),
     ModelComparison(&'a acks::ChatAuthority),
     Workspace(Workspace<'a>),
 }
@@ -190,9 +191,14 @@ fn projection_for_service<'a>(
         // Select the reader before doing any speculative credential work.
         // The authenticated chat is only a hint. The join independently
         // checks ownership, key class, active state and thread identity.
-        let personal = if platform
-            && let Projection::ModelComparison(chat) = &purpose
+        let actor = match &purpose {
+            Projection::Action(chat) => Some(*chat),
+            Projection::ModelComparison(chat) if platform => Some(*chat),
+            _ => None,
+        };
+        let personal = if let Some(chat) = actor
             && personal_reader(chat)
+            && chat.api_key_id == api_key_id
             && service.user_id == chat.user_id
         {
             Box::pin(acks::model_binding_inputs(db, &service.user_id, api_key_id)).await?
@@ -332,15 +338,15 @@ pub(crate) async fn checkpoint_binding_matches(
     Ok(&digest(projection) == binding)
 }
 
-/// The caller has just loaded this exact active service by ID and
-/// verified local owner access. Load all remaining authority inputs live.
-pub(super) async fn direct_execution_binding(
+/// Both sides of credential resolution and the final direct-owner check
+/// use a new live key/thread snapshot. Action digests always include mode.
+pub(super) async fn action_binding(
     db: &Database,
-    service: UserService,
-    key: &str,
+    chat: &acks::ChatAuthority,
+    id: &str,
 ) -> AppResult<String> {
     Ok(digest(
-        projection_for_service(db, service, key, Projection::Execution).await?,
+        connection_projection(db, id, &chat.api_key_id, Projection::Action(chat)).await?,
     ))
 }
 
@@ -415,20 +421,26 @@ pub(super) async fn model_bindings_match(
     Ok(model_projection_matches(projection, bindings))
 }
 
-pub(super) async fn personal_model_bindings_match(
+/// Direct owner access is local. The active row just loaded is also the
+/// first input of this revalidation's live projection.
+pub(super) async fn direct_binding_matches(
     db: &Database,
     service: UserService,
     chat: &acks::ChatAuthority,
+    model: bool,
     bindings: &[&str],
 ) -> AppResult<bool> {
-    let projection = projection_for_service(
-        db,
-        service,
-        &chat.api_key_id,
-        Projection::ModelComparison(chat),
-    )
-    .await?;
-    Ok(model_projection_matches(projection, bindings))
+    let purpose = if model {
+        Projection::ModelComparison(chat)
+    } else {
+        Projection::Action(chat)
+    };
+    let projection = projection_for_service(db, service, &chat.api_key_id, purpose).await?;
+    Ok(if model {
+        model_projection_matches(projection, bindings)
+    } else {
+        bindings == [digest(projection).as_str()]
+    })
 }
 
 fn model_projection_matches(mut projection: Value, bindings: &[&str]) -> bool {
