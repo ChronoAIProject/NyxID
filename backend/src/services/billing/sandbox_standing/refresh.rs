@@ -82,7 +82,7 @@ impl Refresh {
     }
 }
 
-async fn selected_service(
+pub(super) async fn selected_service(
     db: &Database,
     tx: &mut ClientSession,
     owner: &str,

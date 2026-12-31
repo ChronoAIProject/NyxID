@@ -332,7 +332,11 @@ effective at the original epoch cutoff. Drift or ambiguous cutoffs hold work.
 ### Confirming a crossing
 
 Settlement uses local gifts and wallet entries regardless of sync age.
-When a debit exhausts the selected person's credit with no open restriction,
+Without a receiver settlement saves no crossing. After activation the
+first read or worker pass that observes exhaustion records its own time.
+Clearing the receiver atomically removes pending crossings and retains
+published periods. With a receiver, when a debit exhausts the selected
+person's credit with no open restriction,
 the same transaction saves the first time and token in `cma_crossing`.
 It opens no waiver and sends no hint. The application pass requests
 confirmation after commit. The elected worker and GET can also take over.

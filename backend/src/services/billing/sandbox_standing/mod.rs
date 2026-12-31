@@ -219,7 +219,7 @@ impl BillingService {
                                 Ok(Ok(standing))
                             }
                             Some(Evaluation::Check(mut check)) if attempt == 0 => {
-                                check.claim(db, tx, at).await?;
+                                check.claim(db, tx, at, binding).await?;
                                 Ok(Err(Evaluation::Check(check)))
                             }
                             Some(Evaluation::Refresh(wallet, cancel)) if attempt == 0 => {

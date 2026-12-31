@@ -801,6 +801,7 @@ async fn stale_wallet_settles_an_increase_with_an_unsent_row_but_cannot_restrict
     use axum::http::StatusCode;
 
     let f = fixture("sandbox_stale_split").await;
+    standing::enable(&f).await;
     let (producer, billing, mut event, bytes, statement) = ready_fact(&f).await;
     let pico = |n| Credits::from_pico(n).unwrap();
     let rows = f.db.collection::<UsageMeterRow>(USAGE);
@@ -886,7 +887,6 @@ async fn stale_wallet_settles_an_increase_with_an_unsent_row_but_cannot_restrict
     // The provider responds, but delivery still prevents a verified read.
     f.provider.balance_readback.store(true, Ordering::SeqCst);
     let (f, router, token) = standing::configure(Fixture { billing, ..f }).await;
-    standing::enable(&f).await;
     let path = format!("/standing/{}", f.owner);
     let (status, _) = call_raw(&router, Some(&token), "GET", &path, vec![]).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -912,6 +912,7 @@ async fn stale_wallet_settles_an_increase_with_an_unsent_row_but_cannot_restrict
 async fn parallel_zero_remembers_only_the_winning_crossing() {
     use crate::services::billing::sandbox_standing::RestrictionHistory;
     let f = fixture("sandbox_crossing").await;
+    super::standing::enable(&f).await;
     let (_, billing, _, _, _) = ready_fact(&f).await;
     f.db.collection::<Document>(WALLETS)
         .update_one(

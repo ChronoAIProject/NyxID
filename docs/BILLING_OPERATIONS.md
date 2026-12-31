@@ -770,6 +770,8 @@ independently of the scan. [Sandbox delivery and wallet publication](CMA_BILLING
 Set the standing receiver only after raw debit is active on every server
 for the selected person, and clear it before the first server disables debit.
 Without an active debit a restriction would skip the wallet confirmation.
+No crossing is saved until the receiver is set. Clearing it automatically
+removes pending crossings and preserves restriction history.
 
 With raw debit enabled, the one-second pass shares the maintenance lease.
 It checks for a new crossing after settlement and sends up to 100 raw rows.

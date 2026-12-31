@@ -58,6 +58,8 @@ async fn status(router: &Router, token: &str, f: &Fixture) -> StatusCode {
 async fn six_minute_snapshot_with_unsent_model_and_raw_usage_confirms_at_debit_time() {
     let f = fixture("crossing_stale").await;
     let (_, billing, _, _, _) = ready_fact(&f).await;
+    enable(&f).await;
+    select_payer(&f).await;
     let old = bson::DateTime::from_chrono(Utc::now() - Duration::minutes(6));
     let pending = Credits::from_whole(10)
         .checked_sub(Credits::from_pico(12_560_000).unwrap())
@@ -87,8 +89,6 @@ async fn six_minute_snapshot_with_unsent_model_and_raw_usage_confirms_at_debit_t
         .await
         .unwrap();
     let (f, router, token) = configure(Fixture { billing, ..f }).await;
-    enable(&f).await;
-    select_payer(&f).await;
     f.billing.confirm_sandbox_crossing().await;
     assert_eq!(count(&f).await, 1);
     assert_eq!(f.provider.reads.load(Ordering::SeqCst), 1);
@@ -531,6 +531,37 @@ async fn published_restriction_waits_for_a_full_pair_after_partial_refresh() {
             StatusCode::OK
         );
         assert_eq!(history(&f).await.periods[0].end_ms.is_some(), settled > 10);
+        f.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn first_observation_after_receiver_setup_owns_the_crossing_time() {
+    for worker in [false, true] {
+        let f = fixture("crossing_activation").await;
+        let (_, billing, _, _, _) = ready_fact(&f).await;
+        change(&f, doc! {"balance_credits":Credits::from_pico(1).unwrap()}).await;
+        assert!(billing.apply_sandbox_usage().await.unwrap());
+        assert!(history(&f).await.crossing.is_none());
+        let (f, router, token) = configure(Fixture { billing, ..f }).await;
+        enable(&f).await;
+        select_payer(&f).await;
+        let at = Utc::now() + Duration::seconds(20);
+        if worker {
+            standing::CLOCK
+                .scope(at, Worker::default().pass(&f.billing))
+                .await
+                .unwrap();
+        } else {
+            assert_eq!(
+                standing::CLOCK.scope(at, status(&router, &token, &f)).await,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        let pending = history(&f).await;
+        assert_eq!(pending.crossing.unwrap().at_ms, at.timestamp_millis());
+        assert!(pending.periods.is_empty());
+        assert_eq!(count(&f).await, 0);
         f.db.drop().await.unwrap();
     }
 }

@@ -53,7 +53,11 @@ impl RestrictionHistory {
         at_ms: i64,
     ) -> AppResult<()> {
         let history = Self::read(db, Some(&mut *tx), owner).await?;
-        if history.crossing.is_none() && history.periods.last().is_none_or(|p| p.end_ms.is_some()) {
+        // Settlement already fenced the settings row in this transaction.
+        if history.crossing.is_none()
+            && history.periods.last().is_none_or(|p| p.end_ms.is_some())
+            && refresh::selected_service(db, tx, owner).await?.is_some()
+        {
             Crossing::new(at_ms).save(db, tx, owner).await?;
         }
         Ok(())
@@ -98,6 +102,7 @@ impl Check {
         db: &Database,
         tx: &mut ClientSession,
         at: DateTime<Utc>,
+        binding: &Binding,
     ) -> AppResult<()> {
         if !self.due(at) || self.crossing.at_ms > at.timestamp_millis() {
             return Err(unknown());
@@ -106,6 +111,23 @@ impl Check {
             // A follow-up GET still needs a fresh read if unsent rows block
             // refresh. The confirmed period already exists.
             return Ok(());
+        }
+        // Serialize creation by GET or worker with clearing the receiver.
+        // Retries already conflict with removal on the wallet itself.
+        if self.crossing.attempts == 0
+            && db
+                .collection::<Document>(SETTINGS)
+                .update_one(
+                    doc! {"_id":&binding.service,"revision":binding.revision,
+                    "standing_receiver_client_id":&binding.receiver},
+                    doc! {"$inc":{"admission_revision":1_i64}},
+                )
+                .session(&mut *tx)
+                .await?
+                .matched_count
+                != 1
+        {
+            return Err(unknown());
         }
         let delay = (5_i64 << self.crossing.attempts.min(3)).min(30);
         self.crossing.retry_at_ms = (at + Duration::seconds(delay)).timestamp_millis();
