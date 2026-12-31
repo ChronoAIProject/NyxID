@@ -3,6 +3,7 @@ use crate::{
     AppState,
     errors::{AppError, AppResult},
     handlers::admin_helpers::{require_admin, require_admin_or_operator},
+    models::credits::Credits,
     mw::auth::AuthUser,
     services::{audit_service::AuditActor, billing::sandbox_settings},
 };
@@ -16,6 +17,8 @@ use serde::{Deserialize, Serialize};
 pub struct SettingsResponse {
     service_id: String,
     authorized_producer_service_account_id: Option<String>,
+    standing_receiver_client_id: Option<String>,
+    standing_low_limit_credits: Option<Credits>,
     revision: i64,
 }
 
@@ -33,6 +36,10 @@ pub async fn get(
     Ok(Json(SettingsResponse {
         service_id: id,
         revision: settings.as_ref().map_or(0, |s| s.revision),
+        standing_receiver_client_id: settings
+            .as_ref()
+            .and_then(|s| s.standing_receiver_client_id.clone()),
+        standing_low_limit_credits: settings.as_ref().and_then(|s| s.standing_low_limit_credits),
         authorized_producer_service_account_id: settings
             .and_then(|s| s.authorized_producer_service_account_id),
     }))
@@ -46,6 +53,16 @@ pub struct UpdateRequest {
         deserialize_with = "crate::models::nullable_field::deserialize"
     )]
     authorized_producer_service_account_id: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::models::nullable_field::deserialize"
+    )]
+    standing_receiver_client_id: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::models::nullable_field::deserialize"
+    )]
+    standing_low_limit_credits: Option<Option<Credits>>,
     expected_revision: i64,
 }
 
@@ -68,6 +85,10 @@ pub async fn put(
         &id,
         producer.as_deref(),
         input.expected_revision,
+        sandbox_settings::StandingUpdate {
+            receiver: input.standing_receiver_client_id,
+            limit: input.standing_low_limit_credits,
+        },
         &AuditActor::from_auth_user(&auth),
         state.audit_chain_hmac_key.as_slice(),
     )
@@ -75,6 +96,8 @@ pub async fn put(
     Ok(Json(SettingsResponse {
         service_id: saved.service_id,
         authorized_producer_service_account_id: saved.authorized_producer_service_account_id,
+        standing_receiver_client_id: saved.standing_receiver_client_id,
+        standing_low_limit_credits: saved.standing_low_limit_credits,
         revision: saved.revision,
     }))
 }
@@ -109,6 +132,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{initial}");
         assert_eq!(initial["revision"], 0);
         assert!(initial["authorized_producer_service_account_id"].is_null());
+        assert_eq!(initial["standing_receiver_client_id"], json!(null));
+        assert_eq!(initial["standing_low_limit_credits"], json!(null));
         let update =
             json!({"authorized_producer_service_account_id": f.sa.id, "expected_revision":0});
         let (status, saved) =
@@ -134,6 +159,11 @@ mod tests {
             .0,
             StatusCode::BAD_REQUEST
         );
+        let limit = json!({"authorized_producer_service_account_id": f.sa.id,"expected_revision":1,"standing_low_limit_credits":"0.000000000001"});
+        let (status, changed) = request(&f.state, "PUT", &path, &f.human_token, Some(limit)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(changed["standing_low_limit_credits"], "0.000000000001");
+        assert_eq!(changed["revision"], 2);
         let roles = crate::services::role_service::get_platform_role_ids(&f.state.db)
             .await
             .unwrap();
@@ -184,6 +214,6 @@ mod tests {
             stored.authorized_producer_service_account_id.as_deref(),
             Some(f.sa.id.as_str())
         );
-        assert_eq!(stored.revision, 1);
+        assert_eq!(stored.revision, 2);
     }
 }

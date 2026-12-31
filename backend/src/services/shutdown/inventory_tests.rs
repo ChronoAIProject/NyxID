@@ -762,6 +762,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
     (
         "main.rs",
         "server_run",
+        "services::billing::sandbox_standing::spawn",
+        1,
+        "The tracked worker stops taking pages during drain and releases its reconciliation lease.",
+    ),
+    (
+        "main.rs",
+        "server_run",
         "services::billing::sandbox_usage::validation::spawn",
         1,
         "Validation runs in a tracked worker only when ingest is enabled.",
