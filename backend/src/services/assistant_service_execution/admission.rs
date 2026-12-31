@@ -108,14 +108,15 @@ impl Admission {
         connection: &'a str,
         target: Option<&'a crate::services::proxy_service::ProxyTarget>,
     ) -> futures::future::BoxFuture<'a, AppResult<()>> {
-        Box::pin(self.revalidate_inner(db, connection, target))
+        Box::pin(self.revalidate_inner(db, connection, target, None))
     }
 
-    async fn revalidate_inner(
+    pub(super) async fn revalidate_inner(
         &self,
         db: &Database,
         connection: &str,
         target: Option<&crate::services::proxy_service::ProxyTarget>,
+        before_resolution: Option<&str>,
     ) -> AppResult<()> {
         if let Some(permit) = self
             .chat
@@ -307,6 +308,22 @@ impl Admission {
         }
         let model =
             self.operation_identity["kind"] == "raw_inference" && !is_shared_chat(&self.chat);
+        // The post-resolution comparison must use this last live read.
+        // A different key, continuation or non-model admission cannot opt in.
+        let both;
+        let binding = self.binding.as_str();
+        let expected = if let Some(before) = before_resolution {
+            if !model || self.async_continuation.is_some() {
+                return Err(AppError::AssistantModelAuthorityChanged);
+            }
+            both = [binding, before];
+            &both[..]
+        } else {
+            std::slice::from_ref(&binding)
+        };
+        if model && self.api_key_id != self.chat.api_key_id {
+            return Err(AppError::AssistantModelAuthorityChanged);
+        }
         let binding_matches = if let Some(watch) = &self.async_continuation {
             self.binding == watch.binding(db).await?
         } else if !model
@@ -323,21 +340,10 @@ impl Admission {
         {
             // Direct owner access above is local. The active row just read for
             // this revalidation is also the first input to the live projection.
-            super::authority::personal_model_binding_matches(
-                db,
-                service,
-                &self.api_key_id,
-                &self.binding,
-            )
-            .await?
+            super::authority::personal_model_bindings_match(db, service, &self.chat, expected)
+                .await?
         } else if model {
-            super::authority::model_bindings_match(
-                db,
-                connection,
-                &self.api_key_id,
-                &[&self.binding],
-            )
-            .await?
+            super::authority::model_bindings_match(db, connection, &self.chat, expected).await?
         } else {
             self.binding == connection_binding(db, connection, &self.api_key_id).await?
         };

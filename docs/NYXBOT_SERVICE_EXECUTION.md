@@ -223,7 +223,14 @@ and catalog route checks use the active connection loaded within that check.
 Explicit tool grants still apply. No input is carried across revalidations.
 The held resolved target and configured primary/fallback routes are compared with
 fresh authoritative resolution immediately before dispatch, after approval,
-billing and other awaits. Deterministic gateway destination/header translations
+billing and other awaits. Owner NyxBot platform model comparisons read the active
+key together with the bound thread and agent at each check. Specialists,
+delegated connections and guests use their regular readers directly.
+For direct raw inference with a server-held master and no node, the live
+admission read after credential resolution checks both the pre-resolution
+binding and the admitted binding. Each side of the billing mark performs
+this check independently. Held node routes retain their own check.
+No authorization snapshot survives a credential or billing boundary. Deterministic gateway destination/header translations
 are reproduced in that comparison. Revoked membership, stopped/replaced turns,
 elapsed keys and credential/config drift stop egress and release unforwarded
 billing reservations. Successful effects alone produce automatic receipts. A
