@@ -305,6 +305,18 @@ async function createGroup(page: Page, name: string, extra: string[]) {
   await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
 }
 
+/** A crew's settings open from the Members menu in its header. */
+async function openGroupSettings(page: Page, crew: string) {
+  await page.getByRole("button", { name: `Members of ${crew}`, exact: true }).click();
+  await page
+    .getByRole("dialog", { name: `Members of ${crew}`, exact: true })
+    .getByRole("button", { name: "Group settings", exact: true })
+    .click();
+  const settings = page.getByRole("dialog", { name: "Group settings", exact: true });
+  await expect(settings).toBeVisible();
+  return settings;
+}
+
 test("a group routes @mentions, shows who is working, and can be renamed, pruned and deleted", async ({
   page,
 }) => {
@@ -314,7 +326,7 @@ test("a group routes @mentions, shows who is working, and can be renamed, pruned
     "Group created with NyxBot, researcher.",
   );
   const input = composerInput(page);
-  await expect(input).toHaveAttribute("data-placeholder", "Message the group — @mention an agent");
+  await expect(input).toHaveAttribute("data-placeholder", "Message Launch crew. Type @ to ask one agent");
 
   // Typing @ lists members; Tab inserts the mention.
   await input.fill("@res");
@@ -361,8 +373,7 @@ test("a group routes @mentions, shows who is working, and can be renamed, pruned
   await page.keyboard.press("Escape");
 
   // Rename and remove a member.
-  await page.getByRole("button", { name: "Group settings" }).click();
-  const settings = page.getByRole("dialog", { name: "Group settings" });
+  const settings = await openGroupSettings(page, "Launch crew");
   await settings.getByRole("textbox", { name: "Name", exact: true }).fill("Release crew");
   await settings.getByRole("checkbox", { name: /researcher/ }).click();
   await settings.getByRole("button", { name: "Save", exact: true }).click();
@@ -384,8 +395,7 @@ test("a group routes @mentions, shows who is working, and can be renamed, pruned
   await input.fill("");
 
   // Delete (confirmed) returns to the home.
-  await page.getByRole("button", { name: "Group settings" }).click();
-  await page.getByRole("dialog", { name: "Group settings" }).getByRole("button", { name: "Delete", exact: true }).click();
+  await (await openGroupSettings(page, "Release crew")).getByRole("button", { name: "Delete", exact: true }).click();
   await page
     .getByRole("dialog", { name: "Delete Release crew?" })
     .getByRole("button", { name: "Delete group" })
@@ -397,6 +407,9 @@ test("a group routes @mentions, shows who is working, and can be renamed, pruned
 test("a destroyed member stays visible, cannot be mentioned, and leaves on the next save", async ({
   page,
 }) => {
+  // Destroy's dialog closes once everything has refetched; without an answer
+  // here that waits for the request's retries.
+  await page.route("**/api/v1/assistant/nyxagent/action-cards**", (route) => route.fulfill({ json: { cards: [], next_cursor: null } }));
   await openAssistant(page, { faults: { nyxagentEnabled: true } });
   await createGroup(page, "Research desk", ["researcher"]);
   const members = page.getByRole("group", { name: "Members" });
@@ -423,8 +436,7 @@ test("a destroyed member stays visible, cannot be mentioned, and leaves on the n
   );
 
   // The server refuses destroyed agents in a member list, so settings drop it on save.
-  await page.getByRole("button", { name: "Group settings" }).click();
-  const settings = page.getByRole("dialog", { name: "Group settings" });
+  const settings = await openGroupSettings(page, "Research desk");
   const researcher = settings.getByRole("checkbox", { name: /researcher/ });
   await expect(researcher).not.toBeChecked();
   await expect(researcher).toBeDisabled();

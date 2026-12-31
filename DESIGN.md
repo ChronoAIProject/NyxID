@@ -1105,8 +1105,9 @@ Triggered by the search button or `/` key. Searches all sidebar destinations plu
   the page's dither. Chat and the preview column share the slab side by side, flush.
 - **Page dither.** Every assistant page has one picture of the sign-in [dither](#sign-in-pages) behind its
   content (`assistant-dither.tsx`): Home has [its own](#assistant-home), and chats, crews, Learn, Plugins,
-  Approvals, Automations, Machines, Workspaces and their subpages share a quieter one that the shell keeps
-  mounted between them. It has two small glows, at the top right and bottom left edges, in one ink at 7%,
+  Approvals, Automations, Machines, Workspaces and their subpages share a quieter one. Both follow the
+  window's clock, so the picture carries on from page to page even when a route mounts the shell again. The
+  quieter one has two small glows, at the top right and bottom left edges, in one ink at 7%,
   and few dots between them, so it can run behind text. It drifts at about 6 frames a second. Both pictures
   show at every width, are drawn at 60% at night, rest while the tab is hidden, hold one still frame under
   reduced motion, take no pointer and are hidden in forced colours. Sidebars, sheets, dialogs and the
