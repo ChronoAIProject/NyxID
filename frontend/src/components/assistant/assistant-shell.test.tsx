@@ -1,5 +1,5 @@
-import { useRef, type ReactNode } from "react";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { useRef, type MouseEventHandler, type ReactNode } from "react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -12,6 +12,7 @@ import { AssistantSidebar } from "./assistant-sidebar";
 import { ThreadHeader } from "./nyxbot-agent-panels";
 import { MockScenariosAction } from "./mock-scenarios-action";
 import { useAuthStore } from "@/stores/auth-store";
+import { answerHomeRequest, useHomeRequest } from "@/lib/assistant/composer-focus";
 import { CmaSessionContext } from "./cma-session-context";
 import { cmaSession } from "@/lib/assistant/cma-session.test-fixtures";
 import { initialCmaSession } from "@/lib/assistant/cma-session-api";
@@ -52,8 +53,8 @@ vi.mock("./assistant-search", () => ({ AssistantSearchButton: () => <button aria
 vi.mock("./notifications-bell", () => ({ NotificationsBell: () => <button aria-label="Notifications" /> }));
 vi.mock("@tanstack/react-router", () => ({
   useRouter: () => ({ subscribe: () => () => {} }),
-  Link: ({ children, to, "aria-label": label }: { children: ReactNode; to: string; "aria-label"?: string }) =>
-    <a href={to} aria-label={label}>{children}</a>,
+  Link: ({ children, to, "aria-label": label, onClick }: { children: ReactNode; to: string; "aria-label"?: string; onClick?: MouseEventHandler }) =>
+    <a href={to} aria-label={label} onClick={(event) => { event.preventDefault(); onClick?.(event); }}>{children}</a>,
 }));
 
 beforeEach(() => {
@@ -107,6 +108,21 @@ it.each([
     view.unmount();
     await appI18n.changeLanguage("en");
   }
+});
+
+it.each([["sidebar", false], ["rail", true]])("asks Home for the caret from the %s logo, but not when it opens in a new tab", (_name, sidebarHidden) => {
+  viewport.desktop = true;
+  useAssistantLayoutStore.setState({ sidebarHidden });
+  function Request() { return <output>{useHomeRequest() ?? "none"}</output>; }
+  render(<TooltipProvider><AssistantShell title="Learn" sidebar={null}><Request /></AssistantShell></TooltipProvider>);
+  const logo = screen.getByRole("link", { name: "Assistant home" });
+  for (const key of ["metaKey", "ctrlKey", "shiftKey", "altKey"]) {
+    fireEvent.click(logo, { [key]: true });
+    expect(screen.getByRole("status")).toHaveTextContent("none");
+  }
+  fireEvent.click(logo);
+  expect(screen.getByRole("status")).toHaveTextContent("focus");
+  act(answerHomeRequest);
 });
 
 it.each(["sidebar", "mobile", "drawer"])("keeps the %s header actions in one non-wrapping cluster at narrow widths", (variant) => {

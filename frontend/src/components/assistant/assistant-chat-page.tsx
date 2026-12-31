@@ -1526,7 +1526,9 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
             agentReasoningEffort={selectedAgent?.reasoning_effort}
             voiceActive={voiceMounted && currentVoice?.active}
             voiceActivity={voiceMounted ? currentVoice?.activity : undefined}
-            key={`${user?.id}:${selectedId ?? headerAgent?.id ?? "draft"}`}
+            // NyxBot's new chat keeps one composer, also before the agent list
+            // arrives, so nothing typed or attached meanwhile is lost.
+            key={`${user?.id}:${selectedId ?? (headerAgent?.kind === "specialist" ? headerAgent.id : "nyxbot")}`}
             flushDraftRef={panel?.flushDraft}
             onVoice={voiceEnabled && !destroyed && !channelPlatform ? startVoice : undefined}
             scope={composerScope}

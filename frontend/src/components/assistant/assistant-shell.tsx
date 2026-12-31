@@ -6,7 +6,7 @@ import { useMediaQuery } from "@/hooks/use-media-query";
 import { ThreadTitle } from "@/components/assistant/thread-title";
 import {
   createContext, useCallback, useContext, useEffect, useLayoutEffect,
-  useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode,
+  useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent, type ReactNode,
 } from "react";
 import { getAssistantIdentityRevision, subscribeAssistantIdentity } from "@/lib/assistant/identity";
 import { OverlayLayer } from "@/components/ui/overlay-layer";
@@ -57,6 +57,12 @@ interface AssistantShellProps {
   /** Set by dragging (or keying) the divider between the content and `aside`. */
   readonly onAsidePercentChange?: (percent: number) => void;
   readonly children: ReactNode;
+}
+
+/** The logo asks Home for the caret, unless the click opens Home in another tab or window. */
+function focusHome(event: MouseEvent) {
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  requestHomeFocus();
 }
 
 export function AssistantShell(props: AssistantShellProps) {
@@ -284,7 +290,7 @@ function AssistantFrame({ sidebar, headerActions, shellTitle, children }: Assist
                     to="/assistant"
                     search={{}}
                     aria-label={translateUi("Assistant home")}
-                    onClick={requestHomeFocus}
+                    onClick={focusHome}
                     className="mb-1 flex h-8 w-8 items-center justify-center rounded-lg hover:bg-overlay"
                   >
                     <NyxidIcon className="h-5 w-5" />
@@ -313,7 +319,7 @@ function AssistantFrame({ sidebar, headerActions, shellTitle, children }: Assist
                     to="/assistant"
                     search={{}}
                     aria-label={translateUi("Assistant home")}
-                    onClick={requestHomeFocus}
+                    onClick={focusHome}
                     className="mr-auto flex items-center gap-1.5 rounded-lg type-assistant-logo text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep"
                   >
                     <NyxidIcon className="h-[22px] w-[22px]" />

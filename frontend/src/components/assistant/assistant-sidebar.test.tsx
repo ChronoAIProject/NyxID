@@ -1176,12 +1176,37 @@ describe("NyxBot agents in the sidebar", () => {
     expect(screen.getByText("Older destroyed agents not shown.")).toBeVisible();
   });
 
-  it("offers organization agents in the create menu when allowed", async () => {
+  it.each([["sidebar", {}], ["rail", { rail: true }], ["mobile drawer", { mobileDrawer: true }]])(
+    "creates an agent or a crew, for the person or an organization, from one menu in the %s", async (_name, place) => {
+      const user = userEvent.setup();
+      const onNewGroup = vi.fn();
+      const { onNewAgent } = renderAgents(
+        { canCreateForOrg: true },
+        { ...place, groups: { groups: [], onSelectGroup: vi.fn(), onNewGroup } },
+      );
+      const names = ["Personal agent", "Personal crew", "Organization agent", "Organization crew"];
+      for (const name of names) {
+        await user.click(screen.getByRole("button", { name: "Create new agent" }));
+        expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(names);
+        await user.click(screen.getByRole("menuitem", { name }));
+      }
+      expect(onNewAgent.mock.calls.map(([owner]) => owner)).toEqual(["personal", "org"]);
+      expect(onNewGroup.mock.calls.map(([owner]) => owner)).toEqual(["personal", "org"]);
+      for (const [, opener] of [...onNewAgent.mock.calls, ...onNewGroup.mock.calls]) {
+        expect(opener).toBe(screen.getByRole("button", { name: "Create new agent" }));
+      }
+    },
+  );
+
+  it("reports a pin that could not be saved once, beside the threads", async () => {
     const user = userEvent.setup();
-    const { onNewAgent } = renderAgents({ canCreateOrgAgent: true });
-    await user.click(screen.getByRole("button", { name: "Create new agent" }));
-    await user.click(screen.getByRole("menuitem", { name: "Organization agent" }));
-    expect(onNewAgent).toHaveBeenCalledWith("org", screen.getByRole("button", { name: "Create new agent" }));
+    renderAgents();
+    act(() => useAssistantPinsStore.setState({ ownerUserId: useAuthStore.getState().user?.id ?? null, error: "save" }));
+    onTestFinished(() => useAssistantPinsStore.setState({ error: null }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    const menu = await openThreads(user, /^Threads with NyxBot$/);
+    expect(menu.getByRole("alert")).toHaveTextContent("Could not save pinned chats in this browser.");
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
   });
 
   it("names agents by their display name on one line, the @handle on hover", async () => {
@@ -1264,8 +1289,9 @@ describe("NyxBot agents in the sidebar", () => {
     expect(screen.queryByRole("button", { name: "New group" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Create new agent" }));
     expect(screen.queryByRole("menuitem", { name: "Organization agent" })).not.toBeInTheDocument();
-    await user.click(screen.getByRole("menuitem", { name: "Crew" }));
-    expect(groups.onNewGroup).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("menuitem", { name: "Organization crew" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("menuitem", { name: "Personal crew" }));
+    expect(groups.onNewGroup).toHaveBeenCalledExactlyOnceWith("personal", screen.getByRole("button", { name: "Create new agent" }));
   });
 
   it("marks threads, channel chats and crews with unread notifications, leaving collaboration badges alone", async () => {

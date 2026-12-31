@@ -499,10 +499,8 @@ html:is(.theme-light, .theme-dark) svg[data-ui-icon] {
   flex-shrink: 0;
 }
 
-/* The site footer's legal links end above the update notice (BuildUpdateBanner),
-   and scrolling to a link stops above it. */
+/* Scrolling to a link stops above the update notice (BuildUpdateBanner). */
 html { scroll-padding-bottom: var(--update-notice-space, 0px); }
-.public-footer { margin-bottom: var(--update-notice-space, 0px); }
 
 /* Page geometry is shared by both shells; transcript/composer layout is separate. */
 .shell-page-content {

@@ -5,6 +5,7 @@ import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 import { cn } from "@/lib/utils";
 import { AssistantThreadsSlotContext } from "./assistant-threads-context";
 import { AssistantButton } from "./ui/button";
+import { ASSISTANT_MENU, ASSISTANT_MENU_OVERLAP, growFromTrigger } from "./ui/menu-motion";
 
 /** The chat header's place for the open agent's "Threads" menu; empty until the sidebar fills it. */
 export function AssistantThreadsSlot() {
@@ -18,7 +19,7 @@ function MenuBody({ close, children }: { readonly close: () => void; readonly ch
 
 /**
  * A chat header menu (DESIGN.md "Chat heading"): a text button with a chevron
- * that opens a panel under it, on the solid popover surface. An agent's chat
+ * that a panel grows out of, on the solid popover surface. An agent's chat
  * lists its threads here and a crew's chat its members. In the compact header
  * only the icons show. `children` gets a function that closes the panel.
  */
@@ -72,11 +73,13 @@ export function ChatHeaderMenu({
       <PopoverContent
         ref={panel}
         align="end"
-        sideOffset={6}
+        sideOffset={ASSISTANT_MENU_OVERLAP}
         collisionPadding={12}
         aria-label={title}
         data-chat-header-menu=""
+        onAnimationStart={growFromTrigger}
         className={cn(
+          ASSISTANT_MENU,
           "flex max-h-[min(560px,var(--radix-popover-content-available-height))] w-[min(360px,calc(100vw-24px))] flex-col overflow-hidden rounded-[14px] p-0",
           className,
         )}

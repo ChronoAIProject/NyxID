@@ -7,6 +7,7 @@ import { AssistantAccountMenu } from "@/components/assistant/assistant-account-m
 import { useContext, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ChatHeaderMenu } from "./assistant-thread-menu";
+import { ASSISTANT_MENU, ASSISTANT_MENU_OVERLAP, growFromTrigger } from "./ui/menu-motion";
 import { AssistantThreadsContext } from "./assistant-threads-context";
 import { AssistantThreadList, ThreadChannelSummary } from "./assistant-thread-list";
 import { conversationChannelName, conversationChannelPlatform, conversationDisplayTitle } from "@/lib/assistant/channel-thread-presentation";
@@ -46,6 +47,7 @@ import {
   Activity,
   BookOpen,
   Building2,
+  Network,
   ChevronsUpDown,
   FileText,
   Loader2,
@@ -132,9 +134,10 @@ const NAV_ROW_ON = "bg-lilac-soft type-row-title text-violet-deep";
 const NAV_ROW_OFF = "type-body text-muted-foreground hover:bg-overlay hover:text-foreground";
 /** "New chat" is an action as well as a page, so its open state stays neutral. */
 const NEW_CHAT_ON = "bg-overlay-strong type-row-title text-foreground";
-// Mockup icons: 18 px; the open page's icon turns violet with a soft tinted fill.
+// Mockup icons: 18 px at every text size (`!` beats the shared rule that scales
+// lucide icons with their text), so labels line up; the open page's icon turns violet with a soft tinted fill.
 const NAV_ICON = (on: boolean) =>
-  cn("size-[18px] shrink-0", on ? "text-violet-deep [--nav-glyph-fill:color-mix(in_srgb,var(--color-violet)_22%,transparent)]" : "text-current");
+  cn("size-[18px]! shrink-0", on ? "text-violet-deep [--nav-glyph-fill:color-mix(in_srgb,var(--color-violet)_22%,transparent)]" : "text-current");
 const LABEL_ROW = "flex min-h-0 items-center px-2.5 pt-2.5 pb-1 type-group-label uppercase tracking-[1.4px] text-faint";
 
 function GroupLabel({ children, action }: { readonly children: string; readonly action?: ReactNode }) {
@@ -437,9 +440,8 @@ export interface SidebarAgents {
   readonly onAgentDetails?: (agentId: string) => void;
   /** Create an agent: personal, or owned by an organization. */
   readonly onNewAgent: (owner: "personal" | "org", opener?: HTMLElement | null) => void;
-  /** Offer organization ownership in "Create agent". */
-  readonly canCreateOrgAgent?: boolean;
-  /** The NyxBot home is open. */
+  /** The person has an organization they may create agents and crews for. */
+  readonly canCreateForOrg?: boolean;
   /** The NyxBot home is the open page. */
   readonly homeActive?: boolean;
   /** Opens the NyxBot home, whose composer starts a new chat ("New chat"). */
@@ -456,7 +458,7 @@ export interface SidebarGroups {
   readonly selectedGroupId?: string;
   readonly loading?: boolean;
   readonly onSelectGroup: (groupId: string) => void;
-  readonly onNewGroup: (opener?: HTMLElement | null) => void;
+  readonly onNewGroup: (owner: "personal" | "org", opener?: HTMLElement | null) => void;
   /** Crews with unread notifications; collaboration groups keep their own badge. */
   readonly unreadGroupIds?: ReadonlySet<string>;
 }
@@ -734,8 +736,8 @@ function AgentsLoadState({ model, compact = false }: {
 }
 
 /**
- * The one place to create: a personal agent, an organization's agent, or a
- * crew (a group chat with several agents).
+ * The one place to create: an agent or a crew (a group chat with several
+ * agents), for the person or for one of their organizations.
  */
 function CreateAgentMenu({
   agents,
@@ -743,13 +745,17 @@ function CreateAgentMenu({
   compact = false,
 }: {
   readonly agents: SidebarAgents;
-  readonly onNewCrew?: (opener?: HTMLElement | null) => void;
+  readonly onNewCrew?: SidebarGroups["onNewGroup"];
   /** An icon button for the sidebar rail. */
   readonly compact?: boolean;
 }) {
   useUiTranslation();
   const trigger = useRef<HTMLButtonElement>(null);
   const openingDialog = useRef(false);
+  const open = (create: (owner: "personal" | "org", opener: HTMLElement | null) => void, owner: "personal" | "org") => () => {
+    openingDialog.current = true;
+    create(owner, trigger.current);
+  };
   return (
     <>
       {/* Creation opens a modal dialog; the menu must not retain a second pointer lock. */}
@@ -783,16 +789,21 @@ function CreateAgentMenu({
             </button>
           )}
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" side={compact ? "right" : undefined} className="min-w-[200px]" onCloseAutoFocus={event => { if (openingDialog.current) event.preventDefault(); }}>
-          <DropdownMenuItem onSelect={() => { openingDialog.current = true; agents.onNewAgent("personal", trigger.current); }}>
+        <DropdownMenuContent align="start" side={compact ? "right" : undefined} sideOffset={ASSISTANT_MENU_OVERLAP}
+          className={ASSISTANT_MENU} onAnimationStart={growFromTrigger} onCloseAutoFocus={event => { if (openingDialog.current) event.preventDefault(); }}>
+          <DropdownMenuItem onSelect={open(agents.onNewAgent, "personal")}>
             <User aria-hidden="true" />{translateUi("Personal agent")}</DropdownMenuItem>
-          {agents.canCreateOrgAgent ? (
-            <DropdownMenuItem onSelect={() => { openingDialog.current = true; agents.onNewAgent("org", trigger.current); }}>
+          {onNewCrew ? (
+            <DropdownMenuItem onSelect={open(onNewCrew, "personal")}>
+              <Users aria-hidden="true" />{translateUi("Personal crew")}</DropdownMenuItem>
+          ) : null}
+          {agents.canCreateForOrg ? (
+            <DropdownMenuItem onSelect={open(agents.onNewAgent, "org")}>
               <Building2 aria-hidden="true" />{translateUi("Organization agent")}</DropdownMenuItem>
           ) : null}
-          {onNewCrew ? (
-            <DropdownMenuItem onSelect={() => { openingDialog.current = true; onNewCrew(trigger.current); }}>
-              <Users aria-hidden="true" />{translateUi("Crew")}</DropdownMenuItem>
+          {agents.canCreateForOrg && onNewCrew ? (
+            <DropdownMenuItem onSelect={open(onNewCrew, "org")}>
+              <Network aria-hidden="true" />{translateUi("Organization crew")}</DropdownMenuItem>
           ) : null}
         </DropdownMenuContent>
       </DropdownMenu>
@@ -987,6 +998,7 @@ export function AssistantSidebar({
     );
   }
 
+  // Shown once, beside the threads: in the header's Threads menu when there is one.
   const threadNotice = pinError ? (
     <p role="alert" className="px-2 py-1 type-secondary text-destructive">
       {pinError === "load"
@@ -1116,7 +1128,7 @@ export function AssistantSidebar({
             aria-current={agents.homeActive ? "page" : undefined}
             className={cn(NAV_ROW, agents.homeActive ? NEW_CHAT_ON : NAV_ROW_OFF)}
           >
-            <SquarePen aria-hidden="true" className="size-[18px] shrink-0" strokeWidth={1.6} />
+            <SquarePen aria-hidden="true" className="size-[18px]! shrink-0" strokeWidth={1.6} />
             <span className="truncate">{translateUi("New chat")}</span>
           </button>
         ) : (
@@ -1205,7 +1217,7 @@ export function AssistantSidebar({
         </p>
       ) : null}
       <nav aria-label={translateUi("Agents and conversations")} className="@container pb-3">
-        {threadNotice}
+        {threadMenu ? null : threadNotice}
         {agents ? (
           <>
             <AgentsSection

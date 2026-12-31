@@ -11,6 +11,7 @@ import {
   type SidebarGroups,
 } from "@/components/assistant/assistant-sidebar";
 import { useFeature } from "@/hooks/use-feature-flag";
+import { useWritableOrgs } from "@/hooks/use-writable-orgs";
 import {
   unreadSources,
   useNotificationSourceRead,
@@ -64,7 +65,8 @@ export function AssistantEngineSidebar({
   const [creationOpener, setCreationOpener] = useState<HTMLElement | null>(null);
   const [creatingAgent, setCreatingAgent] = useState<"personal" | "org">();
   const orgAgentsEnabled = useFeature(FEATURE_FLAG.ORG_AGENTS);
-  const [creatingGroup, setCreatingGroup] = useState(false);
+  const writableOrgs = useWritableOrgs();
+  const [creatingGroup, setCreatingGroup] = useState<"personal" | "org">();
   const [inviteToken, setInviteToken] = useState(readGroupInvite);
   useEffect(() => {
     const change = () => setInviteToken(readGroupInvite());
@@ -170,7 +172,7 @@ export function AssistantEngineSidebar({
         onNewThread: (agentId) => goTo({ draft: true, agent: agentId }),
         onAgentDetails: setDetailsAgentId,
         onNewAgent: (owner, opener) => { setCreationOpener(opener ?? null); setCreatingAgent(owner); },
-        canCreateOrgAgent: orgAgentsEnabled,
+        canCreateForOrg: orgAgentsEnabled && writableOrgs.length > 0,
         homeActive: home && !search.skill,
         onHome: () => {
           requestNewChat();
@@ -190,7 +192,7 @@ export function AssistantEngineSidebar({
         selectedGroupId: openGroup,
         loading: groups.isPending,
         onSelectGroup: (groupId) => goTo({ g: groupId }),
-        onNewGroup: (opener) => { setCreationOpener(opener ?? null); setCreatingGroup(true); },
+        onNewGroup: (owner, opener) => { setCreationOpener(opener ?? null); setCreatingGroup(owner); },
         unreadGroupIds: unread.groupIds,
       }
     : undefined;
@@ -237,10 +239,11 @@ export function AssistantEngineSidebar({
       {creatingGroup && <Suspense fallback={null}>
         <NewGroupDialog
           returnFocus={creationOpener}
+          owner={creatingGroup}
           agents={agents.data?.agents ?? []}
-          onClose={() => setCreatingGroup(false)}
+          onClose={() => setCreatingGroup(undefined)}
           onCreated={(group) => {
-            setCreatingGroup(false);
+            setCreatingGroup(undefined);
             goTo({ g: group.id });
           }}
         />

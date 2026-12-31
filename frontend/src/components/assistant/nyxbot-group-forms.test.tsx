@@ -312,6 +312,98 @@ it("creates an organization group with only its agents and eligible participants
   expect(requests.find((r) => r.method === "POST")?.body).toEqual({ name: "Org group", org: "org-a", member_agent_ids: ["org-agent"], participant_user_ids: ["owner", "blair"] });
 });
 
+it("closes an untouched crew window without asking to discard, also when the agents arrive late", async () => {
+  const user = userEvent.setup();
+  const onClose = vi.fn();
+  const ui = (agents: AssistantAgent[]) => (
+    <QueryClientProvider client={client}><NewGroupDialog agents={agents} onClose={onClose} onCreated={vi.fn()} /></QueryClientProvider>
+  );
+  const view = render(ui([]));
+  const name = screen.getByRole("textbox", { name: "Name" });
+  await user.type(name, "L");
+  view.rerender(ui(AGENTS));
+  expect(screen.getByRole("checkbox", { name: /NyxBot/ })).toBeChecked();
+  expect(name).toHaveValue("L");
+  await user.clear(name);
+  await user.keyboard("{Escape}");
+  expect(screen.queryByRole("dialog", { name: "Discard unsaved changes?" })).not.toBeInTheDocument();
+  expect(onClose).toHaveBeenCalledOnce();
+});
+
+const JUNIPER = { id: "org-juniper", display_name: "Juniper", your_role: "member" };
+const QUARTZ = { id: "org-quartz", display_name: "Quartz", your_role: "admin" };
+const VIEWED = { id: "org-viewed", display_name: "Viewed", your_role: "viewer" };
+const orgSpecialist = (name: string, owner_id: string) =>
+  agent({ id: name, name, kind: "specialist", owner_id, owner_kind: "org" });
+
+function renderOrgCrew(agents: AssistantAgent[]) {
+  const onCreated = vi.fn();
+  const ui = () => (
+    <QueryClientProvider client={client}>
+      <NewGroupDialog owner="org" agents={[...AGENTS, ...agents]} onClose={vi.fn()} onCreated={onCreated} />
+    </QueryClientProvider>
+  );
+  const view = render(ui());
+  return { onCreated, rerender: () => view.rerender(ui()) };
+}
+
+it("starts an organization crew on the only organization the person can write to", async () => {
+  orgs = [VIEWED, JUNIPER];
+  orgEnabled = true;
+  const user = userEvent.setup();
+  const { onCreated } = renderOrgCrew([orgSpecialist("juniper-writer", JUNIPER.id), orgSpecialist("viewed-writer", VIEWED.id)]);
+  expect(screen.getByRole("combobox", { name: "Ownership" })).toHaveTextContent("Juniper");
+  const agents = screen.getByRole("list", { name: "Agents" });
+  expect(within(agents).getAllByRole("checkbox")).toHaveLength(1);
+  await user.click(within(agents).getByRole("checkbox", { name: /juniper-writer/ }));
+  await user.type(screen.getByLabelText("Name"), "Juniper crew");
+  await user.click(screen.getByRole("button", { name: "Create crew" }));
+  await waitFor(() => expect(onCreated).toHaveBeenCalled());
+  expect(requests.find((r) => r.method === "POST")?.body).toEqual({
+    name: "Juniper crew", org: JUNIPER.id, member_agent_ids: ["juniper-writer"], participant_user_ids: ["owner"],
+  });
+});
+
+it("asks which organization owns the crew, and never makes a personal one meanwhile", async () => {
+  orgs = [JUNIPER, QUARTZ, VIEWED];
+  orgEnabled = true;
+  const user = userEvent.setup();
+  const { onCreated } = renderOrgCrew([orgSpecialist("juniper-writer", JUNIPER.id), orgSpecialist("quartz-writer", QUARTZ.id)]);
+  const ownership = screen.getByRole("combobox", { name: "Ownership" });
+  expect(ownership).toHaveTextContent("Choose an organization");
+  expect(ownership).toHaveAccessibleDescription("Choose the organization that owns this crew. Its agents and people show next.");
+  expect(screen.queryByRole("list", { name: "Agents" })).not.toBeInTheDocument();
+  await user.type(screen.getByLabelText("Name"), "Quartz crew{Enter}");
+  expect(screen.getByRole("button", { name: "Create crew" })).toBeDisabled();
+  expect(requests.some((r) => r.method === "POST")).toBe(false);
+
+  await user.click(ownership);
+  expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual(["Juniper", "Quartz"]);
+  await user.click(screen.getByRole("option", { name: "Quartz" }));
+  const agents = screen.getByRole("list", { name: "Agents" });
+  expect(within(agents).queryByText("juniper-writer")).not.toBeInTheDocument();
+  await user.click(within(agents).getByRole("checkbox", { name: /quartz-writer/ }));
+  await user.click(screen.getByRole("button", { name: "Create crew" }));
+  await waitFor(() => expect(onCreated).toHaveBeenCalled());
+  expect(requests.filter((r) => r.method === "POST").map((r) => r.body)).toEqual([{
+    name: "Quartz crew", org: QUARTZ.id, member_agent_ids: ["quartz-writer"], participant_user_ids: ["owner"],
+  }]);
+});
+
+it("holds an organization crew until the organizations are known and the feature is on", async () => {
+  const user = userEvent.setup();
+  const { rerender } = renderOrgCrew([orgSpecialist("juniper-writer", JUNIPER.id)]);
+  await user.type(screen.getByLabelText("Name"), "Early crew{Enter}");
+  expect(requests.some((r) => r.method === "POST")).toBe(false);
+  orgs = [JUNIPER];
+  rerender();
+  expect(screen.getByRole("combobox", { name: "Ownership" })).toHaveTextContent("Choose an organization");
+  orgEnabled = true;
+  rerender();
+  expect(screen.getByRole("combobox", { name: "Ownership" })).toHaveTextContent("Juniper");
+  expect(screen.getByLabelText("Name")).toHaveValue("Early crew");
+});
+
 it("lets a participant leave but never edit or delete the organization group", async () => {
   const onDeleted = vi.fn();
   const group = { ...GROUP, owner: { type: "org" as const, id: "org-a", name: "Research Org" }, participants: [{ id: "owner", display_name: "Owner" }], your_role: "participant" as const };

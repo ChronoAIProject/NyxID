@@ -20,6 +20,8 @@ import { answerHomeRequest, requestHomeFocus, requestNewChat } from "@/lib/assis
  */
 const state = vi.hoisted(() => ({
   composer: vi.fn(),
+  composerMounted: vi.fn(),
+  agentsLoading: false,
   requests: {} as { writeRequest?: number; clearRequest?: number; focusOnArrival?: boolean },
   send: vi.fn(),
   stop: vi.fn(),
@@ -77,7 +79,7 @@ vi.mock("@tanstack/react-router", async (original) => ({
 vi.mock("@/hooks/use-feature-flag", () => ({ useFeature: () => false }));
 vi.mock("@/hooks/use-nyxbot-agents", async (original) => ({
   ...await original<typeof import("@/hooks/use-nyxbot-agents")>(),
-  useNyxBotAgents: () => ({ data: { agents: [{...nyxbot, avatar:state.avatar}, specialist] } }),
+  useNyxBotAgents: () => (state.agentsLoading ? { data: undefined } : { data: { agents: [{...nyxbot, avatar:state.avatar}, specialist] } }),
   useNyxBotSettings: () => ({ data: { access_mode: "nyxmode" } }),
   useUpdateNyxBotSettings: () => ({ isPending: false, mutateAsync: vi.fn() }),
   useNyxAgentModels: () => ({ data: [], isPending: false }),
@@ -164,16 +166,21 @@ vi.mock("./chat-message", async () => ({ ReplyAvatarContext: (await import("reac
   <p data-testid="empty-description">{emptyDescription}</p>
 ) }));
 vi.mock("./assistant-link-modals", () => ({ AssistantLinkModalHost: ({ children }: { children: ReactNode }) => children }));
-vi.mock("./nyxagent-composer", () => ({
+vi.mock("./nyxagent-composer", async () => {
+  const { useEffect } = await import("react");
+  return {
   NyxAgentComposer: ({ draftKey, writeRequest, clearRequest, focusOnArrival }: { draftKey: string } & typeof state.requests) => {
     state.composer(draftKey);
     state.requests = { writeRequest, clearRequest, focusOnArrival };
+    useEffect(() => state.composerMounted(), []);
     return <form aria-label="Composer" />;
   },
-}));
+  };
+});
 
 beforeEach(() => {
   specialist.can_use = true; state.threadAgent = undefined;
+  state.agentsLoading = false;
   state.avatar = undefined;
   state.snapshot = undefined;
   state.conversation = undefined;
@@ -219,6 +226,23 @@ it("does not take focus when Home loads, and New chat clears and focuses it on e
   expect(state.requests).toMatchObject({ writeRequest: 1, clearRequest: 1 });
   act(requestNewChat);
   expect(state.requests).toMatchObject({ writeRequest: 2, clearRequest: 2 });
+});
+
+it("keeps Home's composer, with its text and caret, when the agents arrive after New chat", () => {
+  state.agentsLoading = true;
+  const rerender = mount();
+  act(requestNewChat);
+  expect(state.requests).toMatchObject({ writeRequest: 1, clearRequest: 1 });
+  state.composerMounted.mockClear();
+  state.agentsLoading = false;
+  rerender();
+  expect(state.composerMounted).not.toHaveBeenCalled();
+  expect(state.composer).toHaveBeenLastCalledWith(HOME_DRAFT_KEY);
+  // A specialist still starts with a composer of its own.
+  state.search = { agent: specialist.id };
+  rerender();
+  expect(state.composerMounted).toHaveBeenCalledOnce();
+  expect(state.composer).toHaveBeenLastCalledWith(`screen:nyxagent:agent:${specialist.id}`);
 });
 
 it("focuses Home from the logo and keeps what was typed", () => {
