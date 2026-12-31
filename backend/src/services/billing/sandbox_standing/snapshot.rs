@@ -46,7 +46,7 @@ impl Decision {
 }
 
 pub(super) enum Evaluation {
-    Ready(Decision),
+    Ready(Box<Decision>),
     Refresh(Box<BillingWallet>),
     Check(Box<crossing::Check>),
     Unknown,
@@ -256,14 +256,9 @@ pub(super) async fn evaluate(
                     grants.get(owner).map_or(&[], Vec::as_slice),
                 )?;
                 if payer == Some(owner) {
-                    if let Some(check) = history.confirmation(
-                        at,
-                        previous.reason,
-                        &mut plan,
-                        &wallet,
-                        baseline,
-                        proof,
-                    )? {
+                    if let Some(check) =
+                        history.confirmation(at, &previous, &mut plan, &wallet, baseline, proof)?
+                    {
                         return Ok(Evaluation::Check(check));
                     }
                 } else if history.crossing.is_some() {
@@ -278,11 +273,11 @@ pub(super) async fn evaluate(
                     .ok_or_else(unknown)?;
                 plan.answer(at, *spent, limit, previous.threshold)?
             };
-            Ok(Evaluation::Ready(Decision {
+            Ok(Evaluation::Ready(Box::new(Decision {
                 previous,
                 answer,
                 history,
-            }))
+            })))
         };
         evaluations.insert(
             owner.to_owned(),

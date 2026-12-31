@@ -1,5 +1,7 @@
 //! A journal crossing is a candidate, never permission to pause or waive.
+use super::super::lago_client::WalletPair;
 use super::*;
+use crate::models::billing_wallet::BillingWallet;
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub(in crate::services::billing) struct Crossing {
@@ -51,16 +53,12 @@ impl RestrictionHistory {
         at_ms: i64,
     ) -> AppResult<()> {
         let history = Self::read(db, Some(&mut *tx), owner).await?;
-        if history.crossing.is_none() && !history.periods.last().is_some_and(|p| p.end_ms.is_none())
-        {
+        if history.crossing.is_none() && history.periods.last().is_none_or(|p| p.end_ms.is_some()) {
             Crossing::new(at_ms).save(db, tx, owner).await?;
         }
         Ok(())
     }
 }
-
-use super::super::lago_client::WalletPair;
-use crate::models::billing_wallet::BillingWallet;
 
 /// An older binary can refresh the balance without updating this subdocument.
 /// Journal writes and acknowledgements move snapshot_generation legitimately.
@@ -86,6 +84,7 @@ pub(super) struct Check {
     baseline: Option<Baseline>,
     crossing: Crossing,
     restricted: bool,
+    renewal: Option<i64>,
 }
 
 impl Check {
@@ -102,6 +101,11 @@ impl Check {
     ) -> AppResult<()> {
         if !self.due(at) || self.crossing.at_ms > at.timestamp_millis() {
             return Err(unknown());
+        }
+        if self.renewal.is_some() {
+            // A follow-up GET still needs a fresh read if unsent rows block
+            // refresh. The confirmed period already exists.
+            return Ok(());
         }
         let delay = (5_i64 << self.crossing.attempts.min(3)).min(30);
         self.crossing.retry_at_ms = (at + Duration::seconds(delay)).timestamp_millis();
@@ -140,10 +144,19 @@ impl Check {
     }
 
     fn proves(&self, current: &Self, at: DateTime<Utc>) -> bool {
-        self.crossing.token == current.crossing.token
-            && self.crossing.attempts == current.crossing.attempts
-            && !current.crossing.refresh_required
-            && !self.due(at)
+        let same_attempt = match self.renewal {
+            Some(revision) => {
+                current.renewal == Some(revision)
+                    && at.timestamp_millis().saturating_sub(self.crossing.at_ms) < 5000
+            }
+            None => {
+                self.crossing.token == current.crossing.token
+                    && self.crossing.attempts == current.crossing.attempts
+                    && !current.crossing.refresh_required
+                    && !self.due(at)
+            }
+        };
+        same_attempt
             && self.wallet.id == current.wallet.id
             && self.wallet.lago_customer_id == current.wallet.lago_customer_id
             && self.wallet.lago_subscription_id == current.wallet.lago_subscription_id
@@ -156,16 +169,21 @@ impl RestrictionHistory {
     pub(super) fn confirmation(
         &self,
         at: DateTime<Utc>,
-        previous: Reason,
+        previous: &snapshot::Previous,
         plan: &mut rules::Plan<'_>,
         wallet: &BillingWallet,
         baseline: Option<Baseline>,
         proof: Option<&Check>,
     ) -> AppResult<Option<Box<Check>>> {
         let restricted = plan.restricted()?;
-        if self.crossing.is_none()
-            && (!restricted
-                || (previous.is_restricted() && !self.needs_transition(Reason::CreditsExhausted)))
+        let continuing = self.crossing.is_none()
+            && previous.reason.is_restricted()
+            && !self.needs_transition(Reason::CreditsExhausted);
+        if self.crossing.is_none() && !restricted {
+            return Ok(None);
+        }
+        if continuing
+            && (plan.fresh_until(at).is_some() || wallet.pending_lago_debits == Credits::ZERO)
         {
             return Ok(None);
         }
@@ -177,6 +195,7 @@ impl RestrictionHistory {
                 .clone()
                 .unwrap_or_else(|| Crossing::new(at.timestamp_millis())),
             restricted,
+            renewal: continuing.then_some(previous.revision),
         };
         if let Some(proof) = proof {
             if !proof.proves(&check, at) {
@@ -186,5 +205,24 @@ impl RestrictionHistory {
             return Ok(None);
         }
         Ok(Some(Box::new(check)))
+    }
+}
+
+impl BillingService {
+    /// Try once after the application batch commits. Failure leaves the durable
+    /// marker for the standing worker, including on another replica.
+    pub(in crate::services::billing) async fn confirm_sandbox_crossing(&self) {
+        let Ok(binding) = self.standing_binding().await else {
+            return;
+        };
+        let Some(owner) = binding.payer.as_deref() else {
+            return;
+        };
+        if let Ok(Some(_)) = self.db.collection::<Document>(WALLETS)
+            .find_one(doc!{"owner_id":owner,"cma_crossing.retry_at_ms":{"$lte":now().timestamp_millis()}})
+            .projection(doc!{"_id":1}).await
+        {
+            let _ = self.observe(&binding,owner,None,None).await;
+        }
     }
 }

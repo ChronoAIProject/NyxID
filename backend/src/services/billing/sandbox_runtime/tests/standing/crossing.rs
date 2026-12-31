@@ -1,5 +1,6 @@
 use super::super::{raw_delivery_classification::delivery_row, raw_eligibility::ready_fact};
 use super::*;
+use crate::services::billing::webhook;
 use standing::RestrictionHistory;
 
 fn provider(f: &Fixture, settled: i64, consumed: i64) -> WalletPair {
@@ -76,9 +77,23 @@ async fn six_minute_snapshot_with_unsent_model_and_raw_usage_confirms_at_debit_t
     let before = history(&f).await;
     assert!(before.periods.is_empty());
     let at = before.crossing.unwrap().at_ms;
+    // An acknowledgement advances the generation without changing either
+    // balance field. The valid comparison must survive both advances.
+    f.db.collection::<Document>(WALLETS)
+        .update_one(
+            doc! {"owner_id":&f.owner},
+            doc! {"$inc":{"snapshot_generation":1_i64}},
+        )
+        .await
+        .unwrap();
     let (f, router, token) = configure(Fixture { billing, ..f }).await;
     enable(&f).await;
     select_payer(&f).await;
+    f.billing.confirm_sandbox_crossing().await;
+    assert_eq!(count(&f).await, 1);
+    assert_eq!(f.provider.reads.load(Ordering::SeqCst), 1);
+    // A hint alone cannot pause. The receiver needs a new standing read
+    // even though the balance refresh still cannot clear the raw rows.
     let (code, body) = call_raw(
         &router,
         Some(&token),
@@ -94,7 +109,7 @@ async fn six_minute_snapshot_with_unsent_model_and_raw_usage_confirms_at_debit_t
     assert_eq!(after.periods.len(), 1);
     assert_eq!(after.periods[0].start_ms, at);
     assert_eq!(wallet(&f).await.balance_synced_at, old.to_chrono());
-    assert_eq!(f.provider.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(f.provider.reads.load(Ordering::SeqCst), 2);
     assert_eq!(f.provider.usage_reads.load(Ordering::SeqCst), 0);
     assert_eq!(count(&f).await, 1);
     f.db.drop().await.unwrap();
@@ -168,8 +183,6 @@ async fn foreign_refresh_invalidates_either_half_of_the_binding() {
         f.db.drop().await.unwrap();
     }
 }
-
-use crate::services::billing::webhook;
 
 async fn refresh(f: &Fixture, accrued: i64) {
     *f.provider.accrued.lock().unwrap() = Some(Credits::from_whole(accrued));

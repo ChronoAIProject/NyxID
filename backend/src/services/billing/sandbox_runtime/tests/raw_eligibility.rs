@@ -868,19 +868,26 @@ async fn parallel_zero_remembers_only_the_winning_crossing() {
 
 #[tokio::test]
 async fn late_disk_waived_correction_and_running_replacement() {
-    pending_disk(true).await;
+    pending_disk(true, 1999).await;
 }
 
 #[tokio::test]
 async fn paused_disk_charged_after_crossing_lifts() {
-    pending_disk(false).await;
+    pending_disk(false, 1999).await;
 }
 
-async fn pending_disk(confirm: bool) {
+#[tokio::test]
+async fn paused_disk_ending_at_the_crossing_never_waits() {
+    pending_disk(false, 2000).await;
+}
+
+async fn pending_disk(confirm: bool, crossing_ms: i64) {
     use super::raw_finance::hold_trace::HoldTrace;
     use crate::models::sandbox_usage::Application;
     use tracing::instrument::WithSubscriber;
-    let f = fixture(if confirm {
+    let f = fixture(if crossing_ms == 2000 {
+        "sandbox_boundary_disk"
+    } else if confirm {
         "sandbox_late_disk"
     } else {
         "sandbox_lifted_disk"
@@ -895,7 +902,7 @@ async fn pending_disk(confirm: bool) {
     wallets
         .update_one(
             doc! {"owner_id":&f.owner},
-            doc! {"$set":{"cma_crossing":{"at_ms":1999_i64,"token":Uuid::new_v4().to_string()}}},
+            doc! {"$set":{"cma_crossing":{"at_ms":crossing_ms,"token":Uuid::new_v4().to_string()}}},
         )
         .await
         .unwrap();
@@ -939,7 +946,7 @@ async fn pending_disk(confirm: bool) {
             .unwrap()
             .push(contribution);
         proof = accept_statement(&f, &producer, &statement).await;
-        if revision == 1 {
+        if revision == 1 && crossing_ms < 2000 {
             let id = event["event_id"].as_str().unwrap();
             let trace = HoldTrace::default();
             let at = bson::DateTime::now().timestamp_millis();

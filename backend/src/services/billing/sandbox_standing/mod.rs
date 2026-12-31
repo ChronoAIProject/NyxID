@@ -215,7 +215,7 @@ impl BillingService {
                         match page.evaluations.remove(owner) {
                             Some(Evaluation::Ready(decision)) => {
                                 let standing =
-                                    publish(db, tx, binding, owner, producer, at, decision).await?;
+                                    publish(db, tx, binding, owner, producer, at, *decision).await?;
                                 Ok(Ok(standing))
                             }
                             Some(Evaluation::Check(mut check)) if attempt == 0 => {
