@@ -1214,6 +1214,10 @@ and refresh the board on success or a stale revision.
 
 ### Personal CMA links
 
+Keep an open **CMA agent** dialog, its draft and any running creation in
+place as workspace connections load. When **Add an agent** replaces the
+standalone button, return focus to **Add an agent** on close.
+
 The [new agent form](14-guild.md#personal-cma-agents) asks for a name, system
 prompt, explicit rules and 1, 7, 14 or 30 days. Trim the name and check for
 controls and both creation limits before confirmation. Allow up to 64
@@ -1225,7 +1229,8 @@ checked and keep **New Sandbox** selectable. Block on a known full quota or
 an occupied place.
 Distinguish a confirmed Sandbox from an earlier creation still holding the
 place. Show that warning on a failed or cancelled job too. Link to the
-catalog management address.
+catalog management address. Refresh the Sandbox list and quota when the
+page regains focus, even within the first minute. Do not poll the list.
 
 Use **In an existing Sandbox** with the Sandbox name. Load its places on
 expansion. Append the place name if there are several. Reserve “workspace”
@@ -1237,15 +1242,27 @@ Explain who pays, owner-only assignment, the connection change if any, the
 rules and chat visibility below. Permission lasts from grant. Unlinking
 leaves the agent in CMA. Keep one request key for the same submission across
 retries and reloads. Release the matching key when progress or history reports
-that job ready. Offer **Create again** with the draft only after a definite
-failure or cancellation with no possible agent. Release only the key from
-that job’s receipt. If the confirmation reply was lost, verify the job ID
-with the saved key on the next matching submission. Start another job only
-after the person saw **Ready** or chose **Create again** for that exact job.
+that job ready. Offer **Create again** with the draft after a definite
+failure or cancellation with no possible agent. There is one exception for
+a known agent. The [worker verifies the agent's own status](14-guild.md#personal-cma-agents)
+before reporting `cma_agent_start_failed`. On this final result at the agent step
+with an ID, no permission and no registration, show the ID and explain that
+CMA could not start the agent and NyxID did not link it. Show
+**Manage Sandboxes in CMA** when the catalog supplies a valid link. Offer
+**Create again** in the original workspace. The person must confirm the new
+creation and the current Sandbox choice must still be available.
+
+Release only the key from that job’s receipt. If the confirmation reply was
+lost, verify the job ID and result with the saved key on the next matching
+submission. Start another job only after the person saw **Ready** or chose
+**Create again** for that exact job.
 Reading history alone preserves an unconfirmed key. Resume running and waiting
 jobs. Automatically open a finished job marked `check_first` only when it is
-the newest request. Older results remain in **Recent requests**. When an
-agent may already exist, warn the person and show **Use one I already have**.
+the newest request. If a new submission after **Create again** is refused,
+keep the draft and the new refusal visible. The previous job stays available
+in **Recent requests** without reopening automatically. When an
+agent may already exist and the result is uncertain, warn the person and
+show **Use one I already have**.
 Show the agent ID on failed or cancelled jobs. When CMA reports an agent
 after cancellation, explain that linking stopped and refresh the inventory.
 Refresh progress if the review reports that the agent was deleted.
@@ -1257,7 +1274,8 @@ preserving the original draft. Refresh the list after cancellation.
 Keep progress in the workspace with elapsed time, observed phase and cancel.
 Use “Creation may still finish in CMA” when cancellation is uncertain and
 there is no agent ID. For a cancelled or expired job with a held place,
-continue [limited progress reads](14-guild.md#personal-cma-agents).
+continue [limited progress reads](14-guild.md#personal-cma-agents) even if
+recovery finds the Sandbox before it reports the agent ID.
 For sign-in open the supplied login link on a click and keep polling the same
 job automatically, including when CMA requires credentials before admission.
 Keep the elapsed time and **Cancel** visible. Show a fresh review
@@ -1282,6 +1300,8 @@ end reason, stopping progress and separate stop and unlink controls. Explain
  again. A permanently closed link directs the person to choose another agent.
  An agent deleted in CMA appears only while its link is active, says that it was
  deleted and offers no link or renewal.
+Only for rows marked `cma: true`, the **Remove from workspace** dialog on the
+workspace page explains that the agent and its Sandbox stay in CMA.
 If the agent was removed from the workspace, explain how to share it again.
 Show **Ended** for an unknown end reason. Allow renewal when an owner-only
 grant has ended and stopping is done. For other unknown values show **Unavailable**.

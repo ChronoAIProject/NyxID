@@ -7271,6 +7271,29 @@ it("keeps the revision seen when assigning, reads a conflict once and waits for 
   expect(actions).toEqual([{ kind: "assign", item, assignee: agent.id, revision: 9 }]);
 });
 
+it.each([
+  ["en", "Remove from workspace", "The agent and its Sandbox stay in CMA."],
+  ["zh-CN", "从工作区移除", "智能体和它的沙盒会保留在 CMA 中。"],
+  ["zh-TW", "從工作區移除", "代理程式和它的沙箱會保留在 CMA 中。"],
+] as const)("explains that the agent and Sandbox stay in CMA on removal in %s", async (language, remove, notice) => {
+  role = "owner";
+  enableIssues();
+  mapResponses(view => {
+    if (view === "workspace") return { ...place, agent_changes: true };
+    if (view === "agents") return { items: [{ ...pixel, owner: person, cma: true, revision: 4 }] };
+  });
+  await appI18n.changeLanguage(language);
+  try {
+    show();
+    fireEvent.click(await screen.findByRole("button", { name: remove }));
+    expect(await screen.findByRole("dialog")).toHaveAccessibleDescription(expect.stringContaining(notice));
+    expect(actions).toEqual([]);
+  } finally {
+    cleanup();
+    await appI18n.changeLanguage("en");
+  }
+});
+
 it.each(["admin", "member"])("removes one agent as a %s and only lets an admin bring it back", async effective => {
   role = effective;
   enableIssues();
@@ -7293,6 +7316,7 @@ it.each(["admin", "member"])("removes one agent as a %s and only lets an admin b
   expect(question.getByText("This workspace will need a new coordinator.")).toBeVisible();
   expect(question.getByText("Editorial will need a new lead.")).toBeVisible();
   expect(question.getByText(/Active runs end and open work goes back/)).toBeVisible();
+  expect(question.queryByText(/stay in CMA/)).toBeNull();
   expect(actions).toEqual([]);
   await user.click(question.getByRole("button", { name: "Remove from workspace" }));
   const list = await screen.findByText("Removed agents");

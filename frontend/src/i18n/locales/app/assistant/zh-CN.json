@@ -1512,6 +1512,7 @@
   "Thanks for the feedback.": "感谢你的反馈。",
   "That prefix is already in use. Try {{prefix}} or enter another one.": "此前缀已被使用。请尝试 {{prefix}} 或输入其他前缀。",
   "That prefix isn’t valid. Try {{prefix}} or enter another one.": "此前缀无效。请尝试 {{prefix}} 或输入其他前缀。",
+  "The agent and its Sandbox stay in CMA.": "智能体和它的沙盒会保留在 CMA 中。",
   "The agent cannot use this machine while you control it. Screen frames and input are not recorded.": "当你控制此机器时，智能体无法使用它。不会记录屏幕画面和输入。",
   "The agent could not answer.": "智能体未能回答。",
   "The agent could not decide from the available information.": "智能体无法根据现有信息作出判断。",

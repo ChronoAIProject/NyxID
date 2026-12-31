@@ -720,8 +720,11 @@ function AgentChange({ board, agent, revision, coordinates, leads }: {
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{title}: <bdi>{agent.name}</bdi></DialogTitle>
-          <DialogDescription>{restore ? translateUi("Its computer may have to share it again. Previous work stays where it is.")
-            : translateUi("Active runs end and open work goes back for reassignment. History and results stay here.")}</DialogDescription>
+          <DialogDescription>
+            {restore ? translateUi("Its computer may have to share it again. Previous work stays where it is.")
+              : translateUi("Active runs end and open work goes back for reassignment. History and results stay here.")}
+            {!restore && agent.cma && <> {translateUi("The agent and its Sandbox stay in CMA.")}</>}
+          </DialogDescription>
         </DialogHeader>
         {!restore && coordinates && <p className="type-body">{translateUi("This workspace will need a new coordinator.")}</p>}
         {!restore && leads && <p className="type-body">{translateUi("{{name}} will need a new lead.", { name: leads })}</p>}
