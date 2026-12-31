@@ -82,6 +82,42 @@ async fn selected(
 }
 
 #[tokio::test]
+async fn application_pass_attempts_each_unreadable_receipt_once() {
+    let f = fixture("sandbox_pass_decode").await;
+    let template = template(&f).await;
+    let docs = f.db.collection::<Document>(EVENTS);
+    let events = f.db.collection::<EventRecord>(EVENTS);
+    for state in ["pending", "held"] {
+        docs.delete_many(doc! {}).await.unwrap();
+        let mut valid = template.clone();
+        valid.extend(
+            doc! {"financial_status":state,"next_attempt_at":bson::DateTime::from_millis(2)},
+        );
+        docs.insert_one(valid).await.unwrap();
+        let unreadable = doc! {
+            "_id":bson::oid::ObjectId::new(),"validation_status":"validated",
+            "financial_status":state,"next_attempt_at":bson::DateTime::from_millis(1),
+        };
+        docs.insert_one(&unreadable).await.unwrap();
+        let mut pass = ApplicationPass::default();
+        assert!(matches!(pass.next(&events).await, Err(Error::Database(_))));
+        let row = pass.next(&events).await.unwrap().unwrap();
+        assert_eq!(row.receipt_id, template.get_str("_id").unwrap());
+        events
+            .delete_one(doc! {"_id":row.receipt_id})
+            .await
+            .unwrap();
+        assert!(pass.next(&events).await.unwrap().is_none());
+        assert_eq!(docs.find_one(doc! {}).await.unwrap(), Some(unreadable));
+        assert!(matches!(
+            ApplicationPass::default().next(&events).await,
+            Err(Error::Database(_))
+        ));
+    }
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn application_pass_shares_slots_between_first_attempts_and_retries() {
     let f = fixture("sandbox_pass_slots").await;
     let template = template(&f).await;

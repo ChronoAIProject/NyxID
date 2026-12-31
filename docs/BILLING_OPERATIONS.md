@@ -789,6 +789,9 @@ across passes. Retry waits start at five seconds and double up to five minutes.
 Progress or a different reason resets the wait. A temporary reservation or
 settlement lock follows this schedule without an alarm.
 Requeued events yield to older due events in their queue.
+If a selected receipt cannot be decoded, its attempt counts toward the pass
+and the worker reports a failure. The pass continues with other receipts.
+The next pass can select that receipt again.
 Each attempt rereads the event's application summaries, so larger events
 increase database reads. [Investigating held settlement](CMA_BILLING.md#investigating-held-settlement)
 
