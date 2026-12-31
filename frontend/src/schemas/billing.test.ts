@@ -279,12 +279,12 @@ describe("billing funding", () => {
         lago_acked: true,
       }),
     ).toMatchObject(funding);
-    expect(
-      billingUsageTotalsSchema.safeParse({
-        ...parsed,
-        grant_credits_micros: -1,
-      }).success,
-    ).toBe(false);
+    const accepts = (field: string) =>
+      billingUsageTotalsSchema.safeParse({ ...parsed, [field]: -1 }).success;
+    // A returned charge can exceed the day's use. Allowances have no return.
+    expect(accepts("wallet_credits_micros")).toBe(true);
+    expect(accepts("grant_credits_micros")).toBe(true);
+    expect(accepts("allowance_credits_micros")).toBe(false);
   });
 });
 
