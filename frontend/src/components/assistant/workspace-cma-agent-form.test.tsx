@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { z } from "zod";
 import { accountKey, useWorkspaceChange, useWorkspacePages } from "@/hooks/use-assistant-workspaces";
+import { changes, workspaceRefresh } from "@/hooks/workspace-refresh";
 import { appI18n } from "@/i18n";
 import { getAssistantIdentityRevision, transitionAssistantIdentity } from "@/lib/assistant/identity";
 import { connection } from "@/schemas/assistant_workspaces";
@@ -119,6 +120,20 @@ afterEach(async () => {
   globalThis.__nyxidAssistantHttpMock = undefined;
   useAuthStore.setState({ user: null });
   await appI18n.changeLanguage("en");
+});
+
+it("refreshes the open CMA inventory and creation choices on a connection change", async () => {
+  await fill();
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  reads.length = 0;
+  const account = accountKey({ user: "owner", revision: getAssistantIdentityRevision() });
+  const refresh = workspaceRefresh(client, account, workspace, () => false);
+  refresh.request(changes(JSON.stringify([{ kind: "connection.updated" }])));
+  await waitFor(() => expect(reads).toEqual(expect.arrayContaining([
+    base.replace("creations", "agents") + "?workspace=" + workspace,
+    base + "?workspace=" + workspace,
+  ])));
+  expect(screen.getByLabelText("Name")).toHaveValue("Writer");
 });
 
 it("keeps the CMA dialog and draft as connections load and the running job when sharing becomes ready", async () => {
@@ -399,11 +414,16 @@ it("polls at the observed delay, pauses on Escape and resumes through sign-in to
   expect(screen.getByRole("heading", { name: "Sign in to CMA" })).toHaveFocus();
   expect(polls()).toBe(1);
   focusManager.setFocused(false);
-  await tick(5999);
-  expect(polls()).toBe(1);
-  await tick(1);
-  expect(polls()).toBe(2);
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+  try {
+    await tick(6000);
+    expect(polls()).toBe(1);
+  } finally {
+    hidden.mockRestore();
+    document.dispatchEvent(new Event("visibilitychange"));
+  }
   focusManager.setFocused(true);
+  await waitFor(() => expect(polls()).toBe(2));
   await user.keyboard("{Escape}");
   expect(screen.queryByRole("dialog")).toBeNull();
   await tick(60000);

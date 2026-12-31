@@ -1,3 +1,4 @@
+import { workspaceRead } from "@/hooks/workspace-read";
 import { organizationAgentLabel } from "@/lib/assistant/workspace-labels";
 import { useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -160,7 +161,7 @@ export function WorkspaceAgentPicker({ board, workspace, places, refresh, opener
   const [selected, setSelected] = useState<AssistantAgent>();
   const own = useQuery({
     queryKey: [...accountKey(board), "personal-agents"],
-    queryFn: () => nyxBotApi.agents(false, guard(board)),
+    queryFn: ({ signal }) => workspaceRead(() => nyxBotApi.agents(false, guard(board), signal), signal),
     enabled: enabled && engine, retry: false, gcTime: 0, refetchOnMount: "always",
     refetchOnWindowFocus: false, refetchOnReconnect: false,
   });

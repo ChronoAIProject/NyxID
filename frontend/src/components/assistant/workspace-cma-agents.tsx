@@ -1,3 +1,4 @@
+import { workspaceRead } from "@/hooks/workspace-read";
 import { useState } from "react";
 import { useInfiniteQuery, useMutation } from "@tanstack/react-query";
 import { z } from "zod";
@@ -125,7 +126,7 @@ function Inventory({ board, stopped }: Props) {
     queryFn: async ({ signal, pageParam }) => {
       const params = new URLSearchParams({ workspace: board.workspace });
       if (pageParam) params.set("cursor", pageParam);
-      const data = await assistantJson(path + "?" + params, { signal, authorityGuard, reportErrors: false });
+      const data = await workspaceRead(() => assistantJson(path + "?" + params, { signal, authorityGuard, reportErrors: false }), signal);
       return page.parse(data);
     },
     getNextPageParam: (last, _pages, _current, previous) =>

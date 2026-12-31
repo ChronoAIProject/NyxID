@@ -1,3 +1,4 @@
+import { workspaceRead } from "@/hooks/workspace-read";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -104,10 +105,11 @@ export const creationKey = (board: Board) => [...accountKey(board), board.worksp
 
 export async function request<T>(client: QueryClient, board: Board, path: string, schema: z.ZodType<T>, init: AssistantHttpRequest) {
   const authorityGuard = guard(board);
-  const raw = await assistantJson(base + path, { ...init, authorityGuard, reportErrors: false, onError: error => {
+  const send = () => assistantJson(base + path, { ...init, authorityGuard, reportErrors: false, onError: error => {
     if (error instanceof ApiError && error.errorResponse.error === "partial")
       void client.invalidateQueries({ queryKey: [...accountKey(board), undefined, "mine"] });
   } });
+  const raw = init.method && init.method !== "GET" ? await send() : await workspaceRead(send, init.signal);
   authorityGuard();
   const data = schema.parse(raw);
   if (data && typeof data === "object" && "workspace" in data && data.workspace !== board.workspace)
