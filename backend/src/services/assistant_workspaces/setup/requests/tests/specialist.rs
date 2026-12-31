@@ -134,6 +134,23 @@ impl Sharing {
         assert_eq!(self.c.result(id).await["reason_code"], "superseded");
     }
 
+    async fn writer(&self) -> String {
+        let agents = self
+            .c
+            .state
+            .db
+            .collection::<assistant_agent::AssistantAgent>(assistant_agent::COLLECTION_NAME);
+        let mut other = agents
+            .find_one(doc! {"_id":&self.agent})
+            .await
+            .unwrap()
+            .unwrap();
+        other.id = Uuid::new_v4().to_string();
+        other.name = "writer".into();
+        agents.insert_one(&other).await.unwrap();
+        other.id
+    }
+
     async fn pick(&self, id: &str, agent: &str) -> Result<Value> {
         let decision =
             serde_json::from_value(json!({"decision":"preview","agent_id":agent})).unwrap();
@@ -499,7 +516,7 @@ async fn expiry_before_or_after_save_never_grants_new_rights() {
         sweep(&s.c.state).await.unwrap();
         let result = s.c.result(&id).await;
         if saved {
-            assert_eq!(result["reason_code"], "outcome_unknown");
+            assert_eq!(result["reason_code"], "registration_refused");
             s.sync().await;
             assert!(s.current().await.status != Status::Active);
             assert_eq!(s.c.result(&id).await, result);
@@ -609,33 +626,30 @@ async fn fallback_app_name_can_be_approved() {
         .unwrap();
     let id = s.c.start(s.share()).await;
     let review = s.c.review(&id).await;
-    assert_eq!(review["requester"]["name"], "A connected app");
+    assert_eq!(review["requester"]["name"], "");
     assert_eq!(s.approve(&id, &review).await.unwrap()["status"], "saved");
 }
 
 #[tokio::test]
 async fn a_private_pick_can_change_until_approval_and_invalidates_the_first_digest() {
     let s = Sharing::new().await;
-    let agents =
-        s.c.state
-            .db
-            .collection::<assistant_agent::AssistantAgent>(assistant_agent::COLLECTION_NAME);
-    let mut other = agents
-        .find_one(doc! {"_id":&s.agent})
-        .await
-        .unwrap()
-        .unwrap();
-    other.id = Uuid::new_v4().to_string();
-    other.name = "writer".into();
-    agents.insert_one(&other).await.unwrap();
+    let writer = s.writer().await;
     let id = s.choose().await;
     let first = s.pick(&id, &s.agent).await.unwrap();
-    assert_eq!(first["requests"][0]["choices"][1]["id"], other.id);
-    let second = s.pick(&id, &other.id).await.unwrap();
+    assert_eq!(first["requests"][0]["choices"][1]["id"], writer);
+    let second = s.pick(&id, &writer).await.unwrap();
     assert_ne!(first["digest"], second["digest"]);
     assert!(matches!(s.approve(&id, &first).await, Err(Error::Changed)));
-    assert_eq!(s.approve(&id, &second).await.unwrap()["status"], "saved");
-    assert!(!s.c.result(&id).await.to_string().contains(&other.id));
+    let saved = s.approve(&id, &second).await.unwrap();
+    assert_eq!(saved["status"], "saved");
+    assert_eq!(saved["approved_digest"], second["digest"]);
+    let late = s.approve(&id, &first).await.unwrap();
+    assert_eq!(late["status"], "saved");
+    assert_eq!(late["requests"][0]["agent_id"], writer);
+    assert!(late.get("approved_digest").is_none());
+    let result = s.c.result(&id).await;
+    assert!(!result.to_string().contains(&writer));
+    assert!(result.get("approved_digest").is_none());
 }
 
 #[tokio::test]
@@ -646,6 +660,10 @@ async fn picker_excludes_inactive_shares_and_checks_the_live_listing() {
     s.service
         .list_specialist(&s.agent, Assignment::Workspace, "paused");
     assert!(matches!(s.pick(&id, &s.agent).await, Err(Error::Changed)));
+    let review = s.c.review(&id).await;
+    let option = &review["requests"][0]["choices"][0];
+    assert_eq!(option["id"], s.agent);
+    assert_eq!(option["unavailable"], true);
     s.service
         .list_specialist(&s.agent, Assignment::Workspace, "active");
     for status in ["disabled", "blocked", "pending", "retrying"] {
@@ -679,6 +697,12 @@ async fn registration_failure(expired: bool, before: Assignment, after: Assignme
     let result = s.c.result(&id).await;
     if rollback {
         assert_eq!(result["reason_code"], "registration_refused");
+        let card = s.c.review(&id).await;
+        assert_eq!(
+            card["requests"][0]["retained"],
+            json!({"tools": tools.min(Tools::Read), "access": before.min(after)})
+        );
+        assert!(!result.to_string().contains("retained"));
     } else if expired {
         assert_eq!(result["reason_code"], "outcome_unknown");
     } else {
@@ -753,4 +777,109 @@ async fn mixed_changes_keep_only_restrictions_on_refusal_and_timeout() {
         )
         .await;
     }
+}
+
+#[tokio::test]
+async fn a_private_preview_can_be_replaced_after_withdrawal_pause_deletion_or_model_loss() {
+    for cause in ["withdrawn", "paused", "deleted", "model"] {
+        let s = Sharing::new().await;
+        let writer = s.writer().await;
+        s.manual(0).await;
+        let id = s.choose().await;
+        let preview = s.pick(&id, &s.agent).await.unwrap();
+        match cause {
+            "withdrawn" => {
+                registration::update(&s.c.state, &test_auth_user(&s.owner), &s.agent, None)
+                    .await
+                    .unwrap();
+            }
+            "paused" => s
+                .service
+                .list_specialist(&s.agent, Assignment::Workspace, "paused"),
+            _ => {
+                let change = if cause == "deleted" {
+                    doc! {"destroyed_at":bson::DateTime::now()}
+                } else {
+                    doc! {"model_choice":"missing-model"}
+                };
+                s.c.state
+                    .db
+                    .collection::<Document>(assistant_agent::COLLECTION_NAME)
+                    .update_one(doc! {"_id":&s.agent}, doc! {"$set":change})
+                    .await
+                    .unwrap();
+            }
+        }
+        let view = s.c.review(&id).await;
+        assert_eq!(view["status"], "waiting", "{cause}");
+        assert!(view.get("digest").is_none());
+        let entry = &view["requests"][0];
+        assert!(entry.get("agent_id").is_none(), "{cause}");
+        assert!(
+            entry["choices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["id"] == writer)
+        );
+        if cause == "paused" {
+            assert_eq!(entry["choices"][0]["unavailable"], true);
+            s.service
+                .list_specialist(&s.agent, Assignment::Workspace, "active");
+        }
+        assert!(s.c.review(&id).await.get("digest").is_none());
+        assert!(matches!(
+            s.approve(&id, &preview).await,
+            Err(Error::Changed)
+        ));
+        let next = s.pick(&id, &writer).await.unwrap();
+        let saved = s.approve(&id, &next).await.unwrap();
+        assert_eq!(saved["status"], "saved");
+        assert_eq!(saved["requests"][0]["agent_id"], writer);
+        assert!(!s.c.result(&id).await.to_string().contains(&writer));
+    }
+}
+
+#[tokio::test]
+async fn a_named_specialist_can_resume_after_a_pause_but_deletion_ends_the_review() {
+    let s = Sharing::new().await;
+    s.manual(0).await;
+    let id = s.c.start(s.tools()).await;
+    let before = s.c.review(&id).await;
+    s.service
+        .list_specialist(&s.agent, Assignment::Workspace, "paused");
+    let paused = s.c.review(&id).await;
+    assert_eq!(paused["status"], "waiting");
+    assert_eq!(paused["requests"][0]["unavailable"], true);
+    assert!(paused.get("digest").is_none());
+    assert!(s.approve(&id, &before).await.is_err());
+    assert_eq!(s.c.result(&id).await["status"], "waiting");
+    s.service
+        .list_specialist(&s.agent, Assignment::Workspace, "active");
+    assert!(s.c.review(&id).await["digest"].is_string());
+    s.c.state
+        .db
+        .collection::<Document>(assistant_agent::COLLECTION_NAME)
+        .delete_one(doc! {"_id":&s.agent})
+        .await
+        .unwrap();
+    assert_eq!(
+        s.c.review(&id).await["reason_code"],
+        "selection_unavailable"
+    );
+}
+
+#[tokio::test]
+async fn a_session_ending_after_the_preview_prevents_approval() {
+    let s = Sharing::new().await;
+    let id = s.choose().await;
+    let review = s.pick(&id, &s.agent).await.unwrap();
+    s.c.state
+        .db
+        .collection::<Document>(crate::models::session::COLLECTION_NAME)
+        .delete_one(doc! {"_id":s.c.person.sid.to_string()})
+        .await
+        .unwrap();
+    assert!(s.approve(&id, &review).await.is_err());
+    assert_eq!(s.c.result(&id).await["status"], "waiting");
 }

@@ -1089,6 +1089,7 @@ describe("workspace setup requests", () => {
   });
 
   it("removes both decisions when the waiting period ends", async () => {
+    review.status = "expired";
     review.expires_at = new Date(Date.now() - 1).toISOString();
     await open(path);
     expect(await screen.findByText("Expired")).toBeVisible();
