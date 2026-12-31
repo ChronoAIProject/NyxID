@@ -799,6 +799,13 @@ async fn stale_wallet_settles_an_increase_with_an_unsent_row_but_cannot_restrict
             .is_empty()
     );
 
+    assert!(
+        RestrictionHistory::read(&f.db, None, &f.owner)
+            .await
+            .unwrap()
+            .crossing
+            .is_some()
+    );
     // The provider responds, but delivery still prevents a verified read.
     f.provider.balance_readback.store(true, Ordering::SeqCst);
     let (f, router, token) = standing::configure(Fixture { billing, ..f }).await;
@@ -825,7 +832,7 @@ async fn stale_wallet_settles_an_increase_with_an_unsent_row_but_cannot_restrict
 }
 
 #[tokio::test]
-async fn parallel_zero_stamps_the_stop_in_the_winning_debit() {
+async fn parallel_zero_remembers_only_the_winning_crossing() {
     use crate::services::billing::sandbox_standing::RestrictionHistory;
     let f = fixture("sandbox_crossing").await;
     let (_, billing, _, _, _) = ready_fact(&f).await;
@@ -852,16 +859,33 @@ async fn parallel_zero_stamps_the_stop_in_the_winning_debit() {
     let history = RestrictionHistory::read(&f.db, None, &f.owner)
         .await
         .unwrap();
-    assert_eq!(history.periods.len(), 1);
-    assert!((start..=end).contains(&history.periods[0].start_ms));
-    assert!(history.periods[0].end_ms.is_none());
+    assert!(history.periods.is_empty());
+    let crossing = history.crossing.unwrap();
+    assert!((start..=end).contains(&crossing.at_ms));
+    assert!(Uuid::parse_str(&crossing.token).is_ok());
     f.db.drop().await.unwrap();
 }
 
 #[tokio::test]
 async fn late_disk_waived_correction_and_running_replacement() {
+    pending_disk(true).await;
+}
+
+#[tokio::test]
+async fn paused_disk_charged_after_crossing_lifts() {
+    pending_disk(false).await;
+}
+
+async fn pending_disk(confirm: bool) {
+    use super::raw_finance::hold_trace::HoldTrace;
     use crate::models::sandbox_usage::Application;
-    let f = fixture("sandbox_late_disk").await;
+    use tracing::instrument::WithSubscriber;
+    let f = fixture(if confirm {
+        "sandbox_late_disk"
+    } else {
+        "sandbox_lifted_disk"
+    })
+    .await;
     let (producer, billing) = setup_authority(&f).await;
     let stream = Uuid::new_v4().to_string();
     let opening = serde_json::to_vec(&opening_event(&f.owner, &stream)).unwrap();
@@ -871,9 +895,7 @@ async fn late_disk_waived_correction_and_running_replacement() {
     wallets
         .update_one(
             doc! {"owner_id":&f.owner},
-            doc! {"$set":{"cma_restrictions":[
-                {"start_ms":1999_i64,"end_ms":3000_i64},{"start_ms":5000_i64,"end_ms":6000_i64}
-            ]}},
+            doc! {"$set":{"cma_crossing":{"at_ms":1999_i64,"token":Uuid::new_v4().to_string()}}},
         )
         .await
         .unwrap();
@@ -917,6 +939,30 @@ async fn late_disk_waived_correction_and_running_replacement() {
             .unwrap()
             .push(contribution);
         proof = accept_statement(&f, &producer, &statement).await;
+        if revision == 1 {
+            let id = event["event_id"].as_str().unwrap();
+            let trace = HoldTrace::default();
+            let at = bson::DateTime::now().timestamp_millis();
+            assert!(
+                sandbox_usage::hold::with_test_warnings(billing.apply_sandbox_usage())
+                    .with_subscriber(trace.subscriber())
+                    .await
+                    .unwrap()
+            );
+            trace.assert_attempts(&[]);
+            let held = raw_event_status(&f.db.collection(EVENTS), id).await;
+            assert_eq!(held.hold_reason.as_deref(), Some("internal_retry"));
+            assert!(held.next_attempt_at.timestamp_millis() >= at + 5000);
+            assert_eq!(wallet(&f).await.pending_lago_debits, Credits::ZERO);
+            let mut update = doc! {"$unset":{"cma_crossing":""}};
+            if confirm {
+                update.insert("$set",doc!{"cma_restrictions":[
+                    {"start_ms":1999_i64,"end_ms":3000_i64},{"start_ms":5000_i64,"end_ms":6000_i64}
+                ]});
+            }
+            wallets.update_one(doc! {}, update).await.unwrap();
+            retry_raw_event(&f, id).await;
+        }
         assert!(billing.apply_sandbox_usage().await.unwrap());
         let saved =
             f.db.collection::<Application>(APPLICATIONS)
@@ -928,6 +974,11 @@ async fn late_disk_waived_correction_and_running_replacement() {
                 .unwrap();
         let charge = &saved.cumulative[0];
         assert_eq!(charge.quantity, disk);
+        if !confirm {
+            assert!(charge.waived_reason.is_none());
+            assert_eq!(charge.base.pico(), 80_000);
+            break;
+        }
         if !running {
             assert_eq!(
                 charge.waived_reason.as_deref(),
@@ -951,7 +1002,11 @@ async fn late_disk_waived_correction_and_running_replacement() {
             assert_eq!(wallet(&f).await.pending_lago_debits, Credits::ZERO);
             // Even without the original window the paused correction is sticky.
             wallets
-                .update_one(doc! {}, doc! {"$unset":{"cma_restrictions":""}})
+                .update_one(
+                    doc! {},
+                    doc! {"$unset":{"cma_restrictions":""},
+                    "$set":{"cma_crossing":{"at_ms":1999_i64,"token":Uuid::new_v4().to_string()}}},
+                )
                 .await
                 .unwrap();
         } else {

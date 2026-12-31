@@ -15,7 +15,13 @@ use crate::{
 };
 
 use super::{ApplicationContext, Error, Hold, Reason, pricing};
-use crate::services::billing::sandbox_standing::{RestrictionHistory, rules::is_usage_waived};
+use crate::services::billing::{
+    sandbox_standing::{
+        RestrictionHistory,
+        rules::{Restriction, is_usage_waived},
+    },
+    sandbox_usage::hold::contention,
+};
 
 #[derive(Serialize)]
 pub(super) struct MetricPlan {
@@ -142,11 +148,18 @@ pub(super) async fn plan_metric(
     .hold(Reason::FactOverBuffer)?;
     if metric == BillingMetric::SandboxDiskGibSeconds && !cumulative.is_empty() {
         let history = RestrictionHistory::read(db, session, owner).await?;
-        if is_usage_waived(
-            fact.allocated.ok_or(Error::Invalid)?,
-            fact.uptime_ms,
-            fact.start_ms.bson(),
-            fact.end_ms.bson(),
+        let allocation = fact.allocated.ok_or(Error::Invalid)?;
+        let overlaps = |periods: &[Restriction], sticky| {
+            is_usage_waived(
+                allocation,
+                fact.uptime_ms,
+                fact.start_ms.bson(),
+                fact.end_ms.bson(),
+                periods,
+                sticky,
+            )
+        };
+        if overlaps(
             &history.periods,
             previous.iter().any(|p| p.waived_reason.is_some()),
         ) {
@@ -155,6 +168,16 @@ pub(super) async fn plan_metric(
                 priced.gross_waived_tax = Some(std::mem::take(&mut priced.tax));
                 priced.waived_reason = Some("paused_disk_while_restricted".into());
             }
+        } else if let Some(crossing) = history.crossing
+            && overlaps(
+                &[Restriction {
+                    start_ms: crossing.at_ms,
+                    end_ms: None,
+                }],
+                false,
+            )
+        {
+            return Err(contention().into());
         }
     }
     let status = if cumulative.is_empty() {

@@ -1,5 +1,6 @@
 //! An observation and its targeted hint are one durable operation. This path
 //! never reserves or consumes funds.
+mod crossing;
 pub(super) mod rules;
 mod snapshot;
 pub(super) use snapshot::unsupported_allowances;
@@ -363,15 +364,23 @@ async fn publish(
 #[derive(Default)]
 pub(super) struct RestrictionHistory {
     pub periods: Vec<rules::Restriction>,
+    pub crossing: Option<crossing::Crossing>,
     legacy: bool,
 }
 
 impl RestrictionHistory {
     fn from_wallet(wallet: &Document) -> AppResult<Self> {
+        let crossing = wallet
+            .get("cma_crossing")
+            .cloned()
+            .map(bson::from_bson)
+            .transpose()
+            .map_err(|_| unknown())?;
         match wallet.get("cma_restrictions") {
             Some(periods) => Ok(Self {
                 periods: bson::from_bson(periods.clone()).map_err(|_| unknown())?,
                 legacy: false,
+                crossing,
             }),
             // A standing-only server did not timestamp the stop. Protect all
             // potentially overlapping usage without guessing a revision.
@@ -389,9 +398,13 @@ impl RestrictionHistory {
                         end_ms: None,
                     }],
                     legacy: true,
+                    crossing,
                 })
             }
-            None => Ok(Self::default()),
+            None => Ok(Self {
+                crossing,
+                ..Self::default()
+            }),
         }
     }
 
@@ -403,7 +416,7 @@ impl RestrictionHistory {
         let wallets = db.collection::<Document>(WALLETS);
         let read = wallets
             .find_one(doc! {"owner_id":owner})
-            .projection(doc! {"cma_restrictions":1, "cma_standing.reason":1});
+            .projection(doc! {"cma_crossing":1,"cma_restrictions":1, "cma_standing.reason":1});
         let wallet = match tx {
             Some(tx) => read.session(tx).await?,
             None => read.await?,

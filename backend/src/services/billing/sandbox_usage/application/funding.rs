@@ -208,12 +208,10 @@ impl FactPlan {
             return Err(Error::Unavailable);
         }
         let at = Utc::now();
-        if plan.fresh_until(at).is_some() {
-            let reason = plan.reason_after(at, self.adjustment)?;
-            RestrictionHistory::read(db, Some(&mut *tx), owner)
-                .await?
-                .observe(db, tx, owner, reason, at.timestamp_millis())
-                .await?;
+        if (gift > Credits::ZERO || self.adjustment > Credits::ZERO)
+            && plan.reason_after(at, self.adjustment)?.is_restricted()
+        {
+            RestrictionHistory::remember(db, tx, owner, at.timestamp_millis()).await?;
         }
         Ok(())
     }
