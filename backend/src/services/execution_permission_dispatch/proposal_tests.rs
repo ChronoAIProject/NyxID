@@ -2410,6 +2410,83 @@ async fn program_continues_on_enrolled_permission_event_without_another_send() {
 }
 
 #[tokio::test]
+async fn program_repeated_denial_in_same_turn_never_sends() {
+    let (f, _) = assistant("program_same_denial").await;
+    program_setup(&f, ResponseTemplate::new(200)).await;
+    let wait = Box::pin(run_program(&f, PROGRAM_CALL, false)).await;
+    assert_eq!(wait["status"], "waiting", "{wait}");
+    let request = proposal(&f).await;
+    let denied = Decision {
+        approved: false,
+        expected_revision: 1,
+        choice_id: None,
+        choice_digest: None,
+        idempotency_key: Uuid::new_v4().to_string(),
+    };
+    proposals::decide(&f.state, &f.owner, &request.id, &denied)
+        .await
+        .unwrap();
+    for new in [false, true] {
+        let result = Box::pin(run_program(&f, PROGRAM_CALL, new)).await;
+        assert_eq!(result["error"], "denied", "{result}");
+        assert_eq!(result["changes"], 0);
+    }
+    assert_eq!(count(&f, "approval_requests").await, 1);
+    assert!(f.server.received_requests().await.unwrap().is_empty());
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn program_accepted_after_chat_approval_keeps_pending_notice() {
+    let (f, row) = assistant("program_accepted").await;
+    let value = json!({"job":"accepted-42"});
+    program_setup(&f, ResponseTemplate::new(202).set_body_json(value.clone())).await;
+    let wait = Box::pin(run_program(&f, PROGRAM_CALL, false)).await;
+    assert_eq!(wait["status"], "waiting", "{wait}");
+    Box::pin(approve_program(&f, &row)).await;
+    let request = proposal(&f).await;
+    let p = proposals::proposal(&request).unwrap();
+    assert_eq!(request.activity_outcome.as_deref(), Some("pending"));
+    assert_eq!(p.state, "unknown");
+    assert_eq!(
+        p.failure_code.as_deref(),
+        Some("provider_completion_pending")
+    );
+    let result = Box::pin(run_program(&f, PROGRAM_CALL, false)).await;
+    assert_eq!(result["value"], value, "{result}");
+    assert_eq!(result["changes"], 1);
+    let repeated = Box::pin(run_program(&f, PROGRAM_CALL, false)).await;
+    assert_eq!(repeated["value"], value);
+    assert_eq!(repeated["repeated"], true);
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn program_unconfirmed_write_ignores_legacy_sealed_success_body() {
+    let (f, row) = assistant("program_unconfirmed").await;
+    program_setup(
+        &f,
+        ResponseTemplate::new(200).set_body_json(json!({"code":1254004})),
+    )
+    .await;
+    let wait = Box::pin(run_program(&f, PROGRAM_CALL, false)).await;
+    assert_eq!(wait["status"], "waiting", "{wait}");
+    Box::pin(approve_program(&f, &row)).await;
+    // Reproduce an older writer's inconsistent receipt, including its real
+    // encrypted response. A reader must check disposition before opening it.
+    let request = proposal(&f).await;
+    let envelope = request.execution_proposal.unwrap();
+    assert!(envelope.program_result.is_some());
+    f.state.db.collection::<mongodb::bson::Document>("approval_requests")
+        .update_one(doc! {"_id":&request.id},doc! {"$set":{"activity_outcome":"failed",
+            format!("execution_proposal.v{}.failure_code",envelope.version):"provider_application_rejected"}})
+        .await.unwrap();
+    assert_uncertain(&f).await;
+    f.cleanup().await;
+}
+
+#[tokio::test]
 async fn program_uncertain_after_chat_approval() {
     for status in [408, 504] {
         let (f, row) = assistant("program_uncertain_chat").await;
@@ -2428,6 +2505,109 @@ async fn assert_uncertain(f: &Fixture) {
         assert_eq!(result["error"], "outcome_unknown", "{result}");
     }
     assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn program_abandoned_answer_settles_without_private_content() {
+    let (f, row) = assistant("program_abandoned").await;
+    program_setup(
+        &f,
+        ResponseTemplate::new(200).set_body_json(json!({"private":true})),
+    )
+    .await;
+    let code =
+        "try { return await nyx.call('execution-fixture__status',{}) } catch(e) { return e.code }";
+    let wait = Box::pin(run_program(&f, code, false)).await;
+    assert_eq!(wait["status"], "waiting", "{wait}");
+    Box::pin(approve_program(&f, &row)).await;
+    let request = proposal(&f).await;
+    let version = request.execution_proposal.unwrap().version;
+    f.state
+        .db
+        .collection::<Document>("approval_requests")
+        .update_one(
+            doc! {"_id":&request.id},
+            doc! {"$set":{
+            format!("execution_proposal.v{version}.delivery_abandoned"):true}},
+        )
+        .await
+        .unwrap();
+    let result = Box::pin(run_program(&f, code, false)).await;
+    assert_eq!(result["value"], "answer_too_large", "{result}");
+    assert_eq!(result["changes"], 1);
+    assert_eq!(
+        Box::pin(run_program(&f, code, false)).await["repeated"],
+        true
+    );
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn program_background_answer_checks_activity_and_retries_storage() {
+    for failed in [true, false] {
+        let f = Fixture::new("program_background_answer").await;
+        f.enroll(true).await;
+        let value = json!({"id":"accepted"});
+        program_setup(&f, ResponseTemplate::new(200).set_body_json(value.clone())).await;
+        let wait = Box::pin(run_program(&f, PROGRAM_CALL, false)).await;
+        assert_eq!(wait["status"], "waiting", "{wait}");
+        let requests = f
+            .state
+            .db
+            .collection::<ApprovalRequest>("approval_requests");
+        let request = requests
+            .find_one(doc! {"execution_proposal.version":2})
+            .await
+            .unwrap()
+            .unwrap();
+        let approved = proposals::decide(
+            &f.state,
+            &f.owner,
+            &request.id,
+            &super::proposal_v2_tests::choice(&request, "operation"),
+        )
+        .await
+        .unwrap();
+        super::proposal_v2_tests::run(&f, &approved).await;
+        let filter = doc! {"_id":&request.id};
+        if failed {
+            requests
+                .update_one(filter, doc! {"$set":{"activity_outcome":"failed"}})
+                .await
+                .unwrap();
+            assert_uncertain(&f).await;
+        } else {
+            let row = requests.find_one(filter.clone()).await.unwrap().unwrap();
+            let original = proposals::v2::proposal(&row)
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap();
+            let mut unreadable = original.clone();
+            unreadable.bytes.clear();
+            requests
+                .update_one(
+                    filter.clone(),
+                    doc! {"$set":{"execution_proposal.v2.result":unreadable}},
+                )
+                .await
+                .unwrap();
+            let result = Box::pin(run_program(&f, PROGRAM_CALL, false)).await;
+            assert_eq!(result["error"], "storage_unavailable", "{result}");
+            requests
+                .update_one(
+                    filter,
+                    doc! {"$set":{"execution_proposal.v2.result":original.clone()}},
+                )
+                .await
+                .unwrap();
+            let recovered = Box::pin(run_program(&f, PROGRAM_CALL, false)).await;
+            assert_eq!(recovered["value"], value, "{recovered}");
+            assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+        }
+        f.cleanup().await;
+    }
 }
 
 #[tokio::test]

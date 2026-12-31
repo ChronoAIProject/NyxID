@@ -35,6 +35,7 @@ impl std::fmt::Debug for PendingDecision {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StopReason {
+    Revoked,
     TimeLimit,
     Denied,
     Expired,
@@ -147,10 +148,50 @@ pub(crate) fn workspace_response_settled(ok: bool, status: u16) -> bool {
 /// A completed proposal can also hold an HTTP error. Older writers only
 /// recorded a successful activity for a complete 2xx response. Never parse
 /// the human sentence or infer success from the proposal state alone.
-pub(crate) fn program_response_settled(status: Option<u16>, activity: Option<&str>) -> bool {
+pub(crate) fn program_response_settled(
+    status: Option<u16>,
+    activity: Option<&str>,
+    unconfirmed: bool,
+) -> bool {
+    if unconfirmed {
+        return false;
+    }
     match status {
+        Some(200..=299) => activity.is_none_or(|value| value == "completed"),
         Some(status) => workspace_response_settled(true, status),
         None => activity == Some("completed"),
+    }
+}
+
+/// A supervisor's final row state needs positive confirmation. A pending
+/// asynchronous job can answer an ordinary program only after a complete
+/// response. Old pending receipts carry no such evidence.
+pub(crate) fn program_proposal_settled(
+    state: &str,
+    status: Option<u16>,
+    activity: Option<&str>,
+    failure: Option<&str>,
+    supervisor: bool,
+    accepted: bool,
+) -> bool {
+    let unconfirmed = matches!(
+        failure,
+        Some(
+            "provider_application_rejected"
+                | "provider_http_rejected"
+                | "provider_application_unconfirmed"
+        )
+    ) || supervisor && activity != Some("completed");
+    match state {
+        "completed" => program_response_settled(status, activity, unconfirmed),
+        "unknown" => {
+            !supervisor
+                && accepted
+                && status == Some(202)
+                && activity == Some("pending")
+                && failure == Some("provider_completion_pending")
+        }
+        _ => false,
     }
 }
 

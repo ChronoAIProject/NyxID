@@ -64,6 +64,11 @@ impl Store<'_> {
             times.insert("finished_at", "$$NOW");
             if run.operation_digest.is_none() {
                 times.insert("purge_at", doc! {"$add":["$$NOW",RETENTION_MS]});
+            } else if run.state == RunState::Unknown
+                && run.journal.iter().any(|p| p.payload.is_some())
+            {
+                times.insert("next_reconcile_at", doc! {"$add":["$$NOW",30_000]});
+                times.insert("reconcile_delay_ms", 30_000);
             }
             if run.final_answer.is_some() {
                 times.insert("answer_expires_at", doc! {"$add":["$$NOW",REPEAT_MS]});
@@ -769,6 +774,14 @@ impl Store<'_> {
     }
 
     pub(super) async fn unknown(&self, run: &mut McpProgramRun) -> Result<()> {
+        self.finish_unknown(run, true).await
+    }
+
+    pub(super) async fn final_unknown(&self, run: &mut McpProgramRun) -> Result<()> {
+        self.finish_unknown(run, false).await
+    }
+
+    async fn finish_unknown(&self, run: &mut McpProgramRun, keep_receipt: bool) -> Result<()> {
         let i = run
             .journal
             .iter()
@@ -780,7 +793,11 @@ impl Store<'_> {
         if run.journal[i].state == PositionState::Waiting {
             run.changes += 1;
         }
-        let link = self.receipt(run, i).await?;
+        let link = if keep_receipt {
+            self.receipt(run, i).await?
+        } else {
+            None
+        };
         run.journal[i].state = PositionState::Unknown;
         self.terminal(
             run,
@@ -872,7 +889,7 @@ impl Store<'_> {
             let Some(mut run) = store.db.collection::<McpProgramRun>(RUNS)
                 .find_one(filter.clone()).session(&mut *tx).await? else { return Ok(false) };
             if run.state == RunState::Unknown {
-                return Ok(!store.reconcile(&run,tx).await?);
+                return Ok(!store.reconcile(&run,tx,false).await?);
             }
             if let Some(v @ (Verdict::Denied | Verdict::Expired)) = store.expired_receipt(&run,tx).await? {
                 let mut slots = store.slots(caller,tx).await?;

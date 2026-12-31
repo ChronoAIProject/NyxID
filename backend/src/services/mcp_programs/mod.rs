@@ -388,6 +388,8 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
         .create_indexes([
             owner,
             ttl,
+            sweep::Batch::Expiry.index(),
+            sweep::Batch::Receipts.index(),
             IndexModel::builder()
                 .keys(doc! {"caller":1,"fingerprint":1,"sequence":-1})
                 .build(),

@@ -348,7 +348,7 @@ impl Store<'_> {
                 break;
             }
             self.check_access(&run)?;
-            if run.state == RunState::Unknown && self.reconcile(&run, tx).await? {
+            if run.state == RunState::Unknown && self.reconcile(&run, tx, false).await? {
                 run.state = RunState::Error;
             }
             if run.state == RunState::Waiting && run.expires_at > now {
@@ -373,6 +373,9 @@ impl Store<'_> {
                             run.changes += 1;
                         }
                         self.expire(&mut run).await?;
+                    }
+                    Some(Verdict::Unknown) if run.operation_digest.is_some() => {
+                        self.final_unknown(&mut run).await?
                     }
                     _ => self.expire(&mut run).await?,
                 }

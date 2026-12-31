@@ -644,6 +644,38 @@ fn text_file() -> Value {
 }
 
 #[tokio::test]
+async fn program_reader_refusal_and_repaired_read() {
+    use crate::handlers::mcp_transport::service_tool_outcome_tests::programs_tests::{
+        caught_refusal, chat_key, enable, run,
+    };
+    let _budget_guard = uploads::byte_budget::test_guard().await;
+    let u = reader_fixture().await;
+    grant_reader(&u).await;
+    enable(&u.f).await;
+    let key = chat_key(&u.f).await;
+    mount_document(&u, text_file(), FILE_TEXT.as_bytes(), "text/plain").await;
+    Mock::given(path(FIELD_PATH))
+        .respond_with(ResponseTemplate::new(403))
+        .with_priority(1)
+        .up_to_n_times(2)
+        .mount(&u.server)
+        .await;
+    let mut args = Box::pin(caught_refusal(
+        &u.f,
+        &key,
+        "receipts__bitable_attachment_read",
+        selectors(),
+    ))
+    .await;
+    assert_eq!(requests(&u).await.len(), 2);
+    args["run"] = json!("new");
+    let result = Box::pin(run(&u.f, &key, args, false)).await;
+    assert_eq!(result["value"]["text"], FILE_TEXT, "{result}");
+    assert_eq!(result["changes"], 0);
+    cleanup(u).await;
+}
+
+#[tokio::test]
 async fn reader_discovery_hides_ungranted_operation_and_labels_granted_reader_read_only() {
     let u = reader_fixture().await;
     let auth = authenticate(&u.f).await;

@@ -10,7 +10,7 @@ pub(super) struct Receipt {
     conversation: Option<String>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Verdict {
     Pending,
     Completed,
@@ -53,6 +53,10 @@ impl Store<'_> {
         let Some(row) = self.db.collection::<Document>(COLLECTION_NAME)
             .find_one(doc!{"_id":&link.id,"user_id":owner})
             .projection(doc!{"status":1,"activity_outcome":1,"execution_proposal.version":1,
+                "execution_proposal.v1.failure_code":1,"execution_proposal.v2.failure_code":1,
+                "execution_proposal.v3.failure_code":1,"execution_proposal.v4.failure_code":1,
+                "execution_proposal.v1.program_accepted":1,"execution_proposal.v3.program_accepted":1,
+                "execution_proposal.v4.program_accepted":1,
                 "execution_proposal.v1.http_status":1,"execution_proposal.v2.http_status":1,
                 "execution_proposal.v3.http_status":1,"execution_proposal.v4.http_status":1,
                 "execution_proposal.v1.state":1,"execution_proposal.v2.state":1,
@@ -65,20 +69,20 @@ impl Store<'_> {
                 "execution_proposal.v3.source_credential_id":1,"execution_proposal.v4.source_credential_id":1})
             .session(tx).await? else {return Ok(Verdict::Unknown)};
         let Ok(e) = row.get_document("execution_proposal") else {
-            return Ok(Verdict::Pending);
+            return Ok(Verdict::Unknown);
         };
-        let name = match e
+        let version = e
             .get("version")
-            .and_then(|v| v.as_i64().or_else(|| v.as_i32().map(i64::from)))
-        {
+            .and_then(|v| v.as_i64().or_else(|| v.as_i32().map(i64::from)));
+        let name = match version {
             Some(1) => "v1",
             Some(2) => "v2",
             Some(3) => "v3",
             Some(4 | 5) => "v4",
-            _ => return Ok(Verdict::Pending),
+            _ => return Ok(Verdict::Unknown),
         };
         let Ok(p) = e.get_document(name) else {
-            return Ok(Verdict::Pending);
+            return Ok(Verdict::Unknown);
         };
         if p.get_str("key_id").ok() != Some(&link.key)
             || p.get_str("source_credential_id").ok() != link.child.as_deref()
@@ -87,14 +91,14 @@ impl Store<'_> {
                 .iter()
                 .any(|&k| k != name && e.contains_key(k))
         {
-            return Ok(Verdict::Pending);
+            return Ok(Verdict::Unknown);
         }
         Ok(
             match (
                 p.get_str("state").unwrap_or_default(),
                 row.get_str("status").unwrap_or_default(),
             ) {
-                ("completed", _) => {
+                (state @ ("completed" | "unknown"), _) => {
                     let status = match p.get("http_status") {
                         None | Some(bson::Bson::Null) => None,
                         Some(v) => {
@@ -108,20 +112,24 @@ impl Store<'_> {
                             Some(s)
                         }
                     };
-                    if super::super::service_tool_outcome::program_response_settled(
+                    if super::super::service_tool_outcome::program_proposal_settled(
+                        state,
                         status,
                         row.get_str("activity_outcome").ok(),
+                        p.get_str("failure_code").ok(),
+                        version == Some(5),
+                        name != "v2" && p.get_bool("program_accepted").unwrap_or(false),
                     ) {
                         Verdict::Completed
                     } else {
                         Verdict::Unknown
                     }
                 }
-                ("unknown", _) => Verdict::Unknown,
                 ("dispatched", _) => Verdict::Pending,
                 ("denied" | "rejected", _) | (_, "denied" | "rejected") => Verdict::Denied,
                 ("expired" | "not_sent" | "cancelled", _) | (_, "expired") => Verdict::Expired,
-                _ => Verdict::Pending,
+                ("pending" | "queued" | "preparing" | "waiting", _) => Verdict::Pending,
+                _ => Verdict::Unknown,
             },
         )
     }
@@ -132,6 +140,7 @@ impl Store<'_> {
         &self,
         run: &McpProgramRun,
         tx: &mut ClientSession,
+        scheduled: bool,
     ) -> Result<bool> {
         let Some(digest) = &run.operation_digest else {
             return Ok(false);
@@ -151,20 +160,28 @@ impl Store<'_> {
                 run.journal[i].payload.as_ref(),
             )
             .await?;
-        if !matches!(
-            self.verdict(&run.owner_id, &link, tx).await?,
-            Verdict::Completed | Verdict::Denied | Verdict::Expired
-        ) {
+        let filter = doc! {"_id":&run.id,"owner_id":&run.owner_id,"caller":&run.caller,
+        "state":"unknown","operation_digest":digest,"generation":run.generation,
+        format!("journal.{i}.payload"):{"$type":"object"}};
+        let runs = self.db.collection::<Document>(RUNS);
+        let verdict = self.verdict(&run.owner_id, &link, tx).await?;
+        if verdict == Verdict::Pending {
+            if scheduled {
+                runs.update_one(filter, sweep::schedule())
+                    .session(tx)
+                    .await?;
+            }
             return Ok(false);
         }
-        let result = self.db.collection::<Document>(RUNS).update_one(
-            doc!{"_id":&run.id,"owner_id":&run.owner_id,"caller":&run.caller,
-                "state":"unknown","operation_digest":digest,"generation":run.generation},
-            doc!{"$set":{"operation_digest":null,"state":"error",
-                "purge_at":DateTime::from_millis(run.finished_at.ok_or(Error::InvalidTransition)?.timestamp_millis()+RETENTION_MS)},
-                "$unset":{format!("journal.{i}.payload"):""}}
-        ).session(tx).await?;
-        Ok(result.matched_count == 1)
+        let mut update = doc! {"$unset":{format!("journal.{i}.payload"):"",
+        "next_reconcile_at":"","reconcile_delay_ms":""}};
+        let released = verdict != Verdict::Unknown;
+        if released {
+            update.insert("$set",doc! {"operation_digest":null,"state":"error",
+                "purge_at":DateTime::from_millis(run.finished_at.ok_or(Error::InvalidTransition)?.timestamp_millis()+RETENTION_MS)});
+        }
+        let result = runs.update_one(filter, update).session(tx).await?;
+        Ok(released && result.matched_count == 1)
     }
 
     pub(super) async fn expired_receipt(

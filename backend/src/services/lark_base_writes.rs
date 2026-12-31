@@ -350,9 +350,9 @@ use super::assistant_service_execution::LarkManagedGuard;
 use transport::{Reply, Transport};
 
 pub(crate) enum RunError {
-    // Only the schema read has run. NotSent below applies to the final
-    // create and does not exclude earlier uploads.
-    Schema(AppError),
+    // No changing request in this attempt. NotSent below applies to the
+    // final create only and does not exclude earlier uploads.
+    BeforeWrite(AppError),
     NotSent(AppError),
     Other(AppError),
 }
@@ -381,8 +381,8 @@ async fn execute_inner(
     guard: &LarkManagedGuard<'_>,
     transport: Transport<'_>,
 ) -> Result<Value, RunError> {
-    guard.revalidate().await?;
-    let principal: WritePrincipal = guard.principal().await?;
+    guard.revalidate().await.map_err(RunError::BeforeWrite)?;
+    let principal: WritePrincipal = guard.principal().await.map_err(RunError::BeforeWrite)?;
     let hashes: Vec<_> = prepared
         .uploads
         .iter()
@@ -427,7 +427,8 @@ async fn execute_inner(
             &prepared.fields,
             &prepared.assignments,
             &prepared.uploads,
-        )?,
+        )
+        .map_err(RunError::BeforeWrite)?,
         create_body_sha256: None,
         client_token: Uuid::new_v4().to_string(),
         record_id: None,
@@ -439,7 +440,8 @@ async fn execute_inner(
     };
     let mut row = match ledger::claim(db, &proposal, &reservations)
         .await
-        .inspect_err(|e| diagnostic::fallback(Failure::LedgerChanged, e))?
+        .inspect_err(|e| diagnostic::fallback(Failure::LedgerChanged, e))
+        .map_err(RunError::BeforeWrite)?
     {
         ledger::Claim::Replay(record) => {
             diagnostic::success(None);
@@ -455,6 +457,7 @@ async fn execute_inner(
             .into());
         }
     };
+    let mut write_started = !row.files.is_empty();
     let work = tokio::time::timeout(
         (row.deadline_at - Utc::now()).to_std().unwrap_or_default(),
         run(
@@ -465,6 +468,7 @@ async fn execute_inner(
             &transport,
             &mut row,
             &reservations,
+            &mut write_started,
         ),
     )
     .await;
@@ -487,10 +491,18 @@ async fn execute_inner(
             };
             // Cleanup lives outside the timed work. Process death/Stop is handled
             // by the flag-independent sweeper using these same attempt fences.
-            ledger::terminal(db, &row, state, code, None)
+            let cleanup = ledger::terminal(db, &row, state, code, None)
                 .await
-                .inspect_err(|e| diagnostic::fallback(Failure::LedgerChanged, e))?;
+                .inspect_err(|e| diagnostic::fallback(Failure::LedgerChanged, e));
+            if !write_started && outcome.is_ok() {
+                cleanup.map_err(RunError::BeforeWrite)?;
+            } else {
+                cleanup?;
+            }
             match outcome {
+                Ok(Err(RunError::Other(error) | RunError::NotSent(error))) if !write_started => {
+                    Err(RunError::BeforeWrite(error))
+                }
                 Ok(Err(error)) => Err(error),
                 _ => Err(AppError::Conflict(
                     "Base write timed out; check its recorded outcome before retrying".into(),
@@ -644,6 +656,7 @@ fn permission_error(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     db: &Database,
     keys: &crate::crypto::aes::EncryptionKeys,
@@ -652,10 +665,9 @@ async fn run(
     transport: &Transport<'_>,
     row: &mut LarkBaseWrite,
     reservations: &ledger::Reservations,
+    write_started: &mut bool,
 ) -> Result<Value, RunError> {
-    field_schema(db, prepared, guard, transport, row)
-        .await
-        .map_err(RunError::Schema)?;
+    field_schema(db, prepared, guard, transport, row).await?;
     for input in &prepared.uploads {
         if row
             .files
@@ -702,6 +714,9 @@ async fn run(
                 )
                 .await
                 .map_err(|error| error.0)?;
+            // Transport::send returns Err only for a proven refusal.
+            // Even a lost response on an earlier retry counts as a send.
+            *write_started = true;
             effect_gate(db, row, WriteState::Uploading).await?;
             let retry = match reply {
                 Reply::Json(status, reply) => {
@@ -822,6 +837,7 @@ async fn run(
         )
         .await
         .map_err(|error| RunError::NotSent(error.0))?;
+    *write_started = true;
     let (status, provider_code) = match &reply {
         Reply::Json(status, body) => (Some(*status), body["code"].as_i64()),
         Reply::Transport => (None, None),

@@ -16,14 +16,12 @@ impl ServiceToolResult {
         content: Vec<Value>,
         is_error: bool,
         policy_refusal: bool,
-        status: Option<u16>,
+        settled: bool,
         body_failed: bool,
     ) -> Self {
         let disposition = if policy_refusal {
             Disposition::NotSent
-        } else if body_failed
-            || !crate::services::service_tool_outcome::program_response_settled(status, None)
-        {
+        } else if body_failed || !settled {
             Disposition::Failed
         } else if is_error {
             Disposition::ToolError
@@ -89,6 +87,10 @@ pub(super) fn prepared(call: &mcp_service::PreparedProxyCall) {
 
 pub(super) fn failure_message(message: &str) {
     let _ = CALL.try_with(|slot| slot.borrow_mut().result.message = Some(message.to_owned()));
+}
+
+pub(super) fn authority_changed() {
+    let _ = CALL.try_with(|slot| slot.borrow_mut().result.stop_reason = Some(StopReason::Revoked));
 }
 
 pub(super) fn connected_stop(error: &crate::errors::AppError) {
@@ -356,7 +358,7 @@ mod tests {
         };
         assert!(receipt().is_some());
         CALL.sync_scope(Default::default(), || assert!(receipt().is_none()));
-        let lost = ServiceToolResult::from_response(vec![], true, false, Some(200), true);
+        let lost = ServiceToolResult::from_response(vec![], true, false, true, true);
         assert!(matches!(lost.disposition, Disposition::Failed));
     }
 

@@ -31,6 +31,10 @@ impl std::fmt::Debug for ExecutionProposal {
 pub struct Proposal {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub program: bool,
+    /// A complete HTTP 202 response for this program. The provider's job
+    /// remains pending and does not authorize a completion-dependent wake.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub program_accepted: bool,
     /// Durable success-to-model handoff. Absent historical receipts never launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_continuation: Option<OwnerContinuation>,

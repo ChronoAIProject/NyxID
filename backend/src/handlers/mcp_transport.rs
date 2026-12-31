@@ -5317,6 +5317,7 @@ fn dispatch_service_tool<'a>(
         let provider_detail = response.provider_detail.take();
         let is_policy_refusal = response.is_policy_refusal();
         let wire_status = response.wire_downstream_status();
+        let program_settled = response.program_settled();
         let product_error_code = response.product_error_code();
         let body_error_code = response.response_body_error_code();
         let mut resource_materialization_failed = false;
@@ -5395,7 +5396,7 @@ fn dispatch_service_tool<'a>(
             content,
             is_error,
             is_policy_refusal,
-            wire_status,
+            program_settled,
             body_error_code.is_some() || resource_materialization_failed,
         );
         let mut result = box_tool_future(|| {
@@ -7276,6 +7277,7 @@ async fn handle_meta_call_tool(
     let (service, endpoint) = match mcp_service::resolve_tool_call(tool_name, &services) {
         Some(pair) => pair,
         None => {
+            program::authority_changed();
             if let Some(response) = box_tool_future(|| {
                 unavailable_tool_result(
                     state,
@@ -7438,6 +7440,7 @@ async fn handle_meta_call_tool(
         }
     };
     if !programs::agrees(service, endpoint, &prepared) {
+        program::authority_changed();
         return tool_result(request_id, "The operation changed before dispatch", true);
     }
     if result_query.is_some()
@@ -7833,6 +7836,7 @@ async fn handle_meta_call_tool(
     let provider_detail = response.provider_detail.take();
     let is_policy_refusal = response.is_policy_refusal();
     let wire_status = response.wire_downstream_status();
+    let program_settled = response.program_settled();
     let product_error_code = response.product_error_code();
     let body_error_code = response.response_body_error_code();
     let policy_text = if is_policy_refusal {
@@ -7877,7 +7881,7 @@ async fn handle_meta_call_tool(
         content,
         is_error,
         is_policy_refusal,
-        wire_status,
+        program_settled,
         body_error_code.is_some(),
     );
     let mut result = box_tool_future(|| {

@@ -1796,6 +1796,49 @@ mod provider_connection {
     }
 
     #[tokio::test]
+    async fn program_missing_provider_releases_change() {
+        let fx = Box::pin(ProviderFixture::new("program_provider")).await;
+        let f = &fx.f;
+        let service = f
+            .state
+            .db
+            .collection::<DownstreamService>(downstream_service::COLLECTION_NAME)
+            .find_one(doc! {"slug":"inventory"})
+            .await
+            .unwrap()
+            .unwrap();
+        f.state
+            .db
+            .collection(service_endpoint::COLLECTION_NAME)
+            .insert_one(crate::test_utils::test_service_endpoint(
+                &service.id,
+                "update",
+                "POST",
+                "/update",
+            ))
+            .await
+            .unwrap();
+        let token = fx
+            .tokens()
+            .find_one_and_delete(doc! {"_id":&fx.token_id})
+            .await
+            .unwrap()
+            .unwrap();
+        let key = programs_tests::autopilot(f).await;
+        let args = programs_tests::caught_refusal(f, &key, "inventory__update", json!({})).await;
+        assert!(fx.upstream.received_requests().await.unwrap().is_empty());
+        fx.tokens().insert_one(token).await.unwrap();
+        fx.set_token(doc! {"expires_at":null}).await;
+        Mock::given(method("POST"))
+            .and(path("/update"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok":true})))
+            .expect(1)
+            .mount(&fx.upstream)
+            .await;
+        programs_tests::repaired(f, &key, args).await;
+    }
+
+    #[tokio::test]
     async fn missing_required_and_optional() {
         let fx = Box::pin(ProviderFixture::new("chat_provider_missing")).await;
         fx.tokens()
@@ -2589,11 +2632,11 @@ async fn program_preserves_text_attachments_without_retention_handles() {
     assert_eq!(result.program_answer(), Some((text.len(), Ok(json!(text)))));
 }
 
-mod programs_tests {
+pub(crate) mod programs_tests {
     use super::*;
     use crate::services::{feature_flag_service as flags, security_readiness_service as readiness};
 
-    pub(super) async fn enable(f: &Fixture) {
+    pub(crate) async fn enable(f: &Fixture) {
         crate::services::mcp_programs::ensure_indexes(&f.state.db)
             .await
             .unwrap();
@@ -2609,7 +2652,7 @@ mod programs_tests {
         .unwrap();
     }
 
-    pub(super) async fn chat_key(f: &Fixture) -> String {
+    pub(crate) async fn chat_key(f: &Fixture) -> String {
         crate::services::assistant_agent_credential_service::load_for_conversation(
             &f.state.db,
             &f.state.encryption_keys,
@@ -2649,7 +2692,7 @@ mod programs_tests {
         envelope["result"].clone()
     }
 
-    pub(super) async fn run(f: &Fixture, key: &str, args: Value, wrapped: bool) -> Value {
+    pub(crate) async fn run(f: &Fixture, key: &str, args: Value, wrapped: bool) -> Value {
         let params = if wrapped {
             json!({"name":"nyx__call_tool","arguments":{"tool_name":programs::NAME,"arguments_json":args.to_string()}})
         } else {
@@ -2923,9 +2966,295 @@ mod programs_tests {
         assert!(fx.server.received_requests().await.unwrap().is_empty());
     }
 
+    pub(super) async fn autopilot(f: &Fixture) -> String {
+        use crate::services::assistant_settings_service as settings;
+        enable(f).await;
+        settings::update(
+            &f.state.db,
+            &f.owner,
+            settings::Update {
+                access_mode: Some(crate::models::assistant_settings::AccessMode::Autopilot),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        chat_key(f).await
+    }
+
+    pub(crate) async fn caught_refusal(f: &Fixture, key: &str, name: &str, input: Value) -> Value {
+        let (_, single) = Box::pin(invoke_via_call_tool(
+            f,
+            &chat_auth(f).await,
+            name,
+            input.clone(),
+        ))
+        .await;
+        let single = &single["result"];
+        assert_eq!(single["isError"], true, "{single}");
+        let reason = single["content"][0]["text"].as_str().unwrap();
+        assert!(!reason.is_empty());
+        let args = json!({"code":format!(
+            "try {{ return await nyx.call('{name}',{input}) }} catch(e) {{ return [e.code,e.message] }}"
+        )});
+        let refused = Box::pin(run(f, key, args.clone(), false)).await;
+        assert_eq!(
+            refused["value"],
+            json!(["call_failed", reason]),
+            "{refused}"
+        );
+        assert_eq!(refused["changes"], 0);
+        args
+    }
+
+    pub(super) async fn repaired(f: &Fixture, key: &str, mut args: Value) {
+        args["run"] = json!("new");
+        let result = Box::pin(run(f, key, args, false)).await;
+        assert_eq!(result["value"], json!({"ok":true}), "{result}");
+        assert_eq!(result["changes"], 1);
+    }
+
+    #[tokio::test]
+    async fn program_removed_operation_stops_before_dispatch() {
+        let fx = setup_cma_fixture("program_removed", false).await;
+        let f = &fx.f;
+        enable(f).await;
+        let auth = chat_auth(f).await;
+        let name = "cma__get_api_v1_agents";
+        f.state
+            .db
+            .collection::<ServiceEndpoint>(service_endpoint::COLLECTION_NAME)
+            .delete_one(doc! {"service_id":&fx.catalog_id,"name":"get_api_v1_agents"})
+            .await
+            .unwrap();
+        let result = program::call(
+            &f.state,
+            &auth,
+            None,
+            crate::services::billing::route_inventory::internal_node_dispatch_permit(),
+            name,
+            "{}",
+        )
+        .await;
+        assert!(matches!(result.disposition, program::Disposition::NotSent));
+        assert_eq!(result.stop_reason, Some(program::StopReason::Revoked));
+        assert!(fx.server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn program_node_destination_refusal_releases_change() {
+        use crate::services::{
+            node_service,
+            node_ws_manager::{NodeOutboundMessage, NodeProxyResponse, NodeWsManager},
+        };
+        let mut f = Box::pin(orchestrator_fixture("program_node_refusal")).await;
+        let key = autopilot(&f).await;
+        f.state.node_ws_manager = std::sync::Arc::new(NodeWsManager::new(10, 100));
+        let (_, token, _) =
+            node_service::create_registration_token(&f.state.db, &f.owner, "orders-node", 10, 3600)
+                .await
+                .unwrap();
+        let (node, _, _) =
+            node_service::register_node(&f.state.db, &f.state.encryption_keys, &token, None)
+                .await
+                .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let manager = f.state.node_ws_manager.clone();
+        manager.register_connection(&node.id, tx);
+        let id = connected(&f.state.db, &f.owner, "orders", "https://node.example.com").await;
+        f.state
+            .db
+            .collection::<bson::Document>(user_service::COLLECTION_NAME)
+            .update_one(doc! {"_id":id}, doc! {"$set":{"node_id":&node.id}})
+            .await
+            .unwrap();
+        let responder = tokio::spawn(async move {
+            for attempt in 0..3 {
+                let Some(NodeOutboundMessage::Text(text)) = rx.recv().await else {
+                    panic!("missing request")
+                };
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                let id = frame["request_id"].as_str().unwrap();
+                if attempt < 2 {
+                    manager.deliver_proxy_error(
+                        &node.id,
+                        id,
+                        "refused",
+                        403,
+                        false,
+                        Some("node_credential_destination_mismatch"),
+                    );
+                } else {
+                    manager.deliver_proxy_response(
+                        &node.id,
+                        NodeProxyResponse {
+                            request_id: id.into(),
+                            status: 200,
+                            headers: vec![],
+                            body: br#"{"ok":true}"#.to_vec(),
+                        },
+                    );
+                }
+            }
+        });
+        let args = caught_refusal(
+            &f,
+            &key,
+            "orders__request",
+            json!({"method":"POST","path":"/orders"}),
+        )
+        .await;
+        repaired(&f, &key, args).await;
+        responder.await.unwrap();
+    }
+
+    pub(crate) async fn scoped_delegation(
+        f: &Fixture,
+        connection: &str,
+        endpoint: &ServiceEndpoint,
+    ) {
+        let scope: crate::models::agent_operation_scope::AgentOperationScope = serde_json::from_value(json!({
+            "revision":1,"catalog_service_id":endpoint.service_id,
+            "operations":[{"endpoint_id":endpoint.id,"rule":{"method":"POST","path_template":endpoint.path}}]
+        })).unwrap();
+        let scopes = crate::models::agent_operation_scope::OperationScopes::from([(
+            connection.to_owned(),
+            scope,
+        )]);
+        f.state
+            .db
+            .collection::<bson::Document>("api_keys")
+            .update_one(
+                doc! {"_id":&f.chat.api_key_id},
+                doc! {"$set":{"assistant_operation_scopes":bson::to_bson(&scopes).unwrap()}},
+            )
+            .await
+            .unwrap();
+        let services = f
+            .state
+            .db
+            .collection::<bson::Document>(user_service::COLLECTION_NAME);
+        let filter = doc! {"_id":connection};
+        services
+            .update_one(filter, doc! {"$set":{"inject_delegation_token":true}})
+            .await
+            .unwrap();
+    }
+
+    pub(crate) async fn stop_delegation(f: &Fixture, connection: &str) {
+        f.state
+            .db
+            .collection::<bson::Document>(user_service::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":connection},
+                doc! {"$set":{"inject_delegation_token":false}},
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn program_scoped_delegation_refusal_releases_change() {
+        let fx = setup_cma_fixture("program_delegation", false).await;
+        let f = &fx.f;
+        let key = autopilot(f).await;
+        let endpoint =
+            crate::test_utils::test_service_endpoint(&fx.catalog_id, "update", "POST", "/update");
+        f.state
+            .db
+            .collection::<ServiceEndpoint>(service_endpoint::COLLECTION_NAME)
+            .insert_one(&endpoint)
+            .await
+            .unwrap();
+        scoped_delegation(f, &fx.connection_id, &endpoint).await;
+        let args = caught_refusal(f, &key, "cma__update", json!({})).await;
+        assert!(fx.server.received_requests().await.unwrap().is_empty());
+        stop_delegation(f, &fx.connection_id).await;
+        Mock::given(path("/update"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok":true})))
+            .expect(1)
+            .mount(&fx.server)
+            .await;
+        repaired(f, &key, args).await;
+    }
+
+    #[tokio::test]
+    async fn program_token_exchange_refusal_releases_change() {
+        use crate::handlers::credential_record_fixtures::KeySecret;
+        let fx = setup_cma_fixture("program_exchange", false).await;
+        let f = &fx.f;
+        let key = autopilot(f).await;
+        let credential = Uuid::new_v4().to_string();
+        KeySecret::Credential.insert(&f.state.db, &f.state.encryption_keys,doc! {
+            "_id":&credential,"user_id":&f.owner,"label":"exchange","credential_type":"api_key",
+            "status":"active","created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
+        },b"{}").await;
+        f.state
+            .db
+            .collection::<bson::Document>(user_service::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":&fx.connection_id},
+                doc! {"$set":{"auth_method":"token_exchange","api_key_id":credential}},
+            )
+            .await
+            .unwrap();
+        let config = downstream_service::TokenExchangeConfig {
+            endpoint: format!("{}/token", fx.server.uri()),
+            request_encoding: "json".into(),
+            request_template: json!({}),
+            token_response_path: "token".into(),
+            ttl_response_path: None,
+            default_ttl_secs: 60,
+            injection: "bearer".into(),
+            error_code_path: None,
+            error_message_path: None,
+            credential_fields: vec![],
+        };
+        f.state
+            .db
+            .collection::<bson::Document>(downstream_service::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":&fx.catalog_id},
+                doc! {"$set":{"token_exchange_config":bson::to_bson(&config).unwrap()}},
+            )
+            .await
+            .unwrap();
+        f.state
+            .db
+            .collection(service_endpoint::COLLECTION_NAME)
+            .insert_one(crate::test_utils::test_service_endpoint(
+                &fx.catalog_id,
+                "update",
+                "POST",
+                "/update",
+            ))
+            .await
+            .unwrap();
+        Mock::given(path("/token"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({"error":"refused"})))
+            .expect(2)
+            .mount(&fx.server)
+            .await;
+        let args = caught_refusal(f, &key, "cma__update", json!({})).await;
+        assert_eq!(fx.server.received_requests().await.unwrap().len(), 2);
+        fx.server.verify().await;
+        fx.server.reset().await;
+        Mock::given(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"token":"test"})))
+            .expect(1)
+            .mount(&fx.server)
+            .await;
+        Mock::given(path("/update"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok":true})))
+            .expect(1)
+            .mount(&fx.server)
+            .await;
+        repaired(f, &key, args).await;
+    }
+
     #[tokio::test]
     async fn changed_answer_repeats_and_lost_change_stays_blocked() {
-        for status in [200, 408, 503, 504] {
+        for status in [200, 202, 408, 503, 504] {
             let fx = setup_cma_fixture("programs_change", false).await;
             let f = &fx.f;
             connect_generic_proxy(&f.state, &f.owner, "orders", &fx.server.uri()).await;
@@ -2958,7 +3287,7 @@ mod programs_tests {
             let second = run(f, &key, args.clone(), true).await;
             assert_eq!(second["run"], first["run"]);
             assert_eq!(second["repeated"], true, "{second}");
-            if status == 200 {
+            if matches!(status, 200 | 202) {
                 assert_eq!(first["value"]["id"], 7);
                 assert_eq!(
                     first["value"]["body"]["$serde_json::private::RawValue"],

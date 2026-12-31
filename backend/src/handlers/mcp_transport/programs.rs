@@ -538,7 +538,7 @@ impl Tools<mcp_programs::Lease> for Handler<'_> {
                 if !pending.receipt_only() && row.execution_proposal.is_none() {
                     status(&row.status)
                 } else {
-                    let (state, assistant, http_status) =
+                    let (state, assistant, http_status, failure, accepted) =
                         if let Ok(p) = proposals::v2::proposal(&row) {
                             if Some(&p.key_id) != auth.api_key_id.as_ref()
                                 || p.source_credential_id != auth.api_key_credential_id
@@ -547,7 +547,13 @@ impl Tools<mcp_programs::Lease> for Handler<'_> {
                             {
                                 return Err(CHANGED);
                             }
-                            (p.state.as_str(), false, p.http_status)
+                            (
+                                p.state.as_str(),
+                                false,
+                                p.http_status,
+                                p.failure_code.as_deref(),
+                                false,
+                            )
                         } else if let Ok(p) = proposals::proposal(&row) {
                             let chat = auth.chat.as_ref().ok_or(CHANGED)?;
                             if p.key_id != chat.api_key_id
@@ -560,7 +566,13 @@ impl Tools<mcp_programs::Lease> for Handler<'_> {
                             {
                                 return Err(CHANGED);
                             }
-                            (p.state.as_str(), true, p.http_status)
+                            (
+                                p.state.as_str(),
+                                true,
+                                p.http_status,
+                                p.failure_code.as_deref(),
+                                p.program_accepted,
+                            )
                         } else {
                             return Ok(Resolution {
                                 decision: Pending,
@@ -568,17 +580,22 @@ impl Tools<mcp_programs::Lease> for Handler<'_> {
                             });
                         };
                     match state {
-                        "unknown" => Approved,
                         "dispatched" => Pending,
-                        "completed"
-                            if !crate::services::service_tool_outcome::program_response_settled(
+                        "completed" | "unknown"
+                            if !crate::services::service_tool_outcome::program_proposal_settled(
+                                state,
                                 http_status,
                                 row.activity_outcome.as_deref(),
+                                failure,
+                                row.execution_proposal
+                                    .as_ref()
+                                    .is_some_and(|e| e.version == 5),
+                                accepted,
                             ) =>
                         {
                             Approved
                         }
-                        "completed" => {
+                        "completed" | "unknown" => {
                             use proposals::ProgramReceipt;
                             let result = if assistant {
                                 let Some(value) = proposals::program_receipt(
@@ -603,7 +620,15 @@ impl Tools<mcp_programs::Lease> for Handler<'_> {
                                 .map_err(|_| CHANGED)?;
                                 proposals::v2::program_readback(self.state, &user, &row)
                                     .await
-                                    .map_err(|_| CHANGED)?
+                                    .map_err(|error| {
+                                        if error.is_forbidden()
+                                            || matches!(error, crate::errors::AppError::NotFound(_))
+                                        {
+                                            CHANGED
+                                        } else {
+                                            Failure("storage_unavailable")
+                                        }
+                                    })?
                                     .map_or(ProgramReceipt::Unavailable, ProgramReceipt::Private)
                             };
                             receipt = Some(match result {
@@ -705,6 +730,7 @@ impl Tools<mcp_programs::Lease> for Handler<'_> {
             && let Some(reason) = result.stop_reason
         {
             return Reply::Stopped(match reason {
+                program::StopReason::Revoked => runner::Stop::Revoked,
                 program::StopReason::TimeLimit => runner::Stop::TimeLimit,
                 program::StopReason::Denied => runner::Stop::Denied,
                 program::StopReason::Expired => runner::Stop::Expired,
@@ -831,7 +857,11 @@ async fn background_answer(
     auth: &McpAuthContext,
     result: crate::models::execution_proposal::ExecutionResult,
 ) -> Reply {
-    if !crate::services::service_tool_outcome::program_response_settled(Some(result.status), None) {
+    if !crate::services::service_tool_outcome::program_response_settled(
+        Some(result.status),
+        None,
+        false,
+    ) {
         return Reply::Failed(answer::failed(None));
     }
     let content_type = result

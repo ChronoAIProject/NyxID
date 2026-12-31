@@ -569,6 +569,7 @@ pub(super) async fn create(
     }
     let p = Proposal {
         program: crate::services::service_tool_outcome::program_active(),
+        program_accepted: false,
         owner_continuation: None,
         revision: 1,
         gap_key: gap_key.clone(),
@@ -761,6 +762,22 @@ async fn bind_proposal_activity(
         ));
     }
     Ok(binding)
+}
+
+/// Called only for a bound lookup or after the proposal transaction commits.
+/// A rejected proposal has no independent sender that can take ownership.
+pub(super) fn observe_replay(context: &RequestContext, row: &ApprovalRequest) {
+    if let Ok(p) = proposal(row) {
+        context.observation.replay(&row.status, &p.state);
+        if row.status == "rejected" && p.state == "denied" {
+            use crate::services::service_tool_outcome::{Disposition, PROGRAM_CALL, StopReason};
+            let _ = PROGRAM_CALL.try_with(|slot| {
+                let mut call = slot.borrow_mut();
+                call.result.disposition = Disposition::NotSent;
+                call.result.stop_reason = Some(StopReason::Denied);
+            });
+        }
+    }
 }
 
 pub(crate) fn proposal(row: &ApprovalRequest) -> AppResult<&Proposal> {
@@ -1250,9 +1267,7 @@ pub(super) async fn existing_effect(
         existing = marked;
     }
     if let Some(row) = existing {
-        if let Ok(p) = proposal(&row) {
-            context.observation.replay(&row.status, &p.state);
-        }
+        observe_replay(context, &row);
         return Err(if row.status == "pending" && row.expires_at > Utc::now() {
             AppError::ApprovalRequired { request_id: row.id }
         } else {
@@ -1507,14 +1522,23 @@ pub(crate) async fn program_receipt(
         || p.key_id != chat.api_key_id
         || p.conversation_id != chat.conversation_id
         || p.invocation_id != chat.invocation_id
-        || p.state != "completed"
-        || p.delivery_abandoned
+        || !crate::services::service_tool_outcome::program_proposal_settled(
+            &p.state,
+            p.http_status,
+            row.activity_outcome.as_deref(),
+            p.failure_code.as_deref(),
+            AssistantVersion::of(row)? == AssistantVersion::V5,
+            p.program_accepted,
+        )
         || !chat
             .execution_task
             .as_ref()
             .is_some_and(|t| crate::services::supervisor_write::same_task(t, &p.task))
     {
         return Ok(None);
+    }
+    if p.delivery_abandoned {
+        return Ok(Some(ProgramReceipt::Unavailable));
     }
     if chat.collaboration_thread
         || chat.execution_group_id.is_some()

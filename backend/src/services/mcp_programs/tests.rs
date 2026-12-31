@@ -1431,11 +1431,19 @@ async fn authoritative_receipts_reconcile_on_poll_sweep_and_conflict() {
     let c = caller(&a);
     let digest = a.change_digest(&c, &request(Effect::Change));
     for via in ["poll", "sweep", "conflict"] {
-        let (input, lease) = overdue_proposal(&a, None).await;
+        let (input, lease) = overdue_proposal(&a, Some("dispatched")).await;
+        set(&a, &lease.id, doc! {"expires_at":"$$NOW"}).await;
         assert_eq!(a.sweep().await.unwrap(), 1);
         assert!(a.unresolved_change(&c, &digest).await.unwrap());
         assert_eq!(row(&a, &lease.id).await.state, RunState::Unknown);
-        proposal_row(&a, &lease.id, "not_sent").await;
+        a.db.collection::<Document>("approval_requests")
+            .update_one(
+                doc! {"_id":&lease.id},
+                doc! {"$set":{"execution_proposal.v2.state":"completed"}},
+            )
+            .await
+            .unwrap();
+        set(&a, &lease.id, doc! {"next_reconcile_at":"$$NOW"}).await;
         match via {
             "poll" => {
                 a.admit_or_select(&c, &input, selected(&lease.id))
@@ -1882,6 +1890,64 @@ async fn parallel_read_cards_retry_the_same_run_and_audit_connected_waits() {
 }
 
 #[tokio::test]
+async fn program_accepted_sweep_requires_complete_response() {
+    for accepted in [false, true] {
+        let (one, _) = servers().await;
+        let a = Store::new(&one);
+        let c = caller(&a);
+        let digest = a.change_digest(&c, &request(Effect::Change));
+        let (_, lease) = overdue_proposal(&a, None).await;
+        let mut proposal = doc! {"key_id":"bound-key","state":"unknown","http_status":202,
+        "failure_code":"provider_completion_pending","program":true};
+        if accepted {
+            proposal.insert("program_accepted", true);
+        }
+        a.db.collection::<Document>("approval_requests")
+            .insert_one(doc! {
+                "_id":&lease.id,"user_id":"owner","status":"approved","activity_outcome":"pending",
+                "execution_proposal":{"version":1,"v1":proposal}
+            })
+            .await
+            .unwrap();
+        // Fully expire the run. Before then a completed receipt stays
+        // available to its original program.
+        set(&a, &lease.id, doc! {"expires_at":"$$NOW"}).await;
+        a.sweep().await.unwrap();
+        assert_eq!(a.unresolved_change(&c, &digest).await.unwrap(), !accepted);
+    }
+}
+
+#[tokio::test]
+async fn program_unconfirmed_write_sweep_preserves_claim() {
+    for (status, code) in [
+        (200, "provider_application_rejected"),
+        (403, "provider_http_rejected"),
+    ] {
+        let (one, _) = servers().await;
+        let a = Store::new(&one);
+        let c = caller(&a);
+        let digest = a.change_digest(&c, &request(Effect::Change));
+        let (_, lease) = overdue_proposal(&a, None).await;
+        a.db.collection::<Document>("approval_requests")
+            .insert_one(doc! {
+                "_id":&lease.id,"user_id":"owner","status":"approved","activity_outcome":"failed",
+                "execution_proposal":{"version":5,"v4":{"key_id":"bound-key","state":"completed",
+                    "http_status":status,"failure_code":code,"program":true}}
+            })
+            .await
+            .unwrap();
+        a.sweep().await.unwrap();
+        assert_eq!(row(&a, &lease.id).await.state, RunState::Unknown);
+        assert!(a.unresolved_change(&c, &digest).await.unwrap());
+        let other = prepare_change(&a).await;
+        assert_eq!(
+            a.mark_dispatching(&other, 1, 1).await,
+            Err(Error::OutcomeUnknown)
+        );
+    }
+}
+
+#[tokio::test]
 async fn uncertain_completed_proposals_stay_claimed_on_poll_sweep_and_conflict() {
     for status in [408, 504] {
         for arm in ["v1", "v2", "v3", "v4"] {
@@ -2060,4 +2126,112 @@ async fn overdue_background_waits_keep_caller_and_owner_slots_until_delivery() {
             a.mark_dispatching(&next, 1, 1).await.unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn bounded_cleanup_of_settled_records() {
+    for state in [None, Some("unknown"), Some("dispatched")] {
+        let (one, _) = servers().await;
+        let a = Store::new(&one);
+        let c = caller(&a);
+        let digest = a.change_digest(&c, &request(Effect::Change));
+        let (_, lease) = overdue_proposal(&a, state).await;
+        let proposals = a.db.collection::<Document>("approval_requests");
+        if state == Some("dispatched") {
+            proposals
+                .update_one(
+                    doc! {"_id":&lease.id},
+                    doc! {"$set":{"execution_proposal.v2.key_id":"other"}},
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(a.sweep().await.unwrap(), 1);
+        let settled = row(&a, &lease.id).await;
+        assert_eq!(settled.state, RunState::Unknown);
+        assert!(settled.journal[0].payload.is_none());
+        proposals.delete_one(doc! {"_id":&lease.id}).await.unwrap();
+        proposal_row(&a, &lease.id, "completed").await;
+        assert_eq!(a.sweep().await.unwrap(), 0);
+        assert_eq!(settled.updated_at, row(&a, &lease.id).await.updated_at);
+        assert!(a.unresolved_change(&c, &digest).await.unwrap());
+        let other = prepare_change(&a).await;
+        assert_eq!(
+            a.mark_dispatching(&other, 1, 1).await,
+            Err(Error::OutcomeUnknown)
+        );
+    }
+}
+
+#[tokio::test]
+async fn bounded_cleanup_of_settled_records_batches() {
+    use sweep::Batch;
+    let (one, _) = servers().await;
+    let a = Store::new(&one);
+    let (_, lease) = overdue_proposal(&a, Some("dispatched")).await;
+    let mut run = row(&a, &lease.id).await;
+    let link = a.receipt(&run, 0).await.unwrap().unwrap();
+    a.unknown(&mut run).await.unwrap();
+    run.final_answer = None;
+    run.finished_at = Some(DateTime::now());
+    run.updated_at = DateTime::from_millis(0);
+    let mut records = Vec::new();
+    for i in 0..150 {
+        run.id = Uuid::new_v4().to_string();
+        run.caller = format!("completed-{i}");
+        run.operation_digest = Some(format!("digest-{i}"));
+        run.journal[0].payload = Some(a.seal(&run, "journal", 1, 1, &link).await.unwrap());
+        records.push(bson::to_document(&run).unwrap());
+    }
+    let runs = a.db.collection::<Document>(RUNS);
+    runs.insert_many(records).await.unwrap();
+    let expired = new_run(&a).await;
+    set(&a, &expired.id, doc! {"lease_expires_at":"$$NOW"}).await;
+    for batch in [Batch::Expiry, Batch::Receipts] {
+        let explain =
+            a.db.run_command(doc! {"explain":{
+                "find":RUNS,"filter":batch.filter(),"sort":batch.order(),"hint":batch.order(),
+                "projection":{"owner_id":1,"caller":1},"limit":100},"verbosity":"executionStats"
+            })
+            .await
+            .unwrap();
+        let plan = explain
+            .get_document("queryPlanner")
+            .unwrap()
+            .get_document("winningPlan")
+            .unwrap();
+        let json = serde_json::to_string(plan).unwrap();
+        assert!(
+            json.contains("IXSCAN") && !json.contains("\"SORT\"") && !json.contains("COLLSCAN"),
+            "{plan}"
+        );
+    }
+    assert_eq!(a.sweep().await.unwrap(), 1);
+    assert_eq!(row(&a, &expired.id).await.state, RunState::Interrupted);
+    let count = |delay| runs.count_documents(doc! {"state":"unknown","reconcile_delay_ms":delay});
+    assert_eq!(count(30_000).await.unwrap(), 100);
+    assert_eq!(
+        a.db.collection::<Document>(CALLERS)
+            .count_documents(doc! {"_id":{"$regex":"^completed-"}})
+            .await
+            .unwrap(),
+        0
+    );
+    runs.update_many(
+        doc! {"state":"unknown","next_reconcile_at":{"$type":"date"}},
+        vec![doc! {"$set":{"next_reconcile_at":"$$NOW"}}],
+    )
+    .await
+    .unwrap();
+    a.sweep().await.unwrap();
+    assert_eq!(count(60_000).await.unwrap(), 50);
+    assert_eq!(count(30_000).await.unwrap(), 100);
+    runs.update_many(
+        doc! {"state":"unknown"},
+        vec![doc! {"$set":{"reconcile_delay_ms":3_000_000,"next_reconcile_at":"$$NOW"}}],
+    )
+    .await
+    .unwrap();
+    a.sweep().await.unwrap();
+    assert_eq!(count(3_600_000).await.unwrap(), 100);
 }

@@ -150,7 +150,9 @@ Each journal position
 retains a caller-bound keyed digest of its visible service, route, endpoint
 contract and producer generation. Selection compares these digests with
 the current scoped catalog before opening history or a repeat. Delivery
-refreshes that catalog and checks again.
+refreshes that catalog and checks again. If the prepared operation
+disappears or its binding changes before dispatch, stop the program with
+`authority_changed`.
 
 Scheduling a read group or marking a change reserves one waiting slot
 for the run in the same transaction, under both limits in section 4.
@@ -343,14 +345,23 @@ approval.
   Assistant proposals (v1, v3, v4 and v5) use the bound chat receipt.
   Private programs consume the complete business body through the same
   content conversion as a direct call. The separate human sentence remains
-  on the card. Private results stay on the requester's card in shared
-  contexts. An unsupported receipt keeps the run waiting. Neither kind permits another send.
+  on the card. A fully received HTTP 202 answers the program with the
+  provider's acceptance, even though completion remains pending for
+  human notification and continuation. A supervisor write still needs
+  confirmation of the exact update. A failed tool activity cannot become
+  a successful answer just because the transport returned HTTP 200.
+  Private results stay on the requester's card in shared contexts.
+  Abandoned delivery of a completed chat result settles as unavailable.
+  A storage or key-service error returns `storage_unavailable` and leaves
+  the receipt available for another poll. An unsupported receipt keeps
+  the run waiting. Neither kind permits another send.
   Even after the prompt deadline, the receipt takes precedence. Completed
   work stays available for the poll within the run lifetime. Denied, expired
   and unsent decisions release the claim. Before declaring a pending proposal
   expired, compare and update the pending request and proposal together.
   If another writer wins, read its decision again. A missing row or an
-  explicitly unknown change keeps the claim blocked.
+  explicitly unknown change keeps the claim blocked. A repeated request
+  for a denied change in the same turn still ends with `denied`.
 * A [workspace job](chat/14-guild.md#permission-modes-and-waiting-for-a-person)
   needs the worker checkpoint, fresh claim, higher job fence, live heartbeat
   and unchanged source binding. The program cannot choose the card, worker,
@@ -397,6 +408,11 @@ possibly sent before any service adapter runs. Only typed evidence of
 non-dispatch, including exhaustion of offline nodes with no fallback,
 permits release on transport failure. Metadata reads used to prepare a
 decision have separate call state and cannot mark the outer change.
+Preparation failures include unavailable provider credentials, refused
+token exchange, incompatible delegation scopes and node destination
+refusals that the sender confirms were never dispatched. The program can
+catch the same public reason as a single call. A later refusal cannot
+erase an earlier possible send in a multi-step operation.
 A sweep skips an unreadable encrypted run, logs only its ID and continues
 without releasing its claim.
 
@@ -424,6 +440,13 @@ not yet returned a disposition. A crash with its marker still present is
 `unknown`. An ordinary receipt for a completed background change counts
 once. If that owner's changing outcome is indeterminate, apply the same
 `unknown` rule. An indeterminate read always rejects with `call_failed`.
+
+NyxID's own publication record answers a draft status check, cancellation
+or repeated publication. A confirmed creation remains `created` when a
+subsequent verification read fails. The wire status still describes the
+provider response. For a supervisor write, an unconfirmed final row state
+keeps the claim blocked even on HTTP 200. Direct calls, approved receipts
+and the sweep all require the same confirmation before settling the change.
 
 A timeout, cancellation, lost body, ambiguous failure or lost lease after
 a marker cannot prove a refusal. A confirmed business answer remains
@@ -803,8 +826,8 @@ expire after 86,400 seconds. An unresolved change keeps its opaque claim
 and state until reconciliation or owner erasure. Exclude it from automatic
 deletion. At 30 days the sweep reduces an unresolved row to its ID, owner,
 caller digest, operation digest and state. Reconciliation matches the
-original run and operation together. For a bound proposal the unknown
-position retains only the encrypted receipt locator and caller binding.
+original run and operation together. While a bound decision is pending,
+the position retains only the encrypted receipt locator and caller binding.
 Selection, cleanup and conflicting changes consult the authoritative row
 before releasing a claim. Retention deadlines never establish non-delivery.
 

@@ -722,8 +722,14 @@ outcomes do not establish continuation eligibility. HTTP 202 records
 receipt, immediate reply and recovered reply use the literal notice: “The provider
 accepted the operation (HTTP 202); completion is pending and unverified. It will
 not be sent again.” It cannot launch completion-dependent model work or readback,
-and recovery preserves the classification without resending the effect. The
-separately bound assigned-specialist observational read follows the
+and recovery preserves the classification without resending the effect. For a
+[program](NYX_PROGRAMS.md#5-dispatch-interruption-and-recovery), a fully
+received 202 can separately answer the calling program. Only the bound
+private audience can receive the body. The pending notice and wake rules
+stay in force. A supervisor write always requires a receipt confirming
+the exact update. A rejected or unconfirmed update keeps the program
+claim blocked even on a successful HTTP status. The separately bound
+assigned-specialist observational read follows the
 [personal supervisor contract](chat/09-nyxbot-orchestrator.md#personal-supervisor-ledger-write-review-2605)
 and cannot establish completion or attribute observed state to that attempt. Other
 readable successful synchronous HTTP responses retain their normal success path.

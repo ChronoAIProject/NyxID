@@ -17,13 +17,61 @@ pub fn spawn_sweep(state: crate::AppState) {
         });
 }
 
-fn expired() -> Document {
-    doc! {"$or":[
-        {"state":"unknown","journal":{"$elemMatch":{"state":"unknown","payload":{"$type":"object"}}}},
-        {"state":"running","$expr":{"$lte":["$lease_expires_at","$$NOW"]}},
-        {"state":"waiting","$expr":{"$lte":["$wait_expires_at","$$NOW"]}},
-        {"state":{"$in":["running","waiting","interrupted"]},"$expr":{"$lte":["$expires_at","$$NOW"]}}
-    ]}
+#[derive(Clone, Copy)]
+pub(super) enum Batch {
+    Expiry,
+    Receipts,
+}
+
+impl Batch {
+    fn scope(self) -> Document {
+        match self {
+            Self::Expiry => doc! {"state":{"$in":["running","waiting","interrupted"]}},
+            Self::Receipts => doc! {"state":"unknown","journal.payload":{"$type":"object"}},
+        }
+    }
+
+    pub(super) fn filter(self) -> Document {
+        let mut filter = self.scope();
+        // Both scans use database time. Older records without a scheduled
+        // check are due immediately.
+        let due = doc! {"$lte":[{"$ifNull":["$next_reconcile_at", "$$NOW"]}, "$$NOW"]};
+        match self {
+            Self::Expiry => filter.insert("$expr", doc! {"$or":[
+                {"$lte":["$expires_at","$$NOW"]},
+                {"$and":[{"$eq":["$state","running"]},{"$lte":["$lease_expires_at","$$NOW"]}]},
+                {"$and":[{"$eq":["$state","waiting"]},{"$lte":["$wait_expires_at","$$NOW"]},due]}
+            ]}),
+            Self::Receipts => filter.insert("$expr", due),
+        };
+        filter
+    }
+
+    pub(super) fn order(self) -> Document {
+        match self {
+            Self::Expiry => doc! {"updated_at":1,"_id":1},
+            Self::Receipts => doc! {"next_reconcile_at":1,"_id":1},
+        }
+    }
+
+    pub(super) fn index(self) -> IndexModel {
+        IndexModel::builder()
+            .keys(self.order())
+            .options(
+                IndexOptions::builder()
+                    .partial_filter_expression(self.scope())
+                    .build(),
+            )
+            .build()
+    }
+}
+
+pub(super) fn schedule() -> Vec<Document> {
+    vec![
+        doc! {"$set":{"updated_at":"$$NOW","reconcile_delay_ms":{"$min":[3_600_000,
+        {"$multiply":[2,{"$ifNull":["$reconcile_delay_ms",15_000]}]}]}}},
+        doc! {"$set":{"next_reconcile_at":{"$add":["$$NOW","$reconcile_delay_ms"]}}},
+    ]
 }
 
 impl Store<'_> {
@@ -59,14 +107,28 @@ impl Store<'_> {
         self.terminal(run, RunState::Expired, &answer).await
     }
 
-    async fn defer(&self, filter: Document, tx: &mut ClientSession) -> Result<()> {
-        // Rotate pending receipts behind other expired rows without extending a deadline.
-        self.db
+    async fn defer_wait(
+        &self,
+        mut filter: Document,
+        tx: &mut ClientSession,
+        completed: bool,
+    ) -> Result<bool> {
+        // Completion remains available until the run deadline. Pending
+        // decisions can change earlier. Never extend either deadline.
+        filter.insert("$expr", doc! {"$gt":["$expires_at","$$NOW"]});
+        let update = if completed {
+            vec![doc! {"$set":{"updated_at":"$$NOW","next_reconcile_at":"$expires_at"}}]
+        } else {
+            schedule()
+        };
+        Ok(self
+            .db
             .collection::<Document>(RUNS)
-            .update_one(filter, doc! {"$currentDate":{"updated_at":true}})
+            .update_one(filter, update)
             .session(tx)
-            .await?;
-        Ok(())
+            .await?
+            .matched_count
+            == 1)
     }
 
     pub(super) async fn sweep(&self) -> Result<usize> {
@@ -75,10 +137,17 @@ impl Store<'_> {
             doc! {"$unset":{"final_answer":"","answer_expires_at":""}}).await?;
         runs.update_many(doc! {"state":"unknown","finished_at":{"$type":"date"},"$expr":{"$lte":[{"$add":["$finished_at",RETENTION_MS]},"$$NOW"]}},
             vec![doc! {"$project":{"owner_id":1,"caller":1,"operation_digest":1,"state":1}}]).await?;
+        let expired = self.sweep_batch(Batch::Expiry).await?;
+        Ok(expired + self.sweep_batch(Batch::Receipts).await?)
+    }
+
+    async fn sweep_batch(&self, batch: Batch) -> Result<usize> {
+        let runs = self.db.collection::<Document>(RUNS);
         let candidates: Vec<Document> = runs
-            .find(expired())
+            .find(batch.filter())
             .projection(doc! {"owner_id":1,"caller":1})
-            .sort(doc! {"updated_at":1})
+            .sort(batch.order())
+            .hint(mongodb::options::Hint::Keys(batch.order()))
             .limit(100)
             .await?
             .try_collect()
@@ -99,7 +168,7 @@ impl Store<'_> {
             let result = self
                 .transact(&caller, (&caller, id), |store, tx, &(caller, id)| {
                     Box::pin(async move {
-                        let mut filter = expired();
+                        let mut filter = batch.filter();
                         filter.insert("_id", id);
                         filter.insert("caller", &caller.key);
                         let Some(mut run) = store
@@ -112,44 +181,50 @@ impl Store<'_> {
                             return Ok(false);
                         };
                         filter.insert("generation", run.generation);
-                        let mut slots = store.slots(caller, tx).await?;
                         if run.state == RunState::Unknown {
-                            if store.reconcile(&run, tx).await? {
-                                return Ok(true);
-                            }
-                            store.defer(filter, tx).await?;
+                            return store.reconcile(&run, tx, true).await;
+                        }
+                        let receipt = store.expired_receipt(&run, tx).await?;
+                        if let Some(v @ (Verdict::Pending | Verdict::Completed)) = receipt
+                            && store
+                                .defer_wait(filter.clone(), tx, v == Verdict::Completed)
+                                .await?
+                        {
                             return Ok(false);
                         }
-                        if let Some(v) = store.expired_receipt(&run, tx).await? {
-                            match v {
-                                Verdict::Denied | Verdict::Expired => {
-                                    store.unsent_receipt(&mut run, v).await?
-                                }
-                                Verdict::Completed | Verdict::Pending
-                                    if run.expires_at > slots.updated_at =>
-                                {
-                                    store.defer(filter, tx).await?;
-                                    return Ok(false);
-                                }
-                                Verdict::Completed => {
-                                    if run.operation_digest.take().is_some() {
-                                        run.changes += 1;
-                                    }
-                                    store.expire(&mut run).await?;
-                                }
-                                _ => store.expire(&mut run).await?,
-                            }
-                        } else if run.operation_digest.is_some()
-                            || run.expires_at <= slots.updated_at
-                            || run.state == RunState::Waiting
-                        {
-                            store.expire(&mut run).await?;
+                        let mut slots = if run.state == RunState::Interrupted {
+                            None
                         } else {
-                            run.state = RunState::Interrupted;
-                            run.lease_token = None;
-                            run.lease_expires_at = None;
+                            Some(store.slots(caller, tx).await?)
+                        };
+                        match receipt {
+                            Some(v @ (Verdict::Denied | Verdict::Expired)) => {
+                                store.unsent_receipt(&mut run, v).await?
+                            }
+                            Some(Verdict::Completed) => {
+                                if run.operation_digest.take().is_some() {
+                                    run.changes += 1;
+                                }
+                                store.expire(&mut run).await?;
+                            }
+                            Some(Verdict::Unknown) if run.operation_digest.is_some() => {
+                                store.final_unknown(&mut run).await?;
+                            }
+                            None if run.state == RunState::Running
+                                && run.operation_digest.is_none()
+                                && slots
+                                    .as_ref()
+                                    .is_some_and(|s| run.expires_at > s.updated_at) =>
+                            {
+                                run.state = RunState::Interrupted;
+                                run.lease_token = None;
+                                run.lease_expires_at = None;
+                            }
+                            _ => store.expire(&mut run).await?,
                         }
-                        store.assign(&mut slots, &run, tx).await?;
+                        if let Some(slots) = &mut slots {
+                            store.assign(slots, &run, tx).await?;
+                        }
                         store.write(filter, &run, tx).await?;
                         Ok(true)
                     })
@@ -160,10 +235,9 @@ impl Store<'_> {
                 Err(Error::UnreadableRecord) => {
                     tracing::warn!(run_id = id, "Skipping unreadable program run");
                     // Rotate this candidate without changing its claim, lease or deadline.
-                    let mut filter = expired();
+                    let mut filter = batch.filter();
                     filter.insert("_id", id);
-                    runs.update_one(filter, doc! {"$currentDate":{"updated_at":true}})
-                        .await?;
+                    runs.update_one(filter, schedule()).await?;
                 }
                 Err(_)
                     if erasure_admission::is_erasure_accepted(self.db, &caller.owner_id)
