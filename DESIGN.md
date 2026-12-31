@@ -145,7 +145,7 @@ they reach the assistant and its portals while Studio keeps the values above. Th
 | Panel (`panel`, `popover`) | `#FFFFFF` | `#17151F` | Menus, dialogs and side panels stay solid so text over them stays readable |
 | Ink (`foreground`) | `#1D2026` | `#EEEBF5` | Headings and main text |
 | Body (`muted-foreground`) | `#4A505C` | `#BAB5C9` | Second lines and descriptions |
-| Faint (`faint`, `text-tertiary`) | `#6A707C` | `#9690A8` | Labels, times, counts |
+| Faint (`faint`, `text-tertiary`) | `#5F6470` | `#9690A8` | Labels, times, counts |
 | Line (`line`, `border`, `hairline`) | `rgba(20,30,50,.09)` | `rgba(220,205,255,.1)` | Dividers |
 | Violet / deep (`violet`, `violet-deep`, `primary`) | `#9775FA` / `#6541D8` | `#9775FA` / `#A98DFF` | Brand, focus, selected states |
 | Lilac soft (`lilac-soft`) | `#ECE6FE` | `rgba(169,141,255,.16)` | Open sidebar row, Lead tag |
@@ -167,7 +167,8 @@ they reach the assistant and its portals while Studio keeps the values above. Th
   (`0 0 0 1px rgba(20,30,50,.03), 0 1px 3px rgba(20,30,50,.06), 0 10px 28px -10px rgba(20,30,50,.16)`).
   Night: violet-tinted glass (`rgba(220,205,255,.075)`, 18px backdrop blur) with no edge and no shadow.
 - **Sky.** One layer (`.assistant-sky`) fills the content slab and is clipped at its rounded edge: subdued
-  radial violet and blue glows, a darker floor and a blurred conic swirl that holds still. The sidebar, the
+  radial violet and blue glows, a darker floor and a blurred conic swirl that holds still; on Home the violet
+  glow [circles the page](#assistant-home) and the swirl is left out. The sidebar, the
   strips above and below the slab and the footer stay flat. By day every glow is transparent and the plain
   slab shows.
 - **Fonts.** `html.assistant-display` sets `--font-sans` to the system font and `--font-display` to Host
@@ -463,7 +464,8 @@ shapes retain their meaning.
   `#15131F` at 78%), 24px backdrop blur, a `line` border and `rounded-[22px]`. By day it is flat: that one
   fine border and a trace of contact shadow (`ASSISTANT_CONTACT_SHADOW`, `0 1px 2px` at 2.5%), with no halo.
   Night adds a lit top edge and a deep shadow. On focus the border turns violet at 60% and a slight violet
-  glow joins the shadow; in forced colours, which drop both, a `Highlight` outline marks focus.
+  glow joins the shadow. At night the glow is a 3px ring at 14% and two blooms over the deep shadow, 16px at
+  25% and 36px at 18%. In forced colours, which drop both, a `Highlight` outline marks focus.
 - **In a chat** it floats over the transcript with no opaque band; the transcript fades out underneath it
   (`data-composer-mask`, sized by the measured dock height in `--composer-fade`).
 - **Chats** dock the compact one-line composer at the bottom of the chat column; Attach is a plus.
@@ -1100,7 +1102,15 @@ Triggered by the search button or `/` key. Searches all sidebar destinations plu
 - **Content slab.** From 768px the content area is one slab glued to the window's right edge: 10px from
   the top, 8px from the bottom, `rounded-l-[18px]`, a `line` border on the three open sides and the
   `slab` colour (white by day, a faint frosted veil at night). It clips the [sky](#assistant-themes) and
-  Home's dither. Chat and the preview column share the slab side by side, flush.
+  the page's dither. Chat and the preview column share the slab side by side, flush.
+- **Page dither.** Every assistant page has one picture of the sign-in [dither](#sign-in-pages) behind its
+  content (`assistant-dither.tsx`): Home has [its own](#assistant-home), and chats, crews, Learn, Plugins,
+  Approvals, Automations, Machines, Workspaces and their subpages share a quieter one that the shell keeps
+  mounted between them. It has two small glows, at the top right and bottom left edges, in one ink at 7%,
+  and few dots between them, so it can run behind text. It drifts at about 6 frames a second. Both pictures
+  show at every width, are drawn at 60% at night, rest while the tab is hidden, hold one still frame under
+  reduced motion, take no pointer and are hidden in forced colours. Sidebars, sheets, dialogs and the
+  workspace chat panel have none.
 - **Header menus.** An agent chat's "Threads" and a crew's "Members" are text buttons in the chat header
   (`ChatHeaderMenu`). Each opens a solid `popover` panel up to 360px wide and 560px tall, 14px corners, 12px
   clear of the window, that scrolls inside. "Threads" holds the agent's name and channel summary, New chat,
@@ -1263,7 +1273,8 @@ The breadcrumb labels in `lib/studio-breadcrumbs.ts` and the command-palette ent
 - **Assistant windows.** While the New agent, New crew or Group settings window is open, the page behind
   eases back to 98.6% in 200ms (`html[data-page-push]` via `usePagePushBack`, from 768px) and eases back
   on close.
-- **Still things.** Typing never animates, sidebar icons hold still, and the sky does not move.
+- **Still things.** Typing never animates, sidebar icons hold still, and only Home's violet glow
+  circles the sky.
 - **Reduced motion** (the system setting, or Settings → Display → Motion) makes every transition and
   animation instant, so slides, folds and the tab pill land in place. The system setting also turns the
   page push off. Side panels drop their slide under reduced motion and keep only the fade.
@@ -1469,11 +1480,13 @@ retains the page header. Reduced motion disables the short fade/slide.
 
 - **Header.** An eyebrow with NyxBot's face and today's date, the greeting (`type-assistant-greeting`,
   "Good morning, {name}. Here is what got *done*.") and an intro line.
-- **Dither.** The sign-in picture's [dither](#sign-in-pages) fills the slab behind Home, and only Home
-  (`home-dither.tsx`): 3px violet cells that drift slowly at about 12 frames a second. It stays faint behind
-  the text and the column, rises across the free space to the slab's edges and is clipped there. At night it
-  is drawn at 45%. It rests while the tab is hidden, holds one still frame under reduced motion, takes no
-  pointer and is hidden in forced colours. Home's boxes are solid so it never shows through them.
+- **Dither.** Home has the full version of the [page dither](#assistant-shell), in place of the shell's
+  quieter one: 3px violet cells in two inks, at 8% and 17%, at about 12 frames a second. Two glows rest at the
+  left and bottom edges. The main one circles the page clockwise from the top right, one turn in 110 seconds,
+  and at night the [sky's](#assistant-themes) violet glow goes with it; the cells and the text never move. The picture
+  stays faint behind the text and the column, rises across the free space to the slab's edges and is clipped there.
+  Text on Home keeps 4.5:1 (large text 3:1) at every point of the turn.
+  Home's boxes are solid so it never shows through them.
 - **One column**, in order: the tall [composer](#composer); "Suggested for you" chips; "While you were
   away", which starts with the requests waiting for a decision; "What's next", with the next run large and
   the rest as rows, and a small AM/PM on every time. Agents, crews and what NyxBot remembers live in the
@@ -1619,6 +1632,7 @@ Get Started / Shortcuts = actionable setup steps inside the product. Quick Links
 | 2026-12-31 | The content column and the sidebar share one always-visible scrollbar, and the + menu lines up with Hide sidebar (see Assistant shell and Assistant sidebar) | User-requested. The sidebar had a wide bar while Home and crews hid theirs on macOS, so nothing showed that there was more to scroll. |
 | 2026-12-31 | Message boxes and Home's suggestions are flat by day: one fine border and a trace of contact shadow (see Composer and Assistant Home) | User-requested. The wide shadow read as heavy on white, the chips' extra ring doubled their border, and their row cut the shadow off. |
 | 2026-12-31 | A new chat names the agent's connected channels under Write a message (see Chat heading) | User-requested. The agent list already carries them, so nothing is fetched. Only app names show, so the line cannot read as a place to send to. |
+| 2026-12-31 | Every assistant page has the dither, quieter than Home's; both are soft enough to read over, Home's main glow slowly circles the page, and the composer glows wider at night (see Assistant shell, Assistant Home and Composer) | User-requested. The wash and the brightest dots cost faint text its contrast, so both are weaker and faint text is darker by day. Other pages carry text to the edges, so theirs has fewer glows, one ink and half the pace. The deep shadow used to cover the night glow's lower half. |
 | 2026-11-28 | Sign-in and sign-up use the assistant's look in one split card with a dithered NyxID mark (see Sign-in pages) | Chloe chose it from the mockup over the public site's painting layout. The pages fit one screen with no scrollbar; a short window scales the form column instead. The approval pages keep their own look. |
 | 2026-11-27 | The assistant has its own scoped theme, fonts and full-size type (see Assistant themes and Assistant type) | Tokens and fonts are scoped to `html.assistant-display`, so Studio keeps its own look. The assistant renders at a 100% root so its type matches the mockup's px. Controls with fixed sizes carry `assistant-ui` and skip the shared icon-row padding. Parts of the mockup with no backing data stay out of the UI rather than showing invented data. |
 | 2026-11-27 | The assistant is designed for non-technical users (see Aesthetic Direction → Assistant workspace) | The audience is non-technical, so the assistant favours plain words, calm surfaces, one type and spacing scale, the system font for text and keyboard reach for every control. The designer picked each choice from side-by-side prototypes on the mockup at `designs/assistant-redesign/assistant-new.html`. |

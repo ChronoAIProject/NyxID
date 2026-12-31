@@ -1,6 +1,6 @@
 /*
- * The ordered dither shared by the sign-in picture and Home's greeting
- * (DESIGN.md "Sign-in pages", "Assistant Home"): square cells whose tone an 8x8
+ * The ordered dither shared by the sign-in picture and the assistant's pages
+ * (DESIGN.md "Sign-in pages", "Assistant shell"): square cells whose tone an 8x8
  * Bayer matrix rounds to one of a few inks.
  */
 

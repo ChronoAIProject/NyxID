@@ -8,7 +8,7 @@ import { useAuthStore } from "@/stores/auth-store";
 import { DITHER_CELL } from "@/lib/ordered-dither";
 import { AwayList, NyxBotHome } from "./nyxbot-home";
 import { ASSISTANT_CONTACT_SHADOW } from "./ui/surfaces";
-import { ditherInks, ditherWeights } from "./home-dither-field";
+import { HOME_DITHER, ORBIT_SECONDS, ditherInks, ditherWeights } from "./dither-field";
 
 // Home reads the automations; without this the tests would call a real server.
 const triggers = vi.hoisted(() => ({ rows: [] as unknown[] }));
@@ -381,7 +381,7 @@ describe("the page's dither", () => {
   function inks(seconds: number) {
     const weights = ditherWeights(size.width, size.height, [QUIET], { x: 20, y: 20 });
     const cells = new Uint8Array(size.width * size.height);
-    ditherInks(cells, weights, size.width, size.height, seconds);
+    ditherInks(HOME_DITHER, cells, weights, size.width, size.height, seconds);
     return (x: number, y: number) => cells[y * size.width + x]!;
   }
   function share(at: (x: number, y: number) => number, left: number, top: number, right: number, bottom: number) {
@@ -390,12 +390,13 @@ describe("the page's dither", () => {
     return inked / ((right - left) * (bottom - top));
   }
 
-  it("reaches both sides and the bottom, and stays faint behind the text, all through its drift", () => {
-    for (const seconds of [0, 7, 15, 40]) {
+  it("reaches both sides and the bottom, and stays faint behind the text, all through its turn", () => {
+    // Bands as deep as the matrix, so each holds all of its thresholds.
+    for (let seconds = 0; seconds < ORBIT_SECONDS; seconds += ORBIT_SECONDS / 8) {
       const at = inks(seconds);
-      expect(share(at, 0, 0, 1, size.height)).toBeGreaterThan(0.2);
-      expect(share(at, size.width - 1, 0, size.width, size.height)).toBeGreaterThan(0.2);
-      expect(share(at, 0, size.height - 1, size.width, size.height)).toBeGreaterThan(0.2);
+      expect(share(at, 0, 0, 8, size.height)).toBeGreaterThan(0.2);
+      expect(share(at, size.width - 8, 0, size.width, size.height)).toBeGreaterThan(0.2);
+      expect(share(at, 0, size.height - 8, size.width, size.height)).toBeGreaterThan(0.2);
       const { left, top, right, bottom } = QUIET;
       expect(share(at, left, top, right, bottom)).toBeLessThan(0.12);
       for (let y = top; y < bottom; y++) for (let x = left; x < right; x++) expect(at(x, y)).toBeLessThan(2);
@@ -417,8 +418,8 @@ describe("the page's dither", () => {
       expect(container.querySelectorAll("canvas[data-home-dither]")).toHaveLength(1);
       expect(art).toHaveAttribute("aria-hidden", "true");
       expect(art).toHaveClass("pointer-events-none", "-z-10", "forced-colors:hidden");
-      // Night only: under half as strong, so the dots stay below the glow.
-      expect([...art.classList].filter((name) => name.includes("opacity"))).toEqual(["dark:opacity-45"]);
+      // Night only: weaker, so the dots stay below the glow.
+      expect([...art.classList].filter((name) => name.includes("opacity"))).toEqual(["dark:opacity-60"]);
       // Outside the scroller, so scrolling never moves or redraws it.
       expect(art.closest("[data-chat-transcript]")).toBeNull();
       expect(art.parentElement).toHaveClass("overflow-hidden");

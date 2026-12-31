@@ -29,6 +29,25 @@
   transform: rotate(-18deg);
 }
 
+/* Home has the night's main glow to itself and moves it (`HomeDither`). */
+.assistant-sky[data-home] {
+  --sky-violet: transparent;
+}
+.assistant-sky[data-home]::after {
+  content: none;
+}
+.assistant-home-glow {
+  position: absolute;
+  inset: 0;
+  z-index: -10;
+  pointer-events: none;
+  background: radial-gradient(44% 50% at 50% 50%, var(--sky-violet, transparent), transparent 70%);
+  will-change: transform;
+}
+@media (forced-colors: active) {
+  .assistant-home-glow { display: none; }
+}
+
 /* Workspace pages use the chat's side gutters, so the width grips meet their
    content (`ChatContentLayout`). */
 @media (min-width: 768px) {

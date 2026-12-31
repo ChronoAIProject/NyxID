@@ -10,10 +10,14 @@ it("draws the same violet focus edge and glow wherever a message is written", ()
   const focus = [...frame.classList].filter((name) => name.includes("focus-within:"));
   // Not limited to Home's column: docked chats, crews and workspaces glow too.
   expect(focus.filter((name) => name.includes("data-composer-inline"))).toEqual([]);
-  for (const theme of ["", "dark:"]) {
+  for (const [theme, blooms] of [["", ["24px"]], ["dark:", ["16px", "36px"]]] as const) {
     expect(focus.some((name) => name.startsWith(`${theme}focus-within:border-[color-mix(in_srgb,var(--color-violet)`))).toBe(true);
-    expect(focus.some((name) => name.startsWith(`${theme}focus-within:shadow-[`) && name.includes("0_0_24px_color-mix(in_srgb,var(--color-violet)"))).toBe(true);
+    const shadow = focus.find((name) => name.startsWith(`${theme}focus-within:shadow-[`))!;
+    for (const bloom of blooms) expect(shadow).toContain(`0_0_${bloom}_color-mix(in_srgb,var(--color-violet)`);
   }
+  // At night the box's own dark shadow lies under the bloom, not over it.
+  const night = focus.find((name) => name.startsWith("dark:focus-within:shadow-["))!;
+  expect(night.indexOf("rgba(0,0,0,0.9)")).toBeGreaterThan(night.lastIndexOf("--color-violet"));
   expect(focus).toContain("forced-colors:focus-within:outline-2");
 });
 

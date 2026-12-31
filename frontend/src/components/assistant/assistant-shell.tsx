@@ -26,6 +26,7 @@ import { useThemeStore } from "@/stores/theme-store";
 import { useDocumentTitle } from "@/hooks/use-document-title";
 import { SidebarResizeHandle } from "@/components/layout/sidebar-resize-handle";
 import { useScrollFades } from "@/hooks/use-scroll-fades";
+import { PageDither } from "./assistant-dither";
 import { ChatContentLayout } from "./chat-content-layout";
 import { OfflineBanner } from "./offline-banner";
 import { ChatGripSlotContext } from "./chat-header-context";
@@ -56,6 +57,8 @@ interface AssistantShellProps {
   readonly asidePercent?: number;
   /** Set by dragging (or keying) the divider between the content and `aside`. */
   readonly onAsidePercentChange?: (percent: number) => void;
+  /** Home draws its own, fuller dither and moving glow, so the slab leaves out its own. */
+  readonly ownDither?: boolean;
   readonly children: ReactNode;
 }
 
@@ -85,6 +88,7 @@ function AssistantShellLayout({
   aside,
   asidePercent,
   onAsidePercentChange,
+  ownDither = false,
   children,
   cmaCards,
 }: AssistantShellProps & { readonly cmaCards: ReactNode }) {
@@ -112,10 +116,11 @@ function AssistantShellLayout({
 
   const slab = (
     <div className="relative flex min-h-0 min-w-0 flex-1 md:mt-2.5 md:mb-2">
-      {/* The slab clips the night glow and Home's dither: the sidebar and the
-          gaps around the slab stay flat. */}
+      {/* The slab clips the night glow and the page's dither: the sidebar and
+          the gaps around the slab stay flat. */}
       <main className="relative isolate flex min-w-0 flex-1 overflow-hidden bg-background md:rounded-l-[18px] md:border md:border-r-0 md:border-line md:bg-slab">
-        <div aria-hidden="true" className="assistant-sky" />
+        <div aria-hidden="true" data-home={ownDither ? "" : undefined} className="assistant-sky" />
+        {ownDither ? null : <PageDither />}
         <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden">
           {desktop && shellTitle ? <div className="shrink-0 px-6 pt-3 pb-2">{shellTitle}</div> : null}
           {!wideScreen && cmaCards ? (

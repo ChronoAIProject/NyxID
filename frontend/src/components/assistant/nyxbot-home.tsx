@@ -20,7 +20,7 @@ import type { NextStep } from "@/schemas/assistant-onboarding";
 import type { TriggerResponse } from "@/schemas/triggers";
 import { AssistantButton } from "./ui/button";
 import { ASSISTANT_CHIP_CONTROL, ASSISTANT_LIST, ASSISTANT_QUIET_BOX } from "./ui/surfaces";
-import { HomeDither } from "./home-dither";
+import { HomeDither } from "./assistant-dither";
 import { NextStepCards } from "./onboarding/next-step-cards";
 
 const UP_NEXT_ROWS = 3;
@@ -416,7 +416,7 @@ export function NyxBotHome({
   const date = new Intl.DateTimeFormat(getFormattingLocale(), { weekday: "long", day: "numeric", month: "long" }).format(now);
   return (
     <div className="relative isolate flex min-h-0 flex-1 flex-col overflow-hidden">
-    <HomeDither scroller={scroller} />
+    <HomeDither />
     <div
       ref={scroller}
       data-chat-transcript=""

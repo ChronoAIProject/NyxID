@@ -1187,6 +1187,7 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
       cmaConversationId={reviewOnly ? undefined : chat.session.conversationId}
       asidePercent={machinePercent}
       onAsidePercentChange={setMachinePercent}
+      ownDither={showHome}
       title={showHome ? translateUi("New chat") : chat.session.title}
       displayTitle={showHome ? undefined : displayTitle}
       contentTitle={desktop}
