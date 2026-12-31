@@ -533,3 +533,44 @@ mod deliveries;
 mod nested;
 mod protocols;
 mod retained;
+
+#[tokio::test]
+async fn mcp_code_run_observes_each_envelope_and_its_position_on_the_previous_key() {
+    let mut config = test_app_config();
+    let old_key = "22".repeat(32);
+    config.encryption_key_previous = Some(old_key.clone());
+    let reader = EncryptionKeys::from_config(&config);
+    config.encryption_key = Some(old_key);
+    config.encryption_key_previous = None;
+    let old = EncryptionKeys::from_config(&config);
+    let f = family("mcp_code_runs", "program.ciphertext");
+    let envelope = async |field: &str, n: &str| {
+        let bytes = seal(
+            &old,
+            f.collection(),
+            "run",
+            "owner",
+            &[field, "run", n, "7"],
+            b"payload",
+        )
+        .await;
+        doc! {"revision":7_i64,"ciphertext":bin(bytes)}
+    };
+    let mut row = doc! {"_id":"run","owner_id":"owner",
+    "journal":[{"payload":envelope("journal","1").await},{"payload":envelope("journal","2").await}],
+    "replays":[envelope("replay","1").await, envelope("replay","2").await]};
+    for field in ["program", "input", "checkpoint", "final_answer"] {
+        row.insert(field, envelope(field, "0").await);
+    }
+    let observed = inspect(&f, &reader, &row).await;
+    assert!(observed.findings.is_empty());
+    assert_eq!(materials(&observed).count(), 8);
+    assert!(
+        materials(&observed).all(|(_, marker, e)| marker == Marker::ImplicitV3
+            && e.route == Route::Primary(Slot::Previous, LogicalKey::Local))
+    );
+    row.get_array_mut("journal").unwrap().swap(0, 1);
+    let damaged = inspect(&f, &reader, &row).await;
+    assert_eq!(damaged.findings.len(), 2);
+    assert_eq!(materials(&damaged).count(), 6);
+}

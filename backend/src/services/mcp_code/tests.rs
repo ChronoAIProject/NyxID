@@ -393,20 +393,42 @@ async fn failed_commit_never_authorizes_the_handler() {
     let store = Store::new(&two);
     let lease = prepare_change(&store).await;
     let admin = one.db.client().database("admin");
-    admin
-        .run_command(doc! {"configureFailPoint":"failCommand","mode":{"times":1},
-        "data":{"failCommands":["commitTransaction"],"appName":one.db.name(),"errorCode":2}})
-        .await
-        .unwrap();
+    let fail_commit = async |name: &str, labels: Vec<&str>| {
+        admin
+            .run_command(doc! {"configureFailPoint":"failCommand","mode":{"times":1},
+            "data":{"failCommands":["commitTransaction"],"appName":name,
+                "errorCode":2, "errorLabels":labels}})
+            .await
+            .unwrap();
+    };
+    fail_commit(one.db.name(), vec![]).await;
     let result = store.mark_dispatching(&lease, 1, 1).await;
-    admin
-        .run_command(doc! {"configureFailPoint":"failCommand","mode":"off"})
-        .await
-        .unwrap();
     assert_eq!(result, Err(Error::NotMarked));
     let run = row(&store, &lease.id).await;
     assert_eq!(run.journal[0].state, PositionState::Prepared);
     assert_eq!(run.changes, 0);
+    // The failed commit can leave the first transaction open on the server.
+    let (fresh, server) = servers().await;
+    let second = Store::new(&server);
+    let lease = mark(&second).await;
+    fail_commit(fresh.db.name(), vec!["UnknownTransactionCommitResult"]).await;
+    let settled = second
+        .settle_answered(&lease, 1, &Ok(data(Value::Null)))
+        .await;
+    fail_commit(fresh.db.name(), vec!["TransientTransactionError"]).await;
+    let admitted = second
+        .admit_or_select(&caller(&second), &invocation(), Selector::New)
+        .await;
+    admin
+        .run_command(doc! {"configureFailPoint":"failCommand","mode":"off"})
+        .await
+        .unwrap();
+    assert_eq!(settled, Ok(()));
+    assert!(matches!(admitted, Ok(Selection::Acquired(_))));
+    assert_eq!(
+        row(&second, &lease.id).await.journal[0].state,
+        PositionState::Answered
+    );
 }
 
 #[tokio::test]
@@ -635,9 +657,9 @@ async fn sweep_repairs_wait_and_lease_slots_and_preserves_markers() {
     assert!(matches!(
         a.admit_or_select(&caller(&a), &invocation(), selected(&parked.id))
             .await,
-        Err(Error::RunNotFound)
+        Err(Error::RunClosed)
     ));
-    assert_eq!(b.sweep().await.unwrap(), 3);
+    assert_eq!(b.sweep().await.unwrap(), 2);
     assert_eq!(a.sweep().await.unwrap(), 0);
     assert_eq!(row(&a, &parked.id).await.state, RunState::Expired);
     assert_eq!(row(&a, &lost.id).await.state, RunState::Unknown);
@@ -782,35 +804,36 @@ async fn erasure_stops_held_writers_and_removes_private_rows() {
     }
 }
 
+async fn pad_to(store: &Store<'_>, lease: &Lease, size: usize) {
+    let mut run = row(store, &lease.id).await;
+    let revision = run.checkpoint.as_ref().map_or(1, |p| p.revision + 1);
+    run.checkpoint = Some(
+        store
+            .seal(&run, "checkpoint", 0, revision, &"")
+            .await
+            .unwrap(),
+    );
+    let padding = size - bson::to_vec(&run).unwrap().len();
+    run.checkpoint = Some(
+        store
+            .seal(&run, "checkpoint", 0, revision, &"x".repeat(padding))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(bson::to_vec(&run).unwrap().len(), size);
+    store
+        .db
+        .collection::<McpCodeRun>(RUNS)
+        .replace_one(doc! {"_id":&lease.id}, run)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn bounded_marker_reserves_disposition_and_can_close_a_full_document() {
     let (one, _) = servers().await;
     let a = Store::new(&one);
     let lease = prepare_change(&a).await;
-    async fn pad_to(store: &Store<'_>, lease: &Lease, size: usize) {
-        let mut run = row(store, &lease.id).await;
-        let revision = run.checkpoint.as_ref().map_or(1, |p| p.revision + 1);
-        run.checkpoint = Some(
-            store
-                .seal(&run, "checkpoint", 0, revision, &"")
-                .await
-                .unwrap(),
-        );
-        let padding = size - bson::to_vec(&run).unwrap().len();
-        run.checkpoint = Some(
-            store
-                .seal(&run, "checkpoint", 0, revision, &"x".repeat(padding))
-                .await
-                .unwrap(),
-        );
-        assert_eq!(bson::to_vec(&run).unwrap().len(), size);
-        store
-            .db
-            .collection::<McpCodeRun>(RUNS)
-            .replace_one(doc! {"_id":&lease.id}, run)
-            .await
-            .unwrap();
-    }
     pad_to(&a, &lease, MAX_BSON).await;
     assert_eq!(
         a.mark_dispatching(&lease, 1, 1).await,
@@ -848,7 +871,9 @@ async fn background_wait_retains_the_claim_until_receipt() {
     let (one, two) = servers().await;
     let (a, b) = (Store::new(&one), Store::new(&two));
     let c = caller(&a);
-    let lease = mark(&a).await;
+    let lease = prepare_change(&a).await;
+    pad_to(&a, &lease, MAX_BSON - journal::RESERVE - 100).await;
+    a.mark_dispatching(&lease, 1, 1).await.unwrap();
     let decision = Decision {
         background: true,
         ..decision()
@@ -1183,4 +1208,168 @@ async fn a_repeated_success_preserves_the_compact_value() {
     };
     assert_eq!(answer["value"].get(), value.as_str());
     assert_eq!(answer["repeated"].get(), "true");
+}
+
+#[tokio::test]
+async fn expired_wait_after_change_repeats_with_or_without_a_sweep() {
+    for sweep in [false, true] {
+        let (one, two) = servers().await;
+        let (a, b) = (Store::new(&one), Store::new(&two));
+        let lease = mark(&a).await;
+        a.settle_answered(&lease, 1, &Ok(data(Value::Null)))
+            .await
+            .unwrap();
+        a.record_prepared(&lease, 2, &request(Effect::Read))
+            .await
+            .unwrap();
+        a.record_waiting(&lease, 2, &decision(), deadline())
+            .await
+            .unwrap();
+        let end = row(&a, &lease.id).await.expires_at;
+        set(&a, &lease.id, doc! {"wait_expires_at":"$$NOW"}).await;
+        if sweep {
+            assert_eq!(b.sweep().await.unwrap(), 1);
+        }
+        for selector in [Selector::Latest, selected(&lease.id)] {
+            let Selection::Repeated(value) = b
+                .admit_or_select(&caller(&a), &invocation(), selector)
+                .await
+                .unwrap()
+            else {
+                panic!("expected cached expiry")
+            };
+            assert_eq!(value["error"].get(), r#""expired""#);
+            assert_eq!(value["changes"].get(), "1");
+        }
+        assert_eq!(row(&a, &lease.id).await.expires_at, end);
+        assert_eq!(a.sweep().await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn run_deadline_preserves_the_entire_change_repeat_window() {
+    let (one, _) = servers().await;
+    let a = Store::new(&one);
+    for completed in [true, false] {
+        let lease = mark(&a).await;
+        a.settle_answered(&lease, 1, &Ok(data(Value::Null)))
+            .await
+            .unwrap();
+        if completed {
+            a.finish(&lease, RunState::Done, &json!({"run":lease.id}))
+                .await
+                .unwrap();
+        }
+        set(&a, &lease.id, doc! {"expires_at":"$$NOW"}).await;
+        for selector in [selected(&lease.id), Selector::Latest] {
+            let Selection::Repeated(value) = a
+                .admit_or_select(&caller(&a), &invocation(), selector)
+                .await
+                .unwrap()
+            else {
+                panic!("expected cached result")
+            };
+            assert_eq!(value["run"].get(), json!(lease.id).to_string());
+        }
+    }
+}
+
+#[tokio::test]
+async fn expired_background_wait_is_unknown_before_the_sweep() {
+    let (one, _) = servers().await;
+    let a = Store::new(&one);
+    let lease = mark(&a).await;
+    a.record_waiting(
+        &lease,
+        1,
+        &Decision {
+            background: true,
+            ..decision()
+        },
+        deadline(),
+    )
+    .await
+    .unwrap();
+    set(&a, &lease.id, doc! {"wait_expires_at":"$$NOW"}).await;
+    let Selection::Repeated(answer) = a
+        .admit_or_select(&caller(&a), &invocation(), selected(&lease.id))
+        .await
+        .unwrap()
+    else {
+        panic!("missing disposition")
+    };
+    assert_eq!(answer["error"].get(), r#""outcome_unknown""#);
+    assert!(
+        a.unresolved_change(
+            &caller(&a),
+            &a.change_digest(&caller(&a), &request(Effect::Change))
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(a.sweep().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn expired_pre_send_wait_releases_the_marker() {
+    let (one, _) = servers().await;
+    let a = Store::new(&one);
+    let lease = mark(&a).await;
+    let result = a
+        .record_waiting(&lease, 1, &decision(), DateTime::from_millis(0))
+        .await;
+    let run = row(&a, &lease.id).await;
+    assert_eq!(run.state, RunState::Expired);
+    assert_eq!(run.changes, 0);
+    assert!(run.operation_digest.is_none());
+    assert_eq!(result, Err(Error::RunClosed));
+    mark(&a).await;
+}
+
+#[tokio::test]
+async fn reverse_read_arrival_survives_an_approval_wait() {
+    let (one, two) = servers().await;
+    let (a, b) = (Store::new(&one), Store::new(&two));
+    let lease = new_run(&a).await;
+    for n in 1..=2 {
+        a.record_prepared(&lease, n, &request(Effect::Read))
+            .await
+            .unwrap();
+    }
+    a.settle_answered(&lease, 2, &Ok(data(json!(2))))
+        .await
+        .unwrap();
+    a.record_waiting(&lease, 1, &decision(), deadline())
+        .await
+        .unwrap();
+    let wait = poll(&b, Selector::Latest).await;
+    let lease = b.resume(&caller(&b), &invocation(), &wait).await.unwrap();
+    let h = b.history(&lease).await.unwrap();
+    assert_eq!(h.journal[1].state, PositionState::Answered);
+    assert_eq!(h.entries.len(), 2);
+    b.settle_answered(&lease, 1, &Ok(data(json!(1))))
+        .await
+        .unwrap();
+    let h = b.history(&lease).await.unwrap();
+    assert_eq!(&h.entries[2..], &[Entry::Answer(1, Ok(data(json!(1))))]);
+}
+
+#[tokio::test]
+async fn reverse_read_arrival_charges_the_cumulative_limit_in_request_order() {
+    let (one, _) = servers().await;
+    let a = Store::new(&one);
+    let lease = prepare_change(&a).await;
+    for n in 2..=5 {
+        a.record_prepared(&lease, n, &request(Effect::Read))
+            .await
+            .unwrap();
+    }
+    a.mark_dispatching(&lease, 1, 1).await.unwrap();
+    let full = Ok(data(json!("x".repeat(1_048_574))));
+    for n in [1, 2, 3, 5, 4] {
+        a.settle_answered(&lease, n, &full).await.unwrap();
+    }
+    let run = row(&a, &lease.id).await;
+    assert_eq!(run.state, RunState::Running);
+    assert_eq!(run.journal[4].bytes, 1_048_576);
 }
