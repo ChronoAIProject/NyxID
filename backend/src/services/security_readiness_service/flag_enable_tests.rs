@@ -51,6 +51,7 @@ async fn set(
 async fn recorded_flags_enable_globally_for_users_and_orgs_under_overlap_but_refuse_missing_support_or_evidence()
  {
     let families = [
+        (flags::MCP_CODE_MODE_FLAG_KEY, vec![MCP_CODE_MODE]),
         (
             flags::ASSISTANT_GUILD_FLAG_KEY,
             vec![crate::services::guild::READINESS],
@@ -164,6 +165,7 @@ async fn recorded_flags_enable_globally_for_users_and_orgs_under_overlap_but_ref
 async fn recorded_clear_that_enables_preserves_cohort_prerequisites_and_disable_under_overlap() {
     use crate::services::execution_permission_enrollment as enrollment;
     for (flag, capability) in [
+        (flags::MCP_CODE_MODE_FLAG_KEY, MCP_CODE_MODE),
         (
             flags::ASSISTANT_GUILD_FLAG_KEY,
             crate::services::guild::READINESS,

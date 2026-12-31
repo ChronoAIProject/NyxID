@@ -2652,7 +2652,7 @@ Contract guarantees for `contract_version: "1.0"`:
 - Only currently executable operations are in `services`. Credential-unavailable services are counted in diagnostics but omitted. Service and node scope restrictions are applied before publication.
 - `service_scope_restricted` and `node_scope_restricted` report that caller scope is active. `node_scope_exclusions_present` may explain an omission only after service authorization has established that the service is caller-visible; it is a boolean and never enumerates excluded nodes or services. Diagnostics never include excluded-resource counts, IDs, node topology, credential material, tokens, or internal routing details.
 - REST `/mcp/config` and stateless MCP `tools/list` use the same scoped catalog loader, including auto-connected service expansion. Assistant chat keys discover services before acknowledgement on both surfaces; platform grants and account acknowledgement gate execution, not discovery. MCP adds its protocol-specific account/meta-tools separately. Stateful MCP sessions may show only the subset activated for that session.
-- Service selection applies authority before same-slug collision resolution. Organization specialist catalogs contain only connections from the bound organization that the live member ACL permits; an ungranted row may be listed with `chat_access: acknowledgement_required` and is then handled by the existing service gate. `nyx__list_connected_services` rows for user services include `owner_kind` (`personal` or `organization`), and `nyx__search_tools` accepts an exact connection ID query and includes `service_id` in each service match.
+- Service selection applies authority before same-slug collision resolution. Organization specialist catalogs contain only connections from the bound organization that the live member ACL permits; an ungranted row may be listed with `chat_access: acknowledgement_required` and is then handled by the existing service gate. `nyx__list_connected_services` rows for user services include `owner_kind` (`personal` or `organization`), and `nyx__search_tools` accepts an exact connection ID query and includes `service_id` in each full service match.
 
 `catalog_digest` is the source revision for the normalized descriptor. It is `sha256:<lowercase-hex>` over compact UTF-8 JSON containing exactly `{"contract_version":"1.0","services":[...]}`. Services are sorted by `service_id`, endpoints by `endpoint_id`, and every JSON object key recursively in lexicographic order. `user_id`, `proxy_base_url`, diagnostics, counts, and observation time are excluded. Consumers must not substitute fetch time or a local counter for this digest.
 
@@ -2740,6 +2740,18 @@ If the caller has no visible connections, `services` is empty, counts are `0`, a
 curl http://localhost:3001/api/v1/mcp/config \
   -H "Authorization: Bearer <access_token>"
 ```
+
+#### Tool search detail
+
+`nyx__search_tools` takes a nonempty `query`. When `mcp:code-mode` is on for the caller, `tools/list` also offers an optional `detail` argument.
+
+- `names` lists the matching tool names as objects with a `name` field.
+- `signatures` adds a TypeScript type for the arguments in `signature` and the first sentence or line of `description` (up to 160 characters). Use it to prepare a call. A signature can shorten a long list of choices or fields. It uses `unknown` for types it cannot express.
+- `full` is the default. It includes the input schema and connection details. For a tool whose signature leaves a question open, search for its exact name with `detail: "full"`.
+
+Other values give an error that lists the three choices. The flag defaults off. With the flag off, `tools/list` omits `detail` and search ignores it. Older servers also ignore it and return full results. No migration is needed.
+
+All levels use the same [matches and order](API_DISCOVERY.md#tool-search-semantics). Compact results keep call instructions and access limits, including `executable: false` and `chat_access: acknowledgement_required`. Search returns at most 25 matches. Chat keeps the encoded tool result within 10,000 bytes, so shorter entries can fit more matches. When the result is cut short, `truncated` is true and `count` reports the number returned.
 
 ---
 

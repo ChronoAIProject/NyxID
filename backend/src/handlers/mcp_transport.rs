@@ -3023,6 +3023,18 @@ async fn handle_tools_list(
         }
         None => mcp_service::generate_tool_definitions(&services, None),
     };
+    if code_mode_enabled(state, auth).await
+        && let Some(search) = tool_defs
+            .iter_mut()
+            .find(|tool| tool.name == "nyx__search_tools")
+    {
+        search.input_schema["properties"]["detail"] = serde_json::json!({
+            "type": "string", "enum": ["names", "signatures", "full"], "default": "full"
+        });
+        search.description.push_str(
+            r#" Set detail to "names" to see what exists, "signatures" to call a tool, or "full" only when the signature is not enough."#,
+        );
+    }
     if add_on.is_some() {
         guest_tools::project_sheets_discovery(&services, &mut tool_defs);
     }
@@ -7775,10 +7787,92 @@ async fn machine_discovery_definitions(
     }
 }
 
+async fn code_mode_enabled(state: &AppState, auth: &McpAuthContext) -> bool {
+    use crate::services::feature_flag_service::{MCP_CODE_MODE_FLAG_KEY, personal_flag_enabled};
+    Box::pin(personal_flag_enabled(
+        &state.db,
+        &auth.user_id,
+        MCP_CODE_MODE_FLAG_KEY,
+    ))
+    .await
+    .unwrap_or(false)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchDetail {
+    Full,
+    Names,
+    Signatures,
+}
+
+impl SearchDetail {
+    fn project(self, tool: serde_json::Value) -> serde_json::Value {
+        use serde_json::json;
+        if self == Self::Full {
+            return tool;
+        }
+        let mut row = json!({"name": tool["name"]});
+        if self == Self::Signatures {
+            row["signature"] = json!(crate::services::mcp_signatures::signature(
+                &tool["inputSchema"]
+            ));
+            row["description"] = json!(search_description(
+                tool["description"].as_str().unwrap_or_default()
+            ));
+        }
+        if tool["executable"] == false {
+            row["executable"] = json!(false);
+        }
+        if let Some(access) = tool
+            .get("chat_access")
+            .filter(|access| *access != "granted")
+        {
+            row["chat_access"] = access.clone();
+        }
+        if let Some(hint) = tool.get("hint") {
+            row["hint"] = hint.clone();
+        }
+        if let Some(shared) = tool.get("shared_connection") {
+            row["shared_connection"] = json!({
+                "credential_source": shared["credential_source"],
+                "consent_required": shared["consent_required"]
+            });
+        }
+        if let Some(services) = tool["ssh_services"].as_array() {
+            row["ssh_services"] = services
+                .iter()
+                .map(|s| {
+                    json!({
+                        "slug": s["slug"], "allowed_principals": s["allowed_principals"]
+                    })
+                })
+                .collect();
+        }
+        row
+    }
+}
+
+fn search_description(description: &str) -> String {
+    let mut line = String::new();
+    let mut chars = description.trim_start().chars().take(160).peekable();
+    while let Some(c) = chars.next() {
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            break;
+        }
+        line.push(c);
+        if matches!(c, '。' | '！' | '？')
+            || (matches!(c, '.' | '?' | '!') && chars.peek().is_none_or(|c| c.is_whitespace()))
+        {
+            break;
+        }
+    }
+    line
+}
+
 /// NyxAgent serializes the whole MCP result and truncates it at 10,000 chars.
 /// Bound the escaped wire result in bytes (also safe for multi-byte text), keep
 /// complete schemas for the best matches, and explicitly report omitted rows.
-fn bounded_chat_search_result(mut result: serde_json::Value) -> String {
+fn bounded_chat_search_result(mut result: serde_json::Value, detail: SearchDetail) -> String {
     loop {
         let text = result.to_string();
         let wire =
@@ -7787,15 +7881,18 @@ fn bounded_chat_search_result(mut result: serde_json::Value) -> String {
             return text;
         }
         result["truncated"] = serde_json::json!(true);
-        result["hint"] = serde_json::json!(
-            "Call a matching tool with nyx__call_tool. For more matches, narrow the query; tools/list provides complete input schemas."
-        );
+        if detail == SearchDetail::Full {
+            result["hint"] = serde_json::json!(
+                "Call a matching tool with nyx__call_tool. For more matches, narrow the query; tools/list provides complete input schemas."
+            );
+        }
         let matches = result["matches"].as_array_mut().expect("search matches");
         if matches.len() > 1 {
             matches.pop();
-        } else if matches
-            .first()
-            .is_some_and(|tool| tool["input_schema_omitted"] == true)
+        } else if detail != SearchDetail::Full
+            || matches
+                .first()
+                .is_some_and(|tool| tool["input_schema_omitted"] == true)
         {
             // Even the compact metadata failed the escaped wire budget (for
             // example a corrupt legacy tool name). Always make progress.
@@ -7841,6 +7938,22 @@ async fn handle_meta_search(
     if query.len() > 200 {
         return tool_result(request_id, "Search query too long (max 200 chars)", true);
     }
+
+    let detail = match arguments.get("detail") {
+        Some(value) if code_mode_enabled(state, auth).await => match value.as_str() {
+            Some("names") => SearchDetail::Names,
+            Some("signatures") => SearchDetail::Signatures,
+            Some("full") => SearchDetail::Full,
+            _ => {
+                return tool_result(
+                    request_id,
+                    "Invalid detail. Use names, signatures or full.",
+                    true,
+                );
+            }
+        },
+        _ => SearchDetail::Full,
+    };
 
     let (services, ranks) = match load_preferred_services_for_meta_tools(state, auth).await {
         Ok(s) => s,
@@ -7927,9 +8040,11 @@ async fn handle_meta_search(
         );
     }
     // Facts only for the services this search returns.
+    let full = detail == SearchDetail::Full;
     let mut returned_ids = std::collections::HashSet::new();
     let returned: Vec<&mcp_service::McpToolService> = ranked_candidates
         .iter()
+        .filter(|_| full)
         .filter_map(|tool| mcp_service::resolve_tool_call(&tool.name, &services))
         .map(|(service, _)| service)
         .filter(|service| returned_ids.insert(service.service_id.clone()))
@@ -8001,7 +8116,7 @@ async fn handle_meta_search(
                 value["preference_rank"] = serde_json::Value::Null;
                 value["hint"] = serde_json::json!("Call this native tool directly by name.");
             }
-            value
+            detail.project(value)
         })
         .collect();
     let mut response_json = serde_json::json!({
@@ -8010,7 +8125,18 @@ async fn handle_meta_search(
         "hint": "Use nyx__call_tool to invoke any of these tools by name. \
             Pass the tool name and arguments as shown in the match results. At equal relevance, connections of the same service follow the owner's agent order in their original slots. preference_rank is relative to that service; executable reports current credential and routing availability.",
     });
-    if auth.chat.is_some() {
+    if !full {
+        response_json["hint"] = serde_json::json!(
+            r#"For one tool's full schema, search its exact name with detail: "full"."#
+        );
+    }
+    if auth.chat.is_some()
+        && (full
+            || guest_turn(auth)
+            || results.iter().any(|row| {
+                row.get("chat_access").is_some() || row.get("shared_connection").is_some()
+            }))
+    {
         response_json["chat_access_hint"] = serde_json::json!(chat_access_hint(auth));
     }
 
@@ -8030,7 +8156,7 @@ async fn handle_meta_search(
     }
 
     let text = if auth.chat.is_some() {
-        bounded_chat_search_result(response_json)
+        bounded_chat_search_result(response_json, detail)
     } else {
         serde_json::to_string_pretty(&response_json).unwrap_or_default()
     };

@@ -22,6 +22,8 @@ mod everyday_tools;
 mod github;
 #[path = "mcp_retry_defensive_tests.rs"]
 mod retry_defensive;
+#[path = "mcp_search_detail_tests.rs"]
+mod search_detail;
 #[path = "mcp_skill_runtime_chain_tests.rs"]
 mod skill_runtime_chain;
 #[path = "mcp_skill_source_tests.rs"]

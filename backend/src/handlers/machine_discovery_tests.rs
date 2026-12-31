@@ -348,7 +348,7 @@ fn machine_discovery_search_budget_handles_escaped_text_and_one_oversized_schema
         {"name":name, "description":"Run code", "inputSchema":{"description":"\\\"雪".repeat(10000)}},
         {"name":"lower_rank", "description":"Other tool", "inputSchema":{}}
     ], "count":2});
-    let text = bounded_chat_search_result(response);
+    let text = bounded_chat_search_result(response, SearchDetail::Full);
     let wire = json!({"content":[{"type":"text","text":&text}], "isError":false});
     assert!(wire.to_string().len() <= 10_000);
     let result: Value = serde_json::from_str(&text).unwrap();
@@ -358,9 +358,12 @@ fn machine_discovery_search_budget_handles_escaped_text_and_one_oversized_schema
     assert_eq!(result["truncated"], true);
     assert_eq!(result["count"], 1);
     // Bounds include JSON escaping, even for malformed legacy metadata.
-    let text = bounded_chat_search_result(json!({"matches": [{
-        "name": "\0".repeat(1024), "description": "\0".repeat(512), "inputSchema": {}
-    }], "count": 1}));
+    let text = bounded_chat_search_result(
+        json!({"matches": [{
+            "name": "\0".repeat(1024), "description": "\0".repeat(512), "inputSchema": {}
+        }], "count": 1}),
+        SearchDetail::Full,
+    );
     let wire = json!({"content":[{"type":"text","text":text}], "isError":false});
     assert!(wire.to_string().len() <= 10_000);
 }

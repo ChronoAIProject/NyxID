@@ -157,6 +157,7 @@ use crate::{
 };
 
 pub const PLATFORM_POLICY: &str = "platform:operation-policy";
+const MCP_CODE_MODE: &str = "mcp:code-mode-v1";
 pub const CAPABILITIES: &[&str] = &[
     super::catalog_spec_sync::GITHUB_FILE_WRITE,
     super::catalog_spec_sync::GITHUB_PR_WRITE,
@@ -167,6 +168,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::saved_login_service::receipt_create::READINESS,
     super::agent_skillset_service::READINESS,
     super::skill_template_catalog_service::READINESS,
+    MCP_CODE_MODE,
     super::execution_permission_dispatch::proposals::continuation::READINESS,
     super::approval_service::RULES_READINESS,
     super::device_code_service::USER_CODE_READINESS,
@@ -1110,6 +1112,8 @@ pub async fn require_flag_enable(db: &Database, key: &str) -> AppResult<()> {
             return Err(AppError::SecurityReadinessUnavailable);
         }
         &model_capabilities[..]
+    } else if key == super::feature_flag_service::MCP_CODE_MODE_FLAG_KEY {
+        &[MCP_CODE_MODE][..]
     } else if key == super::feature_flag_service::TURN_HANDOFF_FLAG_KEY {
         &[TURN_HANDOFF][..]
     } else if key == super::feature_flag_service::WORKSPACE_ORG_AGENTS_FLAG_KEY {

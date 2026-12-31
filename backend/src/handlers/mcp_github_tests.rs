@@ -11,7 +11,7 @@ const COMMIT: &str = "personal__create_or_update_file";
 const PR: &str = "personal__create_pull_request";
 const MERGE: &str = "personal__merge_pull_request";
 
-async fn connection(f: &Fixture, slug: &str, server: &MockServer) -> (String, String) {
+pub(super) async fn connection(f: &Fixture, slug: &str, server: &MockServer) -> (String, String) {
     let db = &f.state.db;
     let mut catalog = crate::models::downstream_service::test_helpers::dummy_service();
     catalog.id = uuid::Uuid::new_v4().to_string();
@@ -415,7 +415,10 @@ async fn github_chat_explains_possible_permission_errors_without_losing_provider
     }
 }
 
-async fn github_key(f: &Fixture, service: &str) -> crate::services::key_service::CreatedApiKey {
+pub(super) async fn github_key(
+    f: &Fixture,
+    service: &str,
+) -> crate::services::key_service::CreatedApiKey {
     test_utils::set_agent_operation_scopes_enabled(&f.state.db, &f.owner, true).await;
     crate::services::key_service::create_api_key(
         &f.state.db,

@@ -1515,10 +1515,15 @@ With no ranks, existing search and listing order is preserved. Word order is irr
 such as `getentitystate` match "entity state". The pure helper also accepts an
 empty query using the same slot rule; the transport requires a nonempty query.
 
-Every search match and listing row carries `preference_rank` (dense within the
+Search applies the [requested level of detail](API.md#tool-search-detail) after it
+selects and ranks the tools. Both compact levels omit connection details, ranks
+and input schemas. They keep `executable` only when false and `chat_access`
+only when access still needs approval.
+
+Every full service match and listing row carries `preference_rank` (dense within the
 caller's discovered catalog group, or null) and `executable`. Enabled rows with
 revoked, expired or missing credentials may appear with `executable: false`;
-disabled rows are not loaded. Native machine/upload search matches carry
+disabled rows are not loaded. Full native machine/upload search matches carry
 `preference_rank: null` and `executable: true` while competing with service
 matches by relevance. Ranks do not verify downstream providers or grant execution.
 

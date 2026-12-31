@@ -125,6 +125,13 @@ const DIRECT_CHAT_ENGINE_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
+pub const MCP_CODE_MODE_FLAG_KEY: &str = "mcp:code-mode";
+const MCP_CODE_MODE_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: MCP_CODE_MODE_FLAG_KEY,
+    description: "Let callers request names or argument signatures when searching for tools.",
+    default_enabled: false,
+};
+
 pub const VOICE_GROK_FLAG_KEY: &str = "assistant:voice-grok";
 const VOICE_GROK_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: VOICE_GROK_FLAG_KEY,
@@ -737,6 +744,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
         default_enabled: false,
     },
     DIRECT_CHAT_ENGINE_FLAG,
+    MCP_CODE_MODE_FLAG,
     NYXBOT_GATEWAY_FLAG_DEFS[0],
     NYXBOT_GATEWAY_FLAG_DEFS[1],
     NYXBOT_GATEWAY_FLAG_DEFS[2],
@@ -837,6 +845,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
         default_enabled: false,
     },
     DIRECT_CHAT_ENGINE_FLAG,
+    MCP_CODE_MODE_FLAG,
     NYXBOT_GATEWAY_FLAG_DEFS[0],
     NYXBOT_GATEWAY_FLAG_DEFS[1],
     NYXBOT_GATEWAY_FLAG_DEFS[2],
@@ -3147,6 +3156,20 @@ mod tests {
     }
 
     #[test]
+    fn mcp_code_mode_is_default_off_and_supports_scoped_overrides() {
+        let key = "mcp:code-mode";
+        assert!(!find_flag(key).unwrap().default_enabled);
+        assert!(!is_global_only(key));
+        assert!(
+            super::super::security_readiness_service::CAPABILITIES.contains(&"mcp:code-mode-v1")
+        );
+        let memberships = [member("org", OrgRole::Member)];
+        let allow = override_row(Some("org"), key, FlagTargetKind::Org, None, true);
+        let enabled = resolve_personal_from_overrides(&[], &[allow], &memberships, "member");
+        assert!(enabled.iter().any(|k| k == key));
+    }
+
+    #[test]
     fn registry_keys_are_unique() {
         let mut seen = std::collections::HashSet::new();
         for def in FEATURE_FLAGS {
@@ -4470,6 +4493,7 @@ mod tests {
                 "diagnostics:crash-reports",
                 "inference:platform-models",
                 "experimental:direct-chat-engine",
+                "mcp:code-mode",
                 "nyxbot:gateway-lark",
                 "nyxbot:gateway-feishu",
                 "nyxbot:gateway-discord",

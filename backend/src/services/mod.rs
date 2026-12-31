@@ -203,6 +203,7 @@ pub mod mcp_service;
 mod mcp_session_admission;
 pub(crate) mod mcp_session_storage;
 pub(crate) mod mcp_session_store;
+pub(crate) mod mcp_signatures;
 pub mod mfa_service;
 pub mod mobile_social_service;
 pub mod model_credit_eligibility;
