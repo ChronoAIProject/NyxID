@@ -137,17 +137,27 @@ impl Plan<'_> {
         entry: Option<Credits>,
     ) -> AppResult<Answer> {
         let credit = self.total()?;
-        // The last eligible grant carries the yes only if the wallet cannot.
-        let end = self
-            .grants
-            .last()
-            .filter(|_| self.wallet == Credits::ZERO)
-            .and_then(|(g, _)| g.expires_at);
-        let risk = end.is_some_and(|t| t <= now + Duration::minutes(10));
         let threshold = spent.max(limit);
+        // Ordered expiries can cross the low threshold before removing the
+        // last support. Ignore expiries that leave both decisions unchanged.
+        let horizon = now + Duration::minutes(10);
+        let mut remaining = credit;
+        let mut until = self.fresh_until;
+        for (grant, amount) in &self.grants {
+            let Some(end) = grant.expires_at.filter(|t| *t <= horizon) else {
+                break;
+            };
+            let after = remaining.checked_sub(*amount)?;
+            if (remaining > threshold && after <= threshold)
+                || (!self.on_hold && remaining > Credits::ZERO && after <= Credits::ZERO)
+            {
+                until = until.min(end);
+            }
+            remaining = after;
+        }
         // A rising hour of spend can still require low at twice the old limit.
         // Clearing then re-entering on the next read would publish two hints.
-        let low = risk || credit <= threshold;
+        let low = remaining <= threshold;
         let threshold = match entry {
             Some(frozen) if low || credit.pico() < 2 * frozen.pico() => Some(frozen),
             Some(_) => None,
@@ -162,7 +172,7 @@ impl Plan<'_> {
                 Reason::CreditsExhausted
             },
             threshold,
-            until: end.map_or(self.fresh_until, |t| t.min(self.fresh_until)),
+            until,
         })
     }
 }

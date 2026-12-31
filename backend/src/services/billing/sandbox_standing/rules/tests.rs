@@ -102,6 +102,63 @@ fn lease_ends_at_last_support_or_freshness_to_the_millisecond() {
 }
 
 #[test]
+fn a_small_permanent_balance_does_not_hide_a_near_expiry() {
+    let mut w = wallet();
+    let now = w.balance_synced_at;
+    let mut large = grant(&w, 180);
+    large.service_limits.clear();
+    large.remaining = Credits::from_whole(100);
+    large.amount = large.remaining;
+    let mut small = grant(&w, 3600);
+    small.expires_at = None;
+    small.remaining = Credits::from_micros(10_000);
+    let expiry = large.expires_at.unwrap();
+    let limit = Credits::from_whole(1);
+    for (balance, grants) in [
+        (Credits::ZERO, vec![small, large.clone()]),
+        (Credits::from_micros(10_000), vec![large]),
+    ] {
+        w.balance_credits = balance;
+        let a = plan_cma(now, "service", &w, &grants)
+            .unwrap()
+            .answer(now, Credits::ZERO, limit, None)
+            .unwrap();
+        assert_eq!(a.reason, Reason::Ok);
+        assert_eq!(a.threshold, Some(limit));
+        assert_eq!(a.until, expiry);
+        let next = plan_cma(expiry, "service", &w, &grants)
+            .unwrap()
+            .answer(expiry, Credits::ZERO, limit, a.threshold)
+            .unwrap();
+        assert_eq!(next.reason, Reason::Ok);
+        assert_eq!(next.threshold, Some(limit));
+        assert_eq!(next.until, now + Duration::minutes(5));
+    }
+}
+
+#[test]
+fn successive_expiries_bound_low_then_exhaustion() {
+    let mut w = wallet();
+    w.balance_credits = Credits::ZERO;
+    let now = w.balance_synced_at;
+    let grants = [grant(&w, 240), grant(&w, 60), grant(&w, 180)];
+    // Each contributes four. Losing the first still leaves eight.
+    let spent = Credits::from_whole(4);
+    let at = |seconds| now + Duration::seconds(seconds);
+    let read = |t| {
+        plan_cma(t, "service", &w, &grants)
+            .unwrap()
+            .answer(t, spent, Credits::from_whole(1), None)
+            .unwrap()
+    };
+    assert_eq!(read(now).threshold, Some(spent));
+    assert_eq!(read(now).until, at(180));
+    assert_eq!(read(at(60)).until, at(180));
+    assert_eq!(read(at(180)).until, at(240));
+    assert_eq!(read(at(240)).reason, Reason::CreditsExhausted);
+}
+
+#[test]
 fn low_freezes_entry_threshold_until_double_even_after_spend_ages_out() {
     let mut w = wallet();
     let now = w.balance_synced_at;

@@ -129,14 +129,16 @@ no bearing on eligibility. A suspended wallet or a collection state other
 than good, including past due, gives `restricted/wallet_on_hold`. Otherwise
 positive credit gives `normal/ok` and exhausted credit gives
 `restricted/credits_exhausted`. The answer expires in at most five minutes,
-by wallet sync plus five minutes and by loss of the last supporting grant.
-A positive wallet alone survives all grant expiries.
+by wallet sync plus five minutes and at the first grant expiry that takes
+credit down to the low threshold or changes the reason.
 
-Enter low at or below the larger of the configured limit and the last hour
-of settled spend across services (including signed corrections and wallet
-tax), or when the last supporting grant expires within ten minutes. Store the
-entry threshold. Clear only when credit reaches at least twice that value
-and neither entry condition still applies. Size the limit for peak allowed
+Count the wallet and grants still valid ten minutes from now. Enter low
+when that sum is at or below the larger of the configured limit and the last
+hour of settled spend across services (including signed corrections and
+wallet tax). Store the entry threshold. Clear only when current credit
+reaches twice that value and the forecast exceeds the current threshold.
+If an admin sets the limit too high, lowering it still leaves the person
+low until their credit reaches twice the old limit. Size the limit for peak allowed
 Sandbox and Agent usage over 300 seconds plus notification and read latency.
 Recheck after price or quota changes.
 
@@ -148,8 +150,8 @@ increments the retained wallet revision and enqueues one
 [identity event](SECURITY.md#identity-events) in the same transaction.
 The wallet, read and hint share `restricted_since_revision` for one notice
 and pause per restriction. It stays at the first restricted revision across
-reason changes, low changes and outages. A normal answer, including rollout exit, clears it
-from the wallet and returns `null`. A later restriction uses its new revision.
+reason changes, low changes and outages. A normal answer, including rollout
+exit, clears it from the wallet and returns `null`. A later restriction uses its new revision.
 A restricted record missing its start gives unknown until credit is back.
 Time renewal alone leaves the revision unchanged. Revisions survive rollout
 exit and re-entry. Record the highest revision before acknowledging delivery.
