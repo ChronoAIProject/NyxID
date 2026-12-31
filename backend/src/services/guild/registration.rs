@@ -573,10 +573,15 @@ pub(crate) async fn request_target(
         let Some(binding) = directory
             .binding(workspace.clone(), owner, OwnerKind::Person)
             .await?
-            .filter(|b| b.publish && !b.stopped)
         else {
             return Ok(None);
         };
+        if binding.stopped {
+            return Err(DirectoryError::Unavailable);
+        }
+        if !binding.publish {
+            return Ok(None);
+        }
         let AgentOwner::Member(member) = &binding.owner else {
             return Ok(None);
         };
@@ -622,6 +627,17 @@ pub(crate) async fn request_target(
         Err(DirectoryError::Unavailable)
     })
     .await
+}
+
+pub(crate) async fn resume_request(
+    db: &Database,
+    tx: &mut ClientSession,
+    share: &Share,
+    tools: Tools,
+) -> AppResult<()> {
+    // Only work admitted before the edit survived its restrictions.
+    // The unconfirmed generation could not admit a wider audience.
+    personal::transfer(db, tx, share, tools, None).await
 }
 
 pub(crate) async fn save_request(
@@ -906,10 +922,14 @@ async fn update_as(
             governance::verify(state, &actor.user_id, owner, &workspace).await?;
         }
     }
+    let unavailable = |error| match &review {
+        Some(Review::Request(_)) => AppError::SecurityReadinessUnavailable,
+        _ => error,
+    };
     let target = if let Some(choice) = choice {
         let config = state.guild.as_ref().ok_or_else(absent)?;
         if kind.is_person() && !enabled(db, owner).await? {
-            return Err(absent());
+            return Err(unavailable(absent()));
         }
         if previous.as_ref().is_some_and(|row| {
             (row.desired || row.may_be_live || row.lease_id.is_some())
@@ -948,17 +968,22 @@ async fn update_as(
             }
         };
         if additional && !multiple(db).await? {
-            return Err(single_only());
+            return Err(unavailable(single_only()));
         }
         let workspace = &choice.workspace_id;
         let binding = verify_read(state, |directory| async move {
             directory.binding(workspace.clone(), owner, kind).await
         })
-        .await?
+        .await
+        .map_err(unavailable)?
         .filter(|b| b.publish && !b.stopped)
-        .ok_or_else(|| AppError::BadRequest("Sharing is unavailable in this workspace.".into()))?;
+        .ok_or_else(|| {
+            unavailable(AppError::BadRequest(
+                "Sharing is unavailable in this workspace.".into(),
+            ))
+        })?;
         if kind.is_person() && !enabled(db, owner).await? {
-            return Err(absent());
+            return Err(unavailable(absent()));
         }
         if let Some(Review::Request(review)) = &review
             && review.binding != binding_revision(&binding)
@@ -998,7 +1023,7 @@ async fn update_as(
         if access == Assignment::Department && !super::requester::live(db).await?
             || access != Assignment::Owner && !assignment_ready(db).await?
         {
-            return Err(updating());
+            return Err(unavailable(updating()));
         }
         if access != Assignment::Owner && choice.generation.is_none() && setup.is_none() {
             return Err(permissions_changed());
@@ -1009,7 +1034,8 @@ async fn update_as(
                 Box::pin(personal::narrower(state, old, access)),
             )
             .await
-            .map_err(|_| access_unverified())??
+            .unwrap_or_else(|_| Err(access_unverified()))
+            .map_err(unavailable)?
         } else {
             None
         };
@@ -1041,7 +1067,7 @@ async fn update_as(
         None
     };
     if additional {
-        allow_additional(db).await?;
+        allow_additional(db).await.map_err(unavailable)?;
     }
     let change = Change {
         keys: &state.encryption_keys,
@@ -1113,7 +1139,11 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             return Err(choose_workspace());
         }
         if !change.additional || !multiple(db).await? {
-            return Err(single_only());
+            return Err(if matches!(change.review, Some(Review::Request(_))) {
+                AppError::SecurityReadinessUnavailable
+            } else {
+                single_only()
+            });
         }
     }
     let old = shares
@@ -1227,13 +1257,20 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             && same_identity
             && row.organization.is_none()
             && row.ended_generation != Some(row.generation)
-            && row.observed_generation == Some(row.generation)
+            && row.continues_registration()
             && matches!(
                 row.status,
                 Status::Active | Status::Pending | Status::Retrying | Status::Disabled
             )
         {
-            Box::pin(personal::transfer(db, tx, &row, target)).await?;
+            Box::pin(personal::transfer(
+                db,
+                tx,
+                &row,
+                target.tools,
+                target.narrower.as_ref(),
+            ))
+            .await?;
             if !matches!(change.review, Some(Review::Request(_))) {
                 row.observed_generation = Some(row.generation + 1);
             }

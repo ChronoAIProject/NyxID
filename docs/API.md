@@ -10879,7 +10879,9 @@ Use the specialist’s NyxID ID, the workspace agent’s `external_id`.
 It must appear in that workspace and belong to the person. Unknown,
 foreign and unlisted IDs return the same 404. Only `shareSpecialist`
 allows omission of `agent_id`. The owner then chooses privately in the
-[review window](#connected-app-review-window).
+[review window](#connected-app-review-window). The owner can preview a
+different specialist until approval. Each selection requires a fresh
+review and press. A temporary workspace stop leaves the review open.
 Supply `tools` as `off` (receive work only), `read` or `read_and_create`.
 Sharing requires `access` of `owner` (Only me), `department` or `workspace`.
 A tools change requires a live share, rejects `access` and preserves the
@@ -10899,6 +10901,16 @@ seven days.
 | `saved` | NyxID saved the choice. Registration can still fail. |
 | `active` | The workspace confirmed this registration and NyxID enabled these tools. |
 | `failed` | The selection became unavailable (`selection_unavailable`), another save replaced it (`superseded`), registration was refused (`registration_refused`) or confirmation was still missing after seven days (`outcome_unknown`). |
+
+For an existing share, NyxID keeps the narrower tool and assignment
+choices independently if registration is refused or times out. If either
+choice had widened, NyxID withdraws that increase, reports
+`registration_refused` and retries the remaining choice as an ordinary
+save. A change that only restricts access stays `saved` through refusals.
+After seven days without confirmation its result is `outcome_unknown`.
+The restrictions remain in place and registration continues without
+changing that result. A new share without confirmation is withdrawn.
+Compatible work and questions wait for registration before resuming.
 
 The following delivery rules apply to the five setup operations in the
 table above. A list can update a department only once, even with different revisions.

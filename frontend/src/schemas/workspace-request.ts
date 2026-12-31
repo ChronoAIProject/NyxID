@@ -75,9 +75,12 @@ export const workspaceRequest = z.strictObject({
   if (review.requests.length !== 1 || review.requester.kind !== "app"
     || review.status === "sending" || review.status === "sent") return false;
   if (review.digest && review.status !== "waiting") return false;
+  if (item.operation === "shareSpecialist" && item.choices) {
+    if (review.status !== "waiting") return false;
+    if (review.digest && !item.choices.some(choice => choice.id === item.agent_id && choice.name === item.agent_name)) return false;
+  }
   if (!review.digest && review.status !== "saved" && review.status !== "active") return true;
-  return !!item.agent_id && !!item.agent_name && !!item.model && !!item.mode &&
-    item.current !== undefined && !("choices" in item);
+  return !!item.agent_id && !!item.agent_name && !!item.model && !!item.mode && item.current !== undefined;
 });
 
 export type WorkspaceRequest = z.infer<typeof workspaceRequest>;

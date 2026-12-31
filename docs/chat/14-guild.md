@@ -1084,7 +1084,12 @@ A [specialist request](../API.md#workspace-setup-requests) carries one
 sharing decision instead of a delivery list. Keep the original proposal,
 caller, return address, initial facts and any owner selection sealed.
 An app can name only a live personal specialist on that workspace’s
-roster. Only a first-party owner can pick an unlisted specialist.
+roster. If the app omits the specialist, only the owner sees the eligible
+choices, including unlisted specialists, and can switch between previews
+until approval. Check an existing share against the live roster even
+when the owner picked it. Each preview
+replaces the previous selection and digest. Keep a temporarily stopped
+workspace waiting without an approval digest.
 Resolve the workspace, membership, connection, local share, model,
 permission mode, payer and service bindings again for approval. Bind
 the displayed names, IDs, revisions, compiled operations and exact
@@ -2134,9 +2139,20 @@ under the live lease, generation and sync revision. A lost reply leaves
 the request saved for retry after restart. A newer choice supersedes
 it. An expired or refused attempt cannot enable the proposed grant.
 A roster read or a save from the ordinary page never confirms a request.
-On refusal, restore the previous choice or retire a new share. If the
-workspace archived the registration during the attempt, the restored
-choice stays blocked until the owner makes a fresh decision.
+While registration is pending, keep compatible turns, finished results,
+parents waiting for parts and open questions on the same binding. Resume
+them under the permissions confirmed for the surviving choice, including
+after a manual replacement.
+
+On refusal or timeout, withdraw a new share. For an existing share, keep
+the narrower of the old and proposed tools and the narrower assignment.
+If either choice widened, withdraw that increase, report
+`registration_refused` and retry the remaining choice as an ordinary save.
+For restrictions alone, keep retrying with the receipt `saved` until
+confirmation or the seven-day deadline. At the deadline report
+`outcome_unknown` and continue retrying the restricted choice without
+reopening the receipt. An archived registration stays blocked until the
+owner makes a fresh decision.
 
 Each edit advances the consent generation. On the same active binding,
 omitted disclosure fields preserve the current choices. Revocation clears

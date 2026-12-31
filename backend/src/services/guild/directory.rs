@@ -545,11 +545,7 @@ impl Directory {
                         consent.publication_id.is_some()
                             && row.observed_publication == consent.publication_id
                     }
-                    None => {
-                        row.observed_generation == Some(row.generation)
-                            || (row.pending_request.is_some()
-                                && row.observed_generation == Some(row.generation - 1))
-                    }
+                    None => row.continues_registration(),
                 }
         }) else {
             return Ok(RegistrationState::Other);

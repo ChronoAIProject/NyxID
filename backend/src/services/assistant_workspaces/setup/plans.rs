@@ -89,6 +89,14 @@ pub(super) async fn active(state: &AppState, owner: &str, extra: Option<&str>) -
     Ok(())
 }
 
+pub(super) fn display_name(client: &Document) -> &str {
+    client
+        .get_str("client_name")
+        .ok()
+        .filter(|s| !s.is_empty() && schema::visible_name(s, 100))
+        .unwrap_or("A connected app")
+}
+
 pub(super) async fn app_name(db: &Database, client: Option<&str>) -> Result<String> {
     Ok(if let Some(id) = client {
         let client = db
@@ -97,12 +105,7 @@ pub(super) async fn app_name(db: &Database, client: Option<&str>) -> Result<Stri
             .projection(doc! {"client_name":1})
             .await?
             .ok_or(Error::Refused)?;
-        client
-            .get_str("client_name")
-            .ok()
-            .filter(|s| !s.is_empty() && schema::visible_name(s, 100))
-            .unwrap_or("A connected app")
-            .to_owned()
+        display_name(&client).to_owned()
     } else {
         "NyxID".to_owned()
     })

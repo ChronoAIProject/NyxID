@@ -87,12 +87,16 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
   }
 
   const { requester, digest, return_to, requests } = data;
-  if (popup && decision.isSuccess && data.status === "saved") {
-    return <PopupDone message={t("Saved. Waiting for the workspace to confirm the change.")} />;
-  }
-  if (popup && decision.isSuccess && (decision.variables.decision === "decline"
-    ? decision.data.status === "declined" : ["sending", "sent", "active"].includes(decision.data.status))) {
-    return <PopupDone />;
+  if (popup && decision.isSuccess) {
+    const action = decision.variables.decision;
+    const result = decision.data.status;
+    if (action === "approve" && result === "saved") {
+      return <PopupDone message={t("Saved. Waiting for the workspace to confirm the change.")} />;
+    }
+    if ((action === "decline" && result === "declined")
+      || (action === "approve" && ["sending", "sent", "active"].includes(result))) {
+      return <PopupDone />;
+    }
   }
   const status = expired && data.status === "waiting" ? "expired" : data.status;
   const waiting = status === "waiting";
@@ -101,7 +105,7 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
   const blocked = warnings.some(Boolean);
   const changed = sharing?.changed || (decision.data?.status === "waiting" && decision.variables?.decision !== "preview")
     || (decision.error && decision.variables?.decision === "approve"
-    && decision.variables.digest !== digest);
+    && decision.variables.digest !== digest && (!sharing || !!digest));
   const labels = {
     saved: t("Saved. Waiting for the workspace to confirm the change."), active: t("Active"),
     waiting: t("Waiting for your decision"), sending: t("Sending"), sent: t("Sent"),

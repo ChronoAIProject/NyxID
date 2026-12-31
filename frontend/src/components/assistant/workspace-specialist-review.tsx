@@ -28,7 +28,7 @@ export function SpecialistReview({ entry, waiting, pending, pick }: {
     </div>
     {waiting && choices && (choices.length ? <Label className="block space-y-1 text-foreground">
       <span>{t("Choose a specialist")}</span>
-      <NativeSelect value="" disabled={pending} onChange={event => pick(event.target.value)}>
+      <NativeSelect value={entry.agent_id ?? ""} disabled={pending} onChange={event => pick(event.target.value)}>
         <option value="" disabled>{t("Choose a specialist")}</option>
         {choices.map(choice => <option key={choice.id} value={choice.id}>{choice.name}</option>)}
       </NativeSelect>

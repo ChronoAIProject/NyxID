@@ -62,6 +62,12 @@ it("requires exactly one complete sharing decision before showing approval", () 
     body: { tools: "read", access: "owner" }, choices: [{ id: "a", name: "editor" }] };
   expect(workspaceRequest.safeParse({ ...appReview, requests: [pick] }).success).toBe(true);
   expect(workspaceRequest.safeParse({ ...ready, requests: [pick] }).success).toBe(false);
+  const preview = { ...specialist, ...pick };
+  expect(workspaceRequest.safeParse({ ...ready, requests: [preview] }).success).toBe(true);
+  for (const change of [{ agent_id: "other" }, { agent_name: "writer" }, { choices: [] }]) {
+    expect(workspaceRequest.safeParse({ ...ready, requests: [{ ...preview, ...change }] }).success).toBe(false);
+  }
+  expect(workspaceRequest.safeParse({ ...appReview, status: "saved", requests: [preview] }).success).toBe(false);
 });
 
 it.each(["saved", "active"])("keeps the %s sharing status distinct from delivery", status => {

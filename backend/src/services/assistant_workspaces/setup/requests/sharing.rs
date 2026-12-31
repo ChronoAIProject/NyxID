@@ -143,6 +143,16 @@ fn specialist(agent: &AssistantAgent) -> bool {
         && schema::visible_name(&agent.name, 100)
 }
 
+fn live_share(share: &Share, workspace: &Workspace) -> bool {
+    share.organization.is_none()
+        && share.member_id == workspace.member
+        && share.runtime_id == workspace.runtime
+        && share.remote_id.is_some()
+        && share.status == Status::Active
+        && share.observed_generation == Some(share.generation)
+        && share.ended_generation != Some(share.generation)
+}
+
 async fn resolve(
     state: &AppState,
     owner: &str,
@@ -150,18 +160,22 @@ async fn resolve(
     picked: Option<&str>,
 ) -> Result<Facts> {
     let db = &state.db;
-    let workspace = registration::request_target(
-        state,
-        owner,
-        &proposal.workspace_id,
-        proposal.agent_id.as_deref(),
-    )
-    .await?
-    .ok_or(Error::Missing)?;
+    let selected = proposal.agent_id.as_deref().or(picked);
+    let previous = match selected {
+        Some(id) => registration::current(db, owner, id, proposal.workspace_id.as_str()).await?,
+        None => None,
+    };
+    let listed = proposal
+        .agent_id
+        .as_deref()
+        .or_else(|| picked.filter(|_| previous.as_ref().is_some_and(|s| s.desired)));
+    let workspace = registration::request_target(state, owner, &proposal.workspace_id, listed)
+        .await?
+        .ok_or(Error::Missing)?;
     if !schema::visible_name(&workspace.name, 100) {
         return Err(Error::Unavailable);
     }
-    let Some(id) = proposal.agent_id.as_deref().or(picked) else {
+    let Some(id) = selected else {
         return Ok(Facts {
             workspace,
             selection: None,
@@ -173,29 +187,21 @@ async fn resolve(
         .await?
         .filter(specialist)
         .ok_or(Error::Missing)?;
-    let previous = registration::current(db, owner, id, proposal.workspace_id.as_str()).await?;
     let generation = previous.as_ref().map_or(0, |s| s.generation);
     let current = if let Some(s) = previous.filter(|s| s.desired) {
         if matches!(s.status, Status::Pending | Status::Retrying) {
             return Err(Error::Unavailable);
         }
-        let remote = s.remote_id.ok_or(Error::Missing)?;
-        if s.organization.is_some()
-            || s.member_id != workspace.member
-            || s.runtime_id != workspace.runtime
-            || s.status != Status::Active
-            || s.observed_generation != Some(s.generation)
-            || s.ended_generation == Some(s.generation)
-        {
+        if !live_share(&s, &workspace) {
             return Err(Error::Missing);
         }
-        if let Some(listing) = &workspace.listed {
-            if listing.id != remote || !listing.active {
-                return Err(Error::Missing);
-            }
-            if listing.access != crate::services::guild::assignment::remote(s.access) {
-                return Err(Error::Unavailable);
-            }
+        let remote = s.remote_id.ok_or(Error::Missing)?;
+        let listing = workspace.listed.as_ref().ok_or(Error::Missing)?;
+        if listing.id != remote || !listing.active {
+            return Err(Error::Missing);
+        }
+        if listing.access != crate::services::guild::assignment::remote(s.access) {
+            return Err(Error::Unavailable);
         }
         Some(Grant {
             tools: s.tools,
@@ -299,7 +305,20 @@ async fn view(
             .current
             .as_ref()
             .map_or(Value::Null, |g| json!({"tools":g.tools,"access":g.access}));
-    } else if row.state == State::Waiting && complete {
+    }
+    if row.state == State::Waiting && complete && sharing.proposal.agent_id.is_none() {
+        let workspace_id = sharing.proposal.workspace_id.as_str();
+        let mut shares = state
+            .db
+            .collection::<Share>(guild_share::COLLECTION_NAME)
+            .find(doc! {"user_id":&row.user_id,"workspace_id":workspace_id,"desired":true})
+            .await?;
+        let mut unavailable = std::collections::HashSet::new();
+        while let Some(share) = shares.try_next().await? {
+            if !live_share(&share, &facts.workspace) {
+                unavailable.insert(share.agent_id);
+            }
+        }
         let choices = state
             .db
             .collection::<AssistantAgent>(assistant_agent::COLLECTION_NAME)
@@ -311,7 +330,7 @@ async fn view(
         entry["choices"] = json!(
             choices
                 .iter()
-                .filter(|a| specialist(a))
+                .filter(|a| specialist(a) && !unavailable.contains(&a.id))
                 .map(|a| json!({"id":a.id,"name":a.name}))
                 .collect::<Vec<_>>()
         );
@@ -327,7 +346,17 @@ async fn view(
         }
         view["return_to"] = json!(uri);
     }
-    if row.state == State::Waiting && complete && facts.selection.is_some() {
+    if row.state == State::Waiting
+        && complete
+        && let Some(selected) = &facts.selection
+    {
+        if let Some(choices) = view["requests"][0]["choices"].as_array()
+            && !choices
+                .iter()
+                .any(|c| c["id"] == selected.id && c["name"] == selected.name)
+        {
+            return Ok(view);
+        }
         let consent = consent_service::check_consent(
             &state.db,
             &row.user_id,
@@ -545,15 +574,16 @@ impl ApprovalReview<'_> {
         }
         request.operation().ready(db).await?;
         store::recheck(tx, db, &row.user_id, Actor::Human(self.person)).await?;
-        let mut app = doc! {"_id":&client.id,"client_name":&client.name,"is_active":true};
+        let mut app = doc! {"_id":&client.id,"is_active":true};
         if let Some(uri) = &self.data.return_to {
             app.insert("redirect_uris", uri);
         }
         db.collection::<Document>(oauth_client::COLLECTION_NAME)
             .find_one(app)
-            .projection(doc! {"_id":1})
+            .projection(doc! {"client_name":1})
             .session(&mut *tx)
             .await?
+            .filter(|app| plans::display_name(app) == client.name)
             .ok_or_else(changed)?;
         let filter = doc! {
             "_id":&request.consent.consent_id, "revision":&request.consent.consent_revision,
@@ -596,6 +626,28 @@ impl ApprovalReview<'_> {
 }
 
 impl Request {
+    fn rollback(&self) -> Option<(Tools, Assignment)> {
+        let old = self
+            .reviewed
+            .as_ref()?
+            .selection
+            .as_ref()?
+            .current
+            .as_ref()?;
+        let tools = self.proposal.body.tools;
+        let access = self.proposal.body.access.unwrap_or(old.access);
+        (tools > old.tools || access > old.access)
+            .then_some((tools.min(old.tools), access.min(old.access)))
+    }
+
+    pub(super) fn expiry_reason(&self) -> &'static str {
+        if self.rollback().is_some() {
+            "registration_refused"
+        } else {
+            "outcome_unknown"
+        }
+    }
+
     fn matches(&self, share: &Share) -> bool {
         let Some(facts) = &self.reviewed else {
             return false;
@@ -648,6 +700,7 @@ pub(crate) async fn settle(
     mut fence: Document,
     mut set: Document,
     confirmed: bool,
+    retry_at: bson::DateTime,
 ) -> AppResult<bool> {
     let db = &state.db;
     let pending = share.pending_request.as_ref().ok_or_else(changed)?;
@@ -656,30 +709,38 @@ pub(crate) async fn settle(
         .find_one(doc! {"_id":&pending.id,"user_id":&share.user_id,"due_at":null})
         .await?;
     let mut active = false;
-    let mut restore = None;
+    let mut previous = None;
+    let mut rollback = None;
+    let mut retry = false;
     let mut replacement = None;
     if let Some(mut row) = row {
         let mut data = unseal(state, &row).await.map_err(|_| changed())?;
         let request = data.sharing.as_ref().ok_or_else(changed)?;
         let facts = request.reviewed.as_ref().ok_or_else(changed)?;
-        restore = facts.selection.as_ref().and_then(|s| s.current.clone());
+        previous = facts
+            .selection
+            .as_ref()
+            .and_then(|s| s.current.as_ref())
+            .map(|g| g.remote.clone());
+        rollback = request.rollback();
         let deadline = row.expires_at;
         let now = Utc::now();
         let reason =
-            if now >= deadline {
-                Some("outcome_unknown")
-            } else if !request.matches(share) {
+            if !request.matches(share) {
                 Some("superseded")
+            } else if now >= deadline {
+                Some(request.expiry_reason())
             } else if !confirmed
                 || facts.workspace.listed.as_ref().is_some_and(|listing| {
                     set.get_str("remote_id").ok() != Some(listing.id.as_str())
                 })
             {
+                retry = previous.is_some() && rollback.is_none() && row.state == State::Sending;
                 Some("registration_refused")
             } else {
                 None
             };
-        if row.state == State::Sending {
+        if row.state == State::Sending && !retry {
             active = reason.is_none();
             data.reason_code = reason.map(str::to_owned);
             finish(
@@ -703,17 +764,28 @@ pub(crate) async fn settle(
             "pending_request.deadline",
             doc! {"$gt":bson::DateTime::now()},
         );
-    } else if let Some(old) = restore {
-        let generation = share.generation + 1;
-        set.extend(doc! {
-            "tools": bson::to_bson(&old.tools).map_err(|_|changed())?,
-            "access": bson::to_bson(&old.access).map_err(|_|changed())?,
-            "remote_id": old.remote, "observed_generation": null, "generation": generation
-        });
-        if set.contains_key("ended_generation") {
+    } else if let Some(remote) = previous {
+        let generation = share.generation + i64::from(rollback.is_some());
+        if let Some((tools, access)) = rollback {
+            set.extend(doc! {
+                "tools":bson::to_bson(&tools).map_err(|_|changed())?,
+                "access":bson::to_bson(&access).map_err(|_|changed())?,
+                "generation":generation,
+            });
+        }
+        set.insert("remote_id", remote);
+        if set.contains_key("ended_generation") || share.ended_generation == Some(share.generation)
+        {
             set.insert("ended_generation", generation);
+            set.insert("status", "blocked");
+        } else if retry {
+            set.insert("status", "retrying");
+            set.remove("observed_generation");
         } else {
-            set.extend(doc! {"status":"pending","due_at":bson::DateTime::now()});
+            set.extend(doc! {"observed_generation":generation,"status":"pending","due_at":bson::DateTime::now()});
+        }
+        if retry {
+            set.insert("due_at", retry_at);
         }
     } else {
         set.extend(
@@ -721,38 +793,50 @@ pub(crate) async fn settle(
             "status":"archiving","due_at":bson::DateTime::now()},
         );
     }
-    let update =
-        doc! {"$set":set,"$unset":{"pending_request":""},"$currentDate":{"updated_at":true}};
-    let args = (db, &fence, &update, &replacement);
-    transaction_service::run_db_only(db, &args, |tx, &(db, fence, update, replacement)| {
-        Box::pin(async move {
-            let result = db
-                .collection::<Share>(guild_share::COLLECTION_NAME)
-                .update_one(fence.clone(), update.clone())
-                .session(&mut *tx)
-                .await?;
-            if result.matched_count == 0 {
-                return Ok(false);
-            }
-            if let Some(row) = replacement {
-                let mut guard = doc! {
-                    "_id": &row.id, "user_id": &row.user_id, "state": "sending",
-                    "generation": row.generation - 1, "epoch": row.epoch
-                };
-                if row.state == State::Sent {
-                    guard.insert("$expr", doc! {"$gt":["$expires_at","$$NOW"]});
-                }
-                let written = db
-                    .collection::<Approval>(COLLECTION_NAME)
-                    .replace_one(guard, row)
-                    .session(tx)
+    let mut update = doc! {"$set":set,"$currentDate":{"updated_at":true}};
+    if !retry {
+        update.insert("$unset", doc! {"pending_request":""});
+    }
+    let transfer = rollback
+        .filter(|_| !active && share.continues_registration())
+        .map(|(tools, _)| tools);
+    let args = (db, &fence, &update, &replacement, share, transfer);
+    transaction_service::run_db_only(
+        db,
+        &args,
+        |tx, &(db, fence, update, replacement, share, transfer)| {
+            Box::pin(async move {
+                let result = db
+                    .collection::<Share>(guild_share::COLLECTION_NAME)
+                    .update_one(fence.clone(), update.clone())
+                    .session(&mut *tx)
                     .await?;
-                if written.matched_count != 1 {
-                    return Err(changed());
+                if result.matched_count == 0 {
+                    return Ok(false);
                 }
-            }
-            Ok(true)
-        })
-    })
+                if let Some(tools) = transfer {
+                    Box::pin(registration::resume_request(db, tx, share, tools)).await?;
+                }
+                if let Some(row) = replacement {
+                    let mut guard = doc! {
+                        "_id": &row.id, "user_id": &row.user_id, "state": "sending",
+                        "generation": row.generation - 1, "epoch": row.epoch
+                    };
+                    if row.state == State::Sent {
+                        guard.insert("$expr", doc! {"$gt":["$expires_at","$$NOW"]});
+                    }
+                    let written = db
+                        .collection::<Approval>(COLLECTION_NAME)
+                        .replace_one(guard, row)
+                        .session(tx)
+                        .await?;
+                    if written.matched_count != 1 {
+                        return Err(changed());
+                    }
+                }
+                Ok(true)
+            })
+        },
+    )
     .await
 }

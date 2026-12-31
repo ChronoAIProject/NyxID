@@ -405,6 +405,7 @@ async fn settle(
 ) -> AppResult<()> {
     let mut set = doc! {"lease_id":null, "lease_until":null, "due_at":null};
     let mut coordinates = None;
+    let retry_at = bson::DateTime::from_chrono(Utc::now() + limits::SYNC_RETRY);
     let decision = match &result {
         Ok(outcome) if outcome.status != Status::Pending => Some(outcome.status == Status::Active),
         Err(DirectoryError::Refused) => Some(false),
@@ -447,10 +448,7 @@ async fn settle(
         }
         Err(_) => {
             set.insert("status", "retrying");
-            set.insert(
-                "due_at",
-                bson::DateTime::from_chrono(Utc::now() + limits::SYNC_RETRY),
-            );
+            set.insert("due_at", retry_at);
         }
     }
     let shares = db.collection::<Share>(COLLECTION_NAME);
@@ -464,6 +462,7 @@ async fn settle(
                 fence(row),
                 set,
                 active,
+                retry_at,
             ),
         )
         .await?

@@ -295,7 +295,7 @@ async fn load(state: &AppState, owner: &str, id: &str, client: Option<&str>) -> 
                 if let Some(request) = &data.sharing {
                     let deadline = row.expires_at;
                     let reason = if sharing::pending(&state.db, &row, request).await? {
-                        "outcome_unknown"
+                        request.expiry_reason()
                     } else {
                         "superseded"
                     };
