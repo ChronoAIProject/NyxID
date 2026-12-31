@@ -15,7 +15,7 @@ import { Capacity, ServiceWait } from "../workspace-capacity";
 import { card, focus } from "../workspace-map/canvas";
 import { WorkReview } from "../workspace-reviews";
 import { WorkspaceRefusal, type RefusedRead } from "../workspace-refusal";
-import { WorkTime } from "../workspace-work";
+import { WorkFailure, WorkTime } from "../workspace-work";
 import { canAnswer, myAsk, waiting, type WaitViewer } from "../workspace-map/model";
 import { Avatar } from "../workspace-map/team";
 import { asksByItem, claims, columnOf, columns, defaultPeriod, finishedIn, latest, openParts, openStatuses, periods, sorted, type Column, type Period } from "./model";
@@ -217,6 +217,7 @@ export default function WorkspaceBoard({ board, refused, work, agents, departmen
       {ended && <p className={`flex items-center gap-1.5 type-secondary ${item.status === "failed" ? "text-stop" : "text-text-tertiary"}`}>
         {item.status === "failed" ? <CircleAlert aria-hidden className="size-3.5" /> : <CircleSlash2 aria-hidden className="size-3.5" />}{label(item.status)}
       </p>}
+      {column === "done" && <WorkFailure item={item} />}
       {!!lines.length && <p className={`type-secondary ${column === "you" ? "text-warning" : "text-text-secondary"}`}>{lines.join(" · ")}</p>}
       {column !== "done" && <>{!item.approval_review && <Capacity wait={item.local_wait} />}<ServiceWait job={item.service_wait} /></>}
       {column === "you" && <WorkReview key={item.approval_review?.card} board={board} item={item.id}

@@ -1062,6 +1062,9 @@ the line shows a future handoff time and the contact's name when available.
 If the contact made the request, the line says when it ends without an answer.
 The line updates at both deadlines without a reload.
 
+A failed task shows its reason under the title in the List and on the Board,
+at most three lines. The task page shows the whole text.
+
 On closed work, **Time taken** measures the interval from the first
 agent’s start to `closed_at`, even after a handoff or restart. The List,
 Board and task page use the optional `first_agent_started_at` on the
