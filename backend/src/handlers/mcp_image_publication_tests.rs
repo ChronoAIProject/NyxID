@@ -989,6 +989,18 @@ async fn image_publication_pending_readiness_resumes_by_id_without_reupload() {
 }
 
 #[tokio::test]
+async fn signature_search_keeps_the_publish_approval_warning_with_full_access() {
+    let t = setup("image_signature_search", false, 201, None).await;
+    let name = format!("publisher__{}", publication::OPERATION);
+    let row = chat_authority_tests::signature_row(&t.f, &name).await;
+    assert_eq!(
+        row["hint"],
+        "Publishing always requires human approval, even with Full access."
+    );
+    t.f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn image_publication_hosted_mount_and_empty_mount_follow_catalog_publication() {
     use crate::services::api_docs_service::{SpecCacheTestGuard, cache_test_spec};
     let _cache = SpecCacheTestGuard::acquire();

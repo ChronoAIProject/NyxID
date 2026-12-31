@@ -66,7 +66,7 @@ mod tests {
     fn depth_four_replaces_the_whole_argument() {
         let mut schema = json!({"type":"string"});
         for _ in 0..4 {
-            schema = json!({"properties":{"x":schema}});
+            schema = json!({"type":"object","properties":{"x":schema}});
         }
         assert_eq!(signature(&schema), RECORD);
     }
@@ -242,6 +242,63 @@ mod tests {
             schema[keyword][0]["type"] = json!("string");
             assert_eq!(signature(&schema), "unknown");
         }
+    }
+
+    #[test]
+    fn required_alternatives_keep_every_key_they_name() {
+        for keyword in ["oneOf", "anyOf"] {
+            for (choices, expected) in [
+                (
+                    json!([{"required":["a"]},{"required":["b"]}]),
+                    "{ a?: string; b?: unknown }",
+                ),
+                (json!([{"required":["b"]}]), "{ a?: string; b: unknown }"),
+                (
+                    json!([{"required":["b","b"]},{"required":["a"]}]),
+                    "{ a?: string; b?: unknown }",
+                ),
+                (
+                    json!([{"required":["a","b"]},{"required":["a","c"]}]),
+                    "{ a: string; b?: unknown; c?: unknown }",
+                ),
+                (
+                    json!([{"required":["a"],"not":{"required":["b"]}},{"required":["b"],"not":{"required":["a"]}}]),
+                    "{ a?: string; b?: unknown }",
+                ),
+                (
+                    json!([{"required":["a"]},{"not":{"required":["a"]}}]),
+                    "{ a?: string }",
+                ),
+                (json!([{"required":["a"],"not":{"const":1}}]), "unknown"),
+                (json!([{"required":["a"],"not":{}}]), "unknown"),
+                (json!([{"required":["a",1]}]), "unknown"),
+                (json!([{"required":["a"]},{}]), "unknown"),
+            ] {
+                let schema =
+                    json!({"type":"object","properties":{"a":{"type":"string"}},keyword:choices});
+                assert_eq!(signature(&schema), expected, "{schema}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_argument_itself_is_an_object_without_saying_so() {
+        for part in [
+            json!({"required":["id"]}),
+            json!({"properties":{"a":{"type":"string"}}}),
+            json!({"properties":{"a":{"type":"string"}},"oneOf":[{"required":["a"]}]}),
+        ] {
+            assert_eq!(
+                signature(&json!({"type":"object","properties":{"p":part}})),
+                "{ p?: unknown }",
+                "{part}"
+            );
+        }
+        assert_eq!(signature(&json!({"required":["id"]})), "{ id: unknown }");
+        assert_eq!(
+            signature(&json!({"anyOf":[{"required":["id"]},{"type":"string"}]})),
+            "unknown"
+        );
     }
 
     #[test]

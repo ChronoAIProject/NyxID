@@ -7942,6 +7942,8 @@ async fn programs_enabled(state: &AppState, auth: &McpAuthContext) -> bool {
             .as_ref()
             .filter(|a| a.shared().is_none())
         {
+            // Authentication already checked the active caller and bound this request
+            // to the active organization. Use its flag even if the actor has a personal override.
             access.owner()
         } else {
             let owner = if auth.auth_method == AuthMethod::ServiceAccount {
@@ -8300,10 +8302,20 @@ async fn handle_meta_search(
                 "description": tool.description,
                 "inputSchema": webhook_tool_schema(auth, attachment_schemas.get(&tool.name).unwrap_or(&tool.input_schema)),
             });
-            if let Some((service, _)) = mcp_service::resolve_tool_call(&tool.name, &services) {
+            if let Some((service, endpoint)) = mcp_service::resolve_tool_call(&tool.name, &services) {
                 let schema = attachment_schemas.get(&tool.name).unwrap_or(&tool.input_schema);
                 if let Some(signature) = names.as_ref().and_then(|n| n.signature(&tool.name, schema)) {
                     value["signature"] = serde_json::json!(signature);
+                }
+                if detail == SearchDetail::Signatures {
+                    use crate::services::{image_publication, lark_im_tool};
+                    // Derive warnings from the published operation, independent of catalog prose.
+                    if image_publication::candidate(endpoint) {
+                        value["hint"] = serde_json::json!("Publishing always requires human approval, even with Full access.");
+                    } else if lark_im_tool::kind(endpoint) == Some(lark_im_tool::Kind::Image) {
+                        let mib = lark_im_tool::image::MAX_BYTES / (1024 * 1024);
+                        value["hint"] = serde_json::json!(format!("Upload at most {mib} MiB of image data."));
+                    }
                 }
                 value["service_id"] = serde_json::json!(service.service_id);
                 value["connection"] = connection_facts

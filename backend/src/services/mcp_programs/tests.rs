@@ -1249,17 +1249,24 @@ async fn a_repeated_success_preserves_the_compact_value() {
 
 #[tokio::test]
 async fn expired_wait_after_change_repeats_with_or_without_a_sweep() {
-    for sweep in [false, true] {
+    for (effect, sweep) in [
+        (Effect::Read, false),
+        (Effect::Read, true),
+        (Effect::Change, false),
+        (Effect::Change, true),
+    ] {
         let (one, two) = servers().await;
         let (a, b) = (Store::new(&one), Store::new(&two));
         let lease = mark(&a).await;
         a.settle_answered(&lease, 1, &Ok(data(Value::Null)))
             .await
             .unwrap();
-        let mut second = request(Effect::Change);
+        let mut second = request(effect);
         second.operation = "second-operation".into();
         a.record_prepared(&lease, 2, &second).await.unwrap();
-        a.mark_dispatching(&lease, 2, 1).await.unwrap();
+        if effect == Effect::Change {
+            a.mark_dispatching(&lease, 2, 1).await.unwrap();
+        }
         a.record_waiting(&lease, 2, &decision(), deadline())
             .await
             .unwrap();

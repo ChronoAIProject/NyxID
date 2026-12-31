@@ -24,6 +24,7 @@ mod github;
 mod retry_defensive;
 #[path = "mcp_search_detail_tests.rs"]
 mod search_detail;
+pub(super) use search_detail::signature_row;
 #[path = "mcp_skill_runtime_chain_tests.rs"]
 mod skill_runtime_chain;
 #[path = "mcp_skill_source_tests.rs"]

@@ -375,7 +375,10 @@ complete scoped catalog before query filtering, ranking, activation or
 pagination. Compute aliases there before selecting the names used in
 source. When programs are available, `nyx__search_tools` accepts an optional
 `detail` argument. `names` lists tool names. `signatures` adds the argument
-type in `signature` and one line of description. `full` is the default and
+type in `signature` and the first sentence or line of the description, up
+to 160 characters. A separate `hint` explains that publishing an image
+always requires human approval, even with Full access. For Lark and Feishu
+image uploads, the hint gives the 10 MiB limit. `full` is the default and
 returns the existing schemas and connection details without a signature.
 The appendix defines program rows and their precedence. Preserve
 existing service names, `inputSchema`, [ranking](API_DISCOVERY.md), exact
@@ -427,11 +430,16 @@ The limit applies to the whole argument. Never drop individual fields to fit.
   type intact. Patterns, formats, uniqueness, content encoding, media
   type, defaults, examples, titles, descriptions and read, write or
   deprecation annotations also leave it intact. A reference, `allOf`,
-  `not`, a condition, `patternProperties`, a schema for `additionalProperties`
-  or an array of types makes that part `unknown`.
-- Beside `type` or `properties`, ignore `oneOf` or `anyOf` only when each
-  choice lists just `required` keys. Otherwise that part is `unknown`.
-  A required key with no property definition has type `unknown` and stays required.
+  a standalone `not`, a condition, `patternProperties`, a schema for
+  `additionalProperties` or an array of types makes that part `unknown`.
+- Only the outer argument implies an object when `properties` or `required`
+  appears without `type`. Nested schemas of that form accept other values
+  too and render as `unknown`.
+- In an object, each `oneOf` or `anyOf` choice may contain a `required` list,
+  a `not` containing only a `required` list, or both. Other choices make the
+  object `unknown`. Keep every key requested by any choice. A key is required
+  if the object or every choice requires it. Mark other keys with `?` and
+  use `unknown` for keys with no property definition.
 - Keep every literal in an enum and the exact value of `const`. A standalone
   `oneOf` or `anyOf` joins all its choices with `|`. One unknown choice makes
   the union `unknown`. The byte limit also applies to unions.
@@ -699,12 +707,11 @@ The [journal service](../backend/src/services/mcp_programs/mod.rs) takes the
 authenticated caller and exact request on selection. The coordinator
 keeps the acquired lease alive during replay and handler calls. It records
 the decision through the card transaction or `Journal::park` and checks
-the exact stored reference, position and deadline before `resume`. The
-independent execution-permission producer commits a background proposal
-before the handler returns its typed wait. The operation claim stays in
-place across this handoff. On interruption a marked change without a
-durable disposition becomes unknown. For a resumed background operation,
-use authenticated receipt readback without entering the handler again.
+the exact stored reference, position and deadline before `resume`. If a crash
+occurs after `execution_permission_dispatch` commits a background proposal
+but before the journal records the wait, the change becomes `outcome_unknown`
+and its retained claim prevents a second send. For a resumed background
+operation, use authenticated receipt readback without entering the handler again.
 
 The [encrypted field inventory](security/ENCRYPTED_FIELD_INVENTORY.md)
 covers all sealed fields. Migration rewraps their exact snapshot. Key

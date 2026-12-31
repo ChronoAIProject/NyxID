@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_BYTES: usize = 512;
 pub const RECORD: &str = "Record<string, unknown>";
@@ -81,7 +81,24 @@ fn literal(value: &Value, kind: Option<&str>) -> Option<String> {
     }
 }
 
-fn object(schema: &Value, depth: usize) -> Option<String> {
+fn names(value: &Value) -> Option<BTreeSet<&str>> {
+    value.as_array()?.iter().map(Value::as_str).collect()
+}
+
+// An exclusion constrains the choice without requiring any keys itself.
+fn required_by(choice: &Value) -> Option<BTreeSet<&str>> {
+    let map = choice.as_object().filter(|map| !map.is_empty())?;
+    if map.keys().any(|key| key != "required" && key != "not") {
+        return None;
+    }
+    if let Some(not) = map.get("not") {
+        let not = not.as_object().filter(|not| not.len() == 1)?;
+        names(not.get("required")?)?;
+    }
+    map.get("required").map_or(Some(BTreeSet::new()), names)
+}
+
+fn object(schema: &Value, choices: &[Value], depth: usize) -> Option<String> {
     let mut fields = BTreeMap::new();
     if let Some(properties) = schema.get("properties") {
         let Some(properties) = properties.as_object() else {
@@ -101,6 +118,19 @@ fn object(schema: &Value, depth: usize) -> Option<String> {
             };
             fields.insert(name, true);
         }
+    }
+    // Count each name once per choice, without rescanning every alternative for each key.
+    let mut counts = BTreeMap::new();
+    for choice in choices {
+        let Some(required) = required_by(choice) else {
+            return Some("unknown".into());
+        };
+        for name in required {
+            *counts.entry(name).or_insert(0_usize) += 1;
+        }
+    }
+    for (name, count) in counts {
+        *fields.entry(name).or_insert(false) |= count == choices.len();
     }
     if fields.is_empty() {
         return Some(RECORD.into());
@@ -175,7 +205,16 @@ fn render(schema: &Value, depth: usize, union_depth: usize) -> Option<String> {
     }) {
         return unknown();
     }
-    let kind = schema["type"].as_str();
+    // Only the outer argument is known to be an object without an explicit type.
+    let kind = match map.get("type") {
+        None if depth == 0
+            && union_depth == 0
+            && (map.contains_key("properties") || map.contains_key("required")) =>
+        {
+            Some("object")
+        }
+        _ => schema["type"].as_str(),
+    };
     if (map.contains_key("type") && kind.is_none())
         || map
             .get("additionalProperties")
@@ -202,21 +241,12 @@ fn render(schema: &Value, depth: usize, union_depth: usize) -> Option<String> {
             let Some(members) = schema[key].as_array().filter(|members| !members.is_empty()) else {
                 return unknown();
             };
-            if kind.is_some() || map.contains_key("properties") {
-                if kind.is_some_and(|kind| kind != "object")
-                    || !members.iter().all(|member| {
-                        member.as_object().is_some_and(|m| m.len() == 1)
-                            && member["required"]
-                                .as_array()
-                                .is_some_and(|names| names.iter().all(Value::is_string))
-                    })
-                {
-                    return unknown();
-                }
-                object(schema, depth)?
-            } else if ["items", "required", "additionalProperties"]
-                .iter()
-                .any(|key| map.contains_key(*key))
+            if kind == Some("object") {
+                object(schema, members, depth)?
+            } else if kind.is_some()
+                || ["properties", "items", "required", "additionalProperties"]
+                    .iter()
+                    .any(|key| map.contains_key(*key))
             {
                 return unknown();
             } else {
@@ -242,10 +272,7 @@ fn render(schema: &Value, depth: usize, union_depth: usize) -> Option<String> {
                     format!("{item}[]")
                 }
             }
-            Some("object") => object(schema, depth)?,
-            None if map.contains_key("properties") || map.contains_key("required") => {
-                object(schema, depth)?
-            }
+            Some("object") => object(schema, &[], depth)?,
             _ => return unknown(),
         },
     };

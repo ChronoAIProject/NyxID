@@ -45,6 +45,16 @@ async fn search(f: &Fixture, auth: &McpAuthContext, args: Value) -> Vec<u8> {
     body(direct_call(f, auth, "nyx__search_tools", args).await).await
 }
 
+pub(crate) async fn signature_row(f: &Fixture, name: &str) -> Value {
+    enable(f).await;
+    let auth = authenticate(f).await;
+    let result = decode(&search(f, &auth, json!({"query":name,"detail":"signatures"})).await);
+    let row = &result["matches"][0];
+    assert_eq!(row["name"], name);
+    assert!(row["signature"].is_string());
+    row.clone()
+}
+
 fn decode(bytes: &[u8]) -> Value {
     let rpc: Value = serde_json::from_slice(bytes).unwrap();
     let result = &rpc["result"];
