@@ -487,7 +487,7 @@ async fn finish(
                 } else {wallet.balance_credits};
                 wallets.update_one(doc! {"_id":&wallet.id,"active_wallet_transfer.transfer_id":&row.id},
                     doc! {"$set":{"balance_credits":balance,"pending_transfer_out_credits":Credits::ZERO,"balance_synced_at":bson::DateTime::from_chrono(now.max(wallet.balance_synced_at+Duration::milliseconds(1))),"updated_at":bson::DateTime::from_chrono(now)},
-                        "$unset":{"active_wallet_transfer":""},"$inc":{"snapshot_generation":1_i64}}).session(&mut *session).await?;
+                        "$unset":{"active_wallet_transfer":"","cma_wallet_pair":""},"$inc":{"snapshot_generation":1_i64}}).session(&mut *session).await?;
                 db.collection::<Document>("billing_wallet_refresh_requests").update_one(doc! {"_id":&wallet.id},
                     doc! {"$set":{"requested_at":bson::DateTime::from_chrono(now),"token":Uuid::new_v4().to_string()}})
                     .upsert(true).session(&mut *session).await?;

@@ -1,6 +1,8 @@
 //! An observation and its targeted hint are one durable operation. This path
 //! never reserves or consumes funds.
 mod crossing;
+mod refresh;
+pub(super) use refresh::Refresh;
 pub(super) mod rules;
 mod snapshot;
 pub(super) use snapshot::unsupported_allowances;
@@ -245,7 +247,7 @@ impl BillingService {
             let lago = self.lago.as_deref().ok_or(Error::Unavailable)?;
             let amount = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                webhook::provider_effective_balance(lago, &wallet),
+                webhook::provider_snapshot(lago, &wallet),
             )
             .await
             .map_err(|_| Error::Unavailable)??;
