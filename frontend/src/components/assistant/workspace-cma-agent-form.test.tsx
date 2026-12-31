@@ -44,8 +44,8 @@ const button = (name: string) => screen.getByRole("button", { name });
 const create = () => button("Create and link agent");
 const radio = (name: RegExp) => screen.getByRole("radio", { name });
 
-function show(trigger = "CMA agent") {
-  render(<QueryClientProvider client={client}>
+function show(trigger = "CMA agent", queryClient = client) {
+  render(<QueryClientProvider client={queryClient}>
     <WorkspaceCmaAgents board={{ user: "owner", revision: getAssistantIdentityRevision(), workspace }} name="Studio" stopped={false} />
   </QueryClientProvider>);
   fireEvent.click(button(trigger));
@@ -220,6 +220,26 @@ it.each([
   await waitFor(() => expect(writes).toHaveLength(1));
   expect(writes[0]?.body).toEqual({ workspace, parent: place("Tools").parent, review: "use-Tools",
     name: "Writer", system_prompt: "Review changes.", preset: "guarded", duration_days: 7, payer: "self", connects: true });
+});
+
+it("refreshes the Sandbox list and quota on return from CMA within the default minute", async () => {
+  const appClient = new QueryClient({ defaultOptions: { queries: { staleTime: 60000 } } });
+  catalogData.quota = { used: 8, limit: 8, free: 0 };
+  show("CMA agent", appClient);
+  await fillFields();
+  expect(screen.queryByText("New Sandbox")).toBeNull();
+  expect(screen.getByRole("link", { name: "Manage Sandboxes in CMA" })).toHaveAttribute("target", "_blank");
+  focusManager.setFocused(false);
+  catalogData.quota = { used: 7, limit: 8, free: 1 };
+  catalogData.sandboxes = [];
+  focusManager.setFocused(true);
+  expect(await screen.findByText("New Sandbox")).toBeVisible();
+  expect(screen.queryByText(/You’ve reached your CMA Sandbox limit/)).toBeNull();
+  expect(screen.queryByText("In an existing Sandbox")).toBeNull();
+  expect(screen.getByLabelText("Name")).toHaveValue("Writer");
+  expect(reads.filter(p => p === base + "?workspace=" + workspace)).toHaveLength(2);
+  expect(reads.filter(p => p.includes("/jobs?"))).toHaveLength(1);
+  expect(writes).toHaveLength(0);
 });
 
 it("requires a named place when there are several and never changes it after a stale review", async () => {
@@ -831,6 +851,28 @@ it.each([
   await waitFor(() => expect(reads).toContain(base + "?workspace=" + workspace));
   expect(screen.queryByRole("link")).toBeNull();
   expect(screen.getByText("failed-agent")).toBeVisible();
+});
+
+it("keeps the draft and refusal visible after Create again while the previous job is still newest", async () => {
+  await fill();
+  fireEvent.click(radio(/New Sandbox/));
+  current = startFailed;
+  jobs = [current];
+  fireEvent.click(create());
+  fireEvent.click(await screen.findByRole("button", { name: "Create again" }));
+  await screen.findByRole("button", { name: /Writer.*Failed/ });
+  await waitFor(() => expect(create()).toBeEnabled());
+  post = () => Response.json({ error: "cma_sandbox_account_slot_occupied" }, { status: 409 });
+  fireEvent.click(create());
+  await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("NyxID has already created a Sandbox for you."));
+  expect(screen.getByLabelText("Name")).toHaveValue("Writer");
+  expect(screen.getByLabelText("What should it do?")).toHaveValue("Review changes.");
+  expect(screen.queryByText("failed-agent")).toBeNull();
+  expect(progressReads()).toBe(0);
+  expect(writes).toHaveLength(2);
+  expect(writes[1]?.key).not.toBe(writes[0]?.key);
+  fireEvent.click(screen.getByRole("button", { name: /Writer.*Failed/ }));
+  expect(await screen.findByText("failed-agent")).toBeVisible();
 });
 
 it.each(["same", "different", "uncertain"])("verifies a lost confirmation after a final CMA start failure (%s replay)", async replay => {

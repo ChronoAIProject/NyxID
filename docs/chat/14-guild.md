@@ -658,14 +658,24 @@ agent ID from the exact cancellation reply or recovered creation journal
 with `check_first`. This ID is for display only. Offer **Use one I already have**
 unless the agent failed to start as described below.
 
-One final result allows a new creation after explicit confirmation. If the
-exact CMA operation ends as `failed` with a valid agent ID before permission
-or registration, the agent step reports `cma_agent_start_failed`. Keep
-`check_first: true` so the owner sees the result. The [form](05-frontend-ui.md#personal-cma-links)
+A failed operation can leave an agent starting or able to restart. When the
+exact operation ends as `failed` with a valid agent ID, read that agent once
+with the owner's session. This applies to lifecycle GET 200 and creation
+POST 409 or 429. Report `cma_agent_start_failed` only at the agent step,
+before permission or registration, when the ID, owner and parent match
+and the agent is `failed`, `deleting` or `deleted`. Check the selected
+workspace and Sandbox or, for a new Sandbox, any recorded binding. Any
+other status (including `starting` and `stopped`), mismatch, read error
+or timeout ends the job with the original failure reason and warning.
+This check never schedules a retry.
+
+Keep `check_first: true` so the owner sees the result. Only for
+`cma_agent_start_failed`, the [form](05-frontend-ui.md#personal-cma-links)
 explains that the agent was never linked and offers **Create again** with
-a fresh key. The failed receipt cannot authorize a link or release a Sandbox
-reservation. A CMA `cancelled` result, an older failure without this reason,
-a lost reply and expiry do not qualify for this exception.
+a fresh key after explicit confirmation. The failed receipt cannot authorize
+a link or release a Sandbox reservation. A CMA `cancelled` result, an older
+failure without this reason, a lost reply and expiry do not qualify for this
+exception.
 
 A stopped job keeps the warning while its own key holds a place or has a
 bound Sandbox, even before recovery can identify the agent.

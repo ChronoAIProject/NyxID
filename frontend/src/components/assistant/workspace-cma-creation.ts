@@ -118,6 +118,8 @@ export async function request<T>(client: QueryClient, board: Board, path: string
 export function usePages<T extends { next_cursor: string | null }>(board: Board, path: string, schema: z.ZodType<T>) {
   return useInfiniteQuery({
     ...options, queryKey: [...creationKey(board), path], initialPageParam: undefined as string | undefined,
+    // The owner can free a Sandbox in CMA and come straight back.
+    refetchOnWindowFocus: path === "" ? "always" : false,
     queryFn: ({ client, signal, pageParam }) => {
       const params = new URLSearchParams({ workspace: board.workspace });
       if (pageParam) params.set("cursor", pageParam);
@@ -207,6 +209,7 @@ export function useCreation(board: Board) {
   const form = useAppForm({ defaultValues: { name: "", system_prompt: "", preset: "", days: "7" } });
   const [target, select] = useState<Target>();
   const [view, show] = useState<Progress | string | null>();
+  const [repeatedJob, setRepeatedJob] = useState<string>();
   const [focus, focusJob] = useState<OpenJob>();
   const viewed = typeof view === "string" ? view : view?.job;
   const repeat = useRef<{ job: string; ready: boolean } | null>(null);
@@ -260,7 +263,7 @@ export function useCreation(board: Board) {
       if (data.status === "ready") releaseJob(data.job);
       return data;
     },
-    onSuccess: data => show(data),
+    onSuccess: data => { setRepeatedJob(undefined); show(data); },
     onError: error => {
       const changed = error instanceof ApiError && ["changed", "partial", "cma_not_available", "cma_parent_unavailable", "cma_quota_unavailable",
         "sandbox_limit_reached", "cma_sandbox_slot_held", "cma_sandbox_account_slot_occupied"].includes(error.errorResponse.error);
@@ -279,6 +282,7 @@ export function useCreation(board: Board) {
     }
     if (again && viewed) {
       releaseJob(viewed);
+      setRepeatedJob(viewed);
       repeat.current = { job: viewed, ready: false };
     } else if (repeat.current?.job !== viewed) {
       repeat.current = null;
@@ -289,5 +293,5 @@ export function useCreation(board: Board) {
   const reopen = () => show(previous => previous && typeof previous !== "string" ? previous.job : previous);
   const conflict = submit.error instanceof ApiError && submit.error.errorResponse.error === "cma_creation_idempotency_conflict";
   const atLimit = submit.error instanceof ApiError && submit.error.errorResponse.error === "cma_creation_limit_reached";
-  return { board, form, target, select, submit, view, show, back, reopen, releaseReady, focus, focusJob, conflict, atLimit, limited: useRetryAfter(submit.error) };
+  return { board, form, target, select, submit, view, show, back, reopen, releaseReady, repeatedJob, focus, focusJob, conflict, atLimit, limited: useRetryAfter(submit.error) };
 }

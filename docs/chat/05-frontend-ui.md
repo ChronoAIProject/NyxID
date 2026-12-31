@@ -1212,7 +1212,8 @@ checked and keep **New Sandbox** selectable. Block on a known full quota or
 an occupied place.
 Distinguish a confirmed Sandbox from an earlier creation still holding the
 place. Show that warning on a failed or cancelled job too. Link to the
-catalog management address.
+catalog management address. Refresh the Sandbox list and quota when the
+page regains focus, even within the first minute. Do not poll the list.
 
 Use **In an existing Sandbox** with the Sandbox name. Load its places on
 expansion. Append the place name if there are several. Reserve “workspace”
@@ -1226,7 +1227,8 @@ leaves the agent in CMA. Keep one request key for the same submission across
 retries and reloads. Release the matching key when progress or history reports
 that job ready. Offer **Create again** with the draft after a definite
 failure or cancellation with no possible agent. There is one exception for
-a known agent. On a final `cma_agent_start_failed` result at the agent step
+a known agent. The [worker verifies the agent's own status](14-guild.md#personal-cma-agents)
+before reporting `cma_agent_start_failed`. On this final result at the agent step
 with an ID, no permission and no registration, show the ID and explain that
 CMA could not start the agent and NyxID did not link it. Show
 **Manage Sandboxes in CMA** when the catalog supplies a valid link. Offer
@@ -1239,7 +1241,9 @@ submission. Start another job only after the person saw **Ready** or chose
 **Create again** for that exact job.
 Reading history alone preserves an unconfirmed key. Resume running and waiting
 jobs. Automatically open a finished job marked `check_first` only when it is
-the newest request. Older results remain in **Recent requests**. When an
+the newest request. If a new submission after **Create again** is refused,
+keep the draft and the new refusal visible. The previous job stays available
+in **Recent requests** without reopening automatically. When an
 agent may already exist and the result is uncertain, warn the person and
 show **Use one I already have**.
 Show the agent ID on failed or cancelled jobs. When CMA reports an agent
