@@ -390,7 +390,7 @@ async fn retry_delivery(standing: bool) {
             .unwrap();
         db.collection::<Document>(CLIENTS)
             .insert_one(doc!{"_id":Uuid::new_v4().to_string(),"is_active":true,"identity_event_generation":"other"}).await.unwrap();
-        standing_changed(&db, &mut tx, &client, &service, &user, 1)
+        standing_changed(&db, &mut tx, &client, &service, &user, 1, None)
             .await
             .unwrap();
     } else {
@@ -436,6 +436,13 @@ async fn retry_delivery(standing: bool) {
             serde_json::from_str::<Value>(&body).unwrap()["event_id"],
             id
         );
+        if standing {
+            let event: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                event["data"].get("restricted_since_revision"),
+                Some(&Value::Null)
+            );
+        }
         if attempt == 0 {
             original = Some((id, body));
             assert!(
@@ -517,7 +524,7 @@ async fn standing_hints_pin_one_receiver_and_stop_on_rebinding_or_rotation() {
     let mut tx = super::super::transaction_service::begin_journaled(&db)
         .await
         .unwrap();
-    standing_changed(&db, &mut tx, &client, &service, &user, 7)
+    standing_changed(&db, &mut tx, &client, &service, &user, 7, Some(5))
         .await
         .unwrap();
     tx.commit_transaction().await.unwrap();
@@ -526,7 +533,7 @@ async fn standing_hints_pin_one_receiver_and_stop_on_rebinding_or_rotation() {
     assert_eq!(bodies[0]["event_type"], "billing.standing_changed");
     assert_eq!(
         bodies[0]["data"],
-        json!({"user_id":user,"service_id":service,"standing_revision":"7"})
+        json!({"user_id":user,"service_id":service,"standing_revision":"7","restricted_since_revision":"5"})
     );
     let row = claim(&db).await.unwrap().unwrap();
     assert_eq!(row.client_id, client);

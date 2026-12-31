@@ -119,7 +119,7 @@ async fn standing_mounted_read_is_private_scoped_and_publishes_only_changes() {
                 json!({
                     "funding_state":if restricted {"restricted"} else {"normal"},
                     "reason_code":if restricted {"credits_exhausted"} else {"ok"},
-                    "standing_revision":revision.to_string(),"low":restricted,"allowed_actions":actions,
+                    "standing_revision":revision.to_string(),"restricted_since_revision":restricted.then_some("2"),"low":restricted,"allowed_actions":actions,
                     "observed_at_ms":body["observed_at_ms"],"valid_until_ms":body["valid_until_ms"],
                     "top_up_url":"https://example.test/billing?tab=billing&action=topup"
                 })
@@ -168,6 +168,10 @@ async fn standing_unknown_and_excluded_match_and_rollout_never_resets_revision()
         assert_eq!(body["low"], false);
         assert_eq!(body["reason_code"], "not_billed");
         assert_eq!(body["standing_revision"], "0");
+        assert_eq!(
+            body.get("restricted_since_revision"),
+            Some(&serde_json::Value::Null)
+        );
         answers.push(body);
     }
     assert!(answers.windows(2).all(|a| a[0] == a[1]));
@@ -190,6 +194,10 @@ async fn standing_unknown_and_excluded_match_and_rollout_never_resets_revision()
         let (_, body) = call_raw(&router, Some(&token), "GET", &path, vec![]).await;
         assert_eq!(body["standing_revision"], (i + 1).to_string());
         assert_eq!(body["low"], on);
+        assert_eq!(
+            body["restricted_since_revision"],
+            json!(on.then(|| (i + 1).to_string()))
+        );
         assert_eq!(count(&f).await, (i + 1) as u64);
     }
     f.db.drop().await.unwrap();
@@ -371,6 +379,7 @@ async fn standing_races_recover_after_crash_and_top_up_after_silence() {
             let (result, pass) = tokio::join!(read(), restarted.pass(&f.billing));
             pass.unwrap();
             assert_eq!(result.1["standing_revision"], "4");
+            assert_eq!(result.1["restricted_since_revision"], "4");
             assert_eq!(count(&f).await, 4);
             flags::set_platform_override(
                 &f.db,
@@ -706,5 +715,75 @@ async fn standing_leader_keeps_the_lease_between_scans_and_releases_on_drain() {
             .is_some()
     );
     assert_eq!(count(&f).await, 1);
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn restriction_start_matches_the_hint_through_races_outage_and_recovery() {
+    use futures::TryStreamExt;
+    let (f, router, token) = setup("standing_episode").await;
+    enable(&f).await;
+    let path = format!("/standing/{}", f.owner);
+    let read = || call_raw(&router, Some(&token), "GET", &path, vec![]);
+    change(&f, doc! {"balance_credits":Credits::ZERO}).await;
+    let (a, b) = tokio::join!(read(), read());
+    for (status, body) in [a, b] {
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["restricted_since_revision"], "1");
+    }
+    assert_eq!(count(&f).await, 1);
+    // Force a low-only publication within the same restriction.
+    change(&f, doc! {"cma_standing.threshold":null}).await;
+    let (_, body) = read().await;
+    assert_eq!(body["standing_revision"], "2");
+    assert_eq!(body["restricted_since_revision"], "1");
+    change(
+        &f,
+        doc! {"balance_synced_at":bson::DateTime::from_chrono(Utc::now()-Duration::minutes(6))},
+    )
+    .await;
+    assert_eq!(read().await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(count(&f).await, 2);
+    change(&f, doc! {"balance_synced_at":bson::DateTime::now()}).await;
+    assert_eq!(read().await.1["restricted_since_revision"], "1");
+    change(&f, doc! {"balance_credits":Credits::from_whole(10)}).await;
+    assert_eq!(
+        read().await.1.get("restricted_since_revision"),
+        Some(&serde_json::Value::Null)
+    );
+    let wallets = f.db.collection::<Document>(WALLETS);
+    assert!(
+        wallets
+            .find_one(doc! {"cma_standing.restricted_since_revision":{"$exists":true}})
+            .await
+            .unwrap()
+            .is_none()
+    );
+    change(&f, doc! {"balance_credits":Credits::ZERO}).await;
+    assert_eq!(read().await.1["restricted_since_revision"], "4");
+    let mut hints =
+        f.db.collection::<Document>(OUTBOX)
+            .find(doc! {"standing_service_id":&f.service.id})
+            .await
+            .unwrap();
+    let mut values = std::collections::BTreeMap::new();
+    while let Some(row) = hints.try_next().await.unwrap() {
+        let hint: serde_json::Value = serde_json::from_str(row.get_str("body").unwrap()).unwrap();
+        let data = &hint["data"];
+        values.insert(
+            data["standing_revision"].as_str().unwrap().to_owned(),
+            data.get("restricted_since_revision").unwrap().clone(),
+        );
+    }
+    assert_eq!(json!(values), json!({"1":"1","2":"1","3":null,"4":"4"}));
+    wallets
+        .update_one(
+            doc! {"owner_id":&f.owner},
+            doc! {"$unset":{"cma_standing.restricted_since_revision":""}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(read().await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(count(&f).await, 4);
     f.db.drop().await.unwrap();
 }

@@ -25,6 +25,23 @@ pub(crate) enum Reason {
     CreditsExhausted,
 }
 
+/// Only a published return to normal ends the current restriction.
+pub(super) fn restriction_start(
+    previous: Reason,
+    start: Option<i64>,
+    next: Reason,
+    revision: i64,
+) -> AppResult<Option<i64>> {
+    if previous == Reason::CreditsExhausted && start.is_none_or(|s| s <= 0 || s > revision) {
+        return Err(unknown());
+    }
+    Ok(match (previous, next) {
+        (Reason::CreditsExhausted, Reason::CreditsExhausted) => start,
+        (_, Reason::CreditsExhausted) => Some(revision),
+        _ => None,
+    })
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Answer {
     pub reason: Reason,

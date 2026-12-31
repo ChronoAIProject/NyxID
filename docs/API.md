@@ -11888,6 +11888,7 @@ A successful read returns exactly these fields (illustrative restricted response
   "reason_code": "credits_exhausted",
   "allowed_actions": ["read_history", "download_files", "delete_sandbox", "top_up"],
   "standing_revision": "2",
+  "restricted_since_revision": "2",
   "observed_at_ms": "1800000000000",
   "valid_until_ms": "1800000300000",
   "top_up_url": "https://example.invalid/billing?tab=billing&action=topup",
@@ -11898,6 +11899,8 @@ A successful read returns exactly these fields (illustrative restricted response
 A `normal` response prepends `create_sandbox`, `resume_sandbox`, `new_conversation`
 and `continue_compute`. Its reason is `ok` or `not_billed`. Compare revisions
 numerically. Millisecond timestamps are UTC and the end is exclusive.
+`restricted_since_revision` is always present and gives the decimal string
+of the first revision of the current restriction, or `null` while normal.
 Malformed input returns 400, missing credentials 401, insufficient authority 403
 and throttling 429 with Retry-After. **Treat 404 (disabled, including an empty
 receiver) and 503 (unavailable) as unknown, never as a refusal.** Only a fresh

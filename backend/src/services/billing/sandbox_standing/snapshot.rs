@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Default, Deserialize)]
 pub(super) struct Previous {
     pub revision: i64,
+    pub restricted_since_revision: Option<i64>,
     pub reason: Reason,
     #[serde(with = "crate::models::credits::whole::optional", default)]
     pub threshold: Option<Credits>,
@@ -218,7 +219,11 @@ pub(super) async fn evaluate(
                 Some(v) => bson::from_bson(v).map_err(|_| unknown())?,
                 None => Previous::default(),
             };
-            if previous.revision < 0 {
+            if previous.revision < 0
+                || previous
+                    .restricted_since_revision
+                    .is_some_and(|start| start > previous.revision)
+            {
                 return Err(unknown());
             }
             let answer = if !billed.contains(owner) {

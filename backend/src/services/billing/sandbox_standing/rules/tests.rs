@@ -124,3 +124,28 @@ fn low_freezes_entry_threshold_until_double_even_after_spend_ages_out() {
     assert_eq!(low(20, 21, threshold), threshold);
     assert_eq!(low(20, 0, threshold), None);
 }
+
+#[test]
+fn restriction_start_tracks_only_transitions_into_restriction() {
+    use Reason::*;
+    assert_eq!(
+        restriction_start(Ok, None, CreditsExhausted, 2).unwrap(),
+        Some(2)
+    );
+    assert_eq!(
+        restriction_start(CreditsExhausted, Some(2), CreditsExhausted, 3).unwrap(),
+        Some(2)
+    );
+    for normal in [NotBilled, Ok] {
+        assert_eq!(
+            restriction_start(CreditsExhausted, Some(2), normal, 4).unwrap(),
+            None
+        );
+        assert_eq!(
+            restriction_start(normal, None, CreditsExhausted, 5).unwrap(),
+            Some(5)
+        );
+        assert!(restriction_start(CreditsExhausted, None, normal, 4).is_err());
+    }
+    assert!(restriction_start(CreditsExhausted, None, CreditsExhausted, 3).is_err());
+}

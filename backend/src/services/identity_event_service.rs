@@ -150,10 +150,12 @@ pub(crate) async fn standing_changed(
     service: &str,
     user: &str,
     revision: i64,
+    restricted_since_revision: Option<i64>,
 ) -> AppResult<()> {
     let target = receiver(db, tx, client).await?.ok_or_else(invalid)?;
     let payload = serde_json::json!({"event_type":"billing.standing_changed","data":{
-        "user_id":user,"service_id":service,"standing_revision":revision.to_string()
+        "user_id":user,"service_id":service,"standing_revision":revision.to_string(),
+        "restricted_since_revision":restricted_since_revision.map(|r|r.to_string())
     }});
     enqueue_to(db, tx, &[target], &[payload], Some(service)).await
 }

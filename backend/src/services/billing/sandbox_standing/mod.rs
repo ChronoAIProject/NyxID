@@ -53,6 +53,7 @@ fn unknown() -> AppError {
 
 pub(crate) struct Standing {
     pub revision: i64,
+    pub restricted_since_revision: Option<i64>,
     pub reason: Reason,
     pub low: bool,
     pub observed_at_ms: i64,
@@ -268,27 +269,39 @@ async fn publish(
     at: DateTime<Utc>,
     decision: snapshot::Decision,
 ) -> AppResult<Standing> {
-    let mut revision = decision.previous.revision;
+    let revision = decision
+        .previous
+        .revision
+        .checked_add(i64::from(decision.changed()))
+        .ok_or_else(unknown)?;
     let answer = decision.answer;
+    let restricted_since_revision = rules::restriction_start(
+        decision.previous.reason,
+        decision.previous.restricted_since_revision,
+        answer.reason,
+        revision,
+    )?;
     let low = answer.threshold.is_some();
     if decision.changed() {
         if let Some(producer) = producer {
             sandbox_runtime::fence_producer(db, tx, producer).await?;
         }
-        revision = revision.checked_add(1).ok_or_else(unknown)?;
         let mut filter = doc! {"owner_id":owner};
         if decision.previous.revision == 0 {
             filter.insert("cma_standing", doc! {"$exists":false});
         } else {
             filter.insert("cma_standing.revision", decision.previous.revision);
         }
-        let state = doc! {
+        let mut state = doc! {
             "service_id": &binding.service,
             "revision": revision,
             "reason": bson::to_bson(&answer.reason).map_err(|_| unknown())?,
             "threshold": answer.threshold,
             "watch": low || answer.reason == Reason::CreditsExhausted,
         };
+        if let Some(start) = restricted_since_revision {
+            state.insert("restricted_since_revision", start);
+        }
         let changed = db
             .collection::<Document>(WALLETS)
             .update_one(filter, doc! {"$set":{"cma_standing":state}})
@@ -297,14 +310,23 @@ async fn publish(
         if changed.matched_count != 1 {
             return Err(unknown());
         }
-        events::standing_changed(db, tx, &binding.receiver, &binding.service, owner, revision)
-            .await?;
+        events::standing_changed(
+            db,
+            tx,
+            &binding.receiver,
+            &binding.service,
+            owner,
+            revision,
+            restricted_since_revision,
+        )
+        .await?;
         if now() >= answer.until {
             return Err(unknown());
         }
     }
     Ok(Standing {
         revision,
+        restricted_since_revision,
         reason: answer.reason,
         low,
         observed_at_ms: at.timestamp_millis(),
