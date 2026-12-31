@@ -47,6 +47,17 @@ async fn snapshot(
 }
 
 impl FactPlan {
+    pub(in crate::services::billing::sandbox_usage) fn pure_decrease(&self) -> bool {
+        !self.increases()
+            && self.metrics.iter().any(|m| {
+                !m.replayed
+                    && m.application
+                        .deliveries
+                        .iter()
+                        .any(|d| d.base < Credits::ZERO)
+            })
+    }
+
     fn increases(&self) -> bool {
         self.metrics.iter().any(|m| {
             !m.replayed

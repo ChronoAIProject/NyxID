@@ -42,13 +42,17 @@ use proof::{Proof, revalidate_proof};
 pub(in crate::services::billing) async fn debit_payer(
     db: &Database,
     service: &str,
-    tx: Option<&mut ClientSession>,
+    mut tx: Option<&mut ClientSession>,
 ) -> Result<String, Error> {
-    Ok(
-        require_policy(db, service, Utc::now().timestamp_millis(), tx)
-            .await?
-            .payer,
+    require_policy(
+        db,
+        service,
+        Utc::now().timestamp_millis(),
+        tx.as_deref_mut(),
     )
+    .await?
+    .payer(db, tx)
+    .await
 }
 
 async fn require_settlement_fleet(db: &Database) -> Result<(), Error> {
@@ -79,9 +83,9 @@ impl BillingService {
             return Err(Error::Unavailable);
         }
         let policy = require_policy(&self.db, &service.id, epoch.effective_at_ms, None).await?;
-        if epoch.account_ref != policy.payer {
-            return Err(Error::Unavailable);
-        }
+        policy
+            .require_selected(&self.db, &epoch.account_ref, None)
+            .await?;
         let wallet = self
             .db
             .collection::<BillingWallet>(WALLETS)
@@ -199,6 +203,12 @@ impl BillingService {
             )?,
         )
         .await?;
+        if fact.evidence_revision.0 > 1 && !plan.pure_decrease() {
+            proof
+                .prepaid
+                .require_selected(db, &proof.owner_id, None)
+                .await?;
+        }
         plan.check_buffer(proof.prepaid.buffer)?;
         let prepaid_buffer = if plan.needs_authority(db, context).await? {
             let buffer = self.prove_raw_debit(db, &proof, &row.receipt_id).await?;
@@ -271,6 +281,12 @@ impl BillingService {
         .await?;
         if plan.commitment()? != admission.plan.commitment()? {
             return Err(Error::Unavailable);
+        }
+        if !plan.pure_decrease() {
+            proof
+                .prepaid
+                .require_selected(db, &proof.owner_id, Some(session))
+                .await?;
         }
         if admission.prepaid_buffer.is_some() {
             self.recheck_raw_debit_rollout(db, &owner)

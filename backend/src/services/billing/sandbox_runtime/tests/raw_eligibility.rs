@@ -557,6 +557,77 @@ pub(super) async fn ready_fact(
 }
 
 #[tokio::test]
+async fn decreases_use_the_original_policy_and_increases_require_selection() {
+    let f = fixture("sandbox_priced_return").await;
+    let (producer, billing, mut event, mut bytes, mut statement) = ready_fact(&f).await;
+    assert!(billing.apply_sandbox_usage().await.unwrap());
+    let settings =
+        f.db.collection::<Document>(crate::models::sandbox_billing_settings::COLLECTION_NAME);
+    let policies = f.db.collection::<Document>(PREPAID_POLICIES);
+    let mut current = policies.find_one(doc! {}).await.unwrap().unwrap();
+    current.remove("_id");
+    current.insert("effective_at_ms", 2_000_i64);
+    current.insert("policy_version", "later");
+    current.insert("revision", 2_i64);
+    current.insert("buffer_credits", Credits::from_whole(1));
+    policies.insert_one(current).await.unwrap();
+    for (revision, cpu, change) in [
+        (2, 900, doc! {"$unset":{"fixture_payer":""}}),
+        (
+            3,
+            800,
+            doc! {"$set":{"fixture_payer":&f.owner,"standing_low_limit_credits":Credits::from_whole(1)}},
+        ),
+        (
+            4,
+            900,
+            doc! {"$set":{"standing_low_limit_credits":Credits::from_whole(1)}},
+        ),
+    ] {
+        settings
+            .update_one(doc! {"_id":&f.service.id}, change)
+            .await
+            .unwrap();
+        revise_event(&mut event, &bytes, revision, cpu, 256);
+        bytes = serde_json::to_vec(&event).unwrap();
+        accept_event(&f, &producer, &bytes).await;
+        statement = accept_statement(
+            &f,
+            &producer,
+            &corrected_statement(&event, &bytes, &statement, revision),
+        )
+        .await;
+        let id = event["event_id"].as_str().unwrap();
+        if revision == 4 {
+            assert!(billing.apply_sandbox_usage().await.is_err());
+            assert_eq!(
+                raw_event_status(&f.db.collection(EVENTS), id)
+                    .await
+                    .hold_reason
+                    .as_deref(),
+                Some("policy_unproven")
+            );
+            assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 10_560_000);
+            settings
+                .update_one(
+                    doc! {},
+                    doc! {"$set":{"standing_low_limit_credits":Credits::from_whole(5)}},
+                )
+                .await
+                .unwrap();
+            retry_raw_event(&f, id).await;
+        }
+        assert!(billing.apply_sandbox_usage().await.unwrap());
+        assert_eq!(raw_status(&f, id).await, FinancialStatus::Applied);
+        assert_eq!(
+            wallet(&f).await.pending_lago_debits.pico(),
+            i128::from(cpu) * 10_000 + 2_560_000
+        );
+    }
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn gift_race_split_replay_and_fractional_refund() {
     use crate::models::credit_grant::{COLLECTION_NAME as GRANTS, CreditGrant};
     let f = fixture("sandbox_split_race").await;
@@ -1044,7 +1115,12 @@ async fn pending_disk(confirm: bool, crossing_ms: i64) {
     let home = json!({"id":"home-fixture","generation":"1"});
     let mut previous = Vec::new();
     let mut proof = Vec::new();
-    for (revision, disk, running) in [(1_u64, 8_i64, false), (2, 4, false), (3, 4, true)] {
+    for (revision, disk, running) in [
+        (1_u64, 8_i64, false),
+        (2, 4, false),
+        (3, 4, true),
+        (4, 4, false),
+    ] {
         if revision > 1 {
             revise_event(&mut event, &previous, revision, u64::from(running), 0);
         }
@@ -1130,15 +1206,28 @@ async fn pending_disk(confirm: bool, crossing_ms: i64) {
                 i128::from(disk) * 10_000
             );
             assert_eq!((charge.base, charge.tax), (Credits::ZERO, Credits::ZERO));
-            assert!(saved.deliveries.is_empty());
-            for name in [USAGE, "billing_ledger"] {
+            if revision == 4 {
+                assert_eq!(saved.deliveries.len(), 1);
+                assert_eq!(saved.deliveries[0].quantity, -4);
+                assert_eq!(saved.deliveries[0].base.pico(), -40_000);
                 assert_eq!(
-                    f.db.collection::<Document>(name)
-                        .count_documents(doc! {})
+                    f.db.collection::<Document>(USAGE)
+                        .count_documents(doc! {"quantity":{"$lt":0}})
                         .await
                         .unwrap(),
-                    0
+                    2
                 );
+            } else {
+                assert!(saved.deliveries.is_empty());
+                for name in [USAGE, "billing_ledger"] {
+                    assert_eq!(
+                        f.db.collection::<Document>(name)
+                            .count_documents(doc! {})
+                            .await
+                            .unwrap(),
+                        0
+                    );
+                }
             }
             assert_eq!(wallet(&f).await.pending_lago_debits, Credits::ZERO);
             // Even without the original window the paused correction is sticky.
@@ -1154,6 +1243,18 @@ async fn pending_disk(confirm: bool, crossing_ms: i64) {
             assert!(charge.waived_reason.is_none());
             assert_eq!(saved.deliveries[0].quantity, 4);
             assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 50_000);
+            wallets
+                .update_one(
+                    doc! {},
+                    doc! {"$unset":{"cma_crossing":""},
+                    "$set":{"cma_restrictions":[{"start_ms":1999_i64,"end_ms":3000_i64}]}},
+                )
+                .await
+                .unwrap();
+            f.db.collection::<Document>(crate::models::sandbox_billing_settings::COLLECTION_NAME)
+                .update_one(doc! {}, doc! {"$unset":{"fixture_payer":""}})
+                .await
+                .unwrap();
         }
         let saved = SettlementState::capture(&f).await;
         assert!(

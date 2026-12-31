@@ -333,6 +333,11 @@ original grants in reverse order. Expired or reclaimed amounts receive a
 matching write-off. An increase uses current eligible gifts. Keep the
 original price, tax, provider target and the immutable service prepaid policy
 effective at the original epoch cutoff. Drift or ambiguous cutoffs hold work.
+When a correction lowers a charge without increasing any segment, the
+original policy governs the return even after deselection or a reduction
+of the standing low limit. Check the historical policy and lineage again
+in the transaction. Any increase still requires the current payer selection
+and a low limit that covers the pinned buffer.
 
 ### Confirming a crossing
 

@@ -24,7 +24,44 @@ pub(super) struct PrepaidLimit {
     effective_at_ms: i64,
     currency: String,
     pub(super) buffer: Credits,
-    pub(super) payer: String,
+}
+
+impl PrepaidLimit {
+    pub(super) async fn payer(
+        &self,
+        db: &Database,
+        session: Option<&mut ClientSession>,
+    ) -> Result<String, Error> {
+        let settings = db.collection::<Document>(SETTINGS);
+        let read = settings.find_one(doc! {"_id":&self.service_id});
+        let raw = match session {
+            Some(tx) => read.session(tx).await?,
+            None => read.await?,
+        }
+        .ok_or(Error::Unavailable)?;
+        let payer = selected_payer(&raw).ok_or(Error::Unavailable)?.to_owned();
+        let settings: SandboxBillingSettings =
+            from_document(raw).map_err(|_| Error::Unavailable)?;
+        if settings
+            .standing_low_limit_credits
+            .is_none_or(|low| low < self.buffer)
+        {
+            return Err(Error::Unavailable);
+        }
+        Ok(payer)
+    }
+
+    pub(super) async fn require_selected(
+        &self,
+        db: &Database,
+        owner: &str,
+        session: Option<&mut ClientSession>,
+    ) -> Result<(), Error> {
+        if self.payer(db, session).await.hold(Reason::PolicyUnproven)? != owner {
+            return Err(Error::Unavailable).hold(Reason::PolicyUnproven);
+        }
+        Ok(())
+    }
 }
 
 pub(super) async fn require_policy(
@@ -69,31 +106,14 @@ async fn read_policy(
             "service_id":service_id,"effective_at_ms":policy.effective_at_ms,
         })
         .limit(2);
-    let matches = match session.as_deref_mut() {
+    let matches = match session {
         Some(session) => at_cutoff.session(session).await?,
         None => at_cutoff.await?,
     };
-    if matches != 1 {
-        return Err(Error::Unavailable);
-    }
-    let settings = db.collection::<Document>(SETTINGS);
-    let read = settings.find_one(doc! {"_id":service_id});
-    let raw = match session {
-        Some(tx) => read.session(tx).await?,
-        None => read.await?,
-    }
-    .ok_or(Error::Unavailable)?;
-    let payer = selected_payer(&raw).ok_or(Error::Unavailable)?.to_owned();
-    let settings: SandboxBillingSettings = from_document(raw).map_err(|_| Error::Unavailable)?;
-    if policy.buffer_credits <= Credits::ZERO
-        || settings
-            .standing_low_limit_credits
-            .is_none_or(|low| low < policy.buffer_credits)
-    {
+    if matches != 1 || policy.buffer_credits <= Credits::ZERO {
         return Err(Error::Unavailable);
     }
     Ok(PrepaidLimit {
-        payer,
         id,
         service_id: service_id.to_owned(),
         version: policy.policy_version,
