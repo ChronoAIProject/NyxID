@@ -1120,6 +1120,17 @@ async fn propose(
     }
     let mut plan: Plan =
         serde_json::from_value(args["plan"].clone()).map_err(|_| Error::Invalid)?;
+    if plan.appoints()
+        && let Some(index) = plan
+            .agents
+            .iter()
+            .position(|a| a.reference == plan.coordinator && a.access.is_some())
+    {
+        return Err(schema::issue(
+            format!("agents[{index}].access"),
+            "unexpected_field",
+        ));
+    }
     plan.default_hire();
     plan.default_nyxbot(&chat.agent_id);
     let (head, prior) = if name == "draft_workspace" {

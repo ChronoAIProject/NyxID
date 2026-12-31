@@ -9091,20 +9091,36 @@ impl ToolSearch {
                 .is_some_and(|(hits, _)| hits == self.tokens.len())
     }
     pub fn rank(&self, name: &str, description: &str) -> Option<(usize, usize)> {
-        let haystack = format!("{name}\n{description}").to_lowercase();
-        let matched = self
-            .tokens
-            .iter()
-            .filter(|token| haystack.contains(token.as_str()))
-            .count();
-        let lowered_name = name.to_lowercase();
-        let in_name = self
-            .tokens
-            .iter()
-            .filter(|token| !FILLER_WORDS.contains(&token.as_str()))
-            .filter(|token| lowered_name.contains(token.as_str()))
-            .count();
-        (self.tokens.is_empty() || matched > 0).then_some((matched, in_name))
+        let name = name.to_lowercase();
+        let description = description.to_lowercase();
+        // A native tool's first line can summarize its purpose. Score it
+        // separately so "create" in one place and "agent" in the other
+        // don't outrank the tool that creates agents.
+        let summary = if name.starts_with("nyxid__")
+            && let Some((line, _)) = description.split_once('\n')
+        {
+            line.split_once("] ").map_or(line, |(_, text)| text)
+        } else {
+            ""
+        };
+        let mut matched = 0;
+        let mut in_name = 0;
+        let mut in_summary = 0;
+        for token in &self.tokens {
+            if name.contains(token.as_str()) {
+                in_name += 1;
+            } else if !description.contains(token.as_str()) {
+                continue;
+            }
+            matched += 1;
+            if summary
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| word == token)
+            {
+                in_summary += 1;
+            }
+        }
+        (self.tokens.is_empty() || matched > 0).then_some((matched, in_name.max(in_summary)))
     }
 }
 
@@ -9277,11 +9293,11 @@ pub fn search_all_tools_ranked(
     for service in services {
         for endpoint in &service.endpoints {
             let tool = search_tool_definition(service, endpoint);
-            if let Some((matched, in_name)) = matcher.rank(&tool.name, &tool.description) {
+            if let Some((matched, direct)) = matcher.rank(&tool.name, &tool.description) {
                 let order = candidates.len();
                 candidates.push((
                     matched,
-                    in_name,
+                    direct,
                     order,
                     service,
                     endpoint,
@@ -13230,6 +13246,19 @@ mod tests {
 
         assert!(
             matches!(error, AppError::BadRequest(msg) if msg.contains("Unsupported HTTP method for MCP endpoint"))
+        );
+    }
+
+    #[test]
+    fn only_whole_words_in_native_summaries_break_description_ties() {
+        let query = ToolSearch::new("assign");
+        let summary = "Assign work.\nUse the selected workspace.";
+        let incidental = query.rank("nyxid__list", "Read assignments.\nUse a workspace.");
+        assert!(query.rank("nyxid__create", summary) > incidental);
+        assert_eq!(query.rank("provider__create", summary), incidental);
+        assert_eq!(
+            query.rank("nyxid__list", "List work.\nAssign later."),
+            incidental
         );
     }
 

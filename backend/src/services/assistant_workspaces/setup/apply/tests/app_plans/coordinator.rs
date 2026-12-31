@@ -557,6 +557,17 @@ async fn review_expires_on_replacement_revision_or_demotion_and_is_unavailable_t
         send(&f, &auth, "appoint", &appoint()).await,
         Err(Error::Plan { .. })
     ));
+    for (field, value) in [("access", "workspace"), ("tools", "off")] {
+        let mut plan = appoint();
+        plan["plan"]["agents"][0][field] = json!(value);
+        assert_eq!(
+            Box::pin(propose(&f.state, &f.chat, "draft_workspace", &plan)).await,
+            Err(schema::issue(
+                format!("agents[0].{field}"),
+                "unexpected_field"
+            ))
+        );
+    }
     let card = review(&f, person, &appoint()).await;
     let id = proposal_id(&card);
     for key in ["coordinator", "revision"] {

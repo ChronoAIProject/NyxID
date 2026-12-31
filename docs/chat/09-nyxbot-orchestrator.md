@@ -146,6 +146,11 @@ collaboration-group, channel-chat and machine-setup tools, `update_settings` (ow
 settings, only when asked) and `channel_setup_guide` (the built-in channel setup
 procedure).
 
+`nyx__search_tools` ranks tools by how many query words match their names
+or descriptions. For ties, it counts matches in the tool name and whole
+words in a native tool's summary line above its instructions. It uses the
+higher of the two counts.
+
 [Workspace goals and live facts](14-guild.md#work-and-return-routing) use
 the actor-specific workspace tools. In a private chat, personal NyxBot can
 report on all the owner's workspace memberships even when another agent
@@ -161,8 +166,9 @@ the selected workspace. For a report of what got done or failed, read the
 same list with `finished`. Use `nyxid__guild_get_work` for detail. Only a
 complete empty workspace lookup warrants offering setup. For a requested
 goal use `nyxid__guild_create_work` once and report its receipt. The
-server selects the coordinator. The worker can use `nyxid__guild_list_agents`
-to divide its own assignment. Wait for push delivery.
+server selects the coordinator. Requests to hand work to an agent, assign
+a task or delegate a ticket use this same tool. The worker can use
+`nyxid__guild_list_agents` to divide its own assignment. Wait for push delivery.
 
 NyxBot only: `spawn_subagent` (name, description, services, account_read,
 specialty, optional model, task or standing_employee), `message_subagent` (runs in the specialist's home
@@ -287,8 +293,10 @@ A live owner turn in a private NyxBot conversation can use
 For a hire, inspect with `workspace_id` and `for_hire: true`. Follow
 `next_cursor` for the remaining departments. Draft once with that ID and
 `new_specialist` agents with `ref`, `name`, `job` and `department_id` from
-workspace facts. For an appointment set `coordinator` to one agent's
-`ref` and omit that agent's `department_id`. Use `new_specialist` with
+workspace facts. Include the person's requested `access` and `tools` on
+department hires for review on the card. For an appointment set
+`coordinator` to one agent's `ref` and omit that agent's `department_id`,
+`access` and `tools`. Use `new_specialist` with
 `name` or `specialist` with the person's inventory `id`. Include the
 one-line public job (up to 2,000 characters). The private card shows
 who is replaced and that the coordinator reads all work. The person
@@ -350,8 +358,9 @@ Inspect lists setup status and returns per-step progress for a proposal ID.
 When setup is stopped and the owner asks, inspect current workspace state
 before helping with unfinished steps using ordinary tools and their normal
 approvals. Verify uncertain outcomes first. Never restart a stopped job.
-`tools` and `mode` apply to organization agents only. For a personal agent
-the draft is refused with `organization_agents_only` and what to do instead.
+In `nyxid__draft_workspace_share`, `tools` and `mode` apply to organization
+agents only. For a personal agent the draft is refused with
+`organization_agents_only` and what to do instead.
 
 ### Notifications and owner digests
 

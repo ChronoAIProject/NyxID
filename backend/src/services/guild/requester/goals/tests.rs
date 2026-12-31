@@ -1328,6 +1328,7 @@ async fn private_workspace_search_finds_everyday_requests() {
             ("who is working on what", "nyxid__guild_list_open_work"),
             ("what is waiting for me", "nyxid__workspace_answer"),
             ("what needs me", "nyxid__workspace_answer"),
+            ("what do you need from me", "nyxid__workspace_answer"),
             ("list workspaces", "nyxid__guild_list_workspaces"),
             ("list agents", "nyxid__guild_list_agents"),
             ("add an agent", draft),
@@ -1347,6 +1348,8 @@ async fn private_workspace_search_finds_everyday_requests() {
             }
         }
         assert!(misses.is_empty(), "{}", misses.join("\n"));
+        let personal = mcp_service::search_all_tools(&services, "create an agent");
+        assert_eq!(personal.matches[0].name, "nyxid__spawn_subagent");
     })
     .await;
 }
