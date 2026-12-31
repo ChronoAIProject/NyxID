@@ -1,6 +1,8 @@
 //! An observation and its targeted hint are one durable operation. This path
 //! never reserves or consumes funds.
 mod crossing;
+#[cfg(test)]
+pub(crate) mod pair_fixture;
 mod refresh;
 pub(super) use refresh::Refresh;
 pub(super) mod rules;
