@@ -10,6 +10,8 @@ use std::time::Duration;
 mod decision;
 use decision::{Decision, Observation, Stage, decide};
 
+const START_FAILED: &str = "cma_agent_start_failed";
+
 fn failed(reason: &'static str) -> Error {
     Error::Reason(StatusCode::CONFLICT, reason)
 }
@@ -284,6 +286,11 @@ pub(super) async fn create(
                     "cma.failed_agent",
                     remote(value["agent_id"].as_str().ok_or(Error::Unavailable)?)?,
                 );
+                // Only an explicit failure with an ID permits another creation.
+                // A cancelled operation can also name an agent.
+                if value["status"] == "failed" {
+                    return Err(failed(START_FAILED));
+                }
             }
             return Err(error);
         }

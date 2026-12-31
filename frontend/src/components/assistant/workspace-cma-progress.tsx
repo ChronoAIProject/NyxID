@@ -5,7 +5,7 @@ import { accountKey, type Board } from "@/hooks/use-assistant-workspaces";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { ApiError } from "@/lib/api-error";
 import { CreationTerms, StepTitle } from "./workspace-cma-agent-terms";
-import { creationKey, notice, options, progress, reason, request, review, statusLabel, useRetryAfter, type Progress, type Review } from "./workspace-cma-creation";
+import { canCreateAgain, catalog, creationKey, notice, options, progress, reason, request, review, statusLabel, usePages, useRetryAfter, type Progress, type Review } from "./workspace-cma-creation";
 import { when } from "./workspace-cma-link";
 
 function observed(row: Progress) {
@@ -27,6 +27,17 @@ function phaseLabel(phase: Progress["phase"]) {
     case "agent_startup": return t("Starting the agent.");
     case "desktop_preparation": return t("Preparing the desktop.");
   }
+}
+
+function FailedStart({ board }: { board: Board }) {
+  const { data } = usePages(board, "", catalog);
+  const url = data?.pages[0]?.manage_url;
+  return <>
+    <p role="alert">{t("CMA couldn’t start this agent. It wasn’t linked to this workspace.")}</p>
+    {url && <a className="inline-block text-violet-deep underline" href={url} target="_blank" rel="noreferrer">
+      {t("Manage Sandboxes in CMA")}
+    </a>}
+  </>;
 }
 
 function deletedOnReview(error: unknown) {
@@ -124,9 +135,11 @@ export function CreationProgress({ board, view, back, existing, fromList, releas
     if (row?.status === "ready") releaseReady(job);
   }, [job, row?.status, releaseReady]);
   const done = row && row.status !== "running" && row.status !== "waiting";
-  const checkFirst = !!(row?.check_first || row?.slot_reason || row?.reason === "creation_cancellation_unavailable" ||
+  const retryable = !!row && canCreateAgain(row);
+  const failedStart = retryable && !!row.agent_id;
+  const checkFirst = !failedStart && !!(row?.check_first || row?.slot_reason || row?.reason === "creation_cancellation_unavailable" ||
     (row?.agent_id && row.status !== "ready" && done));
-  const again = !fromList && !checkFirst && (row?.status === "failed" || row?.status === "cancelled");
+  const again = !fromList && retryable;
   const expired = row?.status === "failed" && row.reason === "expired" && !checkFirst;
   const { user, revision, workspace } = board;
   useEffect(() => {
@@ -159,7 +172,7 @@ export function CreationProgress({ board, view, back, existing, fromList, releas
         {row.slot_reason && <p>{reason(row.slot_reason)}</p>}
       </div>
       <p className="tabular-nums">{t("Time elapsed · {{seconds}} s", { seconds: row.elapsed_seconds })}</p>
-      {row.status === "failed" && !expired && <p role="alert">{row.reason === "expired" && row.agent_id
+      {failedStart ? <FailedStart board={board} /> : row.status === "failed" && !expired && <p role="alert">{row.reason === "expired" && row.agent_id
         ? t("{{name}} exists in CMA. Setup timed out.", { name: row.name })
         : reason(row.reason) ?? t("Check CMA before trying again.")}</p>}
       {row.action === "sign_in" && <div className="space-y-2">

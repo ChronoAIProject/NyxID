@@ -44,11 +44,11 @@ const button = (name: string) => screen.getByRole("button", { name });
 const create = () => button("Create and link agent");
 const radio = (name: RegExp) => screen.getByRole("radio", { name });
 
-function show() {
+function show(trigger = "CMA agent") {
   render(<QueryClientProvider client={client}>
     <WorkspaceCmaAgents board={{ user: "owner", revision: getAssistantIdentityRevision(), workspace }} name="Studio" stopped={false} />
   </QueryClientProvider>);
-  fireEvent.click(button("CMA agent"));
+  fireEvent.click(button(trigger));
 }
 
 async function fill(rules = true) {
@@ -499,10 +499,7 @@ it.each([
   ["zh-TW", "CMA 代理程式", "新 CMA 代理程式", "使用現有的代理程式", "新沙箱"],
 ])("keeps the form before the existing link path in %s", async (lang, trigger, title, existing, box) => {
   await appI18n.changeLanguage(lang);
-  render(<QueryClientProvider client={client}>
-    <WorkspaceCmaAgents board={{ user: "owner", revision: getAssistantIdentityRevision(), workspace }} name="Studio" stopped={false} />
-  </QueryClientProvider>);
-  fireEvent.click(button(trigger));
+  show(trigger);
   await screen.findByText(box);
   const headings = screen.getAllByRole("heading").map(h => h.textContent);
   expect(headings).toEqual([trigger, title, existing]);
@@ -798,6 +795,86 @@ it.each([false, true])("keeps the expiry warning only for an uncertain sign-in w
   expect(screen.queryByText(/An agent may already exist/)).toBeNull();
   await createWithFreshKey();
   expect(writes).toHaveLength(2);
+});
+
+const startFailed: Progress = { ...running, status: "failed", reason: "cma_agent_start_failed", phase: null,
+  agent_id: "failed-agent", poll_after_seconds: null, can_cancel: false, check_first: true };
+
+it("offers a new key after a final CMA start failure and keeps the unlinked agent ID", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  await fill();
+  fireEvent.click(radio(/Build/));
+  await waitFor(() => expect(create()).toBeEnabled());
+  fireEvent.click(create());
+  await screen.findByText(/Starting the Sandbox/);
+  current = startFailed;
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  expect(await screen.findByText("failed-agent")).toBeVisible();
+  expect(screen.getByRole("alert")).toHaveTextContent("CMA couldn’t start this agent. It wasn’t linked to this workspace.");
+  expect(screen.queryByText(/An agent may already exist/)).toBeNull();
+  expect(await screen.findByRole("link", { name: "Manage Sandboxes in CMA" })).toHaveAttribute("href", catalogData.manage_url);
+  expect(writes).toHaveLength(1);
+  await createWithFreshKey();
+  expect(writes).toHaveLength(2);
+});
+
+it.each([
+  ["zh-CN", "CMA 智能体", "CMA 无法启动此智能体。它没有关联到此工作区。"],
+  ["zh-TW", "CMA 代理程式", "CMA 無法啟動此代理程式。它並未連結到此工作區。"],
+] as const)("shows a final CMA start failure without a valid catalog link in %s", async (language, trigger, message) => {
+  current = startFailed;
+  jobs = [current];
+  catalogData.manage_url = "javascript:invalid";
+  await appI18n.changeLanguage(language);
+  show(trigger);
+  expect(await screen.findByText(message)).toBeVisible();
+  await waitFor(() => expect(reads).toContain(base + "?workspace=" + workspace));
+  expect(screen.queryByRole("link")).toBeNull();
+  expect(screen.getByText("failed-agent")).toBeVisible();
+});
+
+it.each(["same", "different", "uncertain"])("verifies a lost confirmation after a final CMA start failure (%s replay)", async replay => {
+  await fill();
+  fireEvent.click(radio(/New Sandbox/));
+  post = () => {
+    current = startFailed;
+    jobs = [current];
+    throw new Error("lost");
+  };
+  fireEvent.click(create());
+  fireEvent.click(await screen.findByRole("button", { name: "Create again" }));
+  await waitFor(() => expect(create()).toBeEnabled());
+  expect(writes).toHaveLength(1);
+  if (replay === "different") current = { ...current, job: "other" };
+  if (replay === "uncertain") current = { ...current, reason: "expired" };
+  post = () => writes.at(-1)?.key === writes[0]?.key
+    ? Response.json(current)
+    : Response.json({ ...running, job: "second" }, { status: 202 });
+  fireEvent.click(create());
+  if (replay !== "same") {
+    await screen.findByText("failed-agent");
+    expect(writes).toHaveLength(2);
+    expect(writes[1]).toEqual(writes[0]);
+    return;
+  }
+  await screen.findByText(/Starting the Sandbox/);
+  expect(writes).toHaveLength(3);
+  expect(writes[1]).toEqual(writes[0]);
+  expect(writes[2]?.body).toEqual(writes[0]?.body);
+  expect(writes[2]?.key).not.toBe(writes[0]?.key);
+});
+
+it.each([
+  { permission: "unknown" }, { permission: "granted" }, { registration_id: "registration" },
+  { status: "cancelled" }, { step: "cma_permission" }, { agent_id: null },
+] as const)("guards a conflicting final CMA start failure (%j)", async override => {
+  current = { ...startFailed, ...override };
+  jobs = [current];
+  show();
+  await screen.findByRole("heading", { name: current.status === "cancelled" ? "Cancelled" : "Failed" });
+  expect(screen.queryByText("Create again")).toBeNull();
+  expect(screen.queryByText(/It wasn’t linked/)).toBeNull();
+  expect(writes).toHaveLength(0);
 });
 
 it("shows the ID from a failed operation before another creation", async () => {

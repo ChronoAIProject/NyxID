@@ -655,7 +655,18 @@ inconclusive. Only a successful receipt identifies the agent for permission.
 CMA accepts owner cancellation only before allocation. NyxID can stop linking
 after allocation, and even a failed lifecycle can name an agent. Show any
 agent ID from the exact cancellation reply or recovered creation journal
-with `check_first` and **Use one I already have**. This ID is for display only.
+with `check_first`. This ID is for display only. Offer **Use one I already have**
+unless the agent failed to start as described below.
+
+One final result allows a new creation after explicit confirmation. If the
+exact CMA operation ends as `failed` with a valid agent ID before permission
+or registration, the agent step reports `cma_agent_start_failed`. Keep
+`check_first: true` so the owner sees the result. The [form](05-frontend-ui.md#personal-cma-links)
+explains that the agent was never linked and offers **Create again** with
+a fresh key. The failed receipt cannot authorize a link or release a Sandbox
+reservation. A CMA `cancelled` result, an older failure without this reason,
+a lost reply and expiry do not qualify for this exception.
+
 A stopped job keeps the warning while its own key holds a place or has a
 bound Sandbox, even before recovery can identify the agent.
 A matching name or an early ID cannot identify success. No model, app, key

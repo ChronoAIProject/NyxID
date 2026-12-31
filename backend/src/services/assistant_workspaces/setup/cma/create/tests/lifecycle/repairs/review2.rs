@@ -52,6 +52,16 @@ async fn failed_operations_keep_only_a_display_id() {
             let v = progress(&t.state, &h).await.unwrap();
             assert_eq!(v["status"], "failed");
             assert_eq!(v["agent_id"], "writer");
+            let reason = if outcome == "failed" {
+                "cma_agent_start_failed"
+            } else if status == 429 {
+                LIMIT
+            } else {
+                "cma_creation_failed"
+            };
+            assert_eq!(v["reason"], reason);
+            assert_eq!(v["step"], "cma_agent");
+            assert!(v["registration_id"].is_null());
             assert_eq!(v["check_first"], true);
             assert_eq!(v["permission"], "none");
             let (run, c) = parts(&h).unwrap();

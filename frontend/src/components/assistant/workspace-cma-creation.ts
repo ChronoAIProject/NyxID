@@ -88,6 +88,17 @@ export const progress = job.extend({
 export type Progress = z.infer<typeof progress>;
 export type Review = z.infer<typeof review>;
 
+// The button and a replay after a lost reply must agree about this exact job.
+export function canCreateAgain(row: Progress) {
+  if (row.permission !== "none" || row.registration_id || row.expires_at) return false;
+  if (row.reason === "cma_agent_start_failed") {
+    return row.status === "failed" && row.step === "cma_agent" && !!row.agent_id &&
+      !row.can_cancel && row.poll_after_seconds === null && !row.action;
+  }
+  return (row.status === "failed" || row.status === "cancelled") && !row.agent_id &&
+    !row.check_first && !row.slot_reason && row.reason !== "creation_cancellation_unavailable";
+}
+
 export const options = { gcTime: 0, retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
 export const creationKey = (board: Board) => [...accountKey(board), board.workspace, "cma-creations"];
 
@@ -240,10 +251,9 @@ export function useCreation(board: Board) {
       let data = await send();
       // If the first confirmation was lost, replay its key before honoring a
       // new submission after Ready or Create again. Never guess by name.
-      if (previous && data.job === previous.job && !data.check_first && !data.slot_reason &&
-          (previous.ready ? data.status === "ready" :
-            (data.status === "failed" || data.status === "cancelled") && !data.agent_id &&
-            data.permission === "none" && data.reason !== "creation_cancellation_unavailable")) {
+      if (previous && data.job === previous.job && (previous.ready
+        ? data.status === "ready" && !data.check_first && !data.slot_reason
+        : canCreateAgain(data))) {
         releaseJob(data.job);
         data = await send();
       }

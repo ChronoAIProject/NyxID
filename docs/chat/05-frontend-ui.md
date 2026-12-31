@@ -1224,15 +1224,24 @@ Explain who pays, owner-only assignment, the connection change if any, the
 rules and chat visibility below. Permission lasts from grant. Unlinking
 leaves the agent in CMA. Keep one request key for the same submission across
 retries and reloads. Release the matching key when progress or history reports
-that job ready. Offer **Create again** with the draft only after a definite
-failure or cancellation with no possible agent. Release only the key from
-that job’s receipt. If the confirmation reply was lost, verify the job ID
-with the saved key on the next matching submission. Start another job only
-after the person saw **Ready** or chose **Create again** for that exact job.
+that job ready. Offer **Create again** with the draft after a definite
+failure or cancellation with no possible agent. There is one exception for
+a known agent. On a final `cma_agent_start_failed` result at the agent step
+with an ID, no permission and no registration, show the ID and explain that
+CMA could not start the agent and NyxID did not link it. Show
+**Manage Sandboxes in CMA** when the catalog supplies a valid link. Offer
+**Create again** in the original workspace. The person must confirm the new
+creation and the current Sandbox choice must still be available.
+
+Release only the key from that job’s receipt. If the confirmation reply was
+lost, verify the job ID and result with the saved key on the next matching
+submission. Start another job only after the person saw **Ready** or chose
+**Create again** for that exact job.
 Reading history alone preserves an unconfirmed key. Resume running and waiting
 jobs. Automatically open a finished job marked `check_first` only when it is
 the newest request. Older results remain in **Recent requests**. When an
-agent may already exist, warn the person and show **Use one I already have**.
+agent may already exist and the result is uncertain, warn the person and
+show **Use one I already have**.
 Show the agent ID on failed or cancelled jobs. When CMA reports an agent
 after cancellation, explain that linking stopped and refresh the inventory.
 Refresh progress if the review reports that the agent was deleted.
