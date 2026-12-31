@@ -9,6 +9,19 @@ function present(collection, filter) {
   ], { readConcern: { level: "majority" }, maxTimeMS: 10000 }).hasNext();
 }
 
+// There is no final cutoff for late facts or corrections. A closed period
+// can still waive a whole interval, even when today's queue is empty.
+function restrictionPeriodCount() {
+  const totals = db.getCollection("billing_wallet").aggregate([
+    { $match: { cma_restrictions: { $exists: true } } },
+    { $group: { _id: null, periods: { $sum: { $size: "$cma_restrictions" } } } },
+  ], { readConcern: { level: "majority" }, maxTimeMS: 10000 }).toArray();
+  if (totals.length === 0) return 0;
+  const count = Number(totals[0].periods);
+  if (!Number.isSafeInteger(count) || count < 0) throw new Error("Unknown period count");
+  return count;
+}
+
 let result;
 try {
   db.getMongo().setReadPref("primary");
@@ -34,6 +47,7 @@ try {
       operation: "raw_usage_v2",
       metric: { $in: ["sandbox_cpu_millis_seconds", "sandbox_memory_mib_seconds", "sandbox_disk_gib_seconds"] },
     }),
+    restrictionPeriodCount: restrictionPeriodCount(),
     crossingPresent: present("billing_wallet", { cma_crossing: { $exists: true } }),
     walletPairPresent: present("billing_wallet", { cma_wallet_pair: { $exists: true } }),
     walletRevisionPresent: present("billing_wallet", { sandbox_financial_revision: { $exists: true } }),

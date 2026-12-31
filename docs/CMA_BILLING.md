@@ -943,7 +943,10 @@ includes automatic rollback and manual recovery. The controller uses reviewed
 candidate-build capability evidence and serializes this decision with raw
 financial activation. The preflight refuses on any durable financial floor, raw
 financial evidence, either wallet field `cma_crossing` or `cma_wallet_pair`,
-or unknown state. The refusal persists after
+any stored restriction period, or unknown state. `restrictionPeriodCount`
+counts open and closed periods without reporting owner IDs. Late facts
+and corrections have no final cutoff, so even a closed period can still
+waive disk. An empty array contributes zero. The refusal persists after
 either raw switch is turned off and after the delivery queue drains. Keep debit
 disabled throughout a clean downgrade. Resume partially settled events under
 v4 with their existing evidence and floor. No historical usage is backcharged.
