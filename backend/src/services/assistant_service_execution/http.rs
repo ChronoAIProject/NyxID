@@ -716,13 +716,30 @@ async fn check_http_projected_inner(
             .as_object_mut()
             .expect("operation object")
             .remove("body");
-        let mut selected_filter = scope(chat)?;
-        selected_filter.insert("kind", "selection");
-        let selected = state
+        // A resumed choice can carry the original input. Read both sources
+        // in the same live scope, preserving that choice's precedence. Later
+        // selection and consent checks still read their own current rows.
+        let mut filter = scope(chat)?;
+        filter.insert("kind", doc! {"$in":["selection","input_admission"]});
+        let evidence: Vec<Document> = state
             .db
             .collection::<Document>(COLLECTION)
-            .find_one(selected_filter)
+            .find(filter)
+            .projection(doc! {"kind":1,"operation.kind":1,
+            "operation.input_admission":1,"input_admission":1})
+            .limit(3)
+            .await?
+            .try_collect()
             .await?;
+        let unique = |kind: &str| -> AppResult<Option<&Document>> {
+            let mut rows = evidence.iter().filter(|r| r.get_str("kind") == Ok(kind));
+            let row = rows.next();
+            if rows.next().is_some() {
+                return Err(AppError::AssistantModelAuthorityChanged);
+            }
+            Ok(row)
+        };
+        let selected = unique("selection")?;
         let inherited = selected
             .as_ref()
             .and_then(|row| row.get_document("operation").ok())
@@ -731,32 +748,23 @@ async fn check_http_projected_inner(
             .map(str::to_owned);
         let input_admission = if let Some(inherited) = inherited {
             inherited
+        } else if let Some(input) = unique("input_admission")? {
+            input
+                .get_str("input_admission")
+                .map_err(|_| AppError::Forbidden("Invalid input admission".into()))?
+                .to_owned()
         } else {
-            let mut filter = scope(chat)?;
-            filter.insert("kind", "input_admission");
-            if let Some(input) = state
-                .db
-                .collection::<Document>(COLLECTION)
-                .find_one(filter)
-                .await?
-            {
-                input
-                    .get_str("input_admission")
-                    .map_err(|_| AppError::Forbidden("Invalid input admission".into()))?
-                    .to_owned()
-            } else {
-                // Rolling compatibility for turns admitted before this version.
-                // Only the first server-stored initiating message is eligible.
-                let input = state.db.collection::<Document>("assistant_messages").find_one(doc! {
+            // Rolling compatibility for turns admitted before this version.
+            // Only the first server-stored initiating message is eligible.
+            let input = state.db.collection::<Document>("assistant_messages").find_one(doc! {
                     "user_id": &chat.user_id, "conversation_id": &chat.conversation_id, "turn_id": &chat.turn_id,
                     "role": {"$in": ["user", "event", "orchestrator", "group", "trigger"]},
                 }).sort(doc! {"seq": 1}).await?
                     .ok_or_else(|| AppError::Forbidden("Model use needs a server-admitted turn input".into()))?;
-                digest(
-                    json!({"id": input.get_str("_id").ok(), "turn_id": &chat.turn_id,
+            digest(
+                json!({"id": input.get_str("_id").ok(), "turn_id": &chat.turn_id,
                     "origin": input.get("origin"), "text": input.get_str("text").ok()}),
-                )
-            }
+            )
         };
         operation["input_admission"] = json!(input_admission);
         let mut grant_filter = scope(chat)?;

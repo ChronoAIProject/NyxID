@@ -745,14 +745,16 @@ async fn platform_model_case(change: Option<ModelChange>) {
         .unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
     let router = super::super::curation_tests::router(&f.state);
-    let request = axum::http::Request::post(format!("/api/v1/proxy/s/{}/responses", model.slug))
-        .header("authorization", format!("Bearer {}", key.as_str()))
-        .header("content-type", "application/json")
-        .body(axum::body::Body::from(
-            json!({"model":"gpt-5.6-sol","input":"hello","store":false}).to_string(),
-        ))
-        .unwrap();
-    let pending = ADMISSION.scope((), router.oneshot(request));
+    let request = || {
+        axum::http::Request::post(format!("/api/v1/proxy/s/{}/responses", model.slug))
+            .header("authorization", format!("Bearer {}", key.as_str()))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({"model":"gpt-5.6-sol","input":"hello","store":false}).to_string(),
+            ))
+            .unwrap()
+    };
+    let pending = ADMISSION.scope((), router.clone().oneshot(request()));
     tokio::pin!(pending);
     let wallets = db.collection::<BillingWallet>("billing_wallet");
     let meters = db.collection::<Document>("usage_meter");
@@ -820,6 +822,21 @@ async fn platform_model_case(change: Option<ModelChange>) {
         .await
         .unwrap();
     let observed = std::mem::take(&mut *commands.lock().unwrap());
+    if change.is_none() {
+        verify_route_reads(&observed, true);
+        for _ in 0..2 {
+            let response = ADMISSION
+                .scope((), router.clone().oneshot(request()))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            axum::body::to_bytes(response.into_body(), 1_000_000)
+                .await
+                .unwrap();
+            let repeat = std::mem::take(&mut *commands.lock().unwrap());
+            verify_route_reads(&repeat, false);
+        }
+    }
     server.abort();
     if let Some(change) = change {
         assert!(status.is_client_error(), "{change:?}: {status}");
@@ -871,8 +888,9 @@ async fn platform_model_case(change: Option<ModelChange>) {
         ("find assistant_settings", 1),
         ("find api_keys", 14),
         ("find user_services", 23),
-        ("find assistant_agent_credentials", 2),
-        ("aggregate assistant_agent_credentials", 12),
+        // One former standalone read now joins the key and thread.
+        ("find assistant_agent_credentials", 1),
+        ("aggregate assistant_agent_credentials", 13),
         // The initial execution binding now uses the same catalog join.
         ("aggregate downstream_services", 9),
         ("find user_endpoints", 6),
@@ -898,4 +916,35 @@ async fn platform_model_case(change: Option<ModelChange>) {
         2
     );
     eprintln!("{observed:?}");
+}
+
+fn verify_route_reads(observed: &Commands, first: bool) {
+    assert!(observed.sent && observed.pending.is_empty());
+    let ops = &observed.started;
+    let index = |from: usize, name: &str| {
+        from + ops[from..]
+            .iter()
+            .position(|(_, command)| command == name)
+            .unwrap_or_else(|| panic!("missing {name}: {observed:?}"))
+    };
+    let input = index(0, "find assistant_service_execution");
+    let candidates = index(input, "find downstream_services");
+    assert!(
+        candidates + 1 - input <= if first { 13 } else { 12 },
+        "decision: {observed:?}"
+    );
+    let route = index(candidates, "aggregate assistant_service_execution");
+    let ready = index(route, "find security_rollouts");
+    assert!(ready + 1 - route <= 6, "owner route: {observed:?}");
+    let marker = index(route, "update usage_meter");
+    let updates = ops[route..marker]
+        .iter()
+        .filter(|(_, cmd)| {
+            matches!(
+                cmd.as_str(),
+                "update assistant_conversations" | "update assistant_agents"
+            )
+        })
+        .count();
+    assert_eq!(updates, if first { 2 } else { 0 }, "{observed:?}");
 }

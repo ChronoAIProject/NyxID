@@ -174,6 +174,12 @@ credential generation and original server-admitted input. Model/tool/model round
 may change prompts and transport tracing within that grant. A new turn, model,
 semantic target/header or authority/config change requires fresh admission.
 Personal stateless model calls preserve existing no-extra-prompt behavior.
+A resumed selection's admitted input takes precedence over the current input.
+Each personal decision reads live owner, key and thread evidence, including the
+confirmation mode. Route persistence independently checks the current model
+attempt, live thread, agent, direct connection, and absence of an override.
+Other routes use the full identity reader. Both paths bind the same durable
+credential revision and avoid rewriting an unchanged owner route.
 Organization instruction cards derive their mode-independent identity and
 the mode-sensitive execution binding from one live projection. Resuming a
 card compares the supported formats against one new projection.
