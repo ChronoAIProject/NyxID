@@ -276,6 +276,7 @@ sequenceDiagram
   also **reconciles bidirectionally** (`sum(usage_meter)` vs Lago `current_usage` per customer) and
   **dead-letters + alerts** persistently-rejected rows rather than retrying forever (Hard req. 11).
   Answers that say nothing about the row itself (401, 403, 408, 429 and 5xx) are retried.
+  An answer to a read that is not complete, valid JSON is an error and never counts as an empty result.
 - If Lago is **unreachable**: balance reads serve the last-known _shared-store_ value; entitlement
   fails closed and prepaid-at-zero fails closed; card-backed funding fails open up to the overdraft
   cap (D4). Queued usage replays when Lago returns.
