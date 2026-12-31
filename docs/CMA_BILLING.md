@@ -958,9 +958,22 @@ for marked wallets require this fleet evidence. Settlement checks readiness
 before provider calls and again at the start of the fact transaction.
 The selected payer's observation and balance refresh check live support
 and durable activation in the writing transaction. While readiness is
-missing, standing returns 503. A wallet without a Sandbox financial revision
-still receives ordinary top-ups. A refresh removes any saved pair, clears a
-recovered crossing and installs no new evidence.
+missing, the selected payer's standing returns 503. A wallet without a
+Sandbox financial revision still receives ordinary top-ups. A refresh
+removes any saved pair, clears a recovered crossing and installs no new
+evidence.
+
+With debit off or for anyone outside the selection, standing remains
+available during rollout. Before durable v4 activation, the writer publishes
+standing, revisions, `restricted_since_revision` and hints as on v3.
+It leaves `cma_restrictions` untouched. Resolution of a crossing remains
+independent of period storage. Opening or closing a period requires the
+activation record in the writing transaction. Once activated, these
+observations keep recording periods through gaps in live support. The
+next GET or worker observation adopts a restriction inherited from v3
+with a start time of zero, even when the answer is unchanged. Adoption
+alone leaves the revision and hint count unchanged.
+
 The first raw financial transaction writes the permanent
 `sandbox_raw_financial_protocol_v3` floor. Waivers, refunds and net-zero facts with
 delivery components also establish the floor. Shadow-only applications stay

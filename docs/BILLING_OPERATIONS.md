@@ -773,6 +773,11 @@ Without an active debit a restriction would skip the wallet confirmation.
 No crossing is saved until the receiver is set. Clearing it automatically
 removes pending crossings and preserves restriction history.
 
+A v3 standing record alone passes the rollback preflight.
+After activation, even with debit off, the next observation can store
+a period for an existing restriction and block downgrade. Check the
+[CMA rollout and rollback rules](CMA_BILLING.md#rollout-and-remaining-launch-work).
+
 With raw debit enabled, the one-second pass shares the maintenance lease.
 It checks for a new crossing after settlement and sends up to 100 raw rows.
 Check `sandbox_application` and `sandbox_delivery` separately. A pending

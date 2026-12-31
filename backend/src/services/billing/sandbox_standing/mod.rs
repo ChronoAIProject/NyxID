@@ -343,8 +343,7 @@ async fn publish(
         sandbox_runtime::fence_producer(db, tx, producer).await?;
     }
     decision
-        .history
-        .observe(db, tx, owner, answer.reason, at.timestamp_millis())
+        .observe_history(db, tx, owner, at.timestamp_millis())
         .await?;
     if decision.changed() {
         let mut filter = doc! {"owner_id":owner};
@@ -475,23 +474,26 @@ impl RestrictionHistory {
             .as_ref()
             .filter(|_| reason != Reason::NotBilled)
     }
+}
 
-    pub async fn observe(
+impl snapshot::Decision {
+    async fn observe_history(
         &self,
         db: &Database,
         tx: &mut ClientSession,
         owner: &str,
-        reason: Reason,
         at: i64,
     ) -> AppResult<()> {
-        let resolved = self.resolved_crossing(reason);
-        let mut update = if !self.needs_transition(reason) {
+        let reason = self.answer.reason;
+        let history = &self.history;
+        let resolved = history.resolved_crossing(reason);
+        let mut update = if !self.write_period {
             if resolved.is_none() {
                 return Ok(());
             }
             doc! {}
-        } else if self.legacy || reason.is_restricted() {
-            let start = if self.legacy {
+        } else if history.legacy || reason.is_restricted() {
+            let start = if history.legacy {
                 0
             } else {
                 resolved.map_or(at, |c| c.at_ms)
@@ -499,11 +501,11 @@ impl RestrictionHistory {
             let end = (reason == Reason::Ok).then_some(at);
             doc! {"$push":{"cma_restrictions":{"start_ms":start,"end_ms":end}}}
         } else {
-            let index = self.periods.len() - 1;
+            let index = history.periods.len() - 1;
             let mut fields = doc! {};
             fields.insert(
                 format!("cma_restrictions.{index}.end_ms"),
-                at.max(self.periods[index].start_ms.saturating_add(1)),
+                at.max(history.periods[index].start_ms.saturating_add(1)),
             );
             doc! {"$set":fields}
         };

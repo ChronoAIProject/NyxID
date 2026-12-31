@@ -228,9 +228,12 @@ and missing declared names can converge after the settle period.
   declared roster. All standing readers and balance writers must understand
   pending `cma_crossing` records and the exact `cma_wallet_pair` bound to
   `balance_synced_at` and `balance_credits`. A v3 replica or duplicate replica
-  name blocks v4 readiness. Keep raw debit disabled through the rollout. A
-  pending crossing or stored pair alone blocks downgrade even before the
-  first debit writes the permanent `sandbox_raw_financial_protocol_v3` floor. See
+  name blocks v4 readiness. Keep raw debit disabled through the rollout.
+  The selected payer's standing requires both checks. For other observations,
+  durable activation alone gates storage of restriction periods so that
+  history continues during live support gaps. A pending crossing, stored
+  pair or stored period blocks downgrade even before the first debit
+  writes the permanent `sandbox_raw_financial_protocol_v3` floor. See
   [CMA billing rollout](CMA_BILLING.md#rollout-and-remaining-launch-work).
 
 Soft gates retain legacy fallback on hard support loss. Existing authorization,
