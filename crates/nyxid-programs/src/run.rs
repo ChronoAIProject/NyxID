@@ -8,7 +8,6 @@ use crate::{
 use futures::{StreamExt, stream};
 use program_engine::{Data, Entry, Limits, Outcome, Program, Replay, Request};
 use serde_json::Value;
-use std::time::Duration;
 
 const MISMATCH: Failure = Failure("replay_mismatch");
 const TIME: Failure = Failure("time_limit");
@@ -64,6 +63,7 @@ struct Execution<'a, L> {
     fed: u32,
     bytes: u64,
     active: ActiveTime,
+    charged: std::collections::BTreeSet<u32>,
     position: Option<u32>,
     ended: bool,
     parked: bool,
@@ -154,7 +154,7 @@ fn disposition(reply: &Reply) -> Disposition {
         Reply::Known(Err(_)) => Disposition::ToolError,
         Reply::Refused(_) | Reply::Stopped(_) => Disposition::NotSent,
         Reply::Failed(_) => Disposition::Failed,
-        Reply::Wait(p) if p.background => Disposition::Background,
+        Reply::Wait(p) if p.receipt_only() => Disposition::Background,
         Reply::Wait(_) => Disposition::Wait,
     }
 }
@@ -253,16 +253,25 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
             Selection::Acquired(s) => s,
             Selection::Waiting(wait) => {
                 let pending = &wait.pending;
-                let resolution = if self.clock.now_ms() >= pending.expires_ms {
-                    Resolution {
-                        decision: Decision::Expired,
-                        receipt: None,
-                    }
+                // The prompt deadline limits permission to start. A receipt
+                // describes work already owned by a separate dispatcher.
+                let (resolution, decision) = if pending.receipt_only() {
+                    let r = self.tools.decision(pending).await?;
+                    let decision = r.decision;
+                    (r, decision)
                 } else {
-                    self.tools.decision(pending).await?
+                    let r = if self.clock.now_ms() >= pending.expires_ms {
+                        Resolution {
+                            decision: Decision::Expired,
+                            receipt: None,
+                        }
+                    } else {
+                        self.tools.decision(pending).await?
+                    };
+                    let decision =
+                        rules::resume(r.decision, self.clock.now_ms(), pending.expires_ms);
+                    (r, decision)
                 };
-                let decision =
-                    rules::resume(resolution.decision, self.clock.now_ms(), pending.expires_ms);
                 let parked = Call {
                     effect: if wait.read {
                         Effect::Read
@@ -270,7 +279,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                         Effect::Change
                     },
                     matched: true,
-                    state: if pending.background {
+                    state: if pending.receipt_only() {
                         State::Background
                     } else {
                         State::Waiting
@@ -289,22 +298,6 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                         };
                         let out =
                             answer::failure(&wait.id, wait.counts, failure, Some(wait.position));
-                        if pending.background && !wait.read && decision != Decision::Denied {
-                            // A lost receipt or an expired poll cannot prove
-                            // that the owner did not send this operation.
-                            if let rules::Finish::Unknown(_) = rules::finish(&[parked], false) {
-                                let mut counts = wait.counts;
-                                counts.changes += 1;
-                                let unknown = answer::failure(
-                                    &wait.id,
-                                    counts,
-                                    Failure("outcome_unknown"),
-                                    Some(wait.position),
-                                );
-                                self.journal.stop(&program, &data, &wait, &unknown).await?;
-                                return Ok(unknown);
-                            }
-                        }
                         self.journal.stop(&program, &data, &wait, &out).await?;
                         return Ok(out);
                     }
@@ -382,7 +375,8 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
             calls: vec![],
             fed: 0,
             bytes: 0,
-            active: ActiveTime { start, prior: 0 },
+            active: ActiveTime::new(start),
+            charged: Default::default(),
             position: None,
             ended: false,
             parked: false,
@@ -499,6 +493,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
             }
         }
         r.history.progress.ready.retain(|(n, _)| *n > r.fed);
+        r.history.progress.reads.retain(|(n, _)| *n > r.fed);
         for p in &r.history.prepared {
             let n = p.request.n;
             let mut call = Call {
@@ -525,7 +520,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                 r.history.progress.ready.retain(|(i, _)| *i != n);
                 if n > r.fed
                     && p.binding.read
-                    && p.continuation.as_ref().is_some_and(|d| d.background)
+                    && p.continuation.as_ref().is_some_and(|d| d.receipt_only())
                 {
                     // A crash between claiming a receipt and recording it
                     // loses a read. The background owner cannot be retried.
@@ -584,6 +579,20 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
         Ok(replay)
     }
 
+    async fn admit_call(&self, r: &mut Execution<'_, J::Lease>, n: u32) -> Result<()> {
+        if r.charged.insert(n) {
+            let remaining = r.charge_time(self.clock.now_ms())?;
+            tokio::time::timeout(
+                std::time::Duration::from_millis(remaining),
+                self.tools.admit_call(),
+            )
+            .await
+            .map_err(|_| TIME)??;
+            r.charge_time(self.clock.now_ms())?;
+        }
+        Ok(())
+    }
+
     async fn drive(&self, r: &mut Execution<'_, J::Lease>) -> Result<Output> {
         let mut restored = self.restore(r).await?;
         let bindings = r.program.bindings.to_json();
@@ -626,6 +635,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                 if !names.iter().any(|b| b[0] == ask.name) {
                     return Err(Failure("invalid_binding"));
                 }
+                self.admit_call(r, ask.n).await?;
                 let prepared = Prepared {
                     request: ask.clone(),
                     binding: self.tools.prepare(ask).await?,
@@ -641,14 +651,11 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                 r.history.prepared.push(prepared);
                 r.history.entries.push(Entry::Ask(ask.clone()));
             }
-            if replay.issued as usize != r.calls.len()
-                || !replay.open.iter().copied().eq(r.fed + 1..=replay.issued)
-            {
-                return Err(MISMATCH);
-            }
+            let checked = replay.issued as usize == r.calls.len()
+                && replay.open.iter().copied().eq(r.fed + 1..=replay.issued);
             loop {
                 r.position = Some(r.fed + 1);
-                let action = rules::next(&r.calls, r.fed, true, false);
+                let action = rules::next(&r.calls, r.fed, checked, r.ended);
                 match action {
                     Action::Await(n) => {
                         let Some((_, Reply::Wait(p))) =
@@ -683,6 +690,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                             self.journal.answer(r.lease(), n, &answer).await?;
                         }
                         r.history.entries.push(Entry::Answer(n, answer));
+                        r.history.progress.reads.retain(|(pos, _)| *pos != n);
                         r.fed = n;
                         r.position = None;
                         break;
@@ -696,7 +704,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
 
     async fn check_continuation(&self, p: &Prepared) -> Result<()> {
         if let Some(pending) = &p.continuation {
-            if pending.background {
+            if pending.receipt_only() {
                 return Err(MISMATCH);
             }
             let grant = self.tools.decision(pending).await?;
@@ -761,6 +769,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
         let n = rules::position(&marker);
         let index = n as usize - 1;
         r.charge_time(self.clock.now_ms())?;
+        self.admit_call(r, n).await?;
         let p = &r.history.prepared[index];
         self.tools.live().await?;
         if self.tools.prepare(&p.request).await? != p.binding {
@@ -797,13 +806,17 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
             }
         };
         let send = rules::send(permit);
-        let reply = tokio::time::timeout(
-            Duration::from_millis(time.min(limits::SERVICE_MS)),
-            self.tools
-                .call(r.lease(), &r.history.prepared[send as usize - 1], r.active),
-        )
-        .await
-        .unwrap_or_else(|_| Reply::Failed(answer::failed(None)));
+        let clock = r.active.for_call();
+        let reply = clock
+            .timed(
+                time,
+                self.tools.call(
+                    r.lease(),
+                    &r.history.prepared[send as usize - 1],
+                    clock.clone(),
+                ),
+            )
+            .await;
         let state =
             rules::step(r.calls[index], Event::Settle(disposition(&reply))).ok_or(MISMATCH)?;
         let settled = match &reply {
@@ -842,11 +855,13 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
     async fn reads(&self, r: &mut Execution<'_, J::Lease>, first: u32, count: u32) -> Result<()> {
         let end = first + count - 1;
         for n in first..=end {
+            self.admit_call(r, n).await?;
             let call = &mut r.calls[n as usize - 1];
             call.state = rules::step(*call, Event::Schedule).ok_or(MISMATCH)?;
         }
         r.charge_time(self.clock.now_ms())?;
-        let active = r.active;
+        let meter = r.active.clone();
+        let active = &meter;
         r.history
             .progress
             .reads
@@ -873,31 +888,43 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                 if time == 0 {
                     return Err(TIME);
                 }
-                let reply = tokio::time::timeout(
-                    Duration::from_millis(limits::SERVICE_MS.min(time)),
-                    self.tools.call(lease, &p, active),
-                )
-                .await
-                .unwrap_or_else(|_| Reply::Failed(answer::failed(None)));
+                let clock = active.for_call();
+                let reply = clock
+                    .timed(time, self.tools.call(lease, &p, clock.clone()))
+                    .await;
                 Ok::<_, Failure>((p.request.n, reply))
             })
             .buffer_unordered(limits::READS);
-        futures::pin_mut!(calls);
-        let mut failure = None;
-        while let Some(result) = calls.next().await {
-            match result {
-                Ok((n, reply)) => {
-                    let call = &mut r.calls[n as usize - 1];
-                    call.state =
-                        rules::step(*call, Event::Settle(disposition(&reply))).ok_or(MISMATCH)?;
-                    r.history.progress.ready.push((n, reply));
-                    bound_buffer(r.bytes, &mut r.history.progress.ready);
-                    let _ = r.charge_time(self.clock.now_ms());
-                    self.journal.progress(lease, &r.history.progress).await?;
-                }
-                Err(e) => failure = Some(e),
+        // A sibling may hold the database connection needed by the journal.
+        // Keep polling it while writing each settlement. The channel holds
+        // at most one read group and both futures drop with the lease.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(limits::READS);
+        let drain = async move {
+            futures::pin_mut!(calls);
+            while let Some(result) = calls.next().await {
+                tx.send(result).await.map_err(|_| STORAGE)?;
             }
-        }
+            Ok::<_, Failure>(())
+        };
+        let record = async {
+            let mut failure = None;
+            while let Some(result) = rx.recv().await {
+                match result {
+                    Ok((n, reply)) => {
+                        let call = &mut r.calls[n as usize - 1];
+                        call.state = rules::step(*call, Event::Settle(disposition(&reply)))
+                            .ok_or(MISMATCH)?;
+                        r.history.progress.ready.push((n, reply));
+                        bound_buffer(r.bytes, &mut r.history.progress.ready);
+                        let _ = r.charge_time(self.clock.now_ms());
+                        self.journal.progress(lease, &r.history.progress).await?;
+                    }
+                    Err(e) => failure = Some(e),
+                }
+            }
+            Ok::<_, Failure>(failure)
+        };
+        let (_, failure) = tokio::try_join!(drain, record)?;
         r.check_group()?;
         if let Some(err) = failure {
             return Err(err);

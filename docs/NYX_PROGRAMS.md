@@ -89,13 +89,28 @@ Quota is per authenticated caller across sessions and replicas. Its key binds
 the tenant, actor, effective principal and credential identity, including an
 agent key or login child where applicable. Matching also binds the verified
 authority generation, agent, audience, conversation and task or workspace job
-lineage where present. Include the source turn when one exists. Only an
-authenticated continuation can carry that binding to a replacement turn or
-worker. A run ID supplies no authority. External agent keys retain their key and
+lineage where present. A chat run belongs to the turn that started the work.
+NyxID follows its own decision records back through the original card or
+execution proposal. Budget and time extensions keep the active turn. A
+collaboration continuation keeps the same group request and requester.
+A workspace worker follows the verified checkpoint chain. A new question
+starts its own turn. Neither model input nor a run ID supplies authority.
+External agent keys retain their key and
 login credential identities. Verified client and delegated tokens retain
 client, resource, scope and consent bindings. First-party fallback uses
-the live parent session. Each send and delivery rechecks the applicable
-credential and uses the ordinary scoped service and node catalog.
+the live parent session. Each call and final delivery authenticate again
+using the original request credentials held in memory. Sender proofs stay
+bound to the verified ingress. The person, key, login child, agent, conversation,
+current turn and guest must still match. The handler uses current sharing,
+operation scopes, service and node access, rate limits and feature flags.
+Organization switches include the acting member and current role.
+The sealed authority records execution enrollment, sharing version and
+revision, role, per-service level, connection owners and operation scopes.
+For an organization it includes the membership and maintenance revisions
+and service scope. For a channel or job it includes the guest mark and
+applicable policy revision or share generation. A change invalidates live
+calls and access to earlier decisions and results. Rate limits take effect
+at the next call.
 
 Match the request form and exact original source bytes, including whitespace
 and type annotations. Include canonical input, program identity and save
@@ -129,15 +144,17 @@ A released marker alone never makes a result repeatable. Check the bound
 caller and audience before opening a checkpoint. Recheck current authority,
 dependency visibility and access to every contributing connection before
 decrypting answers, replaying or delivering stored content. Loss of access
-suppresses delivery and never starts a replacement. Each journal position
+suppresses delivery and never starts a replacement for a deliverable answer.
+A closed run with nothing to deliver places no constraints on a fresh request.
+Each journal position
 retains a caller-bound keyed digest of its visible service, route, endpoint
 contract and producer generation. Selection compares these digests with
 the current scoped catalog before opening history or a repeat. Delivery
 refreshes that catalog and checks again.
 
-At most 4 runs execute and 10 wait per caller. A fifth active run gets
-`running_limit`. Reserve a waiting slot before committing a durable card
-and checkpoint. At 10 return `waiting_limit` before opening another card.
+Scheduling a read group or marking a change reserves one waiting slot
+for the run in the same transaction, under both limits in section 4.
+The last reply releases it if no card remains.
 Parking releases execution capacity. If a resume cannot acquire a running
 slot, preserve the wait and deadline. A workspace job holds at most 1 open
 card across programs and ordinary calls. The existing checkpoint wins a
@@ -205,7 +222,7 @@ a string, or the presence of a public error. Use the existing
 for changes. A complete business refusal can settle a change. A lost body,
 HTTP 408 or a server error alone cannot. Apply section 5 before replay.
 A new acknowledgement or shared consent records its private decision
-reference and reserves the waiting slot in the card transaction. For
+reference and checks the reserved waiting slot in the card transaction. For
 a change this also parks the run and writes the wait event. For a read,
 the batch drains before the coordinator parks the earliest pending
 position. Recovery uses the recorded decision even if the handler
@@ -242,6 +259,20 @@ program returns to its caller.
 
 ## 4. Schedule calls and wait for decisions
 
+The [limits](../crates/nyxid-programs/src/limits.rs) allow 4 running and
+10 waiting runs per caller, with 8 running and 20 waiting per owner across
+keys and servers. A transaction updates both sets of slots. The caller's
+running limit returns `running_limit`, the owner's returns `capacity_limit`
+and either waiting limit returns `waiting_limit` before a card or send.
+The message identifies which limit applies.
+
+Before preparing or recording a call, NyxID takes one unit from the key's
+ordinary `/mcp` rate and burst allowance when configured. Every call also
+uses a shared allowance of 20 per second with a burst of 50 per owner on
+each server. Waiting for either allowance consumes active time and ends
+with `time_limit` at 120 seconds. Rechecking a prepared binding in the same
+execution consumes no second unit. Replaying an answer consumes none.
+
 Handle requests in creation order. Classify the exact prepared operation
 with `PreparedProxyCall::effects`, the method-override check and
 `action_facts` in [the MCP service](../backend/src/services/mcp_service.rs).
@@ -270,20 +301,35 @@ receipt time and deadline. Text, HTTP success and polls cannot signal
 approval.
 
 * A connected wait follows the existing [approval contract](EXECUTION_PERMISSIONS.md#external-requests-and-readback).
-  The optional wait header accepts 10 through 300 seconds. Its budget
-  and the configured timeout start at original receipt. The original
-  connection owns execution. Disconnect or expiry cancels an unsent
-  occurrence. Never promote a connected wait to background work.
+  The optional header accepts 10 through 300 seconds. Each call gets the
+  least of the remaining header budget, the recipient's configured timeout
+  and the remaining 120-second active allowance minus 35 seconds. Below
+  10 seconds the handler returns `time_limit` before creating a request.
+  The call has 30 seconds of service time plus the connected wait. Overlapping
+  human waits pause the active clock once and hold no interpreter permit.
+  Only the original connection can send. A disconnect ends its pending
+  request, including an isolated grant prompt. Denial or expiry releases
+  the unsent claim and ends the run with `denied` or `expired`.
 * Commit a durable card and the run checkpoint together. Return `waiting`
   and release execution capacity. If the original adapter owns asynchronous
   execution, read only its authoritative receipt. Where the card instead
   authorizes one more invocation, re-enter the full handler under section 5
   with the original server-held proof and consume it once. A poll cannot
   invoke an operation or claim an approval.
+* For a v2 background proposal the handler reads the original credential's
+  receipt and projects the ordinary tool content, including verified media.
+  Assistant proposals (v1, v3, v4 and v5) use the bound chat receipt. Private
+  results stay on the requester's card in shared contexts. An unsupported
+  receipt keeps the run waiting. Neither kind permits another send.
+  Even after the prompt deadline, the receipt takes precedence. Completed
+  work stays available for the poll within the run lifetime. Denied, expired
+  and unsent decisions release the claim. A missing row or an explicitly
+  unknown change keeps it blocked.
 * A [workspace job](chat/14-guild.md#permission-modes-and-waiting-for-a-person)
   needs the worker checkpoint, fresh claim, higher job fence, live heartbeat
   and unchanged source binding. The program cannot choose the card, worker,
-  task or owner.
+  task or owner. Only a pending card or a live, allowed and unused action
+  holds back a different call.
 * The earliest source, task, key, run or approval expiry wins. At equality
   the decision is expired. Denial, expiry, revocation and cancellation stop
   further sends with `denied`, `expired`, `authority_changed` and `cancelled`
@@ -575,9 +621,10 @@ new dispatch. A history check alone never invokes a tool.
 Run interpreter work in the server on blocking threads. Acquire a permit
 on a server-wide semaphore **before** scheduling the blocking work.
 As many executions run at once as the server has CPU cores, at least 2
-and at most 8. One caller holds at most one permit, so the other programs of
-the same caller wait for their turn. At most 32 more wait for a permit for
-up to 5 seconds. A full queue or elapsed wait gives `capacity_limit`.
+and at most 8. Each owner (person or organization) queues its keys together
+before taking a shared place. Only the first request for that owner can
+wait in the 32-place shared queue or hold a permit. The two waits together
+take at most 5 seconds. A full queue or elapsed wait gives `capacity_limit`.
 Remove timed-out and cancelled waiters. A cancelled running job holds
 its permit until the blocking work really ends. Release it on every
 return or trap, before service I/O or approval waits. Each new replay
@@ -609,7 +656,7 @@ limits survive waits and resumes. Section 8 owns the engine profile.
 | Returned JSON value | 262,144 bytes | Return a marked prefix and original size |
 | Log including separators and cut mark | 16 lines and 1,024 bytes | Mark the cut and continue |
 | Complete escaped MCP result in chat / outside chat | 9,000 / 24,576 bytes | Trim the log and bound the value as below |
-| Service call / active run including tool I/O | 30,000 / 120,000 ms | `time_limit` subject to section 5 |
+| Service call / active run including tool I/O, excluding connected waits | 30,000 / 120,000 ms | `time_limit` subject to section 5 |
 | Total elapsed time including approvals | 86,400 seconds | `expired` subject to section 5 |
 | Running / waiting per caller / open cards per workspace job | 4 / 10 / 1 | Section 2 |
 | Interpreter permits per server / per caller | CPU cores, 2 to 8 / 1 | Wait in the queue |
@@ -692,7 +739,7 @@ abort before any ambiguous commit can restart the transaction. A failure before 
 or read admission gives `storage_unavailable`. Apply section 5 after
 read admission or an ambiguous marker commit.
 
-Use `mcp_program_callers` for one row per quota key with admission sequence,
+Use `mcp_program_callers` for one row per caller and one per owner with admission sequence,
 revision and occupied running and waiting slots. Commit admission, parking,
 resumption and slot release with the run. Index runs by owner, by caller
 plus fingerprint and sequence, and by state plus lease deadline. Enforce
@@ -724,8 +771,10 @@ expire after 86,400 seconds. An unresolved change keeps its opaque claim
 and state until reconciliation or owner erasure. Exclude it from automatic
 deletion. At 30 days the sweep reduces an unresolved row to its ID, owner,
 caller digest, operation digest and state. Reconciliation matches the
-original run and operation together. Retention deadlines never establish
-non-delivery.
+original run and operation together. For a bound proposal the unknown
+position retains only the encrypted receipt locator and caller binding.
+Selection, cleanup and conflicting changes consult the authoritative row
+before releasing a claim. Retention deadlines never establish non-delivery.
 
 Use `EncryptionKeys` record encryption bound to collection, row, owner,
 field, run, position and revision. Seal source, input, name mappings,

@@ -175,6 +175,9 @@ impl std::fmt::Debug for Review {
 pub struct ProposalV2 {
     #[serde(default)]
     pub background_allowed: bool,
+    /// Only the program adapter can ask to retain verified raster bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub program_media: bool,
     #[serde(default, with = "super::bson_datetime::optional")]
     pub waiter_until: Option<DateTime<Utc>>,
     pub source: ProposalSource,
@@ -309,6 +312,10 @@ pub struct ExecutionResult {
     pub headers: Vec<(String, String)>,
     pub body: String,
     pub partial: bool,
+    /// Private to the encrypted result. The ordinary readback API retains
+    /// its text-only body and partial indicator.
+    #[serde(default, skip_serializing)]
+    pub program_image: Option<String>,
 }
 
 /// Immutable, server-verified job identity. No commands, output or credentials.

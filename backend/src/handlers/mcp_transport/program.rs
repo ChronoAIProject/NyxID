@@ -89,11 +89,6 @@ pub(super) fn prepared(call: &mcp_service::PreparedProxyCall) {
     let _ = CALL.try_with(|slot| slot.borrow_mut().result.effects = Some(call.action_facts()));
 }
 
-// Once execution starts, a missing result proves nothing about the send.
-pub(super) fn dispatching() {
-    let _ = CALL.try_with(|slot| slot.borrow_mut().result.disposition = Disposition::Failed);
-}
-
 pub(super) fn failure_message(message: &str) {
     let _ = CALL.try_with(|slot| slot.borrow_mut().result.message = Some(message.to_owned()));
 }
@@ -141,25 +136,31 @@ pub(super) async fn admission_failure(state: &AppState, error: &crate::errors::A
             let Ok(row) = approval_service::get_request(&state.db, request_id).await else {
                 return finish(Disposition::Failed);
             };
-            if row.status == "pending" && row.expires_at > chrono::Utc::now() {
+            if row.execution_proposal.is_some()
+                || (row.status == "pending" && row.expires_at > chrono::Utc::now())
+            {
                 finish(Disposition::Waiting(PendingDecision {
                     reason: "approval_required",
                     id: row.id,
                     expires_at: row.expires_at,
-                    owner: if row.execution_proposal.is_some() {
-                        ContinuationOwner::ExecutionProposal
-                    } else {
-                        ContinuationOwner::Caller
+                    owner: match row.execution_proposal.as_ref().map(|e| e.version) {
+                        Some(2) => ContinuationOwner::ExecutionProposal,
+                        Some(_) => ContinuationOwner::AssistantProposal,
+                        None => ContinuationOwner::Caller,
                     },
                 }));
             } else {
-                finish(Disposition::Failed);
+                CALL.with(|slot| {
+                    slot.borrow_mut().result.stop_reason =
+                        Some(if matches!(row.status.as_str(), "denied" | "rejected") {
+                            StopReason::Denied
+                        } else {
+                            StopReason::Expired
+                        })
+                });
             }
         }
-        AppError::ApprovalFailed { .. } => {
-            finish(Disposition::Failed);
-            connected_stop(error);
-        }
+        AppError::ApprovalFailed { .. } | AppError::ClientDisconnected => connected_stop(error),
         AppError::ServiceConcurrencyLimited
         | AppError::RequiredServiceNotConnected { .. }
         | AppError::InsufficientCredits
@@ -175,42 +176,6 @@ pub(super) async fn admission_failure(state: &AppState, error: &crate::errors::A
         } => finish(Disposition::NotSent),
         _ => (),
     }
-}
-
-pub(super) struct PermissionSource {
-    pub key: crate::models::api_key::ApiKey,
-    pub approval_mode: Option<HeaderValue>,
-}
-
-impl std::fmt::Debug for PermissionSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PermissionSource([REDACTED])")
-    }
-}
-
-fn inner_auth(caller: &McpAuthContext) -> Option<McpAuthContext> {
-    let mut auth = caller.clone();
-    if caller.execution_permission.is_some() {
-        let source = caller.permission_source.as_ref()?;
-        let fresh = crate::services::execution_permission_dispatch::RequestContext::enrolled(
-            Some(crate::models::execution_permission::VERSION),
-            &caller.user_id,
-            &source.key.id,
-            auth.chat.as_ref(),
-        )?;
-        fresh.bind_key(&source.key, caller.api_key_credential_id.as_deref());
-        fresh.bind_cancellation(auth.connection_cancellation.clone());
-        if let Some(mode) = &source.approval_mode {
-            let mut headers = HeaderMap::new();
-            headers.insert("x-nyxid-approval-mode", mode.clone());
-            fresh.capture_idempotency(&headers);
-        }
-        if let Some(chat) = &mut auth.chat {
-            chat.execution_permission = Some(fresh.clone());
-        }
-        auth.execution_permission = Some(fresh);
-    }
-    Some(auth)
 }
 
 pub(super) fn call<'a>(
@@ -238,20 +203,7 @@ pub(super) fn call<'a>(
         {
             return refused;
         }
-        let Some(auth) = inner_auth(caller) else {
-            return refused;
-        };
-        if crate::mw::rate_limit::check_agent_rate_limit_raw(
-            &state.per_agent_limiter,
-            auth.api_key_id.as_deref(),
-            auth.rate_limit_per_second,
-            auth.rate_limit_burst,
-        )
-        .await
-        .is_err()
-        {
-            return refused;
-        }
+        let auth = caller;
         let request = JsonRpcRequest {
             jsonrpc: JSONRPC_VERSION.into(),
             id: Some(json!(uuid::Uuid::new_v4())),
@@ -266,29 +218,25 @@ pub(super) fn call<'a>(
             pending: None,
         };
         CALL.scope(RefCell::new(call), async {
-            let response = box_tool_future(|| {
-                handle_tools_call(state, &auth, session_id, &request, false, permit)
+            let _response = box_tool_future(|| {
+                handle_tools_call(state, auth, session_id, &request, false, permit)
             })
             .await;
             let ProgramCall {
                 mut result,
                 pending,
             } = CALL.with(RefCell::take);
-            if matches!(result.disposition, Disposition::NotSent) {
-                if let Some(mut wait) = pending {
-                    if auth
-                        .org_agent_access
-                        .as_ref()
-                        .is_some_and(|access| access.workspace().is_some())
-                    {
-                        wait.owner = ContinuationOwner::Workspace;
-                    }
-                    result.disposition = Disposition::Waiting(wait);
-                } else if let Some(RpcFailureCode(-32603)) =
-                    response.extensions().get::<RpcFailureCode>()
+            if matches!(result.disposition, Disposition::NotSent)
+                && let Some(mut wait) = pending
+            {
+                if auth
+                    .org_agent_access
+                    .as_ref()
+                    .is_some_and(|access| access.workspace().is_some())
                 {
-                    result.disposition = Disposition::Failed;
+                    wait.owner = ContinuationOwner::Workspace;
                 }
+                result.disposition = Disposition::Waiting(wait);
             }
             if !matches!(
                 result.disposition,

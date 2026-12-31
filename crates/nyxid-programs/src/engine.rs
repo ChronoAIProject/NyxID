@@ -37,7 +37,6 @@ impl Pool {
         job: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let busy = Failure("capacity_limit");
-        let waiting = self.queue.try_acquire().map_err(|_| busy)?;
         let lane = {
             let mut callers = self.callers.lock().map_err(|_| busy)?;
             callers.retain(|_, sem| sem.strong_count() > 0);
@@ -52,6 +51,7 @@ impl Pool {
         };
         let permits = tokio::time::timeout(Duration::from_millis(limits::QUEUE_MS), async {
             let one = lane.acquire_owned().await.map_err(|_| busy)?;
+            let _waiting = self.queue.try_acquire().map_err(|_| busy)?;
             let worker = self
                 .workers
                 .clone()
@@ -62,7 +62,6 @@ impl Pool {
         })
         .await
         .map_err(|_| busy)??;
-        drop(waiting);
         tokio::task::spawn_blocking(move || {
             let _permits = permits;
             job()
@@ -117,7 +116,7 @@ mod tests {
         task.abort();
         let _ = task.await;
         let mut queue = Vec::new();
-        for _ in 0..limits::QUEUE - 1 {
+        for _ in 0..limits::QUEUE + 2 {
             let worker = pool.clone();
             queue.push(tokio::spawn(async move {
                 worker.run("caller", || Ok(())).await
@@ -126,6 +125,14 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(pool.workers.available_permits(), 1);
         assert!(pool.run("other", || Ok(())).await.is_ok());
+        assert_eq!(pool.queue.available_permits(), limits::QUEUE);
+        let held = pool.workers.acquire().await.unwrap();
+        for i in 0..limits::QUEUE {
+            let worker = pool.clone();
+            queue.push(tokio::spawn(async move {
+                worker.run(&format!("owner-{i}"), || Ok(())).await
+            }));
+        }
         let worker = pool.clone();
         let last = tokio::spawn(async move { worker.run("caller", || Ok(())).await });
         tokio::task::yield_now().await;
@@ -138,6 +145,7 @@ mod tests {
             task.abort();
             let _ = task.await;
         }
+        drop(held);
         assert_eq!(last.await.unwrap(), Err(Failure("capacity_limit")));
         assert_eq!(pool.queue.available_permits(), limits::QUEUE);
         assert_eq!(pool.workers.available_permits(), 1);

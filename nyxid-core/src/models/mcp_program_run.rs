@@ -98,6 +98,10 @@ pub struct McpProgramCaller {
     #[serde(rename = "_id")]
     pub id: String,
     pub owner_id: String,
+    /// A caller can act for an organization. The aggregate row belongs to
+    /// that organization while the caller row retains its erasure owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_owner_id: Option<String>,
     pub sequence: i64,
     pub revision: i64,
     pub running: Vec<String>,

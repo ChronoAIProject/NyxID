@@ -304,9 +304,12 @@ async fn authorize_inner(
         updated_at: now,
     };
     let inserted = if super::service_tool_outcome::program_active() {
-        let mut tx = super::transaction_service::begin_journaled(db).await?;
-        match rows.insert_one(&row).session(&mut tx).await {
-            Ok(inserted) => {
+        let mut retry =
+            super::service_history::transaction::Retry::within(std::time::Duration::from_secs(10));
+        loop {
+            let mut tx = super::transaction_service::begin_journaled(db).await?;
+            let result = async {
+                let inserted = rows.insert_one(&row).session(&mut tx).await?;
                 Box::pin(super::mcp_programs::bind_card(
                     &mut tx,
                     nyxid_programs::Reason::SharedConnectionConsentRequired,
@@ -315,12 +318,27 @@ async fn authorize_inner(
                     false,
                 ))
                 .await?;
-                super::transaction_service::commit(&mut tx).await?;
-                Ok(inserted)
+                Ok::<_, AppError>(inserted)
             }
-            Err(error) => {
-                let _ = tx.abort_transaction().await;
-                Err(error)
+            .await;
+            match result {
+                Ok(inserted) => {
+                    if super::service_history::transaction::commit(&mut tx, &mut retry).await? {
+                        break Ok(inserted);
+                    }
+                }
+                Err(AppError::DatabaseError(error)) => {
+                    let _ = tx.abort_transaction().await;
+                    if !super::service_history::transaction::retryable(&error)
+                        || !retry.pause().await
+                    {
+                        break Err(error);
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.abort_transaction().await;
+                    return Err(error);
+                }
             }
         }
     } else {

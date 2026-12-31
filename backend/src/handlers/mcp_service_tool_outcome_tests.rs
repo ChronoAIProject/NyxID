@@ -2528,11 +2528,15 @@ async fn program_async_approval_keeps_original_deadline_and_distinct_invocations
     let mut headers = HeaderMap::new();
     headers.insert("x-api-key", created.full_key.parse().unwrap());
     headers.insert("x-nyxid-approval-mode", HeaderValue::from_static("async"));
-    let auth = Box::pin(authenticate_mcp(&f.state, &headers, false))
-        .await
-        .unwrap();
     let mut decisions = Vec::new();
     for _ in 0..2 {
+        let auth = Box::pin(authenticate_mcp(&f.state, &headers, false))
+            .await
+            .unwrap();
+        auth.execution_permission
+            .as_ref()
+            .unwrap()
+            .capture_idempotency(&headers);
         let reply = tokio::time::timeout(
             Duration::from_secs(15),
             program_call(&f, &auth, "execution-fixture__status", "{}"),
@@ -2623,6 +2627,7 @@ mod programs_tests {
         let request = Request::post("/mcp")
             .header("content-type", "application/json")
             .header("x-api-key", key)
+            .header("user-agent", "programs-test")
             .body(Body::from(
                 json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string(),
             ))
@@ -2715,6 +2720,109 @@ mod programs_tests {
                 .unwrap(),
             hash
         );
+    }
+
+    #[tokio::test]
+    async fn program_read_cost_and_fresh_agent_limits() {
+        use mongodb::event::{EventHandler, command::CommandEvent};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let mut fx = setup_cma_fixture("program_reads_meter", false).await;
+        let f = &mut fx.f;
+        let key = chat_key(f).await;
+        enable(f).await;
+        let count = Arc::new(AtomicUsize::new(0));
+        let recorded = count.clone();
+        let mut options =
+            mongodb::options::ClientOptions::parse(crate::test_utils::selected_test_database_uri())
+                .await
+                .unwrap();
+        options.command_event_handler = Some(EventHandler::callback(move |event| {
+            if let CommandEvent::Started(event) = event
+                && matches!(
+                    event.command_name.as_str(),
+                    "find" | "aggregate" | "count" | "distinct" | "getMore"
+                )
+            {
+                recorded.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+        f.state.db = mongodb::Client::with_options(options)
+            .unwrap()
+            .database(f.state.db.name());
+        Mock::given(method("GET"))
+            .and(path("/api/v1/agents"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(7)))
+            .expect(4)
+            .mount(&fx.server)
+            .await;
+        let direct = json!({"name":"nyx__call_tool","arguments":{"tool_name":"cma__get_api_v1_agents","arguments_json":"{}"}});
+        let response = post(f, &key, "tools/call", direct).await;
+        assert_eq!(response["isError"], false);
+        let single = count.swap(0, Ordering::Relaxed);
+        let one = run(
+            f,
+            &key,
+            json!({"code":"return await nyx.cma.get_api_v1_agents({})"}),
+            false,
+        )
+        .await;
+        assert_eq!(one["value"], 7, "{one}");
+        let first = count.swap(0, Ordering::Relaxed);
+        let two = run(f,&key,json!({"code":"await nyx.cma.get_api_v1_agents({}); return await nyx.cma.get_api_v1_agents({})"}),false).await;
+        assert_eq!(two["value"], 7, "{two}");
+        let both = count.swap(0, Ordering::Relaxed);
+        eprintln!(
+            "program read commands direct={single} one={first} two={both} incremental={}",
+            both.saturating_sub(first)
+        );
+        assert!(single > 0 && both > first);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", key.parse().unwrap());
+        let auth = authenticate_mcp(&f.state, &headers, false).await.unwrap();
+        assert!(!format!("{:?}", auth.program_credentials).contains(&key));
+        f.state
+            .db
+            .collection::<bson::Document>("api_keys")
+            .update_one(
+                doc! {"_id":&f.row.credential_api_key_id},
+                doc! {"$set":{"rate_limit_per_second":1,"rate_limit_burst":2}},
+            )
+            .await
+            .unwrap();
+        programs::check_refresh_for_test(&f.state, &auth).await;
+    }
+
+    #[tokio::test]
+    async fn five_inner_calls_observe_the_one_per_second_key_before_preparation() {
+        let fx = setup_cma_fixture("program_key_rate", false).await;
+        let f = &fx.f;
+        let key = chat_key(f).await;
+        enable(f).await;
+        f.state
+            .db
+            .collection::<bson::Document>("api_keys")
+            .update_one(
+                doc! {"_id":&f.row.credential_api_key_id},
+                doc! {"$set":{"rate_limit_per_second":1,"rate_limit_burst":1}},
+            )
+            .await
+            .unwrap();
+        Mock::given(method("GET"))
+            .and(path("/api/v1/agents"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(7)))
+            .expect(5)
+            .mount(&fx.server)
+            .await;
+        let start = tokio::time::Instant::now();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(40),
+            run(f,&key,json!({"code":"return await Promise.all(Array.from({length:5}, () => nyx.cma.get_api_v1_agents({})))"}),false))
+            .await.expect("five reads must progress even with the four-connection test pool");
+        assert_eq!(out["value"], json!([7, 7, 7, 7, 7]), "{out}");
+        assert!(start.elapsed() >= std::time::Duration::from_secs(4));
+        assert_eq!(fx.server.received_requests().await.unwrap().len(), 5);
     }
 
     #[tokio::test]
@@ -2919,6 +3027,32 @@ mod programs_tests {
             Box::pin(cards::decide(&f.state.db, &f.owner, &f.row.id, id, allowed))
                 .await
                 .unwrap();
+            if allowed {
+                f.finish_turn(&f.row).await;
+                let request = engine::TurnRequest {
+                    acknowledgement_id: Some(id.into()),
+                    retry_of: None,
+                    attachment_ids: vec![],
+                    agent_id: None,
+                    conversation_id: Some(f.row.id.clone()),
+                    text: "Continue".into(),
+                    model: None,
+                    access_mode: None,
+                };
+                let next = Box::pin(engine::begin_turn(
+                    &f.state.db,
+                    &f.owner,
+                    engine::TurnStart::from(&request),
+                    &f.state.encryption_keys,
+                ))
+                .await
+                .unwrap();
+                assert_ne!(
+                    next.active_turn.as_ref().unwrap().turn_id,
+                    f.row.active_turn.as_ref().unwrap().turn_id
+                );
+                f.row = next;
+            }
             // The continuation has no in-process state from the first server.
             let uri = crate::test_utils::selected_test_database_uri();
             let client = mongodb::Client::with_uri_str(uri).await.unwrap();
@@ -2928,7 +3062,14 @@ mod programs_tests {
             if allowed {
                 assert_eq!(out["value"]["id"], 1, "{out}");
                 assert_eq!(out["changes"], 1);
-                assert_eq!(run(f, &key, args, true).await["repeated"], true);
+                assert_eq!(run(f, &key, args.clone(), true).await["repeated"], true);
+                f.finish_turn(&f.row).await;
+                f.begin_turn(
+                    crate::models::assistant_conversation::TurnOrigin::User,
+                    "New question",
+                )
+                .await;
+                assert_eq!(run(f, &key, args, false).await["error"], "run_not_found");
             } else {
                 assert_eq!(out["error"], "denied", "{out}");
             }
@@ -2943,7 +3084,7 @@ mod programs_tests {
             for event in ["mcp_program_waiting", "mcp_program_finished"] {
                 assert_eq!(
                     events
-                        .count_documents(doc! {"user_id":&f.owner,"event_type":event})
+                        .count_documents(doc! {"user_id":&f.owner,"event_type":event,"user_agent":"programs-test","api_key_name":{"$type":"string"}})
                         .await
                         .unwrap(),
                     1

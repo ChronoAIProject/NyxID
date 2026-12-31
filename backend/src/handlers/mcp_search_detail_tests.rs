@@ -311,6 +311,49 @@ async fn specialist_uses_only_the_bound_organization() {
         );
         assert_eq!(programs_enabled(&f.state, &auth).await, org == &bound);
     }
+    let overrides = f
+        .state
+        .db
+        .collection::<bson::Document>("feature_flag_overrides");
+    let mut row = overrides
+        .find_one(doc! {"org_user_id":&bound,"flag_key":flags::MCP_PROGRAMS_FLAG_KEY})
+        .await
+        .unwrap()
+        .unwrap();
+    row.insert("_id", uuid::Uuid::new_v4().to_string());
+    row.insert("target_kind", "user");
+    row.insert("target_key", &f.owner);
+    row.insert("enabled", false);
+    overrides.insert_one(&row).await.unwrap();
+    assert!(!programs_enabled(&f.state, &auth).await);
+    overrides
+        .delete_one(doc! {"_id":row.get_str("_id").unwrap()})
+        .await
+        .unwrap();
+    flags::set_platform_org_override(
+        &f.state.db,
+        &bound,
+        flags::MCP_PROGRAMS_FLAG_KEY,
+        false,
+        &f.owner,
+    )
+    .await
+    .unwrap();
+    row.insert("target_kind", "role");
+    row.insert("target_key", "admin");
+    row.insert("enabled", true);
+    overrides.insert_one(row).await.unwrap();
+    assert!(!programs_enabled(&f.state, &auth).await);
+    f.state
+        .db
+        .collection::<bson::Document>("org_memberships")
+        .update_one(
+            doc! {"org_user_id":bound,"member_user_id":&f.owner},
+            doc! {"$set":{"role":"admin"}},
+        )
+        .await
+        .unwrap();
+    assert!(programs_enabled(&f.state, &auth).await);
 }
 
 #[tokio::test]

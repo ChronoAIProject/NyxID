@@ -206,6 +206,9 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
             }
         }
     }
+    if !background_allowed {
+        crate::services::mcp_programs::require_wait_budget(end)?;
+    }
     if end <= now {
         return Err(refused());
     }
@@ -328,6 +331,8 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
         .collect::<AppResult<Vec<_>>>()?;
     let p = ProposalV2 {
         background_allowed,
+        program_media: background_allowed
+            && crate::services::service_tool_outcome::program_active(),
         waiter_until: (!background_allowed).then_some(end),
         source,
         locator,
@@ -452,6 +457,7 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
             if let Some(existing)=collection.find_one(doc!{"execution_proposal.v2.locator":&p.locator}).session(&mut *session).await? {
                 let previous = proposal(&existing)?;
                 if previous.gap_key != p.gap_key { return Err(conflict()); }
+                if previous.background_allowed { crate::services::mcp_programs::dispatching(); }
                 return Ok(existing);
             }
             if collection.count_documents(doc!{"user_id":&context.actor,"execution_proposal.version":2,"execution_proposal.v2.state":{"$in":["pending","queued","preparing","waiting"]}}).session(&mut *session).await?>=32 {return Err(AppError::Forbidden("Too many pending permission requests".into()));}
@@ -459,6 +465,7 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
             if let ProposalSource::Watch{watch_id,operation,..}=&p.source
                 && db.collection::<Document>("assistant_async_operations").update_one(doc!{"_id":watch_id,"execution_pending":null},doc!{"$set":{"execution_pending":{"request_id":&request.id,"operation":operation}}}).session(&mut *session).await?.matched_count!=1{return Err(conflict());}
             audit(db,session,&context.actor,"execution_permission_requested",&request.id).await?;
+            if background_allowed { crate::services::mcp_programs::dispatching(); }
             Ok((*request).clone())
         }.await;
         crate::services::api_key_mutation_service::transaction_result(result)

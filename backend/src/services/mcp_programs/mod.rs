@@ -23,8 +23,10 @@ use crate::services::{
 
 mod adapter;
 pub use adapter::RunJournal;
-pub(crate) use adapter::{bind_card, dispatch};
+pub(crate) use adapter::{bind_card, connected_wait, dispatch, dispatching, require_wait_budget};
 mod journal;
+mod receipt;
+use receipt::Verdict;
 pub(crate) mod record;
 mod selection;
 mod sweep;
@@ -32,6 +34,8 @@ pub use sweep::spawn_sweep;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::assert_access_change;
 
 const ENGINE_REVISION: &str = "728e75fcd54bf0cd296639cbe7c2337bccb6e870";
 const MAX_BSON: usize = 12_582_912;
@@ -40,7 +44,7 @@ const LEASE_MS: i64 = 30_000;
 const REPEAT_MS: i64 = nyxid_programs::limits::REPEAT_MS as i64;
 const DAY_MS: i64 = nyxid_programs::limits::RUN_MS as i64;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Error {
     StorageUnavailable,
     AccessChanged,
@@ -48,6 +52,8 @@ pub enum Error {
     RunClosed,
     RunBusy,
     RunningLimit,
+    OwnerRunningLimit,
+    OwnerWaitingLimit,
     WaitingLimit,
     CallLimit,
     FuelLimit,
@@ -58,6 +64,14 @@ pub enum Error {
     OutcomeUnknown,
     NotMarked,
     Retry,
+    Transient(mongodb::error::Error),
+}
+
+#[cfg(test)]
+impl PartialEq for Error {
+    fn eq(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -65,7 +79,7 @@ type Result<T> = std::result::Result<T, Error>;
 impl From<mongodb::error::Error> for Error {
     fn from(error: mongodb::error::Error) -> Self {
         if transaction::retryable(&error) {
-            Self::Retry
+            Self::Transient(error)
         } else {
             Self::StorageUnavailable
         }
@@ -209,6 +223,9 @@ pub struct History<T = Value> {
 }
 
 pub struct Store<'a> {
+    pub quota_owner: Option<String>,
+    pub access: Value,
+    pub actor: Option<super::audit_service::AuditActor>,
     visible: Option<std::collections::HashSet<String>>,
     db: &'a Database,
     keys: &'a EncryptionKeys,
@@ -219,6 +236,9 @@ impl<'a> Store<'a> {
     pub fn new(state: &'a crate::AppState) -> Self {
         Self {
             visible: None,
+            quota_owner: None,
+            access: Value::Null,
+            actor: None,
             db: &state.db,
             keys: &state.encryption_keys,
             lookup_key: &state.audit_chain_hmac_key,
@@ -339,7 +359,7 @@ impl<'a> Store<'a> {
                 }
                 Err(e) => {
                     let _ = tx.abort_transaction().await;
-                    if e != Error::Retry {
+                    if !matches!(e, Error::Retry | Error::Transient(_)) {
                         return Err(e);
                     }
                     if !retry.pause().await {

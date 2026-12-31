@@ -291,6 +291,7 @@ impl Transport<'_> {
             return Err(refused("upload_expired"));
         }
         self.evidence.begin();
+        super::super::mcp_programs::dispatching();
         match client.execute(request).await {
             Ok(response) => {
                 let status = response.status().as_u16();

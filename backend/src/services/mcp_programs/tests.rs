@@ -209,6 +209,18 @@ async fn five_sessions_share_running_and_waiting_slots_across_servers() {
             .unwrap();
     }
     let wait = poll(first, Selector::Latest).await;
+    let blocked = prepare_change(first).await;
+    assert_eq!(
+        first.mark_dispatching(&blocked, 1, 1).await,
+        Err(Error::WaitingLimit)
+    );
+    let unsent = row(first, &blocked.id).await;
+    assert_eq!(unsent.changes, 0);
+    assert!(unsent.operation_digest.is_none());
+    first
+        .finish(&blocked, RunState::Error, &json!({}))
+        .await
+        .unwrap();
     let extra = new_run(first).await;
     first
         .record_prepared(&extra, 1, &request(Effect::Read))
@@ -309,7 +321,7 @@ async fn selection_prefers_wait_then_active_and_checks_every_binding() {
     assert_eq!((wait.expires_at, again.expires_at), (end, end));
     assert!(row(&a, &waiting.id).await.operation_digest.is_none());
     let resumed = b.resume(&c, &p, &wait).await.unwrap();
-    assert!(a.resume(&c, &p, &wait).await.is_err());
+    assert!(matches!(a.resume(&c, &p, &wait).await, Err(Error::RunBusy)));
     assert!(
         matches!(&a.history(&resumed).await.unwrap().journal[0],JournalEntry { decision:Some(d),attempt:2,.. } if d==&decision())
     );
@@ -499,10 +511,9 @@ async fn crash_after_marker_blocks_only_the_same_operation_until_reconciled() {
         b.mark_dispatching(&fresh, 1, 1).await,
         Err(Error::OutcomeUnknown)
     );
-    assert!(!a.reconcile(&other, &lease.id, &digest).await.unwrap());
-    assert!(a.reconcile(&c, &lease.id, &digest).await.unwrap());
-    assert!(!b.unresolved_change(&c, &digest).await.unwrap());
-    b.mark_dispatching(&fresh, 1, 1).await.unwrap();
+    // A bare claim with no bound receipt can never be cleared by a poll.
+    assert!(!a.unresolved_change(&other, &digest).await.unwrap());
+    assert!(b.unresolved_change(&c, &digest).await.unwrap());
 }
 
 #[tokio::test]
@@ -784,7 +795,8 @@ async fn erasure_stops_held_writers_and_removes_private_rows() {
                 .delete_many(filter)
                 .await
                 .unwrap();
-            assert_eq!(deleted.deleted_count, 1);
+            // One run and both quota records (caller and owner).
+            assert_eq!(deleted.deleted_count, if name == CALLERS { 2 } else { 1 });
         }
     }
     assert!(matches!(
@@ -1319,40 +1331,155 @@ async fn run_deadline_preserves_the_entire_change_repeat_window() {
     }
 }
 
+async fn overdue_proposal(store: &Store<'_>, state: Option<&str>) -> (Invocation, Lease) {
+    let mut input = invocation();
+    input.authority["key"] = json!("bound-key");
+    let lease = acquired(
+        store
+            .admit_or_select(&caller(store), &input, Selector::New)
+            .await
+            .unwrap(),
+    );
+    store
+        .record_prepared(&lease, 1, &request(Effect::Change))
+        .await
+        .unwrap();
+    store.mark_dispatching(&lease, 1, 1).await.unwrap();
+    let pending = nyxid_programs::Pending {
+        background: true,
+        assistant_proposal: false,
+        reason: nyxid_programs::Reason::ApprovalRequired,
+        expires_ms: deadline().timestamp_millis() as u64,
+        reference: lease.id.clone(),
+    };
+    let d = Decision {
+        reference: serde_json::to_string(&(pending, false)).unwrap(),
+        background: true,
+        ..decision()
+    };
+    store
+        .record_waiting(&lease, 1, &d, deadline())
+        .await
+        .unwrap();
+    set(store, &lease.id, doc! {"wait_expires_at":"$$NOW"}).await;
+    if let Some(state) = state {
+        proposal_row(store, &lease.id, state).await;
+    }
+    (input, lease)
+}
+
+async fn proposal_row(store: &Store<'_>, id: &str, state: &str) {
+    store
+        .db
+        .collection::<Document>("approval_requests")
+        .insert_one(doc! {
+            "_id":id,"user_id":"owner","status":"approved",
+            "execution_proposal":{"version":2,"v2":{"key_id":"bound-key","state":state}}
+        })
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
-async fn expired_background_wait_is_unknown_before_the_sweep() {
+async fn expired_background_wait_preserves_completed_receipt_before_and_after_sweep() {
+    let (one, two) = servers().await;
+    let (a, b) = (Store::new(&one), Store::new(&two));
+    for sweep in [false, true] {
+        let (input, lease) = overdue_proposal(&a, Some("completed")).await;
+        if sweep {
+            assert_eq!(a.sweep().await.unwrap(), 0);
+        }
+        let c = caller(&a);
+        let Selection::Waiting(wait) = a
+            .admit_or_select(&c, &input, selected(&lease.id))
+            .await
+            .unwrap()
+        else {
+            panic!("completed receipt was discarded")
+        };
+        let (first, second) =
+            tokio::join!(a.resume(&c, &input, &wait), b.resume(&c, &input, &wait));
+        let winner = match (first, second) {
+            (Ok(l), Err(Error::RunBusy)) | (Err(Error::RunBusy), Ok(l)) => l,
+            _ => panic!("a resume contender lost the run"),
+        };
+        a.settle_answered(&winner, 1, &Ok(data(json!(7))))
+            .await
+            .unwrap();
+        a.finish(&winner, RunState::Done, &json!({"status":"done","value":7}))
+            .await
+            .unwrap();
+        assert_eq!(row(&b, &winner.id).await.changes, 1);
+    }
+}
+
+#[tokio::test]
+async fn authoritative_receipts_reconcile_on_poll_sweep_and_conflict() {
     let (one, _) = servers().await;
     let a = Store::new(&one);
-    let lease = mark(&a).await;
-    a.record_waiting(
-        &lease,
-        1,
-        &Decision {
-            background: true,
-            ..decision()
-        },
-        deadline(),
-    )
-    .await
-    .unwrap();
-    set(&a, &lease.id, doc! {"wait_expires_at":"$$NOW"}).await;
-    let Selection::Repeated(answer) = a
-        .admit_or_select(&caller(&a), &invocation(), selected(&lease.id))
+    let c = caller(&a);
+    let digest = a.change_digest(&c, &request(Effect::Change));
+    for via in ["poll", "sweep", "conflict"] {
+        let (input, lease) = overdue_proposal(&a, None).await;
+        assert_eq!(a.sweep().await.unwrap(), 1);
+        assert!(a.unresolved_change(&c, &digest).await.unwrap());
+        assert_eq!(row(&a, &lease.id).await.state, RunState::Unknown);
+        proposal_row(&a, &lease.id, "not_sent").await;
+        match via {
+            "poll" => {
+                a.admit_or_select(&c, &input, selected(&lease.id))
+                    .await
+                    .unwrap();
+            }
+            "sweep" => {
+                a.sweep().await.unwrap();
+            }
+            _ => assert!(!a.unresolved_change(&c, &digest).await.unwrap()),
+        }
+        let updated = row(&a, &lease.id).await;
+        assert!(updated.operation_digest.is_none() && updated.journal[0].payload.is_none());
+    }
+    for status in ["expired", "not_sent", "denied"] {
+        let (_, lease) = overdue_proposal(&a, Some(status)).await;
+        assert_eq!(a.sweep().await.unwrap(), 1);
+        let row = row(&a, &lease.id).await;
+        assert!(row.operation_digest.is_none());
+        assert_eq!(row.changes, 0);
+    }
+}
+
+#[tokio::test]
+async fn closed_read_cannot_veto_fresh_work_but_repeat_still_checks_access() {
+    let (one, _) = servers().await;
+    let mut a = Store::new(&one);
+    let c = caller(&a);
+    let lease = new_run(&a).await;
+    a.record_prepared(&lease, 1, &request(Effect::Read))
         .await
-        .unwrap()
-    else {
-        panic!("missing disposition")
-    };
-    assert_eq!(answer["error"].as_str(), r#""outcome_unknown""#);
-    assert!(
-        a.unresolved_change(
-            &caller(&a),
-            &a.change_digest(&caller(&a), &request(Effect::Change))
-        )
+        .unwrap();
+    a.settle_answered(&lease, 1, &Ok(data(json!(1))))
         .await
-        .unwrap()
+        .unwrap();
+    a.finish(&lease, RunState::Done, &json!({})).await.unwrap();
+    a.bind_access(&c, std::iter::empty());
+    let next = acquired(
+        a.admit_or_select(&c, &invocation(), Selector::Latest)
+            .await
+            .unwrap(),
     );
-    assert_eq!(a.sweep().await.unwrap(), 0);
+    assert_ne!(next.id, lease.id);
+    a.finish(&next, RunState::Done, &json!({})).await.unwrap();
+    a.visible = None;
+    let change = mark(&a).await;
+    a.settle_answered(&change, 1, &Ok(data(json!(1))))
+        .await
+        .unwrap();
+    a.finish(&change, RunState::Done, &json!({})).await.unwrap();
+    a.bind_access(&c, std::iter::empty());
+    assert!(matches!(
+        a.admit_or_select(&c, &invocation(), Selector::Latest).await,
+        Err(Error::AccessChanged)
+    ));
 }
 
 #[tokio::test]
@@ -1537,4 +1664,208 @@ async fn checkpoint_and_position_recover_a_partial_read_group_without_duplicate_
             .any(|(n, r)| *n == 2 && matches!(r, Reply::Stopped(Stop::AnswersTooLarge)))
     );
     assert_eq!(h.entries.len(), 2);
+}
+
+#[tokio::test]
+async fn owner_slots_span_keys_and_replicas_and_refuse_before_a_marker() {
+    let (one, two) = servers().await;
+    let stores = [Store::new(&one), Store::new(&two)];
+    let mut live = vec![];
+    for i in 0..9 {
+        let store = &stores[i % 2];
+        let key = store.caller("owner", "tenant", "actor", "principal", &format!("key-{i}"));
+        let result = store
+            .admit_or_select(&key, &invocation(), Selector::New)
+            .await;
+        if i == 8 {
+            assert!(matches!(result, Err(Error::OwnerRunningLimit)));
+        } else {
+            live.push(acquired(result.unwrap()));
+        }
+    }
+    let store = &stores[0];
+    assert_eq!(
+        store
+            .db
+            .collection::<Document>(RUNS)
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        8
+    );
+    for i in 0..20 {
+        let lease = if let Some(lease) = live.pop() {
+            lease
+        } else {
+            let key = store.caller(
+                "owner",
+                "tenant",
+                "actor",
+                "principal",
+                &format!("other-{i}"),
+            );
+            acquired(
+                store
+                    .admit_or_select(&key, &invocation(), Selector::New)
+                    .await
+                    .unwrap(),
+            )
+        };
+        store
+            .record_prepared(&lease, 1, &request(Effect::Read))
+            .await
+            .unwrap();
+        store
+            .record_waiting(&lease, 1, &decision(), deadline())
+            .await
+            .unwrap();
+    }
+    let blocked = prepare_change(store).await;
+    let before = row(store, &blocked.id).await;
+    assert_eq!(
+        store.mark_dispatching(&blocked, 1, 1).await,
+        Err(Error::OwnerWaitingLimit)
+    );
+    assert_eq!(
+        bson::to_vec(&before).unwrap(),
+        bson::to_vec(&row(store, &blocked.id).await).unwrap()
+    );
+}
+
+pub(crate) async fn assert_access_change(before: Value, after: Value) {
+    assert_ne!(before, after, "live authority must reject this transition");
+    let (one, two) = servers().await;
+    let mut a = Store::new(&one);
+    let mut b = Store::new(&two);
+    a.access = before;
+    b.access = after;
+    let key = caller(&a);
+    for store in [&mut a, &mut b] {
+        store.bind_access(&key, std::iter::once(request(Effect::Read).generations));
+    }
+    let lease = new_run(&a).await;
+    a.record_prepared(&lease, 1, &request(Effect::Read))
+        .await
+        .unwrap();
+    a.record_waiting(&lease, 1, &decision(), deadline())
+        .await
+        .unwrap();
+    assert!(matches!(
+        a.admit_or_select(&key, &invocation(), Selector::Latest)
+            .await,
+        Ok(Selection::Waiting(_))
+    ));
+    for selector in [Selector::Latest, selected(&lease.id)] {
+        assert!(matches!(
+            b.admit_or_select(&key, &invocation(), selector).await,
+            Err(Error::AccessChanged)
+        ));
+    }
+    assert_eq!(b.delivery(&key, &lease.id).await, Err(Error::AccessChanged));
+}
+
+#[tokio::test]
+async fn parallel_read_cards_retry_the_same_run_and_audit_connected_waits() {
+    use nyxid_programs::{self as runner, Journal, Progress, answer::Audience};
+    let (one, _) = servers().await;
+    let store = Store::new(&one);
+    let journal = RunJournal {
+        caller: caller(&store),
+        store,
+        authority: invocation().authority,
+        audience: Audience::External,
+    };
+    let lease = new_run(&journal.store).await;
+    let progress = Progress {
+        reads: vec![(1, 1), (2, 1)],
+        ..Default::default()
+    };
+    journal
+        .checkpoint(&lease, &code_id(), &Ok(replay(100)), &progress)
+        .await
+        .unwrap();
+    for n in 1..=2 {
+        journal
+            .store
+            .record_prepared(&lease, n, &request(Effect::Read))
+            .await
+            .unwrap();
+    }
+    journal.progress(&lease, &progress).await.unwrap();
+    let card = |n: u32| {
+        let state = &one;
+        let lease = &lease;
+        async move {
+            let actor = super::super::audit_service::AuditActor {
+                user_id: "owner".into(),
+                ip_address: Some("127.0.0.1".into()),
+                user_agent: Some("program-test".into()),
+                api_key_name: Some("two reads".into()),
+                api_key_id: Some("key".into()),
+            };
+            let p = runner::Prepared {
+                request: program_engine::Request {
+                    n,
+                    name: "private-tool".into(),
+                    args: data(json!({})),
+                },
+                binding: runner::Binding {
+                    connection: "test".into(),
+                    destination: "test".into(),
+                    operation: "test".into(),
+                    read: true,
+                    generations: Value::Null,
+                },
+                attempt: 1,
+                continuation: None,
+            };
+            let ((), limit) = dispatch(
+                state,
+                lease,
+                &p,
+                runner::ActiveTime::default(),
+                actor,
+                async {
+                    if n == 1 {
+                        assert!(connected_wait().await.unwrap().is_some());
+                    }
+                    transaction::run(&state.db, async |tx| {
+                        bind_card(
+                            tx,
+                            runner::Reason::AcknowledgementRequired,
+                            &format!("card-{n}"),
+                            deadline().to_chrono(),
+                            false,
+                        )
+                        .await
+                        .map_err(|e| match e {
+                            AppError::DatabaseError(source) => source,
+                            _ => panic!("non-retryable card error {e}"),
+                        })
+                    })
+                    .await
+                    .unwrap();
+                },
+            )
+            .await;
+            assert!(!limit);
+        }
+    };
+    tokio::join!(card(1), card(2));
+    let run = row(&journal.store, &lease.id).await;
+    for i in 0..2 {
+        let saved = journal
+            .store
+            .payload(&run, i)
+            .await
+            .unwrap()
+            .decision
+            .unwrap();
+        assert_eq!(
+            adapter::pending(&saved).unwrap().0.reference,
+            format!("card-{}", i + 1)
+        );
+    }
+    assert_eq!(one.db.collection::<Document>(crate::models::audit_log::COLLECTION_NAME)
+        .count_documents(doc!{"event_type":"mcp_program_waiting","user_agent":"program-test","api_key_name":"two reads"}).await.unwrap(),1);
 }

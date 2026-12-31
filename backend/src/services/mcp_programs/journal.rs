@@ -98,10 +98,21 @@ impl Store<'_> {
         action: impl for<'b> Fn(&'b Self, &'b mut McpProgramRun, &'b C) -> BoxFuture<'b, Result<T>>
         + Sync,
     ) -> Result<T> {
+        self.edit_with_slot(lease, context, None, action).await
+    }
+
+    pub(super) async fn edit_with_slot<C: Sync, T: Send>(
+        &self,
+        lease: &Lease,
+        context: C,
+        reserve: Option<bool>,
+        action: impl for<'b> Fn(&'b Self, &'b mut McpProgramRun, &'b C) -> BoxFuture<'b, Result<T>>
+        + Sync,
+    ) -> Result<T> {
         self.transact(
             &lease.caller,
-            (lease, &context, &action),
-            |store, tx, &(lease, context, action)| {
+            (lease, &context, &action, reserve),
+            |store, tx, &(lease, context, action, reserve)| {
                 Box::pin(async move {
                     let mut run = store
                         .db
@@ -110,20 +121,33 @@ impl Store<'_> {
                         .session(&mut *tx)
                         .await?
                         .ok_or(Error::LeaseLost)?;
+                    let marked = run.operation_digest.is_some();
                     let value = action(store, &mut run, context).await?;
                     let mut expired = false;
-                    if run.state != RunState::Running {
+                    if run.state != RunState::Running
+                        || reserve.is_some()
+                        || marked != run.operation_digest.is_some()
+                    {
                         let mut slots = store.slots(&lease.caller, tx).await?;
-                        if run
-                            .wait_expires_at
-                            .is_some_and(|end| end <= slots.updated_at)
+                        if run.operation_digest.is_none()
+                            && run
+                                .wait_expires_at
+                                .is_some_and(|end| end <= slots.updated_at)
+                            && !store.wait(&run).await?.decision.background
                         {
                             // A typed unsent wait releases the marker even at
                             // equality. A live background owner keeps its claim.
                             store.expire(&mut run).await?;
                             expired = true;
                         }
-                        store.assign(&mut slots, &run, tx).await?;
+                        store
+                            .assign_reserved(
+                                &mut slots,
+                                &run,
+                                tx,
+                                reserve.unwrap_or(run.operation_digest.is_some()),
+                            )
+                            .await?;
                     }
                     let mut filter = lease.filter();
                     if let Some((i, marker)) = run
@@ -170,8 +194,12 @@ impl Store<'_> {
             return Err(Error::LeaseLost);
         }
         self.check_access(&run)?;
-        let (program, authority, intent) =
+        let (program, mut authority, intent): (Program, Value, Value) =
             self.open(&run, "program", 0, run.program.as_ref()).await?;
+        if let Some(value) = authority.as_object_mut() {
+            value.remove("_audit");
+            value.remove("_access");
+        }
         let input = self.open(&run, "input", 0, run.input.as_ref()).await?;
         let checkpoint = match &run.checkpoint {
             Some(sealed) => Some(self.open(&run, "checkpoint", 0, Some(sealed)).await?),
@@ -316,13 +344,16 @@ impl Store<'_> {
                         };
                         run.engine = ENGINE_REVISION.to_owned();
                         run.fuel = fuel as i64;
-                        run.steps += run.fuel;
-                        Ok(run.steps)
+                        let charged = nyxid_programs::rules::charge_fuel(run.steps as u64, fuel);
+                        // Persist even the rejected replay cost so recovery cannot buy more fuel.
+                        run.steps = charged
+                            .map_or_else(|| run.steps.saturating_add(run.fuel), |v| v as i64);
+                        Ok(charged)
                     })
                 },
             )
             .await?;
-        if total > MAX_FUEL {
+        if total.is_none() {
             Err(Error::FuelLimit)
         } else {
             Ok(())
@@ -449,7 +480,7 @@ impl Store<'_> {
         )
         .await
         .map_err(|e| match e {
-            Error::StorageUnavailable | Error::Retry => Error::NotMarked,
+            Error::StorageUnavailable | Error::Retry | Error::Transient(_) => Error::NotMarked,
             other => other,
         })
     }
@@ -538,10 +569,11 @@ impl Store<'_> {
                         } else if p.state != PositionState::Dispatching || !at_frontier(run, i) {
                             return Err(Error::InvalidTransition);
                         }
-                        let total = run.journal[..i].iter().map(|p| p.bytes).sum::<i64>() + size;
+                        let used = run.journal[..i].iter().map(|p| p.bytes as u64).sum();
+                        let total = nyxid_programs::rules::charge_answer(used, size as u64);
                         let overflow = if size > MAX_ANSWER as i64 {
                             Some((Error::AnswerTooLarge, "answer_too_large", MAX_ANSWER as i64))
-                        } else if total > MAX_ANSWERS {
+                        } else if total.is_none() {
                             Some((Error::AnswersTooLarge, "answers_too_large", MAX_ANSWERS))
                         } else {
                             None
@@ -685,9 +717,15 @@ impl Store<'_> {
                         .select(caller, fingerprint, Selector::Id(id), slots.updated_at, tx)
                         .await?
                         .ok_or(Error::RunNotFound)?;
-                    if run
-                        .wait_expires_at
-                        .is_none_or(|end| end <= slots.updated_at)
+                    if run.state == RunState::Running {
+                        return Err(Error::RunBusy);
+                    }
+                    store.check_access(&run)?;
+                    if run.state != RunState::Waiting
+                        || (!wait.decision.background
+                            && run
+                                .wait_expires_at
+                                .is_none_or(|end| end <= slots.updated_at))
                     {
                         return Err(Error::RunClosed);
                     }
@@ -708,7 +746,9 @@ impl Store<'_> {
                         p.state = PositionState::Prepared;
                         p.attempt += 1;
                     }
-                    store.claim(caller, &mut slots, &mut run, tx).await
+                    store
+                        .claim(caller, &mut slots, &mut run, wait.decision.background, tx)
+                        .await
                 })
             },
         )
@@ -740,6 +780,7 @@ impl Store<'_> {
         if run.journal[i].state == PositionState::Waiting {
             run.changes += 1;
         }
+        let link = self.receipt(run, i).await?;
         run.journal[i].state = PositionState::Unknown;
         self.terminal(
             run,
@@ -747,7 +788,14 @@ impl Store<'_> {
             &json!({"status":"error","run":run.id,"error":"outcome_unknown",
             "call":i+1,"changes":run.changes,"calls":run.calls,"fuel":run.fuel,"repeated":false}),
         )
-        .await
+        .await?;
+        if let Some(link) = link {
+            run.journal[i].payload = Some(
+                self.seal(run, "journal", i as i32 + 1, run.generation + 1, &link)
+                    .await?,
+            );
+        }
+        Ok(())
     }
 
     pub async fn finish(
@@ -804,40 +852,36 @@ impl Store<'_> {
 
     pub async fn unresolved_change(&self, caller: &Caller, digest: &str) -> Result<bool> {
         let db = transaction_service::durable_database(self.db);
-        Ok(db
+        let Some(found) = db
             .collection::<Document>(RUNS)
             .find_one(doc! {
                 "owner_id":&caller.owner_id,"caller":&caller.key,"operation_digest":digest
             })
-            .projection(doc! {"_id":1})
+            .projection(doc! {"_id":1,"state":1,"generation":1})
             .await?
-            .is_some())
-    }
-
-    pub async fn reconcile(&self, caller: &Caller, id: &str, digest: &str) -> Result<bool> {
-        self.transact(
-            caller,
-            (caller, id, digest),
-            |store, tx, &(caller, id, digest)| {
-                Box::pin(async move {
-                    let filter = doc! {
-                        "_id": id, "owner_id": &caller.owner_id, "caller": &caller.key,
-                        "operation_digest": digest, "state": "unknown"
-                    };
-                    let update = doc! {"$set":{
-                        "operation_digest": null, "state": "error",
-                        "purge_at": {"$ifNull":[{"$add":["$finished_at",RETENTION_MS]},"$$NOW"]}
-                    }};
-                    let result = store
-                        .db
-                        .collection::<Document>(RUNS)
-                        .update_one(filter, vec![update])
-                        .session(tx)
-                        .await?;
-                    Ok(result.matched_count == 1)
-                })
-            },
-        )
-        .await
+        else {
+            return Ok(false);
+        };
+        if !found.contains_key("generation")
+            || !matches!(found.get_str("state"), Ok("unknown" | "waiting"))
+        {
+            return Ok(true);
+        }
+        self.transact(caller,(caller,digest),|store,tx,&(caller,digest)|Box::pin(async move {
+            let filter = doc!{"owner_id":&caller.owner_id,"caller":&caller.key,"operation_digest":digest};
+            let Some(mut run) = store.db.collection::<McpProgramRun>(RUNS)
+                .find_one(filter.clone()).session(&mut *tx).await? else { return Ok(false) };
+            if run.state == RunState::Unknown {
+                return Ok(!store.reconcile(&run,tx).await?);
+            }
+            if let Some(v @ (Verdict::Denied | Verdict::Expired)) = store.expired_receipt(&run,tx).await? {
+                let mut slots = store.slots(caller,tx).await?;
+                store.unsent_receipt(&mut run,v).await?;
+                store.assign(&mut slots,&run,tx).await?;
+                store.write(filter,&run,tx).await?;
+                return Ok(false)
+            }
+            Ok(true)
+        })).await
     }
 }

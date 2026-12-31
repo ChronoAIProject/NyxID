@@ -4,6 +4,8 @@ mod lark_diagnostics;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod program;
 mod programs;
+#[cfg(test)]
+pub(crate) use programs::source_turn as program_source_for_test;
 #[path = "mcp_tool_results.rs"]
 mod retained_results;
 #[path = "mcp_retry_identity.rs"]
@@ -1247,7 +1249,7 @@ fn untracked_discovery_allowed(name: Option<&str>) -> bool {
 #[derive(Debug, Clone)]
 struct McpAuthContext {
     program_identity: Option<programs::Identity>,
-    permission_source: Option<std::sync::Arc<program::PermissionSource>>,
+    program_credentials: Option<std::sync::Arc<programs::Credentials>>,
     connection_cancellation: tokio_util::sync::CancellationToken,
     execution_permission:
         Option<std::sync::Arc<crate::services::execution_permission_dispatch::RequestContext>>,
@@ -1256,7 +1258,7 @@ struct McpAuthContext {
     /// No source lookup occurs for unrelated tools; Machine admission is live.
     machine_source: Option<crate::services::machine_external_grant_service::VerifiedExternalSource>,
     caller_token: Option<proxy_service::CallerToken>,
-    /// Exact verified request credential retained only so this MCP caller can
+    /// Verified request credential retained so this MCP caller can
     /// redeem an opaque invocation-diagnostic handle without exposing the key.
     diagnostic_credential: Option<proxy_service::CallerToken>,
     sender_constrained: bool,
@@ -1331,7 +1333,7 @@ impl McpAuthContext {
         Self {
             connection_cancellation: Default::default(),
             program_identity: None,
-            permission_source: None,
+            program_credentials: None,
             execution_permission: None,
             oauth_lineage: None,
             machine_source: None,
@@ -1523,6 +1525,36 @@ async fn authenticate_mcp_or_public(
     method: axum::http::Method,
     thread_initialize: Option<&JsonRpcRequest>,
 ) -> Result<McpAuthentication, Response> {
+    authenticate_request(
+        state,
+        request_ip,
+        session_fallback,
+        allow_public,
+        method,
+        RequestOrigin::Http(headers, thread_initialize),
+    )
+    .await
+}
+
+enum RequestOrigin<'a> {
+    Http(&'a HeaderMap, Option<&'a JsonRpcRequest>),
+    Program(&'a programs::Credentials),
+}
+
+async fn authenticate_request(
+    state: &AppState,
+    request_ip: Option<String>,
+    session_fallback: bool,
+    allow_public: bool,
+    method: axum::http::Method,
+    origin: RequestOrigin<'_>,
+) -> Result<McpAuthentication, Response> {
+    let (headers, thread_initialize, inner) = match origin {
+        RequestOrigin::Http(headers, probe) => (headers, probe, false),
+        // Only the exact credential already verified on this connection may
+        // reuse its ingress proof. A one-use DPoP proof cannot be replayed.
+        RequestOrigin::Program(original) => (original.headers(), None, true),
+    };
     let request_ua = mcp_extract_user_agent(headers);
 
     // --- Try API key first (stateless auth for headless clients) ---
@@ -1531,7 +1563,12 @@ async fn authenticate_mcp_or_public(
             .to_str()
             .map_err(|_| mcp_401(&state.config.base_url))?;
 
-        match crate::services::key_service::validate_api_key(&state.db, raw_key).await {
+        let verified = if inner {
+            crate::services::key_service::observe_api_key(&state.db, raw_key).await
+        } else {
+            crate::services::key_service::validate_api_key(&state.db, raw_key).await
+        };
+        match verified {
             Ok((user_id, api_key, credential_id)) => {
                 if allow_public
                     && api_key.purpose == crate::models::api_key::ApiKeyPurpose::PublicNyxbot
@@ -1714,14 +1751,7 @@ async fn authenticate_mcp_or_public(
                     ip_address: request_ip.clone(),
                     user_agent: request_ua.clone(),
                     program_identity: Some(programs::Identity::Key(api_key.state_version)),
-                    permission_source: execution_permission.map(|_| {
-                        let modes = headers.get_all("x-nyxid-approval-mode");
-                        let mut modes = modes.iter();
-                        std::sync::Arc::new(program::PermissionSource {
-                            key: api_key,
-                            approval_mode: modes.next().filter(|_| modes.next().is_none()).cloned(),
-                        })
-                    }),
+                    program_credentials: Some(programs::Credentials::capture(headers)),
                 })));
             }
             Err(error) if thread_initialize.is_some() && error.status_code().is_server_error() => {
@@ -1786,7 +1816,7 @@ async fn authenticate_mcp_or_public(
                 // Manual MCP authentication preserves the same sender-bound
                 // proof checks as the REST extractor. It never turns a bound
                 // token into an ordinary bearer for Machine execution.
-                if let Some(cnf) = claims.cnf.as_ref() {
+                if !inner && let Some(cnf) = claims.cnf.as_ref() {
                     let request = axum::http::Request::builder()
                         .method(method.clone())
                         .uri("/mcp")
@@ -1887,6 +1917,7 @@ async fn authenticate_mcp_or_public(
                         claims.clone(),
                     )));
                 }
+                ctx.program_credentials = Some(programs::Credentials::capture(headers));
                 ctx.sender_constrained = claims.cnf.is_some();
                 if auth_method == AuthMethod::AccessToken && claims.client_id.is_none() {
                     ctx.parent_session_id = claims.sid.clone();
@@ -2021,6 +2052,7 @@ async fn authenticate_mcp_or_public(
         let user_id = session.user_id;
         let mut ctx = McpAuthContext::user(user_id, AuthMethod::Session);
         ctx.program_identity = Some(programs::Identity::Session);
+        ctx.program_credentials = Some(programs::Credentials::capture(headers));
         ctx.parent_session_id = session.parent_session_id;
         ctx.ip_address = request_ip;
         ctx.user_agent = request_ua;
@@ -7678,7 +7710,6 @@ async fn handle_meta_call_tool(
     )
     .await;
 
-    program::dispatching();
     let execution = mcp_service::execute_tool_response_with_outcome(
         &state.http_client,
         &state.db,
@@ -7942,8 +7973,7 @@ async fn programs_enabled(state: &AppState, auth: &McpAuthContext) -> bool {
             .as_ref()
             .filter(|a| a.shared().is_none())
         {
-            // Authentication already checked the active caller and bound this request
-            // to the active organization. Use its flag even if the actor has a personal override.
+            // Resolve the bound organization only, including its member overrides.
             access.owner()
         } else {
             let owner = if auth.auth_method == AuthMethod::ServiceAccount {
@@ -7963,7 +7993,20 @@ async fn programs_enabled(state: &AppState, auth: &McpAuthContext) -> bool {
             }
             owner
         };
-        let enabled = flags::resolve_enabled_features(db, org, "", OrgRole::Member).await?;
+        let actor = auth
+            .org_agent_access
+            .as_ref()
+            .filter(|a| a.shared().is_none())
+            .map_or(org, |a| a.flag_actor());
+        let role = if actor == org {
+            OrgRole::Admin
+        } else {
+            crate::services::org_service::get_active_membership(db, org, actor)
+                .await?
+                .ok_or(AppError::OrgMembershipRequired)?
+                .role
+        };
+        let enabled = flags::resolve_enabled_features(db, org, actor, role).await?;
         Ok(enabled
             .iter()
             .any(|key| key == flags::MCP_PROGRAMS_FLAG_KEY))
@@ -10516,7 +10559,7 @@ mod tests {
         McpAuthContext {
             connection_cancellation: Default::default(),
             program_identity: None,
-            permission_source: None,
+            program_credentials: None,
             execution_permission: None,
             oauth_lineage: None,
             machine_source: None,

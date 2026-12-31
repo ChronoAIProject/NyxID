@@ -687,6 +687,7 @@ pub(super) async fn create(
             if let Some(existing)=collection.find_one(assistant_selector(doc!{"execution_proposal.v1.gap_key":&p.gap_key})).sort(doc!{"created_at":-1}).session(&mut *session).await? {
                 // Denial is task-bound. A pending or dispatched effect is never queued twice.
                 let activity = bind_proposal_activity(db, chat, &existing.id, session).await?;
+                crate::services::mcp_programs::dispatching();
                 return Ok((existing, activity));
             }
             if collection.count_documents(assistant_selector(doc!{"user_id":&chat.user_id,"execution_proposal.v1.task.task":bson::to_bson(&p.task.task).map_err(encoding)?})).session(&mut *session).await?>=32 {return Err(AppError::Forbidden("Too many permission requests for this task".into()));}
@@ -700,6 +701,9 @@ pub(super) async fn create(
             // Settlement must see the recovery evidence with the refusal, even
             // when the callback is cancelled immediately after commit.
             let activity = bind_proposal_activity(db, chat, &request.id, session).await?;
+            // Once this transaction can commit, the independent dispatcher
+            // can carry out the effect even if the program future times out.
+            crate::services::mcp_programs::dispatching();
             Ok(((*request).clone(), activity))
         }.await;
         super::super::api_key_mutation_service::transaction_result(result)
@@ -1438,6 +1442,46 @@ pub(crate) async fn fence_verified_actor(
 ) -> AppResult<()> {
     let hash = local::credential_hash(row, credential)?;
     local::fence_actor(db, session, row, &hash).await
+}
+
+/// Read the receipt for the bound assistant audience. The private encrypted
+/// result is never projected into a group, channel or shared conversation.
+pub(crate) async fn program_receipt(
+    state: &crate::AppState,
+    row: &ApprovalRequest,
+    chat: &crate::services::assistant_acknowledgement_service::ChatAuthority,
+) -> AppResult<Option<String>> {
+    let p = proposal(row)?;
+    if row.user_id != chat.user_id
+        || p.key_id != chat.api_key_id
+        || p.conversation_id != chat.conversation_id
+        || p.invocation_id != chat.invocation_id
+        || p.state != "completed"
+        || p.delivery_abandoned
+        || !chat
+            .execution_task
+            .as_ref()
+            .is_some_and(|t| crate::services::supervisor_write::same_task(t, &p.task))
+    {
+        return Ok(None);
+    }
+    if chat.collaboration_thread
+        || chat.execution_group_id.is_some()
+        || chat
+            .org_agent_access
+            .as_ref()
+            .is_some_and(|a| a.shared().is_some())
+        || !matches!(&p.task.audience, crate::models::execution_permission::Audience::Private { user_id } if user_id == &chat.user_id)
+    {
+        return Ok(Some("Operation finished. The private result is available on the requester's permission card.".into()));
+    }
+    let Some(raw) = Field::Result.open(&state.encryption_keys, row).await? else {
+        return Ok(None);
+    };
+    if raw.len() > MAX_PAYLOAD {
+        return Err(conflict());
+    }
+    Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
 }
 
 #[cfg(test)]

@@ -19,6 +19,7 @@ pub fn spawn_sweep(state: crate::AppState) {
 
 fn expired() -> Document {
     doc! {"$or":[
+        {"state":"unknown","journal":{"$elemMatch":{"state":"unknown","payload":{"$type":"object"}}}},
         {"state":"running","$expr":{"$lte":["$lease_expires_at","$$NOW"]}},
         {"state":"waiting","$expr":{"$lte":["$wait_expires_at","$$NOW"]}},
         {"state":{"$in":["running","waiting","interrupted"]},"$expr":{"$lte":["$expires_at","$$NOW"]}}
@@ -26,6 +27,22 @@ fn expired() -> Document {
 }
 
 impl Store<'_> {
+    pub(super) async fn unsent_receipt(
+        &self,
+        run: &mut McpProgramRun,
+        verdict: Verdict,
+    ) -> Result<()> {
+        run.operation_digest = None;
+        let code = if verdict == Verdict::Denied {
+            "denied"
+        } else {
+            "expired"
+        };
+        let position = self.wait(run).await?.position;
+        self.terminal(run, RunState::Error, &json!({"status":"error","run":run.id,"error":code,
+            "calls":run.calls,"changes":run.changes,"call":position,"fuel":run.fuel,"repeated":false})).await
+    }
+
     pub(super) async fn expire(&self, run: &mut McpProgramRun) -> Result<()> {
         if run.operation_digest.is_some() {
             return self.unknown(run).await;
@@ -42,6 +59,16 @@ impl Store<'_> {
         self.terminal(run, RunState::Expired, &answer).await
     }
 
+    async fn defer(&self, filter: Document, tx: &mut ClientSession) -> Result<()> {
+        // Rotate pending receipts behind other expired rows without extending a deadline.
+        self.db
+            .collection::<Document>(RUNS)
+            .update_one(filter, doc! {"$currentDate":{"updated_at":true}})
+            .session(tx)
+            .await?;
+        Ok(())
+    }
+
     pub(super) async fn sweep(&self) -> Result<usize> {
         let runs = self.db.collection::<Document>(RUNS);
         runs.update_many(doc! {"answer_expires_at":{"$type":"date"},"$expr":{"$lte":["$answer_expires_at","$$NOW"]}},
@@ -51,6 +78,7 @@ impl Store<'_> {
         let candidates: Vec<Document> = runs
             .find(expired())
             .projection(doc! {"owner_id":1,"caller":1})
+            .sort(doc! {"updated_at":1})
             .limit(100)
             .await?
             .try_collect()
@@ -85,7 +113,33 @@ impl Store<'_> {
                         };
                         filter.insert("generation", run.generation);
                         let mut slots = store.slots(caller, tx).await?;
-                        if run.operation_digest.is_some()
+                        if run.state == RunState::Unknown {
+                            if store.reconcile(&run, tx).await? {
+                                return Ok(true);
+                            }
+                            store.defer(filter, tx).await?;
+                            return Ok(false);
+                        }
+                        if let Some(v) = store.expired_receipt(&run, tx).await? {
+                            match v {
+                                Verdict::Denied | Verdict::Expired => {
+                                    store.unsent_receipt(&mut run, v).await?
+                                }
+                                Verdict::Completed | Verdict::Pending
+                                    if run.expires_at > slots.updated_at =>
+                                {
+                                    store.defer(filter, tx).await?;
+                                    return Ok(false);
+                                }
+                                Verdict::Completed => {
+                                    if run.operation_digest.take().is_some() {
+                                        run.changes += 1;
+                                    }
+                                    store.expire(&mut run).await?;
+                                }
+                                _ => store.expire(&mut run).await?,
+                            }
+                        } else if run.operation_digest.is_some()
                             || run.expires_at <= slots.updated_at
                             || run.state == RunState::Waiting
                         {

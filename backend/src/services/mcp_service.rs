@@ -8268,6 +8268,7 @@ async fn execute_tool_resolved_inner(
                     }
                 }
                 super::assistant_everyday::checks::dispatching();
+                super::mcp_programs::dispatching();
         let node_result = node_ws_manager
                     .send_proxy_request_classified(
                         nid,

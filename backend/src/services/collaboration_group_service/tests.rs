@@ -4529,3 +4529,102 @@ async fn eligibility_revision_fences_collaboration_queue_and_execution_slot() {
     assert_ne!(admitted.slot().authority, next.slot().authority);
     db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn program_shared_consent_resumes_the_original_group_request() {
+    use crate::handlers::mcp_transport::program_source_for_test;
+    use crate::models::{assistant_sharing::ConsentDecision, user_service::UserService};
+    use svc::shared_agent_consent as consent;
+    let (f, agent, group) = setup("program_shared_continuation").await;
+    let db = &f.state.db;
+    let owner = f.service(&f.admin, "owner-calendar").await;
+    let actor = f.service(&f.member, "member-calendar").await;
+    let catalog = uuid::Uuid::new_v4().to_string();
+    db.collection::<bson::Document>("downstream_services")
+        .insert_one(doc! {"_id":&catalog,"is_active":true})
+        .await
+        .unwrap();
+    db.collection::<bson::Document>("user_services")
+        .update_many(
+            doc! {"_id":{"$in":[&owner,&actor]}},
+            doc! {"$set":{"catalog_service_id":&catalog,"identity_propagation_mode":"none"}},
+        )
+        .await
+        .unwrap();
+    db.collection::<bson::Document>("assistant_agents")
+        .update_one(
+            doc! {"_id":&agent.id},
+            doc! {"$set":{"grants.service_ids":[&owner]}},
+        )
+        .await
+        .unwrap();
+    share(&f, &agent, &[&f.member]).await;
+    let group = join(&f, &group, &f.member).await;
+    let claim = runtime_start(&f, &f.member, &group, &agent).await;
+    let row = &claim.conversation;
+    let request = &row.collaboration.as_ref().unwrap().request_id;
+    let chat = svc::assistant_authority_tests::chat_for_row(&f.state, &f.member, row).await;
+    let source = program_source_for_test(db, &chat).await.unwrap();
+    let service = db
+        .collection::<UserService>("user_services")
+        .find_one(doc! {"_id":&actor})
+        .await
+        .unwrap()
+        .unwrap();
+    let binding =
+        svc::assistant_service_execution::connection_binding(db, &actor, &chat.api_key_id)
+            .await
+            .unwrap();
+    let operation =
+        serde_json::json!({"kind":"http","method":"POST","path":"/events","body":"digest-only"});
+    let shared = chat.org_agent_access.as_ref().unwrap().shared().unwrap();
+    let card = consent::prompt(db, &chat, shared, &service, &binding, &operation)
+        .await
+        .unwrap()
+        .unwrap();
+    svc::assistant_nyxagent::finish_turn(
+        db,
+        row,
+        &row.credential_api_key_id,
+        &uuid::Uuid::new_v4().to_string(),
+        &svc::assistant_nyxagent::TurnResult {
+            text: "Waiting for consent".into(),
+            session_id: None,
+            response_id: None,
+            error: None,
+        },
+    )
+    .await
+    .unwrap();
+    consent::decide(
+        db,
+        &f.member,
+        card["consent_id"].as_str().unwrap(),
+        ConsentDecision::Once,
+    )
+    .await
+    .unwrap();
+    let next = runtime::begin_ready(
+        db,
+        &f.state.encryption_keys,
+        &f.member,
+        &group.id,
+        request,
+        &agent.id,
+    )
+    .await
+    .unwrap();
+    let next =
+        svc::assistant_authority_tests::chat_for_row(&f.state, &f.member, &next.claim.conversation)
+            .await;
+    assert_ne!(next.turn_id, chat.turn_id);
+    assert_eq!(source, program_source_for_test(db, &next).await.unwrap());
+    let shared = next.org_agent_access.as_ref().unwrap().shared().unwrap();
+    assert!(
+        consent::authorize(db, &next, shared, &service, &binding, &operation)
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    db.drop().await.unwrap();
+}

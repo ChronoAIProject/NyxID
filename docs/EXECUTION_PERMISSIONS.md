@@ -1287,6 +1287,10 @@ The encrypted retained adapter input, including overhead, remains capped at
 translating AI-chat pools, source-bearer forwarding and submissions needing automatic watch registration) fall through
 before a proposal write, with a metadata-only reason code. Results/payloads have
 24-hour retention, and partial or unavailable results are reported explicitly.
+For [programs](NYX_PROGRAMS.md#4-schedule-calls-and-wait-for-decisions), the
+encrypted v2 result can also retain a complete, verified raster image within
+the existing size cap. The program adapter renders it as ordinary tool
+content. External text readback keeps its partial indicator for binary data.
 Permissions outlive credentials only according to their reviewed validity;
 permission does not prolong an expired key, admission deadline or stopped task.
 

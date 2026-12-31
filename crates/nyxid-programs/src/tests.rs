@@ -27,6 +27,8 @@ struct Stored {
     disable_at_mark: bool,
     advance_at_mark: u64,
     advance_at_prepare: u64,
+    advance_at_admission: u64,
+    permits: usize,
     now: u64,
 }
 
@@ -38,6 +40,7 @@ struct Script {
     peak: AtomicUsize,
     barrier: Option<tokio::sync::Barrier>,
     slow_second: bool,
+    held_connection: Option<tokio::sync::Notify>,
 }
 
 impl Script {
@@ -113,7 +116,7 @@ impl Journal for Script {
         self.write(|s| {
             assert!(s.wait.take().is_some());
             let p = &mut s.history.prepared[w.position as usize - 1];
-            if w.pending.background && !w.read {
+            if w.pending.receipt_only() && !w.read {
                 s.history.dispatching = Some(w.position);
                 s.history.counts.changes += 1;
             } else {
@@ -170,6 +173,13 @@ impl Journal for Script {
         })
     }
     async fn progress(&self, _: &(), p: &Progress) -> Result<()> {
+        if let Some(release) = &self.held_connection
+            && p.ready.len() == 1
+        {
+            tokio::time::timeout(Duration::from_secs(1), release.notified())
+                .await
+                .expect("read must release its connection during a sibling write");
+        }
         self.write(|s| s.history.progress = p.clone())
     }
     async fn mark(&self, _: &(), p: &Prepared) -> Result<()> {
@@ -226,6 +236,12 @@ impl Tools<()> for Script {
         }
         Ok(())
     }
+    async fn admit_call(&self) -> Result<()> {
+        let mut row = self.row.lock().unwrap();
+        row.permits += 1;
+        row.now += row.advance_at_admission;
+        Ok(())
+    }
     async fn prepare(&self, req: &Request) -> Result<Binding> {
         let mut row = self.row.lock().unwrap();
         let elapsed = row.advance_at_prepare;
@@ -265,6 +281,11 @@ impl Tools<()> for Script {
         }
         if n == if self.slow_second { 2 } else { 1 } {
             tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if n == 2
+            && let Some(release) = &self.held_connection
+        {
+            release.notify_one();
         }
         self.running.fetch_sub(1, SeqCst);
         let mut s = self.row.lock().unwrap();
@@ -613,6 +634,7 @@ fn pending(background: bool) -> Reply {
         reason: Reason::AcknowledgementRequired,
         expires_ms: SystemClock.now_ms() + 60_000,
         background,
+        assistant_proposal: false,
     })
 }
 
@@ -780,6 +802,7 @@ async fn connected_refusals_stop_even_when_javascript_catches_errors() {
         Stop::Cancelled,
         Stop::Revoked,
         Stop::WaitingLimit,
+        Stop::TimeLimit,
         Stop::WorkspaceBusy,
     ] {
         let s = Script::default();
@@ -1187,4 +1210,95 @@ fn reserved_property_is_ordinary_data_through_terminal_storage_and_delivery() {
         assert!(!out.error);
         assert!(out.text.contains(raw));
     }
+}
+
+#[tokio::test]
+async fn receipt_precedes_expiry_for_background_and_assistant_work() {
+    let code = "return await nyx.task_board.edit({})";
+    for background in [true, false] {
+        for decision in [
+            rules::Decision::Approved,
+            rules::Decision::Denied,
+            rules::Decision::Expired,
+        ] {
+            let s = Script::default();
+            let Reply::Wait(mut card) = pending(background) else {
+                unreachable!()
+            };
+            card.assistant_proposal = !background;
+            s.row.lock().unwrap().replies.push(Reply::Wait(card));
+            assert_eq!(s.execute(code).await["status"], "waiting");
+            {
+                let mut row = s.row.lock().unwrap();
+                row.now = row.wait.as_ref().unwrap().pending.expires_ms + 1;
+                row.decision = Some(decision);
+                row.receipt = Some(Reply::Known(Ok(Data::parse(b"87").unwrap())));
+            }
+            let out = s.execute(code).await;
+            match decision {
+                rules::Decision::Approved => assert_eq!(out["value"], 87, "{out}"),
+                rules::Decision::Denied => assert_eq!(out["error"], "denied", "{out}"),
+                _ => assert_eq!(out["error"], "expired", "{out}"),
+            }
+            let row = s.row.lock().unwrap();
+            assert_eq!(row.polls, 1);
+            assert_eq!(row.sent, [1]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn connected_waits_pause_once_and_timeouts_distinguish_unsent_changes() {
+    let active = ActiveTime::new(0);
+    assert_eq!(active.wait_budget_ms(0), 85_000);
+    assert_eq!(active.wait_budget_ms(75_001), 9_999);
+    let a = active.for_call();
+    let b = active.for_call();
+    let start = tokio::time::Instant::now();
+    let pauses = (a.pause(), b.pause());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(pauses);
+    let now = start.elapsed().as_millis() as u64 + 15;
+    assert!((14..=17).contains(&active.elapsed(now)));
+    assert!(matches!(
+        a.timed(1, std::future::pending()).await,
+        Reply::Stopped(Stop::TimeLimit)
+    ));
+    b.dispatching();
+    assert!(matches!(
+        b.timed(1, std::future::pending()).await,
+        Reply::Failed(_)
+    ));
+}
+
+#[tokio::test]
+async fn admission_before_preparation_and_only_once_per_call() {
+    let source = "return await Promise.all([nyx.task_board.read({}),nyx.task_board.read({})])";
+    let s = Script::default();
+    s.row.lock().unwrap().advance_at_admission = limits::ACTIVE_MS;
+    let out = s.execute(source).await;
+    assert_eq!(out["error"], "time_limit", "{out}");
+    {
+        let row = s.row.lock().unwrap();
+        assert!(row.history.prepared.is_empty());
+        assert!(row.sent.is_empty());
+        assert_eq!(row.permits, 1);
+    }
+    let s = Script::default();
+    let out = s.execute(source).await;
+    assert_eq!(out["status"], "done", "{out}");
+    assert_eq!(s.row.lock().unwrap().permits, 2);
+}
+
+#[tokio::test]
+async fn pending_reads_keep_running_during_a_journal_write() {
+    let s = Script {
+        slow_second: true,
+        held_connection: Some(tokio::sync::Notify::new()),
+        ..Default::default()
+    };
+    let out = s
+        .execute("return await Promise.all([nyx.task_board.read({}),nyx.task_board.read({})])")
+        .await;
+    assert_eq!(out["value"], json!([1, 2]), "{out}");
 }

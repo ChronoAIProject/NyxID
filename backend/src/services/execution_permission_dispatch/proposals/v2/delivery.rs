@@ -215,6 +215,7 @@ pub(super) async fn complete_response(
             let row = row.clone();
             let resume = resume.clone();
             let status = parts.status.as_u16();
+            let program_media = proposal(&current)?.program_media;
             let headers = parts
                 .headers
                 .iter()
@@ -231,12 +232,8 @@ pub(super) async fn complete_response(
                         Err(error)=>{let _=finish(&state,&row,&resume,"unknown",Some("response_unavailable"),None,None).await;yield Err(error);return;}
                     }
                 }
-                let body = match String::from_utf8(bytes) {
-                    Ok(body) => body,
-                    Err(_) => { partial = true; String::new() }
-                };
-                let result=ExecutionResult{status,headers,body,partial};
-                let _=finish(&state,&row,&resume,"completed",partial.then_some("response_partial"),Some(result),tool_error).await;
+                let result = retained_response(status, headers, bytes, partial, program_media);
+                let _=finish(&state,&row,&resume,"completed",result.partial.then_some("response_partial"),Some(result),tool_error).await;
             };
             Ok(Some(Response::from_parts(
                 parts,
@@ -315,6 +312,59 @@ pub(super) async fn complete_response(
     }
 }
 
+fn retained_response(
+    status: u16,
+    headers: Vec<(String, String)>,
+    bytes: Vec<u8>,
+    mut partial: bool,
+    program_media: bool,
+) -> ExecutionResult {
+    use base64::Engine as _;
+    let mut program_image = None;
+    let body = match String::from_utf8(bytes) {
+        Ok(body) => body,
+        Err(e) => {
+            let content_type = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map(|(_, v)| v.as_str());
+            if program_media
+                && !partial
+                && let Some(media) =
+                    crate::services::mcp_service::tool_media(status, content_type, e.as_bytes())
+            {
+                program_image = Some(base64::engine::general_purpose::STANDARD.encode(media.bytes));
+            }
+            partial = true;
+            String::new()
+        }
+    };
+    ExecutionResult {
+        status,
+        headers,
+        body,
+        partial,
+        program_image,
+    }
+}
+
+fn encode_result(result: &ExecutionResult) -> AppResult<Zeroizing<Vec<u8>>> {
+    #[derive(Serialize)]
+    struct Stored<'a> {
+        #[serde(flatten)]
+        result: &'a ExecutionResult,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        program_image: Option<&'a str>,
+    }
+    let stored = Stored {
+        result,
+        program_image: result.program_image.as_deref(),
+    };
+    serde_json::to_vec(&stored)
+        .map(Zeroizing::new)
+        .map_err(encoding)
+}
+
 pub(super) async fn finish(
     state: &crate::AppState,
     row: &ApprovalRequest,
@@ -333,7 +383,7 @@ pub(super) async fn finish(
     });
     let mut code = code;
     let (encrypted, marker) = if let Some(result) = result {
-        let raw = Zeroizing::new(serde_json::to_vec(&result).map_err(encoding)?);
+        let raw = encode_result(&result)?;
         if raw.len() + 2048 > MAX_PAYLOAD {
             code = Some("response_unavailable");
             (None, None)
@@ -781,4 +831,29 @@ pub(crate) async fn not_sent_before_handoff(db: &Database, resume: &Resume) -> A
         guard.disarm();
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn program_image_is_complete_verified_and_private_to_the_envelope() {
+    let headers = vec![("content-type".to_owned(), "image/png".to_owned())];
+    let bytes = b"\x89PNG\r\n\x1a\ncontent".to_vec();
+    for (enabled, partial) in [(true, false), (true, true), (false, false)] {
+        let result = retained_response(200, headers.clone(), bytes.clone(), partial, enabled);
+        assert!(result.partial && result.body.is_empty());
+        let stored: ExecutionResult =
+            serde_json::from_slice(&encode_result(&result).unwrap()).unwrap();
+        assert_eq!(stored.program_image.is_some(), enabled && !partial);
+        assert!(
+            serde_json::to_value(&stored)
+                .unwrap()
+                .get("program_image")
+                .is_none()
+        );
+    }
+    assert!(
+        retained_response(200, headers, vec![0xff], false, true)
+            .program_image
+            .is_none()
+    );
 }

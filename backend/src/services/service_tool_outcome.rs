@@ -15,6 +15,7 @@ use crate::services::assistant_nyxagent::MAX_ACTIVITY_LABEL_CHARS;
 pub(crate) enum ContinuationOwner {
     Caller,
     ExecutionProposal,
+    AssistantProposal,
     Workspace,
 }
 
@@ -34,6 +35,7 @@ impl std::fmt::Debug for PendingDecision {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StopReason {
+    TimeLimit,
     Denied,
     Expired,
     Cancelled,

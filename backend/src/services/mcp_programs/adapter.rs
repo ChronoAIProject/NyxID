@@ -15,6 +15,8 @@ impl From<Error> for runner::Failure {
             Error::RunNotFound => "run_not_found",
             Error::RunClosed => "run_closed",
             Error::RunBusy => "run_busy",
+            Error::OwnerRunningLimit => "owner_running_limit",
+            Error::OwnerWaitingLimit => "owner_waiting_limit",
             Error::RunningLimit => "running_limit",
             Error::WaitingLimit => "waiting_limit",
             Error::CallLimit => "call_limit",
@@ -23,9 +25,11 @@ impl From<Error> for runner::Failure {
             Error::AnswersTooLarge => "answers_too_large",
             Error::OutcomeUnknown => "outcome_unknown",
             Error::InvalidTransition => "replay_mismatch",
-            Error::StorageUnavailable | Error::LeaseLost | Error::NotMarked | Error::Retry => {
-                "storage_unavailable"
-            }
+            Error::StorageUnavailable
+            | Error::LeaseLost
+            | Error::NotMarked
+            | Error::Retry
+            | Error::Transient(_) => "storage_unavailable",
         })
     }
 }
@@ -59,10 +63,16 @@ impl RunJournal<'_> {
             .collection::<McpProgramRun>(RUNS)
             .find_one(doc! {
                 "_id":&w.id,"caller":&self.caller.key,"owner_id":&self.caller.owner_id,
-                "fingerprint":self.store.fingerprint(&self.caller,invocation),"state":"waiting"
+                "fingerprint":self.store.fingerprint(&self.caller,invocation)
             })
             .await?
             .ok_or(Error::RunClosed)?;
+        if row.state == RunState::Running {
+            return Err(Error::RunBusy);
+        }
+        if row.state != RunState::Waiting {
+            return Err(Error::RunClosed);
+        }
         self.store.check_access(&row)?;
         let stored = self.store.wait(&row).await?;
         let (mut original, read) = pending(&stored.decision)?;
@@ -100,7 +110,7 @@ fn request(p: &runner::Prepared) -> Request {
     }
 }
 
-fn pending(d: &Decision) -> Result<(runner::Pending, bool)> {
+pub(super) fn pending(d: &Decision) -> Result<(runner::Pending, bool)> {
     serde_json::from_str(&d.reference).map_err(|_| Error::InvalidTransition)
 }
 
@@ -128,7 +138,7 @@ fn decision(w: &runner::Wait) -> Result<Decision> {
             .to_owned(),
         reference: serde_json::to_string(&(&w.pending, w.read))
             .map_err(|_| Error::InvalidTransition)?,
-        background: w.pending.background,
+        background: w.pending.receipt_only(),
     })
 }
 
@@ -136,7 +146,10 @@ fn decision(w: &runner::Wait) -> Result<Decision> {
 impl runner::Journal for RunJournal<'_> {
     type Lease = Lease;
     fn caller(&self) -> &str {
-        &self.caller.key
+        self.store
+            .quota_owner
+            .as_deref()
+            .unwrap_or(&self.caller.owner_id)
     }
 
     async fn admit(
@@ -412,8 +425,16 @@ impl runner::Journal for RunJournal<'_> {
             .map_err(Into::into)
     }
     async fn progress(&self, lease: &Lease, progress: &runner::Progress) -> runner::Result<()> {
+        // All reads in a group share a single run slot. Release it only
+        // after the last reply and only if no card remains buffered.
+        let reserve = progress.reads.iter().any(|(n, _)| {
+            !progress
+                .ready
+                .iter()
+                .any(|(pos, reply)| pos == n && !matches!(reply, runner::Reply::Wait(_)))
+        });
         self.store
-            .edit(lease, progress, |store, row, &value| {
+            .edit_with_slot(lease, progress, Some(reserve), |store, row, &value| {
                 Box::pin(async move {
                     let revision = row
                         .checkpoint
@@ -528,7 +549,10 @@ impl runner::Journal for RunJournal<'_> {
 impl Store<'_> {
     // Only a keyed comparison survives clearing the encrypted payload.
     pub(super) fn access_digest(&self, caller: &str, generations: &Value) -> String {
-        self.digest(b"mcp-program-access", json!([caller, generations]))
+        self.digest(
+            b"mcp-program-access",
+            json!([caller, self.access, generations]),
+        )
     }
 
     pub fn bind_access(&mut self, caller: &Caller, visible: impl Iterator<Item = Value>) {
@@ -581,13 +605,16 @@ impl Store<'_> {
         let (program, authority, _): (Program, Value, Value) = self
             .open(&prior, "program", 0, prior.program.as_ref())
             .await?;
-        let actor = audit_service::AuditActor {
-            user_id: run.owner_id.clone(),
-            api_key_id: authority["key"].as_str().map(str::to_owned),
-            ip_address: None,
-            user_agent: None,
-            api_key_name: None,
-        };
+        let actor = self
+            .actor
+            .clone()
+            .unwrap_or_else(|| audit_service::AuditActor {
+                user_id: run.owner_id.clone(),
+                api_key_id: authority["key"].as_str().map(str::to_owned),
+                ip_address: authority["_audit"]["ip"].as_str().map(str::to_owned),
+                user_agent: authority["_audit"]["client"].as_str().map(str::to_owned),
+                api_key_name: authority["_audit"]["name"].as_str().map(str::to_owned),
+            });
         let mut data = json!({"run":run.id,"calls":run.calls,"changes":run.changes});
         let event = if run.state == RunState::Waiting {
             data["call"] = json!(self.wait(run).await?.position);
@@ -611,6 +638,7 @@ struct Occurrence {
     attempt: u32,
     read: bool,
     limit: std::sync::atomic::AtomicBool,
+    actor: audit_service::AuditActor,
 }
 
 tokio::task_local! {
@@ -622,6 +650,7 @@ pub(crate) async fn dispatch<F: std::future::Future>(
     lease: &Lease,
     p: &runner::Prepared,
     active: runner::ActiveTime,
+    actor: audit_service::AuditActor,
     f: F,
 ) -> (F::Output, bool) {
     let context = Occurrence {
@@ -632,10 +661,24 @@ pub(crate) async fn dispatch<F: std::future::Future>(
         attempt: p.attempt,
         read: p.binding.read,
         limit: Default::default(),
+        actor,
+    };
+    use super::super::approval_service::{
+        CONNECTED_WAIT_BUDGET, WaitBudget, connected_budget_deadline,
+    };
+    let now = chrono::Utc::now();
+    let available = context.active.wait_budget_ms(now.timestamp_millis() as u64) as i64;
+    let remaining = connected_budget_deadline((runner::limits::ACTIVE_MS / 1000) as u32)
+        .map_or(available, |d| (d - now).num_milliseconds().min(available))
+        .max(0);
+    let seconds = ((remaining + 999) / 1000) as u32;
+    let budget = WaitBudget {
+        received_at: now - chrono::Duration::milliseconds(i64::from(seconds) * 1000 - remaining),
+        seconds,
     };
     OCCURRENCE
         .scope(context, async {
-            let reply = f.await;
+            let reply = CONNECTED_WAIT_BUDGET.scope(budget, f).await;
             (
                 reply,
                 OCCURRENCE.with(|c| c.limit.load(std::sync::atomic::Ordering::Relaxed)),
@@ -658,17 +701,19 @@ pub(crate) async fn bind_card(
             c.n,
             c.attempt,
             c.read,
-            c.active,
+            c.active.clone(),
         )
     }) else {
         return Ok(());
     };
-    let store = Store::new(&state);
+    let mut store = Store::new(&state);
+    store.actor = Some(OCCURRENCE.with(|c| c.actor.clone()));
     let pending = runner::Pending {
         reason,
         reference: id.to_owned(),
         expires_ms: expires.timestamp_millis().max(0) as u64,
         background,
+        assistant_proposal: false,
     };
     let wait = runner::Wait {
         id: lease.id.clone(),
@@ -681,7 +726,10 @@ pub(crate) async fn bind_card(
     if matches!(result, Err(Error::WaitingLimit)) {
         OCCURRENCE.with(|c| c.limit.store(true, std::sync::atomic::Ordering::Relaxed));
     }
-    result.map_err(|_| AppError::Conflict("Cannot reserve this program decision".into()))
+    result.map_err(|error| match error {
+        Error::Transient(source) => AppError::DatabaseError(source),
+        _ => AppError::Conflict("Cannot reserve this program decision".into()),
+    })
 }
 
 impl Store<'_> {
@@ -729,22 +777,12 @@ impl Store<'_> {
         payload.decision = Some(decision(wait)?);
         payload.request.remaining_budget = json!({"pending_attempt":attempt});
         self.replace_payload(&mut row, i, &payload).await?;
-        if read {
-            // Other members of this batch still need their original lease.
-            // Reserve the waiting slot now, then park the earliest position
-            // after draining the batch.
-            if !slots.waiting.contains(&row.id) {
-                if slots.waiting.len() >= super::selection::MAX_WAITING {
-                    return Err(Error::WaitingLimit);
-                }
-                slots.waiting.push(row.id.clone());
-                self.db
-                    .collection::<McpProgramCaller>(CALLERS)
-                    .replace_one(doc! {"_id":&slots.id,"revision":slots.revision}, &slots)
-                    .session(&mut *tx)
-                    .await?;
-            }
-        } else {
+        // The marker or read schedule owns this place before entering
+        // the card writer. A parallel read keeps the original lease.
+        if !slots.waiting.contains(&row.id) {
+            return Err(Error::WaitingLimit);
+        }
+        if !read {
             row.changes -= 1;
             if !wait.pending.background {
                 row.operation_digest = None;
@@ -758,4 +796,41 @@ impl Store<'_> {
         }
         self.write(lease.filter(), &row, tx).await
     }
+}
+
+pub(crate) fn dispatching() {
+    let _ = OCCURRENCE.try_with(|c| c.active.dispatching());
+    let _ = super::super::service_tool_outcome::PROGRAM_CALL.try_with(|slot| {
+        slot.borrow_mut().result.disposition =
+            super::super::service_tool_outcome::Disposition::Failed;
+    });
+}
+
+pub(crate) fn require_wait_budget(
+    end: chrono::DateTime<chrono::Utc>,
+) -> crate::errors::AppResult<()> {
+    if super::super::service_tool_outcome::program_active()
+        && end < chrono::Utc::now() + chrono::Duration::seconds(runner::limits::MIN_WAIT_SECONDS)
+    {
+        use super::super::service_tool_outcome::{PROGRAM_CALL, StopReason};
+        PROGRAM_CALL
+            .with(|slot| slot.borrow_mut().result.stop_reason = Some(StopReason::TimeLimit));
+        return Err(AppError::ApprovalUnsupported);
+    }
+    Ok(())
+}
+
+pub(crate) async fn connected_wait() -> crate::errors::AppResult<Option<runner::ConnectedPause>> {
+    let Ok((db, actor, data, clock)) = OCCURRENCE.try_with(|c| {
+        (
+            c.state.db.clone(),
+            c.actor.clone(),
+            json!({"run":c.lease.id,"call":c.n}),
+            c.active.clone(),
+        )
+    }) else {
+        return Ok(None);
+    };
+    audit_service::log_actor_event(db, &actor, "mcp_program_waiting", Some(data)).await?;
+    Ok(Some(clock.pause()))
 }

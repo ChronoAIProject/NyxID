@@ -2,6 +2,7 @@ use super::journal::bounded;
 use super::*;
 use futures::TryStreamExt;
 use mongodb::options::ReturnDocument;
+use nyxid_programs::limits::{OWNER_RUNNING, OWNER_WAITING};
 
 const MAX_RUNNING: usize = nyxid_programs::limits::RUNNING;
 pub(super) const MAX_WAITING: usize = nyxid_programs::limits::WAITING;
@@ -12,13 +13,24 @@ impl Store<'_> {
         caller: &Caller,
         tx: &mut ClientSession,
     ) -> Result<McpProgramCaller> {
+        self.load_slots(&caller.key, &caller.owner_id, false, tx)
+            .await
+    }
+
+    async fn load_slots(
+        &self,
+        id: &str,
+        owner: &str,
+        aggregate: bool,
+        tx: &mut ClientSession,
+    ) -> Result<McpProgramCaller> {
         let mut slots = self
             .db
             .collection::<McpProgramCaller>(CALLERS)
             .find_one_and_update(
-                doc! {"_id": &caller.key},
+                doc! {"_id": id},
                 vec![doc! {"$set":{
-                    "owner_id":{"$literal":&caller.owner_id},
+                    "owner_id":{"$literal":owner},
                     "sequence":{"$ifNull":["$sequence",0_i64]},
                     "revision":{"$add":[{"$ifNull":["$revision",0_i64]},1_i64]},
                     "running":{"$ifNull":["$running",[]]}, "waiting":{"$ifNull":["$waiting",[]]},
@@ -31,11 +43,22 @@ impl Store<'_> {
             .await?
             .ok_or(Error::StorageUnavailable)?;
         // Empty quota rows expire sooner than terminal runs.
-        if slots.revision == 1
+        if !aggregate && let Some(tenant) = &self.quota_owner {
+            if slots
+                .quota_owner_id
+                .as_ref()
+                .is_some_and(|saved| saved != tenant)
+            {
+                return Err(Error::AccessChanged);
+            }
+            slots.quota_owner_id = Some(tenant.clone());
+        }
+        if !aggregate
+            && slots.revision == 1
             && let Some(last) = self
                 .db
                 .collection::<Document>(RUNS)
-                .find_one(doc! {"caller":&caller.key,"sequence":{"$exists":true}})
+                .find_one(doc! {"caller":id,"sequence":{"$exists":true}})
                 .sort(doc! {"sequence":-1})
                 .projection(doc! {"sequence":1})
                 .session(&mut *tx)
@@ -45,7 +68,12 @@ impl Store<'_> {
                 .get_i64("sequence")
                 .map_err(|_| Error::StorageUnavailable)?;
         }
-        if slots.running.len() >= MAX_RUNNING || slots.waiting.len() >= MAX_WAITING {
+        let (running, waiting) = if aggregate {
+            (OWNER_RUNNING, OWNER_WAITING)
+        } else {
+            (MAX_RUNNING, MAX_WAITING)
+        };
+        if slots.running.len() >= running || slots.waiting.len() >= waiting {
             let ids = slots
                 .running
                 .iter()
@@ -55,7 +83,7 @@ impl Store<'_> {
             let mut cursor = self
                 .db
                 .collection::<Document>(RUNS)
-                .find(doc! {"_id":{"$in":ids},"caller":&caller.key,
+                .find(doc! {"_id":{"$in":ids},
                 "expires_at":{"$gt":slots.updated_at},"$or":[
                     {"state":"running","lease_expires_at":{"$gt":slots.updated_at}},
                     {"state":"waiting","wait_expires_at":{"$gt":slots.updated_at}}
@@ -80,20 +108,61 @@ impl Store<'_> {
         run: &McpProgramRun,
         tx: &mut ClientSession,
     ) -> Result<()> {
+        self.assign_reserved(slots, run, tx, false).await
+    }
+
+    pub(super) async fn assign_reserved(
+        &self,
+        slots: &mut McpProgramCaller,
+        run: &McpProgramRun,
+        tx: &mut ClientSession,
+        reserve: bool,
+    ) -> Result<()> {
+        self.update_slots(slots, run, tx, reserve, false).await?;
+        let owner = slots.quota_owner_id.as_ref().unwrap_or(&slots.owner_id);
+        let key = self.digest(b"mcp-program-owner", json!(owner));
+        let mut group = self.load_slots(&key, owner, true, tx).await?;
+        self.update_slots(&mut group, run, tx, reserve, true).await
+    }
+
+    async fn update_slots(
+        &self,
+        slots: &mut McpProgramCaller,
+        run: &McpProgramRun,
+        tx: &mut ClientSession,
+        reserve: bool,
+        aggregate: bool,
+    ) -> Result<()> {
+        let (running, waiting) = if aggregate {
+            (OWNER_RUNNING, OWNER_WAITING)
+        } else {
+            (MAX_RUNNING, MAX_WAITING)
+        };
         slots.running.retain(|id| id != &run.id);
         slots.waiting.retain(|id| id != &run.id);
-        match run.state {
-            RunState::Running if slots.running.len() >= MAX_RUNNING => {
-                return Err(Error::RunningLimit);
+        if run.state == RunState::Running {
+            if slots.running.len() >= running {
+                return Err(if aggregate {
+                    Error::OwnerRunningLimit
+                } else {
+                    Error::RunningLimit
+                });
             }
-            RunState::Running => slots.running.push(run.id.clone()),
-            RunState::Waiting if slots.waiting.len() >= MAX_WAITING => {
-                return Err(Error::WaitingLimit);
-            }
-            RunState::Waiting => slots.waiting.push(run.id.clone()),
-            _ => {}
+            slots.running.push(run.id.clone());
         }
-        slots.purge_at = (slots.running.is_empty() && slots.waiting.is_empty())
+        if run.state == RunState::Waiting || (reserve && run.state == RunState::Running) {
+            if slots.waiting.len() >= waiting {
+                return Err(if aggregate {
+                    Error::OwnerWaitingLimit
+                } else {
+                    Error::WaitingLimit
+                });
+            }
+            slots.waiting.push(run.id.clone());
+        }
+        // Even if erasure removes one member's run, an owner row cannot
+        // outlive its last possible occupant indefinitely.
+        slots.purge_at = (aggregate || (slots.running.is_empty() && slots.waiting.is_empty()))
             .then(|| DateTime::from_millis(slots.updated_at.timestamp_millis() + DAY_MS));
         let result = self
             .db
@@ -209,7 +278,26 @@ impl Store<'_> {
         let fingerprint = self.fingerprint(caller, invocation);
         let now = slots.updated_at;
         while let Some(mut run) = self.select(caller, &fingerprint, selector, now, tx).await? {
+            if matches!(
+                run.state,
+                RunState::Done | RunState::Expired | RunState::Error
+            ) && !repeatable(&run, now)
+            {
+                if matches!(selector, Selector::Id(_)) {
+                    return Err(Error::RunClosed);
+                }
+                break;
+            }
             self.check_access(&run)?;
+            if run.state == RunState::Unknown && self.reconcile(&run, tx).await? {
+                run.state = RunState::Error;
+            }
+            if run.state == RunState::Waiting && run.expires_at > now {
+                let wait = self.wait(&run).await?;
+                if wait.decision.background || wait.expires_at > now {
+                    return Ok(Selection::Waiting(wait));
+                }
+            }
             if matches!(
                 run.state,
                 RunState::Waiting | RunState::Running | RunState::Interrupted
@@ -217,7 +305,18 @@ impl Store<'_> {
             {
                 let filter = doc! {"_id":&run.id, "caller":&caller.key, "generation":run.generation,
                 "state":bson::to_bson(&run.state).map_err(|_|Error::InvalidTransition)?};
-                self.expire(&mut run).await?;
+                match self.expired_receipt(&run, tx).await? {
+                    Some(v @ (Verdict::Denied | Verdict::Expired)) => {
+                        self.unsent_receipt(&mut run, v).await?
+                    }
+                    Some(Verdict::Completed) => {
+                        if run.operation_digest.take().is_some() {
+                            run.changes += 1;
+                        }
+                        self.expire(&mut run).await?;
+                    }
+                    _ => self.expire(&mut run).await?,
+                }
                 self.assign(slots, &run, tx).await?;
                 self.write(filter, &run, tx).await?;
                 // The database supplies finished_at and answer_expires_at in write().
@@ -251,7 +350,7 @@ impl Store<'_> {
                         return unknown_selection(&run);
                     }
                     return self
-                        .claim(caller, slots, &mut run, tx)
+                        .claim(caller, slots, &mut run, false, tx)
                         .await
                         .map(Selection::Acquired);
                 }
@@ -298,14 +397,18 @@ impl Store<'_> {
             final_answer: None,
             operation_digest: None,
         };
-        let original = (
-            &invocation.program,
-            &invocation.authority,
-            &invocation.intent,
-        );
+        // Audit metadata is sealed with the source, outside the selection fingerprint.
+        let mut authority = invocation.authority.clone();
+        if !self.access.is_null() {
+            authority["_access"] = self.access.clone();
+        }
+        if let Some(actor) = &self.actor {
+            authority["_audit"] = json!({"ip":actor.ip_address, "client":actor.user_agent, "name":actor.api_key_name});
+        }
+        let original = (&invocation.program, &authority, &invocation.intent);
         run.program = Some(self.seal(&run, "program", 0, 1, &original).await?);
         run.input = Some(self.seal(&run, "input", 0, 1, &invocation.input).await?);
-        self.claim(caller, slots, &mut run, tx)
+        self.claim(caller, slots, &mut run, false, tx)
             .await
             .map(Selection::Acquired)
     }
@@ -326,6 +429,7 @@ impl Store<'_> {
         caller: &Caller,
         slots: &mut McpProgramCaller,
         run: &mut McpProgramRun,
+        receipt: bool,
         tx: &mut ClientSession,
     ) -> Result<Lease> {
         let token = Uuid::new_v4().to_string();
@@ -336,7 +440,9 @@ impl Store<'_> {
             filter.insert("lease_expires_at", doc! {"$lte":slots.updated_at});
         } else if run.state == RunState::Waiting {
             filter.insert("state", "waiting");
-            filter.insert("$expr", doc! {"$and":[{"$gt":["$expires_at","$$NOW"]},{"$gt":["$wait_expires_at","$$NOW"]}]});
+            if !receipt {
+                filter.insert("$expr", doc! {"$and":[{"$gt":["$expires_at","$$NOW"]},{"$gt":["$wait_expires_at","$$NOW"]}]});
+            }
         }
         run.generation += 1;
         run.lease_token = Some(token.clone());

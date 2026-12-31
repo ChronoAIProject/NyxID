@@ -81,15 +81,23 @@ impl Output {
         };
         let error = meta.status == "error";
         let out = Self { text, error };
-        if out.result().to_string().len() <= audience.budget() {
+        if rules::fits(
+            out.result().to_string().len() as u64,
+            audience.budget() as u64,
+            0,
+            0,
+            false,
+        ) {
             out
         } else {
             Self::error("storage_unavailable")
         }
     }
     pub fn error(code: &str) -> Self {
+        let mut body = json!({"status":"error"});
+        set_failure(&mut body, code);
         Self {
-            text: json!({"status":"error","error":code}).to_string(),
+            text: body.to_string(),
             error: true,
         }
     }
@@ -208,9 +216,36 @@ fn preview(mut meta: Value, key: &str, text: &str, bytes: u64, audience: Audienc
     encode(&meta, None)
 }
 
+fn set_failure(body: &mut Value, code: &str) {
+    let (public, message) = match code {
+        "owner_running_limit" => (
+            "capacity_limit",
+            "This owner has reached the limit of running programs.",
+        ),
+        "owner_waiting_limit" => (
+            "waiting_limit",
+            "This owner has reached the limit of waiting programs.",
+        ),
+        "waiting_limit" => (
+            "waiting_limit",
+            "This caller has reached the limit of waiting programs.",
+        ),
+        "running_limit" => (
+            "running_limit",
+            "This caller has reached the limit of running programs.",
+        ),
+        _ => {
+            body["error"] = json!(code);
+            return;
+        }
+    };
+    body["error"] = json!(public);
+    body["message"] = json!(message);
+}
+
 pub fn failure(id: &str, counts: Counts, f: Failure, call: Option<u32>) -> Output {
     let mut m = base(id, counts, "error");
-    m["error"] = json!(f.0);
+    set_failure(&mut m, f.0);
     if let Some(n) = call {
         m["call"] = json!(n);
     }

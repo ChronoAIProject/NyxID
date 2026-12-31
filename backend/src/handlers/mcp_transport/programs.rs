@@ -177,6 +177,7 @@ async fn key_fence(state: &AppState, auth: &McpAuthContext) -> runner::Result<Op
 }
 
 struct Handler<'a> {
+    access: Value,
     key_fence: Option<i64>,
     state: &'a AppState,
     auth: &'a McpAuthContext,
@@ -185,141 +186,240 @@ struct Handler<'a> {
     services: Vec<McpToolService>,
 }
 
-#[async_trait::async_trait]
-impl Tools<mcp_programs::Lease> for Handler<'_> {
-    async fn live(&self) -> runner::Result<()> {
-        let auth = self.auth;
-        if auth.connection_cancellation.is_cancelled() {
+pub(super) struct Credentials(HeaderMap);
+
+impl Credentials {
+    pub(super) fn capture(headers: &HeaderMap) -> std::sync::Arc<Self> {
+        let mut original = HeaderMap::new();
+        // Do not inherit idempotency keys, proofs or model-supplied metadata.
+        for name in [
+            "authorization",
+            "x-api-key",
+            "user-agent",
+            "mcp-session-id",
+            "x-nyxid-approval-mode",
+        ] {
+            for value in headers.get_all(name) {
+                let mut value = value.clone();
+                value.set_sensitive(true);
+                original.append(name, value);
+            }
+        }
+        std::sync::Arc::new(Self(original))
+    }
+
+    pub(super) fn headers(&self) -> &HeaderMap {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Credentials([REDACTED])")
+    }
+}
+
+fn same_principal(a: &McpAuthContext, b: &McpAuthContext) -> bool {
+    fn same_ids(a: &[String], b: &[String]) -> bool {
+        a.iter().collect::<std::collections::BTreeSet<_>>()
+            == b.iter().collect::<std::collections::BTreeSet<_>>()
+    }
+    a.auth_method == b.auth_method
+        && a.user_id == b.user_id
+        && a.api_key_id == b.api_key_id
+        && a.api_key_credential_id == b.api_key_credential_id
+        && a.approval_owner_user_id == b.approval_owner_user_id
+        && a.parent_session_id == b.parent_session_id
+        && a.assistant_agent_owner_id == b.assistant_agent_owner_id
+        && a.assistant_group_id == b.assistant_group_id
+        && a.execution_permission.is_some() == b.execution_permission.is_some()
+        && a.assistant_operation_scopes == b.assistant_operation_scopes
+        && a.scope == b.scope
+        && a.allow_all_services == b.allow_all_services
+        && a.allow_all_nodes == b.allow_all_nodes
+        && same_ids(&a.allowed_service_ids, &b.allowed_service_ids)
+        && same_ids(&a.allowed_node_ids, &b.allowed_node_ids)
+        && same_ids(
+            &a.allowed_platform_service_ids,
+            &b.allowed_platform_service_ids,
+        )
+        && a.acting_client_id == b.acting_client_id
+        && a.oauth_client_id == b.oauth_client_id
+        && a.resource_uris == b.resource_uris
+        && match (&a.chat, &b.chat) {
+            (None, None) => true,
+            (Some(x), Some(y)) => {
+                x.agent_id == y.agent_id
+                    && x.role == y.role
+                    && x.conversation_id == y.conversation_id
+                    && x.turn_id == y.turn_id
+                    && x.invocation_id == y.invocation_id
+                    && x.execution_task == y.execution_task
+                    && x.guest == y.guest
+                    && x.channel_guest == y.channel_guest
+                    && x.execution_group_id == y.execution_group_id
+            }
+            _ => false,
+        }
+}
+
+fn quota_owner(auth: &McpAuthContext) -> &str {
+    auth.org_agent_access
+        .as_ref()
+        .map_or(&auth.user_id, |a| a.owner())
+}
+
+// The lookup identity remains stable on a downgrade. A separate access
+// digest on each position then rejects the old wait or deliverable answer.
+async fn authority(state: &AppState, auth: &McpAuthContext) -> runner::Result<Value> {
+    use crate::services::{assistant_team_service, guild};
+    fn ids(values: &[String]) -> std::collections::BTreeSet<&str> {
+        values.iter().map(String::as_str).collect()
+    }
+    let mut guest = Value::Null;
+    let mut job = Value::Null;
+    if let Some(chat) = &auth.chat {
+        if chat.guest {
+            let agent = assistant_team_service::agent(&state.db, &chat.user_id, &chat.agent_id)
+                .await
+                .map_err(|_| CHANGED)?;
+            guest = json!([
+                agent.guest_access,
+                agent.guest_operation_scopes,
+                agent.guest_operation_scope_revisions
+            ]);
+        }
+        if let Some(guild::Authority::Worker(worker)) = &chat.guild {
+            // A continuation rotates the worker epoch and key, but retains
+            // the verified root and the share generation.
+            job = json!([worker.share_generation, worker.owner_kind]);
+        }
+    }
+    Ok(json!({
+        "org": auth.org_agent_access.as_ref().map(|a| a.program_authority()),
+        "guest": guest,
+        "chat": auth.chat.as_ref().map(|t|json!([t.role,t.guest,t.channel_guest,t.execution_group_id])),
+        "job": job,
+        "enrolled": auth.execution_permission.is_some(),
+        "operations":auth.assistant_operation_scopes,
+        "services":[auth.allow_all_services,ids(&auth.allowed_service_ids),ids(&auth.allowed_platform_service_ids)],
+        "nodes":[auth.allow_all_nodes,ids(&auth.allowed_node_ids)],
+        "scope":auth.scope
+    }))
+}
+
+impl Handler<'_> {
+    async fn fresh(&self) -> runner::Result<Box<McpAuthContext>> {
+        let initial = self.auth;
+        if initial.connection_cancellation.is_cancelled() {
             return Err(Failure("cancelled"));
         }
-        if !programs_enabled(self.state, auth).await {
-            return Err(UNAVAILABLE);
+        let credentials = initial.program_credentials.as_deref().ok_or(CHANGED)?;
+        let McpAuthentication::Ordinary(mut auth) = Box::pin(authenticate_request(
+            self.state,
+            initial.ip_address.clone(),
+            matches!(initial.program_identity, Some(Identity::Session)),
+            false,
+            axum::http::Method::POST,
+            RequestOrigin::Program(credentials),
+        ))
+        .await
+        .map_err(|_| CHANGED)?
+        else {
+            return Err(CHANGED);
+        };
+        if !eligible(&auth)
+            || !same_principal(initial, &auth)
+            || authority(self.state, &auth).await? != self.access
+            || key_fence(self.state, &auth).await? != self.key_fence
+            || matches!((&initial.program_identity,&auth.program_identity),
+                (Some(Identity::Key(before)),Some(Identity::Key(after))) if after < before)
+            || !programs_enabled(self.state, &auth).await
+        {
+            return Err(CHANGED);
         }
-        let db = &self.state.db;
         if let Some(chat) = &auth.chat {
-            chat.ensure_live_turn(db, None, None, "mcp.tools.call")
+            chat.ensure_live_turn(&self.state.db, None, None, "mcp.tools.call")
                 .await
                 .map_err(|_| CHANGED)?;
         }
-        match auth.program_identity.as_ref().ok_or(UNAVAILABLE)? {
-            Identity::Key(version) => {
-                let credential = auth.diagnostic_credential.as_deref().ok_or(CHANGED)?;
-                let (owner, key, child) =
-                    crate::services::key_service::observe_api_key(db, credential)
-                        .await
-                        .map_err(|_| CHANGED)?;
-                if owner != auth.user_id
-                    || key.state_version < *version
-                    || self.key_fence.is_none()
-                    || key_fence(self.state, auth).await? != self.key_fence
-                    || child != auth.api_key_credential_id
-                    || auth.api_key_id.as_deref() != Some(&key.id)
-                    || !auth::scope_allows_rest_proxy(&key.scopes)
-                {
-                    return Err(CHANGED);
-                }
-                verify_user_active(self.state, owner)
-                    .await
-                    .map_err(|_| CHANGED)?;
-                let access =
-                    crate::services::org_agent_service::resolve_credential_access(db, &key)
-                        .await
-                        .map_err(|_| CHANGED)?;
-                crate::services::org_group_service::validate_key(db, &key, access.as_ref())
-                    .await
-                    .map_err(|_| CHANGED)?;
-                let services =
-                    crate::services::key_service::effective_allowed_service_ids_with_access(
-                        db,
-                        &key,
-                        access.as_deref(),
-                    )
-                    .await
-                    .map_err(|_| CHANGED)?;
-                let (all_nodes, nodes) =
-                    crate::services::org_agent_service::key_nodes(db, &key, access.as_deref())
-                        .await
-                        .map_err(|_| CHANGED)?;
-                let operations = access.as_ref().and_then(|a| a.shared()).map_or_else(
-                    || key.assistant_operation_scopes.clone(),
-                    |shared| shared.operation_scopes(),
-                );
-                let same_ids = |left: &[String], right: &[String]| {
-                    left.iter().collect::<std::collections::BTreeSet<_>>()
-                        == right.iter().collect::<std::collections::BTreeSet<_>>()
-                };
-                if key.allow_all_services != auth.allow_all_services
-                    || !same_ids(&services, &auth.allowed_service_ids)
-                    || all_nodes != auth.allow_all_nodes
-                    || !same_ids(&nodes, &auth.allowed_node_ids)
-                    || operations != auth.assistant_operation_scopes
-                    || access.as_ref().map(|a| a.eligibility_revision())
-                        != auth
-                            .org_agent_access
-                            .as_ref()
-                            .map(|a| a.eligibility_revision())
-                {
-                    return Err(CHANGED);
-                }
-            }
-            Identity::Access(claims) => {
-                if claims.exp <= chrono::Utc::now().timestamp() {
-                    return Err(Failure("expired"));
-                }
-                use crate::services::{
-                    catalog_delegation_service as grants, oauth_token_authority_service as tokens,
-                };
-                let user = tokens::validate_claims_with_user_for_route(db, claims, "mcp")
-                    .await
-                    .map_err(|_| CHANGED)?;
-                if claims.act.is_some() && grants::scope_has_catalog_read(&claims.scope) {
-                    grants::validate_live_grant(db, &self.state.config, claims)
-                        .await
-                        .map_err(|_| CHANGED)?;
-                }
-                if auth.auth_method == AuthMethod::ServiceAccount {
-                    let (id, owner) = verify_service_account_active(self.state, claims)
-                        .await
-                        .map_err(|_| CHANGED)?;
-                    if id != auth.user_id || Some(&owner) != auth.approval_owner_user_id.as_ref() {
-                        return Err(CHANGED);
-                    }
-                } else {
-                    let user = user.filter(|u| u.id == auth.user_id).ok_or(CHANGED)?;
-                    if auth.auth_method == AuthMethod::AccessToken && claims.client_id.is_none() {
-                        crate::services::session_authority::mfa_assurance_for_active_user(
-                            db,
-                            &user.id,
-                            user.mfa_enabled,
-                            claims.sid.as_deref(),
-                        )
-                        .await
-                        .map_err(|_| CHANGED)?;
-                    }
-                }
-            }
-            Identity::Session => {
-                let sid = self.session.ok_or(CHANGED)?;
-                let session = self
-                    .state
-                    .mcp_sessions
-                    .get_for_auth(sid)
-                    .await
-                    .map_err(|_| CHANGED)?
-                    .ok_or(CHANGED)?;
-                if session.user_id != auth.user_id
-                    || session.parent_session_id != auth.parent_session_id
-                    || !session.session_fallback_allowed
-                    || !session.proxy_authorized
-                {
-                    return Err(CHANGED);
-                }
-                crate::services::session_authority::mcp_fallback_assurance(db, sid, &session)
-                    .await
-                    .map_err(|_| CHANGED)?;
-            }
+        auth.connection_cancellation = initial.connection_cancellation.clone();
+        if let Some(context) = &auth.execution_permission {
+            context.capture_idempotency(credentials.headers());
+            context.bind_cancellation(auth.connection_cancellation.clone());
         }
-        Ok(())
+        Ok(auth)
+    }
+}
+
+// This bucket is deliberately server-local. Keep the next refill instant
+// for each spent token and discard idle owners once the burst is full.
+#[derive(Default)]
+struct OwnerRates {
+    next: std::collections::HashMap<String, tokio::time::Instant>,
+}
+
+impl OwnerRates {
+    fn take(&mut self, owner: &str, now: tokio::time::Instant) -> std::time::Duration {
+        use runner::limits::{OWNER_BURST, OWNER_CALLS_PER_SECOND};
+        let step = std::time::Duration::from_secs(1) / OWNER_CALLS_PER_SECOND;
+        self.next.retain(|_, t| *t > now);
+        let next = self.next.entry(owner.to_owned()).or_insert(now);
+        let delay = next
+            .saturating_duration_since(now)
+            .saturating_sub(step * (OWNER_BURST - 1));
+        if delay.is_zero() {
+            *next += step;
+        }
+        delay
+    }
+}
+
+async fn owner_permit(owner: &str) {
+    use std::sync::{LazyLock, Mutex};
+    static RATES: LazyLock<Mutex<OwnerRates>> = LazyLock::new(Default::default);
+    loop {
+        let wait = RATES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(owner, tokio::time::Instant::now());
+        if wait.is_zero() {
+            break;
+        }
+        tokio::time::sleep(wait).await;
+    }
+}
+
+#[async_trait::async_trait]
+impl Tools<mcp_programs::Lease> for Handler<'_> {
+    async fn live(&self) -> runner::Result<()> {
+        self.fresh().await.map(drop)
+    }
+
+    async fn admit_call(&self) -> runner::Result<()> {
+        loop {
+            let auth = self.fresh().await?;
+            if let (Some(key), Some(rate)) =
+                (auth.api_key_id.as_deref(), auth.rate_limit_per_second)
+            {
+                let burst = auth.rate_limit_burst.unwrap_or(rate);
+                // Same token store and namespace as check_agent_rate_limit_raw.
+                // A miss here is ordinary backpressure and needs no warning.
+                if !self
+                    .state
+                    .per_agent_limiter
+                    .check_shared(key, rate, burst)
+                    .await
+                    .map_err(|_| Failure("storage_unavailable"))?
+                {
+                    let interval = std::time::Duration::from_secs(1) / rate.clamp(1, 100);
+                    tokio::time::sleep(interval).await;
+                    continue;
+                }
+            }
+            owner_permit(quota_owner(&auth)).await;
+            return Ok(());
+        }
     }
 
     async fn prepare(&self, request: &program_engine::Request) -> runner::Result<Binding> {
@@ -352,7 +452,7 @@ impl Tools<mcp_programs::Lease> for Handler<'_> {
     async fn decision(&self, pending: &runner::Pending) -> runner::Result<runner::Resolution> {
         use crate::models::{assistant_acknowledgement as ack, assistant_sharing as share};
         use runner::{Reason, Resolution, rules::Decision::*};
-        let auth = self.auth;
+        let auth = &*self.fresh().await?;
         let db = &self.state.db;
         let mut receipt = None;
         let status = |s: &str| match s {
@@ -387,6 +487,7 @@ impl Tools<mcp_programs::Lease> for Handler<'_> {
                     .collection::<share::AgentConsent>(share::CONSENTS_COLLECTION_NAME)
                     .find_one(
                         doc! {"_id":&pending.reference,"api_key_id":&chat.api_key_id,
+                        "actor_user_id":&chat.user_id, "owner_id":auth.org_agent_access.as_ref().and_then(|a|a.shared()).map(|a|a.owner()).ok_or(CHANGED)?,
                         "conversation_id":&chat.conversation_id,"agent_id":&chat.agent_id},
                     )
                     .await
@@ -399,68 +500,111 @@ impl Tools<mcp_programs::Lease> for Handler<'_> {
                 }
             }
             Reason::ApprovalRequired => {
-                let row = approval_service::get_request(db, &pending.reference)
-                    .await
-                    .map_err(|_| CHANGED)?;
+                use crate::services::execution_permission_dispatch::proposals;
+                let row = match approval_service::get_request(db, &pending.reference).await {
+                    Ok(row) => row,
+                    Err(crate::errors::AppError::NotFound(_)) if pending.receipt_only() => {
+                        // No evidence either way. Resume only into the receipt
+                        // state, where a missing change result remains blocked.
+                        return Ok(Resolution {
+                            decision: Approved,
+                            receipt: None,
+                        });
+                    }
+                    Err(_) => return Err(Failure("storage_unavailable")),
+                };
                 if row.user_id != auth.user_id
                     || row
                         .caller_api_key_id
                         .as_ref()
                         .is_some_and(|id| Some(id) != auth.api_key_id.as_ref())
                 {
-                    Revoked
-                } else if pending.background {
-                    let user =
-                        build_permission_dispatch_auth(auth, auth.api_key_credential_id.clone())
-                            .map_err(|_| CHANGED)?;
-                    let view =
-                        crate::services::execution_permission_dispatch::proposals::v2::readback(
-                            self.state, &user, &row,
-                        )
-                        .await
-                        .map_err(|_| CHANGED)?;
-                    match view.state.as_str() {
-                        "not_sent" => {
-                            receipt = Some(Reply::Refused(answer::failed(None)));
+                    return Err(CHANGED);
+                }
+                if !pending.receipt_only() && row.execution_proposal.is_none() {
+                    status(&row.status)
+                } else {
+                    let (state, assistant) = if let Ok(p) = proposals::v2::proposal(&row) {
+                        if Some(&p.key_id) != auth.api_key_id.as_ref()
+                            || p.source_credential_id != auth.api_key_credential_id
+                            || p.conversation_id.as_ref()
+                                != auth.chat.as_ref().map(|c| &c.conversation_id)
+                        {
+                            return Err(CHANGED);
+                        }
+                        (p.state.as_str(), false)
+                    } else if let Ok(p) = proposals::proposal(&row) {
+                        let chat = auth.chat.as_ref().ok_or(CHANGED)?;
+                        if p.key_id != chat.api_key_id
+                            || p.conversation_id != chat.conversation_id
+                            || p.source_credential_id != auth.api_key_credential_id
+                            || p.invocation_id != chat.invocation_id
+                            || !chat.execution_task.as_ref().is_some_and(|task| {
+                                crate::services::supervisor_write::same_task(task, &p.task)
+                            })
+                        {
+                            return Err(CHANGED);
+                        }
+                        (p.state.as_str(), true)
+                    } else {
+                        return Ok(Resolution {
+                            decision: Pending,
+                            receipt: None,
+                        });
+                    };
+                    match state {
+                        "unknown" => Approved,
+                        "dispatched" => Pending,
+                        "completed" if assistant => {
+                            let Some(text) = proposals::program_receipt(
+                                self.state,
+                                &row,
+                                auth.chat.as_ref().ok_or(CHANGED)?,
+                            )
+                            .await
+                            .map_err(|_| Failure("storage_unavailable"))?
+                            else {
+                                return Ok(Resolution {
+                                    decision: Pending,
+                                    receipt: None,
+                                });
+                            };
+                            let failed = row.activity_outcome.as_deref() == Some("failed");
+                            receipt = Some(answer::business(
+                                &[json!({"type":"text","text":text})],
+                                failed,
+                                failed.then_some(text.as_str()),
+                            ));
                             Approved
                         }
-                        "completed" | "unknown" | "failed" => {
-                            use crate::services::service_tool_outcome::workspace_response_settled;
-                            if view.state == "completed"
-                                && let Some(result) = view.result
-                                && !result.partial
-                                && workspace_response_settled(true, result.status)
+                        "completed" => {
+                            let user = build_permission_dispatch_auth(
+                                auth,
+                                auth.api_key_credential_id.clone(),
+                            )
+                            .map_err(|_| CHANGED)?;
+                            let view = proposals::v2::readback(self.state, &user, &row)
+                                .await
+                                .map_err(|_| CHANGED)?;
+                            if let Some(result) = view
+                                .result
+                                .filter(|r| !r.partial || r.program_image.is_some())
                             {
-                                let content_type = result
-                                    .headers
-                                    .iter()
-                                    .find(|(key, _)| key.eq_ignore_ascii_case("content-type"))
-                                    .map(|(_, value)| value.as_str());
-                                let response = mcp_service::tool_response(
-                                    result.status,
-                                    content_type,
-                                    result.body.as_bytes(),
-                                );
-                                if response.media.is_none() {
-                                    let error = !(200..300).contains(&response.status);
-                                    let text = if error {
-                                        response.service_error_text()
-                                    } else {
-                                        response.text
-                                    };
-                                    receipt = Some(answer::business(
-                                        &[json!({"type":"text","text":text})],
-                                        error,
-                                        error.then_some(text.as_str()),
-                                    ));
-                                }
+                                receipt = Some(background_answer(self.state, auth, result).await);
                             }
                             Approved
                         }
-                        s => status(s),
+                        "denied" | "rejected" => Denied,
+                        _ if matches!(row.status.as_str(), "rejected" | "denied") => Denied,
+                        "not_sent" | "expired" | "cancelled" => Expired,
+                        _ if row.status == "expired" => Expired,
+                        "pending"
+                            if row.status == "pending" && row.expires_at <= chrono::Utc::now() =>
+                        {
+                            Expired
+                        }
+                        _ => Pending,
                     }
-                } else {
-                    status(&row.status)
                 }
             }
         };
@@ -473,7 +617,10 @@ impl Tools<mcp_programs::Lease> for Handler<'_> {
         p: &runner::Prepared,
         active: runner::ActiveTime,
     ) -> Reply {
-        if let Some(chat) = self.auth.chat.as_ref().filter(|c| c.guild.is_some()) {
+        let Ok(auth) = self.fresh().await else {
+            return Reply::Stopped(runner::Stop::Revoked);
+        };
+        if let Some(chat) = auth.chat.as_ref().filter(|c| c.guild.is_some()) {
             match crate::services::guild::worker::authorization::program_card(&self.state.db, chat)
                 .await
             {
@@ -506,13 +653,14 @@ impl Tools<mcp_programs::Lease> for Handler<'_> {
             lease,
             p,
             active,
+            audit_actor(&auth),
             CARD.scope(
                 card,
                 EXPECTED.scope(
                     p.binding.clone(),
                     program::call(
                         self.state,
-                        self.auth,
+                        &auth,
                         self.session,
                         self.permit,
                         &p.request.name,
@@ -529,6 +677,7 @@ impl Tools<mcp_programs::Lease> for Handler<'_> {
             && let Some(reason) = result.stop_reason
         {
             return Reply::Stopped(match reason {
+                program::StopReason::TimeLimit => runner::Stop::TimeLimit,
                 program::StopReason::Denied => runner::Stop::Denied,
                 program::StopReason::Expired => runner::Stop::Expired,
                 program::StopReason::Cancelled => runner::Stop::Cancelled,
@@ -551,9 +700,141 @@ impl Tools<mcp_programs::Lease> for Handler<'_> {
                     reason,
                     expires_ms: w.expires_at.timestamp_millis().max(0) as u64,
                     background: w.owner == ContinuationOwner::ExecutionProposal,
+                    assistant_proposal: w.owner == ContinuationOwner::AssistantProposal,
                 })
             }
         }
+    }
+}
+
+// Budget and time extensions retain the active turn. Collaboration creates
+// another turn on the very same authenticated group request. Browser decisions
+// and permission wakes instead leave durable links to their source turns.
+pub(crate) async fn source_turn(
+    db: &mongodb::Database,
+    chat: &crate::services::assistant_acknowledgement_service::ChatAuthority,
+) -> runner::Result<String> {
+    use crate::models::{
+        approval_request, assistant_acknowledgement as ack, assistant_conversation,
+        assistant_message,
+    };
+    let mut turn = chat.turn_id.clone().ok_or(CHANGED)?;
+    if chat.collaboration_thread {
+        let thread = db.collection::<bson::Document>(assistant_conversation::COLLECTION_NAME)
+            .find_one(doc!{"_id":&chat.conversation_id,"user_id":&chat.user_id,
+                "credential_api_key_id":&chat.api_key_id,"active_turn.turn_id": &turn,
+                "collaboration.agent_id":&chat.agent_id, "collaboration.original_requester_id":&chat.user_id})
+            .projection(doc!{"collaboration.request_id":1}).await.map_err(|_|CHANGED)?.ok_or(CHANGED)?;
+        let request = thread
+            .get_document("collaboration")
+            .and_then(|b| b.get_str("request_id"))
+            .map_err(|_| CHANGED)?;
+        return Ok(format!("collaboration:{request}"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    while seen.len() <= runner::limits::CALLS && seen.insert(turn.clone()) {
+        let input = db
+            .collection::<bson::Document>(assistant_message::COLLECTION_NAME)
+            .find_one(
+                doc! {"user_id":&chat.user_id,"conversation_id":&chat.conversation_id,
+                "role":"user","turn_id":&turn,"steering":null},
+            )
+            .projection(doc! {"continuation_of":1})
+            .await
+            .map_err(|_| CHANGED)?;
+        if let Some(input) = input {
+            let Ok(id) = input.get_str("continuation_of") else {
+                return Ok(turn);
+            };
+            let card = db
+                .collection::<ack::AssistantAcknowledgement>(ack::COLLECTION_NAME)
+                .find_one(
+                    doc! {"_id":id,"user_id":&chat.user_id,"api_key_id":&chat.api_key_id,
+                    "conversation_id":&chat.conversation_id,"invocation_id":&chat.invocation_id,
+                    "status":{"$in":["allowed","used"]},"decided_by":"user"},
+                )
+                .await
+                .map_err(|_| CHANGED)?
+                .ok_or(CHANGED)?;
+            turn = card.requested_turn_id.ok_or(CHANGED)?;
+            continue;
+        }
+        if chat.execution_task.is_none() {
+            return Ok(turn);
+        }
+        let mut links = Vec::new();
+        for arm in ["v1", "v3", "v4"] {
+            for field in [
+                "resume_turn_id",
+                "delivered_turn_id",
+                "owner_continuation.released_turn_id",
+                "owner_continuation.batch_turn_id",
+            ] {
+                links.push(doc! {format!("execution_proposal.{arm}.{field}"):&turn,
+                format!("execution_proposal.{arm}.key_id"):&chat.api_key_id,
+                format!("execution_proposal.{arm}.conversation_id"):&chat.conversation_id});
+            }
+        }
+        let row = db
+            .collection::<approval_request::ApprovalRequest>(approval_request::COLLECTION_NAME)
+            .find_one(doc! {"user_id":&chat.user_id,"$or":links})
+            .await
+            .map_err(|_| CHANGED)?;
+        let Some(row) = row else { return Ok(turn) };
+        let p = crate::services::execution_permission_dispatch::proposals::proposal(&row)
+            .map_err(|_| CHANGED)?;
+        if p.key_id != chat.api_key_id
+            || p.conversation_id != chat.conversation_id
+            || p.invocation_id != chat.invocation_id
+            || !chat
+                .execution_task
+                .as_ref()
+                .is_some_and(|t| crate::services::supervisor_write::same_task(t, &p.task))
+        {
+            return Err(CHANGED);
+        }
+        turn.clone_from(&p.source_turn_id);
+    }
+    Err(CHANGED)
+}
+
+async fn background_answer(
+    state: &AppState,
+    auth: &McpAuthContext,
+    result: crate::models::execution_proposal::ExecutionResult,
+) -> Reply {
+    let content_type = result
+        .headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.as_str());
+    let mut response =
+        mcp_service::tool_response(result.status, content_type, result.body.as_bytes());
+    if let Some(image) = result.program_image {
+        use base64::Engine as _;
+        let Some(media) = base64::engine::general_purpose::STANDARD
+            .decode(image)
+            .ok()
+            .and_then(|bytes| mcp_service::tool_media(result.status, content_type, &bytes))
+        else {
+            return Reply::Failed(answer::failed(None));
+        };
+        response.media = Some(media);
+    }
+    let (blocks, failed, _) = service_tool_content(state, auth, NAME, response, None).await;
+    let message = failed
+        .then(|| blocks.first()?.get("text")?.as_str())
+        .flatten();
+    answer::business(&blocks, failed, message)
+}
+
+fn audit_actor(auth: &McpAuthContext) -> audit_service::AuditActor {
+    audit_service::AuditActor {
+        user_id: auth.user_id.clone(),
+        ip_address: auth.ip_address.clone(),
+        user_agent: auth.user_agent.clone(),
+        api_key_id: auth.api_key_id.clone(),
+        api_key_name: auth.api_key_name.clone(),
     }
 }
 
@@ -599,7 +880,11 @@ pub(super) fn execute<'a>(
             Ok(fence) => fence,
             Err(e) => return Output::error(e.0),
         };
+        let Ok(access) = authority(state, auth).await else {
+            return Output::error(CHANGED.0);
+        };
         let tools = Handler {
+            access,
             key_fence,
             state,
             auth,
@@ -608,6 +893,9 @@ pub(super) fn execute<'a>(
             services,
         };
         let mut store = mcp_programs::Store::new(state);
+        store.actor = Some(audit_actor(auth));
+        store.access = tools.access.clone();
+        store.quota_owner = Some(quota_owner(auth).to_owned());
         let tenant = auth
             .org_agent_access
             .as_ref()
@@ -629,13 +917,18 @@ pub(super) fn execute<'a>(
             };
             let caller = store.caller(&auth.user_id, tenant, actor, &auth.user_id, &credential);
             let authority = if let Some((root, turn)) = worker {
-                json!({"workspace":root,"turn":turn,"agent":chat.agent_id,"conversation":chat.conversation_id,
-                "org_revision":auth.org_agent_access.as_ref().map(|a|a.eligibility_revision())})
+                json!({"workspace":root,"turn":turn,"agent":chat.agent_id,"conversation":chat.conversation_id})
             } else {
+                let Ok(source) = source_turn(&state.db, chat).await else {
+                    return Output::error(CHANGED.0);
+                };
+                let mut task = chat.execution_task.clone();
+                if let Some(t) = &mut task {
+                    t.parent_turn_id = None;
+                }
                 json!({"key":auth.api_key_id,"version":key_fence,"agent":chat.agent_id,
-            "conversation":chat.conversation_id,"turn":chat.turn_id,"task":chat.execution_task,
-            "invocation":chat.invocation_id,"guest":chat.guest,"channel":chat.channel_guest,
-            "org_revision":auth.org_agent_access.as_ref().map(|a|a.eligibility_revision())})
+            "conversation":chat.conversation_id,"turn":source,"task":task,"child":auth.api_key_credential_id,
+            "invocation":chat.invocation_id,"guest":chat.guest,"channel":chat.channel_guest})
             };
 
             (caller, authority, Audience::Chat)
@@ -672,12 +965,9 @@ pub(super) fn execute<'a>(
                 &auth.user_id,
                 &credential.to_string(),
             );
-            let authority = json!({"audience":"external","key":auth.api_key_id,"binding":binding,
+            let authority = json!({"audience":"external","key":auth.api_key_id,"child":auth.api_key_credential_id,"binding":binding,
                 "scope":auth.scope,"resources":auth.resource_uris,"agent":auth.assistant_agent_owner_id,
-                "org_revision":auth.org_agent_access.as_ref().map(|a|a.eligibility_revision()),
-                "services":[auth.allow_all_services,auth.allowed_service_ids],
-                "nodes":[auth.allow_all_nodes,auth.allowed_node_ids],
-                "operations":auth.assistant_operation_scopes});
+            });
             (caller, authority, Audience::External)
         };
         store.bind_access(&caller, visible(&tools.services));
@@ -699,10 +989,11 @@ pub(super) fn execute<'a>(
             return Output::error("storage_unavailable");
         };
         if let Some(id) = run_id {
-            if let Err(failure) = tools.live().await {
-                return Output::error(failure.0);
-            }
-            let Ok(current) = load_all_services_for_meta_tools(state, auth).await else {
+            let auth = match tools.fresh().await {
+                Ok(auth) => auth,
+                Err(failure) => return Output::error(failure.0),
+            };
+            let Ok(current) = load_all_services_for_meta_tools(state, &auth).await else {
                 return Output::error(CHANGED.0);
             };
             journal
@@ -728,4 +1019,110 @@ pub(super) fn listing() -> Value {
     let tool = definition();
     json!({"name":tool.name,"description":tool.description,"inputSchema":tool.input_schema,
         "title":"Run a program","annotations":runner::discovery::annotations()})
+}
+
+#[cfg(test)]
+pub(super) async fn check_refresh_for_test(state: &AppState, auth: &McpAuthContext) {
+    let handler = Handler {
+        access: authority(state, auth).await.unwrap(),
+        key_fence: key_fence(state, auth).await.unwrap(),
+        state,
+        auth,
+        session: None,
+        permit: crate::services::billing::route_inventory::internal_node_dispatch_permit(),
+        services: vec![],
+    };
+    let fresh = handler.fresh().await.unwrap();
+    assert_eq!(
+        (fresh.rate_limit_per_second, fresh.rate_limit_burst),
+        (Some(1), Some(2))
+    );
+    let mut changed = (*fresh).clone();
+    changed.chat.as_mut().unwrap().turn_id = Some("replacement".into());
+    assert!(!same_principal(auth, &changed));
+    let mut changed = (*fresh).clone();
+    changed.chat.as_mut().unwrap().guest = true;
+    assert!(!same_principal(auth, &changed));
+    let mut changed = (*fresh).clone();
+    changed.api_key_credential_id = Some("other-child".into());
+    assert!(!same_principal(auth, &changed));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn completed_image_receipt_uses_the_direct_content_blocks() {
+    let state = crate::test_utils::test_app_state(
+        crate::test_utils::connect_transaction_test_database("program_media").await,
+    );
+    let auth = McpAuthContext::user("owner".into(), AuthMethod::ApiKey);
+    let result = crate::models::execution_proposal::ExecutionResult {
+        status: 200,
+        headers: vec![("Content-Type".into(), "image/png".into())],
+        body: String::new(),
+        partial: true,
+        program_image: Some("iVBORw0KGgpjb250ZW50".into()),
+    };
+    let Reply::Known(Ok(data)) = background_answer(&state, &auth, result).await else {
+        panic!("missing media")
+    };
+    assert_eq!(data.to_json()[1]["mimeType"], "image/png");
+    assert_eq!(data.to_json()[1]["type"], "image");
+}
+
+#[cfg(test)]
+#[test]
+fn two_keys_share_one_owner_rate_and_another_owner_has_a_full_burst() {
+    let now = tokio::time::Instant::now();
+    let mut buckets = OwnerRates::default();
+    let mut auth = McpAuthContext::user("same".into(), AuthMethod::ApiKey);
+    for i in 0..runner::limits::OWNER_BURST {
+        auth.api_key_id = Some(format!("key-{}", i % 2));
+        assert!(buckets.take(quota_owner(&auth), now).is_zero());
+    }
+    assert_eq!(
+        buckets.take(quota_owner(&auth), now),
+        std::time::Duration::from_millis(50)
+    );
+    assert!(buckets.take("other", now).is_zero());
+    let after = now + std::time::Duration::from_secs(1);
+    for _ in 0..20 {
+        assert!(buckets.take(quota_owner(&auth), after).is_zero());
+    }
+    assert!(!buckets.take(quota_owner(&auth), after).is_zero());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn role_downgrade_and_enrollment_invalidate_live_and_parked_calls() {
+    use crate::services::{
+        execution_permission_dispatch::RequestContext, org_agent_service::test_request_access,
+        org_service::OwnerAccess,
+    };
+    let state = crate::test_utils::test_app_state(
+        crate::test_utils::connect_transaction_test_database("program_role").await,
+    );
+    let mut auth = McpAuthContext::user("actor".into(), AuthMethod::ApiKey);
+    let before = authority(&state, &auth).await.unwrap();
+    auth.execution_permission = RequestContext::enrolled(Some(1), "actor", "key", None);
+    mcp_programs::assert_access_change(before, authority(&state, &auth).await.unwrap()).await;
+    let access = |acl| {
+        Some(std::sync::Arc::new(test_request_access(
+            "actor", "owner", acl,
+        )))
+    };
+    auth.org_agent_access = access(OwnerAccess::AsOrgAdmin {
+        org_user_id: "owner".into(),
+        membership_id: "member".into(),
+        eligibility_revision: 1,
+        allowed_service_ids: None,
+    });
+    let before = authority(&state, &auth).await.unwrap();
+    auth.org_agent_access = access(OwnerAccess::AsOrgMember {
+        org_user_id: "owner".into(),
+        membership_id: "member".into(),
+        eligibility_revision: 1,
+        allowed_service_ids: None,
+        role: crate::models::org_membership::OrgRole::Member,
+    });
+    mcp_programs::assert_access_change(before, authority(&state, &auth).await.unwrap()).await;
 }

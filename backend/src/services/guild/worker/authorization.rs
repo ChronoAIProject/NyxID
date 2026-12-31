@@ -1007,5 +1007,20 @@ pub(crate) async fn program_card(
         "turn_id":&chat.turn_id,"revoked":{"$ne":true}})
         .await?
         .ok_or_else(invalid)?;
-    Ok(row.card.or(row.resumed_card))
+    for id in [row.card, row.resumed_card].into_iter().flatten() {
+        if db
+            .collection::<Document>(ACKS)
+            .find_one(doc! {
+                "_id": &id, "user_id": &chat.user_id, "conversation_id": &chat.conversation_id,
+                "$expr":{"$gt":["$expires_at","$$NOW"]},
+                "$or":[{"status":"pending"},{"status":"allowed","kind":"action"}]
+            })
+            .projection(doc! {"_id":1})
+            .await?
+            .is_some()
+        {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
 }

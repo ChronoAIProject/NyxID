@@ -2300,3 +2300,77 @@ async fn web_chat_prior_task_grant_does_not_prohibit_same_operation_in_new_live_
 
 #[path = "proposal_record_tests.rs"]
 mod mixed_records;
+
+#[tokio::test]
+async fn program_continues_on_enrolled_permission_event_without_another_send() {
+    use crate::services::{feature_flag_service as flags, security_readiness_service as readiness};
+    let (f, row) = assistant("program_enrolled").await;
+    crate::services::mcp_programs::ensure_indexes(&f.state.db)
+        .await
+        .unwrap();
+    readiness::ready_programs_test_replica(&f.state.db).await;
+    flags::set_platform_override(
+        &f.state.db,
+        flags::MCP_PROGRAMS_FLAG_KEY,
+        &flags::FlagTarget::User(f.owner.clone()),
+        true,
+        &f.owner,
+    )
+    .await
+    .unwrap();
+    f.state
+        .db
+        .collection("service_endpoints")
+        .insert_one(test_utils::test_service_endpoint(
+            &f.catalog, "status", "GET", "/status",
+        ))
+        .await
+        .unwrap();
+    let call = || async {
+        let params = json!({"name":"nyx__run_code","arguments":{"code":"return await nyx.call('execution-fixture__status',{})"}});
+        let response = f
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("x-api-key", &f.raw)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":params})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        serde_json::from_str::<serde_json::Value>(
+            envelope["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap()
+    };
+    let wait = Box::pin(call()).await;
+    assert_eq!(wait["status"], "waiting", "{wait}");
+    let request = proposal(&f).await;
+    proposals::decide(
+        &f.state,
+        &f.owner,
+        &request.id,
+        &decision(&request, "operation"),
+    )
+    .await
+    .unwrap();
+    finish(&f, &row, "Waiting").await;
+    let next = event_turn(&f, &row).await;
+    let _ = resume(&f, &next).await;
+    let result = Box::pin(call()).await;
+    assert_eq!(result["run"], wait["run"], "{result}");
+    assert_eq!(result["status"], "done", "{result}");
+    assert!(result["value"].as_str().unwrap().contains("HTTP 200"));
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+    f.cleanup().await;
+}

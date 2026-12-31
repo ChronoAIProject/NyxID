@@ -65,7 +65,15 @@ pub struct Pending {
     pub reference: String,
     pub reason: Reason,
     pub background: bool,
+    #[serde(default)]
+    pub assistant_proposal: bool,
     pub expires_ms: u64,
+}
+
+impl Pending {
+    pub fn receipt_only(&self) -> bool {
+        self.background || self.assistant_proposal
+    }
 }
 
 #[derive(Clone)]
@@ -88,6 +96,7 @@ pub enum Stop {
     Expired,
     Cancelled,
     Revoked,
+    TimeLimit,
     WaitingLimit,
     WorkspaceBusy,
     AnswerTooLarge,
@@ -101,6 +110,7 @@ impl Stop {
             Self::Expired => "expired",
             Self::Cancelled => "cancelled",
             Self::Revoked => "authority_changed",
+            Self::TimeLimit => "time_limit",
             Self::WaitingLimit => "waiting_limit",
             Self::WorkspaceBusy => "workspace_card_pending",
             Self::AnswerTooLarge => "answer_too_large",
@@ -135,18 +145,124 @@ pub struct Progress {
     pub ready: Vec<(u32, Reply)>,
 }
 
-/// Charge only the current lease and work recorded before it. A handler
-/// parking a run inside a card transaction uses the same clock as the runner.
-#[derive(Clone, Copy)]
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use tokio::time::{Duration, Instant};
+
+#[derive(Default)]
+struct Pauses {
+    waiting: usize,
+    since: Option<Instant>,
+    total: Duration,
+}
+
+impl Pauses {
+    fn elapsed(&self) -> Duration {
+        self.total + self.since.map_or(Duration::ZERO, |start| start.elapsed())
+    }
+}
+
+/// The lease excludes the union of connected waits. Each parallel call
+/// separately excludes only its own wait from its service timeout.
+#[derive(Clone, Default)]
 pub struct ActiveTime {
     pub(crate) start: u64,
     pub(crate) prior: u64,
+    lease: Arc<Mutex<Pauses>>,
+    call: Arc<Mutex<Pauses>>,
+    sent: Arc<AtomicBool>,
+}
+
+pub struct ConnectedPause(ActiveTime);
+impl Drop for ConnectedPause {
+    fn drop(&mut self) {
+        for meter in [&self.0.lease, &self.0.call] {
+            let mut meter = meter.lock().unwrap();
+            meter.waiting -= 1;
+            if meter.waiting == 0 {
+                meter.total = meter.elapsed();
+                meter.since = None;
+            }
+        }
+    }
 }
 
 impl ActiveTime {
-    pub fn elapsed(self, now: u64) -> u64 {
+    pub(crate) fn new(start: u64) -> Self {
+        Self {
+            start,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn for_call(&self) -> Self {
+        Self {
+            start: self.start,
+            prior: self.prior,
+            lease: self.lease.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub fn elapsed(&self, now: u64) -> u64 {
+        let paused = self.lease.lock().unwrap().elapsed().as_millis() as u64;
         let limit = crate::limits::ACTIVE_MS;
-        crate::rules::charge(self.prior, now.saturating_sub(self.start), limit).unwrap_or(limit)
+        crate::rules::charge(
+            self.prior,
+            now.saturating_sub(self.start).saturating_sub(paused),
+            limit,
+        )
+        .unwrap_or(limit)
+    }
+
+    pub fn wait_budget_ms(&self, now: u64) -> u64 {
+        crate::limits::ACTIVE_MS
+            .saturating_sub(self.elapsed(now))
+            .saturating_sub(crate::limits::WAIT_RESERVE_MS)
+    }
+
+    pub fn pause(&self) -> ConnectedPause {
+        for meter in [&self.lease, &self.call] {
+            let mut meter = meter.lock().unwrap();
+            meter.waiting += 1;
+            meter.since.get_or_insert_with(Instant::now);
+        }
+        ConnectedPause(self.clone())
+    }
+
+    /// Called by the transport at the last boundary before a possible send.
+    pub fn dispatching(&self) {
+        self.sent.store(true, Ordering::Release);
+    }
+
+    pub(crate) async fn timed(
+        &self,
+        remaining: u64,
+        future: impl std::future::Future<Output = Reply>,
+    ) -> Reply {
+        let service = Duration::from_millis(crate::limits::SERVICE_MS.min(remaining));
+        let maximum =
+            Duration::from_millis(remaining.saturating_sub(crate::limits::WAIT_RESERVE_MS));
+        let start = Instant::now();
+        tokio::pin!(future);
+        loop {
+            let allowance = service + self.call.lock().unwrap().elapsed().min(maximum);
+            let Some(left) = allowance
+                .checked_sub(start.elapsed())
+                .filter(|d| !d.is_zero())
+            else {
+                return if self.sent.load(Ordering::Acquire) {
+                    Reply::Failed(crate::answer::failed(None))
+                } else {
+                    Reply::Stopped(Stop::TimeLimit)
+                };
+            };
+            if let Ok(reply) = tokio::time::timeout(left, &mut future).await {
+                return reply;
+            }
+        }
     }
 }
 
@@ -226,6 +342,9 @@ pub trait Journal: Sync {
 pub trait Tools<L>: Sync {
     /// Recheck the switch, serving readiness, credential and cancellation.
     async fn live(&self) -> Result<()>;
+    /// Take the key and owner permits before the first preparation of an
+    /// occurrence in this execution. Waiting consumes active time.
+    async fn admit_call(&self) -> Result<()>;
     async fn prepare(&self, request: &Request) -> Result<Binding>;
     async fn call(&self, lease: &L, call: &Prepared, active: ActiveTime) -> Reply;
     /// Only consult the authoritative owner. Never consume a grant or send.

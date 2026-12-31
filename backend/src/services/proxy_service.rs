@@ -5147,6 +5147,7 @@ async fn return_or_follow_same_origin(
         let method = request.method().clone();
         let response = {
             super::assistant_nyxagent_runtime::upstream_dispatched();
+            super::mcp_programs::dispatching();
             SendPhase::Http.measure(async { client.execute(request).await })
         }
         .await
@@ -5665,6 +5666,7 @@ async fn forward_request_with_egress_guard_inner(
             redirects == Redirects::SameOriginChange).await
     } else {
         super::assistant_nyxagent_runtime::upstream_dispatched();
+        super::mcp_programs::dispatching();
         SendPhase::Http.measure(async { client.execute(request).await }).await.map_err(ForwardRequestError::from)
 
     };
