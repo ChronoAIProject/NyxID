@@ -1529,7 +1529,10 @@ describe("AddKeyDialog — managed OAuth popup", () => {
     await userEvent.click(screen.getByRole("button", { name: "Allow images" }));
     expect(await screen.findByText(reason)).toBeVisible();
     try {
-      for (const [language, instruction] of [["zh-CN", /重新连接/], ["zh-TW", /重新連線/]] as const) {
+      for (const [language, instruction] of [
+        ["zh-CN", "共享连接已过期。请先使用常规的重新连接选项。"],
+        ["zh-TW", "共用連線已過期。請先使用一般的重新連線選項。"],
+      ] as const) {
         await act(async () => { await appI18n.changeLanguage(language); });
         expect(await screen.findByText(instruction)).toBeVisible();
       }
