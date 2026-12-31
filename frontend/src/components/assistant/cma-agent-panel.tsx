@@ -19,6 +19,7 @@ import {
   SheetTrigger,
 } from "@/components/ui/sheet";
 import { cn } from "@/lib/utils";
+import { ASSISTANT_PANEL_SCRIM } from "./ui/surfaces";
 import {
   Tooltip,
   TooltipContent,
@@ -63,10 +64,12 @@ export function CmaAgentPanel({
         <TooltipContent>{translateUi("View execution")}</TooltipContent>
       </Tooltip>
       <SheetContent
+        side="panel"
+        overlayClassName={ASSISTANT_PANEL_SCRIM}
         showCloseButton={false}
         className={cn(
-          "flex min-h-0 w-full flex-col gap-4 overflow-hidden px-4 pb-4 pt-5 sm:w-4/5 sm:max-w-2xl sm:px-6",
-          expanded && "sm:w-[calc(100vw-5rem)] sm:max-w-5xl",
+          "flex min-h-0 w-[min(672px,calc(100vw-24px))] flex-col gap-4 overflow-hidden px-4 pb-4 pt-5 sm:px-6",
+          expanded && "sm:w-[min(1024px,calc(100vw-5rem))]",
         )}
         onCloseAutoFocus={(event) => {
           event.preventDefault();

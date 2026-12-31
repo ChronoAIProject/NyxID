@@ -486,6 +486,7 @@
   "Maximum live specialists": "专员数量上限",
   "May start work until {{date}}": "可在 {{date}} 前开始工作",
   "Member access": "成员访问权限",
+  "Members of {{value1}}": "{{value1}} 的成员",
   "Memory keeps facts and preferences across chats. Use Instructions for working behavior and Skills for reusable procedures.": "记忆在不同聊天之间保留事实和偏好。请用使用说明定义工作方式，用技能提供可复用的流程。",
   "Memory note": "记忆笔记",
   "Message from {{value1}}": "来自 {{value1}} 的消息",

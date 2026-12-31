@@ -36,7 +36,7 @@ export function NextStepCards({
    * step in one list box; `chips` is Home's row of chips (DESIGN.md "Assistant Home").
    */
   readonly variant?: "cards" | "list" | "chips";
-  /** `chips` only: small controls on the line under the row, after its arrows. */
+  /** `chips` only: small controls that end the row, or go under it when it is full. */
   readonly controls?: ReactNode;
 }) {
   const enabled = useFeature(FEATURE_FLAG.OWN_MODEL_KEYS);
@@ -90,7 +90,7 @@ function Cards({steps, onStart, disabled, className, variant, controls}:Props) {
                   if (step.connect) setConnecting(connecting?.id === step.id ? undefined : step);
                   else onStart({ ...step, prompt: text(step.prompt) });
                 }}
-                className="assistant-ui flex h-11 max-w-[22rem] items-center gap-2.5 rounded-full border border-line bg-box px-4 text-left shadow-box transition-[background-color,transform,translate,scale] duration-150 ease-out-strong hover:bg-overlay active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep disabled:cursor-not-allowed disabled:opacity-60 motion-reduce:transition-none dark:backdrop-blur-[18px]"
+                className="assistant-ui flex h-11 max-w-[22rem] items-center gap-2.5 rounded-full border border-line bg-box px-4 text-left shadow-box transition-[background-color,transform,translate,scale] duration-150 ease-out-strong hover:bg-linear-to-b hover:from-overlay hover:to-overlay active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep disabled:cursor-not-allowed disabled:opacity-60 motion-reduce:transition-none dark:backdrop-blur-[18px]"
               >
                 <span aria-hidden="true" className="shrink-0 text-violet-deep">
                   <OnboardingIcon name={step.icon} className="size-4" />

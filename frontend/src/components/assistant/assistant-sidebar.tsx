@@ -803,7 +803,7 @@ function CreateAgentMenu({
 function GroupsSection({ model }: { readonly model: SidebarGroups }) {
   useUiTranslation();
   const sections = crewOwnerSections(model.groups);
-  // Crew creation remains available in the create menu and on the home page.
+  // Without crews the "Create new agent" menu still offers one.
   if (!sections.length) return null;
   return (
     <div className="flex flex-col">
@@ -1001,7 +1001,7 @@ export function AssistantSidebar({
     <ChatHeaderMenu
       key={threadAgent.id}
       label={translateUi("Threads")}
-      name={translateUi("Threads with {{value1}}", { value1: agentTitle(threadAgent) })}
+      title={translateUi("Threads with {{value1}}", { value1: agentTitle(threadAgent) })}
       unread={agents.threads.some((thread) => thread.id !== activeConversationId && agents.unreadThreadIds?.has(thread.id))}
     >
       {(close) => (
@@ -1531,7 +1531,7 @@ function RailAgent({
     ? (model.activityMood ?? rosterMoodFor)(agent)
     : undefined;
   const [open, setOpen] = useState(false);
-  const selected = agent.id === model.selectedAgentId;
+  const selected = !model.homeActive && agent.id === model.selectedAgentId;
   if (agent.can_use === false) return (
     <button type="button" className={RAIL_BUTTON} aria-label={agentAccessibleName(agent)}
       onClick={() => {

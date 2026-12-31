@@ -315,6 +315,28 @@ describe("Assistant uploads composer", () => {
       vi.unstubAllGlobals();
     }
   });
+  it("cancels ready and unfinished files with the message on request", async () => {
+    vi.mocked(uploadFile).mockResolvedValueOnce(item).mockReturnValue(new Promise(() => {}));
+    const { rerender } = render(<UploadComposer {...base} scope={{ kind: "conversations" }} clearRequest={0} />);
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "Read these" } });
+    choose();
+    await screen.findByText("Ready");
+    choose(new File(["later"], "later.txt"));
+    await waitFor(() => expect(uploadFile).toHaveBeenCalledTimes(2));
+    const unfinished = vi.mocked(uploadFile).mock.calls[1]![2];
+
+    rerender(<UploadComposer {...base} scope={{ kind: "conversations" }} clearRequest={1} />);
+    expect(screen.queryByRole("list", { name: "Attachments" })).not.toBeInTheDocument();
+    expect(screen.getByRole("textbox")).toHaveValue("");
+    expect(unfinished.aborted).toBe(true);
+    expect(removeUpload).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "nyxa-draft" }), item.id);
+
+    // The composer goes on as new, and numbers files from one again.
+    vi.mocked(uploadFile).mockResolvedValue(item);
+    choose();
+    expect(await screen.findByTitle(/@file-1 /)).toBeVisible();
+  });
+
   it("supports paste and drop, deletes an unsent upload and scopes group files", async () => {
     render(
       <UploadComposer {...base} scope={{ kind: "groups", id: "group-one" }} />,

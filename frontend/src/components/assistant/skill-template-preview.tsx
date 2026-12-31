@@ -5,6 +5,7 @@ import { NyxidLogo } from "@/components/brand/nyxid-logo";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useApplyTheme } from "@/hooks/use-theme";
+import { ComposerSurface } from "./composer-surface";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { usePublicSkillTemplates } from "@/hooks/use-skill-templates";
 import { clearPendingSkillSetup } from "@/lib/assistant/skill-template-handoff";
@@ -45,10 +46,10 @@ export function SkillTemplatePreview({ template }: { readonly template?: SkillTe
               </div>
             ))}
           </section>
-          <div className="flex items-center gap-3 rounded-2xl border border-hairline bg-card p-4">
+          <ComposerSurface className="flex items-center gap-3">
             <textarea disabled rows={1} aria-label={t("Message NyxBot")} placeholder={t("Message NyxBot")} className="min-w-0 flex-1 resize-none bg-transparent type-body" />
             <Button disabled size="icon" aria-label={t("Send")}><ArrowUp aria-hidden="true" /></Button>
-          </div>
+          </ComposerSurface>
         </main>
       </div>
     </div>

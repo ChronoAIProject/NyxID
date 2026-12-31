@@ -31,7 +31,8 @@ import {
   stripAttachmentMention,
   type AttachmentMention,
 } from "@/lib/assistant/attachment-mentions";
-import { autoFocusAllowed } from "@/lib/assistant/composer-focus";
+import { autoFocusAllowed, useOnRequest } from "@/lib/assistant/composer-focus";
+import { ComposerSurface } from "./composer-surface";
 import { isAdmittedSendError } from "@/lib/assistant/send-admission";
 import { useComposerDictation } from "./composer-dictation";
 import type { AudioActivity } from "@/lib/microphone-capture";
@@ -130,14 +131,6 @@ function focusIsParked(textarea: HTMLElement): boolean {
  */
 export const TallComposerContext = createContext(false);
 
-/**
- * Home's composer on focus (DESIGN.md "Composer"): a soft violet edge and a
- * slight glow added to its resting shadow. Forced colours drop both, so an
- * outline marks focus there.
- */
-const HOME_FOCUS =
-  "[[data-composer-inline]_&]:focus-within:border-[color-mix(in_srgb,var(--color-violet)_60%,transparent)] [[data-composer-inline]_&]:focus-within:shadow-[0_1px_2px_rgba(23,23,26,0.06),0_24px_48px_-24px_rgba(23,23,26,0.45),0_0_0_3px_color-mix(in_srgb,var(--color-violet)_10%,transparent),0_0_24px_color-mix(in_srgb,var(--color-violet)_16%,transparent)] dark:[[data-composer-inline]_&]:focus-within:shadow-[0_24px_48px_-24px_rgba(0,0,0,0.9),0_0_0_3px_color-mix(in_srgb,var(--color-violet)_14%,transparent),0_0_24px_color-mix(in_srgb,var(--color-violet)_20%,transparent)] forced-colors:[[data-composer-inline]_&]:focus-within:outline-2 forced-colors:[[data-composer-inline]_&]:focus-within:outline-offset-2 forced-colors:[[data-composer-inline]_&]:focus-within:outline-[Highlight]";
-
 export function ChatComposer({
   ownerUserId,
   draftKey,
@@ -195,6 +188,16 @@ interface ChatComposerProps {
    * are a request to start typing.
    */
   readonly focusRequest?: number;
+  /**
+   * Bumped when the person asks to write (New chat, "Write a message"). Takes
+   * focus like `focusRequest`, and on touch devices too, where the keyboard
+   * is what they asked for.
+   */
+  readonly writeRequest?: number;
+  /** Bumped by New chat: cancels the message here, its files and its saved draft. */
+  readonly clearRequest?: number;
+  /** Whether opening this screen puts the caret here. Home waits to be asked. */
+  readonly focusOnArrival?: boolean;
   readonly controls?: ReactNode;
   /** Settings beside the action button; move to the footer when text expands. */
   readonly footerControls?: ReactNode;
@@ -258,6 +261,9 @@ function DraftedChatComposer({
   draftKey,
   flushDraftRef,
   focusRequest = 0,
+  writeRequest = 0,
+  clearRequest = 0,
+  focusOnArrival = true,
   controls,
   footerControls,
   attachmentButton,
@@ -523,6 +529,15 @@ function DraftedChatComposer({
     }
   }, []);
 
+  /** Drops the saved draft, and a save still waiting to happen. */
+  const dropDraft = useCallback(() => {
+    cancelScheduledSave();
+    const userId = ownerUserIdRef.current;
+    const key = draftKeyRef.current;
+    const store = useAssistantDraftStore.getState();
+    if (userId && key && store.ownerUserId === userId) store.clearDraft(userId, key);
+  }, [cancelScheduledSave]);
+
   const flushDraft = useCallback(() => {
     cancelScheduledSave();
     const userId = ownerUserIdRef.current;
@@ -786,17 +801,23 @@ function DraftedChatComposer({
    * A request that lands while the field is disabled is held rather than
    * dropped — but it is dropped if the reader moves on in the meantime, since
    * by then it is a minutes-old intent. See `autoFocusAllowed` for why touch
-   * devices opt out.
+   * devices opt out; a `writeRequest` asks for the keyboard, so it is honoured
+   * there too.
    */
-  const focusPendingRef = useRef(true);
+  const focusPendingRef = useRef(focusOnArrival);
+  const writePendingRef = useRef(false);
   const seenFocusRequestRef = useRef(focusRequest);
+  const seenWriteRequestRef = useRef(writeRequest);
   const previouslyActiveRef = useRef(locked);
   const previousDraftKeyRef = useRef(draftKey);
   useEffect(() => {
     const element = editorRef.current;
     if (!element) return;
 
-    const requested = seenFocusRequestRef.current !== focusRequest;
+    const asksToWrite = seenWriteRequestRef.current !== writeRequest;
+    const requested = asksToWrite || seenFocusRequestRef.current !== focusRequest;
+    seenWriteRequestRef.current = writeRequest;
+    if (asksToWrite) writePendingRef.current = true;
     const draftKeyMoved = previousDraftKeyRef.current !== draftKey;
     const turnJustEnded = previouslyActiveRef.current && !locked;
     seenFocusRequestRef.current = focusRequest;
@@ -827,14 +848,24 @@ function DraftedChatComposer({
     // the field comes back rather than firing into a control that cannot take
     // focus at all.
     if (element.disabled) return;
+    const mayFocus = writePendingRef.current || autoFocusAllowed();
     focusPendingRef.current = false;
-    if (readerMovedOn || !autoFocusAllowed()) return;
+    writePendingRef.current = false;
+    if (readerMovedOn || !mayFocus) return;
     element.focus();
     // Restored drafts arrive whole; the caret belongs after them, not at the
     // start of what the reader was last writing.
     const caret = element.value.length;
     element.setSelectionRange(caret, caret);
-  }, [draftKey, focusRequest, locked]);
+  }, [draftKey, focusRequest, writeRequest, locked]);
+
+  // The page asks for the caret at the same time, so `cancel` leaves focus alone.
+  useOnRequest(clearRequest, () => {
+    dictation.cancel(false);
+    dropDraft();
+    setMention(undefined);
+    updateContent("");
+  });
 
   // A removed attachment takes its `@handle` references with it.
   const attachmentHandles = (attachmentMentions ?? []).map((item) => item.handle).join(" ");
@@ -908,13 +939,7 @@ function DraftedChatComposer({
     )
       return;
     if (beforeSend && !beforeSend()) return;
-    cancelScheduledSave();
-    const userId = ownerUserIdRef.current;
-    const key = draftKeyRef.current;
-    const store = useAssistantDraftStore.getState();
-    if (userId && key && store.ownerUserId === userId) {
-      store.clearDraft(userId, key);
-    }
+    dropDraft();
     updateContent("");
     try {
       await onSend(message);
@@ -1002,7 +1027,7 @@ function DraftedChatComposer({
               className="mb-1.5 text-13 text-muted-foreground"
             >{translateUi("Still replying. What you send now steers this reply; Stop ends it.")}</p>
           ) : null}
-          <div
+          <ComposerSurface
             data-composer-input
             onDragEnter={(event) => {
               if (!onFiles || !event.dataTransfer.types.includes("Files")) return;
@@ -1081,12 +1106,8 @@ function DraftedChatComposer({
             }
             data-audio-input={voiceActivity?.input ?? dictation.activity.input}
             data-audio-output={voiceActivity?.output ?? 0}
-            className={cn(
-              // Frosted glass with a lit top edge (DESIGN.md "Composer").
-              "composer-audio-surface relative rounded-[22px] border border-t-white/70 [[data-composer-inline]_&]:rounded-[24px] [[data-composer-inline]_&]:px-5 [[data-composer-inline]_&]:pt-4 [[data-composer-inline]_&]:pb-3 bg-[color-mix(in_srgb,var(--color-surface)_82%,transparent)] px-3 py-2 shadow-[0_1px_2px_rgba(23,23,26,0.06),0_24px_48px_-24px_rgba(23,23,26,0.45)] backdrop-blur-[24px] backdrop-saturate-[1.8] transition-[color,background-color,border-color,box-shadow] focus-within:border-violet dark:border-t-white/14 dark:bg-[color-mix(in_srgb,#15131F_78%,transparent)] dark:shadow-[0_24px_48px_-24px_rgba(0,0,0,0.9)]",
-              HOME_FOCUS,
-              dragging ? "border-primary ring-1 ring-primary" : "border-line",
-            )}
+            dragging={dragging}
+            className="composer-audio-surface"
           >
             {voiceControls}
             {expanded && !tall && (
@@ -1514,7 +1535,7 @@ function DraftedChatComposer({
                 </div>
               </div>
             </div>
-          </div>
+          </ComposerSurface>
         </div>
       </div>
     </div>

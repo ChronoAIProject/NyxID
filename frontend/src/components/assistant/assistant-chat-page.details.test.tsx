@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { NyxAgentAssistantChatPage } from "./assistant-chat-page";
@@ -9,7 +9,8 @@ import type {
   AvatarMood,
 } from "@/lib/assistant/agent-avatar-model";
 import type { AssistantOnboarding } from "@/schemas/assistant-onboarding";
-import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
+import { HOME_DRAFT_KEY, useAssistantDraftStore } from "@/stores/assistant-draft-store";
+import { answerHomeRequest, requestHomeFocus, requestNewChat } from "@/lib/assistant/composer-focus";
 
 /**
  * The agent details sheet is URL-driven when a server link opens it
@@ -19,6 +20,7 @@ import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
  */
 const state = vi.hoisted(() => ({
   composer: vi.fn(),
+  requests: {} as { writeRequest?: number; clearRequest?: number; focusOnArrival?: boolean },
   send: vi.fn(),
   stop: vi.fn(),
   search: {} as Record<string, unknown>,
@@ -145,8 +147,8 @@ vi.mock("./nyxbot-agent-details", () => ({
   },
 }));
 vi.mock("./nyxbot-home", () => ({
-  NyxBotHome: ({ onManageMemory }: { onManageMemory: () => void }) => (
-    <button onClick={onManageMemory}>Manage memory</button>
+  NyxBotHome: ({ composerSlot }: { composerSlot?: (element: HTMLDivElement | null) => void }) => (
+    <div data-chat-transcript=""><div ref={composerSlot} data-testid="home-composer" /></div>
   ),
 }));
 vi.mock("./onboarding/live-replay", () => ({ LiveReplay: () => null }));
@@ -163,8 +165,9 @@ vi.mock("./chat-message", async () => ({ ReplyAvatarContext: (await import("reac
 ) }));
 vi.mock("./assistant-link-modals", () => ({ AssistantLinkModalHost: ({ children }: { children: ReactNode }) => children }));
 vi.mock("./nyxagent-composer", () => ({
-  NyxAgentComposer: ({ draftKey }: { draftKey: string }) => {
+  NyxAgentComposer: ({ draftKey, writeRequest, clearRequest, focusOnArrival }: { draftKey: string } & typeof state.requests) => {
     state.composer(draftKey);
+    state.requests = { writeRequest, clearRequest, focusOnArrival };
     return <form aria-label="Composer" />;
   },
 }));
@@ -183,7 +186,7 @@ beforeEach(() => {
   state.threadsLoaded = false;
   useAssistantDraftStore.setState({ ownerUserId: null, drafts: {} });
 });
-afterEach(cleanup);
+afterEach(() => { cleanup(); answerHomeRequest(); });
 
 function mount() {
   const client = new QueryClient();
@@ -205,6 +208,48 @@ it("keeps the composer stable across transcript updates and switches its draft w
   state.search = { c: "two" };
   rerender();
   expect(state.composer).toHaveBeenLastCalledWith("conv:two");
+});
+
+it("does not take focus when Home loads, and New chat clears and focuses it on every press", () => {
+  mount();
+  expect(screen.getByTestId("home-composer")).toContainElement(screen.getByRole("form", { name: "Composer" }));
+  expect(state.composer).toHaveBeenLastCalledWith(HOME_DRAFT_KEY);
+  expect(state.requests).toEqual({ writeRequest: 0, clearRequest: 0, focusOnArrival: false });
+  act(requestNewChat);
+  expect(state.requests).toMatchObject({ writeRequest: 1, clearRequest: 1 });
+  act(requestNewChat);
+  expect(state.requests).toMatchObject({ writeRequest: 2, clearRequest: 2 });
+});
+
+it("focuses Home from the logo and keeps what was typed", () => {
+  mount();
+  act(requestHomeFocus);
+  expect(state.requests).toMatchObject({ writeRequest: 1, clearRequest: 0 });
+});
+
+it("holds New chat until Home is on screen, then answers it once", () => {
+  state.search = { c: "one" };
+  const rerender = mount();
+  act(requestNewChat);
+  // The thread behind keeps its composer as it was.
+  expect(state.requests).toMatchObject({ writeRequest: 0, clearRequest: 0 });
+  // The logo does not turn a New chat back into a plain visit.
+  act(requestHomeFocus);
+  state.search = {};
+  rerender();
+  expect(state.requests).toMatchObject({ writeRequest: 1, clearRequest: 1 });
+  rerender();
+  expect(state.requests).toMatchObject({ writeRequest: 1, clearRequest: 1 });
+});
+
+it("cancels only Home's saved draft when New chat is pressed on another page", () => {
+  const drafts = { [HOME_DRAFT_KEY]: "Home", "screen:nyxagent:agent:agent-researcher": "Specialist", "group:nyxg-1": "Crew", "conv:one": "Thread" };
+  const store = useAssistantDraftStore.getState();
+  for (const [key, text] of Object.entries(drafts)) store.saveDraft("owner", key, text);
+  requestHomeFocus();
+  for (const [key, text] of Object.entries(drafts)) expect(store.getDraft(key)).toBe(text);
+  requestNewChat();
+  for (const [key, text] of Object.entries(drafts)) expect(store.getDraft(key)).toBe(key === HOME_DRAFT_KEY ? "" : text);
 });
 
 it("defers first-run Welcome until the requested account panel is closed", () => {
@@ -283,23 +328,6 @@ it.each([{}, { panel: "unknown", panelTab: "channels" }])("shows first-run Welco
   state.search = search;
   mount();
   expect(screen.getByRole("button", { name: "Skip for now" })).toBeVisible();
-});
-
-it("opens and reopens NyxBot memory from the Home card", async () => {
-  const user = userEvent.setup();
-  const rerender = mount();
-  function followNavigation() {
-    state.search = (state.navigations.at(-1)?.search ?? {}) as typeof state.search;
-    rerender();
-  }
-  for (let visit = 0; visit < 2; visit++) {
-    await user.click(screen.getByRole("button", { name: "Manage memory" }));
-    followNavigation();
-    expect(lastSheet()).toEqual({ agentId: nyxbot.id, tab: "memory", open: true });
-    await user.click(screen.getByRole("button", { name: "Close sheet" }));
-    followNavigation();
-    expect(lastSheet()?.open).toBe(false);
-  }
 });
 
 it("opens an agent's Channels tab without first-run Welcome", () => {

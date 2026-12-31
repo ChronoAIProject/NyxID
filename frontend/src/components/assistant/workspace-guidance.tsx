@@ -1,5 +1,6 @@
 import { useId, useState, type ReactNode } from "react";
 import { AssistantButton } from "@/components/assistant/ui/button";
+import { ComposerSurface } from "@/components/assistant/composer-surface";
 import { ASSISTANT_BOX } from "@/components/assistant/ui/surfaces";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -101,9 +102,12 @@ export function WorkspaceReply({ board, item, agent, closed, hasAgent, runningHe
     </details>}
     <Label className="grid gap-2 [overflow-wrap:anywhere]">
       <span>{comment ? t("Comment") : ended ? t("Your message") : t("Message for {{name}}", { name: agent })}</span>
-      <Textarea {...form.register("text", { onChange: () => choose(mode) })}
-        aria-describedby={!dialog && !ended ? hint : undefined}
-        readOnly={busy} required aria-invalid={tooLong} />
+      <ComposerSurface className="has-[[aria-invalid=true]]:border-destructive">
+        <Textarea {...form.register("text", { onChange: () => choose(mode) })}
+          className="block min-h-16 border-0 bg-transparent px-1 py-1 shadow-none focus-visible:ring-0"
+          aria-describedby={!dialog && !ended ? hint : undefined}
+          readOnly={busy} required aria-invalid={tooLong} />
+      </ComposerSurface>
     </Label>
     {tooLong && <p role="alert" className="type-secondary text-destructive">
       {t("Use at most {{limit}} characters.", { limit })}

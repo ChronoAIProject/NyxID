@@ -48,7 +48,7 @@ it("coalesces observer measurements outside delivery and cancels them on unmount
 
 it("previews a centered resize and saves it only when the pointer is released", () => {
   const { container } = render(<ChatContentLayout>Chat</ChatContentLayout>);
-  const handle = screen.getByRole("separator", { name: "Resize chat content from right" });
+  const handle = screen.getByRole("separator", { name: "Resize content from right" });
   const stored = localStorage.getItem("nyxid.theme");
   fireEvent.pointerDown(handle, { pointerId: 1, button: 0, clientX: 800 });
   fireEvent.pointerMove(handle, { pointerId: 1, clientX: 900 });
@@ -60,7 +60,7 @@ it("previews a centered resize and saves it only when the pointer is released", 
 
 it.each(["pointerCancel", "lostPointerCapture", "escape"])("discards a resize on %s", (event) => {
   const { container } = render(<ChatContentLayout>Chat</ChatContentLayout>);
-  const handle = screen.getByRole("separator", { name: "Resize chat content from left" });
+  const handle = screen.getByRole("separator", { name: "Resize content from left" });
   const stored = localStorage.getItem("nyxid.theme");
   fireEvent.pointerDown(handle, { pointerId: 1, button: 0, clientX: 300 });
   fireEvent.pointerMove(handle, { pointerId: 1, clientX: 200 });

@@ -449,7 +449,7 @@ html.assistant-display.theme-dark {
   --shadow-lift: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 20px 40px -24px rgba(0, 0, 0, 0.9);
   --shadow-tint: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 6px 16px -10px rgba(151, 117, 250, 0.35);
   --shadow-quiet: inset 0 1px 0 rgba(255, 255, 255, 0.07);
-  /* The night sky behind the sidebar and the slab (see .assistant-sky). */
+  /* The night glow inside the content slab (see .assistant-sky). */
   --sky-light: rgba(169, 141, 255, 0.08);
   --sky-violet: rgba(151, 117, 250, 0.24);
   --sky-lilac: rgba(96, 165, 250, 0.11);
@@ -498,6 +498,11 @@ html:is(.theme-light, .theme-dark) svg[data-ui-icon] {
   height: max(0.75rem, 1.125em);
   flex-shrink: 0;
 }
+
+/* The site footer's legal links end above the update notice (BuildUpdateBanner),
+   and scrolling to a link stops above it. */
+html { scroll-padding-bottom: var(--update-notice-space, 0px); }
+.public-footer { margin-bottom: var(--update-notice-space, 0px); }
 
 /* Page geometry is shared by both shells; transcript/composer layout is separate. */
 .shell-page-content {

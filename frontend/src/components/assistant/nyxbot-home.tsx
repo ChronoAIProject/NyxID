@@ -94,7 +94,7 @@ function HeadingAction(props: React.ComponentProps<typeof AssistantButton>) {
 
 function Quiet({ children }: { readonly children: ReactNode }) {
   useUiTranslation();
-  return <p className={ASSISTANT_QUIET_BOX}>{children}</p>;
+  return <p className={cn(ASSISTANT_QUIET_BOX, "bg-box")}>{children}</p>;
 }
 
 function MoreButton({
@@ -408,26 +408,31 @@ export function NyxBotHome({
       focusSuggestions.current = suggestionsPending;
     }
   }, [suggestionsHidden, suggestionsPending]);
+  const scroller = useRef<HTMLDivElement>(null);
   const firstName = userName?.trim().split(/\s+/)[0];
   const nyxbot = nyxBotOf(agents);
   const showSuggestionSection = Boolean(nextSteps?.length && (suggestionsHidden ? onShowNextSteps : onStartNextStep));
   const suggestionsListId = "nyxbot-home-next-steps-list";
   const date = new Intl.DateTimeFormat(getFormattingLocale(), { weekday: "long", day: "numeric", month: "long" }).format(now);
   return (
+    <div className="relative isolate flex min-h-0 flex-1 flex-col overflow-hidden">
+    <HomeDither scroller={scroller} />
     <div
+      ref={scroller}
       data-chat-transcript=""
       data-scroll-fade=""
       data-composer-mask={bottomInset > 0 ? "" : undefined}
-      className="assistant-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-4 sm:px-6 md:px-10"
+      // Boxes are solid here, so the dither never shows through them, and need
+      // no backdrop blur, which would be redrawn with every frame of it.
+      className="assistant-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-4 [--color-box:var(--color-panel)] sm:px-6 md:px-10 [&_*]:backdrop-filter-none!"
       style={{ "--composer-fade": `${bottomInset}px` } as React.CSSProperties}
     >
       <div
         className="mx-auto w-full max-w-[var(--chat-content-width,758px)] pt-[34px]"
         style={{ paddingBottom: Math.max(bottomInset + 24, 96) }}
       >
-        <header className="relative isolate mb-8">
-          {/* The text blocks hug their text (w-fit), which tells the dither what space is free. */}
-          <HomeDither />
+        {/* The text blocks hug their words (w-fit), which tells the dither what space is free. */}
+        <header className="mb-8">
           <div className="mb-3 flex w-fit items-center gap-2.5 type-assistant-eyebrow text-faint after:h-px after:w-7 after:bg-line-strong">
             <AgentAvatar agent={nyxbot ?? { id: "nyxbot", name: "NyxBot", kind: "nyxbot" }} size="sm" animated mood="idle" />
             <span>{date}</span>
@@ -454,8 +459,8 @@ export function NyxBotHome({
         <div className="flex min-w-0 flex-col gap-8">
           {composerSlot ? <div ref={composerSlot} data-home-composer-slot="" /> : null}
           {showSuggestionSection ? (
-            // "Suggested for you" as chips under the composer, with Hide on
-            // the control line under them. Hidden, one line offers them back.
+            // "Suggested for you" as chips under the composer, with Hide at the
+            // end of the row or under a full one. Hidden, one line offers them back.
             <section aria-label={translateUi("Suggested for you")} data-tour="nyxbot-home-next-steps" className="-mt-5">
               <div id={suggestionsListId} hidden={suggestionsHidden}>
                 {!suggestionsHidden && nextSteps && onStartNextStep ? (
@@ -515,6 +520,7 @@ export function NyxBotHome({
           <UpNext agents={agents} onNavigate={onNavigate} />
         </div>
       </div>
+    </div>
     </div>
   );
 }

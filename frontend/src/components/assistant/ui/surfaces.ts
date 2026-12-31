@@ -27,9 +27,9 @@ export const ASSISTANT_QUIET_BOX =
 export const ASSISTANT_ROW_PRESS =
   "transition-[background-color,transform,translate,scale] duration-150 ease-out-strong active:scale-[0.985] active:duration-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep";
 
-/** The small quiet controls under a row of chips (arrows, Hide): 28px high, 12px text. */
+/** The small quiet controls of a row of chips (arrows, Hide): 28px high, 12px text. */
 export const ASSISTANT_CHIP_CONTROL =
-  "h-7 min-h-7 min-w-7 rounded-md text-12 text-faint [&_svg]:size-3.5";
+  "h-7 min-w-7 rounded-md text-12 text-faint [&_svg]:size-3.5";
 
 /** The light scrim behind an assistant side panel (no blur), shared by every right-hand panel. */
 export const ASSISTANT_PANEL_SCRIM = "backdrop-blur-none bg-[rgba(23,23,26,0.16)]";

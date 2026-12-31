@@ -19,6 +19,7 @@ import { AssistantMobileThreadsContext, AssistantThreadsContext, AssistantThread
 import "./assistant-navigation.css";
 import { useAssistantLayoutStore } from "@/stores/assistant-layout-store";
 import { NyxidLogo } from "@/components/brand/nyxid-logo";
+import { requestHomeFocus } from "@/lib/assistant/composer-focus";
 import { AssistantDrawerDismissContext } from "@/components/assistant/assistant-drawer-context";
 import { useApplyTheme } from "@/hooks/use-theme";
 import { useThemeStore } from "@/stores/theme-store";
@@ -105,7 +106,10 @@ function AssistantShellLayout({
 
   const slab = (
     <div className="relative flex min-h-0 min-w-0 flex-1 md:mt-2.5 md:mb-2">
-      <main className="flex min-w-0 flex-1 overflow-hidden bg-background md:rounded-l-[18px] md:border md:border-r-0 md:border-line md:bg-slab md:backdrop-blur-[2px]">
+      {/* The slab clips the night glow and Home's dither: the sidebar and the
+          gaps around the slab stay flat. */}
+      <main className="relative isolate flex min-w-0 flex-1 overflow-hidden bg-background md:rounded-l-[18px] md:border md:border-r-0 md:border-line md:bg-slab">
+        <div aria-hidden="true" className="assistant-sky" />
         <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden">
           {desktop && shellTitle ? <div className="shrink-0 px-6 pt-3 pb-2">{shellTitle}</div> : null}
           {!wideScreen && cmaCards ? (
@@ -243,7 +247,6 @@ function AssistantFrame({ sidebar, headerActions, shellTitle, children }: Assist
             paddingRight: "var(--sar)",
           }}
         >
-          <div aria-hidden="true" className="assistant-sky" />
           <OfflineBanner />
           {/* Mobile only: the drawer opener. On desktop the sidebar column
               carries the brand and there is no top row. */}
@@ -275,12 +278,13 @@ function AssistantFrame({ sidebar, headerActions, shellTitle, children }: Assist
             {sidebarHidden ? (
               // Hidden sidebar: a slim rail with home, the sidebar toggle and
               // search, then the sidebar itself drawn as icons and avatars.
-              <aside data-tour="sidebar" className="hidden w-max shrink-0 flex-col items-center bg-sidebar px-2 backdrop-blur-[30px] backdrop-saturate-[1.6] md:flex">
+              <aside data-tour="sidebar" className="hidden w-max shrink-0 isolate flex-col items-center bg-sidebar px-2 md:flex">
                 <div className="flex shrink-0 flex-col items-center gap-1 pt-2.5 pb-1">
                   <Link
                     to="/assistant"
                     search={{}}
                     aria-label={translateUi("Assistant home")}
+                    onClick={requestHomeFocus}
                     className="mb-1 flex h-8 w-8 items-center justify-center rounded-lg hover:bg-overlay"
                   >
                     <NyxidIcon className="h-5 w-5" />
@@ -301,7 +305,7 @@ function AssistantFrame({ sidebar, headerActions, shellTitle, children }: Assist
             ) : (
               <aside
                 data-tour="sidebar"
-                className="relative hidden shrink-0 flex-col bg-sidebar backdrop-blur-[30px] backdrop-saturate-[1.6] md:flex"
+                className="relative hidden isolate shrink-0 flex-col bg-sidebar md:flex"
                 style={{ width: sidebarWidth }}
               >
                 <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 pt-4 pr-4 pb-2.5 pl-5">
@@ -309,6 +313,7 @@ function AssistantFrame({ sidebar, headerActions, shellTitle, children }: Assist
                     to="/assistant"
                     search={{}}
                     aria-label={translateUi("Assistant home")}
+                    onClick={requestHomeFocus}
                     className="mr-auto flex items-center gap-1.5 rounded-lg type-assistant-logo text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep"
                   >
                     <NyxidIcon className="h-[22px] w-[22px]" />

@@ -12,6 +12,10 @@ export function AssistantThreadsSlot() {
   return register ? <div ref={register} data-thread-menu-slot="" className="flex shrink-0 empty:hidden" /> : null;
 }
 
+function MenuBody({ close, children }: { readonly close: () => void; readonly children: (close: () => void) => ReactNode }) {
+  return children(close);
+}
+
 /**
  * A chat header menu (DESIGN.md "Chat heading"): a text button with a chevron
  * that opens a panel under it, on the solid popover surface. An agent's chat
@@ -20,7 +24,7 @@ export function AssistantThreadsSlot() {
  */
 export function ChatHeaderMenu({
   label,
-  name,
+  title,
   icon,
   unread = false,
   className,
@@ -29,7 +33,7 @@ export function ChatHeaderMenu({
   /** The button's visible word. */
   readonly label: string;
   /** What the menu lists, for assistive technology; starts with `label`. */
-  readonly name: string;
+  readonly title: string;
   readonly icon?: ReactNode;
   readonly unread?: boolean;
   readonly className?: string;
@@ -53,8 +57,8 @@ export function ChatHeaderMenu({
         <AssistantButton
           ref={trigger}
           variant="text"
-          title={name}
-          aria-label={unread ? translateUi("{{title}}, unread", { title: name }) : name}
+          title={title}
+          aria-label={unread ? translateUi("{{title}}, unread", { title }) : title}
           className="relative data-[state=open]:bg-overlay data-[state=open]:text-foreground"
         >
           {icon ?? <MessagesSquare aria-hidden="true" />}
@@ -70,7 +74,7 @@ export function ChatHeaderMenu({
         align="end"
         sideOffset={6}
         collisionPadding={12}
-        aria-label={name}
+        aria-label={title}
         data-chat-header-menu=""
         className={cn(
           "flex max-h-[min(560px,var(--radix-popover-content-available-height))] w-[min(360px,calc(100vw-24px))] flex-col overflow-hidden rounded-[14px] p-0",
@@ -93,7 +97,7 @@ export function ChatHeaderMenu({
           if (event.target instanceof Element && event.target.closest("form")) event.preventDefault();
         }}
       >
-        {children(close)}
+        <MenuBody close={close}>{children}</MenuBody>
       </PopoverContent>
     </Popover>
   );

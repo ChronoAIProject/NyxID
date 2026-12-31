@@ -1,14 +1,24 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useState, type ComponentProps } from "react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AssistantAgent } from "@/schemas/assistant-nyxagent";
 import { useAuthStore } from "@/stores/auth-store";
+import { DITHER_CELL } from "@/lib/ordered-dither";
 import { AwayList, NyxBotHome } from "./nyxbot-home";
+import { ditherInks, ditherWeights } from "./home-dither-field";
+
+// Home reads the automations; without this the tests would call a real server.
+const triggers = vi.hoisted(() => ({ rows: [] as unknown[] }));
+vi.mock("@/hooks/use-triggers", async (original) => ({
+  ...(await original<typeof import("@/hooks/use-triggers")>()),
+  useTriggers: () => ({ data: { triggers: triggers.rows }, isPending: false, isError: false }),
+}));
 
 afterEach(() => {
   cleanup();
+  triggers.rows = [];
   useAuthStore.setState({ user: null });
 });
 
@@ -364,73 +374,98 @@ it("keeps a waiting request in reach, before the replies", async () => {
   expect(base.onOpenConversation).toHaveBeenCalledWith("nyxa-ask");
 });
 
-it("puts one inert dither behind the greeting", () => {
-  const { container } = home();
-  const art = container.querySelector("header canvas[data-home-dither]")!;
-  expect(art).toHaveAttribute("aria-hidden", "true");
-  expect(art).toHaveClass("pointer-events-none", "-z-10", "forced-colors:hidden");
-  expect(container.querySelectorAll("canvas[data-home-dither]")).toHaveLength(1);
-});
-
-it.each([
-  // Room beside the greeting: the picture ends 24px before the widest line.
-  { layout: "wide", header: 1086, greeting: 668, date: 230, margin: 0, right: 1086 - 668 - 24, bottom: 150, outside: 0 },
-  // The default column leaves too little, so the page's empty margin helps.
-  { layout: "margin", header: 758, greeting: 600, date: 230, margin: 160, right: 758 - 600 - 24 + 160, bottom: 150, outside: 160 },
-  // None: it moves up beside the date, above the greeting.
-  { layout: "narrow", header: 358, greeting: 358, date: 235, margin: 0, right: 358 - 235 - 24, bottom: 20, outside: 0 },
-])("fits the dither in the space the text leaves free, faded at every edge ($layout)", ({ header, greeting, date, margin, right, bottom, outside }) => {
-  const cells: [number, number][] = [];
-  const measure = (name: "clientWidth" | "clientHeight" | "offsetWidth" | "offsetHeight" | "offsetTop", value: (tag: string) => number) =>
-    vi.spyOn(HTMLElement.prototype, name, "get").mockImplementation(function (this: HTMLElement) { return value(this.tagName); });
-  const spies = [
-    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ clearRect: vi.fn(), fillRect: (x: number, y: number) => cells.push([x, y]) } as never),
-    // The scroller is wider than the column by a margin on each side.
-    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (this: HTMLElement) {
-      return this.matches("[data-chat-transcript]") ? header + 2 * margin : header;
-    }),
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
-      return this.matches("[data-chat-transcript]") ? new DOMRect(0, 0, header + 2 * margin, 600) : new DOMRect(margin, 0, header, 150);
-    }),
-    measure("clientHeight", () => 150),
-    measure("offsetWidth", (tag) => (tag === "H1" ? greeting : tag === "P" ? 300 : date)),
-    measure("offsetHeight", () => 20),
-    measure("offsetTop", (tag) => (tag === "CANVAS" ? -34 : 0)),
-  ];
-  try {
-    const { container } = home();
-    const { width, height, style } = container.querySelector<HTMLCanvasElement>("canvas[data-home-dither]")!;
-    expect(parseFloat(style.right)).toBe(outside ? -outside : 0);
-    expect(width * 3).toBeLessThanOrEqual(right);
-    expect(height * 3).toBeLessThanOrEqual(bottom + 34);
-    expect(cells.length).toBeGreaterThan(20);
-    expect(cells.filter(([x, y]) => x === 0 || y === 0 || x === width - 1 || y === height - 1)).toEqual([]);
-  } finally {
-    for (const spy of spies) spy.mockRestore();
+describe("the page's dither", () => {
+  const QUIET = { left: 40, top: 0, right: 100, bottom: 60 };
+  const size = { width: 140, height: 90 };
+  function inks(seconds: number) {
+    const weights = ditherWeights(size.width, size.height, [QUIET], { x: 20, y: 20 });
+    const cells = new Uint8Array(size.width * size.height);
+    ditherInks(cells, weights, size.width, size.height, seconds);
+    return (x: number, y: number) => cells[y * size.width + x]!;
   }
-});
+  function share(at: (x: number, y: number) => number, left: number, top: number, right: number, bottom: number) {
+    let inked = 0;
+    for (let y = top; y < bottom; y++) for (let x = left; x < right; x++) if (at(x, y)) inked++;
+    return inked / ((right - left) * (bottom - top));
+  }
 
-describe("the dither's motion", () => {
+  it("reaches both sides and the bottom, and stays faint behind the text, all through its drift", () => {
+    for (const seconds of [0, 7, 15, 40]) {
+      const at = inks(seconds);
+      expect(share(at, 0, 0, 1, size.height)).toBeGreaterThan(0.2);
+      expect(share(at, size.width - 1, 0, size.width, size.height)).toBeGreaterThan(0.2);
+      expect(share(at, 0, size.height - 1, size.width, size.height)).toBeGreaterThan(0.2);
+      const { left, top, right, bottom } = QUIET;
+      expect(share(at, left, top, right, bottom)).toBeLessThan(0.12);
+      for (let y = top; y < bottom; y++) for (let x = left; x < right; x++) expect(at(x, y)).toBeLessThan(2);
+    }
+  });
+
+  it("rises without a step past the text", () => {
+    const weights = ditherWeights(size.width, size.height, [QUIET], { x: 20, y: 20 });
+    for (let x = 1; x < size.width; x++) expect(Math.abs(weights[x]! - weights[x - 1]!)).toBeLessThan(0.1);
+  });
+
+  it("is one inert picture behind the scroller, filling the page", () => {
+    const measure = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1000);
+    const tall = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(700);
+    const draw = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(context() as never);
+    try {
+      const { container } = home();
+      const art = container.querySelector<HTMLCanvasElement>("canvas[data-home-dither]")!;
+      expect(container.querySelectorAll("canvas[data-home-dither]")).toHaveLength(1);
+      expect(art).toHaveAttribute("aria-hidden", "true");
+      expect(art).toHaveClass("pointer-events-none", "-z-10", "forced-colors:hidden");
+      // Night only: under half as strong, so the dots stay below the glow.
+      expect([...art.classList].filter((name) => name.includes("opacity"))).toEqual(["dark:opacity-45"]);
+      // Outside the scroller, so scrolling never moves or redraws it.
+      expect(art.closest("[data-chat-transcript]")).toBeNull();
+      expect(art.parentElement).toHaveClass("overflow-hidden");
+      expect(art.parentElement).toContainElement(container.querySelector<HTMLElement>("[data-chat-transcript]"));
+      expect(art.width * DITHER_CELL).toBeGreaterThanOrEqual(1000);
+      expect(art.height * DITHER_CELL).toBeGreaterThanOrEqual(700);
+    } finally {
+      for (const spy of [measure, tall, draw]) spy.mockRestore();
+    }
+  });
+
+  it("never shows through the boxes", () => {
+    const { container } = home();
+    // Every box on Home paints the solid panel colour.
+    expect(container.querySelector("[data-chat-transcript]")).toHaveClass("[--color-box:var(--color-panel)]");
+    for (const text of [/All caught up/, /Nothing scheduled/]) expect(screen.getByText(text)).toHaveClass("bg-box");
+  });
+
+  const putImageData = vi.fn();
+  const context = () => ({
+    createImageData: (width: number, height: number) => ({ data: new Uint8ClampedArray(width * height * 4) }),
+    putImageData,
+    fillRect: vi.fn(),
+  });
+
   /** Runs `frames` animation frames, 100ms apart, and counts how often the picture is redrawn. */
   function redraws(frames: number) {
     let pending: FrameRequestCallback | undefined;
     let now = performance.now();
-    const clearRect = vi.fn();
     const spies = [
-      vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ clearRect, fillRect: vi.fn() } as never),
+      vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(120),
+      vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(90),
+      vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(context() as never),
       vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => { pending = callback; return 1; }),
     ];
     try {
       home();
-      clearRect.mockClear();
+      expect(putImageData).toHaveBeenCalled();
+      putImageData.mockClear();
       for (let frame = 0; frame < frames; frame++) {
         const run = pending;
         pending = undefined;
         now += 100;
         run?.(now);
       }
-      return clearRect.mock.calls.length;
+      return putImageData.mock.calls.length;
     } finally {
+      putImageData.mockClear();
       for (const spy of spies) spy.mockRestore();
     }
   }
@@ -461,32 +496,95 @@ describe("the dither's motion", () => {
 });
 
 describe("the suggestion row", () => {
-  /** Lays the row out: how wide the chips are, how wide the row and how far it is scrolled. */
+  /**
+   * Lays the row out in a browser's place: how wide the chips are together, how
+   * wide the column and how far the list is scrolled. Hide is 40px wide.
+   */
+  let seen: { root: Element | Document | null | undefined; targets: Element[]; notify: () => void } | undefined;
+  beforeEach(() => {
+    vi.stubGlobal("IntersectionObserver", class {
+      private readonly record;
+      constructor(notify: () => void, options: IntersectionObserverInit) {
+        this.record = { root: options.root, targets: [] as Element[], notify };
+        seen = this.record;
+      }
+      observe(target: Element) { this.record.targets.push(target); }
+      disconnect() { this.record.targets.length = 0; }
+    });
+  });
+  afterEach(() => vi.unstubAllGlobals());
   function layout(list: HTMLElement, { content, row, scrolled = 0 }: { content: number; row: number; scrolled?: number }) {
-    const size = (element: Element, name: string, value: number) => Object.defineProperty(element, name, { configurable: true, value });
-    size(list, "clientWidth", row);
-    size(list, "scrollWidth", Math.max(content, row));
+    const rect = (element: Element, left: number, width: number) =>
+      vi.spyOn(element, "getBoundingClientRect").mockReturnValue(new DOMRect(left, 0, width, 44));
+    const size = (name: string, value: number) => Object.defineProperty(list, name, { configurable: true, value });
+    const chips = [...list.children];
+    chips.forEach((chip, index) => rect(chip, index * content / chips.length - scrolled, content / chips.length));
+    rect(list.parentElement!, 0, row);
+    rect(screen.getByRole("button", { name: "Hide" }).parentElement!, 0, 40);
+    size("clientWidth", row);
+    size("scrollWidth", Math.max(content, row));
     list.scrollLeft = scrolled;
-    fireEvent.scroll(list);
+    // An end of the row was cut off or showed whole again.
+    act(() => seen!.notify());
   }
 
-  /** The buttons on the line under the chips, in order. */
+  /** The buttons after the chips, in order. */
   const controls = () => within(document.querySelector<HTMLElement>("[data-chip-controls]")!).getAllByRole("button")
     .map((button) => button.getAttribute("aria-label") ?? button.textContent);
 
-  it("has no arrows while every chip fits, only Hide on the line below", () => {
+  it("ends the line of chips with Hide while both fit", () => {
     home();
     const list = screen.getByRole("list", { name: "Suggested next steps" });
-    layout(list, { content: 300, row: 300 });
+    layout(list, { content: 300, row: 600 });
     expect(controls()).toEqual(["Hide"]);
-    expect(list.compareDocumentPosition(screen.getByRole("button", { name: "Hide" }))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(list.parentElement).not.toHaveClass("flex-wrap");
+    expect(list).toHaveClass("flex-1");
+    expect(document.querySelector("[data-chip-controls]")).toHaveClass("ml-auto", "shrink-0");
+    expect(seen!.root).toBe(list);
+    expect(seen!.targets).toEqual([list.firstElementChild]);
+  });
+
+  it("moves Hide under a full line, after the arrows, without giving up its focus", () => {
+    home();
+    const list = screen.getByRole("list", { name: "Suggested next steps" });
+    const hide = screen.getByRole("button", { name: "Hide" });
+    hide.focus();
+    layout(list, { content: 1000, row: 400 });
+    expect(controls()).toEqual(["Previous suggestions", "More suggestions", "Hide"]);
+    expect(list.parentElement).toHaveClass("flex-wrap");
+    expect(list).toHaveClass("basis-full");
+    expect(hide).toHaveFocus();
+    layout(list, { content: 300, row: 600 });
+    expect(controls()).toEqual(["Hide"]);
+    expect(hide).toHaveFocus();
+  });
+
+  it("shows arrows only when the chips themselves scroll, and settles at once either way", () => {
+    home();
+    const list = screen.getByRole("list", { name: "Suggested next steps" });
+    // 300 of chips and 8 around them; Hide adds 40 and 10 more.
+    for (const [row, lines, names] of [
+      [358, 1, ["Hide"]],
+      [357, 2, ["Hide"]],
+      [308, 2, ["Hide"]],
+      [306, 2, ["Previous suggestions", "More suggestions", "Hide"]],
+      [308, 2, ["Hide"]],
+      [358, 1, ["Hide"]],
+    ] as const) {
+      for (let again = 0; again < 3; again++) {
+        layout(list, { content: 300, row, scrolled: again });
+        expect(list.parentElement!.classList.contains("flex-wrap"), String(row)).toBe(lines === 2);
+        expect(controls(), String(row)).toEqual(names);
+      }
+    }
   });
 
   it("draws Hide like the arrows it follows", () => {
     home();
     layout(screen.getByRole("list", { name: "Suggested next steps" }), { content: 1000, row: 400 });
-    expect(controls()).toEqual(["Previous suggestions", "More suggestions", "Hide"]);
-    for (const name of controls()) expect(screen.getByRole("button", { name: name! })).toHaveClass("h-7", "min-h-7", "rounded-md", "text-12", "text-faint");
+    for (const name of controls()) expect(screen.getByRole("button", { name: name! })).toHaveClass("h-7", "min-w-7", "rounded-md", "text-12", "text-faint");
+    // Icon buttons size themselves from their padding, which would make the arrows shorter.
+    expect(document.querySelector("[data-chip-controls] [data-icon-button]")).toBeNull();
   });
 
   it("pages through chips that do not fit and keeps focus at each end", async () => {
@@ -511,7 +609,7 @@ describe("the suggestion row", () => {
     await userEvent.click(previous);
     expect(scrollBy).toHaveBeenLastCalledWith({ left: -320 });
 
-    layout(list, { content: 1000, row: 1000 });
+    layout(list, { content: 1000, row: 1100 });
     expect(controls()).toEqual(["Hide"]);
   });
 

@@ -29,6 +29,8 @@ import { groupWithDisplayNames } from "@/lib/assistant/nyxbot-labels";
 import { parseAssistantSearch } from "@/lib/assistant/search";
 import { useAuthStore } from "@/stores/auth-store";
 import { orgGuestConversationId } from "@/schemas/org-guest-conversation";
+import { requestNewChat } from "@/lib/assistant/composer-focus";
+import { useAssistantDrawerDismiss } from "./assistant-drawer-context";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
 import type { Conversation } from "@/types/assistant";
@@ -46,6 +48,7 @@ export function AssistantEngineSidebar({
   const { t } = useUiTranslation();
   const userId = useAuthStore((state) => state.user?.id);
   const mobileDrawer = useContext(AssistantMobileThreadsContext);
+  const dismissDrawer = useAssistantDrawerDismiss();
   const [mobileBrowse, setMobileBrowse] = useState<{ owner?: string; agent?: string; workspace: boolean }>();
   const browse = mobileBrowse?.owner === userId ? mobileBrowse : undefined;
   const navigate = useNavigate();
@@ -169,7 +172,12 @@ export function AssistantEngineSidebar({
         onNewAgent: (owner, opener) => { setCreationOpener(opener ?? null); setCreatingAgent(owner); },
         canCreateOrgAgent: orgAgentsEnabled,
         homeActive: home && !search.skill,
-        onHome: () => goTo({}),
+        onHome: () => {
+          requestNewChat();
+          // Already on Home, no navigation follows to close the drawer.
+          dismissDrawer();
+          goTo({});
+        },
         unreadThreadIds: unread.conversationIds,
       }
     : undefined;

@@ -154,7 +154,7 @@
   --signin-ink-0: #0B0A12;
   --signin-ink-1: #3D2C8C;
   --signin-ink-2: #C9BBFE;
-  --signin-card: rgba(23, 21, 31, 0.9);
+  --signin-card: #17151F;
   --signin-card-shadow: inset 0 0 0 1px rgba(220, 205, 255, 0.1), 0 30px 60px -30px rgba(0, 0, 0, 0.8);
   --signin-frame-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 40px 80px -40px rgba(0, 0, 0, 0.9);
   --signin-chip: rgba(11, 10, 18, 0.55);
@@ -168,15 +168,18 @@
    The frame is the picture (the dithered NyxID mark on a canvas). The form sits in its own card on the left,
    inset 8 px. On a short window the card's whole column (logo, form, footer) is scaled down as one unit by
    AuthLayout, so nothing overlaps and nothing scrolls. Below 900 px wide the picture becomes a band above the
-   card and the page scrolls normally. */
+   card and the frame scrolls. */
 .signin {
+  min-height: 100dvh;
   font-family: var(--font-sans);
   --signin-gap: 16px;
   --signin-head: 28px;
 }
+/* The update notice floats at the bottom of the window. While it shows, the frame ends above it
+   (`--update-notice-space`, set by BuildUpdateBanner), so the legal links stay clickable. */
 .signin-frame {
   display: flex;
-  height: 100dvh;
+  height: calc(100dvh - var(--update-notice-space, 0px));
   padding: clamp(12px, 2vh, 20px) max(clamp(12px, 2vw, 24px), var(--sar, 0px)) clamp(12px, 2vh, 20px) max(clamp(12px, 2vw, 24px), var(--sal, 0px));
 }
 .signin-split {
@@ -209,7 +212,6 @@
   border-radius: 14px;
   background: var(--signin-card);
   box-shadow: var(--signin-card-shadow);
-  backdrop-filter: blur(18px) saturate(1.4);
 }
 .signin-column {
   container: signin-column / inline-size;
@@ -269,8 +271,9 @@
   .signin-column { padding-top: 14px; padding-bottom: 12px; }
 }
 @media (max-width: 899px) {
-  .signin-frame { height: auto; min-height: 100dvh; }
-  .signin-split { flex-direction: column-reverse; }
+  /* The frame scrolls, not the document, so nothing can stop behind the notice. */
+  .signin-frame { display: block; overflow-y: auto; }
+  .signin-split { min-height: 100%; flex-direction: column-reverse; }
   .signin-card { flex: 1 1 auto; overflow: visible; }
   .signin-column { position: relative; height: auto; }
   .signin-open { flex: 0 0 180px; }

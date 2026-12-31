@@ -4,6 +4,9 @@ import { persist } from "zustand/middleware";
 const STORAGE_KEY = "nyxid.assistant_drafts";
 const MAX_DRAFTS = 50;
 
+/** NyxBot's unsent new chat, written on Home. Other agents, crews and threads keep their own. */
+export const HOME_DRAFT_KEY = "screen:nyxagent:assistant";
+
 export interface AssistantDraft {
   readonly text: string;
   readonly updatedAt: number;

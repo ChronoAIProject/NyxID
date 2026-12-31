@@ -30,6 +30,7 @@ import { translateUi } from "@/i18n/use-ui-translation";
 import zhCN from "@/i18n/locales/app/zh-CN";
 import { useAuthStore } from "@/stores/auth-store";
 import type { User } from "@/types/api";
+import { useThemeStore } from "@/stores/theme-store";
 import {
   billingBenefitPreview,
   billingCatalog,
@@ -803,6 +804,22 @@ it.each(ASSISTANT_SHELL_ROUTES)("retains nested NyxBot addressing over %s", asyn
   await userEvent.click(screen.getByRole("button", { name: "Close" }));
   await waitFor(() => expect(router.state.location.search.panel).toBeUndefined());
   expect(router.state.location.pathname).toBe(path);
+});
+
+it.each(ASSISTANT_SHELL_ROUTES.filter((route) => route !== "/assistant"))("gives %s the shared width, its grips and the glow inside its slab", async (route) => {
+  useThemeStore.getState().setChatContentWidth(940);
+  onTestFinished(() => useThemeStore.getState().resetDisplay());
+  await open(route.replace("$machineId", "machine-1"));
+  const main = await screen.findByRole("main");
+  const page = main.querySelector<HTMLElement>("[data-content-scroll]")!;
+  expect(page.firstElementChild).toHaveClass("mx-auto", "w-full", "max-w-[var(--chat-content-width,758px)]");
+  expect(page.closest<HTMLElement>('[style*="--chat-content-width"]')!.style.getPropertyValue("--chat-content-width")).toBe("940px");
+  expect(within(main.parentElement!).getAllByRole("separator", { name: /^Resize content from/ })).toHaveLength(2);
+  // One glow, clipped by the slab; nothing behind the sidebar or the window's edges.
+  const glow = document.querySelectorAll(".assistant-sky");
+  expect(glow).toHaveLength(1);
+  expect(main).toContainElement(glow[0] as HTMLElement);
+  expect(main).toHaveClass("overflow-hidden");
 });
 
 it("searches NyxBot section keywords and opens the exact nested page", async () => {

@@ -603,7 +603,7 @@ function GroupHeader({
             <HeaderItem className={cn("flex flex-wrap items-center gap-1.5", !compact && "min-h-8")}>
               <ChatHeaderMenu
                 label={translateUi("Members")}
-                name={translateUi("Members of {{value1}}", { value1: group.name })}
+                title={translateUi("Members of {{value1}}", { value1: group.name })}
                 icon={<Users aria-hidden="true" />}
               >
                 {(close) => (

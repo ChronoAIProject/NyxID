@@ -2,6 +2,7 @@ import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { loadVoicePanel } from "@/lib/assistant/voice-panel-loader";
 import { PreparedMicrophone, microphoneDevice, microphoneError } from "@/lib/microphone-capture";
+import { useOnRequest } from "@/lib/assistant/composer-focus";
 import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
 import {
   useCallback,
@@ -138,7 +139,7 @@ export function UploadComposer({ scope, onSend, onVoice, onVoiceSettings, onVoic
   function refresh() {
     if (alive.current) setFiles([...pending.current.values()]);
   }
-  function remove(key: string) {
+  function discard(key: string) {
     const file = pending.current.get(key);
     if (!file) return;
     pending.current.delete(key);
@@ -147,8 +148,18 @@ export function UploadComposer({ scope, onSend, onVoice, onVoiceSettings, onVoic
     if (file.item)
       void removeUpload(resolved.current, file.item.id).catch(() => undefined);
     refresh();
+  }
+  function remove(key: string) {
+    discard(key);
     requestAnimationFrame(() => attach.current?.focus());
   }
+  useOnRequest(props.clearRequest, () => {
+    cancelVoicePreparation();
+    for (const key of [...pending.current.keys()]) discard(key);
+    handleCounts.current = { image: 0, file: 0, "pasted-text": 0 };
+    setNotice(undefined);
+    setPreview(undefined);
+  });
   /** Queues `incoming` for upload and returns the handles it was given. */
   function add(incoming: File[], kind?: AttachmentKind, text?: string): string[] {
     if (locked) return [];

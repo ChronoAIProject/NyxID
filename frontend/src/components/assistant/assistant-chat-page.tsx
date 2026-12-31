@@ -91,6 +91,8 @@ import { Button } from "@/components/ui/button";
 import { NyxAgentComposer } from "@/components/assistant/nyxagent-composer";
 import { CreditContext, useCreditNotice } from "@/hooks/use-credit-notice";
 import { ChatComposer } from "@/components/assistant/chat-composer";
+import { HOME_DRAFT_KEY } from "@/stores/assistant-draft-store";
+import { answerHomeRequest, useHomeRequest } from "@/lib/assistant/composer-focus";
 import { ChatMessageBubble, ChatMessageEntry, ChatMessageList, ReplyAvatarContext } from "@/components/assistant/chat-message";
 import { TallComposerContext } from "@/components/assistant/chat-composer";
 import { CardLanguageContext, useCardCatalog, useCardLanguageChoice } from "./card-language";
@@ -508,6 +510,9 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
   const [homeComposerSlot, setHomeComposerSlot] = useState<HTMLDivElement | null>(null);
   const [composerHeight, setComposerHeight] = useState(0);
   const [focusRequest, setFocusRequest] = useState(0);
+  const [writeRequest, setWriteRequest] = useState(0);
+  const [clearRequest, setClearRequest] = useState(0);
+  const homeRequest = useHomeRequest();
   // Identity adoption must not undo navigation performed while the POST waited.
   const selection = useRef(selectedId);
   useLayoutEffect(() => {
@@ -919,6 +924,17 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
   }, [voiceEnabled, restricted, destroyed, channelPlatform]);
   // The home stays until the first message of its new NyxBot thread shows.
   const showHome = home && !chat.isStreaming && !chat.session.messages.length;
+  // New chat or the logo, pressed here or on another page: show Home from its
+  // top and give its composer the caret. New chat also cancels what it held.
+  // Home opened from Workspaces holds another draft, so wait to leave it.
+  useEffect(() => {
+    if (!homeRequest || !showHome || !homeComposerSlot || panel || search.from === "workspaces") return;
+    answerHomeRequest();
+    if (homeRequest === "clear") setClearRequest((value) => value + 1);
+    homeComposerSlot.closest("[data-chat-transcript]")?.scrollTo({ top: 0 });
+    homeComposerSlot.scrollIntoView({ block: "nearest" });
+    setWriteRequest((value) => value + 1);
+  }, [homeRequest, showHome, homeComposerSlot, panel, search.from]);
   // Open desktops for this thread: a docked column on wide screens, inline
   // above the transcript otherwise. The pill's Machine button shows or hides
   // them per thread.
@@ -1431,7 +1447,7 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
                 <NewChatEmptyState
                   agent={headerAgent}
                   name={agentName}
-                  onWrite={reviewOnly || destroyed || channelPlatform ? undefined : () => setFocusRequest((value) => value + 1)}
+                  onWrite={reviewOnly || destroyed || channelPlatform ? undefined : () => setWriteRequest((value) => value + 1)}
                 />
               }
             />
@@ -1523,9 +1539,12 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
                 ? `conv:${selectedId}`
                 : headerAgent?.kind === "specialist"
                     ? `screen:nyxagent:agent:${headerAgent.id}`
-                    : search.from === "workspaces" ? workspaceDraftKey : "screen:nyxagent:assistant"
+                    : search.from === "workspaces" ? workspaceDraftKey : HOME_DRAFT_KEY
             }
             focusRequest={focusRequest}
+            writeRequest={writeRequest}
+            clearRequest={clearRequest}
+            focusOnArrival={!showHome}
             agentOverride={agentOverride}
             placeholder={inlineHome ? translateUi("Ask NyxBot to get something done") : translateUi("Message {{value1}}", { value1: agentName })}
             onSend={sendMessage}
