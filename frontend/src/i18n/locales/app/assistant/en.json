@@ -1518,6 +1518,7 @@
   "Thanks for the feedback.": "Thanks for the feedback.",
   "That prefix is already in use. Try {{prefix}} or enter another one.": "That prefix is already in use. Try {{prefix}} or enter another one.",
   "That prefix isn’t valid. Try {{prefix}} or enter another one.": "That prefix isn’t valid. Try {{prefix}} or enter another one.",
+  "The agent and its Sandbox stay in CMA.": "The agent and its Sandbox stay in CMA.",
   "The agent cannot use this machine while you control it. Screen frames and input are not recorded.": "The agent cannot use this machine while you control it. Screen frames and input are not recorded.",
   "The agent could not answer.": "The agent could not answer.",
   "The agent could not decide from the available information.": "The agent could not decide from the available information.",
