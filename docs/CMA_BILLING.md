@@ -852,7 +852,8 @@ For each wallet, the provider balance and local exposure follow these rules.
   send is open or uncertain. A definite local refusal alone permits a
   reversal. Pending must equal the signed sum of local rows, with no
   reservations. The void protects current provider usage plus each positive
-  local charge. A local refund cannot reduce that protection. Each attempt
+  local charge. A local refund cannot reduce that protection, and the same
+  holds for purchased-credit expiry. Each reversal attempt
   checks the wallet generation and pending amount when claiming dispatch
   and retains the original purchase, refund and decision IDs.
 - If an unanswered send later receives `closed_period`, automatic delivery

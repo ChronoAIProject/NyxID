@@ -662,6 +662,9 @@ Protect current provider usage plus the positive local charges, rounding
 up once to cents. Every void dispatch, including a retry, compares pending
 and advances the generation in the transaction that marks the order.
 The pending decision and payment hold allow a full balance refresh.
+A purchased-credit expiry protects the same positive local charges, next
+to other pending usage, reservations and outgoing transfers. A local refund
+doesn't lower that amount until the provider has counted it.
 For wallets without raw history, reversal dispatch still requires zero
 pending and updates only the order. Already claimed expiry, reversal
 recovery and cancellation keep their original operation identities.

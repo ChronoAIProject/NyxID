@@ -119,12 +119,22 @@ pub async fn expire_purchased_credits(
                 return Ok(());
             }
             if wallet.active_wallet_transfer.is_some() { return Ok(()); }
+            let raw_history = raw.contains_key(super::sandbox_financial_revision::REVISION_FIELD);
+            // Local refunds count towards pending but cannot fund a provider
+            // void until the provider has counted them.
+            let local = if raw_history {
+                let mut session = db.client().start_session().await?;
+                super::sandbox_usage::delivery::resting_totals(db, &mut session, &wallet).await?
+            } else {
+                Default::default()
+            };
             let mut protected = wallet
                 .pending_lago_debits
+                .checked_sub(local.pending)?
+                .checked_add(local.charges)?
                 .checked_add(wallet.reserved_credits)?
                 .checked_add(wallet.pending_transfer_out_credits)?
                 .max(Credits::ZERO);
-            let raw_history = raw.contains_key(super::sandbox_financial_revision::REVISION_FIELD);
             let wallet_balance = if has_traceable_purchase_balances(&transactions) {
                 Credits::ZERO
             } else {
@@ -1701,15 +1711,112 @@ mod tests {
             Ok("void-transaction-1".to_string())
         }
     }
+    fn raw_row(id: &str, amount: i64, now: DateTime<Utc>) -> bson::Document {
+        use crate::{
+            models::usage_meter::{UsageFunding, UsageStatus},
+            services::billing::{meter, sandbox_runtime::METRICS, sandbox_usage::delivery},
+        };
+        let mut row = meter::new_meter_row(now);
+        row.id = id.into();
+        row.transaction_id = row.id.clone();
+        row.billing_request_id = row.id.clone();
+        row.billing_owner_id = "owner".into();
+        row.actor_user_id = "owner".into();
+        row.wallet_id = Some("wallet".into());
+        row.status = UsageStatus::Finalized;
+        row.released = true;
+        row.operation = Some(delivery::RAW_ORIGIN.into());
+        row.metric = METRICS[0];
+        row.quantity = Some(amount);
+        row.funding = Some(UsageFunding {
+            settled: true,
+            wallet_charge_credits: Some(Credits::from_whole(amount)),
+            ..Default::default()
+        });
+        bson::to_document(&row).unwrap()
+    }
+
+    #[tokio::test]
+    async fn targeted_expiry_protects_local_charges_without_a_local_refund() {
+        use crate::{
+            models::usage_meter::COLLECTION_NAME as METER,
+            services::security_readiness_service::ready_test_replica,
+            test_utils::connect_transaction_test_database,
+        };
+        let db = connect_transaction_test_database("expiry_local").await;
+        ready_test_replica(&db).await;
+        let now = Utc::now();
+        let due = transaction(
+            "received",
+            10_000_000,
+            Some(10_000_000),
+            now - Duration::days(366),
+        );
+        let lago = ExpiryLago {
+            targeted: Some(TargetedFixture {
+                settled: 10,
+                expected_void: 7,
+                transactions: vec![due.clone()],
+                enabled: AtomicBool::new(true),
+                receipts: std::sync::Mutex::new(None),
+                calls: AtomicUsize::new(0),
+            }),
+            transaction: due,
+            current_usage_cents: 0,
+            void_calls: AtomicUsize::new(0),
+            reserve_before_return: None,
+            reservation_applied: AtomicBool::new(false),
+        };
+        let at = bson::DateTime::from_chrono(now);
+        db.collection::<bson::Document>(BILLING_WALLETS)
+            .insert_one(doc! {
+                "_id":"wallet","owner_id":"owner","lago_customer_id":"owner","lago_wallet_id":"provider",
+                "lago_subscription_id":"subscription","plan_kind":"prepaid","collection_state":"good",
+                "sandbox_financial_revision":2_i64, "balance_credits":Credits::from_whole(10),
+                "reserved_credits":Credits::ZERO, "pending_lago_debits":Credits::from_whole(1),
+                "created_at":at,"updated_at":at,"balance_synced_at":at,
+            })
+            .await
+            .unwrap();
+        // Pending is 1. The provider has neither row, so the charge of 3
+        // stays funded even if the refund of 2 never reaches it.
+        db.collection::<bson::Document>(METER)
+            .insert_many([raw_row("charge", 3, now), raw_row("refund", -2, now)])
+            .await
+            .unwrap();
+
+        // The fixture commits the void and loses its first response.
+        assert_eq!(expire_purchased_credits(&db, &lago, now).await.unwrap(), 0);
+        let target = lago.targeted.as_ref().unwrap();
+        assert_eq!(
+            target.receipts.lock().unwrap().as_ref().unwrap().lots[0].amount_credits,
+            Credits::from_whole(7)
+        );
+        assert_eq!(
+            expire_purchased_credits(&db, &lago, now + Duration::minutes(11))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(target.calls.load(Ordering::SeqCst), 1);
+        let finished = db
+            .collection::<BillingWallet>(BILLING_WALLETS)
+            .find_one(doc! {"_id":"wallet"})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(finished.active_topup_expiry.is_none());
+        assert_eq!(finished.balance_credits, Credits::from_whole(3));
+        assert_eq!(finished.pending_lago_debits, Credits::from_whole(1));
+        db.drop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn targeted_expiry_protects_local_charge_or_reservation_after_raw_refund() {
         use crate::{
-            models::usage_meter::{COLLECTION_NAME as METER, UsageFunding, UsageStatus},
+            models::usage_meter::COLLECTION_NAME as METER,
             services::{
-                billing::{
-                    meter, reconcile::mark_lago_acked, sandbox_runtime::METRICS,
-                    sandbox_usage::delivery, webhook,
-                },
+                billing::{reconcile::mark_lago_acked, webhook},
                 security_readiness_service::ready_test_replica,
             },
             test_utils::connect_transaction_test_database,
@@ -1760,26 +1867,8 @@ mod tests {
                 if amount == 0 {
                     continue;
                 }
-                let mut row = meter::new_meter_row(now);
-                row.id = if amount < 0 { "refund" } else { "charge" }.into();
-                row.transaction_id = row.id.clone();
-                row.billing_request_id = row.id.clone();
-                row.billing_owner_id = "owner".into();
-                row.actor_user_id = "owner".into();
-                row.wallet_id = Some("wallet".into());
-                row.status = UsageStatus::Finalized;
-                row.released = true;
-                row.operation = Some(delivery::RAW_ORIGIN.into());
-                row.metric = METRICS[0];
-                row.quantity = Some(amount);
-                row.funding = Some(UsageFunding {
-                    settled: true,
-                    wallet_charge_credits: Some(Credits::from_whole(amount)),
-                    ..Default::default()
-                });
-                rows.insert_one(bson::to_document(&row).unwrap())
-                    .await
-                    .unwrap();
+                let id = if amount < 0 { "refund" } else { "charge" };
+                rows.insert_one(raw_row(id, amount, now)).await.unwrap();
             }
             let refund = doc! {"_id":"refund"};
             let target = lago.targeted.as_ref().unwrap();
