@@ -2263,7 +2263,7 @@ mod tests {
             super::refresh_wallet_balance_with_receipt(
                 &db,
                 &wallet,
-                Credits::from_whole(balance),
+                Credits::from_whole(balance).into(),
                 Some(format!("lago-invoice:{invoice}")),
             )
         };
