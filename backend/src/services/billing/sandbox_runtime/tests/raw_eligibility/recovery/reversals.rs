@@ -235,7 +235,7 @@ async fn stripe_retry_after_claim_waits_for_raw_ack_refresh_and_reuses_the_decis
     assert_eq!(refreshed.pending_lago_debits, Credits::ZERO);
     assert_eq!(
         refreshed.stripe_enrollment.unwrap().reversal_holds,
-        [purchase.id.clone()]
+        std::slice::from_ref(&purchase.id)
     );
     dispatch(&f, &purchase).await.unwrap();
     assert_applied(&f, &purchase, 200).await;
