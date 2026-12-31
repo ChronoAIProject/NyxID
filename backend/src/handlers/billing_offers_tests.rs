@@ -897,6 +897,77 @@ async fn receipt_replays_read_majority_committed_grants_and_offers_from_primary(
 }
 
 #[tokio::test]
+async fn past_proposed_deadline_leaves_the_offer_unchanged() {
+    let f = Fixture::new().await;
+    let id = f.active(1).await;
+    let offers = f.db.collection::<Document>("credit_offers");
+    let past = offers::admin::timestamp(Utc::now() - Duration::hours(1));
+    for state in ["active", "paused", "draft"] {
+        offers
+            .update_one(doc! {"_id":&id}, doc! {"$set":{"state":state}})
+            .await
+            .unwrap();
+        let before = offers.find_one(doc! {"_id":&id}).await.unwrap().unwrap();
+        let (status, body) = f
+            .request(
+                "PATCH",
+                &format!("{ADMIN}/{id}"),
+                &f.admin,
+                json!({"version":2,"ends_at":past}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{state} {body}");
+        assert_eq!(body["error"], "validation_error");
+        assert_eq!(
+            offers.find_one(doc! {"_id":&id}).await.unwrap().unwrap(),
+            before
+        );
+    }
+}
+
+#[tokio::test]
+async fn reached_deadline_ends_published_offers_but_drafts_can_be_extended() {
+    let f = Fixture::new().await;
+    let id = f.active(1).await;
+    let path = format!("{ADMIN}/{id}");
+    let now = crate::services::billing::database_now(&f.db).await.unwrap();
+    for state in ["active", "paused", "draft"] {
+        f.db.collection::<Document>("credit_offers")
+            .update_one(
+                doc! {"_id":&id},
+                doc! {"$set":{"state":state,"ends_at":bson::DateTime::from_chrono(now)}},
+            )
+            .await
+            .unwrap();
+        let (status, body) = f
+            .request(
+                "PATCH",
+                &path,
+                &f.admin,
+                json!({"version":2,"ends_at":offers::admin::timestamp(now)}),
+            )
+            .await;
+        if state == "draft" {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["error"], "validation_error");
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(body["details"]["reason"], "ended");
+        }
+    }
+    let future = offers::admin::timestamp(now + Duration::days(1));
+    let saved = f
+        .ok(
+            "PATCH",
+            &path,
+            &f.admin,
+            json!({"version":2,"ends_at":future}),
+        )
+        .await;
+    assert_eq!(saved["ends_at"], future);
+}
+
+#[tokio::test]
 async fn expired_draft_cannot_activate_at_the_database_deadline() {
     let (f, commands) = Fixture::observed().await;
     let id = f.draft(1).await;
@@ -1321,11 +1392,13 @@ async fn detail_overlapping_the_final_claim_returns_the_receipt_even_after_closu
         let id = writer.active(1).await;
         let (user, session) = writer.person().await;
         let claim = (writer.clone(), id.clone(), session.clone());
+        let first_read = std::sync::atomic::AtomicBool::new(true);
         let reader = crate::test_utils::connect_replica_test_database_with_command_handler(
             "offer_read",
             EventHandler::callback(move |event| {
                 if let CommandEvent::Started(e) = event
                     && e.command.get_str("find") == Ok("credit_offers")
+                    && first_read.swap(false, std::sync::atomic::Ordering::Relaxed)
                 {
                     let (f, id, session) = &claim;
                     tokio::task::block_in_place(|| {
@@ -1357,6 +1430,61 @@ async fn detail_overlapping_the_final_claim_returns_the_receipt_even_after_closu
         assert_eq!(detail["state"], "claimed");
         assert_eq!(detail["receipt"]["id"], grant.id);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detail_receipt_recheck_shows_the_amount_claimed_after_an_edit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let writer = std::sync::Arc::new(Fixture::new().await);
+    let id = writer.active(1).await;
+    let (user, session) = writer.person().await;
+    let other_session = cookie(&writer.db, &user).await;
+    let claim = (writer.clone(), id.clone());
+    let receipts = AtomicUsize::new(0);
+    let reader = crate::test_utils::connect_replica_test_database_with_command_handler(
+        "offer_recheck",
+        EventHandler::callback(move |event| {
+            if let CommandEvent::Started(e) = event
+                && e.command.get_str("find") == Ok("credit_grants")
+                && receipts.fetch_add(1, Ordering::Relaxed) == 1
+            {
+                let (f, id) = &claim;
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        let edited = f
+                            .ok(
+                                "PATCH",
+                                &format!("{ADMIN}/{id}"),
+                                &f.admin,
+                                json!({"version":2,"amount":"2"}),
+                            )
+                            .await;
+                        f.ok(
+                            "POST",
+                            &format!("{PUBLIC}/{id}/claim"),
+                            &other_session,
+                            json!({"version":edited["version"]}),
+                        )
+                        .await;
+                    })
+                });
+            }
+        }),
+    )
+    .await;
+    let f = Fixture::with_db(reader.client().database(writer.db.name())).await;
+    let detail = f
+        .ok("GET", &format!("{PUBLIC}/{id}"), &session, Value::Null)
+        .await;
+    let grant = offers::receipt(&writer.db, &id, &user)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail["state"], "claimed");
+    assert_eq!(detail["receipt"]["id"], grant.id);
+    assert_eq!(detail["amount"], grant.amount.to_string());
+    assert_eq!(detail["version"], 3);
 }
 
 #[tokio::test]
@@ -1419,7 +1547,7 @@ async fn offer_retry_after_uses_the_database_minute_with_a_slow_api_clock() {
 }
 
 #[tokio::test]
-async fn offer_label_counts_utf16_units_but_title_counts_unicode_scalars() {
+async fn offer_label_and_title_count_trimmed_unicode_code_points() {
     let f = Fixture::new().await;
     let path = format!("{ADMIN}/{}", f.draft(1).await);
     let service = crate::test_utils::test_auto_connected_catalog_service();
@@ -1434,10 +1562,10 @@ async fn offer_label_counts_utf16_units_but_title_counts_unicode_scalars() {
             "service_limits":[{"service_refs":[service_id],"amount":"0.5","label":format!(" {} ", "🪐".repeat(n))}]
         })
     };
-    let (status, body) = f.request("PATCH", &path, &f.admin, terms(61)).await;
+    let (status, body) = f.request("PATCH", &path, &f.admin, terms(121)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "validation_error");
-    let saved = f.ok("PATCH", &path, &f.admin, terms(60)).await;
-    assert_eq!(saved["service_limits"][0]["label"], "🪐".repeat(60));
+    let saved = f.ok("PATCH", &path, &f.admin, terms(61)).await;
+    assert_eq!(saved["service_limits"][0]["label"], "🪐".repeat(61));
     assert_eq!(saved["title"], "🪐".repeat(120));
 }
