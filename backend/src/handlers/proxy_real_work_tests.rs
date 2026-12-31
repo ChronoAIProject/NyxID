@@ -822,8 +822,8 @@ async fn platform_model_case(change: Option<ModelChange>) {
         .await
         .unwrap();
     let observed = std::mem::take(&mut *commands.lock().unwrap());
+    let mut repeats = Vec::new();
     if change.is_none() {
-        verify_projection_reads(&observed, true);
         for _ in 0..2 {
             let response = ADMISSION
                 .scope((), router.clone().oneshot(request()))
@@ -833,8 +833,7 @@ async fn platform_model_case(change: Option<ModelChange>) {
             axum::body::to_bytes(response.into_body(), 1_000_000)
                 .await
                 .unwrap();
-            let repeat = std::mem::take(&mut *commands.lock().unwrap());
-            verify_projection_reads(&repeat, false);
+            repeats.push(std::mem::take(&mut *commands.lock().unwrap()));
         }
     }
     server.abort();
@@ -882,14 +881,24 @@ async fn platform_model_case(change: Option<ModelChange>) {
     // and owner route persistence. Pool scheduling can vary the depth.
     // Two reads look for another connection to the same platform model.
     assert!(observed.started.len() <= 197, "{observed:?}");
-    // Only persisted consent needs a mode. Budget both find and aggregate
-    // commands so a return to repeated standalone reads is visible.
+    // A joined reader can replace a standalone credential read. Count both
+    // forms against the same budget, including any same-turn follow-ups.
+    for request in std::iter::once(&observed).chain(&repeats) {
+        assert!(request.sent && request.pending.is_empty());
+        assert!(
+            request
+                .started
+                .iter()
+                .filter(|(_, cmd)| cmd.ends_with(" assistant_agent_credentials"))
+                .count()
+                <= 14,
+            "{request:?}"
+        );
+    }
     for (name, budget) in [
         ("find assistant_settings", 1),
         ("find api_keys", 14),
-        ("find user_services", 15),
-        ("find assistant_agent_credentials", 2),
-        ("aggregate assistant_agent_credentials", 4),
+        ("find user_services", 23),
         // The initial execution binding now uses the same catalog join.
         ("aggregate downstream_services", 9),
         ("find user_endpoints", 1),
@@ -900,6 +909,10 @@ async fn platform_model_case(change: Option<ModelChange>) {
             .filter(|(_, cmd)| cmd == name)
             .count();
         assert!(reads <= budget, "{name}: {reads} > {budget}");
+    }
+    verify_projection_reads(&observed, true);
+    for repeat in &repeats {
+        verify_projection_reads(repeat, false);
     }
     eprintln!("{observed:?}");
 }
@@ -912,11 +925,57 @@ fn verify_projection_reads(observed: &Commands, first: bool) {
             .position(|(_, v)| v == cmd)
             .unwrap_or_else(|| panic!("missing {cmd}: {observed:?}"))
     };
+    assert!(
+        ops.iter()
+            .filter(|(_, cmd)| cmd == "find user_services")
+            .count()
+            <= 15,
+        "{observed:?}"
+    );
     let start = at("aggregate user_services");
     let input = at("find assistant_service_execution");
     assert!(
         input - start <= 9,
         "initial target resolution: {observed:?}"
+    );
+    let decision_end = ops
+        .iter()
+        .enumerate()
+        .skip(input)
+        .find(|(_, (_, cmd))| cmd == "find downstream_services")
+        .unwrap()
+        .0;
+    let before_route = ops
+        .iter()
+        .enumerate()
+        .skip(decision_end + 1)
+        .find(|(_, (_, cmd))| {
+            matches!(
+                cmd.as_str(),
+                "find assistant_service_execution" | "aggregate assistant_service_execution"
+            )
+        })
+        .unwrap()
+        .0;
+    let mut after_consent = decision_end + 1;
+    if first {
+        let publication = at("find personal_owner_write_fences");
+        assert!(
+            publication - after_consent <= 5,
+            "pre-publication: {observed:?}"
+        );
+        after_consent = ops
+            .iter()
+            .enumerate()
+            .skip(publication)
+            .find(|(_, (_, cmd))| cmd.starts_with("commitTransaction"))
+            .unwrap()
+            .0
+            + 1;
+    }
+    assert!(
+        before_route - after_consent <= 5,
+        "post-consent: {observed:?}"
     );
     // After reservation the only commands up to the marker are the first
     // independent guard. The second guard ends at its live comparison.
@@ -943,6 +1002,13 @@ fn verify_projection_reads(observed: &Commands, first: bool) {
         .filter(|(_, c)| c.starts_with("aggregate user_services"))
         .count();
     assert_eq!(total, if first { 8 } else { 7 }, "{observed:?}");
+    assert!(
+        ops.iter()
+            .filter(|(_, cmd)| cmd.ends_with(" assistant_agent_credentials"))
+            .count()
+            <= 6,
+        "{observed:?}"
+    );
     // The final guard brackets credential resolution with two live reads.
     let forwarded = observed
         .started
