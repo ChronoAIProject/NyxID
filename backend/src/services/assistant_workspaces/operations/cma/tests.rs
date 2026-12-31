@@ -29,6 +29,7 @@ struct Stub {
     grant: Option<Value>,
     blocked: Option<&'static str>,
     failure: Option<&'static str>,
+    refuse_grant: bool,
     lost: bool,
     lost_mapping: bool,
     compact: bool,
@@ -158,6 +159,9 @@ impl Stub {
                         // CMA takes UTC in whole seconds only.
                         let expiry = body["expires_at"].as_str().unwrap();
                         if NaiveDateTime::parse_from_str(expiry, "%Y-%m-%dT%H:%M:%SZ").is_err() {
+                            return ResponseTemplate::new(422);
+                        }
+                        if self.refuse_grant {
                             return ResponseTemplate::new(422);
                         }
                         if let Some(id) = self.failure {
@@ -476,7 +480,7 @@ async fn owner_session_required_and_missing_routes_are_not_a_link() {
         ));
     }
     t.stub.lock().unwrap().blocked = Some("guild-share-list-unavailable");
-    assert_eq!(t.read().await, Err(REFUSED));
+    assert_eq!(t.read().await, Err(Error::Unavailable));
 }
 
 #[tokio::test]
@@ -650,14 +654,34 @@ async fn registration_requires_one_matching_share_and_person() {
 }
 
 #[tokio::test]
-async fn stale_mapping_and_refused_grant_leave_older_links_alone() {
+async fn unavailable_grant_keeps_the_new_link_for_read_back() {
     let t = Test::new(true, true).await;
     t.stub.lock().unwrap().failure = Some("guild-launch-grant-give-limits-unconfigured");
+    assert_eq!(
+        t.send(t.request("link").await).await,
+        Err(Error::Unavailable)
+    );
+    let row = t.read().await.unwrap();
+    assert_eq!(row["share"]["state"], "active");
+    assert!(row["grant"].is_null());
+    assert_eq!(t.stub.lock().unwrap().cancels, 0);
+}
+
+#[tokio::test]
+async fn stale_mapping_and_refused_grant_leave_older_links_alone() {
+    let t = Test::new(true, true).await;
+    t.stub.lock().unwrap().refuse_grant = true;
     assert_eq!(t.send(t.request("link").await).await, Err(REFUSED));
     assert_eq!(t.stub.lock().unwrap().cancels, 1);
     t.stub.lock().unwrap().share = Some(mapping("guild-share-read"));
+    assert_eq!(t.send(t.request("link").await).await, Err(REFUSED));
+    assert_eq!(t.stub.lock().unwrap().cancels, 1);
+    t.stub.lock().unwrap().refuse_grant = false;
     for (case, error) in [
-        ("guild-launch-grant-give-limits-unconfigured", REFUSED),
+        (
+            "guild-launch-grant-give-limits-unconfigured",
+            Error::Unavailable,
+        ),
         ("guild-launch-grant-give-stale-version", Error::Changed),
     ] {
         t.stub.lock().unwrap().failure = Some(case);
@@ -678,7 +702,7 @@ async fn refused_renewal_leaves_a_previously_cancelled_share_cancelled() {
     {
         let mut stub = t.stub.lock().unwrap();
         stub.grant.as_mut().unwrap()["end"]["phase"] = json!("done");
-        stub.failure = Some("guild-launch-grant-give-limits-unconfigured");
+        stub.refuse_grant = true;
     }
     assert_eq!(t.send(t.request("renew").await).await, Err(REFUSED));
     let row = t.read().await.unwrap();

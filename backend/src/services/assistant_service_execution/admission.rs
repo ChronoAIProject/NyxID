@@ -308,32 +308,43 @@ impl Admission {
         }
         let model =
             self.operation_identity["kind"] == "raw_inference" && !is_shared_chat(&self.chat);
-        // The post-resolution comparison must use this last live read.
-        // A different key, continuation or non-model admission cannot opt in.
+        // Exact actions require byte-for-byte equality on both sides of
+        // resolution. Only model consent tolerates a confirmation-mode change.
+        if (model || before_resolution.is_some()) && self.api_key_id != self.chat.api_key_id {
+            return Err(AppError::AssistantModelAuthorityChanged);
+        }
         let both;
         let binding = self.binding.as_str();
         let expected = if let Some(before) = before_resolution {
-            if !model || self.async_continuation.is_some() {
+            if self.async_continuation.is_some() {
                 return Err(AppError::AssistantModelAuthorityChanged);
             }
-            both = [binding, before];
-            &both[..]
+            if model {
+                both = [binding, before];
+                &both[..]
+            } else {
+                if before != binding {
+                    return Err(AppError::Conflict(
+                        "Service selection changed; request a new exact confirmation".into(),
+                    ));
+                }
+                super::node_routes::verify_server_route(
+                    &service,
+                    target.ok_or(AppError::AssistantTurnRequired)?,
+                )?;
+                std::slice::from_ref(&binding)
+            }
         } else {
             std::slice::from_ref(&binding)
         };
-        if model && self.api_key_id != self.chat.api_key_id {
-            return Err(AppError::AssistantModelAuthorityChanged);
-        }
         let binding_matches = if let Some(watch) = &self.async_continuation {
             self.binding == watch.binding(db).await?
-        } else if model
-            && self.chat.org_agent_access.is_none()
+        } else if self.chat.org_agent_access.is_none()
             && !self.chat.guest
+            && self.api_key_id == self.chat.api_key_id
             && service.user_id == self.chat.user_id
         {
-            // Direct owner access above is local. The active row just read for
-            // this revalidation is also the first input to the live projection.
-            super::authority::personal_model_bindings_match(db, service, &self.chat, expected)
+            super::authority::direct_binding_matches(db, service, &self.chat, model, expected)
                 .await?
         } else if model {
             super::authority::model_bindings_match(db, connection, &self.chat, expected).await?

@@ -620,6 +620,112 @@ decision transaction consumes the request once before calling CMA outside the
 transaction. If the response is uncertain, refresh current status before a
 fresh decision. Erasure removes the receipt and the encrypted request.
 
+**New CMA agent in an existing workspace.** The [form](05-frontend-ui.md#personal-cma-links)
+has one exception to the live browser requirement. A signed-in, non-viewer
+member confirms creation and one owner-only permission. The account pays in CMA.
+The workspace shows progress. A private chat titled `New agent: <name>`
+records the setup without opening or starting a NyxBot turn. The form uses the
+[creation routes](../API.md#nyxbot-notifications), Workspaces, workspace setup,
+personal CMA links and `assistant:workspace-cma-agent-create-v1`. A new Sandbox
+also requires the personal Sandboxes switch.
+
+The existing leased job uses a distinct `cma_create` pointer. It seals the
+person, workspace and membership, connection decision, deployment and runtime,
+name, exact prompt, rules, duration, owner access, payer, place, creation bytes,
+nonce and confirmation time. A permanent owner and form key receipt prevents a
+second job. Creation requires a trimmed name without controls, at most 64
+characters and 80 UTF-8 bytes. A later CMA rename can use all 64 characters
+even when the title exceeds 80 bytes. At most three jobs per person may be in
+progress across all workspaces, including sign-in and review waits.
+Confirmation checks the key first, then counts unfinished, unstopped jobs
+under the existing owner write fence in the insertion transaction. A full
+account creates no bot, chat or job.
+Each sweep selects up to four oldest due jobs per phase. Empty scans skip
+readiness checks and claims.
+
+The worker connects only as reviewed. Its next step submits
+[agent creation](12-cma-sessions.md#sandbox-trust-confirmation-and-stranded-requests) and observes one operation.
+Persist the successful receipt ID before looking up the agent. After an
+uncertain send, settle the original key even if the workspace name, owner
+or role changed. A timeout, throttle or upstream server error retries with
+backoff. On the first dispatch into an existing workspace, CMA's exact
+`agent_limit_reached` problem with status 429 and no IDs ends setup with
+`cma_parent_unavailable`. If any earlier send is uncertain, this answer is
+inconclusive. Only a successful receipt identifies the agent for permission. A failed or
+cancelled operation can name an agent that already exists. Keep that ID for
+display, set `check_first` and end setup without linking or granting access.
+A matching name or an early ID cannot identify success. No model, app, key
+or ordinary setup proposal can authorize the worker to grant access.
+
+When an operation waits for `cma-credentials`, poll that operation through
+sign-in. A 422 `connection_required` for just that service or a 409
+`sandbox_credential_setup_required` before admission also waits for sign-in.
+Without an operation, retry the same bytes and key with backoff. Clear the
+credential retry flag at dispatch so a lost response still requires normal
+recovery. Use the login URL only from the confirmed deployment. Both waits
+preserve the original deadlines and cancellation.
+
+For a new Sandbox without outcome lookup, an exact first
+[`connection_required` refusal](12-cma-sessions.md#sandbox-creation-refusals)
+releases the place during sign-in. Each retry must acquire the place again.
+If another creation occupies it, retry with backoff until the place is free
+or the original 24 hours end. For a covered key, keep the place until CMA
+confirms the outcome, even after cancellation. A pending creation with no
+operation can later yield `creation_expired` and release the place.
+
+On cancellation during sign-in, read the stopped job again. If every send
+was refused for missing credentials before admission and no place remains
+held, return `cancelled` with no reason and `check_first: false`. The person
+can confirm again with a new key. A later credential refusal cannot resolve
+an earlier lost reply. Keep `check_first: true` while the outcome is uncertain.
+
+The job stores the confirming session ID. Before each call, check the live
+session, including revocation and MFA. Recheck the exact agent and active
+workspace after mapping, including owner, name, rules, deletion, parent,
+membership, role, deployment, runtime, connection and switches. On change or
+loss of session require the signed-in owner to review current details.
+Automatic permission expires 30 minutes after confirmation, including time
+waiting for CMA sign-in. Creation continues. A fresh decision binds the
+current session and review to this job. Store the digest of the reviewed
+workspace facts and selected place separately. A further change needs a
+fresh review. A review before creation covers one permission within the same
+30-minute window if those facts still match, the receipt identifies an agent
+with the chosen name, rules and parent, and no share exists yet. Only a
+review with the agent present can acknowledge an active grant.
+
+Immediately before granting access, the worker conditionally spends the
+confirmation once under the live lease, owner and session fences. This write
+starts the chosen duration, in whole UTC seconds. Cancellation or failure
+that wins first prevents the grant. After spend use read-back only. Require
+the same active owner grant, agent, workspace, mapping version and expiry.
+An uncertain result cannot authorize another send. Ready requires the current
+grant and one active, enabled owner-only registration for the same member,
+runtime and share with the Guild start decision for new work. Wait-only
+obstacles such as offline are compatible with registration. A missing,
+partial, ambiguous or blocked result needs another read. Record the spend time.
+For a spent decision, a complete read showing no permission on the exact
+active mapping is conclusive only at least two minutes after that time.
+Without the timestamp keep waiting. After a successful receipt, an exact
+owner read of `deleting` or `deleted` ends setup with `cma_agent_deleted`,
+including when opening or accepting a permission review. Keep the agent ID.
+A 404 alone cannot establish deletion. For the same share and workspace,
+any newer version ends the job. A cancelled or closed share for the same
+agent proves the permission ended. An active or reassigned link leaves access
+unknown. Older versions and an ended share at the saved version require
+another read.
+On session loss after spend or grant, ask only to continue checking
+the job with the new session. Keep the approval time and permission intact.
+
+If confirmation expires or the job is cancelled after mapping and before
+permission, the active mapping remains. It grants no access. A fresh review
+of a waiting job reuses that mapping. The owner can manage it through the
+existing link controls or end it with Unlink.
+
+The job expires after 24 hours. Terminal records remain for seven days.
+Cancellation withdraws unspent consent before asking CMA to cancel. Creation
+may finish after allocation. Cancellation never deletes an agent or disconnects
+CMA. Once dispatch wins, use the existing stop and unlink controls.
+
 Setup with `assistant:workspace-cma-setup-v1` accepts a personal CMA inventory
 ID. Resolve it in the CMA inventory even when it matches a local specialist ID.
 Confirming an agent in the diagram approves its place on the team. After

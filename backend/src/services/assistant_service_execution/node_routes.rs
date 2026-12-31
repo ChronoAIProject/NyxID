@@ -24,24 +24,6 @@ pub(super) fn verify_route<'a>(
         let service = crate::services::user_service_service::find_user_service_by_id(db, id)
             .await?
             .ok_or_else(|| AppError::NotFound("Service unavailable".into()))?;
-        use crate::services::{node_routing_service, platform_key_service};
-        let mut allowed = if let Some(catalog) = service.catalog_service_id.as_deref()
-            && platform_key_service::binding(&service) == "platform"
-        {
-            // The active platform connection already establishes the catalog
-            // owner. Still load configured bindings on every route check.
-            node_routing_service::configured_nodes_for_owner(db, &service.user_id, catalog).await?
-        } else {
-            node_routing_service::list_configured_binding_node_ids(
-                db,
-                &service.user_id,
-                service.catalog_service_id.as_deref().unwrap_or(id),
-            )
-            .await?
-        };
-        if let Some(primary) = service.node_id.as_ref().filter(|id| !id.is_empty()) {
-            allowed.push(primary.clone());
-        }
         let key = db
             .collection::<ApiKey>("api_keys")
             .find_one(doc! {"_id":&chat.api_key_id,"is_active":true})
@@ -57,6 +39,19 @@ pub(super) fn verify_route<'a>(
         let (all, nodes) =
             crate::services::org_agent_service::key_nodes(db, &key, access.as_deref()).await?;
         if let Some(route) = route {
+            use crate::services::node_routing_service;
+            let mut allowed = if let Some(catalog) = service.catalog_service_id.as_deref() {
+                // This active catalog connection already satisfies the direct
+                // owner lookup, irrespective of its credential source.
+                node_routing_service::configured_nodes_for_owner(db, &service.user_id, catalog)
+                    .await?
+            } else {
+                node_routing_service::list_configured_binding_node_ids(db, &service.user_id, id)
+                    .await?
+            };
+            if let Some(primary) = service.node_id.as_ref().filter(|id| !id.is_empty()) {
+                allowed.push(primary.clone());
+            }
             if crate::services::proxy_service::uses_server_held_master(target)
                 || std::iter::once(&route.node_id)
                     .chain(route.fallback_node_ids.iter())
@@ -66,13 +61,23 @@ pub(super) fn verify_route<'a>(
                     "Resolved credential node authority changed".into(),
                 ));
             }
-        } else if !crate::services::proxy_service::uses_server_held_master(target)
-            && service.node_id.as_ref().is_some_and(|id| !id.is_empty())
-        {
-            return Err(AppError::Conflict(
-                "Resolved credential node route changed".into(),
-            ));
+        } else {
+            verify_server_route(&service, target)?;
         }
         Ok(())
     })
+}
+
+pub(super) fn verify_server_route(
+    service: &UserService,
+    target: &crate::services::proxy_service::ProxyTarget,
+) -> AppResult<()> {
+    if !crate::services::proxy_service::uses_server_held_master(target)
+        && service.node_id.as_ref().is_some_and(|id| !id.is_empty())
+    {
+        return Err(AppError::Conflict(
+            "Resolved credential node route changed".into(),
+        ));
+    }
+    Ok(())
 }
