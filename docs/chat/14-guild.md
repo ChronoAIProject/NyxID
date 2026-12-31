@@ -817,10 +817,14 @@ Never infer the composition of a total from other rows or another read.
 
 Only a visible agent row with unpriced runs can have `credit_source`.
 Use the person's `listAgents` result for that agent ID. The configured
-NyxID runtime means `pending` (“2 runs not charged yet”). A different
-runtime means `own_plan` (“Own AI plan · 2 runs”), with `tokens` for
-positive input plus output in that period. An unavailable or incomplete
-lookup falls back to the neutral note. Keep any positive reported spend.
+NyxID runtime means `pending` (“2 runs not charged yet”). The configured
+CMA runtime also uses `pending` so older pages can read the report. It
+adds `amount_unreported: true`. CMA uses the agent owner's NyxID credits,
+but the workspace has no amount yet. Both Costs and private NyxBot chat
+say “Amount not reported yet · 2 runs”. Other runtimes use `own_plan`
+(“Own AI plan · 2 runs”), with `tokens` for positive input plus output
+in that period. An unavailable or incomplete lookup falls back to the
+neutral note. Keep any positive reported spend.
 The Costs column identifies who pays today. A dated report does not
 identify historical payers. Other units retain their unknown amounts
 and incomplete-cost warnings.
