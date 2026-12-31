@@ -489,7 +489,7 @@ fn gift(f: &Fixture, limit: Credits) -> Document {
     }
 }
 
-async fn ready_fact(
+pub(super) async fn ready_fact(
     f: &Fixture,
 ) -> (
     sandbox_usage::Producer,

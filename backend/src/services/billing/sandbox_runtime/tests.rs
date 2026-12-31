@@ -19,6 +19,10 @@ struct Provider {
     tax_available: AtomicBool,
     lost_ack: AtomicBool,
     balance_readback: AtomicBool,
+    pair: Mutex<Option<WalletPair>>,
+    reads: AtomicUsize,
+    accrued: Mutex<Option<Credits>>,
+    usage_reads: AtomicUsize,
     attempts: AtomicUsize,
     wallet_checks: AtomicUsize,
     events: Mutex<std::collections::BTreeMap<String, LagoEvent>>,
@@ -73,6 +77,7 @@ impl LagoApi for Provider {
         panic!("unused")
     }
     async fn current_usage(&self, customer: &str, subscription: &str) -> AppResult<LagoUsage> {
+        self.usage_reads.fetch_add(1, Ordering::SeqCst);
         crate::services::billing::lago_client::require_subscription_id(subscription)?;
         if !self.balance_readback.load(Ordering::SeqCst) {
             return Err(unavailable("Usage read unavailable in this fixture"));
@@ -101,6 +106,9 @@ impl LagoApi for Provider {
                 )
                 .unwrap();
         }
+        if let Some(amount) = *self.accrued.lock().unwrap() {
+            accrued = amount;
+        }
         Ok(LagoUsage {
             customer_id: customer.into(),
             subscription_id: subscription.into(),
@@ -108,6 +116,15 @@ impl LagoApi for Provider {
                 "amount_cents": accrued.checked_mul(100).unwrap().to_string(),
                 "charges": charges.into_iter().map(|(code, units)| serde_json::json!({"code": code, "units": units})).collect::<Vec<_>>()
             }),
+        })
+    }
+    async fn wallet_reading(&self, customer: &str) -> AppResult<WalletReading> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let balance = self.wallet_balance_exact(customer).await?;
+        let pair = self.pair.lock().unwrap().clone();
+        Ok(WalletReading {
+            balance: pair.as_ref().map_or(balance, |p| p.settled),
+            pair,
         })
     }
     async fn wallet_balance(&self, _: &str) -> AppResult<i64> {
@@ -287,6 +304,10 @@ async fn fixture_with_database(db: Database) -> Fixture {
         tax_available: AtomicBool::new(true),
         lost_ack: AtomicBool::new(false),
         balance_readback: AtomicBool::new(false),
+        pair: Mutex::new(None),
+        reads: AtomicUsize::new(0),
+        accrued: Mutex::new(None),
+        usage_reads: AtomicUsize::new(0),
         attempts: AtomicUsize::new(0),
         wallet_checks: AtomicUsize::new(0),
         events: Mutex::new(Default::default()),

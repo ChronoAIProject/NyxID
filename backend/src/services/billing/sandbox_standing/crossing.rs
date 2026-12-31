@@ -1,7 +1,7 @@
 //! A journal crossing is a candidate, never permission to pause or waive.
 use super::*;
 
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub(in crate::services::billing) struct Crossing {
     pub at_ms: i64,
     pub token: String,
@@ -9,6 +9,8 @@ pub(in crate::services::billing) struct Crossing {
     retry_at_ms: i64,
     #[serde(default)]
     attempts: u32,
+    #[serde(default)]
+    refresh_required: bool,
 }
 
 impl Crossing {
@@ -18,6 +20,7 @@ impl Crossing {
             token: uuid::Uuid::new_v4().to_string(),
             retry_at_ms: 0,
             attempts: 0,
+            refresh_required: false,
         }
     }
 
@@ -53,5 +56,135 @@ impl RestrictionHistory {
             Crossing::new(at_ms).save(db, tx, owner).await?;
         }
         Ok(())
+    }
+}
+
+use super::super::lago_client::WalletPair;
+use crate::models::billing_wallet::BillingWallet;
+
+/// An older binary can refresh the balance without updating this subdocument.
+/// Journal writes and acknowledgements move snapshot_generation legitimately.
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(in crate::services::billing) struct Baseline {
+    pub pair: WalletPair,
+    pub synced_ms: i64,
+    #[serde(with = "crate::models::credits::whole")]
+    pub balance: Credits,
+}
+
+impl Baseline {
+    pub fn valid(self, wallet: &BillingWallet) -> Option<Self> {
+        (self.synced_ms == wallet.balance_synced_at.timestamp_millis()
+            && self.balance == wallet.balance_credits
+            && wallet.lago_wallet_id.as_deref() == Some(self.pair.wallet_id.as_str()))
+        .then_some(self)
+    }
+}
+
+pub(super) struct Check {
+    wallet: BillingWallet,
+    baseline: Option<Baseline>,
+    crossing: Crossing,
+    restricted: bool,
+}
+
+impl Check {
+    pub fn due(&self, at: DateTime<Utc>) -> bool {
+        self.crossing.retry_at_ms <= at.timestamp_millis()
+    }
+
+    /// Serialize GET and worker attempts on the wallet before leaving Mongo.
+    pub async fn claim(
+        &mut self,
+        db: &Database,
+        tx: &mut ClientSession,
+        at: DateTime<Utc>,
+    ) -> AppResult<()> {
+        if !self.due(at) || self.crossing.at_ms > at.timestamp_millis() {
+            return Err(unknown());
+        }
+        let delay = (5_i64 << self.crossing.attempts.min(3)).min(30);
+        self.crossing.retry_at_ms = (at + Duration::seconds(delay)).timestamp_millis();
+        self.crossing.attempts = self.crossing.attempts.saturating_add(1);
+        self.crossing.save(db, tx, &self.wallet.owner_id).await
+    }
+
+    /// No transaction is open here. Only an unchanged pair can bypass the
+    /// ordinary refresh and its delivery fences, even for a recent balance.
+    pub async fn verify(&self, billing: &BillingService) -> Result<(), Error> {
+        if self.restricted
+            && !self.crossing.refresh_required
+            && let Some(baseline) = &self.baseline
+            && let Some(lago) = billing.lago.as_deref()
+            && let Ok(Ok(reading)) = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                lago.wallet_reading(&self.wallet.lago_customer_id),
+            )
+            .await
+        {
+            if reading.pair.as_ref() == Some(&baseline.pair) {
+                return Ok(());
+            }
+            // Once movement has been seen only a full refresh can decide.
+            transaction_service::durable_database(&billing.db)
+                .collection::<Document>(WALLETS)
+                .update_one(
+                    doc! {"_id":&self.wallet.id,"cma_crossing.token":&self.crossing.token,
+                    "cma_crossing.attempts":i64::from(self.crossing.attempts)},
+                    doc! {"$set":{"cma_crossing.refresh_required":true}},
+                )
+                .await?;
+        }
+        webhook::queue_refresh(&billing.db, &self.wallet.id, None).await?;
+        Err(Error::Unavailable)
+    }
+
+    fn proves(&self, current: &Self, at: DateTime<Utc>) -> bool {
+        self.crossing.token == current.crossing.token
+            && self.crossing.attempts == current.crossing.attempts
+            && !current.crossing.refresh_required
+            && !self.due(at)
+            && self.wallet.id == current.wallet.id
+            && self.wallet.lago_customer_id == current.wallet.lago_customer_id
+            && self.wallet.lago_subscription_id == current.wallet.lago_subscription_id
+            && self.baseline == current.baseline
+            && current.restricted
+    }
+}
+
+impl RestrictionHistory {
+    pub(super) fn confirmation(
+        &self,
+        at: DateTime<Utc>,
+        previous: Reason,
+        plan: &mut rules::Plan<'_>,
+        wallet: &BillingWallet,
+        baseline: Option<Baseline>,
+        proof: Option<&Check>,
+    ) -> AppResult<Option<Box<Check>>> {
+        let restricted = plan.restricted()?;
+        if self.crossing.is_none()
+            && (!restricted
+                || (previous.is_restricted() && !self.needs_transition(Reason::CreditsExhausted)))
+        {
+            return Ok(None);
+        }
+        let check = Check {
+            baseline: baseline.and_then(|b| b.valid(wallet)),
+            wallet: wallet.clone(),
+            crossing: self
+                .crossing
+                .clone()
+                .unwrap_or_else(|| Crossing::new(at.timestamp_millis())),
+            restricted,
+        };
+        if let Some(proof) = proof {
+            if !proof.proves(&check, at) {
+                return Err(unknown());
+            }
+            plan.confirmed(at)?;
+            return Ok(None);
+        }
+        Ok(Some(Box::new(check)))
     }
 }

@@ -116,7 +116,20 @@ pub(crate) fn plan_cma<'a>(
 
 impl Plan<'_> {
     // Local settlement uses the journal even while Lago delivery is pending.
-    // Only a fresh wallet can authorize standing or a change in waiver history.
+    pub(super) fn restricted(&self) -> AppResult<bool> {
+        Ok(self.reason(self.total()?).is_restricted())
+    }
+
+    // An unchanged pair validates this observation only. Never extend the
+    // shared balance timestamp or accept a snapshot from the future.
+    pub(super) fn confirmed(&mut self, at: DateTime<Utc>) -> AppResult<()> {
+        if at < self.synced_at {
+            return Err(unknown());
+        }
+        self.synced_at = at;
+        Ok(())
+    }
+
     pub fn fresh_until(&self, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
         let end = self.synced_at.checked_add_signed(Duration::minutes(5))?;
         (self.synced_at <= at && at < end).then_some(end)

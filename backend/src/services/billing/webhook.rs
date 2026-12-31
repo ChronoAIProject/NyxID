@@ -232,7 +232,7 @@ async fn refresh_wallet_balance_with_receipt(
     Ok(outcome)
 }
 
-async fn queue_refresh(
+pub(super) async fn queue_refresh(
     db: &mongodb::Database,
     wallet_id: &str,
     invoice_dedupe_key: Option<String>,

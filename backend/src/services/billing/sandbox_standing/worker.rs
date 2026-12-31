@@ -81,7 +81,7 @@ impl Worker {
             owners,
             at,
             &cache,
-            binding.payer.as_deref(),
+            (binding.payer.as_deref(), None),
         )
         .await?;
         transaction_service::commit(&mut tx).await?;
@@ -97,6 +97,7 @@ impl Worker {
             .filter_map(|(id, result)| match result {
                 Evaluation::Ready(d) if d.needs_observation() => Some(id),
                 Evaluation::Refresh(_) => Some(id),
+                Evaluation::Check(c) if c.due(at) => Some(id),
                 _ => None,
             });
         let errors = stream::iter(changes)

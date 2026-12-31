@@ -164,6 +164,31 @@ impl ProfileSyncError {
     }
 }
 
+/// Both values must come from the same active wallet in one list response.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WalletPair {
+    pub wallet_id: String,
+    #[serde(with = "crate::models::credits::whole")]
+    pub settled: Credits,
+    #[serde(with = "crate::models::credits::whole")]
+    pub consumed: Credits,
+}
+
+#[derive(Clone)]
+pub struct WalletReading {
+    pub balance: Credits,
+    pub pair: Option<WalletPair>,
+}
+
+impl From<Credits> for WalletReading {
+    fn from(balance: Credits) -> Self {
+        Self {
+            balance,
+            pair: None,
+        }
+    }
+}
+
 #[async_trait]
 #[allow(
     clippy::double_must_use,
@@ -348,6 +373,9 @@ pub trait LagoApi: Send + Sync {
     async fn wallet_balance(&self, customer_id: &str) -> AppResult<i64>;
     async fn wallet_balance_exact(&self, customer_id: &str) -> AppResult<Credits> {
         self.wallet_balance_credits(customer_id).await
+    }
+    async fn wallet_reading(&self, customer_id: &str) -> AppResult<WalletReading> {
+        self.wallet_balance_exact(customer_id).await.map(Into::into)
     }
     async fn wallet_balance_credits(&self, customer_id: &str) -> AppResult<Credits> {
         self.wallet_balance(customer_id)
@@ -1567,6 +1595,10 @@ impl LagoApi for LagoClient {
     }
 
     async fn wallet_balance_exact(&self, customer_id: &str) -> AppResult<Credits> {
+        Ok(self.wallet_reading(customer_id).await?.balance)
+    }
+
+    async fn wallet_reading(&self, customer_id: &str) -> AppResult<WalletReading> {
         let value = self
             .json_request(
                 reqwest::Method::GET,
@@ -1578,10 +1610,14 @@ impl LagoApi for LagoClient {
             )
             .await
             .map_err(lago_error_to_app)?;
-        extract_active_wallet_balance_credits(&value).ok_or_else(|| {
+        let balance = extract_active_wallet_balance_credits(&value).ok_or_else(|| {
             AppError::BillingProviderUnavailable(
                 "Lago wallet balance response did not include a balance".to_string(),
             )
+        })?;
+        Ok(WalletReading {
+            balance,
+            pair: wallet_pair(&value, customer_id),
         })
     }
 
@@ -2911,6 +2947,26 @@ fn active_wallet_value(value: &Value) -> Option<&Value> {
     }
 }
 
+// Never substitute ongoing usage or a legacy balance alias for settled credit.
+fn wallet_pair(value: &Value, customer: &str) -> Option<WalletPair> {
+    let wallet = active_wallet_value(value)?;
+    if wallet.get("status")?.as_str()? != "active"
+        || wallet.get("external_customer_id")?.as_str()? != customer
+    {
+        return None;
+    }
+    let amount = |key: &str| match wallet.get(key)? {
+        Value::String(s) => decimal_credits(s),
+        Value::Number(n) => decimal_credits(&n.to_string()),
+        _ => None,
+    };
+    Some(WalletPair {
+        wallet_id: wallet.get("lago_id")?.as_str()?.to_owned(),
+        settled: amount("credits_balance")?,
+        consumed: amount("consumed_credits")?,
+    })
+}
+
 /// Extract a wallet from a Lago wallets list, skipping terminated entries.
 pub fn extract_active_wallet(value: &Value) -> Option<LagoWallet> {
     if matches!(value.get("wallets"), Some(Value::Array(_))) {
@@ -4181,6 +4237,27 @@ mod tests {
 
         assert_eq!(url.as_deref(), Some("https://lago.example/receipt.pdf"));
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[test]
+    fn only_exact_settled_and_consumed_credits_prove_a_wallet_pair() {
+        let mut body = json!({"wallets":[{"status":"terminated"},{"status":"active","lago_id":"w",
+            "external_customer_id":"c","credits_balance":"1.000000000001",
+            "consumed_credits":2,"credits_ongoing_balance":"9"}]});
+        let pair = super::wallet_pair(&body, "c").unwrap();
+        assert_eq!(pair.wallet_id, "w");
+        assert_eq!(pair.settled.pico(), 1_000_000_000_001);
+        assert_eq!(pair.consumed, Credits::from_whole(2));
+        assert!(super::wallet_pair(&body, "another").is_none());
+        for key in ["consumed_credits", "credits_balance"] {
+            let value = body["wallets"][1]
+                .as_object_mut()
+                .unwrap()
+                .remove(key)
+                .unwrap();
+            assert!(super::wallet_pair(&body, "c").is_none());
+            body["wallets"][1][key] = value;
+        }
     }
 
     #[test]

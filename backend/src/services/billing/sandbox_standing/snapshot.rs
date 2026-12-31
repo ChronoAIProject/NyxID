@@ -48,6 +48,7 @@ impl Decision {
 pub(super) enum Evaluation {
     Ready(Decision),
     Refresh(Box<BillingWallet>),
+    Check(Box<crossing::Check>),
     Unknown,
 }
 
@@ -152,7 +153,7 @@ pub(super) async fn evaluate(
     owners: &[&str],
     at: DateTime<Utc>,
     cache: &HashMap<String, Credits>,
-    payer: Option<&str>,
+    (payer, proof): (Option<&str>, Option<&crossing::Check>),
 ) -> AppResult<Page> {
     #[derive(Deserialize)]
     struct Person {
@@ -243,22 +244,39 @@ pub(super) async fn evaluate(
                 if !row.contains_key("balance_credits") {
                     return Ok(Evaluation::Unknown);
                 }
+                let baseline = row
+                    .remove("cma_wallet_pair")
+                    .and_then(|v| bson::from_bson(v).ok());
                 let wallet: BillingWallet = bson::from_document(row).map_err(|_| unknown())?;
                 require_provisioned_wallet(&wallet)?;
-                if at.signed_duration_since(wallet.balance_synced_at) >= Duration::minutes(5) {
+                let mut plan = rules::plan_cma(
+                    at,
+                    &settings.service_id,
+                    &wallet,
+                    grants.get(owner).map_or(&[], Vec::as_slice),
+                )?;
+                if payer == Some(owner) {
+                    if let Some(check) = history.confirmation(
+                        at,
+                        previous.reason,
+                        &mut plan,
+                        &wallet,
+                        baseline,
+                        proof,
+                    )? {
+                        return Ok(Evaluation::Check(check));
+                    }
+                } else if history.crossing.is_some() {
+                    return Ok(Evaluation::Unknown);
+                }
+                if plan.fresh_until(at).is_none() && at >= wallet.balance_synced_at {
                     return Ok(Evaluation::Refresh(Box::new(wallet)));
                 }
                 let spent = cache
                     .get(owner)
                     .or_else(|| spend.get(owner))
                     .ok_or_else(unknown)?;
-                rules::plan_cma(
-                    at,
-                    &settings.service_id,
-                    &wallet,
-                    grants.get(owner).map_or(&[], Vec::as_slice),
-                )?
-                .answer(at, *spent, limit, previous.threshold)?
+                plan.answer(at, *spent, limit, previous.threshold)?
             };
             Ok(Evaluation::Ready(Decision {
                 previous,

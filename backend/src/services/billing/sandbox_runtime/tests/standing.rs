@@ -1044,6 +1044,8 @@ async fn standing_retains_each_stop_and_closes_an_unpublished_crossing() {
     f.db.drop().await.unwrap();
 }
 
+mod crossing;
+
 async fn setup_debit(name: &str) -> (Fixture, Router, String) {
     let mut f = fixture(name).await;
     Arc::make_mut(&mut f.billing.config).sandbox_usage.debit = true;
@@ -1076,6 +1078,7 @@ async fn debit_standing_is_scoped_and_requires_low_at_least_the_buffer() {
     assert_eq!(cold.reason, standing::Reason::Ok);
     assert!(cold.low);
     change(&f, doc! {"balance_credits":Credits::ZERO}).await;
+    crossing::baseline(&f, 10).await;
     let (empty, _) = read().await.unwrap();
     assert_eq!(empty.reason, standing::Reason::CreditsExhausted);
     assert_eq!(empty.restricted_since_revision, Some(empty.revision));
@@ -1088,6 +1091,7 @@ async fn leaving_selection_clears_the_notice_but_keeps_paused_disk_waived_until_
         let (f, router, token) = setup_debit("standing_selection_gap").await;
         select_payer(&f).await;
         change(&f, doc! {"balance_credits":Credits::ZERO}).await;
+        crossing::baseline(&f, 10).await;
         let path = format!("/standing/{}", f.owner);
         let start = Utc::now();
         let at = |seconds| start + Duration::seconds(seconds);

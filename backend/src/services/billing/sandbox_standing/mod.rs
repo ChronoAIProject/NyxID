@@ -183,12 +183,21 @@ impl BillingService {
         if let Some(amount) = cached {
             cache.insert(owner.to_owned(), amount);
         }
+        let mut proof: Option<Box<crossing::Check>> = None;
         for attempt in 0..2 {
-            let context = (&self.db, binding, owner, producer, &cache);
+            let context = (
+                &self.db,
+                binding,
+                owner,
+                producer,
+                &cache,
+                proof.as_deref(),
+                attempt,
+            );
             let outcome = transaction_service::run_journaled(
                 &self.db,
                 &context,
-                |tx, &(db, binding, owner, producer, cache)| {
+                |tx, &(db, binding, owner, producer, cache, proof, attempt)| {
                     Box::pin(async move {
                         let settings = binding.current(db, tx).await?;
                         if let Some(p) = producer
@@ -198,15 +207,20 @@ impl BillingService {
                             return Err(AppError::Forbidden("Sandbox producer changed".into()));
                         }
                         let at = now();
-                        let mut page =
-                            snapshot::evaluate(db, tx, &settings, &[owner], at, cache, binding.payer.as_deref()).await?;
+                        let mut page = snapshot::evaluate(
+                            db, tx, &settings, &[owner], at, cache, (binding.payer.as_deref(), proof),
+                        ).await?;
                         match page.evaluations.remove(owner) {
                             Some(Evaluation::Ready(decision)) => {
                                 let standing =
                                     publish(db, tx, binding, owner, producer, at, decision).await?;
                                 Ok(Ok(standing))
                             }
-                            Some(Evaluation::Refresh(wallet)) => Ok(Err(wallet)),
+                            Some(Evaluation::Check(mut check)) if attempt == 0 => {
+                                check.claim(db, tx, at).await?;
+                                Ok(Err(Evaluation::Check(check)))
+                            }
+                            Some(work @ Evaluation::Refresh(_)) if attempt == 0 => Ok(Err(work)),
                             _ => Err(unknown()),
                         }
                     })
@@ -218,7 +232,12 @@ impl BillingService {
             .await?;
             let wallet = match outcome {
                 Ok(standing) => return Ok(standing),
-                Err(wallet) if attempt == 0 => wallet,
+                Err(Evaluation::Check(check)) => {
+                    check.verify(self).await?;
+                    proof = Some(check);
+                    continue;
+                }
+                Err(Evaluation::Refresh(wallet)) => wallet,
                 Err(_) => return Err(Error::Unavailable),
             };
             // Never wait on Lago in a transaction. The existing refresh uses
@@ -440,11 +459,18 @@ impl RestrictionHistory {
         reason: Reason,
         at: i64,
     ) -> AppResult<()> {
-        if !self.needs_transition(reason) {
-            return Ok(());
-        }
-        let update = if self.legacy || reason.is_restricted() {
-            let start = if self.legacy { 0 } else { at };
+        let confirmed = self.crossing.as_ref().filter(|_| reason.is_restricted());
+        let mut update = if !self.needs_transition(reason) {
+            if confirmed.is_none() {
+                return Ok(());
+            }
+            doc! {}
+        } else if self.legacy || reason.is_restricted() {
+            let start = if self.legacy {
+                0
+            } else {
+                confirmed.map_or(at, |c| c.at_ms)
+            };
             let end = (reason == Reason::Ok).then_some(at);
             doc! {"$push":{"cma_restrictions":{"start_ms":start,"end_ms":end}}}
         } else {
@@ -456,9 +482,14 @@ impl RestrictionHistory {
             );
             doc! {"$set":fields}
         };
+        let mut filter = doc! {"owner_id":owner};
+        if let Some(crossing) = confirmed {
+            filter.insert("cma_crossing.token", &crossing.token);
+            update.insert("$unset", doc! {"cma_crossing":""});
+        }
         if db
             .collection::<Document>(WALLETS)
-            .update_one(doc! {"owner_id":owner}, update)
+            .update_one(filter, update)
             .session(tx)
             .await?
             .matched_count
