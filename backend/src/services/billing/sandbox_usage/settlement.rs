@@ -120,7 +120,7 @@ impl BillingService {
             .scope(std::cell::Cell::new(false), async {
                 let mut retry = None;
                 let (result, reason) =
-                    hold::capture(self.apply_sandbox_fact(&db, &row, &mut retry)).await;
+                    hold::capture(self.apply_sandbox_fact(&db, &row, &mut retry, pass)).await;
                 if result.is_err() {
                     if let Some(retry) = &mut retry
                         && require_raw_financial_fleet(&db).await.is_err()
@@ -143,6 +143,7 @@ impl BillingService {
         db: &Database,
         row: &EventRecord,
         retry: &mut Option<Retry>,
+        pass: &mut ApplicationPass,
     ) -> Result<(), Error> {
         let parsed = parse_event(&row.payload.bytes)?;
         if digest(&row.payload.bytes) != row.payload_digest
@@ -169,11 +170,10 @@ impl BillingService {
                     progress.success_update(None, false),
                 )
                 .await?;
-            return if update.matched_count == 1 {
-                Ok(())
-            } else {
-                Err(Error::Unavailable)
-            };
+            if update.matched_count == 0 {
+                pass.skip(row);
+            }
+            return Ok(());
         };
         *retry = Some(attempt.retry);
         if attempt.incomplete_triple {
@@ -233,7 +233,13 @@ impl BillingService {
                 },
             )
             .await;
-        finish(&mut session, result).await
+        if matches!(result, Ok(false)) {
+            // A competing booking can still be invisible to the next due query.
+            let _ = session.abort_transaction().await;
+            pass.skip(row);
+            return Ok(());
+        }
+        finish(&mut session, result.map(|_| ())).await
     }
 
     async fn apply_fact_in_session(
@@ -244,19 +250,13 @@ impl BillingService {
         parsed: &ParsedEvent,
         proof: &Proof,
         admission: FactAdmission<'_>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         super::fleet::require_raw_financial_fleet_in_session(db, session)
             .await
             .hold(Reason::FleetUnready)?;
         let events = db.collection::<EventRecord>(EVENTS);
-        let key = hold::attempt_filter(row);
-        if events
-            .find_one(key.clone())
-            .session(&mut *session)
-            .await?
-            .is_none()
-        {
-            return Err(Error::Unavailable);
+        if !hold::claim(&events, row, session).await? {
+            return Ok(false);
         }
         let fact = admission.context.fact;
         let owner = revalidate_proof(
@@ -319,7 +319,7 @@ impl BillingService {
         let applied = plan.persist(db, session, fact).await?;
         let changed = events
             .update_one(
-                key,
+                doc! {"_id":&row.receipt_id},
                 admission
                     .progress
                     .success_update(Some(admission.attempt), applied),
@@ -329,7 +329,7 @@ impl BillingService {
         if changed.modified_count != 1 {
             return Err(Error::Unavailable);
         }
-        Ok(())
+        Ok(true)
     }
 }
 

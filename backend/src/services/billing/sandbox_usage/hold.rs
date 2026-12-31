@@ -6,7 +6,7 @@ use std::{
 };
 
 use mongodb::{
-    Collection,
+    ClientSession, Collection,
     bson::{DateTime, Document, doc},
 };
 
@@ -123,6 +123,27 @@ pub(super) fn attempt_filter(row: &EventRecord) -> Document {
         "_id":&row.receipt_id,"validation_status":"validated","owner_id":&row.owner_id,
         "payload_digest":&row.payload_digest,"financial_status":{"$in":["pending","held"]},
         "next_application_fact":i64::from(row.next_application_fact),"next_attempt_at":row.next_attempt_at,
+    }
+}
+
+// A due timestamp is always below MAX. This first write takes the event
+// before shared funds or proof fences. Success replaces it and abort rolls it back.
+pub(in crate::services::billing) async fn claim(
+    events: &Collection<EventRecord>,
+    row: &EventRecord,
+    session: &mut ClientSession,
+) -> Result<bool, Error> {
+    match events
+        .update_one(
+            attempt_filter(row),
+            doc! {"$set":{"next_attempt_at":DateTime::MAX}},
+        )
+        .session(session)
+        .await
+    {
+        Ok(update) => Ok(update.modified_count == 1),
+        Err(error) if super::super::contention::is_write_conflict(&error) => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 

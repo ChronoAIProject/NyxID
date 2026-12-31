@@ -289,9 +289,12 @@ Each pass reserves half its calls for first attempts. Pending events and
 held events with untried siblings share one queue ordered by due time.
 Either queue can use the other's spare calls within the retry limits.
 Each settlement call selects the oldest due validated event in its queue,
-breaking ties by receipt ID, and attempts one unfinished fact. It starts at the stored rotation
-hint and follows the event's `fact_id` order, wrapping once and skipping facts
-with a complete matching application triple. Each fact proves its own minute.
+breaking ties by receipt ID, and attempts one unfinished fact. The transaction
+claims the event before changing shared balances. A worker that loses the claim
+uses one call and skips that event for the rest of the pass without a hold or
+warning. Fact selection starts at the stored rotation hint and follows
+the event's `fact_id` order, wrapping once and skipping facts with a complete
+matching application triple. Each fact proves its own minute.
 A missing minute or a held debit can leave its siblings eligible, including a
 refund in the same correction. Success requeues the event immediately while
 facts remain. Except for temporary funding holds and disk waiting for

@@ -1086,7 +1086,7 @@ async fn parallel_zero_remembers_only_the_winning_crossing() {
     use crate::services::billing::sandbox_standing::RestrictionHistory;
     let f = fixture("sandbox_crossing").await;
     super::standing::enable(&f).await;
-    let (_, billing, _, _, _) = ready_fact(&f).await;
+    let (_, billing, event, _, _) = ready_fact(&f).await;
     let grants = f.db.collection::<Document>("credit_grants");
     grants
         .insert_one(gift(&f, Credits::from_micros(1)))
@@ -1101,6 +1101,15 @@ async fn parallel_zero_remembers_only_the_winning_crossing() {
         .unwrap();
     let (a, b) = tokio::join!(billing.apply_sandbox_usage(), billing.apply_sandbox_usage());
     assert!(matches!(a, Ok(true)) || matches!(b, Ok(true)));
+    let row = raw_event_status(
+        &f.db.collection(EVENTS),
+        event["event_id"].as_str().unwrap(),
+    )
+    .await;
+    assert_eq!(row.financial_status, FinancialStatus::Applied);
+    assert!(
+        row.hold_reason.is_none() && row.hold_delay_ms.is_none() && row.untried_siblings.is_none()
+    );
     // No standing worker or GET ran. A rapid top-up cannot erase the start.
     let booked = grants.find_one(doc! {"_id":"gift"}).await.unwrap().unwrap();
     assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 11_560_000);
