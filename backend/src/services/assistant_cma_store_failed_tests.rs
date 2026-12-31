@@ -15,7 +15,7 @@ fn classifier_requires_one_exact_marker_and_allocating_post() {
     for route in ["/api/v1/agents", SANDBOX_ROUTE] {
         row.path = route.into();
         assert!(matches!(
-            creation_refusal(&row, 503, &headers, PROBLEM.as_bytes()),
+            creation_refusal(&row, 503, &headers, PROBLEM.as_bytes(), false),
             Some(CreationChange::Refused {
                 evidence: RefusalEvidence::ThisAttempt,
                 status: 503,
@@ -31,9 +31,9 @@ fn classifier_requires_one_exact_marker_and_allocating_post() {
         marker_headers(&["Not-Admitted-v1"]),
         marker_headers(&["not-admitted-v1 "]),
     ] {
-        assert!(creation_refusal(&row, 503, &invalid, PROBLEM.as_bytes()).is_none());
+        assert!(creation_refusal(&row, 503, &invalid, PROBLEM.as_bytes(), false).is_none());
     }
-    assert!(creation_refusal(&row, 502, &headers, PROBLEM.as_bytes()).is_none());
+    assert!(creation_refusal(&row, 502, &headers, PROBLEM.as_bytes(), false).is_none());
     for (method, path, allocates) in [
         ("POST", "/api/v1/agents", false),
         ("POST", "/api/v1/workspaces/wks_1/agents", false),
@@ -42,7 +42,7 @@ fn classifier_requires_one_exact_marker_and_allocating_post() {
         row.path = path.into();
         row.method = method.into();
         row.creates_sandbox = allocates;
-        assert!(creation_refusal(&row, 503, &headers, PROBLEM.as_bytes()).is_none());
+        assert!(creation_refusal(&row, 503, &headers, PROBLEM.as_bytes(), false).is_none());
     }
 }
 
@@ -50,7 +50,7 @@ fn classifier_requires_one_exact_marker_and_allocating_post() {
 fn classifier_requires_complete_unambiguous_problem_without_receipts() {
     let headers = marker_headers(&["not-admitted-v1"]);
     let row = creation();
-    let accepts = |body: &[u8]| creation_refusal(&row, 503, &headers, body).is_some();
+    let accepts = |body: &[u8]| creation_refusal(&row, 503, &headers, body, false).is_some();
     let problem: Value = serde_json::from_str(PROBLEM).unwrap();
     for field in ["status", "type", "code"] {
         let mut missing = problem.clone();

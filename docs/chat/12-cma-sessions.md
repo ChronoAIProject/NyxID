@@ -535,7 +535,9 @@ status in the settlement transaction. For the workspace agent creation form,
 the journal remembers the recognized CMA problem codes already audited for
 this submission key. Reacquiring and releasing the place for the same code
 does not repeat the event. A different code produces its own event even
-when the HTTP status is the same. Proxy requests still audit each release.
+when the HTTP status is the same. This includes the form's legacy 409
+`sandbox_credential_setup_required` and 422 `connection_required` as separate
+kinds. Proxy requests retain their existing audit behavior.
 
 For a new Sandbox without a covered key, the first `POST /api/v1/agents`
 of a submission releases the place on HTTP 422 with numeric `status` 422,

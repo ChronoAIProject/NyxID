@@ -566,6 +566,8 @@ enum CreationReceipt {
 enum RefusalEvidence {
     KeyedOutcome,
     ThisAttempt,
+    // Preserve the existing NoResource settlement, including after a lost reply.
+    LegacyNoResource,
 }
 
 #[derive(Clone)]
@@ -1353,6 +1355,13 @@ pub(super) fn require_available_parent(row: &AssistantCmaSandbox) -> AppResult<(
     Ok(())
 }
 
+fn refusal_code(value: &Value) -> Option<&str> {
+    value
+        .get("code")
+        .or_else(|| value.get("error"))
+        .and_then(Value::as_str)
+}
+
 fn creation_refusal_confirms_no_resource(path: &str, status: u16, value: &Value) -> bool {
     // CMA 68f26f17: sandbox trust validation precedes resource admission, but
     // follows generic idempotency reservation (which caches this refusal).
@@ -1379,10 +1388,7 @@ fn creation_refusal_confirms_no_resource(path: &str, status: u16, value: &Value)
     {
         return true;
     }
-    let code = value
-        .get("code")
-        .or_else(|| value.get("error"))
-        .and_then(Value::as_str);
+    let code = refusal_code(value);
     if status == 409 && code == Some("sandbox_credential_setup_required") {
         return true;
     }
@@ -1436,6 +1442,7 @@ fn creation_refusal(
     status: u16,
     response_headers: &http::HeaderMap,
     body: &[u8],
+    form: bool,
 ) -> Option<CreationChange> {
     // Covered keys otherwise settle only from CMA's durable outcome lookup.
     let value = if status == 503 {
@@ -1455,6 +1462,14 @@ fn creation_refusal(
     };
     let path = creation.path.as_str();
     if creation_refusal_confirms_no_resource(path, status, &value) {
+        if form && creation.creates_sandbox && path == "/api/v1/agents" {
+            // The legacy credential 409 uses "error" instead of "code".
+            return Some(CreationChange::Refused {
+                evidence: RefusalEvidence::LegacyNoResource,
+                status,
+                code: refusal_code(&value)?.to_owned(),
+            });
+        }
         return Some(CreationChange::NoResource);
     }
     if !creation.creates_sandbox
@@ -1675,7 +1690,13 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
                 }
             } else if (status != http::StatusCode::SERVICE_UNAVAILABLE
                 || (same_destination && self.setup.is_none()))
-                && let Some(change) = creation_refusal(creation, status.as_u16(), &headers, &bytes)
+                && let Some(change) = creation_refusal(
+                    creation,
+                    status.as_u16(),
+                    &headers,
+                    &bytes,
+                    self.setup.is_some(),
+                )
             {
                 change_with_ticket(&self.db, creation, change, self.setup.as_ref()).await?;
             }
@@ -2438,6 +2459,7 @@ mod tests {
                 status,
                 &http::HeaderMap::new(),
                 body.to_string().as_bytes(),
+                true,
             )
         };
         let mut row = creation();

@@ -168,6 +168,15 @@ async fn refusal_audit_counts_each_kind_once_per_submission_key() {
     assert_eq!(t.refusal_count(422).await, 1);
     assert_eq!(t.tick(&id).await["action"], "sign_in");
     assert_eq!(t.refusal_count(422).await, 1);
+    // Switching between the two sign-in problems does not reset either count.
+    t.refuse_credentials(409, false, 2).await;
+    for _ in 0..2 {
+        assert_eq!(t.tick(&id).await["action"], "sign_in");
+        assert_eq!(t.refusal_count(409).await, 1);
+    }
+    t.refuse_credentials(422, false, 1).await;
+    assert_eq!(t.tick(&id).await["action"], "sign_in");
+    assert_eq!(t.refusal_count(422).await, 1);
     let stopped = Box::pin(get(&t.state, t.p, &id, true)).await.unwrap();
     assert_eq!(stopped["status"], "cancelled");
     assert_eq!(stopped["check_first"], false);
@@ -194,7 +203,7 @@ async fn refusal_audit_counts_each_kind_once_per_submission_key() {
     t.remote.lock().unwrap().limit = true;
     assert_eq!(t.tick(&next).await["reason"], LIMIT);
     assert_eq!(t.refusal_count(429).await, 1);
-    assert_eq!(t.agent_posts().await.len(), 6);
+    assert_eq!(t.agent_posts().await.len(), 9);
     assert_eq!(t.initial().await["slot"]["used"], 0);
     t.assert_no_permission();
 }
