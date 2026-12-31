@@ -1,6 +1,8 @@
 import { test, expect, type Page } from "@playwright/test";
 import {
+  openAgentDetails,
   openAssistant,
+  openThreads,
   sendMessage,
   stopButton,
   composerInput,
@@ -103,6 +105,7 @@ test("the home composer starts a NyxBot thread: durable reload, connect link, re
   await expect(connect).toBeVisible();
   await page.reload();
   await expect(connect).toHaveAttribute("rel", "noopener noreferrer");
+  await openThreads(page);
   await conversationRow(page, "List connected services").hover();
   await page.getByRole("button", { name: "Options for List connected services" }).click();
   await page.getByRole("menuitem", { name: "Rename" }).click();
@@ -201,53 +204,42 @@ test("images a tool returns show under the reply during the turn and after reloa
   await expect(image).toHaveJSProperty("naturalWidth", 1);
 });
 
-test("the NyxBot home shows what happened, what NyxBot remembers, the roster and groups", async ({
-  page,
-}) => {
+test("Home is the composer, what happened and what is next; the rest opens from the sidebar", async ({ page }) => {
   await openAssistant(page, { faults: { nyxagentEnabled: true } });
   await expect(homeHeading(page)).toBeVisible();
-  await expect(page.getByRole("button", { name: "Home", exact: true })).toHaveAttribute(
-    "aria-current",
-    "page",
-  );
+  const newChat = page.getByRole("button", { name: "New chat", exact: true });
+  await expect(newChat).toHaveAttribute("aria-current", "page");
+  const main = page.getByRole("main");
+  await expect(main.getByRole("heading", { level: 2 })).toHaveText(["While you were away", "What's next"]);
+  await expect(main.locator("[data-home-dither]")).toHaveCount(1);
   const away = page.getByRole("region", { name: "While you were away" });
   await expect(away).toContainText("researcher");
   await expect(away).toContainText("Found 3 urgent issues: #12, #15 and #18.");
-  const memory = page.getByRole("region", { name: "What NyxBot remembers" });
-  await expect(memory).toContainText("Nothing yet");
-  const agents = page.getByRole("region", { name: "Your agents" });
-  await expect(agents.getByRole("listitem")).toHaveCount(2);
-  await expect(agents).toContainText("Tracks open GitHub issues");
-  const groups = page.getByRole("region", { name: "Crews", exact: true });
-  await expect(groups).toContainText("Put several agents in one chat");
+  await expect(page.getByRole("region", { name: "What's next" }).getByRole("link", { name: "All" })).toHaveAttribute("href", "/assistant/automations");
 
-  // NyxBot remembers across threads; the home previews it and links to Manage.
+  // What NyxBot remembers is in its details, from its sidebar row.
   await sendMessage(page, "Remember I prefer short answers");
   await expect(page.getByText("Noted. I will remember that.")).toBeVisible();
-  await page.getByRole("button", { name: "Home", exact: true }).click();
-  await expect(homeHeading(page)).toBeVisible();
-  await expect(memory).toContainText("I prefer short answers");
-  await memory.getByRole("button", { name: "Manage" }).click();
-  await page.getByRole("dialog", { name: "Agent details" }).getByRole("tab", { name: "Memory", exact: true }).click();
-  await expect(
-    page.getByRole("dialog", { name: "Agent details" }).getByRole("list", { name: "NyxBot memory" }),
-  ).toContainText("I prefer short answers");
+  const details = await openAgentDetails(page, "NyxBot");
+  await details.getByRole("tab", { name: "Memory", exact: true }).click();
+  await expect(details.getByRole("list", { name: "NyxBot memory" })).toContainText("I prefer short answers");
   await page.keyboard.press("Escape");
+  await expect(details).toHaveCount(0);
 
-  // A group made from the home shows up as a card.
-  await groups.getByRole("button", { name: "New crew" }).click();
-  const dialog = page.getByRole("dialog", { name: "New crew" });
-  await dialog.getByRole("textbox", { name: "Name", exact: true }).fill("Standup");
-  await dialog.getByRole("button", { name: "Create crew" }).click();
+  // Crews are made and listed in the sidebar.
+  await createGroup(page, "Standup", []);
+  await newChat.click();
+  await expect(homeHeading(page)).toBeVisible();
+  await nav(page).getByRole("button", { name: /^Standup/ }).click();
   await expect(page).toHaveURL(/g=nyxg-[a-f0-9]{32}/);
-  await page.getByRole("button", { name: "Home", exact: true }).click();
-  await expect(groups.getByRole("button", { name: "Open crew Standup" })).toBeVisible();
 
-  // Roster "Chat" opens the agent's latest thread.
-  await agents.getByRole("button", { name: "Chat with researcher" }).click();
+  // An agent's row opens its latest thread, as its reply on Home does.
+  await nav(page).getByRole("button", { name: /^researcher, specialist/ }).click();
   await expect(page).toHaveURL(/c=nyxa-[a-f0-9]{32}/);
-  await expect(page.getByLabel("Conversation controls").getByRole("heading", { name: "researcher", exact: true })).toBeVisible();
   await expect(composerInput(page)).toHaveAttribute("data-placeholder", "Message researcher");
+  await newChat.click();
+  await away.getByRole("button", { name: "Open researcher" }).click();
+  await expect(page.getByLabel("Conversation controls").getByRole("heading", { name: "researcher", exact: true })).toBeVisible();
 
   // Deep links still work: ?draft opens a fresh NyxBot thread, not the home.
   await page.goto("/assistant?mock=1&draft=true");
@@ -255,9 +247,51 @@ test("the NyxBot home shows what happened, what NyxBot remembers, the roster and
   await expect(homeHeading(page)).toHaveCount(0);
 });
 
+test("New chat clears only Home's message and focuses it; the logo keeps the message", async ({ page }) => {
+  await openAssistant(page, { faults: { nyxagentEnabled: true } });
+  await expect(homeHeading(page)).toBeVisible();
+  const input = composerInput(page);
+  const newChat = page.getByRole("button", { name: "New chat", exact: true });
+  // Opening the page takes no focus.
+  await expect(input).toBeVisible();
+  await expect(input).not.toBeFocused();
+
+  await nav(page).getByRole("button", { name: /^researcher, specialist/ }).click();
+  await expect(input).toHaveAttribute("data-placeholder", "Message researcher");
+  await input.fill("Draft for researcher");
+  await newChat.click();
+  await expect(homeHeading(page)).toBeVisible();
+  await expect(input).toHaveText("");
+  await expect(input).toBeFocused();
+
+  await page.keyboard.type("Draft on Home");
+  await page.getByRole("link", { name: "Plugins", exact: true }).click();
+  await expect(page).toHaveURL(/\/assistant\/plugins/);
+  await page.getByRole("link", { name: "Assistant home", exact: true }).click();
+  await expect(input).toHaveText("Draft on Home");
+  await expect(input).toBeFocused();
+
+  // Again on Home, then back from another page: cancelled each time, and for good.
+  await newChat.click();
+  await expect(input).toHaveText("");
+  await expect(input).toBeFocused();
+  await page.keyboard.type("Second draft");
+  await page.getByRole("link", { name: "Plugins", exact: true }).click();
+  await expect(page).toHaveURL(/\/assistant\/plugins/);
+  await newChat.click();
+  await expect(input).toHaveText("");
+  await expect(input).toBeFocused();
+  await page.reload();
+  await expect(homeHeading(page)).toBeVisible();
+  await expect(input).toHaveText("");
+
+  await nav(page).getByRole("button", { name: /^researcher, specialist/ }).click();
+  await expect(input).toHaveText("Draft for researcher");
+});
+
 async function createGroup(page: Page, name: string, extra: string[]) {
   await nav(page).getByRole("button", { name: "Create new agent" }).click();
-  await page.getByRole("menuitem", { name: "Crew" }).click();
+  await page.getByRole("menuitem", { name: "Personal crew", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "New crew" });
   // NyxBot is preselected.
   await expect(dialog.getByRole("checkbox", { name: /NyxBot/ })).toBeChecked();
@@ -409,7 +443,7 @@ test("a thread that came from a chat app shows its source, bot and platform", as
   const nyxbot = nav(page).getByRole("button", { name: /^NyxBot —/ });
   await nyxbot.focus();
   await nyxbot.press("Enter");
-  const threads = page.getByRole("complementary", { name: "Threads", exact: true });
+  const threads = await openThreads(page);
   const section = threads.getByRole("button", { name: "Private Telegram chat on Telegram, 1 thread", exact: true });
   await expect(section).toHaveAttribute("aria-expanded", "true");
   await expect(threads.getByText("Telegram · Bot: Telegram bot", { exact: true })).toBeVisible();
@@ -427,7 +461,7 @@ test("mobile drawer: a crew created from the drawer's Create new agent menu open
   await openAssistant(page, { faults: { nyxagentEnabled: true } });
   await page.getByRole("button", { name: "Open chats" }).click();
   await nav(page).last().getByRole("button", { name: "Create new agent" }).click();
-  await page.getByRole("menuitem", { name: "Crew" }).click();
+  await page.getByRole("menuitem", { name: "Personal crew", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "New crew" });
   await dialog.getByRole("textbox", { name: "Name", exact: true }).fill("Pocket crew");
   // Clicks inside the dialog must not close the drawer that owns it.
@@ -477,18 +511,14 @@ test("agents get a display name and persona, shown with their @handle everywhere
   await expect(page.getByRole("dialog", { name: "Agent details" })).toHaveCount(0);
 
   // NyxBot can have one too (its @handle stays NyxBot).
-  await page.getByRole("button", { name: "Home", exact: true }).click();
-  await page.getByRole("region", { name: "What NyxBot remembers" }).getByRole("button", { name: "Manage" }).click();
-  const nyxProfile = page.getByRole("dialog", { name: "Agent details" }).getByRole("form", { name: "Profile" });
+  const nyxProfile = (await openAgentDetails(page, "NyxBot")).getByRole("form", { name: "Profile" });
   await nyxProfile.getByRole("textbox", { name: "Display name" }).fill("Nyx");
   await saveAgentDetails(page);
   if (await page.getByRole("dialog", { name: "Agent details" }).isVisible())
     await page.getByRole("dialog", { name: "Agent details" }).getByRole("button", { name: "Close agent details" }).click();
   await expect(page.getByRole("dialog", { name: "Agent details" })).toHaveCount(0);
   await expect(nav(page).getByRole("button", { name: "Nyx (@NyxBot) — your personal agent" })).toBeVisible();
-  const roster = page.getByRole("region", { name: "Your agents" });
-  await expect(roster.getByRole("button", { name: "Chat with Nyx" })).toBeVisible();
-  await expect(roster.getByRole("button", { name: "Chat with Luna" })).toBeVisible();
+  await expect(nav(page).getByRole("button", { name: "Luna (@writer), specialist, Idle" })).toBeVisible();
 
   // Groups show display names and still mention by @handle.
   await createGroup(page, "Docs", ["Luna"]);

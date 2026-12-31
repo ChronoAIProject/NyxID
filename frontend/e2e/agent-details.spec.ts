@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { openAssistant } from "./helpers";
+import { openAgentDetails, openAssistant } from "./helpers";
 
 test.beforeEach(async ({ page }) => {
   await page.route("**/api/v1/assistant/nyxagent/machines?**", route => route.fulfill({ json: [] }));
@@ -9,9 +9,7 @@ test.beforeEach(async ({ page }) => {
 
 async function openResearcherDetails(page: Page) {
   await openAssistant(page, { faults: { nyxagentEnabled: true } });
-  await page.getByRole("region", { name: "Your agents" }).getByRole("button", { name: "Chat with researcher" }).click();
-  await page.getByRole("button", { name: "Agent details", exact: true }).and(page.getByTitle("Agent details", { exact: true })).click();
-  return page.getByRole("dialog", { name: "Agent details" });
+  return openAgentDetails(page, "researcher");
 }
 
 for (const width of [390, 1280]) {
@@ -58,7 +56,7 @@ for (const width of [390, 1280]) {
     await expect(bar).toHaveCount(0);
     await sheet.getByRole("button", { name: "Close agent details" }).click();
     await page.reload();
-    await page.getByRole("button", { name: "Agent details", exact: true }).and(page.getByTitle("Agent details", { exact: true })).click();
+    await openAgentDetails(page, "researcher");
     await expect(instructions).toHaveValue("Review urgent issues carefully.");
     await sheet.getByRole("tab", { name: "Access", exact: true }).click();
     await expect(sheet.getByRole("combobox", { name: "Agent approval behavior" })).toHaveText("Ask every time");
@@ -372,7 +370,7 @@ for (const width of [390, 1280]) {
 }
 
 for (const layout of ["expanded", "rail", "mobile"] as const) {
-  for (const kind of ["Personal agent", "Crew"] as const) {
+  for (const kind of ["Personal agent", "Personal crew"] as const) {
     test(`Creation returns keyboard focus after ${kind} closes in the ${layout} sidebar`, async ({ page }) => {
       await page.setViewportSize({ width: layout === "mobile" ? 390 : 1280, height: 900 });
       await openAssistant(page, { faults: { nyxagentEnabled: true } });
@@ -382,11 +380,11 @@ for (const layout of ["expanded", "rail", "mobile"] as const) {
       await trigger.focus();
       await page.keyboard.press("Enter");
       await page.keyboard.press("Home");
-      if (kind === "Crew") await page.keyboard.press("End");
+      if (kind === "Personal crew") await page.keyboard.press("ArrowDown");
       await expect(page.getByRole("menuitem", { name: kind, exact: true })).toBeFocused();
       await page.keyboard.press("Enter");
-      const dialog = page.getByRole("dialog", { name: kind === "Crew" ? "New crew" : "New agent", exact: true });
-      await expect(kind === "Crew" ? dialog.getByRole("combobox", { name: "Ownership", exact: true }) : dialog.getByRole("textbox", { name: "Name", exact: true })).toBeFocused();
+      const dialog = page.getByRole("dialog", { name: kind === "Personal crew" ? "New crew" : "New agent", exact: true });
+      await expect(dialog.getByRole("textbox", { name: "Name", exact: true })).toBeFocused();
       await page.keyboard.press("Escape");
       await expect(dialog).toHaveCount(0);
       await expect(trigger).toBeVisible();
@@ -396,7 +394,7 @@ for (const layout of ["expanded", "rail", "mobile"] as const) {
   }
 }
 
-for (const kind of ["Personal agent", "Crew"] as const) {
+for (const kind of ["Personal agent", "Personal crew"] as const) {
   test(`Creation keeps focus off the opener after ${kind} succeeds`, async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 900 });
     await openAssistant(page, { faults: { nyxagentEnabled: true } });
@@ -405,12 +403,12 @@ for (const kind of ["Personal agent", "Crew"] as const) {
     await page.keyboard.press("Enter");
     await page.getByRole("menuitem", { name: kind, exact: true }).focus();
     await page.keyboard.press("Enter");
-    const dialog = page.getByRole("dialog", { name: kind === "Crew" ? "New crew" : "New agent", exact: true });
-    await dialog.getByRole("textbox", { name: "Name", exact: true }).fill(kind === "Crew" ? "Keyboard crew" : "keyboard-agent");
-    if (kind === "Personal agent") await dialog.getByRole("textbox", { name: "Role", exact: true }).fill("Checks keyboard flow");
-    await dialog.getByRole("button", { name: kind === "Crew" ? "Create crew" : "Create agent", exact: true }).focus();
+    const dialog = page.getByRole("dialog", { name: kind === "Personal crew" ? "New crew" : "New agent", exact: true });
+    await dialog.getByRole("textbox", { name: "Name", exact: true }).fill(kind === "Personal crew" ? "Keyboard crew" : "keyboard-agent");
+    if (kind === "Personal agent") await dialog.getByRole("textbox", { name: "What should it do?", exact: true }).fill("Checks keyboard flow");
+    await dialog.getByRole("button", { name: kind === "Personal crew" ? "Create crew" : "Create keyboard-agent", exact: true }).focus();
     await page.keyboard.press("Enter");
-    await expect(page).toHaveURL(kind === "Crew" ? /g=nyxg-[a-f0-9]{32}/ : /c=nyxa-[a-f0-9]{32}/);
+    await expect(page).toHaveURL(kind === "Personal crew" ? /g=nyxg-[a-f0-9]{32}/ : /c=nyxa-[a-f0-9]{32}/);
     await expect(dialog).toHaveCount(0);
     await expect.poll(() => page.evaluate(() => document.body.style.pointerEvents)).not.toBe("none");
     // Let the delayed modal autofocus complete before checking that it stayed in chat.

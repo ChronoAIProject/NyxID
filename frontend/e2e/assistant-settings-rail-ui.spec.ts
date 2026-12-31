@@ -283,8 +283,8 @@ for (const mode of ["light", "dark"] as const) {
           }
         }
         if (label === "Display") {
-          for (const title of ["Text size", "Spacing", "Chat content width"]) {
-            await accountSection(page, title === "Chat content width" ? "display/layout" : "display");
+          for (const title of ["Text size", "Spacing", "Assistant content width"]) {
+            await accountSection(page, title === "Assistant content width" ? "display/layout" : "display");
             const slider = tab.getByRole("slider", {
               name: title,
               exact: true,
@@ -312,7 +312,7 @@ for (const mode of ["light", "dark"] as const) {
         await capture(page, `settings-${mode}-${width}-${label.toLowerCase()}`);
         if (label === "Display") {
           await tab
-            .getByRole("slider", { name: "Chat content width", exact: true })
+            .getByRole("slider", { name: "Assistant content width", exact: true })
             .scrollIntoViewIfNeeded();
           await capture(page, `settings-${mode}-${width}-display-layout`);
         }

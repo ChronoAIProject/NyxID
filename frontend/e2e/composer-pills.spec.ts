@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { composerInput, conversationRow, openAssistant, sendMessage, stopButton } from "./helpers";
+import { composerInput, conversationRow, openAssistant, openThreads, sendMessage, stopButton } from "./helpers";
 
 async function attach(page: import("@playwright/test").Page) {
   await page
@@ -117,17 +117,18 @@ test("draft restoration keeps undo history isolated between chats", async ({ pag
   await sendMessage(page, "GitHub");
   await expect(page).toHaveURL(/c=nyxa-/);
   await expect(stopButton(page)).not.toBeVisible();
-  await page.getByRole("button", { name: "New chat with NyxBot", exact: true }).click();
+  await (await openThreads(page)).getByRole("button", { name: "New chat with NyxBot", exact: true }).click();
   await sendMessage(page, "Stripe");
-  await expect(conversationRow(page, "Stripe")).toBeVisible();
   await expect(stopButton(page)).not.toBeVisible();
   const input = composerInput(page);
   await input.fill("Draft for Stripe");
+  await openThreads(page);
   await conversationRow(page, "GitHub").click();
   await expect(input).toHaveText("");
   await input.fill("Draft for GitHub");
   await input.press("ControlOrMeta+z");
   await expect(input).toHaveText("");
+  await openThreads(page);
   await conversationRow(page, "Stripe").click();
   await expect(input).toHaveText("Draft for Stripe");
   await input.press("ControlOrMeta+z");

@@ -51,7 +51,7 @@ test.describe("assistant sidebar navigation", () => {
         if (avatarNode) expect(await avatarNode.evaluate(node => node.isConnected)).toBe(true);
       }
       for (let round = 0; round < 2; round += 1) {
-        const home = page.getByRole("button", { name: "Home", exact: true });
+        const home = page.getByRole("button", { name: "New chat", exact: true });
         await home.click();
         await expect(home).toHaveAttribute("aria-current", "page");
         expect(await nyxbotNode.evaluate(node => node.isConnected)).toBe(true);

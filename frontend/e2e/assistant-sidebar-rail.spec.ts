@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { openAccountMenu, openAssistant, sendMessage } from "./helpers";
+import { composerInput, openAccountMenu, openAssistant, sendMessage } from "./helpers";
 
 test("the sidebar hides to a rail of destinations and agents, and comes back", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 800 });
@@ -11,8 +11,11 @@ test("the sidebar hides to a rail of destinations and agents, and comes back", a
   const rail = page.getByRole("navigation", { name: "Workspace and agents" });
   await expect(rail).toBeVisible();
   await expect(page.getByRole("navigation", { name: "Agents and conversations" })).toHaveCount(0);
-  for (const name of ["Home", "Automations", "Machines", "Plugins"]) {
-    await expect(rail.getByRole(name === "Home" ? "button" : "link", { name, exact: true })).toBeVisible();
+  const newChat = rail.getByRole("button", { name: "New chat", exact: true });
+  await expect(newChat).toBeVisible();
+  await expect(newChat).not.toHaveAttribute("aria-current", "page");
+  for (const name of ["Automations", "Machines", "Plugins"]) {
+    await expect(rail.getByRole("link", { name, exact: true })).toBeVisible();
   }
   await expect(rail.getByRole("button", { name: "Create new agent" })).toBeVisible();
 
@@ -37,6 +40,11 @@ test("the sidebar hides to a rail of destinations and agents, and comes back", a
   // The choice survives a reload; showing it again restores the full sidebar.
   await page.reload();
   await expect(page.getByRole("navigation", { name: "Workspace and agents" })).toBeVisible();
+  // New chat is Home here too, and only it is marked as the open page.
+  await newChat.click();
+  await expect(newChat).toHaveAttribute("aria-current", "page");
+  await expect(rail.locator('[aria-current="page"]')).toHaveCount(1);
+  await expect(composerInput(page)).toBeFocused();
   await page.getByRole("button", { name: "Show sidebar" }).click();
   await expect(page.getByRole("navigation", { name: "Agents and conversations" })).toBeVisible();
   await expect(page.getByRole("navigation", { name: "Workspace and agents" })).toHaveCount(0);

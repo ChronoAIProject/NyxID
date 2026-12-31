@@ -1,10 +1,13 @@
 import { expect, test } from "@playwright/test";
 
-for (const levels of [1, 2, 3]) {
+for (const [levels, contentWidth] of [[1, 1600], [2, 1600], [3, 1600], [1, 758]] as const) {
   const nested = levels > 1;
-  test(`four products fit across the team map (${levels} levels)`, async ({ page }) => {
+  const wide = contentWidth === 1600;
+  test(`four products ${wide ? "fit across" : "wrap inside"} the team map (${levels} levels, ${contentWidth}px)`, async ({ page }) => {
     const workspace = "wsp_00000000000000000000000000";
     await page.setViewportSize({ width: 1440, height: 900 });
+    // The map follows the content width every Assistant page shares.
+    await page.addInitScript(width => localStorage.setItem("nyxid.theme", JSON.stringify({ version: 2, state: { chatContentWidth: width } })), contentWidth);
     await page.route(/^https?:\/\/(?!localhost:)/, route => route.abort());
     await page.route("**/api/v1/assistant/nyxagent/**", route => route.fulfill({ json: null }));
     await page.addInitScript(() => {
@@ -82,6 +85,18 @@ for (const levels of [1, 2, 3]) {
     const boxes = await map.locator("section[aria-label]:not([aria-describedby])").evaluateAll(elements =>
       elements.map(el => el.getBoundingClientRect()));
     expect(boxes).toHaveLength(4);
+    if (!wide) {
+      const frame = (await map.boundingBox())!;
+      expect(frame.width).toBeLessThanOrEqual(contentWidth);
+      expect(new Set(boxes.map(box => Math.round(box.y))).size).toBeGreaterThan(1);
+      for (const [i, box] of boxes.entries()) {
+        expect(box.left).toBeGreaterThanOrEqual(frame.x);
+        expect(box.right).toBeLessThanOrEqual(frame.x + frame.width);
+        for (const other of boxes.slice(0, i))
+          expect(box.x >= other.right || other.x >= box.right || box.y >= other.bottom || other.y >= box.bottom).toBe(true);
+      }
+      return;
+    }
     for (const [i, box] of boxes.entries()) {
       expect(box.y).toEqual(boxes[0]!.y);
       expect(box.bottom).toBeLessThanOrEqual(900);

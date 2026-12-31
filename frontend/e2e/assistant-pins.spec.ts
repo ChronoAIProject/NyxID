@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { conversationRow, openAssistant, sendMessage, stopButton, waitForAssistantNavigation } from "./helpers";
+import { conversationRow, openAssistant, openThreads, sendMessage, stopButton, waitForAssistantNavigation } from "./helpers";
 
 const titles = ["First pin candidate", "Second pin candidate", "Newest conversation"];
 
@@ -22,17 +22,18 @@ async function showChats(page: Page) {
     await expect(list).toBeVisible();
     return drawer;
   }
-  const nav = page.getByRole("navigation", { name: "Agents and conversations" });
-  await expect(nav.or(page.getByRole("button", { name: "Open chats" })).first()).toBeVisible();
-  if (!(await nav.isVisible())) await page.getByRole("button", { name: "Open chats" }).click();
-  await expect(nav).toBeVisible();
-  const threads = page.getByRole("complementary", { name: "Threads", exact: true });
-  if (page.viewportSize()!.width >= 1024 && new URL(page.url()).pathname === "/assistant" && !(await threads.isVisible())) {
-    await nav.getByRole("button", { name: /^NyxBot —/ }).click();
-    await expect(threads).toBeVisible();
+  const { searchParams } = new URL(page.url());
+  if (!searchParams.has("c") && !searchParams.has("draft")) {
+    await page.getByRole("navigation", { name: "Agents and conversations" }).getByRole("button", { name: /^NyxBot —/ }).click();
   }
-  if (await threads.isVisible()) return threads;
-  return nav;
+  return openThreads(page);
+}
+
+/** Closes the desktop menu, which covers part of the chat; the drawer closes with its thread. */
+async function hideChats(page: Page) {
+  if (page.viewportSize()!.width < 768) return;
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog", { name: "Threads with NyxBot", exact: true })).toHaveCount(0);
 }
 
 async function togglePin(page: Page, title: string, pinned = false, focusAfter?: Locator) {
@@ -63,7 +64,7 @@ async function expectTopicOrder(group: Locator, titles: string[]) {
 async function seedParentChatTopics(page: Page) {
   await openAssistant(page, { faults: { nyxagentEnabled: true } });
   await page.evaluate(() => {
-    const key = "nyxagent-http-fixture-v4";
+    const key = "nyxagent-http-fixture-v5";
     const state = JSON.parse(sessionStorage.getItem(key)!);
     const source = state.rows.find(([, row]: [string, { history: { conversation: { channel: unknown } } }]) => row.history.conversation.channel);
     const topics = ["Engineering", "Support"].flatMap((parent, parentIndex) => Array.from({ length: 4 }, (_, index) => {
@@ -149,6 +150,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
       await expect(stopButton(page)).not.toBeVisible();
       await showChats(page);
       await expect(conversationRow(page, title)).toBeVisible();
+      await hideChats(page);
     }
     const selectedUrl = page.url();
     await expectOrder(page, [titles[2]!, titles[1]!, titles[0]!]);
@@ -164,13 +166,16 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
     await expectOrder(page, [titles[1]!, titles[0]!, titles[2]!]);
     await expect(conversationRow(page, titles[2]!)).toHaveAttribute("aria-current", "page");
     if (viewport.width < 768) await page.getByRole("button", { name: "Back to workspace", exact: true }).click();
+    else await hideChats(page);
     await page.getByRole("link", { name: "Automations", exact: true }).click();
     await expect(page).toHaveURL(/\/assistant\/automations/);
     await waitForAssistantNavigation(page);
     if (viewport.width < 768) await page.getByRole("button", { name: "Open chats", exact: true }).click();
-    await page.getByRole("button", { name: "Home", exact: true }).click();
+    await page.getByRole("button", { name: "New chat", exact: true }).click();
+    await waitForAssistantNavigation(page);
     await showChats(page);
     await conversationRow(page, titles[2]!).click();
+    await expect(page).toHaveURL(/[?&]c=nyxa-/);
     await expectOrder(page, [titles[1]!, titles[0]!, titles[2]!]);
 
     await togglePin(page, titles[0]!, true);
@@ -193,7 +198,7 @@ test("channel pins stay within their bot across keyboard actions, reload and Sho
   await openAssistant(page, { faults: { nyxagentEnabled: true } });
   // Extend the existing HTTP fixture's durable history, keeping its real schema.
   await page.evaluate(() => {
-    const key = "nyxagent-http-fixture-v4";
+    const key = "nyxagent-http-fixture-v5";
     const state = JSON.parse(sessionStorage.getItem(key)!);
     const source = state.rows.find(([, row]: [string, { history: { conversation: { channel: unknown } } }]) => row.history.conversation.channel);
     const extra = [];

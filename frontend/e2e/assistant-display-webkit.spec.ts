@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { composerInput, openAccountMenu, openAssistant } from "./helpers";
+import { composerInput, openAccountMenu, openAssistant, selectAccountSection } from "./helpers";
 
 test.use({ browserName: "webkit", viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
 
@@ -9,7 +9,7 @@ test("iOS inputs keep the zoom-prevention minimum and grow with larger text", as
     await openAccountMenu(page);
     await page.getByRole("menuitem", { name: "Settings", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "Account Settings" });
-    await dialog.getByRole("tab", { name: "Display", exact: true }).click();
+    await selectAccountSection(page, "Display");
     const slider = dialog.getByRole("slider", { name: "Text size", exact: true });
     await slider.press(key);
     await expect(slider).toHaveValue(String(scale));

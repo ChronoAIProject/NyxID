@@ -80,7 +80,7 @@ for (const historyCount of [0, 40]) for (const viewport of [{ width: 1440, heigh
     await expect(overview.getByRole("heading", { name: "Members", exact: true })).toBeAttached();
     if (viewport.width >= 768) {
       await expect(page.getByRole("link", { name: "Learn", exact: true })).toHaveAttribute("aria-current", "page");
-      await expect(page.getByRole("button", { name: "Home", exact: true })).not.toHaveAttribute("aria-current", "page");
+      await expect(page.getByRole("button", { name: "New chat", exact: true })).not.toHaveAttribute("aria-current", "page");
     }
     await capture(page, info, "prestart-top");
     if (viewport.width === 1440 && !diagnostic) {

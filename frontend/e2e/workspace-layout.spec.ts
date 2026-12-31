@@ -22,8 +22,10 @@ test("workspace navigation stays mounted and themed across chats and pages", asy
     const link = sidebar.getByRole("link", { name });
     await link.click();
     await expect(link).toHaveAttribute("aria-current", "page");
+    // The link is current as soon as it is pressed; wait for its page.
+    await expect(page.getByRole("main").getByRole("heading", { level: 1 })).toBeVisible();
     await nyxbot.click();
-    await expect(page.getByRole("complementary", { name: "Threads", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Threads with NyxBot", exact: true })).toBeVisible();
     expect(await learn.evaluate((row, initial) => row === initial, original)).toBe(true);
     expect(await theme.evaluate(changes => changes.filter(value => !value.includes("assistant-display")))).toEqual([]);
   }

@@ -55,13 +55,12 @@ async function expectPendingFocus(page: Page, control: Locator, writes: string[]
   await expect.poll(() => writes.length).toBe(count);
 }
 
-async function stubHome(page: Page, { initiallyHidden = false, failShowOnce = false, holdWrite, firstRun = false, titles = ["Research a topic"], agents = [] }: {
+async function stubHome(page: Page, { initiallyHidden = false, failShowOnce = false, holdWrite, firstRun = false, titles = ["Research a topic"] }: {
   initiallyHidden?: boolean;
   failShowOnce?: boolean;
   holdWrite?: Promise<void>;
   firstRun?: boolean;
   titles?: readonly string[];
-  agents?: readonly { readonly id: string }[];
 } = {}) {
   // Test mode installs an in-memory assistant transport even without ?mock=1.
   // Keep these checks on the real HTTP client and page.route boundary instead.
@@ -90,8 +89,7 @@ async function stubHome(page: Page, { initiallyHidden = false, failShowOnce = fa
         capabilities: { billing_available: false, enabled_features: ["experimental:ai-assistant", "assistant:nyxagent-engine"] },
       },
       "/public/config": {}, "/orgs": { orgs: [], organizations: [] },
-      "/assistant/nyxagent/agents": { agents, limits },
-      ...Object.fromEntries(agents.map(agent => [`/assistant/nyxagent/agents/${agent.id}`, { agent }])),
+      "/assistant/nyxagent/agents": { agents: [], limits },
       "/assistant/nyxagent/credit-notice": null,
       "/assistant/nyxagent/settings": limits,
       "/assistant/nyxagent/groups": { groups: [] },
@@ -243,7 +241,7 @@ for (const width of [1440, 390])
       });
     }
 
-test("suggestions that do not fit page with arrows beside the row, never over Hide", async ({ page }) => {
+test("suggestions that do not fit page with arrows on a line under the row, never over Hide", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 900 });
   await page.addInitScript(() => {
     localStorage.setItem("nyxid.language", "en");
@@ -262,9 +260,14 @@ test("suggestions that do not fit page with arrows beside the row, never over Hi
   await expect(row).toHaveAttribute("data-scroll-edges", "right");
   await expect(previous).toHaveAttribute("aria-disabled", "true");
   await expect(more).toHaveAttribute("aria-disabled", "false");
-  const boxes = await Promise.all([row, previous, more, hide].map(control => control.boundingBox()));
-  for (let index = 1; index < boxes.length; index++)
-    expect(boxes[index - 1]!.x + boxes[index - 1]!.width).toBeLessThanOrEqual(boxes[index]!.x + 0.5);
+  const [list, ...controls] = await Promise.all([row, previous, more, hide].map(control => control.boundingBox()));
+  for (const [index, box] of controls.entries()) {
+    expect(box!.y).toBeGreaterThanOrEqual(list!.y + list!.height);
+    expect(box!.y).toBeCloseTo(controls[0]!.y, 0);
+    expect(box!.height).toBeCloseTo(28, 0);
+    if (index) expect(controls[index - 1]!.x + controls[index - 1]!.width).toBeLessThanOrEqual(box!.x + 0.5);
+  }
+  expect(controls[2]!.x + controls[2]!.width).toBeCloseTo(list!.x + list!.width - 4, 0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 
   // The end of the row is reachable, and the arrow there keeps focus.
@@ -296,41 +299,56 @@ test("suggestions that do not fit page with arrows beside the row, never over Hi
   expect(fixture.unexpected).toEqual([]);
 });
 
-// Two columns leave the tile alone after an even number of specialists; one column always does.
-for (const { width, specialists, alone } of [
-  { width: 1580, specialists: 2, alone: true },
-  { width: 390, specialists: 2, alone: true },
-  { width: 1580, specialists: 1, alone: false },
-]) {
-  test(`Create new agent is as tall as a card ${alone ? "alone on its row" : "beside one"} (${width})`, async ({ page }) => {
-    await page.setViewportSize({ width, height: 1000 });
-    await page.addInitScript(() => localStorage.setItem("nyxid.language", "en"));
-    const agent = (id: string, kind: "nyxbot" | "specialist") => ({
-      id, kind, name: kind === "nyxbot" ? "NyxBot" : id, status: "idle",
-      owner_id: "suggestions-owner", owner_kind: "person", created_at: at, last_active_at: at,
-    });
-    const fixture = await stubHome(page, {
-      agents: [agent("nyxbot", "nyxbot"), ...["scout", "writer"].slice(0, specialists).map(id => agent(id, "specialist"))],
-    });
-    await page.goto("/assistant", { waitUntil: "domcontentloaded" });
-    const tile = page.getByRole("main").getByRole("button", { name: "Create new agent", exact: true });
-    await expect(tile).toBeVisible();
-    const cards = page.getByRole("main").getByRole("listitem")
-      .filter({ has: page.getByRole("button", { name: /^Chat with / }) });
-    await expect(cards).toHaveCount(specialists + 1);
-    const box = (await tile.boundingBox())!;
-    const last = (await cards.last().boundingBox())!;
-    if (alone) {
-      expect(box.y).toBeGreaterThan(last.y + last.height);
-      expect(box.height).toBeGreaterThanOrEqual(158);
-    } else {
-      expect(box.y).toBeCloseTo(last.y, 0);
-      expect(box.height).toBeCloseTo(last.height, 0);
-    }
-    expect(box.width).toBeCloseTo(last.width, 0);
-    expect(fixture.unexpected).toEqual([]);
+test("Hide moves under the row when it alone does not fit, without arrows or jitter", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.addInitScript(() => {
+    localStorage.setItem("nyxid.language", "en");
+    localStorage.setItem("nyxid.theme", JSON.stringify({ version: 2, state: { mode: "light", motion: "reduce" } }));
   });
-}
+  const fixture = await stubHome(page, { titles: ["Research a topic", "Plan my week", "Draft an email"] });
+  await page.goto("/assistant", { waitUntil: "domcontentloaded" });
+  const row = page.getByRole("list", { name: "Suggested next steps" });
+  const hide = page.getByRole("button", { name: "Hide", exact: true });
+  const arrows = page.getByRole("button", { name: /^(Previous|More) suggestions$/ });
+  await expect(hide).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
+  const chips = await row.evaluate(list =>
+    list.lastElementChild!.getBoundingClientRect().right - list.firstElementChild!.getBoundingClientRect().left);
+  const button = (await hide.boundingBox())!.width;
+
+  // Narrows the column around the exact widths at which each line stops fitting.
+  const setLine = (width: number) => row.evaluate((list, width) => { list.parentElement!.style.width = `${width}px`; }, width);
+  const layout = async () => {
+    const [list, control] = [(await row.boundingBox())!, (await hide.boundingBox())!];
+    return { under: control.y >= list.y + list.height, right: list.x + list.width, end: control.x + control.width, arrows: await arrows.count() };
+  };
+  // Chips, 8px around them, then a 6px gap, Hide and its 4px end.
+  const together = Math.ceil(chips + 8 + button + 10);
+  const alone = Math.ceil(chips + 8);
+  for (const [line, under, count] of [
+    [together + 1, false, 0], [together - 2, true, 0], [alone + 1, true, 0], [alone - 4, true, 2],
+    [alone + 1, true, 0], [together + 1, false, 0],
+  ] as const) {
+    await setLine(line);
+    await expect.poll(async () => { const { under, arrows } = await layout(); return { under, arrows }; }, { message: `${line}px` }).toEqual({ under, arrows: count });
+    // The answer is final: the next frames keep it.
+    const changes = await row.evaluate(async list => {
+      let changes = 0;
+      const observer = new MutationObserver(records => { changes += records.length; });
+      observer.observe(list.parentElement!, { attributes: true, childList: true, subtree: true });
+      for (let frame = 0; frame < 20; frame++) await new Promise(requestAnimationFrame);
+      observer.disconnect();
+      return changes;
+    });
+    expect(changes, `${line}px`).toBe(0);
+    if (!count) expect(await row.evaluate(list => list.scrollWidth <= list.clientWidth)).toBe(true);
+  }
+  // On one line Hide ends it, level with the chips.
+  const box = (await hide.boundingBox())!, list = (await row.boundingBox())!;
+  expect(box.x).toBeGreaterThanOrEqual(list.x + list.width);
+  expect(box.y + box.height / 2).toBeCloseTo(list.y + list.height / 2, 0);
+  expect(fixture.unexpected).toEqual([]);
+});
 
 test("failed Show keeps focus and retries once (390, dark, en)", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 900 });

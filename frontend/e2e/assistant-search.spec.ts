@@ -37,7 +37,8 @@ test("search reaches pages, settings and theme commands, and opens with the keyb
   await expect(dialog.getByRole("option")).toHaveCount(1);
   await dialog.getByRole("option", { name: /Settings: Display/ }).click();
   const settings = page.getByRole("dialog", { name: "Account Settings" });
-  await expect(settings.getByRole("tab", { name: "Display" })).toHaveAttribute("data-state", "active");
+  await expect(settings.getByRole("heading", { name: "Display", exact: true }).first()).toBeVisible();
+  await expect(settings.getByRole("slider", { name: "Text size", exact: true })).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(settings).toHaveCount(0);
 

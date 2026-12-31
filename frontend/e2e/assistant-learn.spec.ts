@@ -36,7 +36,7 @@ test.describe("fixture skillset journeys (controlled HTTP, no live Ornn or model
       expect(state.attachments()).toBe(0); expect(state.launches).toHaveLength(0);
     });
   }
-  test("Learn preserves Home draft, starts once, delivers and restores the pinned thread", async ({ page }) => {
+  test("Learn starts once, delivers and restores the pinned thread; the logo keeps Home's draft and New chat clears it", async ({ page }) => {
     const state = await fixture(page, { skillset: true }); await page.goto("/assistant");
     await composerInput(page).fill("Home draft remains private and unchanged.");
     await page.getByRole("link", { name: "Learn", exact: true }).click();
@@ -52,7 +52,12 @@ test.describe("fixture skillset journeys (controlled HTTP, no live Ornn or model
     await page.getByText("Workflow overview", { exact: true }).click();
     await expect(page.getByText("Keep this final author section visible.")).toBeVisible();
     expect(state.attachments()).toBe(1); expect(state.launches).toHaveLength(1);
-    await page.getByRole("button", { name: "Home", exact: true }).click(); await expect(composerInput(page)).toContainText("Home draft remains private and unchanged.");
+    await page.getByRole("link", { name: "Assistant home", exact: true }).click();
+    await expect(composerInput(page)).toHaveText("Home draft remains private and unchanged."); await expect(composerInput(page)).toBeFocused();
+    await page.getByRole("link", { name: "Learn", exact: true }).click(); await expect(page).toHaveURL(/\/assistant\/learn$/);
+    await page.getByRole("button", { name: "New chat", exact: true }).click();
+    await expect(composerInput(page)).toBeEmpty(); await expect(composerInput(page)).toBeFocused();
+    await page.reload(); await expect(composerInput(page)).toBeEmpty();
   });
   for (const attachment of ["different_pin", "capacity_full"] as const) {
     test(`${attachment} offers management and performs no Start`, async ({ page }) => {

@@ -29,7 +29,7 @@ test("an open desktop docks beside the chat behind a draggable divider", async (
   const main = (await page.getByRole("main").boundingBox())!;
   expect((await column.boundingBox())!.width).toBeCloseTo(main.width * 0.5, -1);
   // Two resizers stand at the top: the chat width grips and the split divider.
-  await expect(page.getByRole("separator", { name: "Resize chat content from right" })).toBeAttached();
+  await expect(page.getByRole("separator", { name: "Resize content from right" })).toBeAttached();
   const divider = page.getByRole("separator", { name: "Resize preview column" });
   await expect(divider).toHaveAttribute("aria-valuenow", "50");
   const grip = (await divider.boundingBox())!;
