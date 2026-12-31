@@ -213,7 +213,6 @@ impl RestrictionHistory {
             && baseline.is_some()
             && !self.needs_transition(reason);
         if renewal
-            && reason == Reason::CreditsExhausted
             && (plan.fresh_until(at).is_some() || wallet.pending_lago_debits == Credits::ZERO)
         {
             return Ok(None);

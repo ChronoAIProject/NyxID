@@ -348,12 +348,14 @@ pair saved at the last full refresh. Consumption distinguishes a top-up and
 invoice of equal size. When both are unchanged, recheck the claim, balance
 and eligible gifts in the publication transaction. If still restricted,
 open the period at the recorded time, remove the marker and publish once.
-Only continuing `credits_exhausted` with a valid pair can reuse a fresh
-snapshot. Moving from `wallet_on_hold` to exhaustion requires a new check
-and keeps the same restriction start revision. A partial refresh cannot
-renew a restriction. If credit is still exhausted, return 503 until a full
-refresh restores the pair. A stale wallet with unsent usage can verify a follow-up
-GET the same way as the initial confirmation.
+
+While the same restriction continues (`wallet_on_hold` or
+`credits_exhausted`), GET and the worker reuse a fresh snapshot with a
+valid pair and no pending crossing. Moving from hold to exhaustion requires
+a new provider read and keeps the same restriction start revision. A partial
+refresh cannot renew a restriction. If the restriction still applies, return
+503 until a full refresh restores the pair. A stale wallet with unsent usage
+can verify a follow-up GET the same way as the initial confirmation.
 This check leaves the shared balance and sync time untouched.
 
 When confirmation is needed, a missing pair, a difference or provider

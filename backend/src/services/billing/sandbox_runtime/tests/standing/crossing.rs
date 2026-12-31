@@ -469,6 +469,46 @@ async fn unselected_owner_has_no_confirmation_read_or_new_wallet_fields() {
 }
 
 #[tokio::test]
+async fn continuing_wallet_hold_needs_no_further_provider_reads() {
+    let (f, router, token) = setup_debit("crossing_hold_renewal").await;
+    select_payer(&f).await;
+    change(&f, doc! {"suspended":true}).await;
+    baseline(&f, 10).await;
+    let path = format!("/standing/{}", f.owner);
+    let read = || call_raw(&router, Some(&token), "GET", &path, vec![]);
+    let (code, held) = read().await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(held["reason_code"], "wallet_on_hold");
+    assert_eq!(held["standing_revision"], "1");
+    assert_eq!(held["restricted_since_revision"], "1");
+    assert_eq!(f.provider.reads.load(Ordering::SeqCst), 1);
+
+    f.provider.balance_readback.store(false, Ordering::SeqCst);
+    let mut worker = Worker::default();
+    let start = Utc::now();
+    for seconds in [5, 10] {
+        let at = start + Duration::seconds(seconds);
+        standing::CLOCK
+            .scope(at, worker.pass(&f.billing))
+            .await
+            .unwrap();
+        let (code, body) = standing::CLOCK.scope(at, read()).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["reason_code"], "wallet_on_hold");
+        assert_eq!(body["standing_revision"], "1");
+        assert_eq!(body["restricted_since_revision"], "1");
+    }
+    assert_eq!(f.provider.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(f.provider.usage_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(count(&f).await, 1);
+    let after = history(&f).await;
+    assert!(after.crossing.is_none());
+    assert_eq!(after.periods.len(), 1);
+    assert!(after.periods[0].end_ms.is_none());
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn exhaustion_after_hold_requires_a_new_read_in_the_same_episode() {
     let (f, router, token) = setup_debit("crossing_hold").await;
     select_payer(&f).await;
