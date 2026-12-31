@@ -311,8 +311,9 @@ function AssistantFrame({ sidebar, headerActions, shellTitle, children }: Assist
             ) : (
               <aside
                 data-tour="sidebar"
-                className="relative hidden isolate shrink-0 flex-col bg-sidebar md:flex"
-                style={{ width: sidebarWidth }}
+                // Above the slab, whose edge the resize handle reaches over.
+                className="relative z-[1] hidden isolate shrink-0 flex-col bg-sidebar md:flex"
+                style={{ width: sidebarWidth, "--assistant-sidebar-width": `${sidebarWidth}px` } as CSSProperties}
               >
                 <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 pt-4 pr-4 pb-2.5 pl-5">
                   <Link
@@ -361,7 +362,8 @@ function AssistantFrame({ sidebar, headerActions, shellTitle, children }: Assist
                   paddingBottom: "var(--sab)",
                   paddingLeft: "var(--sal)",
                   paddingRight: "var(--sar)",
-                }}
+                  "--assistant-sidebar-width": "calc(100vw - var(--sal) - var(--sar))",
+                } as CSSProperties}
               >
                 <div className="flex min-h-[max(3.25rem,calc(1.5rem+var(--spacing)*6))] shrink-0 flex-wrap items-center justify-between gap-1 border-b border-border/60 px-4 py-1">
                   <NyxidLogo className="mr-auto h-5 w-auto" />
@@ -450,7 +452,7 @@ function AsideDivider({
       aria-valuetext={translateUi("Preview column {{percent}}%", { percent })}
       tabIndex={0}
       title={translateUi("Drag to resize · double-click to reset")}
-      className="group absolute -top-3 bottom-0 z-40 hidden w-5 translate-x-1/2 cursor-col-resize touch-none outline-none lg:block"
+      className="group pointer-events-none absolute -top-3 bottom-0 z-40 hidden w-5 translate-x-1/2 touch-none outline-none lg:block"
       style={{ right: `${percent}%` }}
       onPointerDown={(event) => {
         const wrapper = event.currentTarget.parentElement;
@@ -487,6 +489,9 @@ function AsideDivider({
         }
       }}
     >
+      {/* Grabbed by its tab or along the preview's padding, never over the chat's scrollbar. */}
+      <span aria-hidden="true" className="pointer-events-auto absolute inset-x-0 top-0 h-4 cursor-col-resize" />
+      <span aria-hidden="true" className="pointer-events-auto absolute top-4 right-0 bottom-0 left-1/2 cursor-col-resize" />
       <span
         aria-hidden="true"
         data-aside-divider-grip=""

@@ -424,7 +424,7 @@ export function NyxBotHome({
       data-composer-mask={bottomInset > 0 ? "" : undefined}
       // Boxes are solid here, so the dither never shows through them, and need
       // no backdrop blur, which would be redrawn with every frame of it.
-      className="assistant-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-4 [--color-box:var(--color-panel)] sm:px-6 md:px-10 [&_*]:backdrop-filter-none!"
+      className="assistant-scroller min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-4 [--color-box:var(--color-panel)] sm:px-6 md:px-10 [&_*]:backdrop-filter-none!"
       style={{ "--composer-fade": `${bottomInset}px` } as React.CSSProperties}
     >
       <div

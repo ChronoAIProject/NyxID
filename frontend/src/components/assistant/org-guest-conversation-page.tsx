@@ -25,7 +25,7 @@ export function OrgGuestConversationPage({ id }: { readonly id: string }) {
         guestAgentId={pages?.[0]?.conversation.agent_id}
         onNewChat={() => go()} onSelect={go} onDelete={() => undefined} />
     }>
-      <div data-content-scroll="" className="assistant-scrollbar h-full overflow-y-auto px-4 sm:px-6 md:px-10">
+      <div data-content-scroll="" className="assistant-scroller h-full overflow-y-auto px-4 sm:px-6 md:px-10">
         <div className={`${ASSISTANT_CONTENT_WIDTH} space-y-5 py-6`}>
           <header className="border-b border-hairline pb-4">
             <div className="flex flex-wrap items-center justify-between gap-2">

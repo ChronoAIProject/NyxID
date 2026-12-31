@@ -1109,15 +1109,21 @@ Triggered by the search button or `/` key. Searches all sidebar destinations plu
   640px and 40px from 768px. In a chat the header, messages and composer share the column edge, and reply
   paragraphs, lists, quotes and headings stop at `35em` (about 73 characters a line) however wide it is;
   tables, code, cards and the composer still follow the column.
-- **Scrollbars.** Where scrollbars take space (Windows), the composer, chat header and resize grips are
-  padded by the measured scrollbar width so they still line up with the content.
+- **Scrollbars.** The content column (Home, chats, crews and workspace pages) and the sidebar share one
+  scrollbar (`assistant-scroller`): an 8px gutter that is always there, so nothing moves when content
+  starts to overflow, no visible track, and a 4px thumb in `muted-foreground` at 48%, 72% while hovered or
+  dragged. The thumb shows for as long as there is more to scroll, also on macOS, and never when the
+  content fits. Fades stop beside it and resize handles stay clear of it. It turns solid when the system asks
+  for more contrast; forced colours and Firefox use their own thin bar, which Firefox on macOS may still hide.
+  The composer, chat header and resize grips are padded by the measured width so they line up with the
+  content. Drawers, menus and dialogs keep the system's thin scrollbar.
 - **Below 768px** the sidebar opens as a full-width drawer from a top row with the menu button,
   notifications and search.
 
 ### Assistant sidebar
 - **Surface.** Translucent `bg-sidebar` (the page colour at 74% by day, `rgba(11,10,18,.55)` at night) with a
   30px backdrop blur. The adjacent slab owns the outline, leaving its rounded corners clear; the sidebar
-  resize handle highlights only on hover, focus or dragging.
+  resize handle lies just outside the sidebar's edge and highlights only on hover, focus or dragging.
 - **Width.** 240px by default (`ASSISTANT_SIDEBAR_DEFAULT`), drag 180 to 360px; double-clicking the
   handle resets it to 240px.
 - **Header.** The 22px NyxID icon and the "NyxID" wordmark link to Home. The header icons
@@ -1137,7 +1143,8 @@ Triggered by the search button or `/` key. Searches all sidebar destinations plu
 - **Owners.** Agents group into "Personal agents" (NyxBot first), one "{Org} agents" group per
   organization and "Shared with me"; crews into "Personal crews" and "{Org} crews". Personal comes first,
   then organizations by name, told apart by id, then shared, so activity reorders rows but never groups.
-  "Personal agents" always shows and holds the + menu and the roster's loading and error states. Deleted
+  "Personal agents" always shows and holds the + menu, centred under the header's last icon at every
+  sidebar width, and the roster's loading and error states. Deleted
   agents, once shown, sit under their owner. The slim rail keeps the same groups, separated by a hairline and
   named for screen readers (`agentOwnerSections`, `crewOwnerSections`).
 - **+ menu.** Personal agent, Personal crew, Organization agent, Organization crew, in that order, the same
@@ -1602,6 +1609,7 @@ Get Started / Shortcuts = actionable setup steps inside the product. Quick Links
 | 2026-12-31 | Home is New chat and shows one column: composer, suggestions, While you were away and What's next (see Assistant Home and Assistant sidebar; supersedes Home's side column and still dither, and the Home focus and known gap of the 2026-07-31 composer-focus decision) | User-requested. Your agents, Crews and memory repeated the sidebar and Settings. The dither drifts slowly over the whole slab, on Home only, and is clipped with the glow at the slab's edge. |
 | 2026-12-31 | One saved content width for every Assistant page, one composer frame, and threads and crew members in chat header menus (see Assistant shell and Composer; supersedes the threads column and the 1000px page edge) | User-requested. Each page had its own width and the threads column took 300px from every chat. |
 | 2026-12-31 | The + menu names all four choices, and it, the header menus and the ownership lists grow out of their trigger (see Assistant sidebar, New crew window and Assistant motion) | User-requested. An organization crew no longer starts as a personal one, and a short growth from the trigger shows where a menu came from. Scoped to these menus; the shared menu components keep their motion. |
+| 2026-12-31 | The content column and the sidebar share one always-visible scrollbar, and the + menu lines up with Hide sidebar (see Assistant shell and Assistant sidebar) | User-requested. The sidebar had a wide bar while Home and crews hid theirs on macOS, so nothing showed that there was more to scroll. |
 | 2026-11-28 | Sign-in and sign-up use the assistant's look in one split card with a dithered NyxID mark (see Sign-in pages) | Chloe chose it from the mockup over the public site's painting layout. The pages fit one screen with no scrollbar; a short window scales the form column instead. The approval pages keep their own look. |
 | 2026-11-27 | The assistant has its own scoped theme, fonts and full-size type (see Assistant themes and Assistant type) | Tokens and fonts are scoped to `html.assistant-display`, so Studio keeps its own look. The assistant renders at a 100% root so its type matches the mockup's px. Controls with fixed sizes carry `assistant-ui` and skip the shared icon-row padding. Parts of the mockup with no backing data stay out of the UI rather than showing invented data. |
 | 2026-11-27 | The assistant is designed for non-technical users (see Aesthetic Direction → Assistant workspace) | The audience is non-technical, so the assistant favours plain words, calm surfaces, one type and spacing scale, the system font for text and keyboard reach for every control. The designer picked each choice from side-by-side prototypes on the mockup at `designs/assistant-redesign/assistant-new.html`. |

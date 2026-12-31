@@ -100,7 +100,7 @@ export function CmaConversation({
         aria-label={translateUi("Conversation messages")}
         tabIndex={0}
         data-scroll-fade=""
-        className="assistant-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-1 py-4 focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring"
+        className="assistant-scroller min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-1 py-4 focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring"
         onScroll={(event) => {
           const node = event.currentTarget;
           if (

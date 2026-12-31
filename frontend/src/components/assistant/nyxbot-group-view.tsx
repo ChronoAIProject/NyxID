@@ -399,7 +399,7 @@ function GroupTranscript({
         data-chat-transcript=""
         data-scroll-fade=""
         data-composer-mask={bottomInset > 0 ? "" : undefined}
-        className="assistant-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-4 sm:px-6 md:px-10"
+        className="assistant-scroller min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-4 sm:px-6 md:px-10"
         style={{ "--composer-fade": `${bottomInset}px` } as React.CSSProperties}
       >
         <div

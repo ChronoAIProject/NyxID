@@ -159,7 +159,7 @@ function WorkspaceContent({ view }: { readonly view: WorkspaceView }) {
   return (
     <div
       data-content-scroll=""
-      className={`h-full shell-page-content ${view === "cma-agent" ? "overflow-hidden" : "overflow-y-auto"}`}
+      className={`h-full shell-page-content ${view === "cma-agent" ? "overflow-hidden" : "assistant-scroller overflow-y-auto"}`}
       style={{ paddingBottom: "max(2rem, var(--sab))" }}
     >
       <div className={cn(ASSISTANT_CONTENT_WIDTH, view === "cma-agent" && "h-full")}>

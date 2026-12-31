@@ -145,7 +145,12 @@ function GroupLabel({ children, action }: { readonly children: string; readonly 
   return (
     <div className={LABEL_ROW}>
       <span className="min-w-0 flex-1 truncate">{children}</span>
-      {action}
+      {/* The header's last icon sits in a 28px cell, 16px from the sidebar's edge. This is the same
+          cell, placed from the sidebar's own width: this row's 20px start, its width (100%), then
+          those 16px. So the two line up with any scrollbar, or none. */}
+      {action ? (
+        <span className="-my-1 mr-[calc(100%+var(--spacing)*9-var(--assistant-sidebar-width))] ml-auto flex w-7 shrink-0 justify-center">{action}</span>
+      ) : null}
     </div>
   );
 }
@@ -783,7 +788,7 @@ function CreateAgentMenu({
               data-icon-button=""
               aria-label={translateUi("Create new agent")}
               title={translateUi("Create new agent")}
-              className="-my-1 ml-auto grid h-[22px] w-[22px] shrink-0 place-items-center rounded-[7px] text-faint normal-case tracking-normal transition-[background-color,color,transform,translate,scale] duration-150 ease-out-strong hover:bg-overlay hover:text-foreground active:scale-[0.97] data-[state=open]:bg-overlay data-[state=open]:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep"
+              className="grid h-[22px] w-[22px] shrink-0 place-items-center rounded-[7px] text-faint normal-case tracking-normal transition-[background-color,color,transform,translate,scale] duration-150 ease-out-strong hover:bg-overlay hover:text-foreground active:scale-[0.97] data-[state=open]:bg-overlay data-[state=open]:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep"
             >
               <Plus aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
             </button>
@@ -1100,8 +1105,7 @@ export function AssistantSidebar({
       {agents?.mobileThreadList ? <AssistantThreadList model={agents} activeThreadId={activeConversationId}
         renderThread={(thread) => renderRow(thread, true)} notice={threadNotice ?? (notice ? <p role="status" className="px-2 py-1 type-secondary text-text-tertiary">{notice}</p> : undefined)} /> : <>
       {/* One scroll area for the whole column; the account button stays put. */}
-      {/* Always a visible scrollbar, so the column reads as scrollable. */}
-      <div data-scroll-fade="" className="min-h-0 flex-1 overflow-y-scroll overscroll-contain px-2.5">
+      <div data-scroll-fade="" className="assistant-scroller min-h-0 flex-1 overflow-y-auto overscroll-contain px-2.5">
       {!agents && onNewChat ? (
         <div className="pb-2.5">
           {/* No loading state: "New chat" is navigation only — it issues no

@@ -27,6 +27,6 @@ export function SkillTemplateChat({ slug, available, setupId }: {
     if (!setupId && current.pathname === "/assistant" && current.searchParams.get("skill") === template.slug) void navigate({ to: "/assistant", search: { skill: template.slug, skillSetup: id, from: search.from, mock: search.mock }, state: (previous) => previous, replace: true });
   }, [id, navigate, search.from, search.mock, setupId, template.slug]);
   return <AssistantShell title={template.title()} sidebar={<AssistantEngineSidebar activeView={search.from === "learn" ? "learn" : undefined} conversations={[]} activeConversationId={undefined} onNewChat={() => { void navigate({ to: "/assistant" }); }} onSelect={(c) => { void navigate({ to: "/assistant", search: { c } }); }} onDelete={(c) => nyxAgentTransport.delete(c)} />}>
-    <div data-content-scroll="" className="assistant-scrollbar h-full min-h-0 overflow-y-auto overscroll-contain px-4 sm:px-6 md:px-10"><div className={`${ASSISTANT_CONTENT_WIDTH} py-6`}><SkillsetOverview template={template} available={available} setupId={id} fromLearn={search.from === "learn"} /></div></div>
+    <div data-content-scroll="" className="assistant-scroller h-full min-h-0 overflow-y-auto overscroll-contain px-4 sm:px-6 md:px-10"><div className={`${ASSISTANT_CONTENT_WIDTH} py-6`}><SkillsetOverview template={template} available={available} setupId={id} fromLearn={search.from === "learn"} /></div></div>
   </AssistantShell>;
 }

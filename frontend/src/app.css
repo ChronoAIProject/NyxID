@@ -863,6 +863,56 @@ label + div {
   background-clip: content-box;
 }
 
+/* The Assistant's own scrollers: its content column (Home, chats, crews, workspace pages) and its
+   sidebar (DESIGN.md "Assistant shell"). One gutter, always there so nothing moves when the content
+   starts to overflow (`scroll`, as Safari keeps no `scrollbar-gutter` for a styled bar), and one
+   thumb that stays for as long as it does, also where the system would hide it. The track is
+   transparent and content that fits has no thumb. Standard scrollbar properties switch the
+   ::-webkit-scrollbar rules off, so only browsers without those rules get them. "html" outranks
+   the light theme's thumb above. */
+.assistant-scroller {
+  --assistant-scroller-size: 8px;
+  --assistant-scroller-thumb: color-mix(in srgb, var(--color-muted-foreground) 48%, transparent);
+  --assistant-scroller-thumb-active: color-mix(in srgb, var(--color-muted-foreground) 72%, transparent);
+  overflow-y: scroll;
+  scrollbar-color: auto;
+}
+
+.assistant-scroller::-webkit-scrollbar {
+  width: var(--assistant-scroller-size);
+  height: var(--assistant-scroller-size);
+}
+
+html .assistant-scroller::-webkit-scrollbar-thumb {
+  min-height: 32px;
+  border: 2px solid transparent;
+  border-radius: 4px;
+  background: var(--assistant-scroller-thumb) content-box;
+}
+
+html .assistant-scroller::-webkit-scrollbar-thumb:is(:hover, :active) {
+  background: var(--assistant-scroller-thumb-active) content-box;
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  .assistant-scroller {
+    scrollbar-color: var(--assistant-scroller-thumb) transparent;
+    scrollbar-width: thin;
+  }
+}
+
+@media (prefers-contrast: more) {
+  .assistant-scroller {
+    --assistant-scroller-thumb: var(--color-muted-foreground);
+    --assistant-scroller-thumb-active: var(--color-foreground);
+  }
+}
+
+/* The system's own bar, in the person's high-contrast colours. */
+@media (forced-colors: active) {
+  .assistant-scroller { scrollbar-width: thin; }
+}
+
 /* The composer draws a persistent, draggable thumb because native overlay
    scrollbars can disappear while an overflowing draft is idle. */
 .composer-scrollbar {
@@ -1627,9 +1677,12 @@ html.assistant-display [data-chat-index-target] {
 /* The index sits in the transcript's 40px right gutter (it shows from 768px,
    where that gutter applies), so the reading column keeps its centre. */
 
-/* A chat transcript fades only its text: the scrollbar strip on its right
-   (mid-slab beside the machine column) stays fully drawn. */
-[data-chat-transcript][data-scroll-fade] {
+/* A chat transcript and the sidebar fade only their content: the scrollbar
+   strip on the right (mid-slab beside the machine column) stays fully drawn. */
+.assistant-scroller[data-scroll-fade]:not([data-chat-transcript]) {
+  --assistant-scrollbar-width: var(--assistant-scroller-size);
+}
+:is([data-chat-transcript], .assistant-scroller)[data-scroll-fade] {
   mask-image:
     linear-gradient(to bottom,
       transparent, rgb(0 0 0 / 65%) calc(var(--scroll-fade-top) * .4),

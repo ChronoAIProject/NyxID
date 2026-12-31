@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, MessageSquare, Plus, Search, Settings2, X } from "lucide-react";
+import { cn } from "@/lib/utils";
 import { useUiTranslation, translateUi } from "@/i18n/use-ui-translation";
 import { AgentAvatar } from "./nyxbot-agent-avatar";
 import { ChannelPlatformGlyph } from "@/components/shared/channel-platform-glyph";
@@ -142,7 +143,8 @@ export function AssistantThreadList({
         </div>
       </header>
       <nav aria-label={translateUi("Threads with {{value1}}", { value1: name })}
-        data-scroll-fade="" className="assistant-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain px-1.5 pb-4">
+        // On phones this list is the sidebar's scroller; in the header it is a menu's.
+        data-scroll-fade="" className={cn("min-h-0 flex-1 overflow-y-auto overscroll-contain pb-4 pl-1.5", mobile ? "assistant-scroller" : "assistant-scrollbar pr-1.5")}>
         {notice}
         {model.guestThreadsError ? <p role="alert" className="px-2 py-1 type-secondary text-destructive">
           {translateUi("Could not load guest conversations.")}
