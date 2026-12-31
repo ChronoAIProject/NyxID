@@ -1180,9 +1180,11 @@ account and login has its own queries. A single stream invalidates views
 without polling. Use the [change hints](14-guild.md#assistant-workspaces)
 to refresh only the lists an event concerns. Start the first refresh after
 200 ms and subsequent ones at least two seconds apart per query. Include
-the last change even if a read is still in flight. A missing, invalid or
-unknown hint refreshes the whole workspace and directory. A gap does this
-immediately. A hidden tab starts no reads and catches up once on return.
+the last change even if a read is still in flight. Only work item and run
+changes narrow the refresh. Any other change in a batch, or a missing or
+invalid hint, refreshes the whole workspace, including open dialogs and
+the directory. A gap does this immediately. A hidden tab starts no reads
+and catches up once on return.
 
 Views share a query for identical reads, keeping different filters and the
 [Team history bound](14-guild.md#map-reads) separate. Start up to six reads
@@ -1272,6 +1274,7 @@ continue [limited progress reads](14-guild.md#personal-cma-agents) even if
 recovery finds the Sandbox before it reports the agent ID.
 For sign-in open the supplied login link on a click and keep polling the same
 job automatically, including when CMA requires credentials before admission.
+A poll due while the tab is hidden waits for the tab to become visible.
 Keep the elapsed time and **Cancel** visible. Show a fresh review
 with the current workspace, owner, role and place when requested. A long
 sign-in can use up the 30 minutes for permission. After dispatch of permission,
@@ -1675,8 +1678,9 @@ The Board reads each status on its own (`view=work&status=…`), so that
 finished work never hides older work that is still open. It reads up to four
 pages per open status, one per finished status and five of open questions
 automatically. A **+** beside a count indicates a partial column. **Load
-more** continues the relevant lists. When two lists contain the same item,
-the higher revision wins. A part whose parent is outside the loaded pages
+more** continues the relevant lists. Use the List snapshot for a status
+only until its Board list loads. When two Board lists contain the same
+item, the higher revision wins. A part whose parent is outside the loaded pages
 still shows as a part. Its goal filter names a visible part until the goal
 itself loads. A job running in NyxID counts as in progress even while the
 workspace waits for its result, so the count and pages of **In progress**
@@ -1691,10 +1695,10 @@ parts with their agents and counts the rest. When no part is loaded, it says
 **Waiting for plan parts**. List, work page and Map use the same status.
 **Waiting** therefore also reads the pages of working items.
 
-A work change refreshes the old and new status lists and the affected
-open item. A comment refreshes the open item's discussion and comment
-count. Agent changes refresh the directory of agents and team details.
-The [workspace stream](#workspaces) combines changes across views.
+A work change refreshes the old and new status lists, Team and the open
+item. The item can depend on its parent’s state or its descendants’ costs.
+Refresh the changed item’s eligibility list while its assignment picker is
+open. The [workspace stream](#workspaces) combines changes across views.
 
 Filters by department, agent and goal apply to every column. **Goals only**
 hides the parts of a goal. On a narrow screen one column shows at a time and

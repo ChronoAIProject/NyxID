@@ -161,7 +161,7 @@ export function WorkspaceAgentPicker({ board, workspace, places, refresh, opener
   const [selected, setSelected] = useState<AssistantAgent>();
   const own = useQuery({
     queryKey: [...accountKey(board), "personal-agents"],
-    queryFn: ({ signal }) => workspaceRead(() => nyxBotApi.agents(false, guard(board)), signal),
+    queryFn: ({ signal }) => workspaceRead(() => nyxBotApi.agents(false, guard(board), signal), signal),
     enabled: enabled && engine, retry: false, gcTime: 0, refetchOnMount: "always",
     refetchOnWindowFocus: false, refetchOnReconnect: false,
   });

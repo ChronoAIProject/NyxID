@@ -485,7 +485,7 @@ function BoardView({ board, refused, work, item, recurring, initial, workspace, 
   // Keep the full directory for names and sharing. Only assignment options
   // use the service's decision for this person and the exact work item.
   const agents = useWorkspacePages({ ...board, view: "agents",
-    filters: !activity ? { may_start_for: item ?? "new" } : undefined }, schema.agent, { staleTime: 0 });
+    filters: !activity ? { may_start_for: "new" } : undefined }, schema.agent, { staleTime: 0 });
   const members = useWorkspacePages({ ...board, view: "members" }, schema.member);
   const departments = useWorkspacePages({ ...board, view: "departments" }, schema.department);
   const connections = useWorkspacePages({ ...board, view: "connections" }, schema.connection);
@@ -544,7 +544,7 @@ function BoardView({ board, refused, work, item, recurring, initial, workspace, 
   const contact = workspace.escalation_contact;
   const picker: Picker = {
     contact: contact ? { id: contact, name: labels.people.get(contact) } : undefined,
-    workspace, onWorkChanged, waits: listWaits ? waits.data?.pages.flatMap(p => p.items) ?? [] : [],
+    workspace, item, onWorkChanged, waits: listWaits ? waits.data?.pages.flatMap(p => p.items) ?? [] : [],
     agents, departments, who, labels, setup: setup(true), connections, runtime: workspace.nyxid_runtime, manage,
     computers: new Set([...(workspace.computer_runtimes ?? []), ...connections.rows.filter(c => c.computer).map(c => c.runtime_id)]),
     member, canRespond,
@@ -865,15 +865,9 @@ function ItemLink({ board, item, picker, writable }: { board: Board; item: Item;
     </Link>
     {picker.canRespond(item.approval_review) && !finished.includes(workStatus(item)) && <WorkReview key={item.approval_review?.card} board={board} item={item.id}
       approval={item.approval_review} ask={myAsk(picker.waits.filter(q => q.item === item.id), picker.member, item.unknown_review)} />}
-    {away && writable && planner(item, picker) && <QuickReassign board={board} item={item} picker={picker} />}
+    {away && writable && planner(item, picker) &&
+      <Change board={board} kind="assign" item={item} target={item.id} picker={picker} current={item.assignee} />}
   </div>;
-}
-
-function QuickReassign({ board, item, picker }: { board: Board; item: Item; picker: Picker }) {
-  const [open, setOpen] = useState(false);
-  const agents = useWorkspacePages({ ...board, view: "agents", filters: { may_start_for: item.id } }, schema.agent, { enabled: open });
-  return <Change board={board} kind="assign" item={item} target={item.id} picker={{ ...picker, agents }}
-    current={item.assignee} onOpen={setOpen} />;
 }
 
 function Section({ title, query, empty, children, recent }: {
@@ -915,6 +909,7 @@ function ResumeWork({ board, item, run, picker }: { board: Board; item: Item; ru
 }
 
 type Picker = {
+  item?: string;
   onWorkChanged: (item?: Item) => void;
   contact?: EscalationContact;
   waits: Wait[];
@@ -1314,9 +1309,9 @@ function decisionLabel(choice: Decision) {
   return label(choice);
 }
 
-function Change({ board, kind, item, target = "", picker, choices = [], options = [], restart, current, working, initialOpen, question, onOpen, dialog }: {
+function Change({ board, kind, item, target = "", picker: directory, choices = [], options = [], restart, current, working, initialOpen, question, dialog }: {
   dialog?: AskDialog;
-  initialOpen?: boolean; question?: string; item?: Item; onOpen?: (value: boolean) => void;
+  initialOpen?: boolean; question?: string; item?: Item;
   board: Board; kind: Command; target?: string; picker?: Picker; choices?: string[];
   options?: Decision[]; restart?: boolean; current?: Actor | null; working?: boolean;
 }) {
@@ -1328,14 +1323,17 @@ function Change({ board, kind, item, target = "", picker, choices = [], options 
     if (value) capture(item?.revision);
     if (dialog) dialog.onOpen(value);
     else toggle(value);
-    onOpen?.(value);
   };
   const [checks, setChecks] = useState(0);
-  const submit = useWorkspaceChange(board, { onWorkChanged: picker?.onWorkChanged });
+  const submit = useWorkspaceChange(board, { onWorkChanged: directory?.onWorkChanged });
   const form = useAppForm({ defaultValues: { title: "", text: "", assignee: "", choice: "" } });
   const requested = form.watch("choice");
   const choice = options.find((v) => v === requested);
   const pick = kind === "create" || kind === "assign" || kind === "route" || choice === "reassign";
+  const assigning = open && pick && kind !== "create" ? item?.id ?? directory?.item : undefined;
+  const eligible = useWorkspacePages({ ...board, view: "agents", filters: { may_start_for: assigning } },
+    schema.agent, { enabled: !!assigning, staleTime: 0 });
+  const picker = assigning && directory ? { ...directory, agents: eligible } : directory;
   const agents = picker && pick ? agentChoices(picker, current) : [];
   const duplicates = duplicateNames(agents);
   const startingAgent = kind === "start" && current?.type === "agent";

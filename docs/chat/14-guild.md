@@ -274,11 +274,10 @@ uses only the sequence for resume.
 Work hints use `work_item.created`, `work_item.updated` or `work_item.moved`
 with `item` and `status`. A move also includes `from`. A run change on the
 same item adds `run.changed` for the holder and run views. Progress alone
-keeps its own notice. Mixed chunks include `run.progressed` once.
-`comment.created`, `guidance.sent` and `guidance.taken` identify their item.
-`ask.updated` includes it when the ask has one. The other hints are
-`agent.updated`, `member.updated`, `department.updated`, `workspace.updated`,
-`connection.updated`, `trigger.updated` and `limit.reached`.
+keeps its own notice. Chunks of work changes and progress include
+`run.progressed` once. Any other event in a chunk requires a full refresh.
+Omit hints for the entire chunk in that case. The page also treats any
+other hint from a different server version as a full refresh.
 
 At the per-person or replica limit the stream returns 429 `stream_limit`.
 The page explains the limit and

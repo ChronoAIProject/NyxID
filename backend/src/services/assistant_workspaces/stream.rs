@@ -95,13 +95,6 @@ struct Work {
     workspace_id: Option<WorkspaceId>,
 }
 
-#[derive(Deserialize)]
-struct ItemChange {
-    work_item_id: Option<WorkItemId>,
-    #[serde(alias = "workspaceid")]
-    workspace_id: Option<WorkspaceId>,
-}
-
 // Only the typed projection can cross the browser boundary. An empty list
 // means the client must refresh the whole snapshot.
 #[derive(Debug, PartialEq, Serialize)]
@@ -134,77 +127,43 @@ impl Position<'_> {
         let foreign =
             |id: &Option<WorkspaceId>| id.as_ref().is_some_and(|id| id != &self.workspaceid);
         let kind = match self.kind {
-            "work_item.created"
-            | "work_item.updated"
-            | "work_item.moved"
+            "work_item.created" => "work_item.created",
+            "work_item.moved" => "work_item.moved",
+            "work_item.updated"
             | "work_item.blockers_changed"
             | "work_item.offered"
             | "work_item.overdue"
             | "work_item.unclaimed"
-            | "work_item.unrouted" => {
-                let data: WorkChange = serde_json::from_str(self.data?.get()).ok()?;
-                let work = data.work_item;
-                if foreign(&data.workspace_id)
-                    || foreign(&work.workspace_id)
-                    || self.subject? != work.id.as_str()
-                    || work.status == Status::Unknown
-                {
-                    return None;
-                }
-                let (kind, from) = match self.kind {
-                    "work_item.created" => ("work_item.created", None),
-                    "work_item.moved" => (
-                        "work_item.moved",
-                        Some(data.from.filter(|s| *s != Status::Unknown)?),
-                    ),
-                    _ => ("work_item.updated", None),
-                };
-                let mut hints = vec![Hint {
-                    kind,
-                    item: Some(work.id.clone()),
-                    status: Some(work.status),
-                    from,
-                }];
-                if data.run.is_some() {
-                    hints.push(Hint {
-                        item: Some(work.id),
-                        ..Hint::new("run.changed")
-                    });
-                }
-                return Some(hints);
-            }
-            "comment.created" | "guidance.sent" | "guidance.taken" | "ask.created"
-            | "ask.answered" | "ask.canceled" | "ask.escalated" => {
-                let data: ItemChange = serde_json::from_str(self.data?.get()).ok()?;
-                let kind = match self.kind {
-                    "comment.created" => "comment.created",
-                    "guidance.sent" => "guidance.sent",
-                    "guidance.taken" => "guidance.taken",
-                    _ => "ask.updated",
-                };
-                if foreign(&data.workspace_id)
-                    || match &data.work_item_id {
-                        Some(item) => self.subject? != item.as_str(),
-                        None => kind != "ask.updated",
-                    }
-                {
-                    return None;
-                }
-                return Some(vec![Hint {
-                    item: data.work_item_id,
-                    ..Hint::new(kind)
-                }]);
-            }
-            "agent.updated" => "agent.updated",
-            "member.updated" => "member.updated",
-            "department.created" | "department.updated" => "department.updated",
-            "workspace.created" | "workspace.updated" => "workspace.updated",
-            "connection.updated" => "connection.updated",
-            "trigger.updated" | "trigger.fired" => "trigger.updated",
-            "limit.reached" => "limit.reached",
+            | "work_item.unrouted" => "work_item.updated",
             _ => return None,
         };
-        Some(vec![Hint::new(kind)])
+        let data: WorkChange = serde_json::from_str(self.data?.get()).ok()?;
+        let work = data.work_item;
+        if foreign(&data.workspace_id)
+            || foreign(&work.workspace_id)
+            || self.subject? != work.id.as_str()
+            || work.status == Status::Unknown
+        {
+            return None;
+        }
+        let from = if kind == "work_item.moved" {
+            Some(data.from.filter(|s| *s != Status::Unknown)?)
+        } else {
+            None
+        };
+        let mut hints = vec![Hint {
+            kind,
+            item: Some(work.id.clone()),
+            status: Some(work.status),
+            from,
+        }];
+        if data.run.is_some() {
+            hints.push(Hint {
+                item: Some(work.id),
+                ..Hint::new("run.changed")
+            });
+        }
+        Some(hints)
     }
 }
 
@@ -488,15 +447,63 @@ mod tests {
     }
 
     #[test]
+    fn guild_events_narrow_only_work_and_run_refreshes() {
+        use guild_client::contract::event::EVENT_TYPES;
+
+        let seq = Sequence::new(5).unwrap();
+        for kind in EVENT_TYPES.iter().map(|event| event.name) {
+            // Supply the item fields even for other events so missing fields
+            // cannot mask an unintended hint.
+            let row = event(
+                5,
+                kind,
+                json!({
+                    "work_item_id": ITEM,
+                    "work_item": {"id": ITEM, "status": "working"},
+                    "from": "queued",
+                }),
+            );
+            let notice = query().advance(&row.to_string()).unwrap();
+            let hint = match kind {
+                "run.progressed" => {
+                    assert_eq!(notice, Notice::Progress(seq));
+                    continue;
+                }
+                "work_item.created" => "work_item.created",
+                "work_item.moved" => "work_item.moved",
+                "work_item.updated"
+                | "work_item.blockers_changed"
+                | "work_item.offered"
+                | "work_item.overdue"
+                | "work_item.unclaimed"
+                | "work_item.unrouted" => "work_item.updated",
+                _ => {
+                    assert_eq!(notice, Notice::Changed(seq, vec![]), "{kind}");
+                    continue;
+                }
+            };
+            let Notice::Changed(_, hints) = notice else {
+                panic!("expected a change for {kind}");
+            };
+            assert_eq!(hints.len(), 1, "{kind}");
+            assert_eq!(hints[0].kind, hint, "{kind}");
+        }
+    }
+
+    #[test]
     fn change_hints_join_the_chunk_and_drop_unknown_or_inconsistent_data() {
         let read = |events: Vec<Value>| {
             let frames: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
             let mut decoder = BoundedEventDecoder::with_max_bytes(4 << 20);
             query().chunk(&mut decoder, frames.as_bytes()).unwrap()
         };
-        let agent = event(6, "agent.updated", json!({"name":"omitted"}));
+        let update = event(
+            6,
+            "work_item.updated",
+            json!({"work_item":{"id":ITEM, "status":"working"}}),
+        );
         let progress = event(7, "run.progressed", json!({}));
-        let Notice::Changed(last, hints) = read(vec![movement(), agent.clone(), progress]) else {
+        let Notice::Changed(last, hints) = read(vec![movement(), update.clone(), progress]) else {
             panic!("expected a change");
         };
         assert_eq!(last.get(), 7);
@@ -505,7 +512,7 @@ mod tests {
             json!([
                 {"kind":"work_item.moved", "item":ITEM, "from":"queued", "status":"working"},
                 {"kind":"run.changed", "item":ITEM},
-                {"kind":"agent.updated"},
+                {"kind":"work_item.updated", "item":ITEM, "status":"working"},
                 {"kind":"run.progressed"},
             ])
         );
@@ -526,36 +533,40 @@ mod tests {
             let mut invalid = movement();
             *invalid.pointer_mut(path).unwrap() = value;
             assert_eq!(
-                read(vec![invalid, agent.clone()]),
+                read(vec![invalid, update.clone()]),
                 Notice::Changed(Sequence::new(6).unwrap(), Vec::new())
             );
         }
-        let comment = event(
-            5,
-            "comment.created",
-            json!({"work_item_id":ITEM,"workspace_id":other}),
-        );
+        let mut foreign = movement();
+        foreign["data"]["workspace_id"] = json!(other);
         assert_eq!(
-            read(vec![comment]),
+            read(vec![foreign]),
             Notice::Changed(Sequence::new(5).unwrap(), Vec::new())
+        );
+        let agent = event(6, "agent.updated", json!({"name":"omitted"}));
+        assert_eq!(
+            read(vec![movement(), agent]),
+            Notice::Changed(Sequence::new(6).unwrap(), Vec::new())
         );
     }
 
     #[tokio::test]
-    async fn workspace_events_keep_the_cursor_separate_from_the_comment_hint() {
+    async fn workspace_events_keep_the_cursor_separate_from_the_work_hint() {
         use tokio_stream::StreamExt;
 
         let server = MockServer::start().await;
         let (state, auth) = fixture(&server.uri()).await;
-        let comment = event(
+        let update = event(
             5,
-            "comment.created",
-            json!({"work_item_id": ITEM, "text":"omitted"}),
+            "work_item.updated",
+            json!({
+                "work_item":{"id":ITEM, "status":"queued", "title":"omitted"}
+            }),
         );
         Mock::given(method("GET"))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_body_raw(format!("data: {comment}\n\n"), "text/event-stream"),
+                    .set_body_raw(format!("data: {update}\n\n"), "text/event-stream"),
             )
             .mount(&server)
             .await;
@@ -573,7 +584,7 @@ mod tests {
         assert_eq!(
             std::str::from_utf8(&change).unwrap(),
             format!(
-                "event: changed\nid: [{{\"kind\":\"comment.created\",\"item\":\"{ITEM}\"}}]\ndata: 0000000000000000005\n\n"
+                "event: changed\nid: [{{\"kind\":\"work_item.updated\",\"item\":\"{ITEM}\",\"status\":\"queued\"}}]\ndata: 0000000000000000005\n\n"
             )
         );
     }

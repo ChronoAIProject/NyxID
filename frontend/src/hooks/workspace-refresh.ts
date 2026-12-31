@@ -3,24 +3,13 @@ import { z } from "zod";
 import { itemId } from "@/schemas/assistant_workspaces";
 import type { View } from "./use-assistant-workspaces";
 
-const work = ["work", "item", "parts", "work_tree", "activity", "recurring", "github_issues"] as const;
+const work = ["work", "item", "parts", "work_tree", "team", "agents", "activity", "recurring", "github_issues"] as const;
 const viewsByKind = {
   "work_item.created": work,
   "work_item.updated": work,
   "work_item.moved": [...work, "runs", "usage", "work_stats", "period_use"],
   "run.changed": ["team", "runs"],
   "run.progressed": ["runs"],
-  "comment.created": ["comments", "item"],
-  "guidance.sent": ["messages", "item", "activity"],
-  "guidance.taken": ["messages", "item"],
-  "ask.updated": ["questions", "waits", "item", "team", "work_tree", "activity", "mine"],
-  "agent.updated": ["agents", "team", "workspace", "work_tree", "activity", "agent_keys"],
-  "department.updated": ["departments", "agents", "team", "work_tree", "activity"],
-  "connection.updated": ["connections", "agents", "workspace", "team", "activity"],
-  "member.updated": ["members", "identity", "mine", "workspace", "roles", "agents", "team", "activity", "invitations"],
-  "workspace.updated": ["workspace", "mine", "identity", "roles", "agents", "team", "period_use", "activity"],
-  "trigger.updated": ["recurring", "github_issues"],
-  "limit.reached": ["period_use", "activity", "usage", "item", "waits"],
 } satisfies Record<string, readonly View[]>;
 
 type Kind = keyof typeof viewsByKind;
@@ -33,11 +22,8 @@ const hint = z.object({
     case "work_item.moved": return !!change.item && !!change.status && !!change.from;
     case "work_item.updated":
     case "work_item.created": return !!change.item && !!change.status;
-    case "run.changed":
-    case "comment.created":
-    case "guidance.sent":
-    case "guidance.taken": return !!change.item;
-    default: return true;
+    case "run.changed": return !!change.item;
+    case "run.progressed": return true;
   }
 });
 type Hint = z.infer<typeof hint>;
@@ -60,10 +46,14 @@ function concerns({ queryKey, state }: Query, change: Hint) {
     const status = (filters as { status?: string } | undefined)?.status;
     return !status || status === change.status || status === change.from;
   }
-  if (view === "work_tree") return true;
+  // A detail includes the parent's state and costs from descendants.
+  // Hints do not carry the tree, so any work change may affect it.
+  if (view === "item" || view === "work_tree") return true;
+  if (view === "agents") return (filters as { may_start_for?: string } | undefined)?.may_start_for === change.item;
   if (view === "parts") {
     const data = state.data as InfiniteData<{ items: { id: string }[] }> | undefined;
-    return change.kind === "work_item.created" || !!data?.pages.some(page => page.items.some(row => row.id === change.item));
+    return !data || state.fetchStatus === "fetching" || change.kind === "work_item.created" ||
+      data.pages.some(page => page.items.some(row => row.id === change.item));
   }
   return !item || !change.item || item === change.item;
 }
@@ -103,9 +93,9 @@ export function workspaceRefresh(client: QueryClient, account: readonly unknown[
       const [, , , scope, view, , filters] = query.queryKey;
       if (scope !== workspace && !(directory && scope === undefined && view === "mine")) continue;
       if (batch && !batch.some(change => concerns(query, change))) continue;
-      // The board uses the unfiltered list as its starting snapshot. Read
-      // it again when returning to List, without replaying List here.
-      if (batch && view === "work" && !filters && snapshotOnly()) {
+      // Defer List until it opens, unless an in-flight read would clear
+      // the invalidation. In that case schedule the usual trailing read.
+      if (batch && view === "work" && !filters && snapshotOnly() && query.state.fetchStatus === "idle") {
         query.invalidate();
         continue;
       }

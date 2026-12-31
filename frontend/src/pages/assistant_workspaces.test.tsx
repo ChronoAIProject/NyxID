@@ -2810,6 +2810,31 @@ it.each([true, false])("replaces setup with an account explanation when flags ar
   expect(actions).toHaveLength(stale ? 1 : 0);
 });
 
+it("aborts the personal agent read when the sharing dialog closes", async () => {
+  worker = true;
+  enableSharing();
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  let read: AbortSignal | null | undefined;
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  globalThis.__nyxidAssistantHttpMock = async args => {
+    if (args.endpoint.endsWith("/agents?include_destroyed=false")) {
+      read = args.init.signal;
+      await pending;
+    }
+    return request(args);
+  };
+  show();
+  try {
+    await userEvent.click(await screen.findByRole("button", { name: "Share my agent" }));
+    await waitFor(() => expect(read?.aborted).toBe(false));
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(read?.aborted).toBe(true));
+  } finally {
+    release();
+  }
+});
+
 it("only offers the current person's live agents for sharing", async () => {
   worker = true;
   enableSharing();
@@ -6228,6 +6253,128 @@ async function liveBoard() {
   return initial;
 }
 
+it("keeps a run's progress off Board and updates its starting and finishing columns", async () => {
+  await liveBoard();
+  const run = { kind: "run.changed", item: moved.item };
+  changed([moved, run]);
+  await tickWorkspace(1000);
+  expect(views()).toEqual(["queued", "team", "working"]);
+  for (let i = 0; i < 10; i++) {
+    event("progress", String(i + 3).padStart(19, "0"));
+    await tickWorkspace(1000);
+  }
+  expect(views()).toEqual(["queued", "team", "working"]);
+  changed([{ ...moved, from: "working", status: "completed" }, run], "0000000000000000013");
+  await tickWorkspace(11_000);
+  expect(views()).toEqual(["completed", "queued", "team", "team", "working", "working"]);
+});
+
+it("drops a finished task from In progress even beyond the first Done page", async () => {
+  const original = boardWork(1, { status: "working" });
+  const done = { status: "completed", closed_at: daysAgo(1) };
+  const recent = Array.from({ length: 30 }, (_, i) => boardWork(i + 2, done));
+  let finished = false;
+  boardResponses(() => finished ? [] : [original], (view, params) => {
+    if (view !== "work") return;
+    if (!params.has("status")) return { items: [original], as_of: position };
+    if (params.get("status") === "completed") return params.has("cursor")
+      ? { items: [boardWork(1, { ...done, revision: 2 })] }
+      : { items: recent, next_cursor: finished ? "older" : null };
+  });
+  await showBoard(true);
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(lane("In progress").getByText("Task 1")).toBeVisible();
+  finished = true;
+  changed([{ ...moved, from: "working", status: "completed" }]);
+  await waitFor(() => expect(lane("In progress").queryByText("Task 1")).toBeNull());
+  await userEvent.click(lane("Done").getByRole("button", { name: "Load more" }));
+  await userEvent.click(lane("Done").getByRole("button", { name: "Load more" }));
+  expect(await lane("Done").findByText("Task 1")).toBeVisible();
+});
+
+it("shows a new limit hold on queued work without an item change", async () => {
+  let holds: string[] = [];
+  boardResponses(() => [boardWork(1, { holds })]);
+  await showBoard(true);
+  await lane("To do").findByText("Task 1");
+  holds = ["limit"];
+  changed([{ kind: "limit.reached" }]);
+  expect(await lane("To do").findByText(/Limit reached/)).toBeVisible();
+});
+
+it("removes Start again when the parent goal closes", async () => {
+  location.item = item;
+  status = "failed";
+  planning = { originator: member, parent_id: moved.item, parent_open: true };
+  show();
+  const restart = await screen.findByRole("button", { name: "Start again" });
+  planning = { ...planning, parent_open: false };
+  changed([{ ...moved, from: "working", status: "completed" }]);
+  await waitFor(() => expect(restart).not.toBeInTheDocument());
+});
+
+it("removes planning controls when the department changes lead", async () => {
+  location.item = item;
+  planning = { department_id: department.id, leader: person };
+  show();
+  const assign = await screen.findByRole("button", { name: "Assign work" });
+  planning = { ...planning, leader: lead };
+  changed([{ kind: "department.updated" }]);
+  await waitFor(() => expect(assign).not.toBeInTheDocument());
+});
+
+const edited = { kind: "work_item.updated", item, status: "queued" };
+
+it("updates a renamed active task on the Team map", async () => {
+  location.map = "team";
+  let title = "Old title";
+  mapResponses(view => view === "team" ? { ...mapTeam, agents: [chief, mapLead,
+    { ...mapAgent, work: [{ ...entry, title, root_id: item }] }] } : undefined);
+  show();
+  await screen.findAllByText(title);
+  title = "Revised title";
+  changed([{ ...edited, status: "working" }]);
+  await screen.findAllByText(title);
+  expect(screen.queryByText("Old title")).toBeNull();
+});
+
+it("checks eligibility for the changed item only while Assign to is open", async () => {
+  location.item = item;
+  planning = { originator: member };
+  let eligible = true;
+  mapResponses((view, params) => {
+    if (view === "agents" && params.get("may_start_for") === item)
+      return { items: [pixel, eligible ? agent : { ...agent, may_start: { allowed: false, obstacles: ["reviewer"] } }] };
+  });
+  show();
+  const assign = await screen.findByRole("button", { name: "Assign work" });
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  seen.length = 0;
+  changed([edited]);
+  await waitFor(() => expect(views()).toContain("item"));
+  expect(views()).not.toContain("agents");
+  await userEvent.click(assign);
+  const options = within(screen.getByLabelText("Assign to"));
+  await options.findByRole("option", { name: /Editor/ });
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  seen.length = 0;
+  vi.useFakeTimers();
+  onTestFinished(() => { vi.useRealTimers(); });
+  changed([moved], "0000000000000000003");
+  await tickWorkspace(2500);
+  expect(views()).not.toContain("agents");
+  eligible = false;
+  changed([edited], "0000000000000000004");
+  await tickWorkspace(2500);
+  expect(views().filter(v => v === "agents")).toHaveLength(1);
+  expect(options.queryByRole("option", { name: /Editor/ })).toBeNull();
+  expect(options.getByRole("option", { name: /Pixel/ })).toBeVisible();
+  eligible = true;
+  changed([{ ...moved, item }], "0000000000000000005");
+  await tickWorkspace(2500);
+  expect(options.getByRole("option", { name: /Editor/ })).toBeVisible();
+});
+
 it("keeps the changed position readable by a page that ignores hints", () => {
   const [frame] = new CmaSseDecoder().push(changeFrame([moved]));
   expect(frame?.event).toBe("changed");
@@ -6235,10 +6382,8 @@ it("keeps the changed position readable by a page that ignores hints", () => {
 });
 
 it.each([
-  ["a status change", moved, 1, ["queued", "working"]],
-  ["an agent change", agentUpdate, 1, ["agents", "team", "workspace"]],
-  ["a new comment", newComment, 1, []],
-  ["successive changes", moved, 20, ["queued", "working", "queued", "working"]],
+  ["a status change", moved, 1, ["queued", "team", "working"]],
+  ["successive changes", moved, 20, ["queued", "team", "working", "queued", "team", "working"]],
 ] as const)("refreshes only the board lists concerned by %s", async (_, hint, count, expected) => {
   await liveBoard();
   for (let i = 0; i < count; i++) {
@@ -6249,10 +6394,21 @@ it.each([
   expect(views()).toEqual([...expected].sort());
 });
 
+it.each([
+  ["an agent change", agentUpdate],
+  ["a comment", newComment],
+  ["a role change", { kind: "role.updated" }],
+] as const)("refreshes the whole board for %s", async (_, hint) => {
+  const initial = await liveBoard();
+  changed([hint]);
+  await tickWorkspace(300);
+  expect(views()).toEqual(initial);
+});
+
 it.each(["unrecognized", "missing", "incomplete"])("refreshes the whole board for %s hints", async mode => {
   const initial = await liveBoard();
   if (mode === "missing") event("changed", next);
-  else changed([agentUpdate, mode === "unrecognized" ? { kind: "future" } : { ...moved, from: undefined }]);
+  else changed([moved, mode === "unrecognized" ? { kind: "future" } : { ...moved, from: undefined }]);
   await tickWorkspace(300);
   expect(views()).toEqual(initial);
 });
@@ -6261,11 +6417,12 @@ it("joins changes by view and lets a gap supersede pending work immediately", as
   const initial = await liveBoard();
   changed([moved]);
   await tickWorkspace(300);
-  expect(views()).toEqual(["queued", "working"]);
+  const recent = ["queued", "team", "working"];
+  expect(views()).toEqual(recent);
   seen.length = 0;
   changed([moved, agentUpdate]);
   await tickWorkspace(300);
-  expect(views()).toEqual(["agents", "team", "workspace"]);
+  expect(views()).toEqual(initial.filter(view => view && !recent.includes(view)));
   seen.length = 0;
   event("gap", next);
   await tickWorkspace(5);
@@ -6292,20 +6449,69 @@ it("pauses pending board refreshes while hidden and catches up once on return", 
   expect(views()).toEqual(initial);
 });
 
-it("refreshes the open discussion only for its own item", async () => {
+it("refreshes an open discussion and the other views for a comment", async () => {
   location.item = item;
   show();
   await screen.findByText("No comments yet.");
   await waitFor(() => expect(client.isFetching()).toBe(0));
   vi.useFakeTimers();
   onTestFinished(() => { vi.useRealTimers(); });
+  const initial = views().filter(Boolean);
   seen.length = 0;
   changed([newComment]);
   await tickWorkspace(300);
-  expect(seen).toEqual([]);
-  changed([{ ...newComment, item }]);
-  await tickWorkspace(300);
-  expect(views()).toEqual(["comments", "item"]);
+  expect(views()).toEqual(initial);
+  expect(views()).toContain("comments");
+});
+
+it("checks a changed part again after its first page arrives", async () => {
+  location.item = item;
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  let reads = 0;
+  globalThis.__nyxidAssistantHttpMock = async args => {
+    if (!args.endpoint.includes("view=parts")) return request(args);
+    if (++reads === 1) await pending;
+    return Response.json({ items: [boardWork(1, { title: reads === 1 ? "Old part" : "Updated part" })] });
+  };
+  show();
+  await waitFor(() => expect(reads).toBe(1));
+  changed([moved]);
+  await waitFor(() => expect(views().filter(v => v === "item")).toHaveLength(2));
+  release();
+  expect(await screen.findByText("Updated part")).toBeVisible();
+  expect(reads).toBe(2);
+});
+
+it("catches up on returning to List during a work read", async () => {
+  boardResponses(() => [boardWork(1)]);
+  const page = show();
+  await screen.findByText("Task 1");
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  let reads = 0;
+  globalThis.__nyxidAssistantHttpMock = async args => {
+    const params = new URL(args.endpoint, "http://localhost").searchParams;
+    if (params.get("view") !== "work" || params.has("status")) return request(args);
+    if (++reads === 1) await pending;
+    return Response.json({ items: [boardWork(1, { title: reads === 1 ? "Old title" : "New title" })] });
+  };
+  vi.useFakeTimers();
+  onTestFinished(() => { vi.useRealTimers(); });
+  event("gap", next);
+  await tickWorkspace(50);
+  expect(reads).toBe(1);
+  changed([moved], "0000000000000000003");
+  await tickWorkspace(250);
+  delete location.board;
+  page.rerender(<QueryClientProvider client={client}><WorkspacesPage /></QueryClientProvider>);
+  release();
+  await tickWorkspace(2500);
+  expect(reads).toBe(2);
+  expect(screen.getByText("New title")).toBeVisible();
 });
 
 it("shows a moved task in its new column and reads List on return", async () => {
@@ -6359,11 +6565,11 @@ it("includes the final change while a previous refresh is still running", async 
   changed([moved]);
   await tickWorkspace(2200);
   expect(calls).toBe(1);
-  expect(views()).toEqual(["queued", "queued"]);
+  expect(views()).toEqual(["queued", "queued", "team", "team"]);
   release();
   await tickWorkspace(50);
   expect(calls).toBe(2);
-  expect(views()).toEqual(["queued", "queued", "working", "working"]);
+  expect(views()).toEqual(["queued", "queued", "team", "team", "working", "working"]);
 });
 
 it("shares the team read between the board and chat links", async () => {
@@ -6958,7 +7164,7 @@ it.each(["list", "detail", "work", "team", "board"])("keeps a personal approval 
   if (view === "board") location.board = 1;
   mapResponses((v, params) => {
     if (v === "workspace") return { ...place, stopped };
-    if (v === "work") return { as_of: position, items: params.has("status") ? [] : [task] };
+    if (v === "work") return { as_of: position, items: !params.has("status") || params.get("status") === task.status ? [task] : [] };
     if (v === "item") return task;
     if (v === "questions") return { items: [] };
     if (v === "team") return mapTeam;
