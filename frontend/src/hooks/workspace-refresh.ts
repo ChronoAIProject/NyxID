@@ -3,14 +3,14 @@ import { z } from "zod";
 import { itemId } from "@/schemas/assistant_workspaces";
 import type { View } from "./use-assistant-workspaces";
 
-const work = ["work", "item", "parts", "work_tree", "team", "agents", "activity", "recurring", "github_issues"] as const;
+const work = ["work", "item", "parts", "work_tree", "team", "waits", "agents", "activity", "recurring", "github_issues"] as const;
 const viewsByKind = {
   "work_item.created": work,
-  "work_item.updated": work,
-  "work_item.moved": [...work, "runs", "usage", "work_stats", "period_use"],
+  "work_item.updated": [...work, "usage"],
+  "work_item.moved": [...work, "runs", "usage", "work_stats", "period_use", "cma-agents"],
   "run.changed": ["team", "runs"],
   "run.progressed": ["runs"],
-} satisfies Record<string, readonly View[]>;
+} satisfies Record<string, readonly (View | "cma-agents")[]>;
 
 type Kind = keyof typeof viewsByKind;
 const status = z.enum(["backlog", "queued", "working", "waiting", "in_review", "completed", "failed", "canceled", "rejected"]);
@@ -42,18 +42,22 @@ function concerns({ queryKey, state }: Query, change: Hint) {
   const [, , , , view, item, filters] = queryKey;
   const views: readonly string[] = viewsByKind[change.kind];
   if (typeof view !== "string" || !views.includes(view)) return false;
+  const filter = filters as { status?: string; may_start_for?: string; by?: string } | undefined;
+  // A working goal can stop waiting for its parts without changing status.
   if (view === "work") {
-    const status = (filters as { status?: string } | undefined)?.status;
-    return !status || status === change.status || status === change.from;
+    const status = filter?.status;
+    return !status || status === "working" || status === change.status || status === change.from;
   }
+  // The breakdown by goal includes its current name.
+  if (view === "usage" && change.kind === "work_item.updated") return filter?.by === "root";
   // A detail includes the parent's state and costs from descendants.
   // Hints do not carry the tree, so any work change may affect it.
   if (view === "item" || view === "work_tree") return true;
-  if (view === "agents") return (filters as { may_start_for?: string } | undefined)?.may_start_for === change.item;
+  if (view === "agents") return filter?.may_start_for === change.item;
   if (view === "parts") {
-    const data = state.data as InfiniteData<{ items: { id: string }[] }> | undefined;
+    const data = state.data as InfiniteData<{ items: { id: string; status: string }[] }> | undefined;
     return !data || state.fetchStatus === "fetching" || change.kind === "work_item.created" ||
-      data.pages.some(page => page.items.some(row => row.id === change.item));
+      data.pages.some(page => page.items.some(row => row.id === change.item || row.status === "working"));
   }
   return !item || !change.item || item === change.item;
 }

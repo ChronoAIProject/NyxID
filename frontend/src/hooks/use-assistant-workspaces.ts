@@ -133,6 +133,13 @@ export function useWorkspacePages<T>(request: Request, row: z.ZodType<T>, { enab
   return { ...query, rows: query.data?.pages.flatMap((p) => p.items) ?? [] };
 }
 
+export function useItemAgents(board: Board, item?: string) {
+  const query = useWorkspacePages({ ...board, view: "agents", filters: { may_start_for: item } },
+    agent, { enabled: !!item, staleTime: 0 });
+  const refused = useReadRefused(query, { target: item });
+  return refused ? { ...query, rows: [] } : query;
+}
+
 export type WorkspacePages = Pick<ReturnType<typeof useWorkspacePages>,
   "isPending" | "isError" | "error" | "refetch" | "hasNextPage" |
   "isFetchingNextPage" | "isFetchNextPageError" | "fetchNextPage">;

@@ -1141,10 +1141,13 @@ signed-in person's click on the button or approval card saves the edit.
 
 On open work with a known reviewer or lead review and a revision, the
 originator, department lead, administrator or owner can **Change reviewer**
-in a writable workspace. The choices exclude the current reviewer, the one
-the item names if the review has moved on, and
-whoever did the work, also from earlier runs. During an open review they
-also exclude paused agents. The dialog identifies the selected agent's owner.
+in a writable workspace. While the dialog is open, read the agent choices
+for this item with `may_start_for`, as for **Assign to**. Both dialogs
+use the owners from the loaded pages and hide choices after a refused
+read. Exclude the current reviewer, the one the item names if the review
+has moved on, and anyone who did the work, including on earlier runs.
+During an open review also exclude paused agents.
+The dialog identifies the selected agent's owner.
 It asks the person to look again if the work changed while it was open.
 A member can choose themselves unless already reviewing. **No review** is
 available only before a result awaits review. See [Review rounds](14-guild.md#review-rounds).
@@ -1666,8 +1669,9 @@ It closes when empty. Each row gives the request, when it arrived, any
 associated work and department, and the lead or coordinator who passed it
 on when known. **Review** opens the same card or answer controls as on the
 Board. The directory shows the count beside each workspace with requests.
-Both use the existing reads and stream refreshes. An incomplete read shows
-a warning and never claims that the list is empty.
+Work changes refresh **Needs you** even without an ask event. Recheck
+counts when the person returns to the directory. An incomplete read
+shows a warning and never claims that the list is empty.
 
 A card names the agent that has claimed the work, also when the work was
 given to a department. It shows the department, the item that it is a part
@@ -1695,10 +1699,14 @@ parts with their agents and counts the rest. When no part is loaded, it says
 **Waiting for plan parts**. List, work page and Map use the same status.
 **Waiting** therefore also reads the pages of working items.
 
-A work change refreshes the old and new status lists, Team and the open
-item. The item can depend on its parent’s state or its descendants’ costs.
-Refresh the changed item’s eligibility list while its assignment picker is
-open. The [workspace stream](#workspaces) combines changes across views.
+A work change refreshes the current status list and the working list.
+A move also refreshes the previous status list. When the last part closes,
+a goal can resume without changing its own status. The same applies to
+working parts in the open plan. Refresh Team, **Needs you** and the open
+item, which can depend on its parent's state or its descendants' costs.
+Refresh the changed item's eligibility list while assigning work or
+changing its reviewer. See the
+[refresh rules by view](14-guild.md#assistant-workspaces).
 
 Filters by department, agent and goal apply to every column. **Goals only**
 hides the parts of a goal. On a narrow screen one column shows at a time and

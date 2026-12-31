@@ -1053,10 +1053,29 @@ it("offers removal before hand-in and names the replacement agent's owner", asyn
   expect(dialog.getByText("The new reviewer checks the result when it is handed in.")).toBeVisible();
   expect(dialog.getByRole("option", { name: "No review" })).toBeInTheDocument();
   expect(dialog.queryByRole("option", { name: "Review it myself" })).toBeNull();
-  await userEvent.selectOptions(dialog.getByRole("combobox"), agent.id);
+  await userEvent.selectOptions(dialog.getByRole("combobox"), await dialog.findByRole("option", { name: /Editor/ }));
   expect(dialog.getByText("North")).toBeVisible();
   await userEvent.click(dialog.getByRole("button", { name: "Change reviewer" }));
   await waitFor(() => expect(actions).toEqual([{ kind: "set_review", item, revision: 7, reviewer: editor }]));
+});
+
+it("loads the reviewer's owner from later item pages and hides choices after a refused refresh", async () => {
+  let refused = false;
+  mapResponses((view, params) => {
+    if (view !== "agents") return;
+    if (params.get("may_start_for") !== item) return { items: [pixel] };
+    if (refused) return Response.json({ error: "refused" }, { status: 403 });
+    return params.get("cursor") === "more" ? { items: [agent] } : { items: [pixel], next_cursor: "more" };
+  });
+  const dialog = await openReviewer();
+  await userEvent.click(await dialog.findByRole("button", { name: "Load more agents" }));
+  await userEvent.selectOptions(dialog.getByRole("combobox"), await dialog.findByRole("option", { name: /Editor/ }));
+  expect(dialog.getByText("North")).toBeVisible();
+  refused = true;
+  changed([edited]);
+  await dialog.findByText("Some entries couldn’t be loaded.");
+  expect(dialog.queryByRole("option", { name: /Editor/ })).toBeNull();
+  expect(dialog.getByRole("button", { name: "Change reviewer" })).toBeDisabled();
 });
 
 it.each([
@@ -1081,15 +1100,16 @@ it("offers as reviewer whoever may review, and nobody who works on it", async ()
   const holder = "agt_00000000000000000000000004", above = "agt_00000000000000000000000005", paused = "agt_00000000000000000000000006";
   const refused = "agt_00000000000000000000000007";
   planning = { reviewer: person, assignee: { type: "department", id: department.id } };
-  mapResponses(view => view === "agents" ? { items: [agent,
+  mapResponses((view, params) => view === "agents" ? { items: params.get("may_start_for") !== item
+    ? [agent, { ...pixel, id: refused, name: "Refused" }] : [agent,
     { ...pixel, id: holder, name: "Holder" },
     { ...pixel, id: above, name: "Above", may_start: { allowed: false, obstacles: ["reviewer", "values"] } },
     { ...pixel, id: paused, name: "Resting", state: "paused", may_start: { allowed: true, obstacles: ["paused"] } },
     { ...pixel, id: refused, name: "Refused", may_start: { allowed: false, obstacles: ["values", "giver"] } },
   ] } : view === "runs" ? { items: [{ id: guidance.run, holder: { type: "agent", id: holder }, state: "active", started_at: receipt.created_at }] } : undefined);
   const dialog = await openReviewer();
-  await waitFor(() => expect(dialog.queryByRole("option", { name: /Holder/ })).toBeNull());
-  expect(dialog.getByRole("option", { name: /Editor/ })).toBeInTheDocument();
+  await dialog.findByRole("option", { name: /Editor/ });
+  expect(dialog.queryByRole("option", { name: /Holder/ })).toBeNull();
   expect(dialog.getByRole("option", { name: /^Above/ })).not.toHaveTextContent("Work may have to wait");
   expect(dialog.getByRole("option", { name: /Resting.*Paused/ })).toBeInTheDocument();
   expect(dialog.queryByRole("option", { name: /Refused/ })).toBeNull();
@@ -1100,7 +1120,7 @@ it("leaves out a paused agent and the person who did the work during a review", 
   planning = { assignee: person };
   mapResponses(view => view === "agents" ? { items: [agent, { ...pixel, id: "agt_00000000000000000000000006", name: "Resting", state: "paused" }] } : undefined);
   const dialog = await openReviewer();
-  expect(dialog.getByRole("option", { name: /Editor/ })).toBeInTheDocument();
+  await dialog.findByRole("option", { name: /Editor/ });
   expect(dialog.queryByRole("option", { name: /Resting|Review it myself/ })).toBeNull();
 });
 
@@ -1115,7 +1135,7 @@ it.each([
     : view === "questions" ? { items: [{ id: "ask_00000000000000000000000000", state: "open", from: agent.owner, to: next,
       created_at: receipt.created_at, body: { kind: "review", round: 1 } }] } : undefined);
   const dialog = await openReviewer();
-  expect(dialog.getByRole("option", { name: /Somebody else/ })).toBeInTheDocument();
+  await dialog.findByRole("option", { name: /Somebody else/ });
   await waitFor(() => expect(dialog.queryByRole("option", { name: /Editor|Review it myself/ })).toBeNull());
 });
 
@@ -6253,20 +6273,162 @@ async function liveBoard() {
   return initial;
 }
 
+it.each(["List", "Board", "Team", "Detail"] as const)("reads the affected views after a move on %s", async mode => {
+  enableReviews();
+  if (mode === "Board") {
+    boardResponses(() => [boardWork(1, { id: item })]);
+    await showBoard(true);
+  } else {
+    if (mode === "Team") {
+      location.map = "team";
+      mapResponses(view => view === "team" ? mapTeam : undefined);
+    }
+    if (mode === "Detail") location.item = item;
+    show();
+    await screen.findByText(mode === "Team" ? "Atlas" : mode === "Detail" ? "No comments yet." : entry.title);
+  }
+  await screen.findByText("Live");
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  vi.useFakeTimers();
+  onTestFinished(() => { vi.useRealTimers(); });
+  seen.length = 0;
+  changed([{ ...moved, item }]);
+  await tickWorkspace(11_000);
+  const expected = {
+    List: ["team", "waits", "work"],
+    Board: ["queued", "team", "waits", "working"],
+    Team: ["team", "waits", "work", "work_stats", "work_stats"],
+    Detail: ["item", "runs", "team", "waits"],
+  };
+  expect(views()).toEqual(expected[mode]);
+  expect(client.isFetching()).toBe(0);
+});
+
+it("checks the current item while Change reviewer is open and drops ineligible choices", async () => {
+  location.item = item;
+  role = "admin";
+  planning = { revision: 7, reviewer: person };
+  let allowed = true;
+  mapResponses((view, params) => {
+    if (view === "agents" && params.get("may_start_for") === item)
+      return { items: [pixel, allowed ? agent : { ...agent, may_start: { allowed: false, obstacles: ["giver"] } }] };
+  });
+  show();
+  const button = await screen.findByRole("button", { name: "Change reviewer" });
+  const reads = () => seen.filter(url => url.includes("may_start_for=" + item));
+  expect(reads()).toHaveLength(0);
+  await userEvent.click(button);
+  const dialog = within(screen.getByRole("dialog"));
+  await dialog.findByRole("option", { name: /Editor/ });
+  await userEvent.selectOptions(dialog.getByRole("combobox"), agent.id);
+  expect(reads()).toHaveLength(1);
+  allowed = false;
+  changed([edited]);
+  await waitFor(() => expect(dialog.queryByRole("option", { name: /Editor/ })).toBeNull());
+  expect(dialog.getByRole("button", { name: "Change reviewer" })).toBeDisabled();
+  expect(reads()).toHaveLength(2);
+  await userEvent.click(dialog.getByRole("button", { name: "Back" }));
+  event("gap", "0000000000000000003");
+  await waitFor(() => expect(views().filter(v => v === "mine")).toHaveLength(2));
+  expect(reads()).toHaveLength(2);
+});
+
+it.each([
+  ["appears", "working", "waiting"],
+  ["is answered elsewhere", "waiting", "working"],
+  ["loses its canceled task", "waiting", "canceled"],
+  ["gets a new task title", "waiting", "waiting"],
+] as const)("refreshes Needs you when a permission %s without an ask event", async (_, from, status) => {
+  enableReviews();
+  let rows = from === "waiting" ? [oldPermission] : [];
+  mapResponses(view => view === "waits" ? { items: [], needs_you: { member, partial: false, items: rows } } : undefined);
+  show();
+  await screen.findByRole("list", { name: "Needs you" });
+  const list = () => screen.getByRole("list", { name: "Needs you" });
+  const review = () => within(list()).queryByRole("link", { name: "Review" });
+  expect(!!review()).toBe(rows.length > 0);
+  rows = status === "waiting" ? [{ ...oldPermission, title: "Review the release" }] : [];
+  changed([from === status ? { ...edited, status } : { ...moved, item, from, status }]);
+  if (rows.length) {
+    await waitFor(() => expect(list()).toHaveTextContent("Review the release"));
+    expect(review()).toHaveAttribute("href", reviewHref);
+  } else {
+    await waitFor(() => expect(review()).toBeNull());
+    expect(list().closest("details")).not.toHaveAttribute("open");
+  }
+});
+
+it("rechecks the permission count on return to the directory within a minute", async () => {
+  enableReviews();
+  const defaults = client.getDefaultOptions();
+  client.setDefaultOptions({ queries: { staleTime: 60_000 } });
+  onTestFinished(() => client.setDefaultOptions(defaults));
+  let count = 0;
+  mapResponses(view => view === "mine" ? { workspaces: [{ ...place, entered: true, needs_you: count }],
+    can_create_for: [], organizations: {} } : undefined);
+  const page = show();
+  await screen.findByText(entry.title);
+  count = 1;
+  changed([{ ...moved, item, from: "working", status: "waiting" }]);
+  await waitFor(() => expect(views().filter(v => v === "work")).toHaveLength(2));
+  delete location.workspace;
+  page.rerender(<QueryClientProvider client={client}><WorkspacesPage /></QueryClientProvider>);
+  expect(await screen.findByRole("link", { name: /Release team.*Needs you · 1/ })).toBeVisible();
+});
+
+it.each([["queued", "canceled"], ["waiting", "failed"]])("resumes the working goal when its last %s part becomes %s", async (from, status) => {
+  const goal = boardWork(1, { status: "working" });
+  const part = boardWork(2, { parent_id: goal.id, root_id: goal.id, status: from });
+  let closed = false;
+  boardResponses(() => [{ ...goal, waits_for_parts: !closed }, closed ? { ...part, status, revision: 2 } : part]);
+  await showBoard(true);
+  await lane("Waiting").findByText(goal.title);
+  closed = true;
+  changed([{ kind: "work_item.moved", item: part.id, from, status }]);
+  expect(await lane("In progress").findByText(goal.title)).toBeVisible();
+  expect(lane("Waiting").queryByText(goal.title)).toBeNull();
+});
+
+it("updates the wait on a visible part when a deeper part closes", async () => {
+  location.item = item;
+  let waiting = true;
+  mapResponses(view => view === "parts" ? { items: [
+    boardWork(1, { parent_id: item, status: "working", waits_for_parts: waiting }),
+  ] } : undefined);
+  show();
+  await screen.findByText(/Waiting for plan parts/);
+  waiting = false;
+  changed([{ ...moved, item: boardWork(2).id, status: "canceled" }]);
+  await waitFor(() => expect(screen.queryByText(/Waiting for plan parts/)).toBeNull());
+  expect(screen.getByText("Task 1")).toBeVisible();
+});
+
+it("renames the goal in the spending breakdown when its title changes", async () => {
+  let name = "First goal";
+  const reads = activityPage((view, params) => view === "usage" && params.get("by") === "root" ? Response.json({
+    counted_since: "2026-01-01T00:00:00Z", items: [{ name, id: item, spend_micros: "1", runs: "1", runs_of_unknown_cost: "0" }],
+  }) : undefined);
+  await screen.findByText(name);
+  name = "Next goal";
+  changed([edited]);
+  expect(await screen.findByText(name)).toBeVisible();
+  expect(reads("usage").filter(p => p.get("by") === "agent")).toHaveLength(1);
+});
+
 it("keeps a run's progress off Board and updates its starting and finishing columns", async () => {
   await liveBoard();
   const run = { kind: "run.changed", item: moved.item };
   changed([moved, run]);
   await tickWorkspace(1000);
-  expect(views()).toEqual(["queued", "team", "working"]);
+  expect(views()).toEqual(["queued", "team", "waits", "working"]);
   for (let i = 0; i < 10; i++) {
     event("progress", String(i + 3).padStart(19, "0"));
     await tickWorkspace(1000);
   }
-  expect(views()).toEqual(["queued", "team", "working"]);
+  expect(views()).toEqual(["queued", "team", "waits", "working"]);
   changed([{ ...moved, from: "working", status: "completed" }, run], "0000000000000000013");
   await tickWorkspace(11_000);
-  expect(views()).toEqual(["completed", "queued", "team", "team", "working", "working"]);
+  expect(views()).toEqual(["completed", "queued", "team", "team", "waits", "waits", "working", "working"]);
 });
 
 it("drops a finished task from In progress even beyond the first Done page", async () => {
@@ -6382,8 +6544,8 @@ it("keeps the changed position readable by a page that ignores hints", () => {
 });
 
 it.each([
-  ["a status change", moved, 1, ["queued", "team", "working"]],
-  ["successive changes", moved, 20, ["queued", "team", "working", "queued", "team", "working"]],
+  ["a status change", moved, 1, ["queued", "team", "waits", "working"]],
+  ["successive changes", moved, 20, ["queued", "team", "waits", "working", "queued", "team", "waits", "working"]],
 ] as const)("refreshes only the board lists concerned by %s", async (_, hint, count, expected) => {
   await liveBoard();
   for (let i = 0; i < count; i++) {
@@ -6417,7 +6579,7 @@ it("joins changes by view and lets a gap supersede pending work immediately", as
   const initial = await liveBoard();
   changed([moved]);
   await tickWorkspace(300);
-  const recent = ["queued", "team", "working"];
+  const recent = ["queued", "team", "waits", "working"];
   expect(views()).toEqual(recent);
   seen.length = 0;
   changed([moved, agentUpdate]);
@@ -6565,11 +6727,11 @@ it("includes the final change while a previous refresh is still running", async 
   changed([moved]);
   await tickWorkspace(2200);
   expect(calls).toBe(1);
-  expect(views()).toEqual(["queued", "queued", "team", "team"]);
+  expect(views()).toEqual(["queued", "queued", "team", "team", "waits", "waits"]);
   release();
   await tickWorkspace(50);
   expect(calls).toBe(2);
-  expect(views()).toEqual(["queued", "queued", "team", "team", "working", "working"]);
+  expect(views()).toEqual(["queued", "queued", "team", "team", "waits", "waits", "working", "working"]);
 });
 
 it("shares the team read between the board and chat links", async () => {

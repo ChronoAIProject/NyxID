@@ -289,6 +289,56 @@ a position. Refresh the board without moving the cursor or rereading the
 directory. Refresh again after a browser disconnect to recover missed local
 hints. An upstream renewal with a known position needs no reload.
 
+The [Workspaces page](05-frontend-ui.md#workspaces) shares reads with the
+same filters. It combines notices for 200 ms, then starts refreshes of
+each query at least two seconds apart. A change during a read gets a
+trailing refresh. Only enabled queries fetch. A **full refresh** covers
+the workspace, its workspace-scoped dialogs and the directory. A gap triggers one
+immediately. Changes to asks, guidance, comments, access, settings and
+triggers all require a full refresh, as do missing or invalid hints.
+
+In the table, **work** means creation, update or move. The work item
+events `blockers_changed`, `offered`, `overdue`, `unclaimed` and `unrouted`
+count as updates. A move includes both states. A change
+carrying a run also sends `run.changed`. Progress alone refreshes only
+`runs`. The table lists the dependencies of each read in addition to the
+full refresh and local capacity rules above.
+
+| View | Facts shown | What changes them and when to read again |
+| --- | --- | --- |
+| `mine` | Workspaces, roles, organizations and counts of distinct inbox asks and verified tool permissions | Membership, workspace and ask changes trigger a full refresh. A move can add or remove a permission without an ask. Recheck counts on entry to the directory. |
+| `workspace` | Owner, name, revision, state, stop, limits, coordinator, available runtimes and sharing issues | Workspace, configuration, connection and sharing changes trigger a full refresh. |
+| `identity`, `members` | The viewer's membership, people's names and membership state | Joining, leaving, removal and member changes trigger a full refresh. |
+| `departments` | Leads, members, routing, instructions and limits | Department, membership, agent and limit changes trigger a full refresh. |
+| `connections` | Connected runtimes, scopes and availability | Linking, revocation and connection changes trigger a full refresh. |
+| `roles`, `leave`, `invitations` | Roles and allowed changes, possible successors, archive eligibility and pending invitations | Changes to members, roles, ownership and invitations trigger a full refresh. |
+| `agent_keys` | Linked and available keys, names and service access | Read on open and after linking or removing a key. Agent changes trigger a full refresh. |
+| `computer` | Computer options, settings, keys and last contact | Read on open and after setup. Agent and connection changes trigger a full refresh. |
+| `agents` | Names, owners, sharing, model, state, leadership, capacity and permission to start work | Agent, connection and department changes trigger a full refresh. Work refreshes the matching `may_start_for` item while **Assign to** or **Change reviewer** is open. The roster and decisions for `new` are independent of that item. |
+| `work` | List, search, Board, Team history and Work map rows, including status, assignment, holds, approvals and waits | Work refreshes List, search and Team's bounded history. Board refreshes `status`, `from` and always `working` because a goal may stop waiting for parts. Board and item detail defer the idle List snapshot until it is needed again. |
+| `item` | Work text and revision, controls, guidance availability, department lead, parent state, costs including descendants and local waits | Any work can affect the item, its parent or its descendants. Guidance and department changes trigger a full refresh. |
+| `parts` | Direct children and their waits, including waits for their own parts | Refresh on creation or a change to a loaded child. Any work can affect a working child. Refresh on any work while the page is unresolved or fetching. |
+| `team` | Agents, holders, active work and titles, open requests, leads, chat availability and waits | Work and `run.changed` refresh Team. Agent, department and ask changes trigger a full refresh. |
+| `work_tree` | Goal, parts, handoffs, asks, blockers outside the tree and local waits | Any work can affect the tree. Ask changes trigger a full refresh. The selected goal's costs come from `item`. |
+| `waits` | Open asks and **Needs you**, including permissions, work titles and departments | Any work can change a permission or the work named in a request. Ask changes and department changes trigger a full refresh. |
+| `runs` | Run history, holder, model, state, progress and result | Refresh for a move or `run.changed` on that item and for `run.progressed`. |
+| `messages` | Guidance, author, recipient and pickup | Sending or picking up guidance triggers a full refresh. |
+| `questions` | Open and previous asks, linked requests, recipients, answers and local waits | Opening, passing, answering or closing an ask triggers a full refresh. |
+| `comments` | Discussion, mentions, search results and linked comments | Comment changes trigger a full refresh. |
+| `activity` | Filtered history, current work titles, assignments and waits | Any work refreshes history. Ask, guidance, access and limit changes trigger a full refresh. |
+| `usage` | Runs, spending and credits by workspace, agent, department or goal | Moves refresh all breakdowns. Updates refresh `by=root` for goal names. Agent and department changes trigger a full refresh. |
+| `work_stats` | Counts and completion times by agent and department | Moves refresh both breakdowns. Agent and department changes trigger a full refresh. |
+| `period_use` | Deployment, workspace and department run and spending meters and reset times | Moves refresh the meters. Limit changes trigger a full refresh. |
+| `recurring`, `github_issues` | Schedules, issue triggers, latest firing and the resulting work | Work refreshes the outcome. Creating, editing or firing a trigger causes a full refresh. Read a proposed schedule change by proposal on open. |
+| `github_connections` | Available GitHub connections | Read when setting up a trigger. Connection changes trigger a full refresh. |
+| `cma-agents` | Available agents, sharing, grant limits, today's starts, expiry and readiness | Moves refresh the inventory while the dialog is open. Grant and sharing changes refresh it after the action or on a full refresh. |
+| `cma-creations` | Creation options, available places, review and job progress | Creation actions and job checks update progress. Returning to the window rechecks places. Workspace changes trigger a full refresh. |
+| `personal-agents` | The person's agents available to share | Read this account list on opening the sharing dialog. The workspace stream covers the resulting shares through `agents`. |
+| `workspace-review` | Organization agent, request details and version for a permission decision | Read the exact card on open. Work and capacity changes refresh its reference through the item, list or `waits`. The server checks the reviewed version on submission. |
+| Account proposals for `workspace_action`, `start_limit`, `roles`, `leave` and `computer` | The exact change offered for approval | Read by proposal on open, outside the workspace stream. The server checks the proposal again at submission. |
+| Pending setups and templates | Setup progress, template library and sharing | Account and chat reads follow setup actions, job progress, template changes and chat resyncs independently of work hints. |
+| `workspace-share-return` | Registered client and return address | Check the client and address when opening the sharing link, independently of workspace events. |
+
 ### Messages to a working agent
 
 On a writable item, **Tell the agent now** is the default when the active
