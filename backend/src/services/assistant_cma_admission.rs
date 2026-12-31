@@ -1423,6 +1423,15 @@ fn creation_refusal(
         (429, _, _) if creation.method == "POST" && agent_limit_refusal(&value) => {
             RefusalEvidence::ThisAttempt
         }
+        // A credential refusal precedes the durable operation. It cannot
+        // settle a previous dispatch whose reply was lost.
+        (422, "agent-manager-connection-required", "connection_required")
+            if creation.method == "POST"
+                && path == "/api/v1/agents"
+                && value["services"] == serde_json::json!(["cma-credentials"]) =>
+        {
+            RefusalEvidence::ThisAttempt
+        }
         (415, "json_content_type_required", "json_content_type_required")
         | (422 | 400, "invalid_json", "invalid_json") => RefusalEvidence::ThisAttempt,
         (401, "not-authenticated", "not_authenticated")
@@ -2344,6 +2353,59 @@ mod tests {
             409,
             &serde_json::json!({"code":"sandbox_credential_setup_required"}),
         ));
+    }
+
+    #[test]
+    fn credential_refusal_proves_only_one_uncovered_agent_attempt() {
+        use serde_json::json;
+        let problem = json!({
+            "type":"https://spec.chrono-ai.fun/cma/1.0/problems/agent-manager-connection-required",
+            "status":422,"code":"connection_required","services":["cma-credentials"],
+            "connection_target":{"type":"sandbox_profile","profile":{"id":"default","revision":1}}
+        });
+        let classify = |row: &AssistantCmaCreation, status, body: &Value| {
+            creation_refusal(
+                row,
+                status,
+                &http::HeaderMap::new(),
+                body.to_string().as_bytes(),
+            )
+        };
+        let mut row = creation();
+        assert!(matches!(
+            classify(&row, 422, &problem),
+            Some(CreationChange::Refused {
+                evidence: RefusalEvidence::ThisAttempt,
+                status: 422
+            })
+        ));
+        for (field, value) in [
+            ("services", json!(["cma-credentials", "other"])),
+            ("services", json!(["other"])),
+            (
+                "type",
+                json!("https://other.invalid/agent-manager-connection-required"),
+            ),
+            ("status", json!(409)),
+            ("code", json!("invalid_request")),
+            ("id", json!("job")),
+            ("operation_id", json!("job")),
+            ("agent_id", json!("writer")),
+            ("sandbox_id", json!("box")),
+        ] {
+            let mut changed = problem.clone();
+            changed[field] = value;
+            assert!(classify(&row, 422, &changed).is_none(), "{field}");
+        }
+        assert!(classify(&row, 409, &problem).is_none());
+        row.method = "GET".into();
+        assert!(classify(&row, 422, &problem).is_none());
+        row = creation();
+        row.path = "/api/v1/sandboxes".into();
+        assert!(classify(&row, 422, &problem).is_none());
+        row = creation();
+        row.covered_key = Some("covered".into());
+        assert!(classify(&row, 422, &problem).is_none());
     }
 
     fn creation() -> AssistantCmaCreation {
