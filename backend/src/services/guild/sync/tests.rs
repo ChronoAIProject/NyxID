@@ -3,7 +3,7 @@ use crate::{
     errors::AppError,
     models::{
         assistant_agent::AssistantAgent,
-        guild_share::Tools,
+        guild_share::{Assignment, Tools},
         user::{self, UserType},
     },
     mw::auth::AuthMethod,
@@ -150,14 +150,17 @@ pub(crate) struct Stub {
 }
 
 impl Stub {
-    pub(crate) fn list_specialist(&self, agent: &str) {
+    pub(crate) fn list_specialist(&self, agent: &str, access: Assignment, state: &str) {
         let now = Utc::now().to_rfc3339();
         *self.worker.agent.lock().unwrap() = agent.to_owned();
+        self.worker
+            .archived_agent
+            .store(state == "archived", Ordering::SeqCst);
         self.worker.part_data.lock().unwrap().insert(
             format!("/v1/workspaces/{}/agents",workspace()),
             json!({"items":[{"id":format!("agt_{:026}",1),"revision":1,"runtime_id":self.runtime,"external_id":agent,
                 "name":"editor","description":"","owner":{"type":"member","id":self.worker.owner_member()},
-                "access":"owner","state":"active","enabled":true,"max_concurrent_runs":1,"active_runs":0,
+                "access":access,"state":state,"enabled":state == "active","max_concurrent_runs":1,"active_runs":0,
                 "capabilities":[],"skills":[],"created_at":now,"updated_at":now}]}),
         );
     }

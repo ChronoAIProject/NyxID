@@ -7,10 +7,11 @@ import { ApiError } from "@/lib/api-error";
 import { useAttachmentExpiry } from "@/lib/assistant/use-attachment-expiry";
 import { isWorkspaceReturnTo } from "@/lib/oauth";
 import { formatDateTime } from "@/lib/utils";
-import type { WorkspaceRequest } from "@/schemas/workspace-request";
+import { isSpecialistRequest, type SetupEntry, type WorkspaceRequest } from "@/schemas/workspace-request";
 import { remainingLabel, URGENT_THRESHOLD_MS } from "./blocks/approval-card";
 import { AssistantButton as Button } from "./ui/button";
 import { ASSISTANT_PAGE_WIDTH } from "./ui/surfaces";
+import { SpecialistReview } from "./workspace-specialist-review";
 import { RequestEntry } from "./workspace-request-entry";
 import { DecisionButton, PopupDone } from "./workspace-decision-button";
 
@@ -19,7 +20,7 @@ export default function WorkspaceRequestPage() {
   return <RequestReview key={id} id={id} />;
 }
 
-function reviewWarning(entry: WorkspaceRequest["requests"][number], number: number) {
+function reviewWarning(entry: SetupEntry, number: number) {
   const { unreadable, runtime_id } = entry;
   const computer = typeof runtime_id === "object" ? runtime_id.external_id : runtime_id;
   const messages = [];
@@ -39,9 +40,12 @@ function reviewWarning(entry: WorkspaceRequest["requests"][number], number: numb
 
 function failure({ reason_code, requests }: WorkspaceRequest) {
   switch (reason_code) {
-    case "approval_expired": return requests.some(entry => entry.status === "sent")
+    case "approval_expired": return requests.some(entry => !isSpecialistRequest(entry) && entry.status === "sent")
       ? t("The approval has expired. The remaining requests were not sent. Make a new request for them.")
       : t("The approval has expired. Nothing was sent. Make a new request.");
+    case "superseded": return t("A later change replaced this request.");
+    case "selection_unavailable": return t("This specialist or workspace is no longer available for sharing.");
+    case "registration_refused": return t("The workspace did not accept this change.");
     case "request_refused": return t("The workspace refused a request.");
     case "revision_changed": return t("The department has changed since the request was made.");
     case "outcome_unknown": return t("NyxID could not confirm the outcome. Check the workspace before trying again.");
@@ -83,17 +87,23 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
   }
 
   const { requester, digest, return_to, requests } = data;
+  if (popup && decision.isSuccess && data.status === "saved") {
+    return <PopupDone message={t("Saved. Waiting for the workspace to confirm the change.")} />;
+  }
   if (popup && decision.isSuccess && (decision.variables.decision === "decline"
-    ? decision.data.status === "declined" : ["sending", "sent"].includes(decision.data.status))) {
+    ? decision.data.status === "declined" : ["sending", "sent", "active"].includes(decision.data.status))) {
     return <PopupDone />;
   }
   const status = expired && data.status === "waiting" ? "expired" : data.status;
   const waiting = status === "waiting";
-  const warnings = waiting ? requests.map((entry, i) => reviewWarning(entry, i + 1)) : [];
+  const sharing = requests.find(isSpecialistRequest);
+  const warnings = waiting ? requests.map((entry, i) => isSpecialistRequest(entry) ? "" : reviewWarning(entry, i + 1)) : [];
   const blocked = warnings.some(Boolean);
-  const changed = decision.data?.status === "waiting" || (decision.error && decision.variables?.decision === "approve"
+  const changed = sharing?.changed || (decision.data?.status === "waiting" && decision.variables?.decision !== "preview")
+    || (decision.error && decision.variables?.decision === "approve"
     && decision.variables.digest !== digest);
   const labels = {
+    saved: t("Saved. Waiting for the workspace to confirm the change."), active: t("Active"),
     waiting: t("Waiting for your decision"), sending: t("Sending"), sent: t("Sent"),
     declined: t("Declined"), expired: t("Expired"), failed: t("Failed"),
   };
@@ -103,18 +113,19 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
       {!compact && <div className="mb-3 flex items-center gap-2.5 type-assistant-eyebrow text-faint after:h-px after:w-7 after:bg-line-strong">
         {t("Workspace · Approvals")}
       </div>}
-      <h1 ref={heading} tabIndex={-1} className={compact ? "type-assistant-request-title-compact" : "type-assistant-headline outline-none"}>{t("Workspace setup requests")}</h1>
+      <h1 ref={heading} tabIndex={-1} className={compact ? "type-assistant-request-title-compact" : "type-assistant-headline outline-none"}>{!sharing ? t("Workspace setup requests")
+        : sharing.operation === "shareSpecialist" ? t("Share a specialist") : t("Change workspace tools")}</h1>
       <p className={compact ? "mt-1 type-body-strong" : "mt-3 type-assistant-intro text-muted-foreground"}>
         {requester.kind === "nyxid" ? t("NyxID is asking for these changes.")
           : requester.kind === "app" ? t("The app {{name}} is asking for these changes.", { name: requester.name })
           : t("The agent key {{name}} is asking for these changes.", { name: requester.name })}
       </p>
-      {compact && waiting && <div className="mt-2 space-y-1 type-secondary text-muted-foreground">
+      {compact && waiting && !sharing && <div className="mt-2 space-y-1 type-secondary text-muted-foreground">
         <p>{t("Setup starts no work. Personal agents use their owner’s credits. The workspace owner pays for workspace agents.")}</p>
         <p>{t("The requester can read the outcome and each response, including any new signing secret.")}</p>
       </div>}
       <div role="status" className={`${compact ? "mt-3" : "mt-4"} flex flex-wrap items-center gap-x-4 gap-y-1 type-body`}>
-        <span className={status === "sent" ? "text-done" : status === "failed" ? "text-stop" : undefined}>{labels[status]}</span>
+        <span className={status === "sent" || status === "active" ? "text-done" : status === "failed" ? "text-stop" : undefined}>{labels[status]}</span>
         {waiting && <Deadline expires={data.expires_at} />}
         {status === "failed" && <span>{failure(data)}</span>}
         {status === "expired" && <span>{t("Requests expire after 24 hours. Ask for a new link.")}</span>}
@@ -124,14 +135,19 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
           : t("NyxID could not confirm your decision. Check the latest requests before deciding again.")}
       </p>}
     </header>
-    <ol className="space-y-3">
-      {requests.map((entry, i) => <li key={i}>
+    {sharing ? <SpecialistReview entry={sharing} waiting={waiting} pending={decision.isPending}
+      pick={agent_id => decide({ decision: "preview", agent_id })} /> : <ol className="space-y-3">
+      {requests.map((entry, i) => !isSpecialistRequest(entry) && <li key={i}>
         <RequestEntry compact={compact} number={i + 1} entry={entry} warning={warnings[i]} />
       </li>)}
-    </ol>
+    </ol>}
     {waiting ? <div key={digest} data-review-actions className={compact ? "mt-4 space-y-3" : "mt-5 space-y-3"}>
+      {sharing && !digest && !("choices" in sharing) && <p role="alert" className="type-body text-ask">
+        {t("Couldn’t verify the sharing details. Reload before deciding.")}
+      </p>}
       <p className="type-body text-muted-foreground">
-        {blocked || !digest ? t("You can’t approve this list yet. Reload to check for changes.")
+        {sharing ? t("The app can see the result. Your choice of specialist stays private.")
+          : blocked || !digest ? t("You can’t approve this list yet. Reload to check for changes.")
           : t("Your decision applies to every request above. NyxID sends them in order if you approve.")}
       </p>
       <div className="flex flex-wrap items-center gap-2">

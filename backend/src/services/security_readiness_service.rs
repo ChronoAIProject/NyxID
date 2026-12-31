@@ -186,6 +186,8 @@ pub const CAPABILITIES: &[&str] = &[
     super::assistant_workspaces::setup::COMPUTER_READY,
     super::assistant_workspaces::setup::plans::READY,
     super::assistant_workspaces::setup::requests::READY,
+    super::assistant_workspaces::setup::requests::sharing::SHARE_READY,
+    super::assistant_workspaces::setup::requests::sharing::TOOLS_READY,
     super::assistant_workspaces::setup::plans::AGENT_NAMES_READY,
     super::assistant_workspaces::setup::plans::HIRE_READY,
     super::assistant_workspaces::setup::plans::HIRE_ACCESS_READY,

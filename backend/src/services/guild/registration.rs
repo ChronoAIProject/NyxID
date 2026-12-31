@@ -428,11 +428,17 @@ pub(crate) async fn get(db: &Database, auth: &AuthUser, id: &str) -> AppResult<S
     })
 }
 
-use crate::services::assistant_workspaces::setup::apply::Ticket;
+use crate::services::assistant_workspaces::setup::{apply::Ticket, reconnect, requests::sharing};
+
+enum Review<'a> {
+    Reconnect(Box<reconnect::Save>),
+    Request(&'a sharing::ApprovalReview<'a>),
+}
+
 struct Change<'a> {
     keys: &'a crate::crypto::aes::EncryptionKeys,
     setup: Option<&'a Ticket>,
-    reconnect: Option<crate::services::assistant_workspaces::setup::reconnect::Save>,
+    review: Option<Review<'a>>,
     db: &'a Database,
     actor: AuditActor,
     organization: Option<governance::Approval>,
@@ -541,6 +547,111 @@ async fn verify_read<T, F: Future<Output = Result<T, DirectoryError>> + Send>(
     .map_err(|_| access_unverified())?
 }
 
+fn binding_revision(binding: &super::directory::Binding) -> String {
+    crate::services::assistant_continuation::canonical_digest(&json!([
+        binding.info.id,
+        binding.info.name,
+        binding.info.revision,
+        binding.info.limits,
+        binding.info.owner,
+        binding.info.spend_unit,
+        binding.owner,
+        binding.member_revision,
+        binding.connection_revision
+    ]))
+}
+
+pub(crate) async fn request_target(
+    state: &AppState,
+    owner: &str,
+    workspace: &WorkspaceId,
+    listed: Option<&str>,
+) -> AppResult<Option<sharing::Workspace>> {
+    use guild_client::contract::runtime::{AgentQuery, AgentState};
+    let runtime = &state.guild.as_ref().ok_or_else(absent)?.runtime_id;
+    verify_read(state, |directory| async move {
+        let Some(binding) = directory
+            .binding(workspace.clone(), owner, OwnerKind::Person)
+            .await?
+            .filter(|b| b.publish && !b.stopped)
+        else {
+            return Ok(None);
+        };
+        let AgentOwner::Member(member) = &binding.owner else {
+            return Ok(None);
+        };
+        let mut target = sharing::Workspace {
+            name: binding.info.name.clone(),
+            member: member.to_string(),
+            runtime: runtime.clone(),
+            binding: binding_revision(&binding),
+            listed: None,
+        };
+        let Some(agent) = listed else {
+            return Ok(Some(target));
+        };
+        let mut query = AgentQuery {
+            limit: Some(200),
+            ..Default::default()
+        };
+        for _ in 0..16 {
+            let page = directory
+                .client
+                .list_agents(workspace, &query)
+                .await
+                .map_err(|e| directory.rejected(&e))?;
+            if let Some(found) = page.items.into_iter().find(|a| {
+                a.runtime_id.as_str() == runtime.as_str()
+                    && a.external_id == agent
+                    && a.owner == binding.owner
+                    && a.state != AgentState::Archived
+            }) {
+                target.listed = Some(sharing::Listing {
+                    id: found.id.to_string(),
+                    revision: found.revision.0,
+                    active: found.enabled && found.state == AgentState::Active,
+                    access: found.access,
+                });
+                return Ok(Some(target));
+            }
+            query.cursor = page.next_cursor;
+            if query.cursor.is_none() {
+                return Ok(None);
+            }
+        }
+        Err(DirectoryError::Unavailable)
+    })
+    .await
+}
+
+pub(crate) async fn save_request(
+    state: &AppState,
+    review: &sharing::ApprovalReview<'_>,
+) -> AppResult<()> {
+    let choice = Choice {
+        workspace_id: review.workspace.clone(),
+        generation: Some(review.selection.generation),
+        tools: Some(review.tools),
+        access: review.access,
+        leadership: None,
+        reconnect_draft: None,
+        description: None,
+        show_skills: None,
+        show_model: None,
+        organization: None,
+    };
+    Box::pin(update_as(
+        state,
+        review.actor(),
+        &review.selection.id,
+        Some(choice),
+        None,
+        None,
+        Some(Review::Request(review)),
+    ))
+    .await
+}
+
 pub(crate) async fn update(
     state: &AppState,
     auth: &AuthUser,
@@ -580,7 +691,7 @@ pub(crate) async fn update(
         choice,
         None,
         None,
-        reconnect,
+        reconnect.map(Box::new).map(Review::Reconnect),
     )
     .await
 }
@@ -713,7 +824,7 @@ async fn update_as(
     choice: Option<Choice>,
     withdrawal: Option<(WorkspaceId, i64)>,
     setup: Option<(&Ticket, Option<i64>)>,
-    reconnect: Option<crate::services::assistant_workspaces::setup::reconnect::Save>,
+    review: Option<Review<'_>>,
 ) -> AppResult<()> {
     let db = &state.db;
     let mut choice = choice;
@@ -849,6 +960,11 @@ async fn update_as(
         if kind.is_person() && !enabled(db, owner).await? {
             return Err(absent());
         }
+        if let Some(Review::Request(review)) = &review
+            && review.binding != binding_revision(&binding)
+        {
+            return Err(review_changed());
+        }
         let member: String = match binding.owner {
             AgentOwner::Member(id) if kind.is_person() => id.into(),
             AgentOwner::Workspace if !kind.is_person() => String::new(),
@@ -929,7 +1045,7 @@ async fn update_as(
     }
     let change = Change {
         keys: &state.encryption_keys,
-        reconnect,
+        review,
         workspace,
         additional,
         open_goals: open_goals(db).await?,
@@ -959,14 +1075,19 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
     org_membership_authority::fence_live_member(db, actor, tx).await?;
     let mut live = live_agent(owner, id);
     live.insert("name", &change.agent.name);
-    if let Some(ticket) = change.setup {
+    if change.setup.is_some() || matches!(change.review, Some(Review::Request(_))) {
         let current = db
             .collection::<crate::models::assistant_agent::AssistantAgent>(AGENTS)
             .find_one(live.clone())
             .session(&mut *tx)
             .await?
             .ok_or_else(absent)?;
-        ticket.check_agent(&current)?;
+        if let Some(ticket) = change.setup {
+            ticket.check_agent(&current)?;
+        }
+        if let Some(Review::Request(review)) = &change.review {
+            review.check_agent(&current)?;
+        }
     }
     if db
         .collection::<Agent>(AGENTS)
@@ -1007,6 +1128,9 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
     if old.as_ref().map(|r| r.generation) != change.previous {
         return Err(settings_changed());
     }
+    if let Some(Review::Request(review)) = &change.review {
+        review.check_current(old.as_ref())?;
+    }
     if let Some(t) = &change.target
         && let Some(remote) = &t.leadership
         && !old.as_ref().is_some_and(|s| {
@@ -1044,6 +1168,7 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             organization: None,
             remote_id: None,
             desired: false,
+            pending_request: None,
             tools: Tools::Off,
             access: Assignment::Owner,
             description: None,
@@ -1109,7 +1234,9 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             )
         {
             Box::pin(personal::transfer(db, tx, &row, target)).await?;
-            row.observed_generation = Some(row.generation + 1);
+            if !matches!(change.review, Some(Review::Request(_))) {
+                row.observed_generation = Some(row.generation + 1);
+            }
             row.sync_revision += 1;
         } else if row.desired {
             super::worker::authorization::invalidate(
@@ -1121,7 +1248,7 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
         }
         row.organization = consent;
         row.generation += 1;
-        if let Some(review) = &change.reconnect {
+        if let Some(Review::Reconnect(review)) = &change.review {
             review.schedule(db, tx, &row).await?;
         }
         row.desired = true;
@@ -1130,6 +1257,10 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
         row.description.clone_from(&target.description);
         row.show_skills = target.show_skills;
         row.show_model = target.show_model;
+        row.pending_request = match &change.review {
+            Some(Review::Request(review)) => Some(review.commit(db, tx, &row).await?),
+            _ => None,
+        };
         row.status = Status::Pending;
         row.due_at = Some(now);
         row.updated_at = now;
@@ -1233,6 +1364,7 @@ async fn revoke_matching(
         .update_many(
             filter,
             doc! {
+                "$unset":{"pending_request":""},
                 "$set":{"desired":false,"tools":"off","access":"owner","status":"archiving",
                     "description":null,"show_model":false,"show_skills":false},
                 "$inc":{"generation":1_i64}, "$currentDate":{"due_at":true,"updated_at":true}

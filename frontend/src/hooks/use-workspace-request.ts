@@ -35,14 +35,15 @@ export function useWorkspaceRequest(id: string, popup = false) {
 
   const review = useQuery<WorkspaceRequest>({
     queryKey, gcTime: 0, retry: false, staleTime: Infinity,
-    refetchInterval: query => !popup && query.state.data?.status === "sending" && !query.state.error ? 1500 : false,
+    refetchInterval: query => !query.state.error && ((!popup && query.state.data?.status === "sending")
+      || query.state.data?.status === "saved") ? 1500 : false,
     queryFn: ({ signal }) => request(signal),
   });
   const decision = useMutation({
     mutationKey: queryKey, gcTime: 0, retry: false, networkMode: "always",
     mutationFn: (body: WorkspaceDecision) => request(undefined, body),
-    onSuccess: async next => {
-      if (next.status === "waiting") await review.refetch();
+    onSuccess: async (next, input) => {
+      if (next.status === "waiting" && input.decision !== "preview") await review.refetch();
       else client.setQueryData<WorkspaceRequest>(queryKey, current => current && next);
     },
     onError: async error => {

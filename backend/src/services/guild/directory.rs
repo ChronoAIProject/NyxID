@@ -80,6 +80,8 @@ pub(super) struct Binding {
     pub publish: bool,
     pub archive_only: bool,
     pub stopped: bool,
+    pub member_revision: u64,
+    pub connection_revision: u64,
 }
 
 impl Binding {
@@ -379,6 +381,7 @@ impl Directory {
         let can_read = connection.scopes.contains(&Scope::WorkPerform)
             || connection.scopes.contains(&Scope::WorkspaceRead);
         let mut member = None;
+        let mut member_revision = 0;
         let mut pages = 0;
         if !organization || labels {
             loop {
@@ -412,6 +415,7 @@ impl Directory {
                 pages += 1;
                 for m in page.items.into_iter().filter(|m| m.active) {
                     if !organization && m.subject == subject && member.is_none() {
+                        member_revision = m.revision.0;
                         member = Some((m.id.clone(), m.effective_role));
                     }
                     if labels && pages <= 3 {
@@ -464,6 +468,8 @@ impl Directory {
             owner,
             names,
             stopped: info.stopped.is_some(),
+            member_revision,
+            connection_revision: connection.revision.0,
             info,
             manage,
             archive_only: !can_read || !may_publish,
@@ -539,7 +545,11 @@ impl Directory {
                         consent.publication_id.is_some()
                             && row.observed_publication == consent.publication_id
                     }
-                    None => row.observed_generation == Some(row.generation),
+                    None => {
+                        row.observed_generation == Some(row.generation)
+                            || (row.pending_request.is_some()
+                                && row.observed_generation == Some(row.generation - 1))
+                    }
                 }
         }) else {
             return Ok(RegistrationState::Other);

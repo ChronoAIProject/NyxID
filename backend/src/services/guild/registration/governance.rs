@@ -291,7 +291,7 @@ impl Approval {
                 .filter(|c| !c.requires_confirmation && c.grant_digest.as_ref() == Some(&digest))
                 .ok_or_else(permissions_changed)?;
             if old.status == Status::Blocked
-                || change.reconnect.is_some()
+                || change.review.is_some()
                 || !organization::model::matches_choice(
                     organization::model::automatic(&agent),
                     consent.model_route.as_ref(),

@@ -86,7 +86,15 @@ pub struct OrganizationConsent {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct PendingRequest {
+    pub id: String,
+    pub deadline: bson::DateTime,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Share {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_request: Option<PendingRequest>,
     #[serde(rename = "_id")]
     pub id: String,
     pub user_id: String,

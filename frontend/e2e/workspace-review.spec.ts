@@ -73,7 +73,9 @@ async function setup(page: Page) {
       if (isPlan) return route.fulfill({ json: { ...(state.team ?? state.plan), status: "approved", confirm_team: false,
         create_ready: false, progress: { status: path.endsWith("/stop") ? "stopped" : "running",
           start_goal: false, workspace_id: null, steps: [] } } });
-      state.request.status = route.request().postDataJSON().decision === "decline" ? "declined" : "sending";
+      const sharing = ["shareSpecialist", "changeSpecialistTools"].includes(state.request.requests[0]!.operation);
+      state.request.status = route.request().postDataJSON().decision === "decline" ? "declined" : sharing ? "saved" : "sending";
+      if (sharing) Object.assign(state.request, { digest: undefined });
     } else {
       state.reads.push(path);
     }
@@ -110,6 +112,47 @@ for (const [kind, choice, action, body] of [
     expect(state.writes).toEqual([{ path: base + (kind === "plans" ? "proposals/" : "requests/") + id + "/" + action, body }]);
     await expect.poll(() => state.closes).toBe(1);
   });
+}
+
+function specialistRequest(operation: string) {
+  const share = operation === "shareSpecialist";
+  return {
+    operation, workspace_name: "Design", workspace_id: "wsp_00000000000000000000000000",
+    agent_name: "editor", agent_id: "00000000-0000-4000-8000-000000000001", model: "Chat", mode: "nyxmode",
+    current: share ? null : { access: "department", tools: "read" },
+    body: { tools: "read_and_create", ...(share && { access: "owner" }) },
+  };
+}
+
+for (const operation of ["shareSpecialist", "changeSpecialistTools"]) {
+  for (const width of [480, 360]) {
+    test(`${operation} at ${width}px asks for a fresh press and waits for confirmation`, async ({ page }) => {
+      const state = await setup(page);
+      const share = operation === "shareSpecialist";
+      Object.assign(state.request, { requests: [specialistRequest(operation)] });
+      await page.setViewportSize({ width, height: 640 });
+      await page.goto(path("requests") + "?popup=1");
+      await expect(page.getByRole("heading", { name: share ? "Share a specialist" : "Change workspace tools" })).toBeVisible();
+      const article = page.getByRole("article");
+      await expect(article).toContainText(share ? "Only me" : "Only the workspace tools will change.");
+      await expect(article).toContainText("You pay for its runs.");
+      await expect(article).toContainText("assign parts of its tasks to other agents");
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      const approve = page.getByRole("button", { name: "Approve" });
+      await expect(approve).toBeDisabled();
+      await page.screenshot({ path: test.info().outputPath(`${operation}-${width}.png`), animations: "disabled" });
+      await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+      await expect(approve).toBeEnabled();
+      await page.screenshot({ path: test.info().outputPath(`${operation}-${width}-decision.png`), animations: "disabled" });
+      expect(state.writes).toEqual([]);
+      await approve.click();
+      await expect(page.getByText(/Saved. Waiting for the workspace/)).toBeVisible();
+      await expect.poll(() => state.closes).toBe(1);
+      expect(state.writes).toEqual([{ path: base + "requests/" + id + "/decide", body: { decision: "approve", digest: "first" } }]);
+      state.request.status = "active";
+      await expect(page.getByText("Active", { exact: true })).toBeVisible();
+    });
+  }
 }
 
 test("sign-in resumes only the local review and mode, without deciding", async ({ page }) => {
@@ -195,6 +238,26 @@ test("reviewing one card leaves unrelated pinned sessions alone", async ({ page 
 
 test.describe("phone review", () => {
   test.use({ hasTouch: true, isMobile: true, viewport: { width: 360, height: 720 } });
+  for (const [language, operation, title, tools, payer, decline] of [
+    ["zh-CN", "shareSpecialist", "共享专家", "查看和创建工作", "运行费用由你支付", "拒绝"],
+    ["zh-TW", "changeSpecialistTools", "變更工作區工具", "檢視和建立工作", "執行費用由你支付", "拒絕"],
+  ] as const) {
+    test(language + " names the specialist, tools and payer on a phone", async ({ page }) => {
+      const state = await setup(page);
+      Object.assign(state.request, { requests: [specialistRequest(operation)] });
+      await page.addInitScript(value => localStorage.setItem("nyxid.language", value), language);
+      await page.goto(path("requests"));
+      await expect(page.getByRole("heading", { name: title })).toBeVisible();
+      const article = page.getByRole("article");
+      for (const label of ["editor", tools, payer]) await expect(article).toContainText(label);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= 360)).toBe(true);
+      await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+      const button = page.getByRole("button", { name: decline, exact: true });
+      await expect(button).toBeEnabled();
+      await button.tap();
+      await expect.poll(() => state.writes).toEqual([{ path: base + "requests/" + id + "/decide", body: { decision: "decline" } }]);
+    });
+  }
   for (const [language, kind, decision, result] of [
     ["zh-CN", "requests", "拒绝", "已拒绝"],
     ["zh-TW", "plans", "拒絕", "已停止"],

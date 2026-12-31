@@ -42,3 +42,29 @@ it("keeps service answers and unrecognized operations out of a page review", () 
   }
   expect(workspaceRequest.safeParse({ ...review, results: [] }).success).toBe(false);
 });
+
+const specialist = {
+  workspace_id: "wsp_team", workspace_name: "Design", agent_id: "a", agent_name: "editor",
+  model: "Default model", mode: "nyxmode", current: { access: "department", tools: "off" },
+  operation: "changeSpecialistTools", body: { tools: "read_and_create" },
+};
+const appReview = { ...review, requester: { ...review.requester, kind: "app" }, requests: [specialist] };
+
+it("requires exactly one complete sharing decision before showing approval", () => {
+  const ready = { ...appReview, digest: "tools" };
+  expect(workspaceRequest.parse(ready)).toEqual(ready);
+  for (const requests of [[specialist, entry], [{ ...specialist, current: null }],
+    [{ ...specialist, body: { ...specialist.body, access: "workspace" } }],
+    [{ ...specialist, agent_name: undefined }], [{ ...specialist, body: { tools: "write" } }]]) {
+    expect(workspaceRequest.safeParse({ ...ready, requests }).success).toBe(false);
+  }
+  const pick = { operation: "shareSpecialist", workspace_name: "Design", workspace_id: "wsp_team",
+    body: { tools: "read", access: "owner" }, choices: [{ id: "a", name: "editor" }] };
+  expect(workspaceRequest.safeParse({ ...appReview, requests: [pick] }).success).toBe(true);
+  expect(workspaceRequest.safeParse({ ...ready, requests: [pick] }).success).toBe(false);
+});
+
+it.each(["saved", "active"])("keeps the %s sharing status distinct from delivery", status => {
+  expect(workspaceRequest.parse({ ...appReview, status }).status).toBe(status);
+  expect(workspaceRequest.safeParse({ ...review, status }).success).toBe(false);
+});
