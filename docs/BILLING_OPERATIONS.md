@@ -760,9 +760,17 @@ debug logging for `nyxid` (`RUST_LOG=nyxid=debug,tower_http=info`) to see
 For failures, check `wallet_balances` in Integrity's `billing_reconcile_steps`
 diagnostic and the provider error logs. Check active
 settlement, transfer or expiry operations and outstanding deliveries. For raw
-Sandbox wallets, also check `billing:sandbox-raw-finance-v3` in
+Sandbox wallets, also check `billing:sandbox-raw-finance-v4` in
 `GET /api/v1/admin/security-readiness`. Webhooks can refresh eligible wallets
 independently of the scan. [Sandbox delivery and wallet publication](CMA_BILLING.md#ledger-and-provider-recovery)
+
+With raw debit enabled, the one-second pass shares the maintenance lease.
+It checks for a new crossing after settlement and sends up to 100 raw rows.
+Check `sandbox_application` and `sandbox_delivery` separately. A pending
+`cma_crossing` means the producer gets 503 until verification succeeds.
+Check the refresh queue, pending deliveries and the last full wallet sync.
+A partial refresh drops `cma_wallet_pair`. Never set it or clear a crossing
+by hand. See [confirmation and paused disk](CMA_BILLING.md#confirming-a-crossing).
 
 Raw Sandbox settlement attempts one unfinished fact per call, with up to 32
 calls per application pass. A large event or many persistent holds can consume

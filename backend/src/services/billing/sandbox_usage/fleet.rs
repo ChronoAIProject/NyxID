@@ -9,8 +9,8 @@ use crate::{
     services::{security_readiness_service, transaction_service::durable_database},
 };
 
-pub(crate) const CAPABILITY: &str = "billing:sandbox-raw-finance-v3";
-pub(in crate::services::billing) const FINANCIAL_FLOOR: &str = "sandbox_raw_financial_protocol_v2";
+pub(crate) const CAPABILITY: &str = "billing:sandbox-raw-finance-v4";
+pub(in crate::services::billing) const FINANCIAL_FLOOR: &str = "sandbox_raw_financial_protocol_v3";
 
 pub(in crate::services::billing) async fn require_raw_financial_fleet(
     db: &Database,

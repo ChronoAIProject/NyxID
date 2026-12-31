@@ -85,6 +85,23 @@ test("rollback preflight on a local replica set", async (suite) => {
     });
   }
 
+  for (const [field, indicator] of [
+    ["cma_crossing", "crossingPresent"],
+    ["cma_wallet_pair", "walletPairPresent"],
+  ]) {
+    await suite.test(`${field} alone refuses a downgrade`, () => {
+      writeFixture(`db.billing_wallet.insertOne({_id:"crossing",${field}:{}})`);
+      preflight(2, { [indicator]: true, walletRevisionPresent: false });
+      writeFixture('db.billing_wallet.deleteOne({_id:"crossing"})');
+    });
+  }
+
+  await suite.test("crossing floor alone refuses a v3 candidate", () => {
+    writeFixture('db.schema_migrations.insertOne({_id:"sandbox_raw_financial_protocol_v3"})');
+    preflight(2, { financialFloorPresent: true });
+    writeFixture('db.schema_migrations.deleteOne({_id:"sandbox_raw_financial_protocol_v3"})');
+  });
+
   await suite.test("wallet revision marker alone refuses", () => {
     writeFixture('db.billing_wallet.insertOne({_id:"wallet",sandbox_financial_revision:1})');
     preflight(2, { walletRevisionPresent: true });

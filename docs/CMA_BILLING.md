@@ -122,8 +122,10 @@ can still be used. The receiver learns that from identity events.
 
 A missing or incomplete billed wallet, a future sync or a failed refresh
 gives unknown. Automatic wallet setup runs independently.
-At 300 seconds refresh from the provider outside the publication transaction
-and reread. A deferred refresh cannot justify a restriction.
+After 300 seconds, refresh the balance outside the publication transaction
+and reread it unless the confirmation rule below applies. With raw debit on, [confirm a crossing](#confirming-a-crossing)
+even on a recent balance. An unchanged provider pair can also verify a
+restriction when pending journal rows prevent a full refresh.
 
 Count active, journaled, unreclaimed grants valid for this service, earliest
 expiry first, up to each applicable service limit less settled consumption.
@@ -136,8 +138,8 @@ no bearing on eligibility. A suspended wallet or a collection state other
 than good, including past due, gives `restricted/wallet_on_hold`. Otherwise
 positive credit gives `normal/ok` and exhausted credit gives
 `restricted/credits_exhausted`. The answer expires in at most five minutes,
-by wallet sync plus five minutes and at the first grant expiry that takes
-credit down to the low threshold or changes the reason. A gift expiry can
+by the wallet sync or confirming read plus five minutes and at the first
+grant expiry that takes credit down to the low threshold or changes the reason. A gift expiry can
 expose enough debt to exhaust credit even if another grant lasts longer.
 
 Count the wallet and grants still valid ten minutes from now. Enter low
@@ -284,8 +286,8 @@ hint and follows the event's `fact_id` order, wrapping once and skipping facts
 with a complete matching application triple. Each fact proves its own minute.
 A missing minute or a held debit can leave its siblings eligible, including a
 refund in the same correction. Success requeues the event immediately while
-facts remain. Except for temporary funding holds, a failure requeues it
-immediately if fleet readiness still holds and an unfinished fact follows
+facts remain. Except for temporary funding holds and disk waiting for
+confirmation, a failure requeues it immediately if fleet readiness still holds and an unfinished fact follows
 it in stored order. If readiness is lost after
 selection, the worker keeps the hint and backs off for five seconds. Failure at
 the highest unfinished index or before selection also backs off for five seconds.
@@ -318,17 +320,53 @@ matching write-off. An increase uses current eligible gifts. Keep the
 original price, tax, provider target and the immutable service prepaid policy
 effective at the original epoch cutoff. Drift or ambiguous cutoffs hold work.
 
-**Paused disk.** Settlement uses local grants and wallet entries even while
-a balance refresh is pending. Only a fresh balance can open or close a period.
-With a fresh balance, the debit that exhausts credit opens the period on the
-wallet in the same transaction. Standing observations also record restriction.
-The first observed positive balance with the wallet in good standing
-closes the open period. A switch between restricted reasons keeps it open.
-Leaving the selection returns `normal/not_billed` and clears the published
+### Confirming a crossing
+
+Settlement uses local gifts and wallet entries regardless of sync age.
+When a debit exhausts the selected person's credit with no open restriction,
+the same transaction saves the first time and token in `cma_crossing`.
+It opens no waiver and sends no hint. The application pass requests
+confirmation after commit. The elected worker and GET can also take over.
+They share a durable retry schedule of 5, 10, 20 and then 30 seconds.
+
+Before entering restriction, read the active Lago wallet once after the
+crossing. Compare both `credits_balance` and `consumed_credits` to the exact
+pair saved at the last full refresh. Consumption distinguishes a top-up and
+invoice of equal size. When both are unchanged, recheck the claim, balance
+and eligible gifts in the publication transaction. If still restricted,
+open the period at the recorded time, remove the marker and publish once.
+A stale wallet with unsent usage can verify a follow-up GET the same way.
+This check leaves the shared balance and sync time untouched.
+
+A missing pair, a difference or provider failure queues a normal refresh.
+Until the crossing is resolved, return 503. The provider may still be
+counting events when the refresh first reports positive credit. With the
+same pair, repeat refreshes and clear the marker only on a positive result
+at least ten minutes after the crossing. A changed pair or the first full
+measurement after a missing pair clears it immediately on positive credit.
+No positive result authorizes a pause.
+
+Only a full refresh clearing all pending debits can save `cma_wallet_pair`.
+It must match the active wallet, `balance_synced_at` and `balance_credits`.
+Journal entries and acknowledgments advance `snapshot_generation` independently.
+An ongoing balance cannot supply the pair. A partial refresh retains pending
+exposure that may include charges already in current usage, so it removes
+the pair. Transfers, expiry and reversals also remove it.
+
+Confirmation can be late when Lago counts events late, during a month
+change before invoicing, or while delivery blocks refresh. Credit notes
+covering a full invoice can leave both numbers unchanged until the next
+sync. Near zero, fees rounded by the provider may differ from local charges.
+A provider outage has no fixed recovery bound.
+
+**Paused disk.** The first observed positive balance in good standing
+closes an open period. A switch between restricted reasons keeps it open.
+Leaving selection returns `normal/not_billed` and clears the published
 restriction, but the disk waiver stays open until verified recovery.
-Keep every `cma_restrictions` period, including one that ends before standing
-publishes a revision. The episode revision identifies a published restriction, while
-this history records usage times even between publications.
+Keep every `cma_restrictions` period. While confirmation is pending, an
+otherwise billable paused-disk interval ending after the crossing retries
+quietly after five seconds. Already waived intervals, running usage and
+intervals ending at or before the crossing proceed immediately.
 
 `is_usage_waived` waives an entire interval of positive disk with zero CPU,
 memory and runtime if any part overlaps a restriction. Use the reported
@@ -379,8 +417,8 @@ writer with support retries the event. If a writer without support finishes the
 event, the terminal row can retain its last reason permanently. The
 validated/held query below excludes terminal rows.
 
-Temporary reservations and active settlement, transfer or expiry locks use
-`internal_retry` with a five-second delay and no warning or failed sweep.
+Temporary reservations, active settlement, transfer or expiry locks and
+paused disk waiting for confirmation use `internal_retry` with a five-second delay and no warning or failed sweep.
 For other failures each process logs the first hold and then at most one
 warning per reason every five minutes. Logs include the reason and any canonical stream and event IDs.
 The worker includes the selected fact index when selection succeeded. A failure
@@ -681,6 +719,12 @@ delivery is outstanding, or when a partial refresh could count delivery already
 included in pending exposure. Dead-lettered raw deliveries remain outstanding.
 Ordinary pending usage retains its existing wallet refresh rules.
 
+The one-second application pass sends up to 100 eligible raw rows under
+the same lease as maintenance, including rows from earlier batches. New raw
+rows bypass the 30-second grace. Failed attempts wait five seconds. The
+sender reuses the same target checks, immutable receipts and duplicate
+handling. Ordinary rows keep their maintenance schedule.
+
 After a raw financial application sets `sandbox_financial_revision` on a wallet,
 provider balance refresh for that wallet defers while fleet readiness is lost.
 It can resume once the full compatible fleet is ready and the delivery checks
@@ -828,28 +872,29 @@ Keep `experimental:cma-sandbox-billing` disabled for every owner until all API
 readers and billing workers know the three new enum units. Disabling admission
 after writing these units does not make rollback to old readers safe.
 
-Before enabling raw Sandbox debit, include all serving API processes, delivery
-and reconciliation workers, and provider balance writers sharing the database
-in the declared, drained fleet. Each process advertises
-`billing:sandbox-raw-finance-v3`. Keep debit disabled through drain and until
-fresh observations match the complete v3 roster and the capability is durably
+Before enabling raw Sandbox debit, include all serving API processes, standing,
+delivery and reconciliation workers and all provider balance writers
+sharing the database in the declared, drained fleet. Each process advertises
+`billing:sandbox-raw-finance-v4`. Keep debit disabled through drain and until
+fresh observations match the complete v4 roster and the capability is durably
 activated. Cursor rotation, shadow settlement, delivery and balance publication
 for marked wallets require this fleet evidence. The first raw financial transaction writes the permanent
-`sandbox_raw_financial_protocol_v2` floor. Waivers, refunds and net-zero facts with
+`sandbox_raw_financial_protocol_v3` floor. Waivers, refunds and net-zero facts with
 delivery components also establish the floor. Shadow-only applications stay
 below the financial floor.
 
 Raw activation requires verified enforcement by the reviewed release controller.
 The controller must run the primary, majority-read
 `scripts/mongodb/check-sandbox-usage-rollback.js` preflight before replacing
-any image with a candidate that lacks v3, including wallet-only v2. This
+any image with a candidate that lacks v4, including v3. This
 includes automatic rollback and manual recovery. The controller uses reviewed
 candidate-build capability evidence and serializes this decision with raw
-financial activation. The preflight refuses on either durable floor, defensive
-raw financial data indicators, or unknown state. The refusal persists after
+financial activation. The preflight refuses on any durable financial floor, raw
+financial evidence, either wallet field `cma_crossing` or `cma_wallet_pair`,
+or unknown state. The refusal persists after
 either raw switch is turned off and after the delivery queue drains. Keep debit
 disabled throughout a clean downgrade. Resume partially settled events under
-v3 with their existing evidence and floor. No historical usage is backcharged.
+v4 with their existing evidence and floor. No historical usage is backcharged.
 
 The CMA lifecycle adapter is a separate required change: persist generation and
 owner intent, consume these receipts, fence provider `shutdownTime` to coverage,

@@ -11927,6 +11927,9 @@ A change between these reasons advances `standing_revision` and keeps
 For a billed owner, zero or less means the sum of eligible CMA gifts and
 the signed settled wallet is exhausted. A reservation alone never restricts
 access. An unavailable policy or unsupported Sandbox allowance gives 503.
+With raw debit on, an unconfirmed crossing also gives 503, even if the
+last balance is less than five minutes old. Retry the read. A pending
+confirmation grants no lease and sends no restriction hint.
 Malformed input returns 400, missing credentials 401, insufficient authority 403
 and throttling 429 with Retry-After. **Treat 404 (disabled, including an empty
 receiver) and 503 (unavailable) as unknown, never as a refusal.** Only a fresh
