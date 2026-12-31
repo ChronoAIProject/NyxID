@@ -121,7 +121,7 @@ async fn personal_first_party_only_and_no_implicit_consent() {
 }
 
 #[derive(Default)]
-struct Stub {
+pub(crate) struct Stub {
     worker: Arc<guild::worker::tests::Remote>,
     owner: String,
     second: Mutex<Option<String>>,
@@ -132,21 +132,35 @@ struct Stub {
     started: Notify,
     resume: Notify,
     hold: AtomicBool,
-    active: AtomicBool,
+    pub(crate) active: AtomicBool,
     manage_only: AtomicBool,
     requests: std::sync::atomic::AtomicUsize,
     manage: AtomicBool,
-    enabled: AtomicBool,
+    pub(crate) enabled: AtomicBool,
     organization: AtomicBool,
     wrong_owner: AtomicBool,
     removed: AtomicBool,
     members_read: AtomicBool,
     second_workspace: AtomicBool,
     streaming: AtomicBool,
-    wrong_identity: AtomicBool,
-    lose_reply: AtomicBool,
+    pub(crate) wrong_identity: AtomicBool,
+    pub(crate) lose_reply: AtomicBool,
     suspended: AtomicBool,
     resumed: Mutex<Vec<String>>,
+}
+
+impl Stub {
+    pub(crate) fn list_specialist(&self, agent: &str) {
+        let now = Utc::now().to_rfc3339();
+        *self.worker.agent.lock().unwrap() = agent.to_owned();
+        self.worker.part_data.lock().unwrap().insert(
+            format!("/v1/workspaces/{}/agents",workspace()),
+            json!({"items":[{"id":format!("agt_{:026}",1),"revision":1,"runtime_id":self.runtime,"external_id":agent,
+                "name":"editor","description":"","owner":{"type":"member","id":self.worker.owner_member()},
+                "access":"owner","state":"active","enabled":true,"max_concurrent_runs":1,"active_runs":0,
+                "capabilities":[],"skills":[],"created_at":now,"updated_at":now}]}),
+        );
+    }
 }
 
 // Use the pinned kit over loopback. The stub accepts locally issued test
@@ -354,7 +368,10 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
     Json(result)
 }
 
-async fn serve(state: &mut AppState, owner: &str) -> (Arc<Stub>, tokio::task::JoinHandle<()>) {
+pub(crate) async fn serve(
+    state: &mut AppState,
+    owner: &str,
+) -> (Arc<Stub>, tokio::task::JoinHandle<()>) {
     let (sa, secret) = service_account_service::create_service_account(
         &state.db,
         "Guild test",

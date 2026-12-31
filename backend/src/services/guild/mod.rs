@@ -24,6 +24,8 @@ pub(crate) mod requester;
 mod routing;
 pub(crate) mod sharing;
 mod sync;
+#[cfg(test)]
+pub(crate) use sync::tests::{Stub, serve};
 pub(crate) mod worker;
 
 pub use config::Config;
