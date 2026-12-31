@@ -103,8 +103,9 @@ export function CreationProgress({ board, view, back, existing, fromList, releas
     refetchIntervalInBackground: true,
     refetchInterval: ({ state }) => {
       let delay = state.data?.poll_after_seconds;
-      if (state.data?.status === "cancelled" && state.data.slot_reason === "cma_sandbox_slot_held") {
-        // Count completed reads, including failures, from this cancellation.
+      if (state.data?.slot_reason === "cma_sandbox_slot_held" &&
+        (state.data.status === "cancelled" || (state.data.status === "failed" && state.data.reason === "expired"))) {
+        // Count completed reads, including failures, from cancellation or expiry.
         const reads = state.dataUpdateCount + state.errorUpdateCount;
         if (held.current?.job !== job) held.current = { job, start: reads };
         if (reads - held.current.start >= 15) return false;
@@ -128,7 +129,7 @@ export function CreationProgress({ board, view, back, existing, fromList, releas
     if (!done) return;
     for (const list of ["agents", "connections", "cma-agents"])
       void client.invalidateQueries({ queryKey: [...accountKey({ user, revision }), workspace, list] });
-  }, [client, done, user, revision, workspace]);
+  }, [client, done, row?.agent_id, user, revision, workspace]);
   const refusedCancel = action.error instanceof ApiError && action.error.status === 409 && action.variables === null;
   const error = query.error ?? (row?.reason === "cma_agent_deleted" && deletedOnReview(action.error) ? null : action.error);
   const limited = useRetryAfter(error);
@@ -139,13 +140,13 @@ export function CreationProgress({ board, view, back, existing, fromList, releas
         {row.reason === "session_review_required" ? t("Continue") : row.action === "review" ? t("Review permission") : row.action === "sign_in" ? t("Sign in to CMA") : statusLabel(row.status)}
       </StepTitle>
       <p className="type-body-strong"><bdi>{row.name}</bdi></p>
-      {row.status === "failed" && row.agent_id && <p>{t("CMA agent ID")} · <bdi>{row.agent_id}</bdi></p>}
+      {(row.status === "failed" || row.status === "cancelled") && row.agent_id && <p>{t("CMA agent ID")} · <bdi>{row.agent_id}</bdi></p>}
       <div role="status" className="space-y-1">
         {!done && <p>{observed(row)} {phaseLabel(row.phase)}</p>}
         {row.status === "ready" && <p className="text-done">{t("Your agent is ready to take work.")}</p>}
         {expired && <p>{t("Request expired")}</p>}
-        {row.status === "cancelled" && <p>{row.reason === "creation_cancellation_unavailable"
-          ? t("Linking stopped. Creation may still finish in CMA.") : t("Cancelled")}</p>}
+        {row.status === "cancelled" && <p>{row.agent_id ? t("CMA reported an agent. Linking stopped.")
+          : row.reason === "creation_cancellation_unavailable" ? t("Linking stopped. Creation may still finish in CMA.") : t("Cancelled")}</p>}
         {row.expires_at && row.permission === "granted" && <p>{row.reason === "expired"
           ? t("Access was granted until {{date}}.", { date: when(row.expires_at) })
           : t("Permission ends {{date}}.", { date: when(row.expires_at) })}</p>}
