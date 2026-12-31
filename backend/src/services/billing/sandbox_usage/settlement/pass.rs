@@ -31,18 +31,11 @@ impl ApplicationPass {
                 if self.first_drained {
                     continue;
                 }
-                let mut row = self
-                    .due(events, doc! {"financial_status":"pending"})
-                    .await?;
-                if row.is_none() {
-                    row = self
-                        .due(
-                            events,
-                            doc! {"financial_status":"held","untried_siblings":true},
-                        )
-                        .await?;
-                }
-                if let Some(row) = row {
+                let filter = doc! {"$or":[
+                    {"financial_status":"pending"},
+                    {"financial_status":"held","untried_siblings":true},
+                ]};
+                if let Some(row) = self.due(events, filter).await? {
                     self.first_attempts += 1;
                     return self.decode(row).map(Some);
                 }

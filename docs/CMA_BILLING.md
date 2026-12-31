@@ -285,7 +285,8 @@ counts. Corrections inherit the original shadow history and policy epoch. Later
 eligible facts continue through the worker. Schema 1 and measured evidence
 retain their existing shadow behavior.
 
-Each pass reserves half its calls for first attempts, including untried siblings.
+Each pass reserves half its calls for first attempts. Pending events and
+held events with untried siblings share one queue ordered by due time.
 Either queue can use the other's spare calls within the retry limits.
 Each settlement call selects the oldest due validated event in its queue,
 breaking ties by receipt ID, and attempts one unfinished fact. It starts at the stored rotation

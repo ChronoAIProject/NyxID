@@ -48,6 +48,7 @@ async fn selected(
     pending: i64,
     held: i64,
     group: Option<&str>,
+    sibling: Option<i64>,
 ) -> Vec<EventRecord> {
     let docs = f.db.collection::<Document>(EVENTS);
     docs.delete_many(doc! {}).await.unwrap();
@@ -61,6 +62,9 @@ async fn selected(
         );
         if let Some(group) = group.filter(|_| index < 32) {
             row.insert(group, "first");
+        }
+        if sibling == Some(index) {
+            row.insert("untried_siblings", true);
         }
         row
     });
@@ -122,7 +126,7 @@ async fn application_pass_shares_slots_between_first_attempts_and_retries() {
     let f = fixture("sandbox_pass_slots").await;
     let template = template(&f).await;
     for (pending, held, expected) in [(32, 32, 16), (3, 32, 3), (32, 3, 29)] {
-        let rows = selected(&f, &template, pending, held, None).await;
+        let rows = selected(&f, &template, pending, held, None, None).await;
         assert_eq!(rows.len(), 32);
         assert_eq!(
             rows.iter()
@@ -131,6 +135,14 @@ async fn application_pass_shares_slots_between_first_attempts_and_retries() {
             expected
         );
     }
+    let rows = selected(&f, &template, 32, 32, None, Some(31)).await;
+    assert_eq!(rows.len(), 32);
+    assert_eq!(rows[0].receipt_id, "row-031");
+    assert_eq!(rows[0].untried_siblings, Some(true));
+    assert_eq!(rows[1].receipt_id, "row-032");
+    assert_eq!(rows[15].receipt_id, "row-046");
+    assert_eq!(rows[16].receipt_id, "row-000");
+    assert_eq!(rows[31].receipt_id, "row-015");
     f.db.drop().await.unwrap();
 }
 
@@ -139,7 +151,7 @@ async fn application_pass_accounts_for_each_producer_and_owner() {
     let f = fixture("sandbox_pass_accounts").await;
     let template = template(&f).await;
     for group in ["producer_namespace", "owner_id"] {
-        let rows = selected(&f, &template, 0, 48, Some(group)).await;
+        let rows = selected(&f, &template, 0, 48, Some(group), None).await;
         assert_eq!(rows.len(), 32);
         assert_eq!(rows[15].receipt_id, "row-015");
         assert_eq!(rows[16].receipt_id, "row-032");
