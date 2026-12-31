@@ -374,7 +374,11 @@ pub trait LagoApi: Send + Sync {
     async fn wallet_balance_exact(&self, customer_id: &str) -> AppResult<Credits> {
         self.wallet_balance_credits(customer_id).await
     }
-    async fn wallet_reading(&self, customer_id: &str) -> AppResult<WalletReading> {
+    async fn wallet_reading(
+        &self,
+        customer_id: &str,
+        _wallet_id: Option<&str>,
+    ) -> AppResult<WalletReading> {
         self.wallet_balance_exact(customer_id).await.map(Into::into)
     }
     async fn wallet_balance_credits(&self, customer_id: &str) -> AppResult<Credits> {
@@ -1595,10 +1599,14 @@ impl LagoApi for LagoClient {
     }
 
     async fn wallet_balance_exact(&self, customer_id: &str) -> AppResult<Credits> {
-        Ok(self.wallet_reading(customer_id).await?.balance)
+        Ok(self.wallet_reading(customer_id, None).await?.balance)
     }
 
-    async fn wallet_reading(&self, customer_id: &str) -> AppResult<WalletReading> {
+    async fn wallet_reading(
+        &self,
+        customer_id: &str,
+        wallet_id: Option<&str>,
+    ) -> AppResult<WalletReading> {
         let value = self
             .json_request(
                 reqwest::Method::GET,
@@ -1610,14 +1618,10 @@ impl LagoApi for LagoClient {
             )
             .await
             .map_err(lago_error_to_app)?;
-        let balance = extract_active_wallet_balance_credits(&value).ok_or_else(|| {
+        parse_wallet_reading(&value, customer_id, wallet_id).ok_or_else(|| {
             AppError::BillingProviderUnavailable(
-                "Lago wallet balance response did not include a balance".to_string(),
+                "Lago wallet identity or settled balance is unavailable".to_string(),
             )
-        })?;
-        Ok(WalletReading {
-            balance,
-            pair: wallet_pair(&value, customer_id),
         })
     }
 
@@ -1844,22 +1848,7 @@ impl LagoApi for LagoClient {
     }
 
     async fn wallet_balance_credits(&self, customer_id: &str) -> AppResult<Credits> {
-        let value = self
-            .json_request(
-                reqwest::Method::GET,
-                &format!(
-                    "wallets?external_customer_id={}",
-                    urlencoding::encode(customer_id)
-                ),
-                None,
-            )
-            .await
-            .map_err(lago_error_to_app)?;
-        extract_active_wallet_balance_exact(&value).ok_or_else(|| {
-            AppError::BillingProviderUnavailable(
-                "Lago wallet response did not include a balance".to_string(),
-            )
-        })
+        self.wallet_balance_exact(customer_id).await
     }
 
     async fn tax_config(
@@ -2948,9 +2937,17 @@ fn active_wallet_value(value: &Value) -> Option<&Value> {
 }
 
 // Never substitute ongoing usage or a legacy balance alias for settled credit.
-fn wallet_pair(value: &Value, customer: &str) -> Option<WalletPair> {
+fn parse_wallet_reading(
+    value: &Value,
+    customer: &str,
+    expected: Option<&str>,
+) -> Option<WalletReading> {
     let wallet = active_wallet_value(value)?;
-    if wallet.get("status")?.as_str()? != "active"
+    let id = wallet.get("lago_id")?.as_str()?;
+    if id.trim().is_empty()
+        || expected.is_some_and(|bound| bound != id)
+        || customer.trim().is_empty()
+        || wallet.get("status")?.as_str()? != "active"
         || wallet.get("external_customer_id")?.as_str()? != customer
     {
         return None;
@@ -2960,10 +2957,14 @@ fn wallet_pair(value: &Value, customer: &str) -> Option<WalletPair> {
         Value::Number(n) => decimal_credits(&n.to_string()),
         _ => None,
     };
-    Some(WalletPair {
-        wallet_id: wallet.get("lago_id")?.as_str()?.to_owned(),
-        settled: amount("credits_balance")?,
-        consumed: amount("consumed_credits")?,
+    let balance = amount("credits_balance")?;
+    Some(WalletReading {
+        balance,
+        pair: amount("consumed_credits").map(|consumed| WalletPair {
+            wallet_id: id.to_owned(),
+            settled: balance,
+            consumed,
+        }),
     })
 }
 
@@ -2973,18 +2974,6 @@ pub fn extract_active_wallet(value: &Value) -> Option<LagoWallet> {
         return active_wallet_value(value).and_then(extract_wallet);
     }
     extract_wallet(value)
-}
-
-/// Extract a balance from a Lago wallets list, skipping terminated entries.
-pub fn extract_active_wallet_balance_credits(value: &Value) -> Option<Credits> {
-    if matches!(value.get("wallets"), Some(Value::Array(_))) {
-        return active_wallet_value(value).and_then(extract_wallet_balance_credits);
-    }
-    extract_wallet_balance_credits(value)
-}
-
-fn extract_active_wallet_balance_exact(value: &Value) -> Option<Credits> {
-    extract_active_wallet_balance_credits(value)
 }
 
 pub fn extract_wallet(value: &Value) -> Option<LagoWallet> {
@@ -4244,20 +4233,38 @@ mod tests {
         let mut body = json!({"wallets":[{"status":"terminated"},{"status":"active","lago_id":"w",
             "external_customer_id":"c","credits_balance":"1.000000000001",
             "consumed_credits":2,"credits_ongoing_balance":"9"}]});
-        let pair = super::wallet_pair(&body, "c").unwrap();
+        let pair = super::parse_wallet_reading(&body, "c", Some("w"))
+            .unwrap()
+            .pair
+            .unwrap();
         assert_eq!(pair.wallet_id, "w");
         assert_eq!(pair.settled.pico(), 1_000_000_000_001);
         assert_eq!(pair.consumed, Credits::from_whole(2));
-        assert!(super::wallet_pair(&body, "another").is_none());
-        for key in ["consumed_credits", "credits_balance"] {
+        assert!(super::parse_wallet_reading(&body, "another", None).is_none());
+        assert!(super::parse_wallet_reading(&body, "c", Some("other")).is_none());
+        for key in [
+            "status",
+            "lago_id",
+            "external_customer_id",
+            "credits_balance",
+        ] {
             let value = body["wallets"][1]
                 .as_object_mut()
                 .unwrap()
                 .remove(key)
                 .unwrap();
-            assert!(super::wallet_pair(&body, "c").is_none());
+            assert!(
+                super::parse_wallet_reading(&body, "c", None).is_none(),
+                "{key}"
+            );
             body["wallets"][1][key] = value;
         }
+        body["wallets"][1]["consumed_credits"] = serde_json::Value::Null;
+        let unpaired = super::parse_wallet_reading(&body, "c", Some("w")).unwrap();
+        assert!(unpaired.pair.is_none());
+        assert_eq!(unpaired.balance, pair.settled);
+        body["wallets"][1]["status"] = json!("pending");
+        assert!(super::parse_wallet_reading(&body, "c", Some("w")).is_none());
     }
 
     #[test]
@@ -4848,7 +4855,7 @@ mod tests {
                 Some("owner-1")
             );
             axum::Json(json!({
-                "wallets": [{ "credits_balance": "77" }]
+                "wallets": [{ "credits_balance": "77","external_customer_id":"owner-1","status":"active","lago_id":"w1" }]
             }))
         }
 

@@ -144,7 +144,10 @@ impl Check {
             && let Some(lago) = billing.lago.as_deref()
             && let Ok(Ok(reading)) = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                lago.wallet_reading(&self.wallet.lago_customer_id),
+                lago.wallet_reading(
+                    &self.wallet.lago_customer_id,
+                    self.wallet.lago_wallet_id.as_deref(),
+                ),
             )
             .await
         {

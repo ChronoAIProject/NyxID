@@ -590,8 +590,11 @@ Only wallet-funded quantities go to Lago or drift comparison.
 
 Provider JSON decimal tokens are preserved before floating-point conversion.
 Webhook, reconciliation and expiry share one effective-balance calculation:
-settled balance less exact accrued, uninvoiced usage. Invalid accrued usage fails
-closed. A refresh blocked by a money lock creates a durable request and returns
+settled balance less exact accrued, uninvoiced usage. Read `credits_balance`
+only from an active Lago wallet with the requested external customer ID and
+a nonempty Lago ID matching the local wallet binding when present. A missing
+`consumed_credits` leaves the balance usable but cannot prove a Sandbox pair.
+Invalid identity, settled credit or accrued usage fails closed. A refresh blocked by a money lock creates a durable request and returns
 `wallet_refresh_deferred`, never `ignored`. A one-second worker fetches a fresh
 provider snapshot, commits it and deletes only the request token it serviced.
 If a newer deferral changed that token, the worker releases only its own lease

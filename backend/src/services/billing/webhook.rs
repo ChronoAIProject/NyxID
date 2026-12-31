@@ -278,7 +278,9 @@ pub(super) async fn provider_snapshot(
     lago: &dyn LagoApi,
     wallet: &BillingWallet,
 ) -> AppResult<WalletReading> {
-    let mut reading = lago.wallet_reading(&wallet.lago_customer_id).await?;
+    let mut reading = lago
+        .wallet_reading(&wallet.lago_customer_id, wallet.lago_wallet_id.as_deref())
+        .await?;
     let accrued = match wallet.lago_subscription_id.as_deref() {
         Some(subscription) => {
             let usage = lago
@@ -620,6 +622,7 @@ async fn apply_provider_snapshot(
         || wallet.balance_synced_at.timestamp_millis()
             != snapshot.balance_synced_at.timestamp_millis()
         || wallet.lago_customer_id != snapshot.lago_customer_id
+        || wallet.lago_wallet_id != snapshot.lago_wallet_id
         || wallet.lago_subscription_id != snapshot.lago_subscription_id
         || wallet.pending_lago_debits < snapshot.pending_lago_debits
     {
