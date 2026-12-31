@@ -570,7 +570,7 @@ async fn gift_race_split_replay_and_fractional_refund() {
     revise_event(&mut event, &bytes, 2, 800, 256);
     let correction = serde_json::to_vec(&event).unwrap();
     accept_event(&f, &producer, &correction).await;
-    accept_statement(
+    let corrected = accept_statement(
         &f,
         &producer,
         &corrected_statement(&event, &correction, &statement, 2),
@@ -603,6 +603,32 @@ async fn gift_race_split_replay_and_fractional_refund() {
             .unwrap(),
         2
     );
+    // A further reduction after expiry clears usage without recreating credit.
+    grants
+        .update_one(doc! {}, doc! {"$set":{"expires_at":bson::DateTime::now()}})
+        .await
+        .unwrap();
+    revise_event(&mut event, &correction, 3, 600, 256);
+    let last = serde_json::to_vec(&event).unwrap();
+    accept_event(&f, &producer, &last).await;
+    accept_statement(
+        &f,
+        &producer,
+        &corrected_statement(&event, &last, &corrected, 3),
+    )
+    .await;
+    assert!(billing.apply_sandbox_usage().await.unwrap());
+    let expired = grants.find_one(doc! {}).await.unwrap().unwrap();
+    assert_eq!(expired.remaining, after.remaining);
+    assert_eq!(expired.service_limits[0].consumed.pico(), 6_000_000);
+    assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 2_560_000);
+    assert_eq!(
+        f.db.collection::<Document>("billing_ledger")
+            .count_documents(doc! {"movement":"grant_expired"})
+            .await
+            .unwrap(),
+        1
+    );
     f.db.drop().await.unwrap();
 }
 
@@ -614,6 +640,14 @@ async fn full_price_guard_precedes_gifts_and_grant_holds_are_quiet() {
     let (_, billing, event, _, _) = ready_fact(&f).await;
     let id = event["event_id"].as_str().unwrap();
     let grants = f.db.collection::<Document>("credit_grants");
+    // The gift covers the charge even with unrelated wallet debt below −B.
+    f.db.collection::<Document>(WALLETS)
+        .update_one(
+            doc! {},
+            doc! {"$set":{"balance_credits":Credits::from_micros(-500_000)}},
+        )
+        .await
+        .unwrap();
     let original = gift(&f, Credits::from_whole(1));
     grants.insert_one(original.clone()).await.unwrap();
     let policies = f.db.collection::<Document>(PREPAID_POLICIES);
@@ -653,8 +687,7 @@ async fn full_price_guard_precedes_gifts_and_grant_holds_are_quiet() {
     let trace = HoldTrace::default();
     let at = bson::DateTime::now().timestamp_millis();
     assert!(
-        billing
-            .apply_sandbox_usage()
+        sandbox_usage::hold::with_test_warnings(billing.apply_sandbox_usage())
             .with_subscriber(trace.subscriber())
             .await
             .unwrap()
@@ -741,7 +774,7 @@ async fn late_disk_waived_correction_and_running_replacement() {
     let home = json!({"id":"home-fixture","generation":"1"});
     let mut previous = Vec::new();
     let mut proof = Vec::new();
-    for (revision, disk, running) in [(1_u64, 8, false), (2, 4, false), (3, 4, true)] {
+    for (revision, disk, running) in [(1_u64, 8_i64, false), (2, 4, false), (3, 4, true)] {
         if revision > 1 {
             revise_event(&mut event, &previous, revision, u64::from(running), 0);
         }
@@ -829,5 +862,48 @@ async fn late_disk_waived_correction_and_running_replacement() {
         assert!(!billing.apply_sandbox_usage().await.unwrap());
         saved.assert_unchanged(&f).await;
     }
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn debit_holds_an_unselected_payer_a_low_limit_below_buffer_and_sandbox_allowances() {
+    let f = fixture("sandbox_selected").await;
+    let (_, billing, event, _, _) = ready_fact(&f).await;
+    let id = event["event_id"].as_str().unwrap();
+    let before = SettlementState::capture(&f).await;
+    let settings =
+        f.db.collection::<Document>(crate::models::sandbox_billing_settings::COLLECTION_NAME);
+    let allowances = f.db.collection::<Document>("usage_allowances");
+    for fields in [
+        doc! {"fixture_payer":Uuid::new_v4().to_string()},
+        doc! {"fixture_payer":&f.owner,"standing_low_limit_credits":Credits::from_whole(4)},
+        doc! {"standing_low_limit_credits":Credits::from_whole(5)},
+    ] {
+        if !fields.contains_key("fixture_payer") {
+            allowances.insert_one(doc! {"is_active":true,"metric":METRICS[0].as_str(),
+                "service_id":&f.service.id,"target_kind":"selected_users","target_user_ids":[&f.owner]}).await.unwrap();
+        }
+        settings
+            .update_one(doc! {}, doc! {"$set":fields})
+            .await
+            .unwrap();
+        retry_raw_event(&f, id).await;
+        assert!(billing.apply_sandbox_usage().await.is_err());
+        assert_eq!(
+            raw_event_status(&f.db.collection(EVENTS), id)
+                .await
+                .hold_reason
+                .as_deref(),
+            Some("policy_unproven")
+        );
+        before.assert_unchanged(&f).await;
+    }
+    allowances
+        .update_one(doc! {}, doc! {"$set":{"metric":"input_tokens"}})
+        .await
+        .unwrap();
+    retry_raw_event(&f, id).await;
+    assert!(billing.apply_sandbox_usage().await.unwrap());
+    assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 12_560_000);
     f.db.drop().await.unwrap();
 }

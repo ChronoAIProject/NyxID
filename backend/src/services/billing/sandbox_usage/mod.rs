@@ -25,6 +25,7 @@ mod pricing;
 pub(super) mod provider;
 pub(crate) mod schema;
 mod settlement;
+pub(super) use settlement::debit_payer;
 mod statement;
 pub(crate) mod validation;
 

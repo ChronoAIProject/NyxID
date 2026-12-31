@@ -91,6 +91,12 @@ test("rollback preflight on a local replica set", async (suite) => {
     writeFixture('db.billing_wallet.deleteOne({_id:"wallet"})');
   });
 
+  await suite.test("split and waiver floor alone refuses a wallet-only candidate", () => {
+    writeFixture('db.schema_migrations.insertOne({_id:"sandbox_raw_financial_protocol_v2"})');
+    preflight(2, { financialFloorPresent: true });
+    writeFixture('db.schema_migrations.deleteOne({_id:"sandbox_raw_financial_protocol_v2"})');
+  });
+
   await suite.test("permanent floor refuses after all deliveries and revisions are gone", () => {
     writeFixture('db.schema_migrations.insertOne({_id:"sandbox_raw_financial_protocol_v1"})');
     preflight(2, { financialFloorPresent: true, rawMetersPresent: false, walletRevisionPresent: false });

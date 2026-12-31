@@ -45,6 +45,7 @@ async fn raw_debit_readiness_requires_policy_and_exact_provider_readback() {
     original.assert_unchanged(&f).await;
 
     config.sandbox_usage.debit = true;
+    crate::services::billing::sandbox_runtime::tests::select_payer(&f).await;
     let enabled = BillingService::new_with_lago(f.db.clone(), Arc::new(config), lago);
     assert!(matches!(
         enabled.prepare_sandbox_usage_debit().await,
@@ -72,6 +73,15 @@ async fn raw_debit_readiness_requires_policy_and_exact_provider_readback() {
         })
         .await
         .unwrap();
+
+    // A more recent epoch for someone else cannot select a provider wallet.
+    let epochs = f.db.collection::<Document>(POLICY_EPOCHS);
+    let mut other = epochs.find_one(doc! {}).await.unwrap().unwrap();
+    other.remove("_id");
+    other.insert("account_ref", Uuid::new_v4().to_string());
+    other.insert("effective_at_ms", 2000_i64);
+    other.insert("policy_epoch", "another-epoch");
+    epochs.insert_one(other).await.unwrap();
 
     let wallet_response = |currency| {
         ResponseTemplate::new(200).set_body_json(json!({"wallets":[{

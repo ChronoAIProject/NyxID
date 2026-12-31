@@ -82,6 +82,9 @@ impl BillingService {
         let selection = epoch::select(db, row, parsed, fact, &service.id, None).await?;
         let epoch = selection.epoch;
         let prepaid = require_policy(db, &service.id, epoch.effective_at_ms, None).await?;
+        if prepaid.payer != owner {
+            return Err(Error::Unavailable).hold(Reason::PolicyUnproven);
+        }
         let start = fact.start_ms.bson().max(epoch.effective_at_ms);
         let mut cards = BTreeMap::new();
         let mut pinned_target = None;

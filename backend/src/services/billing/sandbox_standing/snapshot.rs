@@ -152,6 +152,7 @@ pub(super) async fn evaluate(
     owners: &[&str],
     at: DateTime<Utc>,
     cache: &HashMap<String, Credits>,
+    payer: Option<&str>,
 ) -> AppResult<Page> {
     #[derive(Deserialize)]
     struct Person {
@@ -171,13 +172,16 @@ pub(super) async fn evaluate(
         .try_collect()
         .await?;
     let ids: Vec<_> = people.iter().map(|p| p.id.as_str()).collect();
-    let billed = flags::personal_batch_in_session(
+    let mut billed = flags::personal_batch_in_session(
         db,
         &ids,
         &[flags::BILLING_FLAG_KEY, flags::CMA_SANDBOX_BILLING_FLAG_KEY],
         Some(&mut *tx),
     )
     .await?;
+    if let Some(selected) = payer {
+        billed.retain(|id| id == selected);
+    }
     let mut wallets: HashMap<String, Document> = db
         .collection::<Document>(WALLETS)
         .find(doc! {"owner_id":{"$in":owners}})

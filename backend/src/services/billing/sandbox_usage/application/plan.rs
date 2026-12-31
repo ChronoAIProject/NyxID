@@ -136,7 +136,7 @@ pub(super) async fn plan_metric(
     let mut cumulative = pricing::price(
         fact.start_ms.bson(),
         fact.end_ms.bson(),
-        pricing::quantity(fact, metric)?,
+        pricing::quantity(fact, metric).hold(Reason::FactOverBuffer)?,
         pinned,
     )
     .hold(Reason::FactOverBuffer)?;
@@ -189,7 +189,11 @@ pub(super) async fn plan_metric(
         if quantity == 0 && base == Credits::ZERO && tax == Credits::ZERO {
             continue;
         }
-        adjustment = adjustment.checked_add(base.checked_add(tax)?)?;
+        adjustment = base
+            .checked_add(tax)
+            .and_then(|change| adjustment.checked_add(change))
+            .map_err(Error::from)
+            .hold(Reason::FactOverBuffer)?;
         application.deliveries.push(ApplicationDelivery {
             row_id: String::new(),
             grants: Vec::new(),

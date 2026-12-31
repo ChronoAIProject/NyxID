@@ -27,6 +27,16 @@ pub(crate) enum Reason {
 }
 
 impl Reason {
+    pub(crate) fn for_credit(credit: Credits, on_hold: bool) -> Self {
+        if on_hold {
+            Self::WalletOnHold
+        } else if credit > Credits::ZERO {
+            Self::Ok
+        } else {
+            Self::CreditsExhausted
+        }
+    }
+
     pub(crate) fn is_restricted(self) -> bool {
         matches!(self, Self::CreditsExhausted | Self::WalletOnHold)
     }
@@ -164,13 +174,7 @@ impl Plan<'_> {
             None => low.then_some(threshold),
         };
         Ok(Answer {
-            reason: if self.on_hold {
-                Reason::WalletOnHold
-            } else if credit > Credits::ZERO {
-                Reason::Ok
-            } else {
-                Reason::CreditsExhausted
-            },
+            reason: Reason::for_credit(credit, self.on_hold),
             threshold,
             until,
         })

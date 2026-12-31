@@ -5,6 +5,7 @@ use mongodb::{
 
 use crate::models::{
     credits::Credits,
+    sandbox_billing_settings::{COLLECTION_NAME as SETTINGS, SandboxBillingSettings},
     sandbox_usage::prepaid_policy::{COLLECTION_NAME as PREPAID_POLICIES, PrepaidPolicy},
 };
 
@@ -23,6 +24,7 @@ pub(super) struct PrepaidLimit {
     effective_at_ms: i64,
     currency: String,
     pub(super) buffer: Credits,
+    pub(super) payer: String,
 }
 
 pub(super) async fn require_policy(
@@ -55,7 +57,6 @@ async fn read_policy(
     let policy: PrepaidPolicy = from_document(selected).map_err(|_| Error::Unavailable)?;
     if policy.schema_version != 1
         || policy.currency != "USD"
-        || policy.buffer_credits < Credits::ZERO
         || policy.effective_at_ms < 0
         || policy.effective_at_ms % 1000 != 0
         || policy.revision < 1
@@ -68,14 +69,31 @@ async fn read_policy(
             "service_id":service_id,"effective_at_ms":policy.effective_at_ms,
         })
         .limit(2);
-    let matches = match session {
+    let matches = match session.as_deref_mut() {
         Some(session) => at_cutoff.session(session).await?,
         None => at_cutoff.await?,
     };
     if matches != 1 {
         return Err(Error::Unavailable);
     }
+    let settings = db.collection::<Document>(SETTINGS);
+    let read = settings.find_one(doc! {"_id":service_id});
+    let raw = match session {
+        Some(tx) => read.session(tx).await?,
+        None => read.await?,
+    }
+    .ok_or(Error::Unavailable)?;
+    let payer = selected_payer(&raw).ok_or(Error::Unavailable)?.to_owned();
+    let settings: SandboxBillingSettings = from_document(raw).map_err(|_| Error::Unavailable)?;
+    if policy.buffer_credits <= Credits::ZERO
+        || settings
+            .standing_low_limit_credits
+            .is_none_or(|low| low < policy.buffer_credits)
+    {
+        return Err(Error::Unavailable);
+    }
     Ok(PrepaidLimit {
+        payer,
         id,
         service_id: service_id.to_owned(),
         version: policy.policy_version,
@@ -84,4 +102,14 @@ async fn read_policy(
         currency: policy.currency,
         buffer: policy.buffer_credits,
     })
+}
+
+/// One service-scoped selection seam for policy administration. No production
+/// account is selected until the publication path supplies that authority.
+fn selected_payer(_settings: &Document) -> Option<&str> {
+    #[cfg(test)]
+    if let Ok(id) = _settings.get_str("fixture_payer") {
+        return Some(id);
+    }
+    None
 }

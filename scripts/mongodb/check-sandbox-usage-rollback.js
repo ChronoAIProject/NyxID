@@ -1,4 +1,4 @@
-// Run for any candidate that lacks billing:sandbox-raw-finance-v2, including v1.
+// Run for any candidate that lacks billing:sandbox-raw-finance-v3, including v2.
 // The release controller serializes preflight with raw financial activation
 // and keeps raw debit disabled throughout a clean downgrade.
 function present(collection, filter) {
@@ -23,7 +23,9 @@ try {
   }
 
   result = {
-    financialFloorPresent: present("schema_migrations", { _id: "sandbox_raw_financial_protocol_v1" }),
+    financialFloorPresent: present("schema_migrations", { _id: { $in: [
+      "sandbox_raw_financial_protocol_v1", "sandbox_raw_financial_protocol_v2",
+    ] } }),
     financialApplicationsPresent: present("sandbox_usage_applications_v1", {
       $or: [{ status: { $ne: "shadow" } }, { "deliveries.0": { $exists: true } }],
     }),

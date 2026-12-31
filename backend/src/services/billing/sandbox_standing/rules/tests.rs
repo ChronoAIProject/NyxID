@@ -254,7 +254,7 @@ fn first_expiry_exposing_debt_sets_both_risk_and_lease() {
 fn positive_sum_pays_every_fact_inside_the_buffer() {
     let c = Credits::from_whole;
     for base in 1..=12 {
-        let tax = |cost| (cost + 5) / 10;
+        let tax = |cost: i64| (cost + 5) / 10;
         let full = c(base + tax(base));
         assert!(!buffer_covers_fact(
             full,

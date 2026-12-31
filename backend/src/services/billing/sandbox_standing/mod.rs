@@ -63,6 +63,7 @@ pub(crate) struct Standing {
 }
 
 struct Binding {
+    payer: Option<String>,
     service: String,
     receiver: String,
     revision: i64,
@@ -87,13 +88,18 @@ impl BillingService {
         let receiver = settings
             .standing_receiver_client_id
             .ok_or(Error::Disabled)?;
-        // Until the raw debit uses plan_cma, a wallet-only debit could contradict this answer.
-        if config.debit_enabled() || !self.billing_enabled() {
+        if !self.billing_enabled() {
             return Err(Error::Unavailable);
         }
         sandbox_usage::schema::require_standing_ready(&self.db).await?;
         exact_migration::require_ready(&self.db).await?;
+        let payer = if config.debit_enabled() {
+            Some(sandbox_usage::debit_payer(&self.db, &service.id, None).await?)
+        } else {
+            None
+        };
         Ok(Binding {
+            payer,
             service: service.id,
             receiver,
             revision: settings.revision,
@@ -192,7 +198,7 @@ impl BillingService {
                         }
                         let at = now();
                         let mut page =
-                            snapshot::evaluate(db, tx, &settings, &[owner], at, cache).await?;
+                            snapshot::evaluate(db, tx, &settings, &[owner], at, cache, binding.payer.as_deref()).await?;
                         match page.evaluations.remove(owner) {
                             Some(Evaluation::Ready(decision)) => {
                                 let standing =
@@ -235,6 +241,14 @@ impl Binding {
         db: &Database,
         tx: &mut ClientSession,
     ) -> AppResult<SandboxBillingSettings> {
+        if let Some(expected) = &self.payer
+            && sandbox_usage::debit_payer(db, &self.service, Some(&mut *tx))
+                .await
+                .map_err(|_| unknown())?
+                != *expected
+        {
+            return Err(unknown());
+        }
         let filter = doc! {
             "_id": &self.service,
             "standing_receiver_client_id": &self.receiver,
@@ -346,10 +360,10 @@ async fn publish(
 
 /// Stored beside the latest standing revision, independent of outbox TTL.
 /// Serialize transitions with the same wallet write as the debit or answer.
-#[derive(Default, serde::Deserialize)]
+#[derive(Default)]
 pub(super) struct RestrictionHistory {
-    #[serde(default, rename = "cma_restrictions")]
     pub periods: Vec<rules::Restriction>,
+    legacy: bool,
 }
 
 impl RestrictionHistory {
@@ -357,7 +371,26 @@ impl RestrictionHistory {
         match wallet.get("cma_restrictions") {
             Some(periods) => Ok(Self {
                 periods: bson::from_bson(periods.clone()).map_err(|_| unknown())?,
+                legacy: false,
             }),
+            // A standing-only server did not timestamp the stop. Protect all
+            // potentially overlapping usage without guessing a revision.
+            None if wallet
+                .get_document("cma_standing")
+                .ok()
+                .and_then(|s| s.get("reason"))
+                .is_some_and(|r| {
+                    bson::from_bson::<Reason>(r.clone()).is_ok_and(Reason::is_restricted)
+                }) =>
+            {
+                Ok(Self {
+                    periods: vec![rules::Restriction {
+                        start_ms: 0,
+                        end_ms: None,
+                    }],
+                    legacy: true,
+                })
+            }
             None => Ok(Self::default()),
         }
     }
@@ -367,21 +400,22 @@ impl RestrictionHistory {
         tx: Option<&mut ClientSession>,
         owner: &str,
     ) -> AppResult<Self> {
-        let wallets = db.collection::<Self>(WALLETS);
+        let wallets = db.collection::<Document>(WALLETS);
         let read = wallets
             .find_one(doc! {"owner_id":owner})
-            .projection(doc! {"cma_restrictions":1});
-        match tx {
+            .projection(doc! {"cma_restrictions":1, "cma_standing.reason":1});
+        let wallet = match tx {
             Some(tx) => read.session(tx).await?,
             None => read.await?,
         }
-        .ok_or_else(unknown)
+        .ok_or_else(unknown)?;
+        Self::from_wallet(&wallet)
     }
 
     fn needs_transition(&self, reason: Reason) -> bool {
-        reason != Reason::NotBilled
-            && self.periods.last().is_some_and(|p| p.end_ms.is_none())
-                != (reason == Reason::CreditsExhausted)
+        self.legacy
+            || reason != Reason::NotBilled
+                && self.periods.last().is_some_and(|p| p.end_ms.is_none()) != reason.is_restricted()
     }
 
     pub async fn observe(
@@ -395,8 +429,10 @@ impl RestrictionHistory {
         if !self.needs_transition(reason) {
             return Ok(());
         }
-        let update = if reason == Reason::CreditsExhausted {
-            doc! {"$push":{"cma_restrictions":{"start_ms":at,"end_ms":null}}}
+        let update = if self.legacy || reason.is_restricted() {
+            let start = if self.legacy { 0 } else { at };
+            let end = (reason == Reason::Ok).then_some(at);
+            doc! {"$push":{"cma_restrictions":{"start_ms":start,"end_ms":end}}}
         } else {
             let index = self.periods.len() - 1;
             let mut fields = doc! {};

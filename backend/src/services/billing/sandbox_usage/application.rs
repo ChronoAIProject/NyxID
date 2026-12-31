@@ -71,7 +71,10 @@ impl FactPlan {
             } else {
                 planned
             }?;
-            adjustment = adjustment.checked_add(planned.adjustment)?;
+            adjustment = adjustment
+                .checked_add(planned.adjustment)
+                .map_err(Error::from)
+                .hold(Reason::FactOverBuffer)?;
             metrics.push(planned);
         }
         Ok(Self {

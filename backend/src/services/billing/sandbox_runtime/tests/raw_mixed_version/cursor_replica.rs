@@ -10,8 +10,8 @@ use crate::{
     },
 };
 
-const V1: &str = "billing:sandbox-raw-finance-v1";
 const V2: &str = "billing:sandbox-raw-finance-v2";
+const V3: &str = "billing:sandbox-raw-finance-v3";
 
 pub(super) fn add_sibling(event: &mut Value) {
     let first = &mut event["facts"][0];
@@ -49,14 +49,14 @@ async fn toggle_peer(f: &Fixture, peer: &ReplicaIdentity, from: &str, to: &str) 
 }
 
 #[tokio::test]
-async fn cursor_replica_blocks_v2() {
+async fn wallet_only_replica_blocks_v3() {
     let f = fixture("sandbox_mixed_cursor_replica").await;
     let (producer, billing) = raw_billing(&f).await;
     let (event, _, _) = custody_with_optional_sibling(&f, &producer, true).await;
     let event_id = event["event_id"].as_str().unwrap();
-    let local = identity("settlement-v2");
+    let local = identity("settlement-v3");
     let peer = identity("settlement-peer");
-    let config = RolloutConfig::parse("settlement-v2,settlement-peer", true).unwrap();
+    let config = RolloutConfig::parse("settlement-v3,settlement-peer", true).unwrap();
     observe(&f.db, &local, &config, false).await.unwrap();
     observe(&f.db, &peer, &config, false).await.unwrap();
     let replicas = f.db.collection::<SecurityReplica>(REPLICAS);
@@ -67,25 +67,25 @@ async fn cursor_replica_blocks_v2() {
             .unwrap()
             .unwrap();
         assert!(
-            row.capabilities.iter().any(|capability| capability == V2),
-            "ready replica must advertise {V2}"
+            row.capabilities.iter().any(|capability| capability == V3),
+            "ready replica must advertise {V3}"
         );
         assert!(
-            row.capabilities.iter().all(|capability| capability != V1),
-            "ready replica must omit {V1}"
+            row.capabilities.iter().all(|capability| capability != V2),
+            "ready replica must omit {V2}"
         );
     }
 
     TEST_REPORT_RUNTIME
         .scope(Runtime::new(local, config, false), async {
             let rollout = f.db.collection::<Document>("security_rollouts");
-            let activation_key = doc! {"capability":V2};
-            let supported = report(&f.db, V2).await.unwrap();
+            let activation_key = doc! {"capability":V3};
+            let supported = report(&f.db, V3).await.unwrap();
             assert!(supported.ready && supported.activated, "{supported:?}");
             let initial = wallet_document(&f).await;
 
-            toggle_peer(&f, &peer, V2, V1).await;
-            let blocked = report(&f.db, V2).await.unwrap();
+            toggle_peer(&f, &peer, V3, V2).await;
+            let blocked = report(&f.db, V3).await.unwrap();
             assert!(blocked.activated);
             assert_eq!(blocked.blockers, ["unsupported_replica:settlement-peer"]);
 
@@ -95,20 +95,20 @@ async fn cursor_replica_blocks_v2() {
                 &billing,
                 event_id,
                 &initial,
-                "cursor-only replica",
+                "wallet-only replica",
             ))
             .with_subscriber(logs.subscriber())
             .await;
             logs.assert_attempts(&[(None, "fleet_unready")]);
 
-            toggle_peer(&f, &peer, V1, V2).await;
+            toggle_peer(&f, &peer, V2, V3).await;
             let activation = rollout
                 .find_one_and_delete(activation_key)
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(report(&f.db, V2).await.unwrap().ready);
-            assert_held(&f, &billing, event_id, &initial, "v2 activation missing").await;
+            assert!(report(&f.db, V3).await.unwrap().ready);
+            assert_held(&f, &billing, event_id, &initial, "v3 activation missing").await;
             rollout.insert_one(activation).await.unwrap();
             make_fact_due(&f, event_id).await;
             assert!(billing.apply_sandbox_usage().await.unwrap());
@@ -123,7 +123,7 @@ async fn cursor_replica_blocks_v2() {
             let floor = application_floor(&f.db).await.unwrap();
             assert_eq!(
                 floor.get_str("_id").unwrap(),
-                "sandbox_raw_financial_protocol_v1"
+                "sandbox_raw_financial_protocol_v2"
             );
             assert_eq!(
                 f.db.collection::<Document>(APPLICATIONS)
@@ -133,12 +133,12 @@ async fn cursor_replica_blocks_v2() {
                 3
             );
 
-            toggle_peer(&f, &peer, V2, V1).await;
+            toggle_peer(&f, &peer, V3, V2).await;
             age_deliveries(&f).await;
             let reconciler = billing.reconciler();
             assert_eq!(reconciler.push_usage_for_test().await.unwrap().pushed, 0);
             assert_eq!(f.provider.attempts.load(Ordering::SeqCst), 0);
-            toggle_peer(&f, &peer, V1, V2).await;
+            toggle_peer(&f, &peer, V2, V3).await;
             assert_eq!(reconciler.push_usage_for_test().await.unwrap().pushed, 2);
             assert_eq!(
                 f.db.collection::<Document>(USAGE)
@@ -154,7 +154,7 @@ async fn cursor_replica_blocks_v2() {
             let effective = webhook::provider_effective_balance(f.provider.as_ref(), &snapshot)
                 .await
                 .unwrap();
-            toggle_peer(&f, &peer, V2, V1).await;
+            toggle_peer(&f, &peer, V3, V2).await;
             assert!(
                 webhook::refresh_wallet_balance(&f.db, &snapshot, effective)
                     .await
@@ -162,7 +162,7 @@ async fn cursor_replica_blocks_v2() {
                     .is_none()
             );
             assert_eq!(wallet_document(&f).await, exposure);
-            toggle_peer(&f, &peer, V1, V2).await;
+            toggle_peer(&f, &peer, V2, V3).await;
             assert!(
                 webhook::refresh_wallet_balance(&f.db, &snapshot, effective)
                     .await

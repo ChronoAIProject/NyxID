@@ -13,7 +13,7 @@ use crate::{
         funding::spendable_grant_filter,
         grants,
         lago_carry::cumulative_quantity,
-        sandbox_runtime::eligibility::require_paid_wallet,
+        sandbox_runtime::eligibility::{require_paid_wallet, wallet_on_hold},
         sandbox_settings::CMA_SLUG,
         sandbox_standing::{
             Reason as StandingReason, RestrictionHistory, rules, unsupported_allowances,
@@ -227,11 +227,7 @@ impl FactPlan {
                     .map(|(_, left)| *left),
             )?;
             let after = settled.checked_sub(self.adjustment)?.checked_add(gifts)?;
-            let reason = if after > Credits::ZERO {
-                StandingReason::Ok
-            } else {
-                StandingReason::CreditsExhausted
-            };
+            let reason = StandingReason::for_credit(after, wallet_on_hold(&wallet));
             RestrictionHistory::read(db, Some(&mut *tx), owner)
                 .await?
                 .observe(db, tx, owner, reason, at.timestamp_millis())

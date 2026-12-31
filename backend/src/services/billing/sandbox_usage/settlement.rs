@@ -39,6 +39,18 @@ use prepaid::require_policy;
 use progress::{Attempt, Progress};
 use proof::{Proof, revalidate_proof};
 
+pub(in crate::services::billing) async fn debit_payer(
+    db: &Database,
+    service: &str,
+    tx: Option<&mut ClientSession>,
+) -> Result<String, Error> {
+    Ok(
+        require_policy(db, service, Utc::now().timestamp_millis(), tx)
+            .await?
+            .payer,
+    )
+}
+
 async fn require_settlement_fleet(db: &Database) -> Result<(), Error> {
     require_raw_financial_fleet(db)
         .await
@@ -55,7 +67,9 @@ impl BillingService {
         exact_migration::require_ready(&self.db).await?;
         let service = sandbox_settings::resolve_service(&self.db).await?;
         let namespace = self.config.sandbox_usage.namespace()?;
-        let epoch = epoch::latest_readiness_sample(&self.db, &service.id, namespace).await?;
+        let payer = debit_payer(&self.db, &service.id, None).await?;
+        let epoch =
+            epoch::latest_readiness_sample(&self.db, &service.id, namespace, &payer).await?;
         let card = sandbox_rates::effective(&self.db, Utc::now()).await?;
         if self.config.billing_fail_closed
             || self.lago.is_none()
@@ -64,7 +78,10 @@ impl BillingService {
         {
             return Err(Error::Unavailable);
         }
-        require_policy(&self.db, &service.id, epoch.effective_at_ms, None).await?;
+        let policy = require_policy(&self.db, &service.id, epoch.effective_at_ms, None).await?;
+        if epoch.account_ref != policy.payer {
+            return Err(Error::Unavailable);
+        }
         let wallet = self
             .db
             .collection::<BillingWallet>(WALLETS)

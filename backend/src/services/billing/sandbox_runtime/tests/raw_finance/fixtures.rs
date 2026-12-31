@@ -11,6 +11,7 @@ pub(in crate::services::billing::sandbox_runtime::tests) async fn setup_authorit
     f: &Fixture,
 ) -> (sandbox_usage::Producer, BillingService) {
     ready_test_replica(&f.db).await;
+    crate::services::billing::sandbox_runtime::tests::select_payer(f).await;
     stop_test_replica(&f.db).await;
     let mut config = (*f.billing.config).clone();
     config.jwt_issuer = ISSUER.into();

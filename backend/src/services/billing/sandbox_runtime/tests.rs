@@ -807,3 +807,15 @@ async fn country_unresolved_sandbox_wallet_share_refuses_and_full_grant_share_ad
     );
     f.db.drop().await.unwrap();
 }
+
+async fn select_payer(f: &Fixture) {
+    f.db.collection::<Document>(crate::models::sandbox_billing_settings::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&f.service.id},
+            doc! {"$set":{
+                "fixture_payer":&f.owner, "standing_low_limit_credits":Credits::from_whole(5)
+            }},
+        )
+        .await
+        .unwrap();
+}

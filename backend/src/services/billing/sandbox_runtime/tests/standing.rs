@@ -502,7 +502,7 @@ async fn active(f: &Fixture) {
 }
 
 #[tokio::test]
-async fn standing_wallet_only_debit_blocks_both_read_and_worker() {
+async fn standing_debit_without_selection_blocks_both_read_and_worker() {
     let (mut f, _, _) = setup("standing_guard").await;
     enable(&f).await;
     active(&f).await;
@@ -995,8 +995,20 @@ async fn standing_retains_each_stop_and_closes_an_unpublished_crossing() {
     let start = Utc::now();
     for (i, balance) in [0, 1, 0, 10].into_iter().enumerate() {
         let at = start + Duration::seconds(i as i64);
-        change(&f, doc! {"balance_credits":Credits::from_whole(balance)}).await;
+        change(
+            &f,
+            doc! {"balance_credits":Credits::from_whole(balance),"suspended":false},
+        )
+        .await;
         assert_eq!(standing::CLOCK.scope(at, read()).await.0, StatusCode::OK);
+        if balance == 0 {
+            change(&f, doc! {"suspended":true}).await;
+            let held = standing::CLOCK
+                .scope(at + Duration::milliseconds(500), read())
+                .await
+                .1;
+            assert_eq!(held["reason_code"], "wallet_on_hold");
+        }
     }
     let periods = standing::RestrictionHistory::read(&f.db, None, &f.owner)
         .await
@@ -1026,5 +1038,59 @@ async fn standing_retains_each_stop_and_closes_an_unpublished_crossing() {
         history.periods[2].end_ms,
         Some(start.timestamp_millis() + 5000)
     );
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn debit_standing_is_scoped_and_requires_low_at_least_the_buffer() {
+    let (mut f, _, _) = setup("standing_low_buffer").await;
+    enable(&f).await;
+    Arc::make_mut(&mut f.billing.config).sandbox_usage.debit = true;
+    let settings = f.db.collection::<Document>(SETTINGS);
+    f.db.collection::<Document>(crate::models::sandbox_usage::prepaid_policy::COLLECTION_NAME)
+        .insert_one(doc!{"service_id":&f.service.id,"effective_at_ms":0_i64,"schema_version":1,
+            "policy_version":"floor","revision":1_i64,"currency":"USD","buffer_credits":Credits::from_whole(5)}).await.unwrap();
+    let read = || {
+        f.billing
+            .standing(f.producer.id(), READ_SCOPE, &f.producer.token_jti, &f.owner)
+    };
+    change(&f, doc! {"balance_credits":Credits::from_pico(1).unwrap()}).await;
+    assert!(read().await.is_err());
+    settings
+        .update_one(doc! {}, doc! {"$set":{"fixture_payer":&f.owner}})
+        .await
+        .unwrap();
+    assert!(read().await.is_err());
+    assert_eq!(count(&f).await, 0);
+    select_payer(&f).await;
+    let (cold, _) = read().await.unwrap();
+    assert_eq!(cold.reason, standing::Reason::Ok);
+    assert!(cold.low);
+    change(&f, doc! {"balance_credits":Credits::ZERO}).await;
+    let (empty, _) = read().await.unwrap();
+    assert_eq!(empty.reason, standing::Reason::CreditsExhausted);
+    assert_eq!(empty.restricted_since_revision, Some(empty.revision));
+    settings
+        .update_one(
+            doc! {},
+            doc! {"$set":{"fixture_payer":Uuid::new_v4().to_string()}},
+        )
+        .await
+        .unwrap();
+    // Simulate a restriction published before period history was available.
+    f.db.collection::<Document>(WALLETS)
+        .update_one(
+            doc! {"owner_id":&f.owner},
+            doc! {"$unset":{"cma_restrictions":""}},
+        )
+        .await
+        .unwrap();
+    let (other, _) = read().await.unwrap();
+    let history = standing::RestrictionHistory::read(&f.db, None, &f.owner)
+        .await
+        .unwrap();
+    assert_eq!(history.periods[0].start_ms, 0);
+    assert_eq!(other.reason, standing::Reason::NotBilled);
+    assert_eq!(other.restricted_since_revision, None);
     f.db.drop().await.unwrap();
 }

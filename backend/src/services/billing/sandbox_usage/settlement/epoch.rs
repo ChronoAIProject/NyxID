@@ -169,14 +169,15 @@ pub(super) async fn latest_readiness_sample(
     db: &Database,
     service_id: &str,
     namespace: &str,
+    payer: &str,
 ) -> Result<PolicyEpoch, Error> {
     find_epoch(
         db,
         doc! {
-            "service_id":service_id,"producer_namespace":namespace,
+            "service_id":service_id,"producer_namespace":namespace,"account_ref":payer,
             "effective_at_ms":{"$lte":DateTime::now().timestamp_millis()},
         },
-        doc! {"effective_at_ms":-1,"account_ref":1},
+        doc! {"effective_at_ms":-1},
         None,
     )
     .await?

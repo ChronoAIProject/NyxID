@@ -74,7 +74,16 @@ impl Worker {
             .collect();
         let mut tx = transaction_service::begin_journaled(db).await?;
         let settings = binding.current(db, &mut tx).await?;
-        let page = snapshot::evaluate(db, &mut tx, &settings, owners, at, &cache).await?;
+        let page = snapshot::evaluate(
+            db,
+            &mut tx,
+            &settings,
+            owners,
+            at,
+            &cache,
+            binding.payer.as_deref(),
+        )
+        .await?;
         transaction_service::commit(&mut tx).await?;
         for (owner, amount) in page.spend {
             self.spend.insert(owner.clone(), (at, amount));
@@ -120,7 +129,9 @@ impl Worker {
         let at = now();
         self.spend
             .retain(|_, (t, _)| *t <= at && at - *t < Duration::seconds(60));
-        let ids = candidates(&billing.db, namespace, at).await?;
+        let mut ids = candidates(&billing.db, namespace, at).await?;
+        // Even a late settlement can open a period after its receipt ages out.
+        ids.extend(binding.payer.iter().cloned());
         let mut ids: Vec<_> = ids.iter().map(String::as_str).collect();
         let offset = ids.partition_point(|id| *id <= self.after.as_str());
         ids.rotate_left(offset);

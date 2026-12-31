@@ -105,6 +105,7 @@ async fn old_dev_snapshot_pending(f: &Fixture, wallet: &BillingWallet) -> Credit
 }
 
 async fn raw_billing(f: &Fixture) -> (sandbox_usage::Producer, BillingService) {
+    crate::services::billing::sandbox_runtime::tests::select_payer(f).await;
     let mut config = (*f.billing.config).clone();
     config.jwt_issuer = ISSUER.into();
     config.sandbox_usage = Config::test_ingest(NAMESPACE);
