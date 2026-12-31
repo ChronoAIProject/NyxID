@@ -9,8 +9,13 @@ import { GroupSettingsDialog, NewGroupDialog } from "./nyxbot-group-forms";
 
 let orgs: { id: string; your_role: string; display_name: string }[] = [];
 let orgEnabled = false;
+let collaborationAvailable = false;
 vi.mock("@/hooks/use-orgs", () => ({ useOrgs: () => ({ data: orgs }) }));
 vi.mock("@/hooks/use-feature-flag", () => ({ useFeature: () => orgEnabled }));
+vi.mock("@/hooks/use-collaboration-groups", async (original) => ({
+  ...await original<typeof import("@/hooks/use-collaboration-groups")>(),
+  useCollaborationAvailable: () => ({ data: collaborationAvailable }),
+}));
 vi.mock("@/hooks/use-org-members", () => ({ useOrgMembers: () => ({ data: [
   { user_id: "owner", display_name: "Owner", role: "admin", revoked_at: null },
   { user_id: "blair", display_name: "Blair", role: "member", revoked_at: null },
@@ -72,6 +77,7 @@ let respond: (method: string) => Response;
 let client: QueryClient;
 
 beforeEach(() => {
+  collaborationAvailable = false;
   orgs = [];
   orgEnabled = false;
   useAuthStore.getState().setUser({
@@ -328,6 +334,33 @@ it("closes an untouched crew window without asking to discard, also when the age
   await user.keyboard("{Escape}");
   expect(screen.queryByRole("dialog", { name: "Discard unsaved changes?" })).not.toBeInTheDocument();
   expect(onClose).toHaveBeenCalledOnce();
+});
+
+it("chooses NyxBot again and can create the crew after inviting people is switched on and off", async () => {
+  collaborationAvailable = true;
+  const user = userEvent.setup();
+  render(<QueryClientProvider client={client}><NewGroupDialog agents={AGENTS} onClose={vi.fn()} onCreated={vi.fn()} /></QueryClientProvider>);
+  await user.type(screen.getByRole("textbox", { name: "Name" }), "Launch crew");
+  const invite = screen.getByRole("switch", { name: "Invite other people" });
+  await user.click(invite);
+  expect(screen.queryByRole("checkbox", { name: /NyxBot/ })).not.toBeInTheDocument();
+  await user.click(invite);
+  expect(screen.getByRole("checkbox", { name: /NyxBot/ })).toBeChecked();
+  expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Launch crew");
+  await waitFor(() => expect(screen.getByRole("button", { name: "Create crew" })).toBeEnabled());
+});
+
+it("can create the crew when the agents arrive after its name was typed", async () => {
+  const user = userEvent.setup();
+  const ui = (agents: AssistantAgent[]) => (
+    <QueryClientProvider client={client}><NewGroupDialog agents={agents} onClose={vi.fn()} onCreated={vi.fn()} /></QueryClientProvider>
+  );
+  const view = render(ui([]));
+  await user.type(screen.getByRole("textbox", { name: "Name" }), "Launch crew");
+  view.rerender(ui(AGENTS));
+  expect(screen.getByRole("checkbox", { name: /NyxBot/ })).toBeChecked();
+  expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Launch crew");
+  await waitFor(() => expect(screen.getByRole("button", { name: "Create crew" })).toBeEnabled());
 });
 
 const JUNIPER = { id: "org-juniper", display_name: "Juniper", your_role: "member" };

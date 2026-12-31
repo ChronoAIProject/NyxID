@@ -457,7 +457,8 @@ export function NewGroupDialog({
   // Agents may still be loading when the dialog opens; preselect NyxBot once known.
   useEffect(() => {
     if (org || collaboration || !nyxbotId || form.getValues("member_agent_ids").length) return;
-    form.reset({ name: "", member_agent_ids: [nyxbotId] }, { keepDirtyValues: true });
+    // The field's new starting value: not a change to discard, and the form is checked again.
+    form.resetField("member_agent_ids", { defaultValue: [nyxbotId] });
   }, [form, nyxbotId, org, collaboration]);
 
   async function submit(values: AssistantGroupForm) {
