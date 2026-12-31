@@ -241,6 +241,14 @@ const hostedConnectSchema = z.object({
 export type HostedConnect = z.infer<typeof hostedConnectSchema>;
 
 const turnMetadataSchema = z.object({
+  workspace_ask: z.object({
+    workspace: z.string().regex(/^wsp_[0-7][0-9a-hjkmnp-tv-z]{25}$/),
+    item: z.string().regex(/^wrk_[0-7][0-9a-hjkmnp-tv-z]{25}$/).nullish(),
+    ask: z.string().regex(/^ask_[0-7][0-9a-hjkmnp-tv-z]{25}$/),
+    count: z.number().int().positive(), kind: z.string(), shortened: z.boolean(),
+    sender: z.string(), title: z.string(), question: z.string(),
+    sender_fallback: z.boolean().optional(), title_fallback: z.boolean().optional(),
+  }).optional().catch(undefined),
   connect_links: z.array(hostedConnectSchema).optional(),
   machine_handoff: z.object({ machine: z.string(), requested: z.boolean() }).nullish().catch(null),
   model_policy_notice: z.string().optional(),
@@ -250,6 +258,7 @@ const turnMetadataSchema = z.object({
   failure_reason: nyxAgentFailureReasonSchema.nullish(),
   channel_delivery: z.object({status:z.string(),heard_prefix_chars:z.number().int().nonnegative().nullish(),heard_prefix_matches_sent:z.boolean()}).nullish(),
 });
+export type WorkspaceAskNotice = z.infer<typeof turnMetadataSchema>["workspace_ask"];
 export const nyxAgentActionOutcomeSchema = z.object({
   summary: z.string(),
   complete: z.boolean(),
@@ -613,6 +622,7 @@ export const nyxAgentSettingsSchema = z.object({
   specialist_access_requests: z.enum(["denied", "routed_to_nyxbot"]).default("denied"),
   /** Additive: per-kind push switches for the Notifications feed; absent on older servers. */
   notifications: notificationSettingsSchema.optional(),
+  workspace_ask_chat: z.boolean().optional(),
   system_skills_for_specialists: z.enum(["default", "override"]).optional(),
 });
 export type NyxAgentSettings = z.infer<typeof nyxAgentSettingsSchema>;
@@ -633,6 +643,7 @@ export type NyxAgentSettingsUpdate = Partial<
     | "max_group_handoffs_per_hour"
     | "specialist_access_requests"
     | "notifications"
+    | "workspace_ask_chat"
     | "system_skills_for_specialists"
   >
 >;

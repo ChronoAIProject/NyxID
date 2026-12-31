@@ -17,7 +17,7 @@ must not expose the retained source through the feed.
 | --- | --- | --- |
 | `automation_result` | A trigger run completes, including result delivery | One row per run |
 | `automation_problem` | A run fails, an actionable admission wait expires, result delivery fails or becomes unknown, or a trigger auto-pauses | One row per run or existing pause notice |
-| `needs_decision` | An assistant acknowledgement is pending | One row per card |
+| `needs_decision` | An assistant acknowledgement or [personal workspace request](14-guild.md#answering-workspace-asks) is pending | One row per card or recipient and ask |
 | `agent_update` | Background agent/event replies, specialist reports and public group replies settle, or a private [workspace notice](14-guild.md#waiting-for-an-agent) arrives for a limit, funding, publication confirmation or an action needing review | One unread coalesced row per visible source |
 | `chat_update` | A channel bot's reply settles in a private chat, group or topic | One unread row per channel conversation |
 | `group_mention` | A collaboration message mentions the person | One unread row per group |
@@ -30,6 +30,29 @@ notification rather than a second generic agent update. Technical overlap skips,
 missed historical windows and the owner's explicit cancellation do not produce
 an actionable problem. Reason codes come from the existing run and delivery
 states; notifications introduce no replacement failure taxonomy.
+
+An open workspace question, review, routing request or decision uses
+`needs_decision` with source `workspace_ask`. Its source ID is the workspace.
+The ask and optional item identify the answer controls on
+`/assistant/workspaces?workspace=…&ask=…`. Item requests also carry `item`.
+Clients advertise `workspace-asks-v1` in `X-NyxID-Chat-Capabilities` for
+list, summary and mark-all. Explicit IDs work for push taps. The digest
+tool receives no delegated workspace content. Seeing a request leaves it
+pending. A closed or inaccessible ask disappears from the feed.
+
+The assistant notice queue (`assistant_service_execution`) holds these
+rows separately from older readers. A newer revision replaces the previous
+receipt for that recipient and ask as one unread row. Its deterministic ID
+includes the revision, so an older visibility check or read cannot close it.
+Reading or closing a revision prevents rediscovery of that same revision.
+The queue stores no title or preview.
+Open asks have no card deadline. The worker renews their retention while
+they remain open. List, summary, push and chat recheck the current
+recipient and source. List and summary check up to eight previews at a
+time. Each batch gets a fresh delegated credential and stops before it
+expires. A temporary failure keeps the open row in place and preserves
+its unread count. It exposes only the stored references and generic
+labels, with no question text. The activity window does not limit ask counts.
 
 A workspace limit uses `agent_update` with reason `workspace_limit`.
 Its source is the fixed event in the agent owner's private NyxBot conversation.
@@ -170,8 +193,19 @@ List query parameters are `cursor`, `limit` (1–50), `unread_only` (default fal
 `unread_only` includes only unseen activity and still-pending decisions; resolved
 or timed-out cards are excluded. The same visibility checks apply to the summary.
 The **Needs you** filter sends `kind=needs_decision&pending_only=true`, which
-includes seen pending cards and excludes resolved cards. **All** retains resolved
-decisions as history. Ordering is descending `updated_at`, then `_id`.
+includes seen pending cards and workspace requests. **All** retains resolved
+cards as history. Workspace requests disappear on closure. Ordering is
+descending `updated_at`, then `_id`.
+
+With `workspace-asks-v1`, a live workspace request has `source.type`
+of `workspace_ask`, the workspace in `source.id`, `source.ask_id` and
+optional `source.work_item_id`. Its reason is `workspace_question`,
+`workspace_review`, `workspace_routing`, `workspace_decision` or
+`workspace_detail` for a decision with free text. A temporary failure
+uses `workspace_unavailable` and “Workspace details unavailable”. Optional
+`source.sender_fallback` and `source.title_fallback` identify generic
+workspace labels for localization. The accessible row name includes
+the question or localized request preview.
 
 Each item also includes a live `actor` identity (`agent`, `automation`, `person`,
 or `system`), the channel `platform` when present, and up to three live agent
@@ -179,7 +213,7 @@ or `system`), the channel `platform` when present, and up to three live agent
 ACL checks; missing or destroyed agents use the system identity. `outcome` and
 `reason` are stable codes for client-owned action wording. The summary's
 `by_kind` contains unread row counts for all six kinds, using the same visibility
-filter and single aggregate as the total. Clients tolerate these additive fields
+filter as the total. Workspace counts require the same live joins as previews. Clients tolerate these additive fields
 being absent during rollout. Rows reuse the sidebar's agent and stacked crew
 avatars, with a small kind badge. Web keeps mark-all in the feed footer;
 mobile places it in the header's Notification options menu.
@@ -264,7 +298,7 @@ The response includes the following fields.
 }
 ```
 
-Counts include unseen, unresolved activity. A seen pending card remains visible
+Counts include unseen, unresolved activity. A seen pending card or request remains visible
 under **Needs you**, but stops contributing to the badge. Source entries are
 bounded to 200. Either omitted sources or an activity cutoff sets
 `by_source_truncated` so clients can conservatively refresh or mark the
@@ -335,6 +369,8 @@ canonical assistant-link router and mark the supplied `notification_id` seen.
 On mobile, automation result and problem rows with both `source.trigger_id`
 and `source.run_id` open the exact run before following any thread link.
 Older rows and pause notices without a run keep their original destinations.
+Workspace ask rows and push taps open the exact answer page in the browser
+on the configured frontend. The app accepts only the three typed identifiers.
 Approvals Activity remains separate.
 
 iOS filters show text labels without counts. Android filters show counts as
@@ -403,15 +439,21 @@ A dedicated notification task runs every 15 seconds, including decision-expiry
 resolution. It does not run inline with the shared assistant sweep, so provider
 latency cannot delay watches, connect-link resumes, or execution recovery. A
 45-second database lease admits one worker across replicas before it reads the
-oldest 64 due rows. Acquisition recreates the singleton if it is missing, even
+oldest due rows within each of the local and workspace queues. Each queue
+gets up to half of the 64 places plus unused places from the other. Acquisition recreates the singleton if it is missing, even
 when startup initialization was skipped or a restore omitted it. Row claims
 retain their separate attempt-token fences. At the fixed 15-second cadence, the
 64-row batch caps selection at about four opted-in pushes per second across the
 platform; four concurrent calls and the 20-second budget can lower throughput
 when providers are slow. Preference-off traffic never consumes that capacity.
 
-A sweep checks flags and preferences, then prepares previews in one batch per
-person before claiming any sends. It polls at most four delivery futures at once,
+A sweep checks flags and preferences, then prepares one local batch per
+person and a separate batch for each of that person's workspaces. Local
+batches enter first. Up to four batches prepare concurrently. Each workspace
+has its own ten-second deadline and checks up to four previews at a time
+under the same membership check. Each ready preview proceeds immediately
+under the usual per-source limit. Only unfinished or temporarily unavailable
+previews enter the bounded retry window. The worker polls at most four delivery futures at once,
 including multiple sources for one person. The transport budget is 20 seconds
 for the whole sweep, with each provider call bounded to ten seconds and the
 remaining sweep time. Rows not started by the deadline stay pending; claims
@@ -452,7 +494,16 @@ An automation whose own destination is `deliver_to: notification` suppresses the
 including its problem result; the run still appears in the feed. Existing pause
 notice push must likewise retain only one external delivery.
 
-Telegram notification bots and channel bots are not destinations for this feed.
+The independent `workspace_ask_chat` setting on NyxBot settings defaults
+to true. It controls [private workspace messages](14-guild.md#answering-workspace-asks).
+Each chat group gets one attempt. A confirmed non-send returns each
+question to its own schedule without using the ten-minute allowance.
+A sent or uncertain part ends the group. Exhausting the twelve chat
+tries leaves the bell entry available while the request is open.
+A push edit preserves this switch. A chat edit preserves push consent.
+Only a ready fleet exposes this field in the personal settings response, so
+clients do not send an unknown setting to an older server during rollout.
+Telegram notification bots and channel bots are not destinations for feed pushes.
 Owners who want a report in a channel chat select automation `deliver_to: chat`.
 
 ## NyxBot digests
@@ -495,7 +546,8 @@ retain their snapshot until settlement. The cache contains rollout decisions,
 never source content or organization authorization grants. Live visibility is
 checked independently of that cache.
 
-The summary uses one aggregate. Each feed reads one extra activity candidate
+The local summary uses one aggregate. A capable client also gets live
+workspace counts. Each feed reads one extra activity candidate
 to detect overflow before source checks. Automation rows verify the run's
 owner and trigger before grouping, since runs expire independently. Repeated
 runs share the trigger access check. Decisions retain their individual card

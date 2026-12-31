@@ -139,6 +139,16 @@ const ORIGIN = "https://app.nyxid.test";
 const ORIGINS = [`${ORIGIN}/`, "https://app.nyxid.dev"];
 const AGENT = "7c0f6a8e-2b2e-4a1a-9f1f-0d2c5a6b7c8d";
 
+test("workspace asks only open typed IDs on the trusted frontend", () => {
+  const suffix = "0".repeat(25) + "1";
+  const url = `${ORIGIN}/assistant/workspaces?workspace=wsp_${suffix}&ask=ask_${suffix}`;
+  const target = notificationLinkTarget(url + "&ignore=extra", ORIGINS);
+  assert.deepEqual(target, { kind: "workspaceAsk", url });
+  for (const bad of [url.replace(ORIGIN, "https://example.net"), url + "&ask=other", url + "&item=!", url.replace("ask_", "wrk_")]) {
+    assert.equal(notificationLinkTarget(bad, ORIGINS), null);
+  }
+});
+
 test("canonical links on a first-party origin select the exact page; other origins, fragments and unknown pages yield nothing", () => {
   assert.deepEqual(notificationLinkTarget(`${ORIGIN}/assistant?c=${C}`, ORIGINS), { kind: "chat", conversationId: C });
   assert.deepEqual(notificationLinkTarget(`${ORIGIN}/assistant?c=${C}&card=card-1`, ORIGINS), {
@@ -278,4 +288,41 @@ test("completed automation results localize the action and omit only empty-resul
     assert.equal(notificationPreview({ ...item, preview: text }), text);
     assert.equal(notificationPreview({ ...item, kind: "chat_update", preview: "Completed." }), "Completed.");
   }
+});
+
+test("workspace requests fall back to validated references on the active frontend", () => {
+  const id = "0".repeat(26);
+  const source = { type: "workspace_ask", id: `wsp_${id}`, ask_id: `ask_${id}` };
+  const origins = ["https://nyx.example", "https://other.example"];
+  for (const url of ["", "https://outside.test/assistant/workspaces"]) {
+    for (const work_item_id of [undefined, `wrk_${id}`]) {
+      const target = notificationTarget(row({ url, source: { ...source, work_item_id } }), origins);
+      assert.deepEqual(target, {
+        kind: "workspaceAsk",
+        url: `https://nyx.example/assistant/workspaces?workspace=${source.id}${work_item_id ? "&item=" + work_item_id : ""}&ask=${source.ask_id}`,
+      });
+    }
+  }
+  assert.equal(notificationTarget(row({ source: { ...source, ask_id: "bad" } }), origins).kind, "none");
+});
+
+test("workspace request sender and title fallbacks use the current language", () => {
+  const item = row({ kind: "needs_decision", actor: { type: "system", name: "A workspace member" },
+    source: { type: "workspace_ask", id: "w", label: "Workspace · Test", sender_fallback: true, title_fallback: true } });
+  try {
+    setAppTranslationLanguage("zh-CN");
+    const sentence = notificationSentence(item);
+    assert.equal(sentence.actor, "一位工作区成员");
+    assert.equal(sentence.target, "工作区 · Test");
+  } finally {
+    setAppTranslationLanguage("en");
+  }
+});
+
+test("localizes unavailable workspace previews in the bell", (t) => {
+  t.after(() => setAppTranslationLanguage("en"));
+  setAppTranslationLanguage("zh-CN");
+  const item = row({ kind: "needs_decision", reason: "workspace_unavailable",
+    source: { type: "workspace_ask", id: "w" }, preview: "Workspace details unavailable" });
+  assert.equal(notificationPreview(item), "工作区详细信息不可用");
 });

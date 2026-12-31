@@ -229,6 +229,21 @@ test("cold notification waits through sign-in and navigation readiness and is de
   assert.equal(f.unsubscribed(), true);
 });
 
+test("a cold workspace ask waits for the account and opens only the exact frontend answer page", async () => {
+  const f = setup();
+  const suffix = "0".repeat(25) + "1";
+  const href = `https://nyx.example/assistant/workspaces?workspace=wsp_${suffix}&item=wrk_${suffix}&ask=ask_${suffix}`;
+  f.cached.resolve(response({ type: "needs_decision", notification_id: "n1", deeplink: href + "&token=drop" }));
+  await f.h.settle();
+  assert.equal(f.browsers.length, 0);
+  await f.signIn();
+  await f.h.settle();
+  assert.deepEqual(f.browsers, [href]);
+  assert.equal(f.actions.length, 0);
+  assert.equal(f.reads[0]?.ids[0], "n1");
+  f.h.unmount();
+});
+
 test("cold automation failure and warm completion open different runs of one trigger", async () => {
   const f = setup();
   const trigger_id = "12345678-1234-4123-8123-123456789abc";

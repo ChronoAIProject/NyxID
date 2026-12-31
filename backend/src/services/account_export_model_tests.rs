@@ -313,6 +313,9 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "assistant_resources" => {
             roundtrip::<crate::models::assistant_resource::AssistantResource>(row)
         }
+        "assistant_service_execution" if row.contains_key("source") => {
+            roundtrip::<crate::models::assistant_notification::AssistantNotification>(row)
+        }
         "assistant_service_execution" => roundtrip::<ServiceExecution>(row),
         "assistant_settings" => {
             roundtrip::<crate::models::assistant_settings::AssistantSettings>(row)

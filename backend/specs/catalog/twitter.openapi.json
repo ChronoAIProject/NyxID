@@ -461,7 +461,7 @@
       "get": {
         "operationId": "get_tweet",
         "summary": "Get one post by its ID",
-        "description": "A post that X does not show has no data and an entry in errors, also with status 200. That does not prove that a post was never published.",
+        "description": "For a photo, request post.fields=attachments,text,entities, expansions=author_id,attachments.media_keys and media.fields=media_key,type. Match the post ID, author and text. The saved key must be the only key in data.attachments.media_keys and match the single photo in includes.media. Missing data or any errors leave publication unverified even with status 200. That does not prove that a post was never published.",
         "x-aevatar-tool": {
           "name": "get_tweet",
           "description": "Read one X post by its exact ID.",
@@ -486,6 +486,24 @@
               "type": "string"
             },
             "description": "Comma-separated extra tweet fields, for example author_id,created_at,public_metrics."
+          },
+          {
+            "name": "post.fields",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated post fields, for example attachments,text,entities."
+          },
+          {
+            "name": "media.fields",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated fields of included media. Use media_key,type with expansions=attachments.media_keys."
           },
           {
             "name": "expansions",

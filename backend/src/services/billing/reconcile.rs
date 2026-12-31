@@ -642,10 +642,11 @@ impl BillingReconciler {
         }
         report.record(
             "taxes_after_prices",
-            super::taxes::reconcile(
+            super::taxes::reconcile_ahead(
                 &self.db,
                 lago.as_ref(),
                 self.config.billing_rate_cache_ttl_secs,
+                self.config.billing_reconcile_interval_secs,
             )
             .await,
         );

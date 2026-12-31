@@ -49,6 +49,8 @@
   "Allow creation of work": "允許建立工作",
   "Allow guests": "允許訪客",
   "Already have a guild-runner.toml here? Copy only the [[agents]] parts into it and restart the runner.": "這台電腦上已有 guild-runner.toml？只要將 [[agents]] 區段複製到該檔案，再重新啟動執行器。",
+  "Amount not reported yet · 1 run": "金額尚未回報 · 1 次執行",
+  "Amount not reported yet · {{total}} runs": "金額尚未回報 · {{total}} 次執行",
   "An administrator has to connect CMA to this workspace first.": "管理員必須先將 CMA 連線至此工作區。",
   "An agent": "一個代理程式",
   "An organization administrator must approve this change.": "此變更須由組織管理員核准。",

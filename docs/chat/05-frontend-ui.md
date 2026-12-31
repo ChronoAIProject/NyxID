@@ -872,8 +872,16 @@ stays plain. A notice with an additional `ask`
 opens the answer field only for its current recipient on an open question
 on that item. A linked decision opens the current recipient’s form with
 no choice selected. A link with `workspace` and `ask` alone opens a workspace-wide
-question under the same checks. Opening a link sends no answer. Links work at phone widths. This page
+question under the same checks. If the linked question returns 404, the
+message identifies that question and the rest of the page remains usable.
+Opening a link sends no answer. Links work at phone widths. This page
 is separate from Sandbox storage.
+
+Private chat shows a [workspace request](14-guild.md#answering-workspace-asks)
+on its own row, with the sender, title, question, burst count when grouped,
+and an **Open request** link. The card language controls the labels, fallback
+names and shortening note. The original question remains plain text.
+The link uses only the structured IDs on the event.
 
 In the Agents list, agent details, Map and Activity, match the agent ID
 to the [agent directory](14-guild.md#map-reads). Show the current
@@ -2024,7 +2032,7 @@ disclosure in the same settings hierarchy.
 | `tasks` | Five limits in continuations and specialist/group hand-off groups; feature-gated Built-in skills for specialists |
 | `tasks/organizations` | [Organization specialist limits](../ORG_AGENTS.md#specialist-limits) |
 | `automations` | Capped automation list, Manage automations, timezone and budgets |
-| `notifications` | Push-kind switches and explanations |
+| `notifications` | Push-kind switches and the independent workspace request chat switch |
 | `channels` | Channel bot manager |
 | `channels/adapters` | Feature-gated adapter bindings list |
 | `channels/links` | Personal platform links list |

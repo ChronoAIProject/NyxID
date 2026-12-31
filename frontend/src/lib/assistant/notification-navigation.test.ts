@@ -10,6 +10,15 @@ const ORIGIN = "https://nyxid.example";
 const source = { type: "conversation" as const, id: "nyxa-1", label: "", conversation_id: null, group_id: null, channel_id: null, trigger_id: null, agent_id: null };
 
 describe("notificationTargetFromUrl", () => {
+  it("keeps the precise workspace answer target from a URL or the row", () => {
+    for (const item of ["work", undefined]) {
+      const search = { workspace: "ws", ask: "ask", ...(item ? { item } : {}) };
+      const expected = { kind: "route", to: "/assistant/workspaces", search };
+      const params = new URLSearchParams({ ...search, token: "drop" });
+      expect(notificationTargetFromUrl(`/assistant/workspaces?${params}`, ORIGIN)).toEqual(expected);
+      expect(notificationTarget({ url: "", source: { ...source, type: "workspace_ask", id: "ws", ask_id: "ask", work_item_id: item } }, ORIGIN)).toEqual(expected);
+    }
+  });
   it("turns assistant page links into in-app routes with only the keys those routes own", () => {
     expect(notificationTargetFromUrl(`${ORIGIN}/assistant?c=nyxa-1&card=abc&token=secret`, ORIGIN)).toEqual({
       kind: "route", to: "/assistant", search: { c: "nyxa-1", card: "abc" },

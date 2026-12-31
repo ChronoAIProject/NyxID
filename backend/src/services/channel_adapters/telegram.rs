@@ -78,10 +78,20 @@ impl TelegramAdapter {
                         std::time::Duration::from_secs(20),
                     )
                     .await?;
+                super::workspace_response(status)?;
                 if status.is_server_error() || resp.get("ok").and_then(|v| v.as_bool()).is_none() {
                     return Err(crate::services::channel_media_service::upload_failed());
                 }
                 if resp["ok"] != true {
+                    if super::workspace_post()
+                        && status.as_u16() != 429
+                        && !matches!(
+                            resp["error_code"].as_u64(),
+                            Some(400 | 401 | 403 | 404 | 409 | 429)
+                        )
+                    {
+                        return Err(crate::services::channel_text_delivery::unconfirmed());
+                    }
                     if !fallback
                         && body.get("entities").is_some()
                         && crate::services::telegram_formatting::parse_refusal(status, &resp)

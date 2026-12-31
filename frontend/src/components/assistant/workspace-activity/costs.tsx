@@ -51,10 +51,10 @@ function ceiling(ctx: Context, row: Usage, group: Group) {
 function Amount({ row, unit, agent }: { row: Usage; unit?: string | null; agent?: boolean }) {
   if (unit === "credit") {
     if (row.spend_micros == null) return <span>{t("Not visible to you")}</span>;
-    const source = agent ? row.credit_source : undefined;
-    const note = creditNote(row.runs_of_unknown_cost, source, row.tokens);
+    const agentRow = agent ? row : undefined;
+    const note = creditNote(row.runs_of_unknown_cost, agentRow);
     return <>
-      {!(source && note && row.spend_micros === "0") && <span className="tabular-nums">{spend(row.spend_micros, unit)}</span>}
+      {!(agentRow?.credit_source && note && row.spend_micros === "0") && <span className="tabular-nums">{spend(row.spend_micros, unit)}</span>}
       {note && <span className="block type-secondary text-muted-foreground">{note}</span>}
     </>;
   }
