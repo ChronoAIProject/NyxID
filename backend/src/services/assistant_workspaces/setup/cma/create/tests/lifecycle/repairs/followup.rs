@@ -151,3 +151,54 @@ async fn stop_after_reservation_withdraws_exactly_the_undispatched_generation() 
         t.assert_no_permission();
     }
 }
+
+impl Case {
+    async fn refusal_count(&self, status: i32) -> u64 {
+        self.state
+            .db
+            .collection::<Document>(crate::models::audit_log::COLLECTION_NAME)
+            .count_documents(doc! {"event_type":"cma_sandbox_creation_refused",
+            "event_data.owner_id":self.p.user.to_string(),"event_data.upstream_status":status})
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn refusal_audit_counts_each_kind_once_per_submission_key() {
+    let t = Box::pin(Case::new()).await;
+    t.refuse_credentials(422, false, 2).await;
+    let id = Box::pin(t.new_box()).await;
+    assert_eq!(t.refusal_count(422).await, 1);
+    assert_eq!(t.tick(&id).await["action"], "sign_in");
+    assert_eq!(t.refusal_count(422).await, 1);
+    let stopped = Box::pin(get(&t.state, t.p, &id, true)).await.unwrap();
+    assert_eq!(stopped["status"], "cancelled");
+    assert_eq!(stopped["check_first"], false);
+    t.refuse_credentials(422, false, 1).await;
+    let second = Box::pin(t.new_box()).await;
+    assert_ne!(id, second);
+    assert_eq!(t.refusal_count(422).await, 2);
+    // Same HTTP status, different CMA problem.
+    Mock::given(path("/api/v1/agents"))
+        .respond_with(ResponseTemplate::new(422).set_body_json(json!({
+            "status":422,"code":"invalid_json",
+            "type":"https://spec.chrono-ai.fun/cma/1.0/problems/invalid_json"
+        })))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&t.server)
+        .await;
+    assert_eq!(t.tick(&second).await["reason"], "cma_refused");
+    assert_eq!(t.refusal_count(422).await, 3);
+    t.refuse_credentials(422, false, 1).await;
+    let next = Box::pin(t.new_box()).await;
+    assert_ne!(second, next);
+    assert_eq!(t.refusal_count(422).await, 4);
+    t.remote.lock().unwrap().limit = true;
+    assert_eq!(t.tick(&next).await["reason"], LIMIT);
+    assert_eq!(t.refusal_count(429).await, 1);
+    assert_eq!(t.agent_posts().await.len(), 6);
+    assert_eq!(t.initial().await["slot"]["used"], 0);
+    t.assert_no_permission();
+}

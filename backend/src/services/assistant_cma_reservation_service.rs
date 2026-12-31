@@ -850,6 +850,7 @@ mod tests {
             cma_sandbox_id: None,
             revision: 4,
             submission_generation: 0,
+            audited_refusals: Default::default(),
             recovery_checked_at: None,
             first_dispatched_at: None,
             request_ciphertext: Some(vec![4, 5, 6]),

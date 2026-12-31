@@ -1,6 +1,7 @@
 //! A creation identity exists before a remote Agent ID, independent of watches.
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 pub const COLLECTION_NAME: &str = "assistant_cma_creations";
 
@@ -39,6 +40,9 @@ pub struct AssistantCmaCreation {
     /// to the preceding submission, even when the parent Sandbox is unchanged.
     #[serde(default)]
     pub submission_generation: i64,
+    /// Recognized form refusal codes already audited across retries of this key.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub audited_refusals: BTreeSet<String>,
     #[serde(default, with = "crate::models::bson_datetime::optional")]
     pub recovery_checked_at: Option<DateTime<Utc>>,
     #[serde(default, with = "crate::models::bson_datetime::optional")]
@@ -88,6 +92,7 @@ mod tests {
             cma_sandbox_id: None,
             revision: 0,
             submission_generation: 0,
+            audited_refusals: BTreeSet::new(),
             recovery_checked_at: Some(Utc::now()),
             first_dispatched_at: Some(Utc::now()),
             request_ciphertext: Some(vec![1, 2, 3]),
@@ -96,6 +101,9 @@ mod tests {
             updated_at: Utc::now(),
         };
         let document = mongodb::bson::to_document(&row).unwrap();
+        assert!(!document.contains_key("audited_refusals"));
+        let legacy: AssistantCmaCreation = mongodb::bson::from_document(document.clone()).unwrap();
+        assert!(legacy.audited_refusals.is_empty());
         assert!(document.get("request_ciphertext").is_some());
         for key in [
             "created_at",

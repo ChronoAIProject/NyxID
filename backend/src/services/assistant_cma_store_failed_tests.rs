@@ -18,8 +18,9 @@ fn classifier_requires_one_exact_marker_and_allocating_post() {
             creation_refusal(&row, 503, &headers, PROBLEM.as_bytes()),
             Some(CreationChange::Refused {
                 evidence: RefusalEvidence::ThisAttempt,
-                status: 503
-            })
+                status: 503,
+                code,
+            }) if code == "store_failed"
         ));
     }
     for invalid in [

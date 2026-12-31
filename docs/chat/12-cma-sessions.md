@@ -531,7 +531,11 @@ lookup. Those responses release only a single original dispatch. Agent lifecycle
 body extraction also precedes its ledger. Ambiguous responses keep the original
 creation material and slot. Each newly recognized refusal that releases a slot
 writes `cma_sandbox_creation_refused` with the owner, local reservation and HTTP
-status in the settlement transaction.
+status in the settlement transaction. For the workspace agent creation form,
+the journal remembers the recognized CMA problem codes already audited for
+this submission key. Reacquiring and releasing the place for the same code
+does not repeat the event. A different code produces its own event even
+when the HTTP status is the same. Proxy requests still audit each release.
 
 For a new Sandbox without a covered key, the first `POST /api/v1/agents`
 of a submission releases the place on HTTP 422 with numeric `status` 422,

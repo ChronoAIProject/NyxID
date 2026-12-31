@@ -577,6 +577,7 @@ enum CreationChange {
     Refused {
         evidence: RefusalEvidence,
         status: u16,
+        code: String,
     },
     Confirm {
         sandbox_id: String,
@@ -797,7 +798,9 @@ async fn change_with_ticket(
     super::transaction_service::run_db_only(db, &context, |tx, (db, expected, change, ticket)| {
         Box::pin(async move {
             super::erasure_admission::fence_in_session(db, &expected.user_id, tx).await?;
-            if let Some(ticket) = ticket {
+            if matches!(change, CreationChange::Dispatch)
+                && let Some(ticket) = ticket
+            {
                 ticket.mark_creation(db, tx).await?;
             }
             let collection = db.collection::<AssistantCmaCreation>(COLLECTION_NAME);
@@ -846,8 +849,11 @@ async fn change_with_ticket(
                     return Err(drift());
                 }
             }
-            if let CreationChange::Refused { status, .. } = change
+            // Only form submissions retry automatically throughout a sign-in wait.
+            // The journal survives reopening, and commits with the audit event.
+            if let CreationChange::Refused { status, code, .. } = change
                 && current.creates_sandbox && parent.occupies_account_slot
+                && (ticket.is_none() || next.audited_refusals.insert(code.clone()))
             {
                 super::audit_service::log_actor_event_in_transaction(db, tx,
                     &super::audit_service::AuditActor { user_id: parent.user_id.clone(),
@@ -1150,6 +1156,7 @@ pub(crate) async fn admit<'a>(
             submission_generation: pending_creation
                 .as_ref()
                 .map_or(0, |row| row.submission_generation),
+            audited_refusals: Default::default(),
             recovery_checked_at: None,
             first_dispatched_at: None,
             request_ciphertext: Some(request_ciphertext.clone()),
@@ -1501,7 +1508,11 @@ fn creation_refusal(
         }
         _ => return None,
     };
-    Some(CreationChange::Refused { evidence, status })
+    Some(CreationChange::Refused {
+        evidence,
+        status,
+        code: code.to_owned(),
+    })
 }
 
 #[async_trait::async_trait]
@@ -1666,7 +1677,7 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
                 || (same_destination && self.setup.is_none()))
                 && let Some(change) = creation_refusal(creation, status.as_u16(), &headers, &bytes)
             {
-                change_creation(&self.db, creation, change).await?;
+                change_with_ticket(&self.db, creation, change, self.setup.as_ref()).await?;
             }
         } else if status.is_success()
             && let Some(operation) = self.path.strip_prefix("/api/v1/agent-lifecycle/")
@@ -2434,8 +2445,9 @@ mod tests {
             classify(&row, 422, &problem),
             Some(CreationChange::Refused {
                 evidence: RefusalEvidence::ThisAttempt,
-                status: 422
-            })
+                status: 422,
+                code,
+            }) if code == "connection_required"
         ));
         for (field, value) in [
             ("services", json!(["cma-credentials", "other"])),
@@ -2489,6 +2501,7 @@ mod tests {
             cma_sandbox_id: None,
             revision: 0,
             submission_generation: 0,
+            audited_refusals: Default::default(),
             recovery_checked_at: None,
             first_dispatched_at: None,
             request_ciphertext: Some(vec![1, 2, 3]),
