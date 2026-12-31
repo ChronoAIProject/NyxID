@@ -6,7 +6,7 @@ import re
 import sys
 from pathlib import Path
 
-ROOT = Path("crates/nyxid-code-mode/src/rules")
+ROOT = Path("crates/nyxid-programs/src/rules")
 FORBIDDEN = re.compile(
     r"\b(?:assume\w*|admit|axiom|external\w*|verifier|uninterp|unsafe|exec|"
     r"todo|unimplemented|cfg|cfg_attr|include\w*|path|macro\w*|verus_verify|verus_only)\b"
@@ -69,11 +69,11 @@ def check(report):
             or re.search(r"#\[[^]]*\]\s*pub mod rules;", lib)
             or (ROOT.parent / "rules.rs").exists()):
         sys.exit("lib.rs must compile the verified rules/mod.rs unconditionally")
-    modules, rules, proofs, constants = inventory(ROOT / "mod.rs", "code_rules::")
+    modules, rules, proofs, constants = inventory(ROOT / "mod.rs", "program_rules::")
     files = {ROOT / "mod.rs"}
     for module in modules:
         file = ROOT / f"{module}.rs"
-        _, functions, lemmas, values = inventory(file, f"code_rules::{module}::")
+        _, functions, lemmas, values = inventory(file, f"program_rules::{module}::")
         files.add(file)
         rules.update(functions)
         proofs.update(lemmas)

@@ -182,7 +182,7 @@ async fn db_row(
     runs: &mongodb::Collection<Document>,
     id: &Document,
     tx: &mut mongodb::ClientSession,
-) -> AppResult<super::McpCodeRun> {
+) -> AppResult<super::McpProgramRun> {
     let row = runs
         .find_one(id.clone())
         .session(tx)

@@ -14,7 +14,7 @@ on:
       - '**/Cargo.lock'
       - 'backend/**'
       - 'nyxid-core/**'
-      - 'crates/nyxid-code-mode/**'
+      - 'crates/nyxid-programs/**'
       - 'cli/**'
       - 'cloud-auth/**'
       - 'service-adapters/**'

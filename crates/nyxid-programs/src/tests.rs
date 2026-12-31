@@ -222,7 +222,7 @@ impl Tools<()> for Script {
     async fn live(&self) -> Result<()> {
         let row = self.row.lock().unwrap();
         if row.disable_at_mark && row.history.dispatching.is_some() {
-            return Err(Failure("code_mode_unavailable"));
+            return Err(Failure("programs_unavailable"));
         }
         Ok(())
     }
@@ -886,7 +886,7 @@ async fn switch_and_time_are_checked_again_after_the_marker() {
         }
         let result = s.execute("return await nyx.task_board.edit({})").await;
         let error = if switched_off {
-            "code_mode_unavailable"
+            "programs_unavailable"
         } else {
             "time_limit"
         };

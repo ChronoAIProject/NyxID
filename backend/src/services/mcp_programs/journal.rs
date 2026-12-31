@@ -1,14 +1,14 @@
 use super::*;
 
 const MAX_ANSWER: usize = Limits::CODE.answer as usize;
-const MAX_ANSWERS: i64 = nyxid_code_mode::limits::ANSWERS as i64;
-const MAX_FUEL: i64 = nyxid_code_mode::limits::FUEL as i64;
+const MAX_ANSWERS: i64 = nyxid_programs::limits::ANSWERS as i64;
+const MAX_FUEL: i64 = nyxid_programs::limits::FUEL as i64;
 // Allow a full Data value, a rotated DEK, the answer event and terminal dates.
 pub(super) const RESERVE: usize = MAX_ANSWER + crate::crypto::aes::MAX_WRAPPED_DEK_SIZE + 1024;
 // Markers also leave room for a sealed decision and a replacement lease.
 pub(super) const MARK_RESERVE: usize = RESERVE + 4096 + crate::crypto::aes::MAX_WRAPPED_DEK_SIZE;
 
-pub(super) fn bounded(run: &McpCodeRun) -> Result<()> {
+pub(super) fn bounded(run: &McpProgramRun) -> Result<()> {
     let size = bson::to_vec(run)
         .map_err(|_| Error::StorageUnavailable)?
         .len();
@@ -34,14 +34,14 @@ pub(super) fn bounded(run: &McpCodeRun) -> Result<()> {
     Ok(())
 }
 
-fn index(run: &McpCodeRun, position: i32) -> Result<usize> {
+fn index(run: &McpProgramRun, position: i32) -> Result<usize> {
     if position < 1 || position as usize > run.journal.len() {
         return Err(Error::InvalidTransition);
     }
     Ok((position - 1) as usize)
 }
 
-fn at_frontier(run: &McpCodeRun, index: usize) -> bool {
+fn at_frontier(run: &McpProgramRun, index: usize) -> bool {
     // A settled read may still be waiting for its replay boundary.
     run.history.len() == run.journal.len() + index
 }
@@ -50,7 +50,7 @@ impl Store<'_> {
     pub(super) async fn write(
         &self,
         filter: Document,
-        run: &McpCodeRun,
+        run: &McpProgramRun,
         tx: &mut ClientSession,
     ) -> Result<()> {
         bounded(run)?;
@@ -71,7 +71,7 @@ impl Store<'_> {
         }
         let result = self
             .db
-            .collection::<McpCodeRun>(RUNS)
+            .collection::<McpProgramRun>(RUNS)
             .update_one(
                 filter,
                 vec![doc! {"$replaceWith":{"$literal":row}}, doc! {"$set":times}],
@@ -95,7 +95,8 @@ impl Store<'_> {
         &self,
         lease: &Lease,
         context: C,
-        action: impl for<'b> Fn(&'b Self, &'b mut McpCodeRun, &'b C) -> BoxFuture<'b, Result<T>> + Sync,
+        action: impl for<'b> Fn(&'b Self, &'b mut McpProgramRun, &'b C) -> BoxFuture<'b, Result<T>>
+        + Sync,
     ) -> Result<T> {
         self.transact(
             &lease.caller,
@@ -104,7 +105,7 @@ impl Store<'_> {
                 Box::pin(async move {
                     let mut run = store
                         .db
-                        .collection::<McpCodeRun>(RUNS)
+                        .collection::<McpProgramRun>(RUNS)
                         .find_one(lease.filter())
                         .session(&mut *tx)
                         .await?
@@ -160,7 +161,7 @@ impl Store<'_> {
         &self,
         lease: &Lease,
     ) -> Result<History<T>> {
-        let runs = self.db.collection::<McpCodeRun>(RUNS);
+        let runs = self.db.collection::<McpProgramRun>(RUNS);
         let run = runs
             .find_one(lease.filter())
             .await?
@@ -382,7 +383,7 @@ impl Store<'_> {
         .await
     }
 
-    pub(super) async fn payload(&self, run: &McpCodeRun, i: usize) -> Result<Payload> {
+    pub(super) async fn payload(&self, run: &McpProgramRun, i: usize) -> Result<Payload> {
         self.open(
             run,
             "journal",
@@ -394,7 +395,7 @@ impl Store<'_> {
 
     pub(super) async fn replace_payload(
         &self,
-        run: &mut McpCodeRun,
+        run: &mut McpProgramRun,
         i: usize,
         payload: &Payload,
     ) -> Result<()> {
@@ -467,7 +468,7 @@ impl Store<'_> {
     // The write shares the lease and transaction of the scheduling checkpoint.
     pub(super) async fn buffer_read(
         &self,
-        run: &mut McpCodeRun,
+        run: &mut McpProgramRun,
         position: i32,
         answer: &Answer,
     ) -> Result<()> {
@@ -595,7 +596,7 @@ impl Store<'_> {
         position: i32,
         decision: &Decision,
         expiry: DateTime,
-        progress: Option<&nyxid_code_mode::Progress>,
+        progress: Option<&nyxid_programs::Progress>,
     ) -> Result<Wait> {
         self.edit(
             lease,
@@ -644,7 +645,7 @@ impl Store<'_> {
         .await
     }
 
-    pub(super) async fn wait(&self, run: &McpCodeRun) -> Result<Wait> {
+    pub(super) async fn wait(&self, run: &McpProgramRun) -> Result<Wait> {
         let i = run
             .journal
             .iter()
@@ -727,7 +728,7 @@ impl Store<'_> {
         .await
     }
 
-    pub(super) async fn unknown(&self, run: &mut McpCodeRun) -> Result<()> {
+    pub(super) async fn unknown(&self, run: &mut McpProgramRun) -> Result<()> {
         let i = run
             .journal
             .iter()
@@ -756,7 +757,7 @@ impl Store<'_> {
         answer: &impl Serialize,
     ) -> Result<()> {
         let bytes =
-            nyxid_code_mode::answer::record_json(answer).map_err(|_| Error::StorageUnavailable)?;
+            nyxid_programs::answer::record_json(answer).map_err(|_| Error::StorageUnavailable)?;
         let answer: BTreeMap<String, Data> =
             serde_json::from_slice(&bytes).map_err(|_| Error::InvalidTransition)?;
         self.edit(
@@ -779,7 +780,7 @@ impl Store<'_> {
 
     pub(super) async fn terminal(
         &self,
-        run: &mut McpCodeRun,
+        run: &mut McpProgramRun,
         state: RunState,
         answer: &(impl Serialize + Sync),
     ) -> Result<()> {

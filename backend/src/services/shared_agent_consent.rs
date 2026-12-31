@@ -307,9 +307,9 @@ async fn authorize_inner(
         let mut tx = super::transaction_service::begin_journaled(db).await?;
         match rows.insert_one(&row).session(&mut tx).await {
             Ok(inserted) => {
-                Box::pin(super::mcp_code::bind_card(
+                Box::pin(super::mcp_programs::bind_card(
                     &mut tx,
-                    nyxid_code_mode::Reason::SharedConnectionConsentRequired,
+                    nyxid_programs::Reason::SharedConnectionConsentRequired,
                     &row.id,
                     row.expires_at.ok_or_else(sharing::missing)?,
                     false,

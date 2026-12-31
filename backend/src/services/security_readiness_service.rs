@@ -157,9 +157,9 @@ use crate::{
 };
 
 pub const PLATFORM_POLICY: &str = "platform:operation-policy";
-pub(crate) const MCP_CODE_MODE: &str = "mcp:code-mode-v1";
+pub(crate) const MCP_PROGRAMS: &str = "mcp:programs-v1";
 pub const CAPABILITIES: &[&str] = &[
-    MCP_CODE_MODE,
+    MCP_PROGRAMS,
     super::catalog_spec_sync::GITHUB_FILE_WRITE,
     super::catalog_spec_sync::GITHUB_PR_WRITE,
     super::catalog_spec_sync::GITHUB_ACTIONS_WRITE,
@@ -1115,8 +1115,8 @@ pub async fn require_flag_enable(db: &Database, key: &str) -> AppResult<()> {
             return Err(AppError::SecurityReadinessUnavailable);
         }
         &model_capabilities[..]
-    } else if key == super::feature_flag_service::MCP_CODE_MODE_FLAG_KEY {
-        &[MCP_CODE_MODE][..]
+    } else if key == super::feature_flag_service::MCP_PROGRAMS_FLAG_KEY {
+        &[MCP_PROGRAMS][..]
     } else if key == super::feature_flag_service::TURN_HANDOFF_FLAG_KEY {
         &[TURN_HANDOFF][..]
     } else if key == super::feature_flag_service::WORKSPACE_ORG_AGENTS_FLAG_KEY {
@@ -1168,15 +1168,15 @@ pub(crate) async fn ready_test_replica(db: &Database) {
 }
 
 #[cfg(test)]
-pub(crate) async fn ready_code_mode_test_replica(db: &Database) {
+pub(crate) async fn ready_programs_test_replica(db: &Database) {
     db.collection::<SecurityReplica>(COLLECTION_NAME)
         .update_one(
             doc! {"_id":"test-process"},
-            doc! {"$addToSet":{"capabilities": MCP_CODE_MODE}},
+            doc! {"$addToSet":{"capabilities": MCP_PROGRAMS}},
         )
         .await
         .unwrap();
-    insert_activation(db, MCP_CODE_MODE).await.unwrap();
+    insert_activation(db, MCP_PROGRAMS).await.unwrap();
 }
 
 #[cfg(test)]

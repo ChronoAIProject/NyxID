@@ -199,7 +199,7 @@ pub mod login_code_service;
 pub mod machine_external_source_service;
 pub mod managed_execution_service;
 pub mod mcp_approval;
-pub mod mcp_code;
+pub mod mcp_programs;
 pub mod mcp_service;
 mod mcp_session_admission;
 pub(crate) mod mcp_session_storage;

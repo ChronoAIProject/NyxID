@@ -15,7 +15,7 @@ use crate::crypto::{
     record_field::{self, RecordContext},
 };
 use crate::errors::AppError;
-use crate::models::mcp_code_run::*;
+use crate::models::mcp_program_run::*;
 use crate::services::{
     audit_service::keyed_fingerprint, erasure_admission, service_history::transaction,
     transaction_service,
@@ -35,10 +35,10 @@ mod tests;
 
 const ENGINE_REVISION: &str = "728e75fcd54bf0cd296639cbe7c2337bccb6e870";
 const MAX_BSON: usize = 12_582_912;
-const MAX_CALLS: usize = nyxid_code_mode::limits::CALLS;
+const MAX_CALLS: usize = nyxid_programs::limits::CALLS;
 const LEASE_MS: i64 = 30_000;
-const REPEAT_MS: i64 = nyxid_code_mode::limits::REPEAT_MS as i64;
-const DAY_MS: i64 = nyxid_code_mode::limits::RUN_MS as i64;
+const REPEAT_MS: i64 = nyxid_programs::limits::REPEAT_MS as i64;
+const DAY_MS: i64 = nyxid_programs::limits::RUN_MS as i64;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -245,7 +245,7 @@ impl<'a> Store<'a> {
         Caller {
             owner_id: owner_id.to_owned(),
             key: self.digest(
-                b"mcp-code-caller",
+                b"mcp-program-caller",
                 json!([owner_id, tenant, actor, principal, credential]),
             ),
         }
@@ -253,7 +253,7 @@ impl<'a> Store<'a> {
 
     pub fn change_digest(&self, caller: &Caller, request: &Request) -> String {
         self.digest(
-            b"mcp-code-operation",
+            b"mcp-program-operation",
             json!([
                 caller.key,
                 request.destination,
@@ -265,7 +265,7 @@ impl<'a> Store<'a> {
 
     async fn seal(
         &self,
-        run: &McpCodeRun,
+        run: &McpProgramRun,
         field: &str,
         position: i32,
         revision: i64,
@@ -277,7 +277,7 @@ impl<'a> Store<'a> {
         let path = [field, &run.id, &position.to_string(), &revision.to_string()];
         let context = RecordContext::new(RUNS, &run.id, &run.owner_id, &path)?;
         let bytes =
-            nyxid_code_mode::answer::record_json(value).map_err(|_| Error::StorageUnavailable)?;
+            nyxid_programs::answer::record_json(value).map_err(|_| Error::StorageUnavailable)?;
         Ok(Sealed {
             revision,
             ciphertext: bson::Binary {
@@ -289,7 +289,7 @@ impl<'a> Store<'a> {
 
     async fn open<T: DeserializeOwned>(
         &self,
-        run: &McpCodeRun,
+        run: &McpProgramRun,
         field: &str,
         position: i32,
         sealed: Option<&Sealed>,
@@ -357,10 +357,10 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
         .keys(doc! {"purge_at":1})
         .options(IndexOptions::builder().expire_after(Duration::ZERO).build())
         .build();
-    db.collection::<McpCodeCaller>(CALLERS)
+    db.collection::<McpProgramCaller>(CALLERS)
         .create_indexes([owner.clone(), ttl.clone()])
         .await?;
-    db.collection::<McpCodeRun>(RUNS)
+    db.collection::<McpProgramRun>(RUNS)
         .create_indexes([
             owner,
             ttl,

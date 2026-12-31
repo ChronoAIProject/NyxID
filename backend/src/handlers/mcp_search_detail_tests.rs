@@ -12,10 +12,10 @@ async fn scoped_key(f: &Fixture, service: &str) -> McpAuthContext {
 }
 
 async fn enable(f: &Fixture) {
-    readiness::ready_code_mode_test_replica(&f.state.db).await;
+    readiness::ready_programs_test_replica(&f.state.db).await;
     flags::set_platform_override(
         &f.state.db,
-        "mcp:code-mode",
+        "mcp:programs",
         &flags::FlagTarget::User(f.owner.clone()),
         true,
         &f.owner,
@@ -238,10 +238,10 @@ async fn organization(f: &Fixture) -> String {
 }
 
 async fn global_on(f: &Fixture) {
-    readiness::ready_code_mode_test_replica(&f.state.db).await;
+    readiness::ready_programs_test_replica(&f.state.db).await;
     flags::set_platform_override(
         &f.state.db,
-        flags::MCP_CODE_MODE_FLAG_KEY,
+        flags::MCP_PROGRAMS_FLAG_KEY,
         &flags::FlagTarget::Global,
         true,
         &f.owner,
@@ -255,10 +255,10 @@ async fn personal_search_rechecks_serving_support() {
     let f = boxed_chat_fixture("detail_serving").await;
     let auth = McpAuthContext::user(f.owner.clone(), AuthMethod::Session);
     enable(&f).await;
-    assert!(code_mode_enabled(&f.state, &auth).await);
+    assert!(programs_enabled(&f.state, &auth).await);
     let sibling = readiness::overlapping_test_replica(&f.state.db).await;
-    readiness::remove_test_replica_capability(&f.state.db, &sibling, "mcp:code-mode-v1").await;
-    assert!(!code_mode_enabled(&f.state, &auth).await);
+    readiness::remove_test_replica_capability(&f.state.db, &sibling, "mcp:programs-v1").await;
+    assert!(!programs_enabled(&f.state, &auth).await);
     assert!(
         search_tool(&list(&f, &auth).await)["inputSchema"]["properties"]
             .get("detail")
@@ -275,7 +275,7 @@ async fn personal_search_rechecks_serving_support() {
 async fn specialist_uses_only_the_bound_organization() {
     use crate::services::{org_agent_service, org_service::OwnerAccess};
     let f = boxed_chat_fixture("detail_specialist").await;
-    readiness::ready_code_mode_test_replica(&f.state.db).await;
+    readiness::ready_programs_test_replica(&f.state.db).await;
     let bound = organization(&f).await;
     let other = organization(&f).await;
     let mut auth = authenticate(&f).await;
@@ -288,18 +288,18 @@ async fn specialist_uses_only_the_bound_organization() {
         flags::set_platform_org_override(
             &f.state.db,
             org,
-            flags::MCP_CODE_MODE_FLAG_KEY,
+            flags::MCP_PROGRAMS_FLAG_KEY,
             true,
             &f.owner,
         )
         .await
         .unwrap();
         assert!(
-            flags::personal_flag_enabled(&f.state.db, &f.owner, flags::MCP_CODE_MODE_FLAG_KEY)
+            flags::personal_flag_enabled(&f.state.db, &f.owner, flags::MCP_PROGRAMS_FLAG_KEY)
                 .await
                 .unwrap()
         );
-        assert_eq!(code_mode_enabled(&f.state, &auth).await, org == &bound);
+        assert_eq!(programs_enabled(&f.state, &auth).await, org == &bound);
     }
 }
 
@@ -310,17 +310,17 @@ async fn organization_off_wins_over_global_on() {
     let mut auth = authenticate(&f).await;
     auth.user_id = org.clone();
     global_on(&f).await;
-    assert!(code_mode_enabled(&f.state, &auth).await);
+    assert!(programs_enabled(&f.state, &auth).await);
     flags::set_platform_org_override(
         &f.state.db,
         &org,
-        flags::MCP_CODE_MODE_FLAG_KEY,
+        flags::MCP_PROGRAMS_FLAG_KEY,
         false,
         &f.owner,
     )
     .await
     .unwrap();
-    assert!(!code_mode_enabled(&f.state, &auth).await);
+    assert!(!programs_enabled(&f.state, &auth).await);
 }
 
 #[tokio::test]
@@ -329,19 +329,19 @@ async fn service_account_uses_its_verified_owner() {
     let mut auth = McpAuthContext::user("service-account".into(), AuthMethod::ServiceAccount);
     global_on(&f).await;
     auth.approval_owner_user_id = Some(f.owner.clone());
-    assert!(code_mode_enabled(&f.state, &auth).await);
+    assert!(programs_enabled(&f.state, &auth).await);
     flags::set_platform_override(
         &f.state.db,
-        flags::MCP_CODE_MODE_FLAG_KEY,
+        flags::MCP_PROGRAMS_FLAG_KEY,
         &flags::FlagTarget::User(f.owner.clone()),
         false,
         &f.owner,
     )
     .await
     .unwrap();
-    assert!(!code_mode_enabled(&f.state, &auth).await);
+    assert!(!programs_enabled(&f.state, &auth).await);
     auth.approval_owner_user_id = None;
-    assert!(!code_mode_enabled(&f.state, &auth).await);
+    assert!(!programs_enabled(&f.state, &auth).await);
 }
 
 #[tokio::test]
@@ -350,7 +350,7 @@ async fn guest_cannot_request_owner_detail() {
     mark_guest(&f, true).await;
     let guest = authenticate(&f).await;
     enable(&f).await;
-    assert!(!code_mode_enabled(&f.state, &guest).await);
+    assert!(!programs_enabled(&f.state, &guest).await);
 }
 
 #[tokio::test]
@@ -359,10 +359,10 @@ async fn report_stopped_and_setup_turns_have_no_detail() {
     let mut auth = authenticate(&f).await;
     enable(&f).await;
     auth.chat.as_mut().unwrap().guild = Some(crate::services::guild::Authority::Report);
-    assert!(!code_mode_enabled(&f.state, &auth).await);
+    assert!(!programs_enabled(&f.state, &auth).await);
     auth.chat.as_mut().unwrap().guild = None;
     auth.chat.as_mut().unwrap().turn_stopped = true;
-    assert!(!code_mode_enabled(&f.state, &auth).await);
+    assert!(!programs_enabled(&f.state, &auth).await);
     auth.chat.as_mut().unwrap().turn_stopped = false;
     f.state
         .db
@@ -373,7 +373,7 @@ async fn report_stopped_and_setup_turns_have_no_detail() {
         )
         .await
         .unwrap();
-    assert!(!code_mode_enabled(&f.state, &auth).await);
+    assert!(!programs_enabled(&f.state, &auth).await);
 }
 
 #[tokio::test]
@@ -389,7 +389,7 @@ async fn failed_org_flag_lookup_returns_full_search() {
         .db
         .collection::<bson::Document>(crate::models::feature_flag_override::COLLECTION_NAME)
         .insert_one(
-            doc! {"org_user_id":&org,"flag_key":flags::MCP_CODE_MODE_FLAG_KEY,"enabled":"invalid"},
+            doc! {"org_user_id":&org,"flag_key":flags::MCP_PROGRAMS_FLAG_KEY,"enabled":"invalid"},
         )
         .await
         .unwrap();

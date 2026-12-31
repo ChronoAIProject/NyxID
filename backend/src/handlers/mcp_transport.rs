@@ -1,9 +1,9 @@
-mod code;
 mod github_reads;
 #[path = "mcp_lark_diagnostics.rs"]
 mod lark_diagnostics;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod program;
+mod programs;
 #[path = "mcp_tool_results.rs"]
 mod retained_results;
 #[path = "mcp_retry_identity.rs"]
@@ -1246,7 +1246,7 @@ fn untracked_discovery_allowed(name: Option<&str>) -> bool {
 /// limits, and audit attribution.
 #[derive(Debug, Clone)]
 struct McpAuthContext {
-    code_identity: Option<code::Identity>,
+    program_identity: Option<programs::Identity>,
     permission_source: Option<std::sync::Arc<program::PermissionSource>>,
     connection_cancellation: tokio_util::sync::CancellationToken,
     execution_permission:
@@ -1330,7 +1330,7 @@ impl McpAuthContext {
     fn user(user_id: String, auth_method: AuthMethod) -> Self {
         Self {
             connection_cancellation: Default::default(),
-            code_identity: None,
+            program_identity: None,
             permission_source: None,
             execution_permission: None,
             oauth_lineage: None,
@@ -1713,7 +1713,7 @@ async fn authenticate_mcp_or_public(
                     rate_limit_burst: api_key.rate_limit_burst,
                     ip_address: request_ip.clone(),
                     user_agent: request_ua.clone(),
-                    code_identity: Some(code::Identity::Key(api_key.state_version)),
+                    program_identity: Some(programs::Identity::Key(api_key.state_version)),
                     permission_source: execution_permission.map(|_| {
                         let modes = headers.get_all("x-nyxid-approval-mode");
                         let mut modes = modes.iter();
@@ -1883,8 +1883,9 @@ async fn authenticate_mcp_or_public(
                     auth_method,
                     AuthMethod::AccessToken | AuthMethod::Delegated | AuthMethod::ServiceAccount
                 ) {
-                    ctx.code_identity =
-                        Some(code::Identity::Access(std::sync::Arc::new(claims.clone())));
+                    ctx.program_identity = Some(programs::Identity::Access(std::sync::Arc::new(
+                        claims.clone(),
+                    )));
                 }
                 ctx.sender_constrained = claims.cnf.is_some();
                 if auth_method == AuthMethod::AccessToken && claims.client_id.is_none() {
@@ -2019,7 +2020,7 @@ async fn authenticate_mcp_or_public(
         .map_err(|_| mcp_401(&state.config.base_url))?;
         let user_id = session.user_id;
         let mut ctx = McpAuthContext::user(user_id, AuthMethod::Session);
-        ctx.code_identity = Some(code::Identity::Session);
+        ctx.program_identity = Some(programs::Identity::Session);
         ctx.parent_session_id = session.parent_session_id;
         ctx.ip_address = request_ip;
         ctx.user_agent = request_ua;
@@ -3114,7 +3115,7 @@ async fn handle_tools_list(
         }
         None => mcp_service::generate_tool_definitions(&services, None),
     };
-    let available = code_mode_enabled(state, auth).await;
+    let available = programs_enabled(state, auth).await;
     if available
         && let Some(search) = tool_defs
             .iter_mut()
@@ -3217,11 +3218,11 @@ async fn handle_tools_list(
             std::collections::HashMap::new()
         }
     };
-    let enabled = available && code::eligible(auth);
+    let enabled = available && programs::eligible(auth);
     if enabled && let Some(search) = tool_defs.iter_mut().find(|t| t.name == "nyx__search_tools") {
         search
             .description
-            .push_str(nyxid_code_mode::discovery::SEARCH_HINT);
+            .push_str(nyxid_programs::discovery::SEARCH_HINT);
     }
     let mut tools_json: Vec<serde_json::Value> = tool_defs
         .iter()
@@ -3243,7 +3244,7 @@ async fn handle_tools_list(
         .collect();
 
     if enabled {
-        tools_json.push(code::listing());
+        tools_json.push(programs::listing());
     }
     rpc_success(
         request.id.clone(),
@@ -3758,7 +3759,7 @@ async fn handle_tools_call_inner(
         && let Some((identity, card, args)) = request
             .params
             .as_ref()
-            .filter(|params| !code::target(params))
+            .filter(|params| !programs::target(params))
             .and_then(retry_identity::workspace_call)
     {
         match Box::pin(authorization::dispatch(
@@ -3966,8 +3967,9 @@ async fn dispatch_tools_call(
         .cloned()
         .unwrap_or(serde_json::json!({}));
 
-    if code::target(params) {
-        let output = code::execute(state, auth, session_id, params, billing_egress_permit).await;
+    if programs::target(params) {
+        let output =
+            programs::execute(state, auth, session_id, params, billing_egress_permit).await;
         let mut response = rpc_success(request.id.clone(), output.result());
         if output.waiting() {
             response
@@ -7090,7 +7092,7 @@ async fn handle_meta_call_tool(
         && auth.chat.is_some()
         && inner_args
             .get("acknowledgement_id")
-            .is_some_and(|v| !code::supplied_card(v))
+            .is_some_and(|v| !programs::supplied_card(v))
     {
         return tool_result(request_id, "A program cannot select an action card", true);
     }
@@ -7403,7 +7405,7 @@ async fn handle_meta_call_tool(
             };
         }
     };
-    if !code::agrees(service, endpoint, &prepared) {
+    if !programs::agrees(service, endpoint, &prepared) {
         return tool_result(request_id, "The operation changed before dispatch", true);
     }
     if result_query.is_some()
@@ -7912,7 +7914,7 @@ async fn machine_discovery_definitions(
     }
 }
 
-async fn code_mode_enabled(state: &AppState, auth: &McpAuthContext) -> bool {
+async fn programs_enabled(state: &AppState, auth: &McpAuthContext) -> bool {
     use crate::errors::AppError;
     use crate::models::org_membership::OrgRole;
     use crate::services::{
@@ -7929,7 +7931,7 @@ async fn code_mode_enabled(state: &AppState, auth: &McpAuthContext) -> bool {
     }
     let db = &state.db;
     let available = Box::pin(async {
-        readiness::require_serving(db, readiness::MCP_CODE_MODE).await?;
+        readiness::require_serving(db, readiness::MCP_PROGRAMS).await?;
         if let Some(chat) = &auth.chat
             && assistant_guest_model_setup::is_setup(db, &chat.conversation_id).await?
         {
@@ -7955,20 +7957,19 @@ async fn code_mode_enabled(state: &AppState, auth: &McpAuthContext) -> bool {
                 .await?
                 .ok_or(AppError::SecurityReadinessUnavailable)?;
             if user.user_type.is_person() {
-                return flags::personal_flag_enabled(db, owner, flags::MCP_CODE_MODE_FLAG_KEY)
-                    .await;
+                return flags::personal_flag_enabled(db, owner, flags::MCP_PROGRAMS_FLAG_KEY).await;
             }
             owner
         };
         let enabled = flags::resolve_enabled_features(db, org, "", OrgRole::Member).await?;
         Ok(enabled
             .iter()
-            .any(|key| key == flags::MCP_CODE_MODE_FLAG_KEY))
+            .any(|key| key == flags::MCP_PROGRAMS_FLAG_KEY))
     })
     .await;
     available.unwrap_or_else(|_| {
         static WARN: std::sync::Once = std::sync::Once::new();
-        WARN.call_once(|| tracing::warn!("MCP code mode unavailable"));
+        WARN.call_once(|| tracing::warn!("Nyx Programs unavailable"));
         false
     })
 }
@@ -8136,7 +8137,7 @@ async fn handle_meta_search(
         return tool_result(request_id, "Search query too long (max 200 chars)", true);
     }
 
-    let available = code_mode_enabled(state, auth).await;
+    let available = programs_enabled(state, auth).await;
     let detail = match arguments.get("detail") {
         Some(value) if available => match value.as_str() {
             Some("names") => SearchDetail::Names,
@@ -8164,14 +8165,15 @@ async fn handle_meta_search(
     // Search across ALL tools (does NOT activate services -- use nyx__call_tool
     // to invoke discovered tools, which auto-activates on first call)
     let exact_service_id_query = mcp_service::exact_connection_query(&services, query).is_some();
-    let enabled = available && code::eligible(auth);
-    let names = (enabled && detail == SearchDetail::Signatures).then(|| code::catalog(&services));
+    let enabled = available && programs::eligible(auth);
+    let names =
+        (enabled && detail == SearchDetail::Signatures).then(|| programs::catalog(&services));
     let search_result = mcp_service::search_all_tools_ranked(&services, query, &ranks);
 
     let mut candidates = search_result.matches;
     if !exact_service_id_query {
         if enabled {
-            candidates.push(code::definition());
+            candidates.push(programs::definition());
         }
         if let Some(chat) = auth
             .chat
@@ -8290,8 +8292,8 @@ async fn handle_meta_search(
     let results: Vec<_> = ranked_candidates
         .into_iter()
         .map(|tool| {
-            if enabled && tool.name == code::NAME {
-                return detail.project(code::listing());
+            if enabled && tool.name == programs::NAME {
+                return detail.project(programs::listing());
             }
             let mut value = serde_json::json!({
                 "name": tool.name,
@@ -10501,7 +10503,7 @@ mod tests {
     fn api_key_auth(allowed_service_ids: Vec<String>) -> McpAuthContext {
         McpAuthContext {
             connection_cancellation: Default::default(),
-            code_identity: None,
+            program_identity: None,
             permission_source: None,
             execution_permission: None,
             oauth_lineage: None,

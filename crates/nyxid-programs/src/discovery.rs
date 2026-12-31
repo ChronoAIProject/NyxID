@@ -14,7 +14,7 @@ pub fn schema() -> Value {
 }
 
 pub fn annotations() -> Value {
-    json!({"title":"Run code","readOnlyHint":false,"destructiveHint":true,
+    json!({"title":"Run a program","readOnlyHint":false,"destructiveHint":true,
         "idempotentHint":false,"openWorldHint":true})
 }
 

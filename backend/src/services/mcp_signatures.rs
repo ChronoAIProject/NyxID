@@ -1,9 +1,9 @@
-pub(crate) use nyxid_code_mode::signatures::signature;
+pub(crate) use nyxid_programs::signatures::signature;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nyxid_code_mode::signatures::RECORD;
+    use nyxid_programs::signatures::RECORD;
     use serde_json::json;
 
     #[test]

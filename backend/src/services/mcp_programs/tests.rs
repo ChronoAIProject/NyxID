@@ -15,7 +15,7 @@ fn code_id() -> CodeId {
 }
 
 async fn servers() -> (crate::AppState, crate::AppState) {
-    let db = connect_transaction_test_database("mcp_code").await;
+    let db = connect_transaction_test_database("mcp_programs").await;
     ensure_indexes(&db).await.unwrap();
     let mut options = mongodb::options::ClientOptions::parse(selected_test_database_uri())
         .await
@@ -102,10 +102,10 @@ async fn new_run(store: &Store<'_>) -> Lease {
     )
 }
 
-async fn row(store: &Store<'_>, id: &str) -> McpCodeRun {
+async fn row(store: &Store<'_>, id: &str) -> McpProgramRun {
     store
         .db
-        .collection::<McpCodeRun>(RUNS)
+        .collection::<McpProgramRun>(RUNS)
         .find_one(doc! {"_id":id})
         .await
         .unwrap()
@@ -233,7 +233,7 @@ async fn five_sessions_share_running_and_waiting_slots_across_servers() {
     assert_eq!(poll(first, Selector::Latest).await.expires_at, end);
     let slots = first
         .db
-        .collection::<McpCodeCaller>(CALLERS)
+        .collection::<McpProgramCaller>(CALLERS)
         .find_one(doc! {})
         .await
         .unwrap()
@@ -613,7 +613,7 @@ async fn reads_replay_in_order_but_never_repeat_from_terminal_storage() {
     }
 }
 
-fn assert_private(run: &McpCodeRun) {
+fn assert_private(run: &McpProgramRun) {
     let bytes = bson::to_vec(run).unwrap();
     assert!(!bytes.windows(8).any(|w| w == b"private-"));
 }
@@ -664,7 +664,7 @@ async fn sweep_repairs_wait_and_lease_slots_and_preserves_markers() {
     assert_eq!(row(&a, &parked.id).await.state, RunState::Expired);
     assert_eq!(row(&a, &lost.id).await.state, RunState::Unknown);
     let slots =
-        b.db.collection::<McpCodeCaller>(CALLERS)
+        b.db.collection::<McpProgramCaller>(CALLERS)
             .find_one(doc! {})
             .await
             .unwrap()
@@ -823,7 +823,7 @@ async fn pad_to(store: &Store<'_>, lease: &Lease, size: usize) {
     assert_eq!(bson::to_vec(&run).unwrap().len(), size);
     store
         .db
-        .collection::<McpCodeRun>(RUNS)
+        .collection::<McpProgramRun>(RUNS)
         .replace_one(doc! {"_id":&lease.id}, run)
         .await
         .unwrap();
@@ -1467,7 +1467,7 @@ async fn raw_value_key_is_data_in_arguments_and_a_settled_change() {
 
 #[tokio::test]
 async fn checkpoint_and_position_recover_a_partial_read_group_without_duplicate_values() {
-    use nyxid_code_mode::{Journal, Progress, Reply, Stop, answer::Audience};
+    use nyxid_programs::{Journal, Progress, Reply, Stop, answer::Audience};
     let (one, two) = servers().await;
     let journal = |state| {
         let store = Store::new(state);

@@ -29,7 +29,7 @@ WORKDIR /build
 # either makes the workspace refuse to resolve.
 COPY Cargo.toml Cargo.lock ./
 COPY backend/ backend/
-COPY crates/nyxid-code-mode/ crates/nyxid-code-mode/
+COPY crates/nyxid-programs/ crates/nyxid-programs/
 COPY nyxid-core/ nyxid-core/
 COPY cli/ cli/
 COPY cloud-auth/ cloud-auth/

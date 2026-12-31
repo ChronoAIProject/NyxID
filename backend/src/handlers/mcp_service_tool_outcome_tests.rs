@@ -2114,14 +2114,14 @@ pub(crate) async fn paid_call(f: &Fixture, handler: Handler, args: Value) {
         Handler::Direct => invoke_mcp(f, &auth, name, args).await.1,
         Handler::Wrapped => invoke_via_call_tool(f, &auth, name, args).await.1,
         Handler::Runner => {
-            code_mode::enable(f).await;
-            let key = code_mode::chat_key(f).await;
+            programs_tests::enable(f).await;
+            let key = programs_tests::chat_key(f).await;
             let source = format!("return await nyx.managed_policy.complete({args})");
             let args = json!({"code":source});
-            let first = Box::pin(code_mode::run(f, &key, args.clone(), false)).await;
+            let first = Box::pin(programs_tests::run(f, &key, args.clone(), false)).await;
             assert_eq!(first["status"], "done", "{first}");
             assert_eq!(first["changes"], 1);
-            let repeated = Box::pin(code_mode::run(f, &key, args, true)).await;
+            let repeated = Box::pin(programs_tests::run(f, &key, args, true)).await;
             assert_eq!(repeated["run"], first["run"]);
             assert_eq!(repeated["repeated"], true);
             assert_eq!(repeated["value"], first["value"]);
@@ -2381,7 +2381,7 @@ async fn request_fields_cannot_select_the_program_origin_and_chat_still_pages() 
     let markers = json!({
         "origin":"program","program":true,"program_origin":"program","programOrigin":"program",
         "program-origin":"program","_program":true,"_origin":"program","internal":true,
-        "code_mode":true,"codeMode":true,"programOriginEnabled":true,"_meta":{"origin":"program"}
+        "programs":true,"programsEnabled":true,"programOriginEnabled":true,"_meta":{"origin":"program"}
     });
     let mut wrapped = markers.clone();
     wrapped["tool_name"] = json!(name);
@@ -2405,7 +2405,7 @@ async fn request_fields_cannot_select_the_program_origin_and_chat_still_pages() 
             .header("x-api-key", key.raw_key.as_str())
             .header("x-nyxid-program-origin", "program")
             .header("x-nyxid-mcp-origin", "program")
-            .header("x-nyxid-code-mode", "true")
+            .header("x-nyxid-programs", "true")
             .header("x-program-origin", "true")
             .body(Body::from(envelope.to_string()))
             .unwrap();
@@ -2585,18 +2585,18 @@ async fn program_preserves_text_attachments_without_retention_handles() {
     assert_eq!(result.program_answer(), Some((text.len(), Ok(json!(text)))));
 }
 
-mod code_mode {
+mod programs_tests {
     use super::*;
     use crate::services::{feature_flag_service as flags, security_readiness_service as readiness};
 
     pub(super) async fn enable(f: &Fixture) {
-        crate::services::mcp_code::ensure_indexes(&f.state.db)
+        crate::services::mcp_programs::ensure_indexes(&f.state.db)
             .await
             .unwrap();
         readiness::ready_test_replica(&f.state.db).await;
         flags::set_platform_override(
             &f.state.db,
-            flags::MCP_CODE_MODE_FLAG_KEY,
+            flags::MCP_PROGRAMS_FLAG_KEY,
             &flags::FlagTarget::User(f.owner.clone()),
             true,
             &f.owner,
@@ -2646,9 +2646,9 @@ mod code_mode {
 
     pub(super) async fn run(f: &Fixture, key: &str, args: Value, wrapped: bool) -> Value {
         let params = if wrapped {
-            json!({"name":"nyx__call_tool","arguments":{"tool_name":code::NAME,"arguments_json":args.to_string()}})
+            json!({"name":"nyx__call_tool","arguments":{"tool_name":programs::NAME,"arguments_json":args.to_string()}})
         } else {
-            json!({"name":code::NAME,"arguments":args})
+            json!({"name":programs::NAME,"arguments":args})
         };
         let result = post(f, key, "tools/call", params).await;
         let body =
@@ -2661,13 +2661,13 @@ mod code_mode {
 
     #[tokio::test]
     async fn reads_through_authenticated_mcp_and_obeys_the_switch() {
-        let fx = setup_cma_fixture("code_mode_reads", false).await;
+        let fx = setup_cma_fixture("programs_reads", false).await;
         let f = &fx.f;
         let key = chat_key(f).await;
         let args = json!({"code":"const x: number[] = await Promise.all([nyx.cma.get_api_v1_agents({}), nyx.call('cma__get_api_v1_agents', {})]); return x;"});
         assert_eq!(
             run(f, &key, args.clone(), false).await["error"],
-            "code_mode_unavailable"
+            "programs_unavailable"
         );
         enable(f).await;
         Mock::given(method("GET"))
@@ -2686,7 +2686,7 @@ mod code_mode {
         let row = f
             .state
             .db
-            .collection::<bson::Document>(crate::models::mcp_code_run::RUNS)
+            .collection::<bson::Document>(crate::models::mcp_program_run::RUNS)
             .find_one(doc! {"_id":body["run"].as_str().unwrap()})
             .await
             .unwrap()
@@ -2700,7 +2700,7 @@ mod code_mode {
             .state
             .db
             .collection::<bson::Document>(crate::models::audit_log::COLLECTION_NAME)
-            .find_one(doc! {"event_type":"mcp_code_finished","user_id":&f.owner})
+            .find_one(doc! {"event_type":"mcp_program_finished","user_id":&f.owner})
             .await
             .unwrap()
             .unwrap();
@@ -2719,28 +2719,28 @@ mod code_mode {
 
     #[tokio::test]
     async fn mixed_fleet_suppresses_discovery_and_entry() {
-        let fx = setup_cma_fixture("code_mode_mix", false).await;
+        let fx = setup_cma_fixture("programs_mix", false).await;
         let f = &fx.f;
         let key = chat_key(f).await;
         enable(f).await;
         let legacy = readiness::overlapping_test_replica(&f.state.db).await;
-        readiness::remove_test_replica_capability(&f.state.db, &legacy, readiness::MCP_CODE_MODE)
+        readiness::remove_test_replica_capability(&f.state.db, &legacy, readiness::MCP_PROGRAMS)
             .await;
         assert!(
-            readiness::require_flag_enable(&f.state.db, flags::MCP_CODE_MODE_FLAG_KEY)
+            readiness::require_flag_enable(&f.state.db, flags::MCP_PROGRAMS_FLAG_KEY)
                 .await
                 .is_err()
         );
         let list = post(f, &key, "tools/list", json!({})).await;
-        assert!(!list.to_string().contains(code::NAME));
+        assert!(!list.to_string().contains(programs::NAME));
         for wrapped in [false, true] {
             let out = run(f, &key, json!({"code":"return 1"}), wrapped).await;
-            assert_eq!(out["error"], "code_mode_unavailable");
+            assert_eq!(out["error"], "programs_unavailable");
         }
         assert_eq!(
             f.state
                 .db
-                .collection::<bson::Document>(crate::models::mcp_code_run::RUNS)
+                .collection::<bson::Document>(crate::models::mcp_program_run::RUNS)
                 .count_documents(doc! {})
                 .await
                 .unwrap(),
@@ -2750,7 +2750,7 @@ mod code_mode {
 
     #[tokio::test]
     async fn complete_text_and_public_failure_reach_javascript() {
-        let fx = setup_cma_fixture("code_mode_text", false).await;
+        let fx = setup_cma_fixture("programs_text", false).await;
         let f = &fx.f;
         enable(f).await;
         let key = chat_key(f).await;
@@ -2796,7 +2796,7 @@ mod code_mode {
 
     #[tokio::test]
     async fn direct_and_wrapped_reject_invalid_input_before_admission() {
-        let fx = setup_cma_fixture("code_mode_invalid", false).await;
+        let fx = setup_cma_fixture("programs_invalid", false).await;
         let key = chat_key(&fx.f).await;
         enable(&fx.f).await;
         for wrapped in [false, true] {
@@ -2806,7 +2806,7 @@ mod code_mode {
         assert_eq!(
             fx.f.state
                 .db
-                .collection::<bson::Document>(crate::models::mcp_code_run::RUNS)
+                .collection::<bson::Document>(crate::models::mcp_program_run::RUNS)
                 .count_documents(doc! {})
                 .await
                 .unwrap(),
@@ -2818,7 +2818,7 @@ mod code_mode {
     #[tokio::test]
     async fn changed_answer_repeats_and_lost_change_stays_blocked() {
         for status in [200, 503] {
-            let fx = setup_cma_fixture("code_mode_change", false).await;
+            let fx = setup_cma_fixture("programs_change", false).await;
             let f = &fx.f;
             connect_generic_proxy(&f.state, &f.owner, "orders", &fx.server.uri()).await;
             let key = chat_key(f).await;
@@ -2881,7 +2881,7 @@ mod code_mode {
             assistant_acknowledgement_service as cards, assistant_settings_service as settings,
         };
         for allowed in [true, false] {
-            let mut fx = setup_cma_fixture("code_mode_decide", false).await;
+            let mut fx = setup_cma_fixture("programs_decide", false).await;
             let f = &mut fx.f;
             enable(f).await;
             connect_generic_proxy(&f.state, &f.owner, "orders", &fx.server.uri()).await;
@@ -2940,7 +2940,7 @@ mod code_mode {
                 .state
                 .db
                 .collection::<bson::Document>(crate::models::audit_log::COLLECTION_NAME);
-            for event in ["mcp_code_waiting", "mcp_code_finished"] {
+            for event in ["mcp_program_waiting", "mcp_program_finished"] {
                 assert_eq!(
                     events
                         .count_documents(doc! {"user_id":&f.owner,"event_type":event})
@@ -2954,7 +2954,7 @@ mod code_mode {
 
     #[tokio::test]
     async fn discovery_is_conditional_and_preserves_ordinary_wire_results() {
-        let fx = setup_cma_fixture("code_mode_list", false).await;
+        let fx = setup_cma_fixture("programs_list", false).await;
         let f = &fx.f;
         let key = chat_key(f).await;
         Mock::given(method("GET"))
@@ -2969,11 +2969,11 @@ mod code_mode {
         let search =
             json!({"name":"nyx__search_tools","arguments":{"query":"cma__get_api_v1_agents"}});
         let off = post(f, &key, "tools/call", search.clone()).await;
-        assert!(!before.to_string().contains(code::NAME));
+        assert!(!before.to_string().contains(programs::NAME));
         assert!(!off.to_string().contains("nyx.cma."));
         enable(f).await;
         let enabled = post(f, &key, "tools/list", json!({})).await;
-        for name in [code::NAME, "nyx__search_tools"] {
+        for name in [programs::NAME, "nyx__search_tools"] {
             let row = enabled["tools"]
                 .as_array()
                 .unwrap()
@@ -2984,7 +2984,7 @@ mod code_mode {
                 row["description"].as_str().unwrap().len() + row["inputSchema"].to_string().len()
                     < 4500
             );
-            if name == code::NAME {
+            if name == programs::NAME {
                 assert_eq!(row["annotations"]["destructiveHint"], true);
                 assert_eq!(row["annotations"]["readOnlyHint"], false);
                 assert_eq!(row["inputSchema"]["additionalProperties"], false);
@@ -3008,7 +3008,7 @@ mod code_mode {
             f,
             &key,
             "tools/call",
-            json!({"name":"nyx__search_tools","arguments":{"query":code::NAME}}),
+            json!({"name":"nyx__search_tools","arguments":{"query":programs::NAME}}),
         )
         .await;
         let body: Value =
@@ -3018,11 +3018,11 @@ mod code_mode {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|v| v["name"] == code::NAME)
+                .any(|v| v["name"] == programs::NAME)
         );
         flags::set_platform_override(
             &f.state.db,
-            flags::MCP_CODE_MODE_FLAG_KEY,
+            flags::MCP_PROGRAMS_FLAG_KEY,
             &flags::FlagTarget::User(f.owner.clone()),
             false,
             &f.owner,
@@ -3042,7 +3042,7 @@ mod code_mode {
     }
     #[tokio::test]
     async fn external_agent_key_reaches_only_its_granted_service() {
-        let fx = setup_cma_fixture("code_mode_scoped", false).await;
+        let fx = setup_cma_fixture("programs_scoped", false).await;
         let f = &fx.f;
         enable(f).await;
         let hidden = MockServer::start().await;
@@ -3073,7 +3073,7 @@ mod code_mode {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|item| item["name"] == code::NAME)
+                .any(|item| item["name"] == programs::NAME)
         );
         assert!(!list.to_string().contains("private-board__"));
         let search = post(

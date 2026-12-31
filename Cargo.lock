@@ -4397,11 +4397,11 @@ dependencies = [
  "mongodb",
  "nyxid-cli",
  "nyxid-cloud-auth",
- "nyxid-code-mode",
  "nyxid-core",
  "nyxid-machine",
  "nyxid-machine-updater",
  "nyxid-permissions",
+ "nyxid-programs",
  "nyxid-service-adapters",
  "open",
  "openidconnect",
@@ -4550,24 +4550,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nyxid-code-mode"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "futures",
- "program-engine",
- "regex",
- "ryu-js",
- "serde",
- "serde_json",
- "tokio",
- "tree-sitter",
- "tree-sitter-typescript",
- "uuid",
-]
-
-[[package]]
 name = "nyxid-core"
 version = "0.1.0"
 dependencies = [
@@ -4695,6 +4677,24 @@ dependencies = [
  "urlencoding",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "nyxid-programs"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "futures",
+ "program-engine",
+ "regex",
+ "ryu-js",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tree-sitter",
+ "tree-sitter-typescript",
+ "uuid",
 ]
 
 [[package]]

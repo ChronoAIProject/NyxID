@@ -126,7 +126,7 @@ metadata is included. Organization invites belong to the org; their issuer's
 attribution does not grant access. The redeemer can export their own redemption
 metadata, without the issuer's identity or the invitation token.
 
-The `owner_id` indexes on `mcp_code_runs` and `mcp_code_callers` support
+The `owner_id` indexes on `mcp_program_runs` and `mcp_program_callers` support
 personal ownership. Export includes only run times, state and counters for
 the retention period. `steps` counts total fuel and `fuel` counts the last
 replay. The export excludes caller slots, lookup digests, unresolved
@@ -190,7 +190,7 @@ Every declared registry export view has one subsection; a source collection may 
 | `account_activity` | `feature_flag_overrides` | `created_at`, `updated_at` |
 | `account_activity` | `invite_codes` | `usages.user_id`, `usages.used_at`, `created_at`, `updated_at` |
 | `account_activity` | `invocation_diagnostics` | `actor_user_id`, `state`, `created_at`, `completed_at`, `expires_at` |
-| `account_activity` | `mcp_code_runs` | `created_at`, `updated_at`, `finished_at`, `state`, `calls`, `changes`, `steps`, `fuel` |
+| `account_activity` | `mcp_program_runs` | `created_at`, `updated_at`, `finished_at`, `state`, `calls`, `changes`, `steps`, `fuel` |
 | `account_activity` | `mcp_session_notifications` | `created_at`, `expires_at` |
 | `account_activity` | `openclaw_channel_mappings` | `nyxid_user_id`, `channel`, `channel_user_id`, `created_at`, `updated_at` |
 | `account_activity` | `org_channel_link_challenges` | `user_id`, `org_id`, `state`, `created_at`, `expires_at` |

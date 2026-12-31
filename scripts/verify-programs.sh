@@ -1,5 +1,5 @@
 #!/bin/sh
-# Check the rules module compiled by nyxid-code-mode. Verus supplies its own vstd and Z3.
+# Check the rules module compiled by nyxid-programs. Verus supplies its own vstd and Z3.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -23,6 +23,6 @@ curl --proto '=https' -fsSL --retry 3 "$url/verus-$version-$platform.zip" -o "$w
 printf '%s  %s\n' "$sum" "$work/verus.zip" | shasum -a 256 -c -
 unzip -q "$work/verus.zip" -d "$work"
 
-"$work/verus-$platform/verus" --crate-type lib --crate-name code_rules --edition 2024 \
-	--no-cheating --output-json crates/nyxid-code-mode/src/rules/mod.rs >"$work/results.json"
-python3 scripts/check_code_mode_proofs.py "$work/results.json"
+"$work/verus-$platform/verus" --crate-type lib --crate-name program_rules --edition 2024 \
+	--no-cheating --output-json crates/nyxid-programs/src/rules/mod.rs >"$work/results.json"
+python3 scripts/check_programs_proofs.py "$work/results.json"

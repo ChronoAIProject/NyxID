@@ -376,7 +376,7 @@ impl Family {
 impl Source<'_> {
     async fn program_run(&self, out: &mut Observation) -> AppResult<()> {
         for &label in self.family.entry.fields {
-            let items = crate::services::mcp_code::record::envelopes(self.row, label)?;
+            let items = crate::services::mcp_programs::record::envelopes(self.row, label)?;
             if items.is_empty() {
                 out.instances.push((label, Storage::Absent));
             }

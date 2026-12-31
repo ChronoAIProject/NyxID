@@ -537,7 +537,7 @@ mod protocols;
 mod retained;
 
 #[tokio::test]
-async fn mcp_code_run_observes_each_envelope_and_its_position_on_the_previous_key() {
+async fn mcp_program_run_observes_each_envelope_and_its_position_on_the_previous_key() {
     let mut config = test_app_config();
     let old_key = "22".repeat(32);
     config.encryption_key_previous = Some(old_key.clone());
@@ -545,7 +545,7 @@ async fn mcp_code_run_observes_each_envelope_and_its_position_on_the_previous_ke
     config.encryption_key = Some(old_key);
     config.encryption_key_previous = None;
     let old = EncryptionKeys::from_config(&config);
-    let f = family("mcp_code_runs", "program.ciphertext");
+    let f = family("mcp_program_runs", "program.ciphertext");
     let envelope = async |field: &str, n: &str| {
         let bytes = seal(
             &old,

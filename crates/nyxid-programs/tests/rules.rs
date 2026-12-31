@@ -1,4 +1,4 @@
-use nyxid_code_mode::rules::*;
+use nyxid_programs::rules::*;
 
 fn call(effect: Effect, state: State) -> Call {
     Call {

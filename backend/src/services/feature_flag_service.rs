@@ -130,9 +130,9 @@ const DIRECT_CHAT_ENGINE_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
-pub const MCP_CODE_MODE_FLAG_KEY: &str = "mcp:code-mode";
-const MCP_CODE_MODE_FLAG: FeatureFlagDef = FeatureFlagDef {
-    key: MCP_CODE_MODE_FLAG_KEY,
+pub const MCP_PROGRAMS_FLAG_KEY: &str = "mcp:programs";
+const MCP_PROGRAMS_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: MCP_PROGRAMS_FLAG_KEY,
     description: "Run short programs over connected MCP tools with the caller's permissions and approvals.",
     default_enabled: false,
 };
@@ -751,7 +751,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
         default_enabled: false,
     },
     DIRECT_CHAT_ENGINE_FLAG,
-    MCP_CODE_MODE_FLAG,
+    MCP_PROGRAMS_FLAG,
     NYXBOT_GATEWAY_FLAG_DEFS[0],
     NYXBOT_GATEWAY_FLAG_DEFS[1],
     NYXBOT_GATEWAY_FLAG_DEFS[2],
@@ -853,7 +853,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
         default_enabled: false,
     },
     DIRECT_CHAT_ENGINE_FLAG,
-    MCP_CODE_MODE_FLAG,
+    MCP_PROGRAMS_FLAG,
     NYXBOT_GATEWAY_FLAG_DEFS[0],
     NYXBOT_GATEWAY_FLAG_DEFS[1],
     NYXBOT_GATEWAY_FLAG_DEFS[2],
@@ -3200,12 +3200,12 @@ mod tests {
     }
 
     #[test]
-    fn mcp_code_mode_is_default_off_and_supports_scoped_overrides() {
-        let key = "mcp:code-mode";
+    fn mcp_programs_is_default_off_and_supports_scoped_overrides() {
+        let key = "mcp:programs";
         assert!(!find_flag(key).unwrap().default_enabled);
         assert!(!is_global_only(key));
         assert!(
-            super::super::security_readiness_service::CAPABILITIES.contains(&"mcp:code-mode-v1")
+            super::super::security_readiness_service::CAPABILITIES.contains(&"mcp:programs-v1")
         );
         let memberships = [member("org", OrgRole::Member)];
         let allow = override_row(Some("org"), key, FlagTargetKind::Org, None, true);
@@ -4538,7 +4538,7 @@ mod tests {
                 "diagnostics:crash-reports",
                 "inference:platform-models",
                 "experimental:direct-chat-engine",
-                "mcp:code-mode",
+                "mcp:programs",
                 "nyxbot:gateway-lark",
                 "nyxbot:gateway-feishu",
                 "nyxbot:gateway-discord",

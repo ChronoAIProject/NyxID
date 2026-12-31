@@ -482,7 +482,7 @@ fn export_spec(collection: &str) -> Option<(&'static str, &'static str)> {
         "machine_free_slots" => Some(("machines", "machine_free_slots")),
         "machine_jobs" => Some(("machines", "machine_jobs")),
         "machine_orphan_inventory" => Some(("machines", "machine_orphan_inventory")),
-        "mcp_code_runs" => Some(("account_activity", "mcp_code_runs")),
+        "mcp_program_runs" => Some(("account_activity", "mcp_program_runs")),
         "mcp_session_notifications" => Some(("account_activity", "mcp_session_notifications")),
         "mcp_session_slots" => Some(("account", "mcp_session_slots")),
         "mfa_challenges" => Some(("account", "mfa_challenges")),
@@ -1202,7 +1202,7 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
             "created_at",
             "last_seen_at",
         ],
-        "mcp_code_runs" => &[
+        "mcp_program_runs" => &[
             "created_at",
             "updated_at",
             "finished_at",
@@ -1729,9 +1729,9 @@ async fn message_scope(db: &mongodb::Database, person: &str) -> AppResult<(Docum
 fn source_pipeline(collection: &str, filter: Document) -> Vec<Document> {
     let mut pipeline = Vec::new();
     pipeline.push(doc! {"$match": filter});
-    if collection == crate::models::mcp_code_run::RUNS {
+    if collection == crate::models::mcp_program_run::RUNS {
         pipeline.push(doc! {"$match":{"created_at":{"$type":"date"},"$expr":{"$gt":[
-            {"$ifNull":["$finished_at","$created_at"]},{"$subtract":["$$NOW",crate::models::mcp_code_run::RETENTION_MS]}
+            {"$ifNull":["$finished_at","$created_at"]},{"$subtract":["$$NOW",crate::models::mcp_program_run::RETENTION_MS]}
         ]}}});
     }
     if collection == "assistant_conversations" {

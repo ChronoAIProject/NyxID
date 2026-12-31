@@ -15,7 +15,7 @@ pub struct Marker {
 /// A fresh acknowledgment belongs to a single handler entry.
 ///
 /// ```compile_fail,E0382
-/// use nyxid_code_mode::rules::{Permit, send};
+/// use nyxid_programs::rules::{Permit, send};
 /// fn twice(permit: Permit) {
 ///     send(permit);
 ///     send(permit);

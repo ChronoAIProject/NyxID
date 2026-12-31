@@ -4141,9 +4141,9 @@ async fn request_candidate_in_session(
     ))
     .await?;
     if result.0.status == "pending" {
-        Box::pin(super::mcp_code::bind_card(
+        Box::pin(super::mcp_programs::bind_card(
             session,
-            nyxid_code_mode::Reason::AcknowledgementRequired,
+            nyxid_programs::Reason::AcknowledgementRequired,
             &result.0.id,
             result.0.expires_at,
             false,

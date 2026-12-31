@@ -11,7 +11,7 @@ pub fn spawn_sweep(state: crate::AppState) {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             while let Some(_work) = state.shutdown.tick(&mut tick).await {
                 if Store::new(&state).sweep().await.is_err() {
-                    tracing::warn!("MCP code run cleanup will retry");
+                    tracing::warn!("MCP program run cleanup will retry");
                 }
             }
         });
@@ -26,7 +26,7 @@ fn expired() -> Document {
 }
 
 impl Store<'_> {
-    pub(super) async fn expire(&self, run: &mut McpCodeRun) -> Result<()> {
+    pub(super) async fn expire(&self, run: &mut McpProgramRun) -> Result<()> {
         if run.operation_digest.is_some() {
             return self.unknown(run).await;
         }
@@ -76,7 +76,7 @@ impl Store<'_> {
                         filter.insert("caller", &caller.key);
                         let Some(mut run) = store
                             .db
-                            .collection::<McpCodeRun>(RUNS)
+                            .collection::<McpProgramRun>(RUNS)
                             .find_one(filter.clone())
                             .session(&mut *tx)
                             .await?

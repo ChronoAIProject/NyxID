@@ -479,8 +479,8 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
         (m::oauth_state::COLLECTION_NAME, doc! {"user_id":owner}),
         (m::consent::COLLECTION_NAME, doc! {"user_id":owner}),
         (REVOCATION_FENCES, doc! {"user_id":owner}),
-        (m::mcp_code_run::RUNS, doc! {"owner_id":owner}),
-        (m::mcp_code_run::CALLERS, doc! {"owner_id":owner}),
+        (m::mcp_program_run::RUNS, doc! {"owner_id":owner}),
+        (m::mcp_program_run::CALLERS, doc! {"owner_id":owner}),
         (
             m::mcp_session::MCP_SESSION_COLLECTION,
             doc! {"user_id":owner},

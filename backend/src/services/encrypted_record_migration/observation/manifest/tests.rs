@@ -5,7 +5,7 @@ fn every_deployed_registry_entry_has_an_observer_and_all_lookups_are_declared() 
     let frozen: Vec<_> = families().map(|f| f.declaration()).collect();
     let mut watched: BTreeSet<String> = REGISTRY.iter().map(|e| e.collection.to_owned()).collect();
     assert_eq!((REGISTRY.len(), watched.len()), (60, 58));
-    assert!(watched.contains("mcp_code_runs"));
+    assert!(watched.contains("mcp_program_runs"));
     assert!(watched.contains("workspace_templates"));
     assert!(watched.contains("workspace_requests"));
     assert!(watched.contains("guild_links"));

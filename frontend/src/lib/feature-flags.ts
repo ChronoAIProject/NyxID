@@ -37,7 +37,7 @@ export const FEATURE_FLAG = {
   INFERENCE_PLATFORM_MODELS: "inference:platform-models",
   SERVICE_MONITORING: "services:monitoring",
   DIRECT_CHAT_ENGINE: "experimental:direct-chat-engine",
-  MCP_CODE_MODE: "mcp:code-mode",
+  MCP_PROGRAMS: "mcp:programs",
   ASSISTANT_VOICE: "assistant:voice",
   VOICE_AGENT_KEY: "assistant:voice-agent-key",
   VOICE_GROK: "assistant:voice-grok",

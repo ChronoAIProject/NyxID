@@ -273,7 +273,7 @@ async fn retiring_bucket(program: bool) {
         if program {
             use crate::{
                 crypto::record_field::{self, RecordContext},
-                models::mcp_code_run::RUNS,
+                models::mcp_program_run::RUNS,
             };
             let context = RecordContext::new(
                 RUNS,

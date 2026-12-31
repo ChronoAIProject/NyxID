@@ -554,7 +554,7 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
     crate::services::skill_template_catalog_service::ensure_indexes(db).await?;
     crate::services::assistant_nyxagent::ensure_indexes(db).await?;
     crate::services::assistant_notification_service::ensure_indexes(db).await?;
-    crate::services::mcp_code::ensure_indexes(db).await?;
+    crate::services::mcp_programs::ensure_indexes(db).await?;
     crate::services::cma_session_origin::ensure_indexes(db).await?;
     crate::services::assistant_invocation_service::ensure_indexes(db).await?;
     crate::services::assistant_agent_learning::ensure_indexes(db).await?;

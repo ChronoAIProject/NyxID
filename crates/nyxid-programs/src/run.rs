@@ -688,7 +688,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                         break;
                     }
                     Action::Mismatch => return Err(MISMATCH),
-                    _ => return Err(Failure("code_mode_unavailable")),
+                    _ => return Err(Failure("programs_unavailable")),
                 }
             }
         }

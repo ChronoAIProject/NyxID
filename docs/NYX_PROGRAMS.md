@@ -1,4 +1,4 @@
-# MCP code mode
+# Nyx Programs
 
 `nyx__run_code` lets a caller combine connected tools in JavaScript or
 TypeScript and return one answer. NyxID applies the caller's permissions,
@@ -145,10 +145,10 @@ race. A competing request gets `workspace_card_pending`.
 
 ## 3. Calls and results
 
-The [coordinator](../crates/nyxid-code-mode/src/run.rs) calls the
-[decision rules](../crates/nyxid-code-mode/src/rules/mod.rs) and uses the
-[Journal, Tools and Clock interfaces](../crates/nyxid-code-mode/src/ports.rs).
-The [MongoDB adapter](../backend/src/services/mcp_code/adapter.rs) persists
+The [coordinator](../crates/nyxid-programs/src/run.rs) calls the
+[decision rules](../crates/nyxid-programs/src/rules/mod.rs) and uses the
+[Journal, Tools and Clock interfaces](../crates/nyxid-programs/src/ports.rs).
+The [MongoDB adapter](../backend/src/services/mcp_programs/adapter.rs) persists
 the prepared requests and scheduled read group under the run lease.
 The coordinator receives a handler-owned async callback. For each new
 request it invokes the full [MCP handler](../backend/src/handlers/mcp_transport.rs)
@@ -373,7 +373,7 @@ charges, duplicate log lines or repeated effects.
 [Tool discovery](../backend/src/handlers/mcp_transport.rs) uses the caller's
 complete scoped catalog before query filtering, ranking, activation or
 pagination. Compute aliases there before selecting the names used in
-source. When code mode is available, `nyx__search_tools` accepts an optional
+source. When programs are available, `nyx__search_tools` accepts an optional
 `detail` argument. `names` lists tool names. `signatures` adds the argument
 type in `signature` and one line of description. `full` is the default and
 returns the existing schemas and connection details without a signature.
@@ -449,7 +449,7 @@ no catalog code, generated declarations or tool descriptions to the engine.
 
 Advertise `nyx__run_code` with `readOnlyHint: false`, `destructiveHint: true`,
 `idempotentHint: false` and `openWorldHint: true`. The
-[description and input schema](../crates/nyxid-code-mode/src/discovery.rs)
+[description and input schema](../crates/nyxid-programs/src/discovery.rs)
 are published together. Both the runner and search keep their description
 and schema below 4,500 UTF-8 bytes each. The system prompt is unchanged.
 
@@ -652,7 +652,7 @@ a call. Cache eligible bounded answers under section 2.
 
 ## 10. Storage, activity and audit
 
-Use `mcp_code_runs` for the UUID string, owner ID, opaque caller and
+Use `mcp_program_runs` for the UUID string, owner ID, opaque caller and
 request lookup keys, admission sequence, state, lease generation, timestamps,
 counters, expiry and encrypted checkpoint. Store at most 50 positions.
 Seal the original program with its bindings and prelude. Seal the ordered
@@ -684,7 +684,7 @@ abort before any ambiguous commit can restart the transaction. A failure before 
 or read admission gives `storage_unavailable`. Apply section 5 after
 read admission or an ambiguous marker commit.
 
-Use `mcp_code_callers` for one row per quota key with admission sequence,
+Use `mcp_program_callers` for one row per quota key with admission sequence,
 revision and occupied running and waiting slots. Commit admission, parking,
 resumption and slot release with the run. Index runs by owner, by caller
 plus fingerprint and sequence, and by state plus lease deadline. Enforce
@@ -695,7 +695,7 @@ marker and keep the digest only while an asynchronous owner can send.
 Transition that claim to a settled or unknown outcome on receipt or loss.
 Store the original access bindings for as long as a result is deliverable.
 
-The [journal service](../backend/src/services/mcp_code/mod.rs) takes the
+The [journal service](../backend/src/services/mcp_programs/mod.rs) takes the
 authenticated caller and exact request on selection. The coordinator
 keeps the acquired lease alive during replay and handler calls. It records
 the decision through the card transaction or `Journal::park` and checks
@@ -745,13 +745,13 @@ A completed activity requires `ToolOutcome::Completed` and HTTP success.
 A linked decision describes a wait separately.
 
 Use [`audit_service::log_actor_event_in_transaction`](../backend/src/services/audit_service.rs)
-with the corresponding state transition. Code mode adds exactly two event
+with the corresponding state transition. Nyx Programs adds exactly two event
 kinds. Keep existing actor context and run ID.
 
 | Event | Write once | Additional data |
 |---|---|---|
-| `mcp_code_waiting` | On entry into each distinct approval wait, including a connected wait | Position and counts |
-| `mcp_code_finished` | On the first terminal transition, including failure, cancellation, expiry or unknown change | SHA-256 of original source bytes, request and change counts, final outcome |
+| `mcp_program_waiting` | On entry into each distinct approval wait, including a connected wait | Position and counts |
+| `mcp_program_finished` | On the first terminal transition, including failure, cancellation, expiry or unknown change | SHA-256 of original source bytes, request and change counts, final outcome |
 
 Deduplicate on the original wait occurrence or terminal transition.
 A poll, resume, replay, repeated answer or recovery of a committed event
@@ -762,8 +762,8 @@ provider details or exception messages in audit, telemetry or server logs.
 
 ## 11. Switch, readiness and rollback
 
-One default-off personal flag `mcp:code-mode` and one serving capability
-`mcp:code-mode-v1` cover source execution, saving, search, the library,
+One default-off personal flag `mcp:programs` and one serving capability
+`mcp:programs-v1` cover source execution, saving, search, the library,
 built-ins, prompt guidance, replay, limits, recovery and delivery.
 The inline release advertises execution and search detail together.
 Register the flag and capability in [feature flags](../backend/src/services/feature_flag_service.rs)
@@ -776,7 +776,7 @@ Use the existing authenticated service-call audience. A guest keeps only
 existing service permissions and cannot see another person's library.
 Public, setup-only, report-only and tool-less contexts gain nothing.
 When off or unready, omit the tool, prompts, signatures and program rows.
-Explicit entry fails closed with `code_mode_unavailable`. Ordinary MCP
+Explicit entry fails closed with `programs_unavailable`. Ordinary MCP
 remains available. Only future sharing gets its own additional switch.
 
 Deploy readers, indexes, cleanup and refusal paths before writers. Old
@@ -824,8 +824,8 @@ For every bound test the exact limit and the first value over it.
 
 ### Eight measured tasks
 
-Use identical recorded fixtures for individual MCP calls and code mode.
-Each row specifies a task and its code-mode oracle, independent of
+Use identical recorded fixtures for individual MCP calls and programs.
+Each row specifies a task and its program result, independent of
 wall-clock speed. Compare the same user-visible goal on the ordinary
 path. Apply program-specific controls only where they exist.
 
@@ -833,7 +833,7 @@ path. Apply program-specific controls only where they exist.
 |---|---|---|
 | T1 | Filter 3 issue pages of 20 items each to 7 open unanswered items | Exactly the 7 fixture IDs in order, 3 reads |
 | T2 | Join 6 calendar events to 10 unread message summaries with 2 matching subjects | Exactly 2 pairs, 2 independent reads |
-| T3 | Read 8 independent issue details and sort on priority then ID | All 8 IDs in reference order, peak concurrency 8 in code mode with the barrier fixture |
+| T3 | Read 8 independent issue details and sort on priority then ID | All 8 IDs in reference order, peak concurrency 8 in programs with the barrier fixture |
 | T4 | Extract the first and last identifiers from a 20,000-byte UTF-8 report | Both match the fixture, 1 provider read, 0 inner page fetches |
 | T5 | Find duplicate names across 2 file pages with 1 overlapping file ID | Count each ID once, return the 3 duplicate-name groups, 2 reads |
 | T6 | Read 1 board, update 2 items in order, then verify the board | 2 reads and 2 ordered changes. The final read sees both. An immediate repeat adds 0 sends. |
@@ -843,7 +843,7 @@ path. Apply program-specific controls only where they exist.
 ### Paired trials with a model
 
 Run **5 paired trials per task** (40 pairs, 80 model runs). In each
-pair compare ordinary MCP with code mode using the same model, settings,
+pair compare ordinary MCP with programs using the same model, settings,
 task prompt and reset fixture. Preserve the corresponding product tool
 descriptions and guidance. Run ordinary calls first for the first pair,
 then alternate order. Separately check ordinary behavior against `dev`
@@ -879,7 +879,7 @@ The integration dependencies below apply before landing.
 | NyxID PR | Change and completion evidence |
 |---|---|
 | 1. Handler | In `backend/src/handlers/mcp_transport.rs` and `mcp_tool_results.rs` expose the caller's answer before paging and a typed wait, refusal or indeterminate outcome through `handle_tools_call`. Check direct, wrapped and internal paths, HTTP 200 errors, activity, paging, approvals and billing with a test callback. |
-| 2. Journal and storage | Add `nyxid-core/src/models/mcp_code_run.rs`, `backend/src/services/mcp_code`, indexes, sweep and privacy inventories. Test selection, conditional change markers, waits, recovery, encryption, 4/10 quotas, 600-second repeats, export and erasure on two replicas with synthetic histories. |
+| 2. Journal and storage | Add `nyxid-core/src/models/mcp_program_run.rs`, `backend/src/services/mcp_programs`, indexes, sweep and privacy inventories. Test selection, conditional change markers, waits, recovery, encryption, 4/10 quotas, 600-second repeats, export and erasure on two replicas with synthetic histories. |
 | 3. Execution | Integrate 1, 2 and G2. Keep the crate and backend dependencies, lockfile and journal revision on the same interpreter commit. Connect the coordinator, full handler, journal, semaphore, approval continuation, output bounds and audit. Check ordering, lost reads, all change crash points, capacity and replay. |
 | 4. Discovery, switch and prompt | After 3, wire `mcp_service.rs`, `mcp_transport.rs`, `assistant_nyxagent.rs`, `feature_flag_service.rs` and `security_readiness_service.rs`. Update API, discovery and rollout docs. Test the two entry paths, collisions, wrapped chat prompt and disabled or mixed fleets. |
 | 5. Save, find and run | Build on 2 and integrate with 3 and 4. Add version storage, manifests, typed validation, scoped search, invocation and the consent-based save offer. Test pointer races, caught failures, visibility, private ownership, missing services and refusal before execution. |
@@ -1053,10 +1053,10 @@ Private definitions last until deletion or erasure. Use keyed name lookups
 and seal the name, line, inputs, source and manifest. Keep library records
 out of the workspace template collection.
 
-The Programs page follows the same `mcp:code-mode` gate. Test private,
+The Programs page follows the same `mcp:programs` gate. Test private,
 empty, full, stale and deleted states on wide and narrow screens and
 update every supported locale. Only sharing adds the later default-off
-`mcp:code-sharing` switch and `mcp:code-sharing-v1` capability. Deploy
+`mcp:program-sharing` switch and `mcp:program-sharing-v1` capability. Deploy
 readers and cleanup before grant writers. Disable grants, redemption and
 copy before rollback while keeping withdrawal available. Test lost
 membership, link renewal, stale review, deletion and copy independence.

@@ -2,8 +2,8 @@ use bson::{Binary, DateTime};
 use serde::{Deserialize, Serialize};
 
 pub const RETENTION_MS: i64 = 30 * 86_400_000;
-pub const RUNS: &str = "mcp_code_runs";
-pub const CALLERS: &str = "mcp_code_callers";
+pub const RUNS: &str = "mcp_program_runs";
+pub const CALLERS: &str = "mcp_program_callers";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -60,7 +60,7 @@ pub struct Position {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct McpCodeRun {
+pub struct McpProgramRun {
     #[serde(rename = "_id")]
     pub id: String,
     pub owner_id: String,
@@ -94,7 +94,7 @@ pub struct McpCodeRun {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct McpCodeCaller {
+pub struct McpProgramCaller {
     #[serde(rename = "_id")]
     pub id: String,
     pub owner_id: String,

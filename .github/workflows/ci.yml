@@ -85,7 +85,7 @@ jobs:
       cli: ${{ steps.filter.outputs.cli }}
       machine: ${{ steps.filter.outputs.machine }}
       permissions: ${{ steps.filter.outputs.permissions }}
-      code_mode: ${{ steps.filter.outputs.code_mode }}
+      programs: ${{ steps.filter.outputs.programs }}
       rust: ${{ steps.filter.outputs.rust }}
       frontend: ${{ steps.filter.outputs.frontend }}
       mobile: ${{ steps.filter.outputs.mobile }}
@@ -147,10 +147,10 @@ jobs:
               - '.github/scripts/prepare-backend-runner.sh'
               - '.github/workflows/ci.yml'
               - '.github/workflows/publish-images.yml'
-            code_mode:
-              - 'crates/nyxid-code-mode/**'
-              - 'scripts/verify-code-mode.sh'
-              - 'scripts/check_code_mode_proofs.py'
+            programs:
+              - 'crates/nyxid-programs/**'
+              - 'scripts/verify-programs.sh'
+              - 'scripts/check_programs_proofs.py'
               - 'Cargo.toml'
               - 'Cargo.lock'
             permissions:
@@ -200,7 +200,7 @@ jobs:
               - 'scripts/test-docker-dependency-recipe.py'
               - 'backend/**'
               - 'nyxid-core/**'
-              - 'crates/nyxid-code-mode/**'
+              - 'crates/nyxid-programs/**'
               - 'permissions/**'
               - 'crates/nyxid-client/contract/**'
               - 'crates/nyxid-api/generate.py'
@@ -248,7 +248,7 @@ jobs:
               # needs to trigger workspace-wide checks.
               - 'backend/**'
               - 'nyxid-core/**'
-              - 'crates/nyxid-code-mode/**'
+              - 'crates/nyxid-programs/**'
               - 'integrations/oracle/cdp-worker/worker.mjs'
               - 'shared/agent-avatars/catalog.json'
               - 'shared/agent-avatars/activity-fixture.json'
@@ -358,14 +358,14 @@ jobs:
         run: python3 scripts/check-reusable-workflow-permissions.py
 
   # ---------------------------------------------------------------------------
-  # Verify the same rules module that Cargo builds for code mode.
+  # Verify the same rules module that Cargo builds for programs.
   # ---------------------------------------------------------------------------
-  code-mode-proofs:
-    name: Code Mode Proofs
+  programs-proofs:
+    name: Nyx Programs Proofs
     needs: changes
     if: >-
-      !(inputs.force-all && contains(fromJSON(inputs.reuse-jobs || '[]'), 'code-mode-proofs')) &&
-      (inputs.force-all || needs.changes.outputs.ci == 'true' || needs.changes.outputs.code_mode == 'true')
+      !(inputs.force-all && contains(fromJSON(inputs.reuse-jobs || '[]'), 'programs-proofs')) &&
+      (inputs.force-all || needs.changes.outputs.ci == 'true' || needs.changes.outputs.programs == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -373,8 +373,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: '1.100.1'
-      - run: scripts/verify-code-mode.sh
-      - run: cargo test --locked -p nyxid-code-mode
+      - run: scripts/verify-programs.sh
+      - run: cargo test --locked -p nyxid-programs
 
   # ---------------------------------------------------------------------------
   # Permission engine: no database or Google credentials required.
@@ -1809,7 +1809,7 @@ jobs:
       - rust-clippy-dev
       - backend-test
       - permissions-test
-      - code-mode-proofs
+      - programs-proofs
       - rust-client-test
       - backend-image-inputs
       - backend-image-smoke
@@ -1868,7 +1868,7 @@ jobs:
             rust-clippy-dev=${{ needs.rust-clippy-dev.result }}
             backend-test=${{ needs.backend-test.result }}
             permissions-test=${{ needs.permissions-test.result }}
-            code-mode-proofs=${{ needs.code-mode-proofs.result }}
+            programs-proofs=${{ needs.programs-proofs.result }}
             rust-client-test=${{ needs.rust-client-test.result }}
             backend-image-inputs=${{ needs.backend-image-inputs.result }}
             backend-image-smoke=${{ needs.backend-image-smoke.result }}

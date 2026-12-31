@@ -99,7 +99,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
     let live = registry_digest();
     assert_eq!(
         live,
-        "2db58396e74c7d41e85c381c0a5c295d3f3f1c38d60af777de77c8d1ddf207e8"
+        "e524936d30ab4c1be414f55c0982647f4947f67938b0da7445b1cd7e1bffce25"
     );
     // Checkpoints read from earlier draft registries. Keep these input bytes
     // independent of the production lookup so a mistyped digest fails here.
@@ -399,7 +399,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
             report
                 .field_outcomes
                 .iter()
-                .filter(|f| f.collection == "mcp_code_runs")
+                .filter(|f| f.collection == "mcp_program_runs")
                 .count(),
             if digest == Some(live.as_str()) { 6 } else { 0 }
         );

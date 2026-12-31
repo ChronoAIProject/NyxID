@@ -3,18 +3,18 @@ use super::*;
 use futures::TryStreamExt;
 use mongodb::options::ReturnDocument;
 
-const MAX_RUNNING: usize = nyxid_code_mode::limits::RUNNING;
-pub(super) const MAX_WAITING: usize = nyxid_code_mode::limits::WAITING;
+const MAX_RUNNING: usize = nyxid_programs::limits::RUNNING;
+pub(super) const MAX_WAITING: usize = nyxid_programs::limits::WAITING;
 
 impl Store<'_> {
     pub(super) async fn slots(
         &self,
         caller: &Caller,
         tx: &mut ClientSession,
-    ) -> Result<McpCodeCaller> {
+    ) -> Result<McpProgramCaller> {
         let mut slots = self
             .db
-            .collection::<McpCodeCaller>(CALLERS)
+            .collection::<McpProgramCaller>(CALLERS)
             .find_one_and_update(
                 doc! {"_id": &caller.key},
                 vec![doc! {"$set":{
@@ -76,8 +76,8 @@ impl Store<'_> {
 
     pub(super) async fn assign(
         &self,
-        slots: &mut McpCodeCaller,
-        run: &McpCodeRun,
+        slots: &mut McpProgramCaller,
+        run: &McpProgramRun,
         tx: &mut ClientSession,
     ) -> Result<()> {
         slots.running.retain(|id| id != &run.id);
@@ -97,7 +97,7 @@ impl Store<'_> {
             .then(|| DateTime::from_millis(slots.updated_at.timestamp_millis() + DAY_MS));
         let result = self
             .db
-            .collection::<McpCodeCaller>(CALLERS)
+            .collection::<McpProgramCaller>(CALLERS)
             .replace_one(doc! {"_id":&slots.id,"revision":slots.revision}, &*slots)
             .session(tx)
             .await?;
@@ -114,7 +114,7 @@ impl Store<'_> {
         selector: Selector,
         now: DateTime,
         tx: &mut ClientSession,
-    ) -> Result<Option<McpCodeRun>> {
+    ) -> Result<Option<McpProgramRun>> {
         // Expired live rows still require settlement. A terminal change has
         // its own delivery window, even after the original run deadline.
         let mut filter = doc! {"caller":&caller.key,"owner_id":&caller.owner_id,
@@ -124,7 +124,7 @@ impl Store<'_> {
             {"changes":{"$gt":0},"finished_at":{"$type":"date"},
              "$expr":{"$gt":[{"$add":["$finished_at",REPEAT_MS]},now]}}
         ]};
-        let runs = self.db.collection::<McpCodeRun>(RUNS);
+        let runs = self.db.collection::<McpProgramRun>(RUNS);
         match selector {
             Selector::New => return Ok(None),
             Selector::Id(id) => {
@@ -159,7 +159,7 @@ impl Store<'_> {
 
     pub(super) fn fingerprint(&self, caller: &Caller, invocation: &Invocation) -> String {
         self.digest(
-            b"mcp-code-request",
+            b"mcp-program-request",
             json!([
                 caller.key,
                 invocation.authority,
@@ -203,7 +203,7 @@ impl Store<'_> {
         caller: &Caller,
         invocation: &Invocation,
         selector: Selector,
-        slots: &mut McpCodeCaller,
+        slots: &mut McpProgramCaller,
         tx: &mut ClientSession,
     ) -> Result<Selection> {
         let fingerprint = self.fingerprint(caller, invocation);
@@ -267,7 +267,7 @@ impl Store<'_> {
             return Err(Error::RunningLimit);
         }
         slots.sequence += 1;
-        let mut run = McpCodeRun {
+        let mut run = McpProgramRun {
             id: Uuid::new_v4().to_string(),
             owner_id: caller.owner_id.clone(),
             caller: caller.key.clone(),
@@ -310,7 +310,7 @@ impl Store<'_> {
             .map(Selection::Acquired)
     }
 
-    async fn repeat(&self, run: &McpCodeRun) -> Result<Selection> {
+    async fn repeat(&self, run: &McpProgramRun) -> Result<Selection> {
         let mut answer: BTreeMap<String, Data> = self
             .open(run, "final_answer", 0, run.final_answer.as_ref())
             .await?;
@@ -324,8 +324,8 @@ impl Store<'_> {
     pub(super) async fn claim(
         &self,
         caller: &Caller,
-        slots: &mut McpCodeCaller,
-        run: &mut McpCodeRun,
+        slots: &mut McpProgramCaller,
+        run: &mut McpProgramRun,
         tx: &mut ClientSession,
     ) -> Result<Lease> {
         let token = Uuid::new_v4().to_string();
@@ -349,7 +349,7 @@ impl Store<'_> {
         if run.generation == 1 {
             bounded(run)?;
             self.db
-                .collection::<McpCodeRun>(RUNS)
+                .collection::<McpProgramRun>(RUNS)
                 .insert_one(&*run)
                 .session(tx)
                 .await?;
@@ -374,7 +374,7 @@ impl Store<'_> {
                 }};
                 let result = store
                     .db
-                    .collection::<McpCodeRun>(RUNS)
+                    .collection::<McpProgramRun>(RUNS)
                     .update_one(lease.filter(), vec![update])
                     .session(tx)
                     .await?;
@@ -396,7 +396,7 @@ impl Store<'_> {
     }
 }
 
-fn unknown_selection(run: &McpCodeRun) -> Result<Selection> {
+fn unknown_selection(run: &McpProgramRun) -> Result<Selection> {
     let i = run
         .journal
         .iter()
@@ -411,7 +411,7 @@ fn unknown_selection(run: &McpCodeRun) -> Result<Selection> {
     })
 }
 
-fn repeatable(run: &McpCodeRun, now: DateTime) -> bool {
+fn repeatable(run: &McpProgramRun, now: DateTime) -> bool {
     run.changes > 0
         && run.finished_at.is_some_and(|end| {
             (0..REPEAT_MS).contains(&(now.timestamp_millis() - end.timestamp_millis()))

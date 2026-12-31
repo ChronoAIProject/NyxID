@@ -48,11 +48,11 @@ async fn set(
 }
 
 #[tokio::test]
-async fn code_mode_refuses_serving_and_all_enable_scopes_on_a_mixed_fleet() {
+async fn programs_refuses_serving_and_all_enable_scopes_on_a_mixed_fleet() {
     let (db, actor, org, sibling) = fixture().await;
-    remove_test_replica_capability(&db, &sibling, MCP_CODE_MODE).await;
+    remove_test_replica_capability(&db, &sibling, MCP_PROGRAMS).await;
     assert!(matches!(
-        require_serving(&db, MCP_CODE_MODE).await,
+        require_serving(&db, MCP_PROGRAMS).await,
         Err(AppError::SecurityReadinessUnavailable)
     ));
     for (kind, target) in [
@@ -64,7 +64,7 @@ async fn code_mode_refuses_serving_and_all_enable_scopes_on_a_mixed_fleet() {
             set(
                 &db,
                 &actor,
-                flags::MCP_CODE_MODE_FLAG_KEY,
+                flags::MCP_PROGRAMS_FLAG_KEY,
                 kind,
                 target,
                 Some(true)

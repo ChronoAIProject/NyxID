@@ -2797,7 +2797,7 @@
       }
     }
   ],
-  "mcp_code_runs": [
+  "mcp_program_runs": [
     {
       "_id": "fixture-value",
       "owner_id": "fixture-owner",

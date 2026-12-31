@@ -443,9 +443,9 @@ const REGISTRY: &[Entry] = &[
         fields: &["sealed"],
     },
     Entry {
-        collection: "mcp_code_runs",
+        collection: "mcp_program_runs",
         adapter: Adapter::McpProgramRun,
-        fields: super::mcp_code::record::FIELDS,
+        fields: super::mcp_programs::record::FIELDS,
     },
 ];
 
@@ -1085,7 +1085,7 @@ async fn verify(
         Adapter::MetaConsentAssets => {
             Box::pin(super::channel_meta_service::asset_record::verify(keys, row)).await
         }
-        Adapter::McpProgramRun => Box::pin(super::mcp_code::record::verify(keys, row)).await,
+        Adapter::McpProgramRun => Box::pin(super::mcp_programs::record::verify(keys, row)).await,
         Adapter::GuildRun => {
             Box::pin(super::guild::record::verify(entry.collection, keys, row)).await
         }
@@ -1293,7 +1293,9 @@ async fn migrate(
             ))
             .await
         }
-        Adapter::McpProgramRun => Box::pin(super::mcp_code::record::rewrap(db, keys, row)).await,
+        Adapter::McpProgramRun => {
+            Box::pin(super::mcp_programs::record::rewrap(db, keys, row)).await
+        }
         Adapter::GuildRun => {
             Box::pin(super::guild::record::rewrap(
                 entry.collection,
@@ -1326,7 +1328,8 @@ fn path<'a>(row: &'a Document, field: &str) -> Option<&'a Bson> {
 }
 fn field_has_material(entry: &Entry, row: &Document, field: &str) -> bool {
     if matches!(entry.adapter, Adapter::McpProgramRun) {
-        return !super::mcp_code::record::envelopes(row, field).is_ok_and(|items| items.is_empty());
+        return !super::mcp_programs::record::envelopes(row, field)
+            .is_ok_and(|items| items.is_empty());
     }
     if matches!(entry.adapter, Adapter::ChannelGuestReplyHandle) {
         return row.get_str(field).is_ok_and(|thread| {

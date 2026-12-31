@@ -1,16 +1,16 @@
 //! MCP owns all live authority, preparation and dispatch. Only the outer
 //! request can select the program runner.
 use super::*;
-use crate::services::{billing::route_inventory::BillingEgressPermit, mcp_code};
+use crate::services::{billing::route_inventory::BillingEgressPermit, mcp_programs};
 use mcp_service::{McpToolEndpoint, McpToolService, McpToolSource, PreparedProxyCall};
-use nyxid_code_mode::{
-    self as mode, Binding, Failure, Reply, Tools,
+use nyxid_programs::{
+    self as runner, Binding, Failure, Reply, Tools,
     answer::{self, Audience, Output},
 };
 use serde_json::{Value, json};
 
-pub(super) use mode::discovery::NAME;
-const UNAVAILABLE: Failure = Failure("code_mode_unavailable");
+pub(super) use runner::discovery::NAME;
+const UNAVAILABLE: Failure = Failure("programs_unavailable");
 const CHANGED: Failure = Failure("authority_changed");
 const INVALID: Failure = Failure("invalid_binding");
 
@@ -122,11 +122,11 @@ impl std::fmt::Debug for Identity {
 pub(super) fn eligible(auth: &McpAuthContext) -> bool {
     match &auth.chat {
         Some(chat) => {
-            auth.code_identity.is_some()
+            auth.program_identity.is_some()
                 && !(chat.workspace_report() || chat.guest && chat.is_orchestrator())
         }
         None => {
-            auth.code_identity.is_some()
+            auth.program_identity.is_some()
                 && matches!(
                     auth.auth_method,
                     AuthMethod::ApiKey
@@ -139,8 +139,8 @@ pub(super) fn eligible(auth: &McpAuthContext) -> bool {
     }
 }
 
-pub(super) fn catalog(services: &[McpToolService]) -> mode::Catalog {
-    mode::Catalog::new(
+pub(super) fn catalog(services: &[McpToolService]) -> runner::Catalog {
+    runner::Catalog::new(
         services
             .iter()
             .filter(|s| {
@@ -158,7 +158,7 @@ pub(super) fn catalog(services: &[McpToolService]) -> mode::Catalog {
 
 // Ordinary authentication updates last_used_at and advances state_version.
 // Bind runs to the existing authority fence, which survives that update.
-async fn key_fence(state: &AppState, auth: &McpAuthContext) -> mode::Result<Option<i64>> {
+async fn key_fence(state: &AppState, auth: &McpAuthContext) -> runner::Result<Option<i64>> {
     let Some(id) = auth.api_key_id.as_ref() else {
         return Ok(None);
     };
@@ -186,13 +186,13 @@ struct Handler<'a> {
 }
 
 #[async_trait::async_trait]
-impl Tools<mcp_code::Lease> for Handler<'_> {
-    async fn live(&self) -> mode::Result<()> {
+impl Tools<mcp_programs::Lease> for Handler<'_> {
+    async fn live(&self) -> runner::Result<()> {
         let auth = self.auth;
         if auth.connection_cancellation.is_cancelled() {
             return Err(Failure("cancelled"));
         }
-        if !code_mode_enabled(self.state, auth).await {
+        if !programs_enabled(self.state, auth).await {
             return Err(UNAVAILABLE);
         }
         let db = &self.state.db;
@@ -201,7 +201,7 @@ impl Tools<mcp_code::Lease> for Handler<'_> {
                 .await
                 .map_err(|_| CHANGED)?;
         }
-        match auth.code_identity.as_ref().ok_or(UNAVAILABLE)? {
+        match auth.program_identity.as_ref().ok_or(UNAVAILABLE)? {
             Identity::Key(version) => {
                 let credential = auth.diagnostic_credential.as_deref().ok_or(CHANGED)?;
                 let (owner, key, child) =
@@ -322,7 +322,7 @@ impl Tools<mcp_code::Lease> for Handler<'_> {
         Ok(())
     }
 
-    async fn prepare(&self, request: &program_engine::Request) -> mode::Result<Binding> {
+    async fn prepare(&self, request: &program_engine::Request) -> runner::Result<Binding> {
         let (service, endpoint) =
             mcp_service::resolve_tool_call(&request.name, &self.services).ok_or(INVALID)?;
         if !service.executable {
@@ -349,9 +349,9 @@ impl Tools<mcp_code::Lease> for Handler<'_> {
         Ok(operation(service, endpoint, &prepared))
     }
 
-    async fn decision(&self, pending: &mode::Pending) -> mode::Result<mode::Resolution> {
+    async fn decision(&self, pending: &runner::Pending) -> runner::Result<runner::Resolution> {
         use crate::models::{assistant_acknowledgement as ack, assistant_sharing as share};
-        use mode::{Reason, Resolution, rules::Decision::*};
+        use runner::{Reason, Resolution, rules::Decision::*};
         let auth = self.auth;
         let db = &self.state.db;
         let mut receipt = None;
@@ -469,9 +469,9 @@ impl Tools<mcp_code::Lease> for Handler<'_> {
 
     async fn call(
         &self,
-        lease: &mcp_code::Lease,
-        p: &mode::Prepared,
-        active: mode::ActiveTime,
+        lease: &mcp_programs::Lease,
+        p: &runner::Prepared,
+        active: runner::ActiveTime,
     ) -> Reply {
         if let Some(chat) = self.auth.chat.as_ref().filter(|c| c.guild.is_some()) {
             match crate::services::guild::worker::authorization::program_card(&self.state.db, chat)
@@ -483,16 +483,16 @@ impl Tools<mcp_code::Lease> for Handler<'_> {
                         .as_ref()
                         .is_some_and(|pending| pending.reference == id) =>
                 {
-                    return Reply::Stopped(mode::Stop::WorkspaceBusy);
+                    return Reply::Stopped(runner::Stop::WorkspaceBusy);
                 }
-                Err(_) => return Reply::Stopped(mode::Stop::Revoked),
+                Err(_) => return Reply::Stopped(runner::Stop::Revoked),
                 _ => (),
             }
         }
         let card = p
             .continuation
             .as_ref()
-            .filter(|p| p.reason == mode::Reason::AcknowledgementRequired && !p.background)
+            .filter(|p| p.reason == runner::Reason::AcknowledgementRequired && !p.background)
             .map(|p| p.reference.clone());
         let args = if let Some(id) = &card {
             let mut args = p.request.args.to_json();
@@ -501,7 +501,7 @@ impl Tools<mcp_code::Lease> for Handler<'_> {
         } else {
             p.request.args.as_str().to_owned()
         };
-        let (result, limit) = mcp_code::dispatch(
+        let (result, limit) = mcp_programs::dispatch(
             self.state,
             lease,
             p,
@@ -523,15 +523,15 @@ impl Tools<mcp_code::Lease> for Handler<'_> {
         )
         .await;
         if limit && matches!(result.disposition, program::Disposition::NotSent) {
-            return Reply::Stopped(mode::Stop::WaitingLimit);
+            return Reply::Stopped(runner::Stop::WaitingLimit);
         }
         if matches!(result.disposition, program::Disposition::NotSent)
             && let Some(reason) = result.stop_reason
         {
             return Reply::Stopped(match reason {
-                program::StopReason::Denied => mode::Stop::Denied,
-                program::StopReason::Expired => mode::Stop::Expired,
-                program::StopReason::Cancelled => mode::Stop::Cancelled,
+                program::StopReason::Denied => runner::Stop::Denied,
+                program::StopReason::Expired => runner::Stop::Expired,
+                program::StopReason::Cancelled => runner::Stop::Cancelled,
             });
         }
         let message = result.message.as_deref();
@@ -546,7 +546,7 @@ impl Tools<mcp_code::Lease> for Handler<'_> {
                 let Ok(reason) = serde_json::from_value(json!(w.reason)) else {
                     return Reply::Failed(answer::failed(None));
                 };
-                Reply::Wait(mode::Pending {
+                Reply::Wait(runner::Pending {
                     reference: w.id,
                     reason,
                     expires_ms: w.expires_at.timestamp_millis().max(0) as u64,
@@ -584,10 +584,10 @@ pub(super) fn execute<'a>(
     permit: BillingEgressPermit,
 ) -> futures::future::BoxFuture<'a, Output> {
     box_tool_future(|| async move {
-        if program::active() || !eligible(auth) || !code_mode_enabled(state, auth).await {
+        if program::active() || !eligible(auth) || !programs_enabled(state, auth).await {
             return Output::error(UNAVAILABLE.0);
         }
-        let input = match mode::run::parse(&arguments(params)) {
+        let input = match runner::run::parse(&arguments(params)) {
             Ok(input) => input,
             Err(out) => return out,
         };
@@ -607,7 +607,7 @@ pub(super) fn execute<'a>(
             permit,
             services,
         };
-        let mut store = mcp_code::Store::new(state);
+        let mut store = mcp_programs::Store::new(state);
         let tenant = auth
             .org_agent_access
             .as_ref()
@@ -640,7 +640,7 @@ pub(super) fn execute<'a>(
 
             (caller, authority, Audience::Chat)
         } else {
-            let Some(identity) = &auth.code_identity else {
+            let Some(identity) = &auth.program_identity else {
                 return Output::error(UNAVAILABLE.0);
             };
             let (credential, binding) = match identity {
@@ -681,16 +681,16 @@ pub(super) fn execute<'a>(
             (caller, authority, Audience::External)
         };
         store.bind_access(&caller, visible(&tools.services));
-        let mut journal = mcp_code::RunJournal {
+        let mut journal = mcp_programs::RunJournal {
             store,
             caller,
             authority,
             audience,
         };
-        let output = mode::run::Runner {
+        let output = runner::run::Runner {
             journal: &journal,
             tools: &tools,
-            clock: &mode::SystemClock,
+            clock: &runner::SystemClock,
             audience,
         }
         .execute(input, names)
@@ -719,13 +719,13 @@ pub(super) fn execute<'a>(
 pub(super) fn definition() -> mcp_service::McpToolDefinition {
     mcp_service::McpToolDefinition {
         name: NAME.into(),
-        description: mode::discovery::DESCRIPTION.into(),
-        input_schema: mode::discovery::schema(),
+        description: runner::discovery::DESCRIPTION.into(),
+        input_schema: runner::discovery::schema(),
     }
 }
 
 pub(super) fn listing() -> Value {
     let tool = definition();
     json!({"name":tool.name,"description":tool.description,"inputSchema":tool.input_schema,
-        "title":"Run code","annotations":mode::discovery::annotations()})
+        "title":"Run a program","annotations":runner::discovery::annotations()})
 }
