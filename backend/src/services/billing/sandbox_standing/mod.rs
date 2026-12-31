@@ -201,6 +201,9 @@ impl BillingService {
                 &context,
                 |tx, &(db, binding, owner, producer, cache, proof, attempt)| {
                     Box::pin(async move {
+                        if binding.payer.as_deref() == Some(owner) {
+                            sandbox_usage::fleet::require_raw_financial_fleet_in_session(db, tx).await?;
+                        }
                         let settings = binding.current(db, tx).await?;
                         if let Some(p) = producer
                             && settings.authorized_producer_service_account_id.as_deref()

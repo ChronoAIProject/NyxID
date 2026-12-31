@@ -608,7 +608,7 @@ async fn apply_provider_snapshot(
     };
     let has_sandbox_application =
         wallet_document.contains_key(super::sandbox_financial_revision::REVISION_FIELD);
-    let cma = super::sandbox_standing::Refresh::read(&wallet_document, has_sandbox_application);
+    let mut cma = super::sandbox_standing::Refresh::read(&wallet_document, has_sandbox_application);
     let wallet: BillingWallet = bson::from_document(wallet_document)
         .map_err(|_| AppError::Internal("Unable to decode wallet for refresh".into()))?;
     // Reservation/settlement counters may advance while Lago is read. Use the
@@ -658,6 +658,21 @@ async fn apply_provider_snapshot(
         .await?
     {
         return Ok(None);
+    }
+    // The delivery gate above already checked marked wallets. An ordinary
+    // wallet can still refresh during rollout without installing a first pair.
+    if !has_sandbox_application && cma.is_some() {
+        match super::sandbox_usage::fleet::require_raw_financial_fleet_in_session(db, session).await
+        {
+            Ok(()) => {}
+            Err(AppError::SecurityReadinessUnavailable) => {
+                if cma.as_ref().is_some_and(|state| state.has_evidence()) {
+                    return Ok(None);
+                }
+                cma = None;
+            }
+            Err(error) => return Err(error),
+        }
     }
     let pending = if clear {
         Credits::ZERO

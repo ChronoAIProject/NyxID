@@ -1048,6 +1048,8 @@ mod crossing;
 
 async fn setup_debit(name: &str) -> (Fixture, Router, String) {
     let mut f = fixture(name).await;
+    crate::services::security_readiness_service::ready_test_replica(&f.db).await;
+    crate::services::security_readiness_service::stop_test_replica(&f.db).await;
     Arc::make_mut(&mut f.billing.config).sandbox_usage.debit = true;
     let (f, router, token) = configure(f).await;
     enable(&f).await;

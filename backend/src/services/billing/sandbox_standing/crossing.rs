@@ -152,14 +152,17 @@ impl Check {
                 return Ok(());
             }
             // Once movement has been seen only a full refresh can decide.
-            transaction_service::durable_database(&billing.db)
-                .collection::<Document>(WALLETS)
-                .update_one(
-                    doc! {"_id":&self.wallet.id,"cma_crossing.token":&self.crossing.token,
-                    "cma_crossing.attempts":i64::from(self.crossing.attempts)},
-                    doc! {"$set":{"cma_crossing.refresh_required":true}},
-                )
-                .await?;
+            if self.renewal.is_none() {
+                sandbox_usage::fleet::require_raw_financial_fleet(&billing.db).await?;
+                transaction_service::durable_database(&billing.db)
+                    .collection::<Document>(WALLETS)
+                    .update_one(
+                        doc! {"_id":&self.wallet.id,"cma_crossing.token":&self.crossing.token,
+                        "cma_crossing.attempts":i64::from(self.crossing.attempts)},
+                        doc! {"$set":{"cma_crossing.refresh_required":true}},
+                    )
+                    .await?;
+            }
         }
         webhook::queue_refresh(&billing.db, &self.wallet.id, None).await?;
         Err(Error::Unavailable)

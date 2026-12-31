@@ -4,7 +4,7 @@
 use chrono::{DateTime, Duration, Utc};
 use futures::TryStreamExt;
 use mongodb::{
-    Database,
+    ClientSession, Database,
     bson::{self, doc},
 };
 use serde::Serialize;
@@ -697,11 +697,30 @@ fn assess(
 }
 
 async fn rows(db: &Database) -> AppResult<Vec<SecurityReplica>> {
+    read_rows(db, None).await
+}
+
+async fn read_rows(
+    db: &Database,
+    session: Option<&mut ClientSession>,
+) -> AppResult<Vec<SecurityReplica>> {
     // Old observations remain diagnostic only; bounded reads fail closed if a
     // malicious/misconfigured fleet exceeds the supported maximum.
-    let rows: Vec<_> = db.collection::<SecurityReplica>(COLLECTION_NAME)
+    let replicas = db.collection::<SecurityReplica>(COLLECTION_NAME);
+    let query = replicas
         .find(doc! {"observed_at": {"$gte": bson::DateTime::from_chrono(Utc::now() - Duration::seconds(MAX_AGE_SECS))}})
-        .limit(257).await?.try_collect().await?;
+        .limit(257);
+    let rows: Vec<_> = match session {
+        Some(tx) => {
+            query
+                .session(&mut *tx)
+                .await?
+                .stream(tx)
+                .try_collect()
+                .await?
+        }
+        None => query.await?.try_collect().await?,
+    };
     if rows.len() > 256 {
         return Err(AppError::SecurityReadinessUnavailable);
     }
@@ -733,18 +752,34 @@ async fn rollout_state(
     db: &Database,
     capabilities: &[&str],
 ) -> AppResult<(bool, BTreeMap<String, DateTime<Utc>>)> {
-    let records: Vec<bson::Document> = db
-        .collection(ROLLOUTS)
+    read_rollout_state(db, capabilities, None).await
+}
+
+async fn read_rollout_state(
+    db: &Database,
+    capabilities: &[&str],
+    session: Option<&mut ClientSession>,
+) -> AppResult<(bool, BTreeMap<String, DateTime<Utc>>)> {
+    let records = db.collection::<bson::Document>(ROLLOUTS);
+    let query = records
         .find(doc! {"$or": [
             {"_id": PLATFORM_CUTOVER},
             {"record_kind": RECORD_KIND, "capability": {"$in": capabilities}},
         ]})
         // At most one row per capability, one cutover marker, and one sentinel
         // to detect duplicate activations even without the unique index.
-        .limit((capabilities.len() + 2) as i64)
-        .await?
-        .try_collect()
-        .await?;
+        .limit((capabilities.len() + 2) as i64);
+    let records: Vec<_> = match session {
+        Some(tx) => {
+            query
+                .session(&mut *tx)
+                .await?
+                .stream(tx)
+                .try_collect()
+                .await?
+        }
+        None => query.await?.try_collect().await?,
+    };
     let mut cutover = false;
     let mut activations = BTreeMap::new();
     for record in records {
@@ -765,15 +800,39 @@ async fn rollout_state(
 }
 
 async fn report_for(db: &Database, local: &Runtime, capability: &str) -> AppResult<Readiness> {
-    Ok(report_with_declarations(db, local, capability).await?.0)
+    Ok(report_with_declarations(db, local, capability, None)
+        .await?
+        .0)
+}
+
+/// Use the wallet writer's snapshot for both live membership and activation.
+pub(crate) async fn sandbox_finance_report_in_session(
+    db: &Database,
+    session: &mut ClientSession,
+) -> AppResult<Readiness> {
+    let capability = super::billing::sandbox_usage::fleet::CAPABILITY;
+    #[cfg(test)]
+    if let Ok(local) = TEST_REPORT_RUNTIME.try_with(Runtime::clone) {
+        return Ok(
+            report_with_declarations(db, &local, capability, Some(session))
+                .await?
+                .0,
+        );
+    }
+    Ok(
+        report_with_declarations(db, runtime()?, capability, Some(session))
+            .await?
+            .0,
+    )
 }
 
 async fn report_with_declarations(
     db: &Database,
     local: &Runtime,
     capability: &str,
+    mut session: Option<&mut ClientSession>,
 ) -> AppResult<(Readiness, bool)> {
-    let rows = rows(db).await?;
+    let rows = read_rows(db, session.as_deref_mut()).await?;
     // False is the historical default and cannot distinguish an explicit false
     // from an unset env. Only a roster or a positive drain assertion declares
     // something to compare; an entirely undeclared fleet is a supported default.
@@ -782,7 +841,7 @@ async fn report_with_declarations(
         || rows
             .iter()
             .any(|row| !row.expected_replicas.is_empty() || row.drained);
-    let (cutover, activations) = rollout_state(db, &[capability]).await?;
+    let (cutover, activations) = read_rollout_state(db, &[capability], session).await?;
     let mut report = assess(&rows, local, capability, cutover, Utc::now());
     inventory(db, capability, &mut report).await?;
     if report.serving_blockers.is_empty() && !activations.contains_key(capability) {
@@ -1053,7 +1112,7 @@ async fn serving_report_for(
     local: &Runtime,
     capability: &str,
 ) -> AppResult<Readiness> {
-    let (report, declared) = report_with_declarations(db, local, capability).await?;
+    let (report, declared) = report_with_declarations(db, local, capability, None).await?;
     if declared && report.serving_with_roster_warnings && OBSERVATIONAL.try_with(|_| ()).is_err() {
         diagnostics::warn(db, capability, &report);
     }

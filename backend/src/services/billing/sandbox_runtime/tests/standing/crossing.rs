@@ -565,3 +565,32 @@ async fn first_observation_after_receiver_setup_owns_the_crossing_time() {
         f.db.drop().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn standing_and_first_pair_wait_for_the_activated_fleet() {
+    use crate::services::billing::sandbox_usage::fleet;
+    let (f, router, token) = setup_debit("standing_fleet").await;
+    select_payer(&f).await;
+    let read = || status(&router, &token, &f);
+    assert_eq!(read().await, StatusCode::OK);
+    let rollouts = f.db.collection::<Document>("security_rollouts");
+    let activation = rollouts
+        .find_one_and_delete(doc! {"capability":fleet::CAPABILITY})
+        .await
+        .unwrap()
+        .unwrap();
+    provider(&f, 10, 0);
+    refresh(&f, 10).await;
+    assert_eq!(wallet(&f).await.balance_credits, Credits::ZERO);
+    assert!(!has_pair(&f).await);
+    assert_eq!(read().await, StatusCode::SERVICE_UNAVAILABLE);
+    Worker::default().pass(&f.billing).await.unwrap();
+    assert!(history(&f).await.crossing.is_none());
+    assert_eq!(count(&f).await, 1);
+    rollouts.insert_one(activation).await.unwrap();
+    refresh(&f, 10).await;
+    assert!(has_pair(&f).await);
+    assert_eq!(read().await, StatusCode::OK);
+    assert_eq!(history(&f).await.periods.len(), 1);
+    f.db.drop().await.unwrap();
+}

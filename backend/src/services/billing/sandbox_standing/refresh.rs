@@ -37,6 +37,10 @@ impl Refresh {
         })
     }
 
+    pub fn has_evidence(&self) -> bool {
+        self.had_pair || self.crossing
+    }
+
     pub async fn apply(
         self,
         db: &Database,
