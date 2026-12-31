@@ -772,3 +772,66 @@ it("never presents positive evidence for failed checks or reviews", async () => 
     expect(row).not.toHaveTextContent(/Passed|Approved/);
   }
 });
+
+it("uses only the recorded verdict for check and review evidence", async () => {
+  const { runs, people } = sample();
+  const g = runs[3]!.graph;
+  const check = g.nodes.find(n => n.kind === "check")!;
+  const review = g.nodes.find(n => n.kind === "review")!;
+  const nodes = [
+    { ...review, outcome: "changes" },
+    ...[check, review].flatMap(step => [
+      { ...step, outcome: undefined },
+      { ...step, state: "canceled", outcome: "canceled" },
+      { ...step, state: "working", outcome: undefined },
+      { ...step, state: "waiting" },
+    ]),
+  ].map((n, i) => ({ ...n, id: String(i), number: i, wave: i }));
+  render(<WorkflowGraph graph={{ ...g, nodes, edges: [] }} people={people} />);
+  await userEvent.click(button("Step list"));
+  const sections = screen.getAllByText("Step evidence").map(h => h.closest("section")!);
+  expect(sections).toHaveLength(nodes.length);
+  expect(sections[0]).toHaveTextContent("Changes requested");
+  for (const [i, section] of sections.entries()) {
+    expect(section).not.toHaveTextContent(/Approved|Passed/);
+    if (i > 0) expect(section).not.toHaveTextContent(/Failed|Changes requested/);
+    expect(section).toHaveTextContent(nodes[i]!.kind === "check" ? "test" : "The details are clear.");
+  }
+});
+
+it("uses the same time limit label on the card, in the dialog and in the step list", async () => {
+  const { runs, people } = sample();
+  const g = runs[3]!.graph;
+  const check = g.nodes.find(n => n.kind === "check")!;
+  Object.assign(check, { state: "failed", outcome: "failed" });
+  Object.assign(check.evidence!, { passed: false, timed_out: true, exit_code: 124 });
+  render(<WorkflowGraph graph={{ ...g, nodes: [check], edges: [] }} people={people} />);
+  const timeout = "Stopped at the time limit";
+  const card = button(/Run tests/);
+  expect(card).toHaveTextContent(timeout);
+  await userEvent.click(card);
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveTextContent(timeout);
+  expect(dialog).not.toHaveTextContent("Failed");
+  await userEvent.keyboard("{Escape}");
+  await userEvent.click(button("Step list"));
+  expect(screen.getByRole("listitem")).toHaveTextContent(timeout);
+  expect(screen.getByRole("listitem")).not.toHaveTextContent("Failed");
+});
+
+it("keeps a custom run name in the header and back button even for a library hash", async () => {
+  const data = sample();
+  const current = data.runs[0]!;
+  const page = { id: current.info.contract_id, run: current.info.work_item_id };
+  const ui = () => <WorkflowPages {...props} page={page} service={{ ...service(), data: { ...data, current, recent: [] } }} />;
+  await appI18n.changeLanguage("zh-CN");
+  try {
+    const { rerender } = render(ui());
+    expect(screen.getAllByText(words("Write a text"))).toHaveLength(2);
+    current.graph.contract.name = "Plan";
+    rerender(ui());
+    expect(screen.getAllByText("Plan")).toHaveLength(2);
+    expect(button("Plan")).toBeVisible();
+    expect(button(/起草文本/)).toBeVisible();
+  } finally { await appI18n.changeLanguage("en"); }
+});

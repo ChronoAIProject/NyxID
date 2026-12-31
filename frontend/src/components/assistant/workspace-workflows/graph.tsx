@@ -14,8 +14,10 @@ type Props = { graph: Graph; template?: boolean; version?: Version; people: Cand
   step?: string; onStep?: (step?: string) => void };
 
 function outcome(step: Step) {
-  if (step.state === "failed" || step.outcome === "failed") return "failed";
+  if (step.state === "failed") return "failed";
   const e = step.evidence;
+  if ((e?.kind === "check" || e?.kind === "review") && step.state !== "done" && step.state !== "stale") return;
+  if (step.outcome === "failed" || step.outcome === "canceled") return step.outcome;
   if (e?.kind === "check" && (e.timed_out || !e.passed || e.exit_code !== 0 ||
       (step.subject?.commit && step.subject.commit !== e.commit))) return "failed";
   if (e?.kind === "review" && !e.approved) return "changes";
@@ -46,7 +48,7 @@ function stepName(g: Graph, s: Step, template?: boolean) {
 }
 
 function resultLabel(step: Step, result: string) {
-  return step.evidence?.kind === "check" && step.evidence.timed_out ? t("Stopped at the time limit") : status(result);
+  return result === "failed" && step.evidence?.kind === "check" && step.evidence.timed_out ? t("Stopped at the time limit") : status(result);
 }
 
 function caption(step: Step, template?: boolean) {
@@ -81,6 +83,7 @@ function Commit({ value }: { value: string }) {
 function Evidence({ step, people, dialog, template }: { step: Step; template?: boolean; people: Candidate[]; dialog?: boolean }) {
   const Heading = dialog ? "h3" : "h5";
   const e = step.evidence;
+  const result = outcome(step);
   if (!e) return <p className="type-secondary text-faint">{t("No evidence yet.")}</p>;
   return <section className="space-y-2 border-t border-line pt-3">
     <Heading className="flex items-center gap-2 type-body-strong"><FileCheck2 className="size-4" />{t("Step evidence")}</Heading>
@@ -91,12 +94,12 @@ function Evidence({ step, people, dialog, template }: { step: Step; template?: b
       <dd className="whitespace-pre-wrap">{typeof value === "string" ? value : JSON.stringify(value)}</dd>
     </div>)}</dl>}
     {e.kind === "review" && <>
-      <p>{outcome(step) === "failed" ? t("Failed") : e.approved ? t("Approved") : t("Changes requested")}</p>
+      {(result === "failed" || result === "approved" || result === "changes") && <p>{status(result)}</p>}
       <p className="whitespace-pre-wrap">{e.findings}</p>
       {e.cut && <p>{t("Only part of the review is shown.")}</p>}
     </>}
     {e.kind === "check" && <>
-      <p><code>{e.command}</code> · {resultLabel(step, outcome(step) === "failed" ? "failed" : "passed")}</p>
+      <p><code>{e.command}</code>{(result === "failed" || result === "passed") && <> · {resultLabel(step, result)}</>}</p>
       <p>{t("Exit code {{code}} · {{ms}} ms", { code: e.exit_code, ms: e.duration_ms })}</p>
       {e.commit && <p>{t("Commit")} <Commit key={e.commit} value={e.commit} /></p>}
       {e.argv_sha256 && <p>{t("Command and arguments hash")} <code>{e.argv_sha256}</code></p>}
@@ -130,7 +133,7 @@ function Details({ step, graph, version, people, workspace, dialog, template: li
   const before = graph.edges.filter(e => e.to === step.id);
   const next = graph.edges.filter(e => e.from === step.id).map(e => ref(e.to));
   return <div className="space-y-2 type-body [overflow-wrap:anywhere]">
-    <p className="flex items-center gap-2">{mark(step)}{status(step.state)}{result && result !== step.state && <> · {resultLabel(step, result)}</>}</p>
+    <p className="flex items-center gap-2">{mark(step)}{resultLabel(step, step.state)}{result && result !== step.state && <> · {resultLabel(step, result)}</>}</p>
     {step.step != null ? <p>{t("Outline step {{step}} · Version {{version}}", { step: step.step, version: step.version ?? graph.contract.version })}</p>
       : step.version != null && <p>{t("Version {{number}}", { number: step.version })}</p>}
     {step.kind === "check" && <p>{t("Automated check")}</p>}

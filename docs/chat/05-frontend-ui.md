@@ -893,11 +893,14 @@ built-in workflows. A version shows example paths, what can follow each
 state, roles, checks, limits and proven or stated promises. Only an exact
 library version hash enables translation of names, inputs, roles and their
 descriptions, steps, outputs, questions, choices, states and conditions.
+The run header and back button also require the workflow name to match
+the library entry.
 English preserves the library wording. The page uses the state's name even
-when its library block has a separate `phase`. A known proven promise gets
-a short heading matched by ID and exact statement. **What exactly is proven**
-reveals the original sentence. Authors' statements stay literal. A proof
-covers program behavior, never the quality of a review.
+when its library block has a separate `phase`. A proven promise gets a short
+heading when its ID and exact wording match the library statement, whoever
+built the version. **What exactly is proven** reveals the original sentence.
+Authors' statements stay literal. A proof covers program behavior, never
+the quality of a review.
 Approval shows the role assignments and owners of check agents. Start
 builds fields from the version's inputs and preserves the types of answers.
 A nonblank number must be a whole decimal integer between −9,007,199,254,740,991
@@ -936,9 +939,10 @@ activation and the unscaled **Step list** expose the same assignments,
 dependencies, parallel steps, check types, waits, repeats, replacements and
 evidence. Checks show the raw output hash, byte count and command hash
 when available, and the short ending commit ID with a full copy action.
-Only explicit `timed_out` shows **Stopped at the time limit**. Exit code 124
-alone is an ordinary failure. A check ordered for a specific commit also
-needs a matching ending commit to pass.
+Only explicit `timed_out` shows **Stopped at the time limit** on the card,
+in the list and in the dialog. Exit code 124 alone is an ordinary failure.
+A check ordered for a specific commit also needs a matching ending commit
+to pass.
 
 Run details explain [order counts and run states](14-guild.md#assistant-workspaces).
 History distinguishes workspace stops and resumptions from the end of a run,
@@ -950,7 +954,11 @@ chain or erased. A finished step gets a green mark only for a successful
 known outcome. Contradictory evidence overrides a successful outcome.
 A failed state or outcome also takes precedence over positive check or
 review evidence, including in the evidence line itself.
-A check must pass with exit code zero and a review must approve.
+The evidence line shows **Passed** or **Approved** only for the matching
+outcome. A check must pass with exit code zero and a review must approve.
+A `changes` outcome shows
+**Changes requested**. Open and canceled steps show the command or findings
+without a verdict.
 The list distinguishes sequence, ordering and use of a
 result even where the graph summarizes a long list of connections. Unknown
 step, state, wait and evidence kinds show their label without enabling actions for them.
@@ -959,9 +967,11 @@ A closed question offers exact choices as buttons followed by confirmation.
 Other questions allow free text even when suggestions are present. The graph
 and the decision show which answer continues the work when the version and
 a unique outline step identify it. The step number takes precedence over
-the name. Older replies without a step number require a unique name match
-within the relevant state, role and options. Orders from a different version
-never borrow the current version's release or labels. A library hash match enables
+the name. If either the step item or graph node omits its outline step
+number, their names must match. Without a number, the outline lookup
+requires a unique name match within the relevant state, role and options.
+Orders from a different version never borrow the current version's release
+or labels. A library hash match enables
 translated decision labels and continuation hints. The reply always uses
 the original choice. Runs, checks and decisions omit the warning about
 unassigned work. A run cannot be assigned or restarted.

@@ -150,7 +150,7 @@ export function useDecisionRelease(board: Board, item: Item | undefined, enabled
     if (!node || node.kind !== "decide" || !item.step || item.step.number !== node.number ||
         (item.step.version ?? v.number) !== v.number || (node.version ?? v.number) !== v.number ||
         (item.step.step != null && node.step != null && item.step.step !== node.step) ||
-        (item.step.step == null && node.step == null && item.step.name !== node.name) ||
+        ((item.step.step == null || node.step == null) && item.step.name !== node.name) ||
         (item.step.role && node.role !== item.step.role) || choices.length !== node.options?.length ||
         choices.some((choice, i) => choice !== node.options?.[i])) return;
     return { release: releaseFor(g, { ...node, step: node.step ?? item.step.step }, v), template: fromLibrary(loaded(library), v.hash) };

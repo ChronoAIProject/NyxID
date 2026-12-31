@@ -1719,7 +1719,7 @@ it.each(["run", "check", "decide"])("omits the agent warning for unassignable wo
   expect(screen.queryAllByText(/No one will start this work/)).toHaveLength(0);
 });
 
-it("marks the exact releasing choice on a closed decision and hides refused operations", async () => {
+function showClosedDecision(numbered: "item" | "node" | "both") {
   enableWorkflows();
   role = "owner";
   location.item = item;
@@ -1730,9 +1730,10 @@ it("marks the exact releasing choice on a closed decision and hides refused oper
   const node = current.graph.nodes.at(-1)!;
   node.work_item_id = item;
   node.ask_id = "ask_00000000000000000000000000";
-  node.step = versions[0]!.outline.steps.find(s => s.release)!.number;
+  const step = versions[0]!.outline.steps.find(s => s.release)!.number;
+  if (numbered !== "item") node.step = step;
   planning = { revision: 2, step: { run_item_id: current.info.work_item_id, number: node.number,
-    step: node.step, version: current.info.version, kind: "decide", name: "Earlier display name" } };
+    step: numbered === "node" ? undefined : step, version: current.info.version, kind: "decide", name: "Earlier display name" } };
   askKind = "question";
   questionFields = { closed: true, choices: node.options, text: "Approve the text" };
   const original = globalThis.__nyxidAssistantHttpMock!;
@@ -1743,6 +1744,21 @@ it("marks the exact releasing choice on a closed decision and hides refused oper
     return original(request);
   };
   show();
+  return node;
+}
+
+it.each(["item", "node"] as const)("checks the name when only the %s has an outline step number", async numbered => {
+  showClosedDecision(numbered);
+  const answer = await screen.findByRole("button", { name: "Answer" });
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  await userEvent.click(answer);
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(dialog.getByRole("button", { name: "Approve" })).toBeVisible();
+  expect(screen.queryAllByText(/Continues with/)).toHaveLength(0);
+});
+
+it("marks the exact releasing choice on a closed decision and hides refused operations", async () => {
+  const node = showClosedDecision("both");
   expect(await screen.findByText(/Continues with .*Approve/)).toBeVisible();
   expect(screen.queryByText("Resume work")).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Answer" }));

@@ -215,8 +215,10 @@ part can start again.
 Members can use closed work as new work. Read the source item again as
 the person and match workspace, ID, terminal status and the revision
 they reviewed. Start an independent root with the original title,
-acceptance criteria, expected values, review and revision limit. The
-page's `copy` action keeps the original goal unless the person supplies
+acceptance criteria, expected values, review and revision limit.
+**Use as new work** preserves the expected values unchanged, including
+`url` and `commit` fields.
+The page's `copy` action keeps the original goal unless the person supplies
 `goal`. As on creation, require nonblank text of at most 20,000 characters
 and preserve it exactly. Keep a lead review in the department of the
 new recipient or, for a direct assignment, the original department.

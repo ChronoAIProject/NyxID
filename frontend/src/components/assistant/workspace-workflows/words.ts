@@ -1,6 +1,7 @@
 import { translateUi as t } from "@/i18n/use-ui-translation";
+import type { WorkflowData } from "@/hooks/use-workflows";
 import type { Actor } from "@/schemas/assistant_workspaces";
-import type { Candidate, Version } from "@/schemas/workspace-contracts";
+import type { Candidate, Graph, Version } from "@/schemas/workspace-contracts";
 
 // Isolate interpolated labels and remove embedded direction controls from display text only.
 export function isolate(value: string) {
@@ -62,6 +63,10 @@ export function waiting(reason: string) {
     case "place": return t("Waiting for a free place");
     default: return other(reason);
   }
+}
+
+export function runName(library: WorkflowData["library"], { hash, name }: Graph["contract"]) {
+  return library.some(b => b.version.hash === hash && b.name === name) ? words(name) : name;
 }
 
 export function summary(key?: string, v?: Version) {

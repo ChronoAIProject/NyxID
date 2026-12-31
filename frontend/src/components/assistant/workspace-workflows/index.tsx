@@ -17,7 +17,7 @@ import { ASSISTANT_BOX, ASSISTANT_LIST, ASSISTANT_QUIET_BOX, ASSISTANT_ROW_PRESS
 import { WorkflowGraph } from "./graph";
 import { RunPage } from "./run";
 import { ApproveForm, StartForm, type Draft } from "./forms";
-import { choiceLabel, isolate, labels, promiseHeading, other, nameOf, status, summary, words } from "./words";
+import { choiceLabel, isolate, labels, promiseHeading, other, nameOf, runName, status, summary, words } from "./words";
 
 type Open = (page: Page) => void;
 type Access = { write: boolean; manage: boolean };
@@ -360,7 +360,7 @@ function WorkflowContent({ service, page, open, access, workspace, live }: PageP
   return <section aria-label={t("Workflows")} className="min-w-0 space-y-5 [overflow-wrap:anywhere]">
     <div className="flex flex-wrap items-center justify-between gap-3">
       {detail ? <Button variant="text" className="-ml-2" onClick={() => open(fromDetail ? { id: page.id, version: page.version, example: page.example } : {})}>
-        <ArrowLeft /><bdi>{fromDetail ? labels(fromLibrary(library, current.graph.contract.hash))(current.graph.contract.name) : t("Workflows")}</bdi>
+        <ArrowLeft /><bdi>{fromDetail ? runName(library, current.graph.contract) : t("Workflows")}</bdi>
       </Button> : <h2 tabIndex={-1} className="type-assistant-section outline-none">{t("Workflows")}</h2>}
       <WorkspaceStreamStatus live={live} />
     </div>

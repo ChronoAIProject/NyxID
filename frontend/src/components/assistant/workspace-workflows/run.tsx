@@ -8,7 +8,7 @@ import { AssistantButton as Button } from "../ui/button";
 import { ASSISTANT_BOX } from "../ui/surfaces";
 import { SectionState } from "./section";
 import { WorkflowGraph } from "./graph";
-import { isolate, other, nameOf, status, words } from "./words";
+import { isolate, other, nameOf, runName, status } from "./words";
 
 function event(kind: string) {
   switch (kind) {
@@ -73,7 +73,7 @@ export function RunPage({ current, service, workspace, people, step, onStep }: {
       <div className="min-w-0 flex-1">
         <SectionState section={service.title} label={t("Title")} />
         <h2 tabIndex={-1} className="type-assistant-section"><bdi>{title}</bdi></h2>
-        <p className="mt-1 type-secondary text-muted-foreground"><bdi>{template ? words(graph.contract.name) : graph.contract.name}</bdi> · {t("Version {{number}}", { number: info.version })} · {status(info.state)}</p>
+        <p className="mt-1 type-secondary text-muted-foreground"><bdi>{runName(service.data!.library, graph.contract)}</bdi> · {t("Version {{number}}", { number: info.version })} · {status(info.state)}</p>
       </div>
       {["running", "stopped", "done", "failed", "canceled"].includes(info.state) &&
         <Button variant="quiet" onClick={verify} isLoading={verification === "busy"}><ShieldCheck />{t("Verify history")}</Button>}
