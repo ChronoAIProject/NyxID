@@ -155,8 +155,9 @@ fn projection_for_service<'a>(
         // that can be joined. An oversized route falls back to complete
         // readers without reloading the credential or truncating the digest.
         let inputs = async {
-            if (matches!(purpose, Projection::Execution)
-                || (matches!(purpose, Projection::ModelComparison(_)) && platform))
+            let separate_inputs = matches!(purpose, Projection::Workspace(_))
+                || (!platform && matches!(purpose, Projection::ModelComparison(_)));
+            if !separate_inputs
                 && let Some(catalog_id) = service.catalog_service_id.as_deref()
                 && let Some(rows) =
                     Box::pin(catalog_inputs(db, &service, catalog_id, api_key_id)).await?
