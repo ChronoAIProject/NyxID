@@ -1,5 +1,7 @@
 use super::*;
-use crate::services::{catalog_spec_sync, feature_flag_service as flags};
+use crate::services::{
+    catalog_spec_sync, feature_flag_service as flags, security_readiness_service as readiness,
+};
 use sha2::{Digest, Sha256};
 
 async fn scoped_key(f: &Fixture, service: &str) -> McpAuthContext {
@@ -49,33 +51,154 @@ fn decode(bytes: &[u8]) -> Value {
     serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
-#[tokio::test]
-async fn search_detail_preserves_list_and_full_response_bytes() {
-    let f = boxed_chat_fixture("search_detail_compat").await;
-    let service = connected(&f.state.db, &f.owner, "demo", "https://example.test").await;
-    let auth = scoped_key(&f, &service).await;
-    let listing = list(&f, &auth).await;
-    let full = search(&f, &auth, json!({"query":"demo"})).await;
-    assert!(decode(&full)["matches"][0]["inputSchema"].is_object());
-    assert_eq!(
-        hex::encode(Sha256::digest(&listing)),
-        "acfe5edd01f624595e3d34f0463a4886afc766f53251d289f3f36fd91946f9a2",
-        "default tools/list bytes changed"
-    );
-    for detail in ["names", "invalid"] {
-        assert_eq!(
-            search(&f, &auth, json!({"query":"demo","detail":detail})).await,
-            full
-        );
-    }
-    enable(&f).await;
-    let enabled: Value = serde_json::from_slice(&list(&f, &auth).await).unwrap();
-    let tool = enabled["result"]["tools"]
+async fn compatibility_callers(f: &Fixture) -> [(&'static str, McpAuthContext); 4] {
+    use crate::test_utils::{test_user_endpoint, test_user_service};
+    let db = &f.state.db;
+    let endpoint = "00000000-0000-4000-8000-000000000001";
+    let service = "00000000-0000-4000-8000-000000000002";
+    db.collection(crate::models::user_endpoint::COLLECTION_NAME)
+        .insert_one(test_user_endpoint(
+            endpoint,
+            &f.owner,
+            "Demo",
+            "https://example.test",
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    db.collection(crate::models::user_service::COLLECTION_NAME)
+        .insert_one(test_user_service(
+            service, &f.owner, "demo", endpoint, None, None,
+        ))
+        .await
+        .unwrap();
+    let key = scoped_key(f, service).await;
+    let bot = authenticate_id(f, &f.nyxbot_thread).await;
+    let specialist = authenticate(f).await;
+    let ask = service_gate(db, &f.chat, service, "demo", "Demo", false)
+        .await
+        .unwrap()
+        .unwrap();
+    acks::decide(
+        db,
+        &f.owner,
+        &f.row.id,
+        ask["acknowledgement_id"].as_str().unwrap(),
+        true,
+    )
+    .await
+    .unwrap();
+    mark_guest(f, true).await;
+    let guest = authenticate(f).await;
+    [
+        ("key", key),
+        ("bot", bot),
+        ("specialist", specialist),
+        ("guest", guest),
+    ]
+}
+
+fn search_tool(bytes: &[u8]) -> Value {
+    let listing: Value = serde_json::from_slice(bytes).unwrap();
+    listing["result"]["tools"]
         .as_array()
         .unwrap()
         .iter()
         .find(|tool| tool["name"] == "nyx__search_tools")
-        .unwrap();
+        .unwrap()
+        .clone()
+}
+
+fn search_tool_size(tool: &Value) -> usize {
+    tool["description"].as_str().unwrap().len() + tool["inputSchema"].to_string().len()
+}
+
+#[tokio::test]
+async fn search_detail_matches_dev_bytes_for_all_callers() {
+    // Raw JSON-RPC bodies from dev at 2321a942f55ec9c08d85a0f72c3bbb03db09ec56.
+    let expected = [
+        (
+            "key",
+            "3510da1370b5763fe43fa2ac8182624e44e1aa90afe711c0e225cc55bcad6731",
+            "ed0ab3860f74ad2066b9a280de92da42f63ae6093d692b112f11f02ec2fb9a7c",
+        ),
+        (
+            "bot",
+            "86d03f6f29947faeb9b72c13340ff6c09d649b6b4b47c2aa3ab9f5753250ccb2",
+            "08d204235715893aee4ee16be4dfda31713d6d42c85aa3caece6d538d1aacd8b",
+        ),
+        (
+            "specialist",
+            "8964fee564ff4609ff1286ab02a9c91f17bbf972e02e8f7339c1a869ec54cca7",
+            "4dd92ce18e64e7ecd0ea40bce227cfc132016e1402aa9c84b231b80ae3a17139",
+        ),
+        (
+            "guest",
+            "6101515f1cff957a71ed65bd5dd50af5f68ee0639407e2ffe07ac9dc5579de9c",
+            "9e69518478fac78f33b477d0067fe8fb769f793ed2fea51233c0829bbca94146",
+        ),
+    ];
+    let f = boxed_chat_fixture("search_detail_bytes").await;
+    let callers = compatibility_callers(&f).await;
+    for enabled in [false, true] {
+        if enabled {
+            enable(&f).await;
+        }
+        for ((label, auth), (case, list_digest, search_digest)) in callers.iter().zip(expected) {
+            assert_eq!(*label, case);
+            let listing = list(&f, auth).await;
+            let available = enabled && case != "guest";
+            if !available {
+                assert_eq!(
+                    hex::encode(Sha256::digest(&listing)),
+                    list_digest,
+                    "{case} tools/list"
+                );
+            }
+            let tool = search_tool(&listing);
+            let size = search_tool_size(&tool);
+            eprintln!("{case} available={available}: {size} bytes");
+            if available {
+                assert!(size < 4500);
+            }
+            assert_eq!(
+                tool["inputSchema"]["properties"].get("detail").is_some(),
+                available,
+                "{case}"
+            );
+            let mut queries = vec![
+                json!({"query":"demo"}),
+                json!({"query":"demo","detail":"full"}),
+            ];
+            if !available {
+                for level in ["names", "signatures", "invalid"] {
+                    queries.push(json!({"query":"demo","detail":level}));
+                }
+            }
+            for args in queries {
+                let bytes = search(&f, auth, args.clone()).await;
+                assert_eq!(
+                    hex::encode(Sha256::digest(&bytes)),
+                    search_digest,
+                    "{case} {args} enabled={enabled}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn search_detail_definition_fits_the_client_limit() {
+    let f = boxed_chat_fixture("search_detail_limit").await;
+    let service = connected(&f.state.db, &f.owner, "demo", "https://example.test").await;
+    let auth = scoped_key(&f, &service).await;
+    let off = search_tool_size(&search_tool(&list(&f, &auth).await));
+    enable(&f).await;
+    let tool = search_tool(&list(&f, &auth).await);
+    let on = search_tool_size(&tool);
+    eprintln!("search description and input schema: off {off} bytes, on {on} bytes");
+    assert!(on < 4500);
     assert_eq!(
         tool["inputSchema"]["properties"]["detail"]["enum"],
         json!(["names", "signatures", "full"])
@@ -83,11 +206,6 @@ async fn search_detail_preserves_list_and_full_response_bytes() {
     for level in ["names", "signatures", "full"] {
         assert!(tool["description"].as_str().unwrap().contains(level));
     }
-    assert_eq!(search(&f, &auth, json!({"query":"demo"})).await, full);
-    assert_eq!(
-        search(&f, &auth, json!({"query":"demo","detail":"full"})).await,
-        full
-    );
     for detail in [json!("unknown"), json!(null), json!(1)] {
         let bytes = search(&f, &auth, json!({"query":"demo","detail":detail})).await;
         let rpc: Value = serde_json::from_slice(&bytes).unwrap();
@@ -96,6 +214,236 @@ async fn search_detail_preserves_list_and_full_response_bytes() {
         for word in ["detail", "names", "signatures", "full"] {
             assert!(message.contains(word), "{message}");
         }
+    }
+}
+
+async fn organization(f: &Fixture) -> String {
+    use crate::models::{org_membership::OrgRole, user::UserType};
+    use crate::test_utils::{test_membership, test_user};
+    let id = uuid::Uuid::new_v4().to_string();
+    f.state
+        .db
+        .collection("users")
+        .insert_one(test_user(&id, UserType::Org))
+        .await
+        .unwrap();
+    f.state
+        .db
+        .collection("org_memberships")
+        .insert_one(test_membership(&id, &f.owner, OrgRole::Member, None))
+        .await
+        .unwrap();
+    id
+}
+
+async fn global_on(f: &Fixture) {
+    flags::set_platform_override(
+        &f.state.db,
+        flags::MCP_CODE_MODE_FLAG_KEY,
+        &flags::FlagTarget::Global,
+        true,
+        &f.owner,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn personal_search_rechecks_serving_support() {
+    let f = boxed_chat_fixture("detail_serving").await;
+    let auth = McpAuthContext::user(f.owner.clone(), AuthMethod::Session);
+    enable(&f).await;
+    assert!(code_mode_enabled(&f.state, &auth).await);
+    let sibling = readiness::overlapping_test_replica(&f.state.db).await;
+    readiness::remove_test_replica_capability(&f.state.db, &sibling, "mcp:code-mode-v1").await;
+    assert!(!code_mode_enabled(&f.state, &auth).await);
+    assert!(
+        search_tool(&list(&f, &auth).await)["inputSchema"]["properties"]
+            .get("detail")
+            .is_none()
+    );
+    let full = search(&f, &auth, json!({"query":"demo"})).await;
+    assert_eq!(
+        search(&f, &auth, json!({"query":"demo","detail":"invalid"})).await,
+        full
+    );
+}
+
+#[tokio::test]
+async fn specialist_uses_only_the_bound_organization() {
+    use crate::services::{org_agent_service, org_service::OwnerAccess};
+    let f = boxed_chat_fixture("detail_specialist").await;
+    let bound = organization(&f).await;
+    let other = organization(&f).await;
+    let mut auth = authenticate(&f).await;
+    auth.org_agent_access = Some(Arc::new(org_agent_service::test_request_access(
+        &f.owner,
+        &bound,
+        OwnerAccess::Direct,
+    )));
+    for org in [&other, &bound] {
+        flags::set_platform_org_override(
+            &f.state.db,
+            org,
+            flags::MCP_CODE_MODE_FLAG_KEY,
+            true,
+            &f.owner,
+        )
+        .await
+        .unwrap();
+        assert!(
+            flags::personal_flag_enabled(&f.state.db, &f.owner, flags::MCP_CODE_MODE_FLAG_KEY)
+                .await
+                .unwrap()
+        );
+        assert_eq!(code_mode_enabled(&f.state, &auth).await, org == &bound);
+    }
+}
+
+#[tokio::test]
+async fn organization_off_wins_over_global_on() {
+    let f = boxed_chat_fixture("detail_org").await;
+    let org = organization(&f).await;
+    let mut auth = authenticate(&f).await;
+    auth.user_id = org.clone();
+    global_on(&f).await;
+    assert!(code_mode_enabled(&f.state, &auth).await);
+    flags::set_platform_org_override(
+        &f.state.db,
+        &org,
+        flags::MCP_CODE_MODE_FLAG_KEY,
+        false,
+        &f.owner,
+    )
+    .await
+    .unwrap();
+    assert!(!code_mode_enabled(&f.state, &auth).await);
+}
+
+#[tokio::test]
+async fn service_account_uses_its_verified_owner() {
+    let f = boxed_chat_fixture("detail_service_account").await;
+    let mut auth = McpAuthContext::user("service-account".into(), AuthMethod::ServiceAccount);
+    global_on(&f).await;
+    auth.approval_owner_user_id = Some(f.owner.clone());
+    assert!(code_mode_enabled(&f.state, &auth).await);
+    flags::set_platform_override(
+        &f.state.db,
+        flags::MCP_CODE_MODE_FLAG_KEY,
+        &flags::FlagTarget::User(f.owner.clone()),
+        false,
+        &f.owner,
+    )
+    .await
+    .unwrap();
+    assert!(!code_mode_enabled(&f.state, &auth).await);
+    auth.approval_owner_user_id = None;
+    assert!(!code_mode_enabled(&f.state, &auth).await);
+}
+
+#[tokio::test]
+async fn guest_cannot_request_owner_detail() {
+    let f = boxed_chat_fixture("detail_guest").await;
+    mark_guest(&f, true).await;
+    let guest = authenticate(&f).await;
+    enable(&f).await;
+    assert!(!code_mode_enabled(&f.state, &guest).await);
+}
+
+#[tokio::test]
+async fn report_stopped_and_setup_turns_have_no_detail() {
+    let f = boxed_chat_fixture("detail_turns").await;
+    let mut auth = authenticate(&f).await;
+    enable(&f).await;
+    auth.chat.as_mut().unwrap().guild = Some(crate::services::guild::Authority::Report);
+    assert!(!code_mode_enabled(&f.state, &auth).await);
+    auth.chat.as_mut().unwrap().guild = None;
+    auth.chat.as_mut().unwrap().turn_stopped = true;
+    assert!(!code_mode_enabled(&f.state, &auth).await);
+    auth.chat.as_mut().unwrap().turn_stopped = false;
+    f.state
+        .db
+        .collection::<bson::Document>("assistant_conversations")
+        .update_one(
+            doc! {"_id":&f.row.id},
+            doc! {"$set":{"guest_model_setup":true}},
+        )
+        .await
+        .unwrap();
+    assert!(!code_mode_enabled(&f.state, &auth).await);
+}
+
+#[tokio::test]
+async fn failed_org_flag_lookup_returns_full_search() {
+    let f = boxed_chat_fixture("detail_lookup").await;
+    let org = organization(&f).await;
+    connected(&f.state.db, &org, "demo", "https://example.test").await;
+    let auth = McpAuthContext::user(org.clone(), AuthMethod::Session);
+    let full = search(&f, &auth, json!({"query":"demo"})).await;
+    assert!(decode(&full)["matches"][0]["inputSchema"].is_object());
+    global_on(&f).await;
+    f.state
+        .db
+        .collection::<bson::Document>(crate::models::feature_flag_override::COLLECTION_NAME)
+        .insert_one(
+            doc! {"org_user_id":&org,"flag_key":flags::MCP_CODE_MODE_FLAG_KEY,"enabled":"invalid"},
+        )
+        .await
+        .unwrap();
+    assert!(
+        flags::resolve_enabled_features(
+            &f.state.db,
+            &org,
+            "",
+            crate::models::org_membership::OrgRole::Member
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        search(&f, &auth, json!({"query":"demo","detail":"names"})).await,
+        full
+    );
+}
+
+#[tokio::test]
+async fn compact_org_connection_keeps_confirmation_context() {
+    let f = boxed_chat_fixture("detail_org_connection").await;
+    let org = organization(&f).await;
+    let id = connected(&f.state.db, &org, "demo", "https://example.test").await;
+    let mut auth = authenticate(&f).await;
+    auth.user_id = org;
+    auth.allowed_service_ids.push(id);
+    global_on(&f).await;
+    let full = decode(&search(&f, &auth, json!({"query":"demo"})).await);
+    let row = &full["matches"][0];
+    assert_eq!(row["connection"]["owner_type"], "organization");
+    assert_eq!(row["chat_access"], "granted");
+    for level in ["names", "signatures"] {
+        let short = decode(&search(&f, &auth, json!({"query":"demo","detail":level})).await);
+        assert_eq!(short["matches"][0]["owner_kind"], "organization");
+        assert!(short["matches"][0].get("connection").is_none());
+        assert_eq!(short["chat_access_hint"], full["chat_access_hint"]);
+    }
+}
+
+#[tokio::test]
+async fn compact_ssh_result_keeps_the_call_and_principals() {
+    let (f, auth, _) = ssh_fixture("detail_ssh").await;
+    enable(&f).await;
+    for level in ["names", "signatures"] {
+        let result = decode(&search(&f, &auth, json!({"query":"mode-ssh","detail":level})).await);
+        let exec = result["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "nyx__ssh_exec")
+            .unwrap();
+        assert!(exec["hint"].as_str().unwrap().contains("nyx__call_tool"));
+        assert_eq!(
+            exec["ssh_services"],
+            json!([{"slug":"mode-ssh", "allowed_principals":["ubuntu"]}])
+        );
     }
 }
 
@@ -137,6 +485,7 @@ async fn search_detail_scoped_catalog_and_specialist() {
             if auth.chat.is_none() {
                 eprintln!("personal {detail}: {size} bytes, {} matches", rows.len());
                 assert_eq!(rows.len(), 25);
+                assert!(found.get("truncated").is_none());
                 assert!(
                     rows.iter()
                         .all(|row| row["name"].as_str().unwrap().starts_with("personal__"))
@@ -170,6 +519,10 @@ async fn search_detail_scoped_catalog_and_specialist() {
                 assert_eq!(rows.len(), 25);
             }
             assert!(found["hint"].as_str().unwrap().contains("detail: \"full\""));
+            assert!(found["hint"].as_str().unwrap().contains("nyx__call_tool"));
+            if auth.chat.is_some() {
+                assert!(found["chat_access_hint"].is_string());
+            }
             for row in rows {
                 let mut want = json!({"name":row["name"]});
                 if auth.chat.is_some() {

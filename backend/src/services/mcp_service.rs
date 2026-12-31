@@ -9846,6 +9846,40 @@ pub async fn unpublished_tool(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn catalog_argument_signatures_are_bounded() {
+        use crate::services::mcp_signatures::signature;
+        let mut total = 0;
+        let mut records = 0;
+        let mut unknown = 0;
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("specs/catalog");
+        for file in std::fs::read_dir(directory).unwrap() {
+            let path = file.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let spec = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let parsed = super::openapi_parser::parse_hosted_openapi_spec_value(&spec).unwrap();
+            for endpoint in super::parsed_endpoints_to_mcp(parsed).endpoints {
+                let ty = signature(&super::build_input_schema(&endpoint));
+                assert!(ty.len() <= 512, "{path:?} {}: {ty}", endpoint.name);
+                match ty.as_str() {
+                    "Record<string, unknown>" => records += 1,
+                    "unknown" => unknown += 1,
+                    _ => assert!(
+                        ty.starts_with("{ ") && ty.ends_with(" }"),
+                        "{path:?} {}: {ty}",
+                        endpoint.name
+                    ),
+                }
+                total += 1;
+            }
+        }
+        assert!(total > 0);
+        eprintln!("{total} operations, {records} records, {unknown} unknown");
+    }
+
     #[test]
     fn supervisor_unconfirmed_outcome_preserves_wire_status_and_response_validation_failure() {
         let mut response = super::tool_response(200, Some("application/json"), br#"{"code":999}"#);

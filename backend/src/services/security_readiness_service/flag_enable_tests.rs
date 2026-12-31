@@ -48,10 +48,36 @@ async fn set(
 }
 
 #[tokio::test]
+async fn code_mode_refuses_serving_and_all_enable_scopes_before_rollout() {
+    let (db, actor, org, _) = fixture().await;
+    assert!(matches!(
+        require_serving(&db, MCP_CODE_MODE).await,
+        Err(AppError::SecurityReadinessUnavailable)
+    ));
+    for (kind, target) in [
+        (FlagTargetKind::Global, None),
+        (FlagTargetKind::Org, Some(org)),
+        (FlagTargetKind::User, Some(actor.user_id.clone())),
+    ] {
+        assert!(matches!(
+            set(
+                &db,
+                &actor,
+                flags::MCP_CODE_MODE_FLAG_KEY,
+                kind,
+                target,
+                Some(true)
+            )
+            .await,
+            Err(AppError::SecurityReadinessUnavailable)
+        ));
+    }
+}
+
+#[tokio::test]
 async fn recorded_flags_enable_globally_for_users_and_orgs_under_overlap_but_refuse_missing_support_or_evidence()
  {
     let families = [
-        (flags::MCP_CODE_MODE_FLAG_KEY, vec![MCP_CODE_MODE]),
         (
             flags::ASSISTANT_GUILD_FLAG_KEY,
             vec![crate::services::guild::READINESS],
@@ -165,7 +191,6 @@ async fn recorded_flags_enable_globally_for_users_and_orgs_under_overlap_but_ref
 async fn recorded_clear_that_enables_preserves_cohort_prerequisites_and_disable_under_overlap() {
     use crate::services::execution_permission_enrollment as enrollment;
     for (flag, capability) in [
-        (flags::MCP_CODE_MODE_FLAG_KEY, MCP_CODE_MODE),
         (
             flags::ASSISTANT_GUILD_FLAG_KEY,
             crate::services::guild::READINESS,

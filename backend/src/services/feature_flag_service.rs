@@ -3173,7 +3173,7 @@ mod tests {
         assert!(!find_flag(key).unwrap().default_enabled);
         assert!(!is_global_only(key));
         assert!(
-            super::super::security_readiness_service::CAPABILITIES.contains(&"mcp:code-mode-v1")
+            !super::super::security_readiness_service::CAPABILITIES.contains(&"mcp:code-mode-v1")
         );
         let memberships = [member("org", OrgRole::Member)];
         let allow = override_row(Some("org"), key, FlagTargetKind::Org, None, true);

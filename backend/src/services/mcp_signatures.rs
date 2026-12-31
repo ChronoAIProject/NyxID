@@ -234,14 +234,14 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn required_then_optional_in_name_order() {
+    fn keys_sort_by_utf8_bytes_regardless_of_required() {
         let schema = json!({"type":"object","properties":{
             "state":{"enum":["open","closed","all"]},"repo":{"type":"string"},
             "owner":{"type":"string"},"per_page":{"type":"integer"}
         },"required":["repo","owner"]});
         assert_eq!(
             signature(&schema),
-            r#"{ owner: string; repo: string; per_page?: number; state?: "open" | "closed" | "all" }"#
+            r#"{ owner: string; per_page?: number; repo: string; state?: "open" | "closed" | "all" }"#
         );
     }
 
@@ -269,11 +269,11 @@ mod tests {
     }
 
     #[test]
-    fn long_enums_keep_a_string_fallback() {
+    fn enums_keep_every_literal() {
         let schema = json!({"enum":["a","b","c","d","e","f","g","h","i"]});
         assert_eq!(
             signature(&schema),
-            r#""a" | "b" | "c" | "d" | "e" | "f" | "g" | "h" | string"#
+            r#""a" | "b" | "c" | "d" | "e" | "f" | "g" | "h" | "i""#
         );
     }
 
@@ -290,19 +290,16 @@ mod tests {
     }
 
     #[test]
-    fn nested_objects_stop_at_three_levels() {
+    fn depth_four_replaces_the_whole_argument() {
         let mut schema = json!({"type":"string"});
         for _ in 0..4 {
             schema = json!({"properties":{"x":schema}});
         }
-        assert_eq!(
-            signature(&schema),
-            "{ x?: { x?: { x?: Record<string, unknown> } } }"
-        );
+        assert_eq!(signature(&schema), RECORD);
     }
 
     #[test]
-    fn unions_have_a_member_limit() {
+    fn unions_render_every_member_or_become_unknown() {
         for keyword in ["anyOf", "oneOf"] {
             assert_eq!(
                 signature(&json!({keyword:[{"type":"null"},{"type":"string"}]})),
@@ -310,6 +307,10 @@ mod tests {
             );
             assert_eq!(
                 signature(&json!({keyword:vec![json!({"type":"number"});6]})),
+                "number | number | number | number | number | number"
+            );
+            assert_eq!(
+                signature(&json!({keyword:[{"type":"null"},{"$ref":"#/unknown"}]})),
                 "unknown"
             );
         }
@@ -336,14 +337,12 @@ mod tests {
     }
 
     #[test]
-    fn length_limit_keeps_whole_properties() {
+    fn long_arguments_never_drop_required_keys() {
         let properties = (0..100)
             .map(|n| (format!("field{n:02}"), json!({"type":"string"})))
             .collect::<serde_json::Map<_, _>>();
         let output = signature(&json!({"properties":properties,"required":["field99"]}));
-        assert!(output.starts_with("{ field99: string; field00?: string; "));
-        assert!(output.ends_with("; [key: string]: unknown }"));
-        assert!(output.len() <= 512);
+        assert_eq!(output, RECORD);
     }
 
     #[test]
@@ -380,8 +379,105 @@ mod tests {
         }
         let schema = json!({"properties":{"a":deep,"b":{"enum":["長".repeat(50000)]}}});
         let output = signature(&schema);
-        assert!(output.len() <= 512);
-        assert!(output.starts_with("{ a?: unknown[]"));
-        assert!(output.ends_with("[key: string]: unknown }"));
+        assert_eq!(output, RECORD);
+    }
+
+    #[test]
+    fn required_keys_without_properties_are_still_required() {
+        assert_eq!(
+            signature(
+                &json!({"type":"object","properties":{"a":{"type":"boolean"}},"required":["z"]})
+            ),
+            "{ a?: boolean; z: unknown }"
+        );
+        assert_eq!(
+            signature(&json!({"type":"object","required":["id"]})),
+            "{ id: unknown }"
+        );
+    }
+
+    #[test]
+    fn unconstrained_values_accept_scalars_below_the_argument() {
+        for empty in [json!({}), json!(true)] {
+            assert_eq!(signature(&empty), RECORD);
+            let schema = json!({"properties":{"values":{"type":"array","items":empty},"x":empty}});
+            assert_eq!(signature(&schema), "{ values?: unknown[]; x?: unknown }");
+        }
+    }
+
+    #[test]
+    fn history_and_guest_append_keep_constrained_types() {
+        let history = crate::services::assistant_nyxagent::conversation_history_definition();
+        assert_eq!(
+            signature(&history.input_schema),
+            "{ before_seq?: number; limit?: number; offset?: number }"
+        );
+        let append = json!({
+            "type":"object", "additionalProperties":false,
+            "properties":{
+                "majorDimension":{"type":"string","enum":["ROWS"]},
+                "values":{"type":"array","minItems":1,"maxItems":1,"items":{
+                    "type":"array","minItems":1,"maxItems":10,
+                    "items":{"anyOf":[{"type":"string"},{"type":"number"},{"type":"boolean"}]}
+                }}
+            }, "required":["values"]
+        });
+        assert_eq!(
+            signature(&append),
+            r#"{ majorDimension?: "ROWS"; values: (string | number | boolean)[][] }"#
+        );
+        for keyword in [
+            "minLength",
+            "maxLength",
+            "pattern",
+            "format",
+            "contentEncoding",
+            "contentMediaType",
+            "readOnly",
+            "writeOnly",
+            "title",
+            "description",
+            "deprecated",
+            "examples",
+            "default",
+            "exclusiveMinimum",
+            "exclusiveMaximum",
+            "multipleOf",
+            "uniqueItems",
+            "minProperties",
+            "maxProperties",
+        ] {
+            assert_eq!(
+                signature(&json!({"type":"string",keyword:true})),
+                "string",
+                "{keyword}"
+            );
+        }
+    }
+
+    #[test]
+    fn upload_and_message_required_alternatives_preserve_properties() {
+        for keyword in ["oneOf", "anyOf"] {
+            let mut schema = json!({"type":"object","properties":{
+                "attachment_id":{"type":"string","format":"uuid"},
+                "body":{"type":"string","contentEncoding":"base64"}
+            },keyword:[{"required":["attachment_id"]},{"required":["body"]}]});
+            assert_eq!(
+                signature(&schema),
+                "{ attachment_id?: string; body?: string }"
+            );
+            schema[keyword][0]["type"] = json!("string");
+            assert_eq!(signature(&schema), "unknown");
+        }
+    }
+
+    #[test]
+    fn limits_apply_to_whole_arguments_in_bytes() {
+        let schema = |n| json!({"properties":{"a":{"enum":["長".repeat(166) + &"x".repeat(n)]}},"required":["a"]});
+        assert_eq!(signature(&schema(4)).len(), 511);
+        assert_eq!(signature(&schema(5)).len(), 512);
+        assert_eq!(signature(&schema(6)), RECORD);
+        let huge = json!({"properties":{"a":{"enum":vec!["choice";100]},"b":{"type":"integer"}},"required":["b"]});
+        assert_eq!(signature(&huge), RECORD);
     }
 }
