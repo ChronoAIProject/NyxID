@@ -639,6 +639,31 @@ describe("KeysPage", () => {
     expect(screen.getByTestId("add-key-dialog")).toBeInTheDocument();
   });
 
+  it("offers image consent only on the personal connection missing a grant", async () => {
+    const connection = makeKey({
+      id: "selected",
+      api_key_id: "selected-key",
+      catalog_service_slug: "api-twitter",
+      credential_type: "oauth2",
+      auth_method: "oauth2",
+      granted_scopes: null,
+    });
+    state.keys = [
+      connection,
+      ...["media.write", "media"].map((scope) => ({
+        ...connection,
+        id: scope,
+        api_key_id: scope,
+        granted_scopes: ["tweet.read", "users.read", "tweet.write", scope],
+      })),
+    ];
+    render(<KeysPage />);
+    await expandConnections();
+    expect(screen.getByText("This connection cannot send images yet")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Allow images" }));
+    expect(screen.getByTestId("add-key-dialog")).toHaveAttribute("data-reconnect", "selected");
+  });
+
   it("opens reconnect mode from a recoverable OAuth service card without navigating", async () => {
     const user = userEvent.setup();
     state.keys = [

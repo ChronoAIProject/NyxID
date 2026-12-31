@@ -2351,6 +2351,7 @@ fn ensure_callback_user_matches_state(
 
 #[cfg(test)]
 mod tests {
+    mod image_consent;
     mod legacy_device_codes;
     mod session_recovery;
 

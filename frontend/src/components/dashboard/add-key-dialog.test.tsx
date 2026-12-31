@@ -1484,6 +1484,32 @@ describe("AddKeyDialog — managed OAuth popup", () => {
     } as unknown as Window;
   }
 
+  it.each(["1cc_", "2cc_"])("requires a guarded image consent launch (%s)", async (prefix) => {
+    catalog.entries = [{
+      ...OAUTH_ENTRY, slug: "api-twitter", name: "X", default_scopes: ["dm.read", "dm.write", "media.write"],
+    }];
+    const url = `https://provider.example/authorize?state=${prefix}${nonce}`;
+    initiateOAuthMutateAsync.mockResolvedValue({ authorization_url: url, attempt_nonce: nonce });
+    vi.spyOn(window, "open").mockReturnValue(null);
+    const key = makeReconnectKey({
+      status: "active", catalog_service_slug: "api-twitter", granted_scopes: null,
+    });
+    const props = { imageConsent: true };
+    render(<AddKeyDialog open onOpenChange={vi.fn()} reconnectKey={key} {...props} />);
+    await userEvent.click(screen.getByRole("button", { name: "Allow images" }));
+    expect(initiateOAuthMutateAsync).toHaveBeenCalledWith({
+      providerId: "provider-oauth", keyId: key.id, flow: "cc",
+      scopeOverride: ["tweet.read", "users.read", "tweet.write", "media"],
+    });
+    if (prefix === "1cc_") {
+      expect(await screen.findByText("Failed to start OAuth flow")).toBeVisible();
+      expect(screen.queryByRole("link", { name: /Open X/i })).toBeNull();
+    } else {
+      expect(await screen.findByRole("link", { name: /Open X/i })).toHaveAttribute("href", url);
+    }
+    expect(mockApiDelete).not.toHaveBeenCalled();
+  });
+
   it("opens synchronously and sends only the chat flow contract", async () => {
     catalog.entries = [OAUTH_ENTRY];
     const popup = popupWindow();
