@@ -318,7 +318,12 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
         if (action.kind === "recurring") {
           z.union([z.object({ deleted: z.literal(true) }), z.object({ enabled: z.boolean(), revision: z.number().positive() })]).parse(response);
         }
-        if (action.kind === "confirm_answer") return z.object({ outcome: z.enum(["sent", "settled", "changed", "refused"]) }).parse(response).outcome;
+        if (action.kind === "confirm_answer") {
+          const { outcome, reason } = z.object({
+            outcome: z.enum(["sent", "settled", "changed", "refused"]), reason: z.string().optional(),
+          }).parse(response);
+          return outcome === "refused" && reason === "person_required" ? reason : outcome;
+        }
         if (action.kind === "remove_agent" || action.kind === "restore_agent" || action.kind === "change_role" || action.kind === "leave" || action.kind === "start_limit" || action.kind === "archive" ||
           action.kind === "restore" || (action.kind === "workspace_action" && action.expected !== "copy")) z.object({ ok: z.literal(true) }).parse(response);
       } catch (error) {
@@ -404,7 +409,7 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
   });
 }
 
-type LiveState = "connecting" | "live" | "reconnecting" | "limited" | "refused";
+export type LiveState = "connecting" | "live" | "reconnecting" | "limited" | "refused";
 export function useWorkspaceStream({ user, revision, workspace }: Board, initial?: string | null, snapshotOnly = false) {
   const onlySnapshot = useEffectEvent(() => snapshotOnly);
   const client = useQueryClient();

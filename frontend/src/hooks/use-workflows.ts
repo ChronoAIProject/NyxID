@@ -29,14 +29,56 @@ export type WorkflowAction =
   | { kind: "start"; id: string; number: number; needs: Inputs; title?: string };
 
 type Result = { isEnabled: boolean; isSuccess: boolean; isError: boolean; error: unknown;
-  interrupted?: boolean; refetch: () => Promise<unknown> };
+  interrupted?: boolean; isFetchNextPageError?: boolean; data?: unknown; refetch: () => Promise<unknown> };
 
-function section(...queries: Result[]) {
+type Missing = "workflow" | "version" | "run" | "unavailable";
+export type WorkflowError = Missing | "denied" | "error";
+
+export function workflowError(error: unknown, missing: Missing = "unavailable"): WorkflowError {
+  if (error instanceof ApiError) {
+    if (error.status === 403) return "denied";
+    if (error.status === 404) return missing;
+  }
+  return "error";
+}
+
+export function workflowMessage(error: WorkflowError) {
+  switch (error) {
+    case "denied": return t("You don’t have access to this workspace or action.");
+    case "workflow": return t("Workflow not found.");
+    case "version": return t("Version not found.");
+    case "run": return t("Run not found.");
+    case "unavailable": return t("Workflows are not available here.");
+    case "error": return t("Couldn’t load workflows.");
+  }
+}
+
+export function retryable(error: WorkflowError) {
+  return error === "error" || error === "unavailable";
+}
+
+// Only a failed cursor can leave earlier pages visible. A refusal or a
+// failed refresh of the data itself must still hide cached rows.
+function retained(query: Result) {
+  const error = query.error;
+  return !!query.isFetchNextPageError && !!query.data &&
+    (!(error instanceof ApiError) || error.status === 0 || error.status === 429 || error.status >= 500);
+}
+
+function loaded<T>(query: Result & { rows: T[] }) {
+  return query.isEnabled && (query.isSuccess || retained(query)) ? query.rows : [];
+}
+
+function primaryError(issues: WorkflowError[]): WorkflowError {
+  return issues.includes("denied") ? "denied" : issues.find(e => e !== "error") ?? "error";
+}
+
+function section(missing: Missing, ...queries: Result[]) {
   const active = queries.filter(q => q.isEnabled);
   const errors = active.filter(q => q.isError || q.interrupted);
   if (!errors.length && active.every(q => q.isSuccess)) return;
-  const unavailable = errors.some(q => q.error instanceof ApiError && q.error.status === 404);
-  return { loading: !errors.length, unavailable, retry: () => errors.forEach(retryWorkspaceRead) };
+  const issues = errors.map(q => workflowError(q.error, missing));
+  return { loading: !errors.length, error: primaryError(issues), retry: () => errors.forEach(retryWorkspaceRead) };
 }
 export type Section = ReturnType<typeof section>;
 
@@ -48,10 +90,11 @@ export type WorkflowService = {
   runVersion?: Section;
   title?: Section;
   directory?: Section;
+  versions?: Section;
   library?: Section;
   pages?: WorkspacePages[];
   data?: WorkflowData;
-  error?: "unavailable" | "error";
+  error?: WorkflowError;
   retry: () => void;
   change: (action: WorkflowAction) => Promise<string | undefined>;
   verify: (id: string) => Promise<Verification>;
@@ -73,7 +116,8 @@ function candidates(members: z.infer<typeof member>[], agents: z.infer<typeof ag
         ownerId: shared ? workspace : a.owner.id, eligible: !!owner && !a.removed && a.enabled && a.state === "active",
         supports: a.supports, capabilities: a.capabilities };
     }),
-    ...departments.map(d => ({ type: "department" as const, id: d.id, name: d.name, eligible: d.state === "active" })),
+    ...departments.map(d => ({ type: "department" as const, id: d.id, name: d.name,
+      eligible: d.state === "active" && d.routing !== "unknown" })),
   ];
 }
 
@@ -84,7 +128,13 @@ function useGraphVersion(board: Board, g?: Graph) {
   const v = query.isSuccess ? query.data : undefined;
   const matches = v && v.contract_id === id && v.number === number && v.hash === g?.contract.hash;
   return { version: matches ? v : undefined, state: v && !matches
-    ? { loading: false, unavailable: false, retry: () => void query.refetch() } : section(query) };
+    ? { loading: false, error: "error" as const, retry: () => void query.refetch() } : section("version", query) };
+}
+
+// A contract retains its original built_in key even after a custom
+// version is published. Match the version itself before translating choices.
+export function fromLibrary(library: WorkflowData["library"], hash: string) {
+  return library.some(b => b.version.hash === hash);
 }
 
 export function useDecisionRelease(board: Board, item: Item | undefined, enabled: boolean) {
@@ -92,6 +142,7 @@ export function useDecisionRelease(board: Board, item: Item | undefined, enabled
   const map = useWorkspaceRead({ ...board, view: "contract_graph", item: runId }, graph, { enabled: !!runId });
   const g = runId && map.isSuccess && map.data.run?.work_item_id === runId ? map.data : undefined;
   const { version: v } = useGraphVersion(board, g);
+  const library = useWorkspacePages({ ...board, view: "built_in_contracts" }, builtIn, { enabled: !!runId });
   return (ask: string, choices?: string[]) => {
     if (!item || !g || !v || !choices) return;
     const nodes = g.nodes.filter(n => n.ask_id === ask && n.work_item_id === item.id && n.state === "waiting");
@@ -99,7 +150,7 @@ export function useDecisionRelease(board: Board, item: Item | undefined, enabled
     if (!node || !item.step || item.step.number !== node.number || item.step.name !== node.name ||
         (item.step.role && node.role !== item.step.role) || choices.length !== node.options?.length ||
         choices.some((choice, i) => choice !== node.options?.[i])) return;
-    return releaseFor(g, node, v);
+    return { release: releaseFor(g, node, v), template: fromLibrary(loaded(library), v.hash) };
   };
 }
 
@@ -110,7 +161,7 @@ export function useWorkflows(board: Board, page: Page, work: Item[], organizatio
   const detail = !!id && !runId;
   const list = !id && !runId && !page.builtin;
   const contracts = useWorkspacePages({ ...board, view: "contracts" }, contract, { enabled: list });
-  const library = useWorkspacePages({ ...board, view: "built_in_contracts" }, builtIn, { enabled: list || !!page.builtin });
+  const library = useWorkspacePages({ ...board, view: "built_in_contracts" }, builtIn);
   const selected = useWorkspaceRead({ ...board, view: "contract", filters: { contract: id } }, contract, { enabled: detail });
   const versions = useWorkspacePages({ ...board, view: "contract_versions", filters: { contract: id } }, version, { enabled: detail });
   const number = page.version ?? selected.data?.approved_version ?? selected.data?.newest_version;
@@ -131,12 +182,13 @@ export function useWorkflows(board: Board, page: Page, work: Item[], organizatio
   const queries = [selected, versions, older, info, map, ...(page.builtin ? [library] : [])]
     .filter(q => q.isEnabled);
   const pages = [contracts, library, versions, members, agents, departments, history]
-    .filter(q => q.isEnabled && q.hasNextPage);
-  const failures = queries.filter(q => q.isError);
+    .filter(q => q.isEnabled && q.hasNextPage && !q.isError && (q !== library || list || !!page.builtin));
+  const failures = queries.filter(q => q.isError && !retained(q));
   const interrupted = queries.some(q => "interrupted" in q && q.interrupted);
-  const unavailable = failures.some(q => q.error instanceof ApiError && q.error.status === 404);
+  const issues = failures.map(q => workflowError(q.error, q === older ? "version" :
+    q === selected || q === versions ? "workflow" : q === library ? "unavailable" : "run"));
   const recent = work.flatMap(item => item.contract ? [{ ...item.contract, work_item_id: item.id, title: item.title }] : []);
-  const contractRows = detail && selected.data ? [selected.data] : list && contracts.isSuccess ? contracts.rows : [];
+  const contractRows = detail && selected.data ? [selected.data] : list ? loaded(contracts) : [];
   const rows = !detail ? [] : missing && older.data ? [older.data, ...versions.rows] : versions.rows;
   const mismatch = contractRows.some(c => c.workspace_id !== board.workspace || (detail && c.id !== id)) ||
     rows.some(v => v.contract_id !== id) || (missing && older.data && older.data.number !== number) ||
@@ -145,16 +197,16 @@ export function useWorkflows(board: Board, page: Page, work: Item[], organizatio
   const authorityGuard = guard(board, true);
   return {
     pages, board,
-    directory: section(contracts), library: section(library), roster: section(agents, members, departments),
-    history: section(history), title: section(title), runVersion: runVersion.state,
+    directory: section("unavailable", contracts), library: section("unavailable", library),
+    versions: section("workflow", versions), roster: section("unavailable", agents, members, departments),
+    history: section("run", history), title: section("run", title), runVersion: runVersion.state,
     retry: () => { for (const q of failures.length ? failures : queries) retryWorkspaceRead(q); },
-    error: unavailable ? "unavailable" : failures.length || mismatch || interrupted ? "error" : undefined,
-    data: queries.some(q => !q.isSuccess) ? undefined : {
-      contracts: contractRows, versions: rows, library: library.isEnabled && library.isSuccess ? library.rows : [], recent,
-      people: candidates(members.isSuccess ? members.rows : [], agents.isSuccess ? agents.rows : [],
-        departments.isSuccess ? departments.rows : [], board.workspace, organization),
+    error: issues.length || mismatch || interrupted ? primaryError(issues) : undefined,
+    data: queries.some(q => !q.isSuccess && !retained(q)) ? undefined : {
+      contracts: contractRows, versions: rows, library: loaded(library), recent,
+      people: candidates(loaded(members), loaded(agents), loaded(departments), board.workspace, organization),
       current: info.data && map.data && {
-        info: info.data, graph: map.data, history: history.isSuccess ? history.rows : [], version: runVersion.version,
+        info: info.data, graph: map.data, history: loaded(history), version: runVersion.version,
         title: title.isSuccess && title.data.title.trim() ? title.data.title : t("Run details"),
       },
     },

@@ -11,13 +11,20 @@ import { binding, provenPromises, knownInput, type Candidate, type Inputs, type 
 import { AssistantButton as Button } from "../ui/button";
 import { isolate, nameOf, words } from "./words";
 
+export type Draft = {
+  start?: { title: string; inputs: string[] };
+  approve?: { roles: string[]; checks: string[] };
+};
+
 type Props = {
+  draft?: Draft;
+  roleConflict?: boolean;
   version: Version;
   submit: (action: WorkflowAction) => Promise<void>;
   cancel: () => void;
   error?: string;
   field?: string;
-  onEdit?: () => void;
+  onEdit?: (changes: Draft) => void;
 };
 
 function Footer({ cancel, busy, label, error, disabled }: Pick<Props, "cancel" | "error"> & { busy: boolean; label: string; disabled?: boolean }) {
@@ -36,7 +43,10 @@ function inputValue(need: Need, raw: string) {
   switch (need.type) {
     case "choice": return need.choices?.includes(value) ? value : undefined;
     case "yes_no": return value === "yes" ? true : value === "no" ? false : undefined;
-    case "number": return Number.isFinite(Number(value)) ? Number(value) : undefined;
+    case "number": {
+      const number = Number(value);
+      return /^-?\d+$/.test(value.trim()) && Number.isSafeInteger(number) ? number : undefined;
+    }
     case "commit": return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value) ? value : undefined;
     case "url": {
       if (!/^https:\/\/[^/\s\\?#]+/i.test(value) || value.length > 2048 || /[\s\\]/.test(value) ||
@@ -47,9 +57,9 @@ function inputValue(need: Need, raw: string) {
   }
 }
 
-export function StartForm({ version: v, submit, field, onEdit, ...rest }: Props) {
+export function StartForm({ version: v, submit, field, draft, onEdit, ...rest }: Props) {
   const needs = v.outline.needs;
-  const form = useAppForm({ defaultValues: { title: "", inputs: needs.map(() => "") } });
+  const form = useAppForm({ defaultValues: draft?.start ?? { title: "", inputs: needs.map(() => "") } });
   const group = useId();
   const [attempted, setAttempted] = useState(false);
   const start = form.handleSubmit(async ({ title, inputs }) => {
@@ -65,7 +75,7 @@ export function StartForm({ version: v, submit, field, onEdit, ...rest }: Props)
     if (errors.length) return;
     await submit({ kind: "start", id: v.contract_id!, number: v.number, needs: Object.fromEntries(entries), title: title.trim() || undefined });
   });
-  return <form onChange={onEdit} className="space-y-4" onSubmit={event => void start(event)} noValidate>
+  return <form onChange={() => onEdit?.({ start: form.getValues() })} className="space-y-4" onSubmit={event => void start(event)} noValidate>
     <Label className="block space-y-2"><span>{t("Run title (optional)")}</span><Input maxLength={200} {...form.register("title")} /></Label>
     {needs.map((need, i) => {
       const refused = field === "/needs/" + need.name;
@@ -81,7 +91,7 @@ export function StartForm({ version: v, submit, field, onEdit, ...rest }: Props)
           {need.type === "choice" ? need.choices?.map(c => <option key={c} value={c}>{words(c)}</option>) :
             <><option value="yes">{t("Yes")}</option><option value="no">{t("No")}</option></>}
         </NativeSelect> : need.type === "text" || !knownInput(need.type) ? <Textarea {...input} /> :
-          <Input {...input} type={need.type === "number" ? "number" : "text"} step="any" />}
+          <Input {...input} type="text" inputMode={need.type === "number" ? "decimal" : undefined} />}
         {invalid && <FieldHelp id={id + "-error"} role="alert" className="block text-stop">
           {need.type === "commit" ? t("Paste the full 40-character or 64-character commit hash using digits 0 to 9 and lowercase letters a to f.") :
             need.type === "url" ? t("Use an HTTPS address without spaces or sign-in details.") : t("Enter a valid value.")}
@@ -92,12 +102,12 @@ export function StartForm({ version: v, submit, field, onEdit, ...rest }: Props)
   </form>;
 }
 
-export function ApproveForm({ version: v, people, submit, field, onEdit, ...rest }: Props & { people: Candidate[] }) {
+export function ApproveForm({ version: v, people, submit, field, draft, roleConflict, onEdit, ...rest }: Props & { people: Candidate[] }) {
   const { roles, commands } = v.outline;
   const proven = provenPromises(v);
   const unproven = v.promises.filter(p => !proven.includes(p));
   const approval = v.approval?.hash === v.hash ? v.approval : undefined;
-  const form = useAppForm({ defaultValues: {
+  const form = useAppForm({ defaultValues: draft?.approve ?? {
     roles: roles.map(r => approval?.roles[r.name]?.id ?? ""),
     checks: commands.map(c => approval?.checks[c] ?? ""),
   } });
@@ -148,13 +158,14 @@ export function ApproveForm({ version: v, people, submit, field, onEdit, ...rest
     });
     await submit({ kind: "approve", id: v.contract_id!, number: v.number, binding: result });
   });
-  return <form onChange={onEdit} className="space-y-4" onSubmit={event => void approve(event)} noValidate>
+  return <form onChange={() => onEdit?.({ approve: form.getValues() })} className="space-y-4" onSubmit={event => void approve(event)} noValidate>
     <p className="type-body">{t("Choose who handles each role when a member starts this version. Approving lets members start new runs, and nothing runs yet.")}</p>
     {fields.map(({ name, title, help, options }, i) => {
       const refused = field === (i < roles.length ? "/roles/" + roles[i]!.name : "/checks/" + commands[i - roles.length]);
       const person = current.picked[i];
       const id = group + i;
-      const error = refused ? t("Enter a valid value.") : (attempted || !options.length) && current.errors[i];
+      const error = refused ? (roleConflict ? t("Choose someone independent of the other role.") : t("Enter a valid value."))
+        : (attempted || !options.length) && current.errors[i];
       return <div key={name} className="space-y-1.5">
         <Label htmlFor={id} className="block text-foreground"><bdi>{title}</bdi></Label>
         <FieldHelp id={id + "-help"} className="block"><bdi>{help}</bdi></FieldHelp>

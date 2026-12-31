@@ -864,17 +864,25 @@ The optional **Workflows** view (`workflows=1`) requires the
 opens the ordinary workspace and the tab is absent. The fifth label fits on
 a phone by hiding the icons and allowing the switch to wrap. Reads and
 changes go through the [workspace route](14-guild.md#assistant-workspaces).
-An unavailable service shows a retry action without sample data. Recent
+An unavailable service shows a retry action without sample data. A 403
+explains the access denial without offering a retry. A 404 for a workflow,
+version or run identifies the missing record. These rules also apply to
+history verification. A temporary error loading more rows leaves the
+earlier pages visible beside a retry for the same cursor. Recent
 runs come from the loaded pages of newest work, including closed items.
 Their cursor and retry state are separate from the task list. The workspace
-owner, role, state and stop notice remain visible on this tab.
+owner, role, state and stop notice remain visible on this tab. The list,
+version and run share the board’s live update status, including reconnection
+and automatic retries at the stream limit.
 Links retain `workspace` and `workflows=1`. Use `run` with a work item ID,
 `contract` with an optional positive `version`, or `builtin` with the library
 key. The optional `example` selects `all_good` or `changes_once`. The
 optional `step` identifies a node of that graph or the run. A run opened
 from a version retains that version as its return destination. A run
 opened from the list returns directly to the list. Opening a page moves
-focus to its heading. Closing it or a step restores focus to its row or
+focus to its heading. The Workflows heading receives focus without a
+visible outline. Changing only the version keeps focus on the selector.
+Closing a page or step restores focus to its row or
 card when available. A run gets its title from its own item even outside
 the recent list.
 The library, directory, recent runs, names, run title, decision version and
@@ -887,6 +895,10 @@ descriptions and promises use exact translations with the original text
 as fallback. A proof covers program behavior, never the quality of a review.
 Approval shows the role assignments and owners of check agents. Start
 builds fields from the version's inputs and preserves the types of answers.
+A nonblank number must be a whole decimal integer between −9,007,199,254,740,991
+and 9,007,199,254,740,991 inclusive. Start and assignment drafts stay in
+memory per version while the workflow is open. Closing the form or
+publishing another version keeps them. Success clears the submitted draft.
 The inputs are visible before approval. A new input type uses plain text
 for server validation. Assignments are checked again on each edit. No
 approval can be submitted with an empty candidate list. A pending action
@@ -897,11 +909,17 @@ version when the version and approval hashes agree. Archived workflows
 show their state. When a newer version awaits approval, both numbers
 appear in the list. Changing approval affects future runs only. A built
 version can be approved with unproven promises. The approval form counts
-and lists them before submission. Command agents appear only for matching
+and lists them before submission. When the overall proof is false but
+every promise claims proof, both views mark all promises unproven.
+Departments with unknown routing are unavailable. Guild’s independence
+refusal marks the role it identifies and preserves the other choices.
+Command agents appear only for matching
 checks in assignments. A decision for a person needs an active member with
 at least the effective member role.
 
-The workspace map viewport groups steps by `wave`. Arrows connect adjacent
+The workspace map viewport groups steps by `wave`. Fit respects the same
+20% minimum as manual zoom, including on the work map. On a run, planned
+cards show the planned state alongside the role. Arrows connect adjacent
 waves, even when a parallel group wraps onto several rows. Longer
 dependencies and repetitions have separate local references. Keyboard
 activation and the unscaled **Step list** expose the same assignments,
@@ -911,14 +929,19 @@ History shows the object or marks it erased when the service sets `erased`.
 **Verify history** reloads the run and graph first. A match requires the current head
 and one result per entry from one through that head, each following the
 chain or erased. A finished step gets a green mark only for a successful
-known outcome. The list distinguishes sequence, ordering and use of a
+known outcome. Contradictory evidence overrides a successful outcome.
+A check must pass with exit code zero and a review must approve.
+The list distinguishes sequence, ordering and use of a
 result even where the graph summarizes a long list of connections. Unknown
 step, state, wait and evidence kinds show their label without enabling actions for them.
 
 A closed question offers exact choices as buttons followed by confirmation.
 Other questions allow free text even when suggestions are present. The graph
 and the decision show which answer continues the work when the version and
-a unique outline step identify it. A run cannot be assigned or restarted.
+a unique outline step identify it. A version matching a library hash uses
+translated decision labels and continuation hints. The reply always uses
+the original choice. Runs, checks and decisions omit the warning about
+unassigned work. A run cannot be assigned or restarted.
 A decision cannot be assigned or resumed. Check assignments stay bound to
 their command. The item editor offers only the title for runs and steps.
 Cancel remains available under the usual rules. Copy creates ordinary work.
@@ -1464,8 +1487,10 @@ for the unsent entries. After a decision, a valid `return_to` offers
 A [workspace answer](14-guild.md#answers-from-a-private-chat) shows its
 whole proposed text as plain text. Only **Send this answer** or the
 owner’s exact confirmation with the draft code sends it. A question
-notice with a reply code explains how to send the owner’s own text and
-keeps its link to the question. Show the code and its seven-day lifetime
+notice with a reply code explains how to send a listed choice or the
+owner’s own text and keeps its link to the question. If confirmation
+requires a person, direct them to answer on the workspace page.
+Show the code and its seven-day lifetime
 in all three languages. An expired code or draft links to the question
 when available and otherwise to Workspaces.
 Render only the server’s confirmed outcome as success.

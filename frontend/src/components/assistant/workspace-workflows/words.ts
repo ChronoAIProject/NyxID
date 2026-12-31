@@ -7,6 +7,10 @@ export function isolate(value: string) {
   return "\u2068" + value.replace(/\p{Bidi_Control}/gu, "") + "\u2069";
 }
 
+export function choiceLabel(choice: string, template?: boolean) {
+  return isolate(template ? words(choice) : choice);
+}
+
 export function other(value: string) {
   return t("Another kind · {{name}}", { name: isolate(value) });
 }

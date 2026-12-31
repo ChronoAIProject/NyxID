@@ -124,6 +124,20 @@ impl Error {
         let Ok(problem) = parse::<Problem>(bytes) else {
             return fallback;
         };
+        if status == StatusCode::CONFLICT
+            && problem.code == "not_independent"
+            && matches!(context, Some(ResponseContext::Workflow))
+            && let Some(field) = problem
+                .errors
+                .iter()
+                .find(|e| e.field.starts_with("/roles/") && workflows::field(&e.field))
+        {
+            return Self::RequestBody {
+                path: field.field.clone(),
+                reason: "not_independent",
+                expected: Value::Null,
+            };
+        }
         if matches!(status.as_u16(), 400 | 422)
             && let Some(field) = problem.errors.iter().find(|e| match context {
                 Some(ResponseContext::Workflow) => workflows::field(&e.field),
@@ -698,6 +712,8 @@ struct Switch {
 
 #[derive(Deserialize, Serialize)]
 struct Agent {
+    #[serde(default, skip_serializing)]
+    supports: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     removed: Option<AgentRemoval>,
     #[serde(skip_serializing_if = "Option::is_none")]

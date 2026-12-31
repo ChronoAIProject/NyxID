@@ -108,13 +108,17 @@ Only a live workspace or library version with a matching build and source
 hash, a positive proof result and a nonempty list of entirely proven
 promises gets **Proven**. Mixed lists show each result separately.
 A shared copy needs its own build in the destination workspace. Approval
-binds the exact version hash to roles and checks.
+binds the exact version hash to roles and checks. Guild decides whether
+the assignments are independent. On a 409 `not_independent` the workspace
+route passes through a validated role pointer, omitting Guild’s message.
 People making a decision must be active members or higher. Command agents
 need both `commands` in `supports` and the exact `command:<name>` capability.
 They cannot fill ordinary roles or appear in routing choices or the
-coordinator’s roster. Closed questions require one exact choice. Private
-chat uses the existing confirmed answer path. A person-only refusal directs
-the person to the workspace page. The run graph uses `state` for status and
+coordinator’s roster. Closed questions require one exact choice.
+When a question omits `closed` or sets it to false, the person can answer
+in their own words even if the question suggests choices.
+Private chat uses the existing confirmed answer path. A person-only
+refusal directs the person to the workspace page. The run graph uses `state` for status and
 `ordered_in` for the outline state number. A mismatched graph or verification
 cannot describe the current run. The history preserves object bodies,
 including fields added by later services. Erasure leaves the hash and
@@ -482,9 +486,11 @@ In a private owner message, including a verified private channel, NyxBot
 uses `nyxid__workspace_recurring`. Recheck the live personal NyxBot, key,
 source and channel binding. Exclude guests, groups, events, workers, reports
 and automation. Use a [delegated read](../OIDC.md#first-party-workspaces-token)
-for the owner's entered memberships and schedule information. Never add
-runtime scopes. Treat all returned names and text as data. Changes only
-prepare an encrypted, ten-minute owner proposal bound to the workspace,
+for the owner's entered memberships and schedule information. Exclude
+command agents from the list of assignees and recheck the selected agent
+when preparing or confirming the change. Never add runtime scopes. Treat
+all returned names and text as data. Changes only prepare an encrypted,
+ten-minute owner proposal bound to the workspace,
 deployment and exact change. A link contains just the workspace and opaque
 proposal ID. The browser shows a fresh review. Bind confirmation to the
 session and review, claim once before dispatch and recheck membership,
@@ -1995,7 +2001,7 @@ on that part share one receipt in the destination chat.
 
 Only the owner in the original private chat can answer. A human
 reply to the exact question notice or a new message starting with its
-code supplies the question answer verbatim. The server handles it before
+code supplies the question answer. The server handles it before
 model admission. No mode or approval is involved. Exclude guest, group,
 forwarded, automated, truncated and media input. A code binds one notice
 to its chat and, for a channel, its live private destination. Verify the
@@ -2003,9 +2009,14 @@ message origin and the original binding. The last place the owner wrote
 in the shared home thread does not change where a code works.
 
 A question notice carries a Q code for seven days. It holds no decision.
-Accept a space, newline, colon or comma immediately after the code and
-keep everything after that separator verbatim. On expiry link back to the
-question, or to Workspaces if the record has gone.
+Accept a space, newline, colon or comma immediately after the code. Keep
+everything after that separator verbatim for a free-text question. For a
+closed question, seal the choices with the notice. Prefer an exact match,
+then accept a unique match ignoring case and surrounding whitespace.
+Send the original listed choice. If the reply does not identify one choice,
+show the choices and keep the code and expiry unchanged. No decision or
+request is made. On expiry link back to the question, or to Workspaces
+if the record has gone.
 
 If an otherwise private NyxBot chat has a report target, a run ID or
 additional delivery destinations, a browser reply with a code records
@@ -2081,6 +2092,8 @@ A changed revision requires fresh review. The server alone sends the
 [one-answer token](../OIDC.md) and the stored bytes, with the confirmation
 ID as the request key. Retry an unknown result only with those bytes and
 key and a fresh token. Report success only on a matching Guild receipt.
+If the service requires a person, the chat reply and confirmation button
+both direct the owner to answer on the workspace page.
 
 ## Answering workspace asks
 

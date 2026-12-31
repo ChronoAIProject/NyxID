@@ -297,7 +297,7 @@ async fn facts(db: &Database, row: &Job, a: &Access, ask: &Ask) -> Facts<Plan> {
             .await
             .map_err(|e| a.unavailable(e))?;
         team.agents
-            .retain(|agent| !agent.supports.iter().any(|support| support == "commands"));
+            .retain(|agent| !assignment::runs_commands(&agent.supports));
         if team.coordinator.as_ref() != Some(&a.agent) {
             return Err(Reason::Stopped.into());
         }

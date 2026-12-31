@@ -8,17 +8,24 @@ import { translateUi as t } from "@/i18n/use-ui-translation";
 import { knownNode, knownStep, releaseFor, type Candidate, type Graph, type Step, type Version } from "@/schemas/workspace-contracts";
 import { AssistantButton as Button } from "../ui/button";
 import { MapViewport, card, focus } from "../workspace-map/canvas";
-import { isolate, other, nameOf, status, waiting, words } from "./words";
+import { choiceLabel, isolate, other, nameOf, status, waiting, words } from "./words";
 
-type Props = { graph: Graph; version?: Version; people: Candidate[]; workspace?: string;
+type Props = { graph: Graph; template?: boolean; version?: Version; people: Candidate[]; workspace?: string;
   step?: string; onStep?: (step?: string) => void };
+
+function outcome(step: Step) {
+  const e = step.evidence;
+  if (e?.kind === "check" && (!e.passed || e.exit_code !== 0)) return "failed";
+  if (e?.kind === "review" && !e.approved) return "changes";
+  return step.outcome;
+}
 
 function mark(step: Step) {
   switch (step.state) {
     case "done":
-      if (knownNode(step) && ["passed", "approved", "chosen", "done"].includes(step.outcome ?? ""))
+      if (knownNode(step) && ["passed", "approved", "chosen", "done"].includes(outcome(step) ?? ""))
         return <CheckCircle2 className="size-4 shrink-0 text-done" />;
-      return step.outcome === "failed" ? <CircleAlert className="size-4 shrink-0 text-stop" /> :
+      return outcome(step) === "failed" ? <CircleAlert className="size-4 shrink-0 text-stop" /> :
         <Circle className="size-4 shrink-0 text-faint" />;
     case "failed": return <CircleAlert className="size-4 shrink-0 text-stop" />;
     case "waiting": return <Clock3 className="size-4 shrink-0 text-ask" />;
@@ -31,11 +38,12 @@ function stepName(s: Step) {
   return t("{{number}}. {{step}}", { number: s.number, step: isolate(words(s.name)) });
 }
 
-function caption(step: Step) {
+function caption(step: Step, run: boolean) {
   if (!knownStep(step.kind) && !["start", "end"].includes(step.kind)) return other(step.kind);
   if (step.waits_for) return waiting(step.waits_for);
-  if (step.state === "planned" && step.role) return words(step.role);
-  if (step.state === "done" && step.outcome) return status(step.outcome);
+  if (step.state === "planned" && step.role) return run ? [status(step.state), words(step.role)].join(" · ") : words(step.role);
+  const result = outcome(step);
+  if (step.state === "done" && result) return status(result);
   return status(step.state);
 }
 
@@ -50,7 +58,7 @@ function Commit({ value }: { value: string }) {
   </span>;
 }
 
-function Evidence({ step, people, dialog }: { step: Step; people: Candidate[]; dialog?: boolean }) {
+function Evidence({ step, people, dialog, template }: { step: Step; template?: boolean; people: Candidate[]; dialog?: boolean }) {
   const Heading = dialog ? "h3" : "h5";
   const e = step.evidence;
   if (!e) return <p className="type-secondary text-faint">{t("No evidence yet.")}</p>;
@@ -68,12 +76,12 @@ function Evidence({ step, people, dialog }: { step: Step; people: Candidate[]; d
       {e.cut && <p>{t("Only part of the review is shown.")}</p>}
     </>}
     {e.kind === "check" && <>
-      <p><code>{e.command}</code> · {e.passed ? t("Passed") : t("Failed")}</p>
+      <p><code>{e.command}</code> · {outcome(step) === "failed" ? t("Failed") : t("Passed")}</p>
       <p>{t("Exit code {{code}} · {{ms}} ms", { code: e.exit_code, ms: e.duration_ms })}</p>
       {e.commit && <p>{t("Commit")} <Commit key={e.commit} value={e.commit} /></p>}
       <p>{t("Raw output hash")} <code>{e.output_sha256}</code></p>
     </>}
-    {e.kind === "decide" && <p><bdi>{words(e.choice)}</bdi> · {workspaceDate(e.at)}</p>}
+    {e.kind === "decide" && <p><bdi>{template ? words(e.choice) : e.choice}</bdi> · {workspaceDate(e.at)}</p>}
     {"run_id" in e && e.run_id && <p className="type-secondary text-faint">{e.run_id}</p>}
   </section>;
 }
@@ -83,7 +91,8 @@ function repeatOf(graph: Graph, step: Step) {
     n.name === step.name && n.kind === step.kind && n.role === step.role && n.wave !== step.wave);
 }
 
-function Details({ step, graph, version, people, workspace, dialog }: Omit<Props, "step"> & { step: Step; dialog?: boolean }) {
+function Details({ step, graph, version, people, workspace, dialog, template }: Omit<Props, "step"> & { step: Step; dialog?: boolean }) {
+  const result = outcome(step);
   const release = releaseFor(graph, step, version);
   const ref = (id: string) => {
     const row = graph.nodes.find(n => n.id === id);
@@ -94,7 +103,7 @@ function Details({ step, graph, version, people, workspace, dialog }: Omit<Props
   const before = graph.edges.filter(e => e.to === step.id);
   const next = graph.edges.filter(e => e.from === step.id).map(e => ref(e.to));
   return <div className="space-y-2 type-body [overflow-wrap:anywhere]">
-    <p className="flex items-center gap-2">{mark(step)}{status(step.state)}{step.outcome && step.outcome !== step.state && <> · {status(step.outcome)}</>}</p>
+    <p className="flex items-center gap-2">{mark(step)}{status(step.state)}{result && result !== step.state && <> · {status(result)}</>}</p>
     {step.kind === "check" && <p>{t("Automated check")}</p>}
     {step.role && <p><bdi>{words(step.role)}</bdi></p>}
     {!!parallel.length && <p>{t("In parallel with {{steps}}", { steps: parallel.map(s => ref(s.id)).join(", ") })}</p>}
@@ -110,13 +119,13 @@ function Details({ step, graph, version, people, workspace, dialog }: Omit<Props
     })}
     {!!next.length && <p>{t("Next · {{steps}}", { steps: next.join(", ") })}</p>}
     {step.replaced_by && <p>{t("Replaced by {{step}}", { step: ref(step.replaced_by) })}</p>}
-    {!!step.options?.length && <p>{t("Choices · {{choices}}", { choices: step.options.map(isolate).join(" / ") })}</p>}
-    {release && <p className="type-body-strong">{t("Continues with {{choice}}", { choice: isolate(release) })}</p>}
+    {!!step.options?.length && <p>{t("Choices · {{choices}}", { choices: step.options.map(c => choiceLabel(c, template)).join(" / ") })}</p>}
+    {release && <p className="type-body-strong">{t("Continues with {{choice}}", { choice: choiceLabel(release, template) })}</p>}
     {step.subject && <p>{t("Result from {{step}}", { step: ref(step.subject.of) })}
       {step.subject.commit && (step.evidence?.kind !== "check" || step.subject.commit !== step.evidence.commit) &&
         <Commit key={step.subject.commit} value={step.subject.commit} />}
       {step.subject.digest && <code className="block">{step.subject.digest}</code>}</p>}
-    {graph.run && <Evidence dialog={dialog} step={step} people={people} />}
+    {graph.run && <Evidence template={template} dialog={dialog} step={step} people={people} />}
     {workspace && knownNode(step) && step.work_item_id && <Link className="type-action-link text-violet-deep" to="/assistant/workspaces"
       search={{ workspace, item: step.work_item_id, ask: step.ask_id }}>{step.key || t("Open work")}</Link>}
   </div>;
@@ -163,7 +172,8 @@ function Arrows({ graph, waves }: { graph: Graph; waves: Map<string, number> }) 
   </svg>;
 }
 
-function Waves({ graph, version, rows, columns, select, people }: {
+function Waves({ graph, version, rows, columns, select, people, template }: {
+  template?: boolean;
   graph: Graph; version?: Version; people: Candidate[]; rows: Step[][]; columns: number; select: (node: Step) => void;
 }) {
   const waves = new Map(rows.flatMap((row, i) => row.map(s => [s.id, i] as const)));
@@ -183,10 +193,10 @@ function Waves({ graph, version, rows, columns, select, people }: {
           className={cn("assistant-ui", card, focus, "flex flex-col justify-center gap-1 overflow-hidden px-3 py-2 text-left [overflow-wrap:anywhere] hover:bg-overlay",
             (step.waits_for || step.state === "waiting") && "border-ask")}>
           <span className="flex w-full items-center gap-2 type-assistant-row-title">{mark(step)}<bdi>{stepName(step)}</bdi></span>
-          <span className="max-w-full type-secondary text-muted-foreground">{caption(step)}</span>
+          <span className="max-w-full type-secondary text-muted-foreground">{caption(step, !!graph.run)}</span>
           {step.who && <bdi className="max-w-full type-secondary text-muted-foreground">{nameOf(people, step.who)}</bdi>}
           {row.length > columns && <span className="type-secondary text-muted-foreground">{t("Parallel steps · {{numbers}}", { numbers: row.map(n => n.number).join(", ") })}</span>}
-          {release && <span className="max-w-full type-secondary text-violet-deep">{t("Continues with {{choice}}", { choice: isolate(release) })}</span>}
+          {release && <span className="max-w-full type-secondary text-violet-deep">{t("Continues with {{choice}}", { choice: choiceLabel(release, template) })}</span>}
           {repeat && <span className="type-secondary text-violet-deep"><RotateCcw className="mr-1 inline size-3" />{t("Repeat of step {{number}}", { number: repeat.number })}</span>}
           {note && <span className="max-w-full type-secondary text-violet-deep">{note}</span>}
         </button>;
@@ -226,7 +236,7 @@ export function WorkflowGraph(props: Props) {
           <h4 className="mb-2 type-assistant-row-title"><bdi>{stepName(step)}</bdi></h4>
           <Details {...props} step={step} />
         </li>)}</ol>
-        : <Waves graph={graph} version={props.version} rows={rows} people={props.people} columns={columns} select={s => select(s.id)} />}
+        : <Waves template={props.template} graph={graph} version={props.version} rows={rows} people={props.people} columns={columns} select={s => select(s.id)} />}
     </MapViewport>
     <Dialog open={!!node} onOpenChange={open => { if (!open) select(undefined); }}>
       <DialogContent className="bg-panel md:max-h-[85dvh] [overflow-wrap:anywhere]" aria-describedby={undefined}

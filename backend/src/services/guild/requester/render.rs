@@ -295,6 +295,7 @@ pub(in crate::services::guild) async fn directed(
 
 mod notice;
 pub(super) use notice::Notice;
+pub(crate) use notice::choice_prompt;
 
 pub(super) enum Update {
     Work { title: String, data: Value },

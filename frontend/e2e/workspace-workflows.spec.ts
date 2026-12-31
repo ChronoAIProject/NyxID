@@ -16,6 +16,8 @@ async function open(page: Page, theme: string, language = "en", target?: string)
     const file = "/src/test/fixtures/workflows.ts";
     const { workflowExamples } = await import(file) as typeof import("../src/test/fixtures/workflows");
     const { contracts, library, versions, people, runs } = workflowExamples(workspace);
+    contracts[0]!.newest_version = 2;
+    versions.push({ ...versions[0]!, number: 2, approval: undefined, examples: [] });
     let added = false;
     const listing = (items: unknown[]) => Response.json({ items, as_of: "0000000000000000001" });
     const { authStore } = window.__nyxApp!;
@@ -122,6 +124,9 @@ for (const width of [1440, 390]) test.describe(width + "px", () => {
     const nav = page.getByRole("navigation", { name: "Workspace view" });
     await expect(nav.getByRole("link")).toHaveCount(5);
     expect(await nav.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    const heading = page.getByRole("heading", { name: "Workflows", exact: true });
+    await expect(heading).toBeFocused();
+    await expect(heading).toHaveCSS("outline-style", "none");
     await screen("list");
     await button(/Write a text.*approved/).click();
     await expect(page.getByText("Proven", { exact: true })).toBeVisible();
@@ -222,6 +227,37 @@ for (const [language, title, proof] of [["zh-CN", "撰写文本", "已证明"], 
     await expect(page.getByText("Each new draft gets a fresh review.")).toHaveCount(0);
   });
 }
+
+test("keeps malformed optional number text visible for correction after reopening", async ({ page }) => {
+  await open(page, "light");
+  await page.getByRole("button", { name: /Write a text.*approved/ }).click();
+  const start = page.getByRole("button", { name: "Start workflow" });
+  await start.click();
+  const form = page.getByRole("dialog");
+  await form.getByLabel(/What should the text cover/).fill("Start inputs");
+  await form.getByLabel(/Who will read it/).selectOption("Everyone");
+  const words = form.getByLabel(/Target word count/);
+  await words.pressSequentially("1e");
+  await form.getByRole("button", { name: "Start workflow" }).click();
+  await expect(words).toHaveAccessibleDescription("Enter a valid value.");
+  await page.keyboard.press("Escape");
+  await start.click();
+  await expect(words).toHaveValue("1e");
+  await expect(form.getByLabel(/Who will read it/)).toHaveValue("Everyone");
+});
+
+test("keeps keyboard focus on Version through consecutive changes", async ({ page }) => {
+  await open(page, "light");
+  await page.getByRole("button", { name: /Write a text.*approved/ }).click();
+  const version = page.getByRole("combobox", { name: "Version" });
+  await version.focus();
+  await version.selectOption("2");
+  await expect(page).toHaveURL(/version=2/);
+  await expect(version).toBeFocused();
+  await version.selectOption("1");
+  await expect(page).toHaveURL(/version=1/);
+  await expect(version).toBeFocused();
+});
 
 test("keeps focus and the opened step across history navigation", async ({ page }) => {
   await open(page, "light");

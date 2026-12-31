@@ -828,7 +828,7 @@ pub(super) async fn read(
         let description_limit = if departments.is_some() { 2000 } else { 200 };
         let mut candidates = agents
             .iter()
-            .filter(|a| !a.supports.iter().any(|s| s == "commands"))
+            .filter(|a| !assignment::runs_commands(&a.supports))
             .filter_map(|v| {
                 let reason = match view {
                     View::Agent(a) if v.id == a.creator => Some("This is the assigning agent."),

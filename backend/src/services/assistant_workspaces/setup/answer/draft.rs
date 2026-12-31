@@ -293,7 +293,7 @@ async fn display(
         if team.as_ref().is_some_and(|team| {
             team.agents
                 .iter()
-                .any(|a| &a.id == id && a.supports.iter().any(|s| s == "commands"))
+                .any(|a| &a.id == id && guild::assignment::runs_commands(&a.supports))
         }) {
             return Err(Error::Invalid);
         }
@@ -522,6 +522,7 @@ pub(crate) async fn prepare(
         ask: proposal.ask_id,
         item: ask.work_item_id,
         revision: proposal.ask_revision,
+        closed_choices: None,
         draft: Some(display),
         body: Some(proposal.body),
         decision: None,

@@ -53,8 +53,12 @@ pub(crate) fn allows_start(start: &MayStart) -> bool {
             .any(|o| *o != StartObstacle::Unknown && o.refuses())
 }
 
+pub(crate) fn runs_commands(supports: &[String]) -> bool {
+    supports.iter().any(|s| s == "commands")
+}
+
 pub(super) fn check(agent: &Agent) -> Result<(), Refusal> {
-    if agent.supports.iter().any(|s| s == "commands") {
+    if runs_commands(&agent.supports) {
         return Err(Refusal::Unavailable);
     }
     let Some(start) = &agent.may_start else {

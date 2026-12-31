@@ -8,6 +8,7 @@ import { nameOf, words } from "./words";
 import { WorkflowPages } from "./index";
 import { workflowExamples } from "@/test/fixtures/workflows";
 import { ApproveForm, StartForm } from "./forms";
+import { MapViewport } from "../workspace-map/canvas";
 import { WorkflowGraph } from "./graph";
 
 vi.mock("@tanstack/react-router", () => ({ Link: "a" }));
@@ -15,7 +16,7 @@ vi.mock("@tanstack/react-router", () => ({ Link: "a" }));
 const workspace = "wsp_00000000000000000000000000";
 const sample = () => workflowExamples(workspace);
 const read = { manage: false, write: false };
-const props = { page: {}, open: vi.fn(), workspace, access: read };
+const props = { live: "live" as const, page: {}, open: vi.fn(), workspace, access: read };
 const button = (name: RegExp | string) => screen.getByRole("button", { name });
 const service = (): WorkflowService => ({ retry: vi.fn(), change: vi.fn(), verify: vi.fn() });
 afterEach(cleanup);
@@ -69,7 +70,8 @@ it("keeps viewers read-only, separates start from approval and shows unproven pr
   expect(screen.queryByText("Change assignments")).toBeNull();
   expect(screen.queryByText("Revoke approval")).toBeNull();
   rerender(ui({ manage: true, write: true }));
-  expect(button("Change assignments")).toBeVisible();
+  fireEvent.click(button("Change assignments"));
+  expect(screen.getByText("Promises not proven · 3")).toBeVisible();
 });
 
 it("limits a decision to people, keeps command agents out of roles and checks independent owners", async () => {
@@ -118,7 +120,7 @@ it("keeps dotted inputs literal and distinguishes false and zero from missing va
   expect(submit).not.toHaveBeenCalled();
   await user.type(screen.getByRole("textbox", { name: /cover/ }), "A topic");
   await user.selectOptions(screen.getAllByRole("combobox")[0]!, "Everyone");
-  await user.type(screen.getByRole("spinbutton"), "0");
+  await user.type(screen.getByRole("textbox", { name: /Target word count/ }), "0");
   await user.selectOptions(screen.getAllByRole("combobox")[1]!, "no");
   await user.click(button("Start workflow"));
   expect(submit).toHaveBeenCalledWith(expect.objectContaining({ kind: "start", needs: {
@@ -477,4 +479,145 @@ it("lets the server validate an unfamiliar input type as plain text", async () =
   await userEvent.type(dialog.getByRole("textbox", { name: "Extra" }), "01");
   await userEvent.click(dialog.getByRole("button", { name: "Start workflow" }));
   expect(change).toHaveBeenCalledWith(expect.objectContaining({ needs: { extra: "01" } }));
+});
+
+it("requires an optional number to be blank or a safe whole number", async () => {
+  const v = sample().versions[0]!;
+  v.outline.needs = v.outline.needs.filter(n => n.type === "number");
+  const submit = vi.fn();
+  render(<StartForm version={v} submit={submit} cancel={vi.fn()} />);
+  const input = screen.getByLabelText(/Target word count/);
+  for (const value of ["1,000", "1..2", "1e", "1e3", "0.1", "-9007199254740992", "9007199254740992"]) {
+    fireEvent.change(input, { target: { value } });
+    await userEvent.click(button("Start workflow"));
+    expect(submit, value).not.toHaveBeenCalled();
+    expect(input).toHaveAccessibleDescription("Enter a valid value.");
+  }
+  expect(input).toHaveAttribute("inputmode", "decimal");
+  for (const value of ["  -9007199254740991 ", "9007199254740991", " 0 ", "  "]) {
+    fireEvent.change(input, { target: { value } });
+    await userEvent.click(button("Start workflow"));
+    expect(submit.mock.lastCall![0].needs).toEqual(value.trim() ? { words: Number(value) } : {});
+  }
+});
+
+it.each([
+  ["check", false, 1, "passed"], ["check", true, 1, "passed"], ["check", false, 0, "done"],
+  ["review", false, 0, "approved"], ["review", false, 0, "done"],
+] as const)("withholds success when %s evidence (%s, %i) contradicts %s", async (kind, success, exit, outcome) => {
+  const { runs, people } = sample();
+  const g = runs[3]!.graph;
+  const step = g.nodes.find(n => n.kind === kind)!;
+  step.outcome = outcome;
+  Object.assign(step.evidence!, kind === "review" ? { approved: success } : { passed: success, exit_code: exit });
+  render(<WorkflowGraph graph={{ ...g, nodes: [step], edges: [] }} people={people} />);
+  const card = button(new RegExp(step.name));
+  expect(card.querySelector(".text-done")).toBeNull();
+  expect(card).not.toHaveTextContent(/Passed|Approved/);
+  await userEvent.click(card);
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).not.toHaveTextContent(/Passed|Approved/);
+  expect(dialog).toHaveTextContent(kind === "check" ? "Failed" : "Changes requested");
+});
+
+it("keeps start and assignment drafts per version until success or leaving the workflow", async () => {
+  const data = { ...sample(), recent: [] };
+  const c = data.contracts[0]!;
+  const change = vi.fn();
+  const ui = (version?: number) => <WorkflowPages {...props} page={version ? { id: c.id, version } : {}}
+    access={{ manage: true, write: true }} service={{ ...service(), data, change }} />;
+  const { rerender } = render(ui(1));
+  const user = userEvent.setup();
+  await user.click(button("Start workflow"));
+  await user.type(screen.getByLabelText(/Run title/), "Guide");
+  await user.type(screen.getByRole("textbox", { name: /cover/ }), "Draft text");
+  await user.selectOptions(screen.getByLabelText(/Who will read/), "Everyone");
+  c.revision++;
+  c.newest_version = 2;
+  data.versions.push({ ...data.versions[0]!, approval: undefined, number: 2, examples: [] });
+  rerender(ui(1));
+  expect(screen.getByLabelText(/Run title/)).toHaveValue("Guide");
+  await user.keyboard("{Escape}");
+  await user.click(button("Change assignments"));
+  const reviewer = () => within(screen.getByRole("dialog")).getAllByRole("combobox")[1]!;
+  const team = data.people.find(p => p.type === "department")!.id;
+  await user.selectOptions(reviewer(), team);
+  await user.click(button("Back"));
+  rerender(ui(2));
+  await user.click(button("Approve"));
+  expect(reviewer()).toHaveValue("");
+  await user.click(button("Back"));
+  rerender(ui(1));
+  await user.click(button("Change assignments"));
+  expect(reviewer()).toHaveValue(team);
+  await user.click(button("Back"));
+  await user.click(button("Start workflow"));
+  expect(screen.getByLabelText(/Run title/)).toHaveValue("Guide");
+  expect(screen.getByRole("textbox", { name: /cover/ })).toHaveValue("Draft text");
+  expect(screen.getByLabelText(/Who will read/)).toHaveValue("Everyone");
+  await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Start workflow" }));
+  expect(change).toHaveBeenCalledOnce();
+  await user.click(button("Start workflow"));
+  expect(screen.getByLabelText(/Run title/)).toHaveValue("");
+  await user.keyboard("{Escape}");
+  rerender(ui());
+  rerender(ui(1));
+  await user.click(button("Change assignments"));
+  expect(reviewer()).not.toHaveValue(team);
+});
+
+it("keeps the open approval on its version if a newer one is published on a direct link", async () => {
+  const data = { ...sample(), recent: [] };
+  const c = data.contracts[1]!;
+  const ui = () => <WorkflowPages {...props} page={{ id: c.id }} access={{ manage: true, write: true }}
+    service={{ ...service(), data }} />;
+  const { rerender } = render(ui());
+  await userEvent.click(button("Approve"));
+  const builder = within(screen.getByRole("dialog")).getAllByRole("combobox")[0]!;
+  await userEvent.selectOptions(builder, data.people[0]!.id);
+  c.newest_version = 2;
+  c.revision++;
+  data.versions.unshift({ ...data.versions[1]!, number: 2, examples: [] });
+  rerender(ui());
+  expect(screen.getByRole("dialog")).toHaveTextContent("Version 1");
+  expect(builder).toHaveValue(data.people[0]!.id);
+});
+
+it("keeps Fit and manual zoom at or above 20 percent on a long map", async () => {
+  render(<MapViewport size={{ width: 320, height: 25600 }} outline={false}>Steps</MapViewport>);
+  await userEvent.click(button("Fit"));
+  expect(screen.getByRole("status")).toHaveTextContent("20%");
+  expect(button("Zoom out")).toBeDisabled();
+  await userEvent.click(button("Zoom in"));
+  expect(screen.getByRole("status")).toHaveTextContent("30%");
+});
+
+it("labels planned steps with the state and role on run cards", () => {
+  const { runs, people } = sample();
+  render(<WorkflowGraph graph={runs[1]!.graph} people={people} />);
+  expect(button(/Review the draft/)).toHaveTextContent(/Planned.*reviewer/i);
+});
+
+it.each(["zh-CN", "zh-TW"])("localizes built-in choices and releases but keeps custom ones in %s", async language => {
+  const data = { ...sample(), recent: [] };
+  const c = data.contracts[0]!;
+  const v = data.versions[0]!;
+  await appI18n.changeLanguage(language);
+  try {
+    const ui = (step?: string) => <WorkflowPages {...props} page={{ id: c.id, step }} service={{ ...service(), data }} />;
+    const { rerender } = render(ui());
+    const check = (approve: string, stop: string) => {
+      expect(screen.getAllByRole("region").at(-1)).toHaveTextContent(approve);
+      expect(screen.getByText(new RegExp(approve + ".*" + stop + ".*" + approve))).toBeVisible();
+      rerender(ui(v.examples[0]!.graph.nodes.at(-1)!.id));
+      expect(screen.getByRole("dialog")).toHaveTextContent(new RegExp(approve + ".*" + stop + ".*" + approve));
+    };
+    check(words("Approve"), words("Stop"));
+    rerender(ui());
+    c.built_in = undefined;
+    v.hash = "9".repeat(64);
+    v.examples[0]!.graph.contract.hash = v.hash;
+    rerender(ui());
+    check("Approve", "Stop");
+  } finally { await appI18n.changeLanguage("en"); }
 });

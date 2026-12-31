@@ -1541,6 +1541,20 @@ it("opens workflows only for an enabled workspace reader", async () => {
   expect(actions).toEqual([]);
 });
 
+it.each([
+  [429, "stream_limit", "Live update limit reached. Retrying automatically."],
+  [503, "unavailable", "Reconnecting"],
+] as const)("shows the board stream status on Workflows after a %s response", async (status, error, message) => {
+  enableWorkflows();
+  location.workflows = 1;
+  const original = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = request => request.endpoint.includes("/events?")
+    ? Response.json({ error }, { status }) : original(request);
+  show();
+  expect(await screen.findByText(message)).toHaveAttribute("role", "status");
+  expect(screen.getByRole("heading", { name: "Workflows" })).toHaveFocus();
+});
+
 it.each([true, false])("keeps choices exact and permits free text only on open questions (closed %s)", async closed => {
   const user = userEvent.setup();
   location.item = item;
@@ -1576,13 +1590,142 @@ it("maps an unavailable workflow server to a retryable page with no sample fallb
   expect(await screen.findByText("No workflows in this workspace yet.")).toBeVisible();
 });
 
+async function workflowAssignments() {
+  enableWorkflows();
+  location.workflows = 1;
+  role = "owner";
+  const { contracts, versions } = workflowExamples(workspace);
+  location.contract = contracts[0]!.id;
+  const v = versions[0]!;
+  v.outline.roles[1]!.name = "review_id";
+  v.approval = undefined;
+  mapResponses(view => {
+    if (view === "contract") return contracts[0];
+    if (view === "contract_versions") return { items: [v] };
+    if (view === "departments") return { items: [department, { ...second, routing: "unknown" }] };
+    if (view === "members") return { items: [{ id: member, display_name: "Taylor", active: true, effective_role: "member" }] };
+  });
+  show();
+  await userEvent.click(await screen.findByRole("button", { name: "Approve" }));
+  return within(screen.getByRole("dialog")).getAllByRole("combobox");
+}
+
+it("excludes departments with unknown routing from approval", async () => {
+  const [, reviewer] = await workflowAssignments();
+  expect(within(reviewer!).getByRole("option", { name: "Editorial" })).toBeInTheDocument();
+  expect(within(reviewer!).queryByRole("option", { name: "Design" })).toBeNull();
+});
+
+it("keeps all assignments and marks the role named by Guild on an independence conflict", async () => {
+  const [writer, reviewer, approver] = await workflowAssignments();
+  const user = userEvent.setup();
+  await user.selectOptions(writer!, member);
+  await user.selectOptions(reviewer!, department.id);
+  await user.selectOptions(approver!, member);
+  const original = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = request => request.init.method === "POST"
+    ? Response.json({ error: "not_independent", problems: [{ path: "/roles/review_id", reason: "not_independent" }] }, { status: 409 })
+    : original(request);
+  await user.click(screen.getByRole("button", { name: "Approve version" }));
+  expect(await screen.findAllByText("Choose someone independent of the other role.")).toHaveLength(2);
+  expect(reviewer).toHaveAccessibleDescription(/Choose someone independent/);
+  expect(reviewer).toHaveAttribute("aria-invalid", "true");
+  expect(writer).toHaveAttribute("aria-invalid", "false");
+  expect(writer).toHaveValue(member);
+  expect(reviewer).toHaveValue(department.id);
+  expect(approver).toHaveValue(member);
+});
+
+function workflowRead(fixture: (view: string, params: URLSearchParams) => unknown) {
+  enableWorkflows();
+  location.workflows = 1;
+  const { runs, versions, contracts, library } = workflowExamples(workspace);
+  const current = runs[0]!;
+  if (!location.contract) location.run = current.info.work_item_id;
+  mapResponses((view, params) => {
+    const custom = fixture(view, params);
+    if (custom !== undefined) return custom;
+    if (view === "contract") return contracts[0];
+    if (view === "contract_versions") return { items: [versions[0]] };
+    if (view === "contract_version") return versions[0];
+    if (view === "built_in_contracts") return { items: library };
+    if (view === "contract_run") return current.info;
+    if (view === "contract_graph") return current.graph;
+    if (view === "contract_history") return { items: current.history };
+    if (view === "item") return { ...entry, id: current.info.work_item_id, title: current.title };
+  });
+  show();
+}
+
+const deniedWorkflow = "You don’t have access to this workspace or action.";
+it.each([
+  ["work", 403, deniedWorkflow], ["contract", 403, deniedWorkflow], ["contract_run", 403, deniedWorkflow],
+  ["contract", 404, "Workflow not found."], ["contract_versions", 404, "Workflow not found."],
+  ["contract_run", 404, "Run not found."], ["contract_version", 404, "Version not found."],
+] as const)("distinguishes workflow access and missing records for %s (%i)", async (view, status, message) => {
+  if (view === "contract" || view === "contract_versions") location.contract = workflowExamples(workspace).contracts[0]!.id;
+  workflowRead(name => name === view ? Response.json({ error: "refused" }, { status }) : undefined);
+  expect(await screen.findByRole("alert")).toHaveTextContent(message);
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+});
+
+it.each([[403, deniedWorkflow], [404, "Run not found."]] as const)("hides earlier rows on a refused workflow history read (%i)", async (status, message) => {
+  const [first] = workflowExamples(workspace).runs[0]!.history;
+  workflowRead((view, params) => {
+    if (view === "contract_history") return params.has("cursor") ? Response.json({ error: "refused" }, { status })
+      : { items: [first], next_cursor: "more" };
+  });
+  expect(await screen.findByText(/#1 · Started/)).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Load more" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(message);
+  expect(screen.queryByText(/#1 · Started/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+});
+
+it.each([[403, deniedWorkflow], [404, "Run not found."]] as const)("describes verify refusals (%i)", async (status, message) => {
+  workflowRead(name => name === "contract_verification" ? Response.json({ error: "refused" }, { status }) : undefined);
+  await userEvent.click(await screen.findByRole("button", { name: "Verify history" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(message);
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+});
+
+it("keeps history rows through a failed Load more and retries the same cursor", async () => {
+  const rows = workflowExamples(workspace).runs[0]!.history;
+  let attempts = 0;
+  workflowRead((view, params) => {
+    if (view !== "contract_history") return;
+    if (!params.has("cursor")) return { items: rows.slice(0, 1), next_cursor: "more" };
+    if (params.get("cursor") === "more" && ++attempts === 3) return { items: rows.slice(1) };
+    return Response.json({}, { status: 503 });
+  });
+  await userEvent.click(await screen.findByRole("button", { name: "Load more" }));
+  const retry = await screen.findByRole("button", { name: "Retry" }, { timeout: 3000 });
+  expect(screen.getByText(/#1 · Started/)).toBeVisible();
+  await userEvent.click(retry);
+  expect(await screen.findByText(/Details removed/)).toBeVisible();
+  expect(screen.getByText(/#1 · Started/)).toBeVisible();
+  expect(attempts).toBe(3);
+});
+
+it.each(["run", "check", "decide"])("omits the agent warning for unassignable workflow %s items", async kind => {
+  enableWorkflows();
+  location.item = item;
+  const { info } = workflowExamples(workspace).runs[0]!;
+  planning = kind === "run" ? { contract: { ...info, head: info.head.number } }
+    : { step: { run_item_id: info.work_item_id, kind, number: 1, name: "Step" } };
+  mapResponses(view => view === "work" ? { items: [{ ...entry, ...planning }], as_of: position } : undefined);
+  show();
+  expect(await screen.findByText("Goal")).toBeVisible();
+  expect(screen.queryAllByText(/No one will start this work/)).toHaveLength(0);
+});
+
 it("marks the exact releasing choice on a closed decision and hides refused operations", async () => {
   enableWorkflows();
   role = "owner";
   location.item = item;
   status = "waiting";
   pausedRun = "run_00000000000000000000000001";
-  const { runs, versions } = workflowExamples(workspace);
+  const { runs, versions, library } = workflowExamples(workspace);
   const current = runs[0]!;
   const node = current.graph.nodes.at(-1)!;
   node.work_item_id = item;
@@ -1592,6 +1735,7 @@ it("marks the exact releasing choice on a closed decision and hides refused oper
   questionFields = { closed: true, choices: node.options };
   const original = globalThis.__nyxidAssistantHttpMock!;
   globalThis.__nyxidAssistantHttpMock = request => {
+    if (request.endpoint.includes("view=built_in_contracts")) return Response.json({ items: library });
     if (request.endpoint.includes("view=contract_graph")) return Response.json(current.graph);
     if (request.endpoint.includes("view=contract_version")) return Response.json(versions[0]);
     return original(request);
@@ -1603,6 +1747,12 @@ it("marks the exact releasing choice on a closed decision and hides refused oper
   const dialog = within(await screen.findByRole("dialog"));
   expect(dialog.getByText(/Continues with .*Approve/)).toBeVisible();
   expect(dialog.queryByRole("textbox")).toBeNull();
+  onTestFinished(async () => { await appI18n.changeLanguage("en"); });
+  await act(async () => { await appI18n.changeLanguage("zh-CN"); });
+  expect(await dialog.findByText(/选择.*批准.*后继续/)).toBeVisible();
+  await userEvent.click(dialog.getByRole("button", { name: "批准" }));
+  await userEvent.click(dialog.getByRole("button", { name: "回答" }));
+  await waitFor(() => expect(actions).toContainEqual({ kind: "answer", ask: node.ask_id, text: "Approve" }));
 });
 
 it("keeps title edits but drops assignment, goal, criteria and restarts for a workflow run", async () => {
@@ -1679,7 +1829,7 @@ it("opens a direct run with its own title, retries history separately and reload
       if (view === "item") return Response.json({ ...entry, id: location.run, title: "New run title" });
       if (view === "contract_run") return Response.json(current.info);
       if (view === "contract_graph") return Response.json(current.graph);
-      if (view === "contract_history") return unavailable ? Response.json({ error: "not_found" }, { status: 404 })
+      if (view === "contract_history") return unavailable ? Response.json({ error: "unavailable" }, { status: 503 })
         : Response.json({ items: current.history });
       if (view === "contract_verification") return Response.json(current.verification);
     }
@@ -1687,7 +1837,8 @@ it("opens a direct run with its own title, retries history separately and reload
   };
   show();
   expect(await screen.findByRole("heading", { name: "New run title" })).toBeVisible();
-  expect(await screen.findByText(/History · Workflows are not available/)).toBeVisible();
+  expect(screen.getByText("Live")).toHaveAttribute("role", "status");
+  expect(await screen.findByText(/History · Couldn’t load workflows/, {}, { timeout: 3000 })).toBeVisible();
   expect(screen.getByRole("button", { name: /Waiting for a decision/ })).toBeVisible();
   const failed = await screen.findByText(/Version · Couldn’t load workflows/, {}, { timeout: 3000 });
   versionUnavailable = false;

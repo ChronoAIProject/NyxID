@@ -18,6 +18,16 @@ pub(super) use github::provider::connections;
 mod history;
 pub(in crate::services::assistant_workspaces) use chat::{schema, tool};
 
+fn check_assignee(state: AgentState, supports: &[String], start: Option<&MayStart>) -> Result<()> {
+    if !matches!(state, AgentState::Active | AgentState::Paused)
+        || crate::services::guild::assignment::runs_commands(supports)
+        || !start.ok_or(Error::Unavailable)?.allowed
+    {
+        return Err(Error::Refused);
+    }
+    Ok(())
+}
+
 #[derive(Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 enum Op {
@@ -415,12 +425,10 @@ impl Reader<'_> {
                     call(self.state, "getAgent", Some(ws), Some(Resource::Agent(&id)))?;
                 request.request = request.request.query(&[("may_start_for", StartFor::New)]);
                 let a: Agent = self.get(request).await?;
-                if a.id != id
-                    || !matches!(a.state, AgentState::Active | AgentState::Paused)
-                    || !a.may_start.ok_or(Error::Unavailable)?.allowed
-                {
+                if a.id != id {
                     return Err(Error::Refused);
                 }
+                check_assignee(a.state, &a.supports, a.may_start.as_ref())?;
                 preview["target_name"] = json!(a.name);
                 preview["agent_owner"] = value(a.owner)?;
             }

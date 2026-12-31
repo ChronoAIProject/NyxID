@@ -1,9 +1,8 @@
-import { ApiError } from "@/lib/api-error";
 import { workspaceDate } from "@/lib/assistant/workspace-question";
 import { useRef, useState } from "react";
 import { ShieldCheck } from "lucide-react";
 import { translateUi as t } from "@/i18n/use-ui-translation";
-import type { WorkflowData, WorkflowService } from "@/hooks/use-workflows";
+import { fromLibrary, workflowError, workflowMessage, type WorkflowData, type WorkflowError, type WorkflowService } from "@/hooks/use-workflows";
 import type { Verification } from "@/schemas/workspace-contracts";
 import { AssistantButton as Button } from "../ui/button";
 import { ASSISTANT_BOX } from "../ui/surfaces";
@@ -38,7 +37,7 @@ export function RunPage({ current, service, workspace, people, step, onStep }: {
   current: NonNullable<WorkflowData["current"]>; service: WorkflowService; workspace: string; people: WorkflowData["people"];
 }) {
   const { info, graph, history, title } = current;
-  const [verification, show] = useState<Verification | "busy" | "failed" | "unavailable">();
+  const [verification, show] = useState<Verification | "busy" | WorkflowError>();
   const report = typeof verification === "object" ? verification : undefined;
   const currentHead = report && report.head.number === info.head.number && report.head.hash === info.head.hash;
   const matches = report?.ok && report.head.number > 0 && report.entries.length === report.head.number &&
@@ -51,7 +50,7 @@ export function RunPage({ current, service, workspace, people, step, onStep }: {
     verifying.current = true;
     show("busy");
     try { show(await service.verify(info.work_item_id)); }
-    catch (error) { show(error instanceof ApiError && error.status === 404 ? "unavailable" : "failed"); }
+    catch (error) { show(workflowError(error, "run")); }
     finally { verifying.current = false; }
   }
   if (graph.contract.id !== info.contract_id || graph.contract.hash !== info.hash || graph.contract.version !== info.version ||
@@ -70,8 +69,9 @@ export function RunPage({ current, service, workspace, people, step, onStep }: {
     </div>
     <SectionState section={service.runVersion} label={t("Version")} />
     <SectionState section={service.roster} label={t("Roles")} />
-    {verification === "unavailable" && <p role="alert">{t("Workflows are not available here.")}</p>}
-    {verification === "failed" && <p role="alert">{t("Couldn’t verify this run. Try again.")}</p>}
+    {typeof verification === "string" && verification !== "busy" && <p role="alert">
+      {verification === "error" ? t("Couldn’t verify this run. Try again.") : workflowMessage(verification)}
+    </p>}
     {report && <div role="status" className={`${ASSISTANT_BOX} space-y-2 p-4 type-body`}>
       {!currentHead ? t("The run changed. Verify it again.") : <>
         <h3 className={`type-assistant-row-title ${matches ? "text-done" : "text-stop"}`}>
@@ -82,7 +82,7 @@ export function RunPage({ current, service, workspace, people, step, onStep }: {
     </div>}
     <h3 className="sr-only">{t("Steps")}</h3>
     <div className="grid min-w-0 items-start gap-5 xl:grid-cols-[minmax(0,1fr)_20rem]">
-      <WorkflowGraph step={step} onStep={onStep} graph={graph} version={current.version} people={people} workspace={workspace} />
+      <WorkflowGraph template={fromLibrary(service.data!.library, graph.contract.hash)} step={step} onStep={onStep} graph={graph} version={current.version} people={people} workspace={workspace} />
       <div className="min-w-0 space-y-4">
         <section className={`${ASSISTANT_BOX} space-y-2 p-4 type-body`}>
           <h3 className="type-assistant-row-title">{t("Run details")}</h3>

@@ -16,6 +16,21 @@ fn ask() -> Value {
 }
 
 #[test]
+fn closed_choices_keep_the_original_spelling_and_never_guess_between_matches() {
+    let choices = [
+        " Yes ".to_owned(),
+        "Été".to_owned(),
+        "GO".to_owned(),
+        "Go".to_owned(),
+    ];
+    assert_eq!(match_choice(&choices, "yes"), Some(" Yes "));
+    assert_eq!(match_choice(&choices, "  ÉTÉ "), Some("Été"));
+    assert_eq!(match_choice(&choices, "go"), None);
+    assert_eq!(match_choice(&choices, "Go"), Some("Go"));
+    assert_eq!(match_choice(&choices, "Maybe"), None);
+}
+
+#[test]
 fn only_an_exact_draft_confirmation_or_a_question_code_is_an_answer() {
     for s in [
         "yes",
@@ -75,6 +90,7 @@ async fn routed_nyxbot_answers_store_the_expired_line_without_sending() {
         ask: AskId::try_from(ASK.to_owned()).unwrap(),
         item: None,
         revision: Revision(3),
+        closed_choices: None,
         draft: None,
         body: None,
         decision: None,
@@ -182,6 +198,7 @@ async fn an_expired_code_links_to_its_question_until_the_row_is_gone_and_never_s
             ask: ask.id.clone(),
             item: ask.work_item_id.clone(),
             revision: ask.revision,
+            closed_choices: None,
             draft: draft.then(|| "Use main".into()),
             body: draft.then(|| {
                 bytes(Answer::Question {
@@ -440,6 +457,9 @@ async fn review_routing_and_decision_need_the_exact_choice_and_current_revision(
             return ok(decisions::work(WS, decisions::ITEM));
         }
         if path.ends_with("/answer") {
+            if live.lock().unwrap()["body"]["closed"] == true {
+                return ResponseTemplate::new(403).set_body_json(json!({"code":"person_required"}));
+            }
             return ResponseTemplate::new(412).set_body_json(json!({"code":"revision_mismatch"}))
         }
         assert!(path.ends_with(ASK));
@@ -508,7 +528,14 @@ async fn review_routing_and_decision_need_the_exact_choice_and_current_revision(
         }
         let id = shown[0]["code"].as_str().unwrap();
         let status = button(&f.state, person, &f.row.id, id).await.unwrap();
-        assert_eq!(status["outcome"], "changed");
+        if args["text"] == "Yes" {
+            assert_eq!(
+                status,
+                json!({"outcome":"refused","reason":"person_required"})
+            );
+        } else {
+            assert_eq!(status["outcome"], "changed");
+        }
         assert!(button(&f.state, person, &f.row.id, id).await.is_err());
     }
     let invalid =

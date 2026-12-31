@@ -120,7 +120,9 @@ export function supported(v: Version) {
 }
 
 export function provenPromises(v: Version) {
-  return v.state === "built" && v.build?.source_sha256 === v.hash ? v.promises.filter(p => p.proven) : [];
+  if (v.state !== "built" || v.build?.source_sha256 !== v.hash) return [];
+  const proven = v.promises.filter(p => p.proven);
+  return !v.proven && proven.length === v.promises.length ? [] : proven;
 }
 
 export function hasProof(v: Version) {

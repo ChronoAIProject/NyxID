@@ -18,6 +18,7 @@ import { WorkspaceCmaAgents } from "@/components/assistant/workspace-cma-agents"
 import { failureMessage } from "@/components/assistant/workspace-failure";
 import { WorkCost, WorkFailure, WorkSearch, WorkTime } from "@/components/assistant/workspace-work";
 import { WORKSPACE_TAB_WIDTH } from "@/components/assistant/ui/surfaces";
+import { WorkspaceStreamStatus } from "@/components/assistant/workspace-stream-status";
 import { WorkspaceStop } from "@/components/assistant/workspace-stop";
 import { WorkspaceReply } from "@/components/assistant/workspace-guidance";
 import { WorkReview } from "@/components/assistant/workspace-reviews";
@@ -50,7 +51,7 @@ import { Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Textarea } from "@/components/ui/textarea";
 import { useAppForm } from "@/components/ui/form";
-import { isolate } from "@/components/assistant/workspace-workflows/words";
+import { choiceLabel, words } from "@/components/assistant/workspace-workflows/words";
 import { useDecisionRelease } from "@/hooks/use-workflows";
 import { useFeature } from "@/hooks/use-feature-flag";
 import {
@@ -439,6 +440,10 @@ function Workspace({ board, item, recurring }: { board: Board; item?: string; re
   ].filter(query => query !== false);
   // Keep the view's readers mounted so Retry can resume their failed cursors.
   const overview = !viewingWorkflows && (map || (tasks && !item && !activity));
+  if (viewingWorkflows && refused.some(q => q.error instanceof ApiError && q.error.status === 403)) return <>
+    <Back>{translateUi("Workspaces")}</Back>
+    <p role="alert">{translateUi("You don’t have access to this workspace or action.")}</p>
+  </>;
   if (refused.length && (!info.data || !work.data || !overview)) return <>
     <Back>{translateUi("Workspaces")}</Back><WorkspaceRefusal reads={refused} problem={problem} />
   </>;
@@ -574,11 +579,7 @@ function BoardView({ board, refused, work, item, recurring, initial, workspace, 
   return <>
     <div className="flex flex-wrap items-center justify-between gap-3">
       {item ? <Back workspace={board.workspace} tasks={tasks}>{name}</Back> : <Back>{translateUi("Workspaces")}</Back>}
-      <span role="status" className={`flex items-center gap-2 ${secondary}`}>
-        <span className={`size-1.5 rounded-full ${live === "live" ? "bg-success" : "bg-warning"}`} />
-        {live === "limited" ? translateUi("Live update limit reached. Retrying automatically.") :
-          live === "live" ? translateUi("Live") : live === "connecting" ? translateUi("Connecting…") : translateUi("Reconnecting")}
-      </span>
+      <WorkspaceStreamStatus live={live} />
     </div>
     {!blocked && <>
       <WorkspaceStop stopped={workspace.stopped} />
@@ -879,7 +880,7 @@ function ItemLink({ board, item, picker, writable }: { board: Board; item: Item;
         <WorkFailure item={item} />
         <WorkTime item={item} />
         {away && <OfflineWork label={away} until={item.unclaimed_until} />}
-        {!item.assignee && ["backlog", "queued"].includes(item.status) && <Unassigned />}
+        {canAssign(item) && !item.assignee && ["backlog", "queued"].includes(item.status) && <Unassigned />}
         {!item.approval_review && <Capacity wait={item.local_wait} />}
       </div><ChevronRight className="size-4 shrink-0 text-text-tertiary" />
     </Link>
@@ -1059,7 +1060,7 @@ function Detail({ board, id, picker, writable, identity }: { board: Board; id: s
   // The linked question can be outside the first page. Read it directly
   // and keep the same recipient and live-state checks as the list.
   const selected = useWorkspacePages({ ...request, view: "questions", filters: { ask } }, schema.question, { enabled: !!ask });
-  const release = useDecisionRelease(board, detail.isSuccess ? detail.data : undefined, workflows);
+  const decision = useDecisionRelease(board, detail.isSuccess ? detail.data : undefined, workflows);
   const linked = selected.rows.find(q => q.id === ask);
   const rows = linked ? [linked, ...questions.rows.filter(q => q.id !== ask)] : questions.rows;
   const now = useAskTime(rows.filter(q => q.state === "open" && q.to.type === "agent"));
@@ -1156,7 +1157,7 @@ function Detail({ board, id, picker, writable, identity }: { board: Board; id: s
       {current?.to.type === "agent" && current.created_at && <p className={secondary}>
         {agentAskLine({ ...current, kind: current.body.kind }, item.key, picker.contact, now)}
       </p>}
-      {!item.assignee && ["backlog", "queued"].includes(item.status) && <Unassigned />}
+      {canAssign(item) && !item.assignee && ["backlog", "queued"].includes(item.status) && <Unassigned />}
       <ServiceWait job={item.service_wait} />
       {!item.approval_review && <Capacity wait={item.local_wait} />}
       {away && <OfflineWork label={away} until={item.unclaimed_until} />}
@@ -1189,7 +1190,7 @@ function Detail({ board, id, picker, writable, identity }: { board: Board; id: s
         <ReportedFacts item={item} />
         {ask && <Feedback question query={selected} />}
         <Section title={translateUi("Questions and reviews")} query={questions} empty={translateUi("No questions yet.")}>
-          {rows.map((q) => <Ask key={q.id} release={q.body.closed ? release(q.id, q.body.choices) : undefined} itemKey={item.key} now={now} linked={q.id === ask} board={board} question={q} picker={picker} unknownReview={item.unknown_review}
+          {rows.map((q) => <Ask key={q.id} {...(q.body.closed && decision(q.id, q.body.choices))} itemKey={item.key} now={now} linked={q.id === ask} board={board} question={q} picker={picker} unknownReview={item.unknown_review}
             dialog={{ open: activeAsk === q.id, onOpen: value => setActiveAsk(value ? q.id : undefined) }}
             answerable={picker.canRespond() && open && !!member && q.state === "open" && q.to.type === "member" && q.to.id === member} />)}
         </Section>
@@ -1232,8 +1233,8 @@ function Detail({ board, id, picker, writable, identity }: { board: Board; id: s
 
 type AskDialog = { open: boolean; onOpen: (value: boolean) => void };
 
-function Ask({ board, question: q, picker, answerable, unknownReview, linked, dialog, itemKey, now, release }: {
-  release?: string; itemKey?: string; now?: number; dialog?: AskDialog; linked?: boolean; unknownReview?: boolean; board: Board; question: Question; picker: Picker; answerable: boolean }) {
+function Ask({ board, question: q, picker, answerable, unknownReview, linked, dialog, itemKey, now, release, template }: {
+  release?: string; template?: boolean; itemKey?: string; now?: number; dialog?: AskDialog; linked?: boolean; unknownReview?: boolean; board: Board; question: Question; picker: Picker; answerable: boolean }) {
   const { who } = picker;
   const reason = passReason(q.pass_reason);
   const previous = q.state === "canceled" && q.to.type === "agent" ? q.to : q.escalated_from;
@@ -1274,8 +1275,8 @@ function Ask({ board, question: q, picker, answerable, unknownReview, linked, di
       initialOpen={linked} dialog={dialog} question={[q.body.unclaimed && stopReason("unclaimed"), q.body.declined_reason].filter(Boolean).join("\n")} />}
     {answerable && q.body.kind === "decision" && !!options?.length && <Change board={board} kind="decide" target={q.id} picker={picker} options={options}
       initialOpen={linked} dialog={dialog} question={[q.body.reason && stopReason(q.body.reason), q.body.detail].filter(Boolean).join("\n")} />}
-    {release && <p className="type-body-strong">{translateUi("Continues with {{choice}}", { choice: isolate(release) })}</p>}
-    {answerable && q.body.kind === "question" && <Change board={board} kind="answer" target={q.id} choices={q.body.choices} closed={q.body.closed} release={release} initialOpen={linked} dialog={dialog} question={q.body.text} />}
+    {release && <p className="type-body-strong">{translateUi("Continues with {{choice}}", { choice: choiceLabel(release, template) })}</p>}
+    {answerable && q.body.kind === "question" && <Change board={board} kind="answer" target={q.id} choices={q.body.choices} closed={q.body.closed} template={template} release={release} initialOpen={linked} dialog={dialog} question={q.body.text} />}
     {answerable && !unknownReview && q.body.kind === "review" && <div className="flex flex-wrap gap-2">
       <Change board={board} kind="accept" target={q.id} />
       <Change board={board} kind="revise" target={q.id} />
@@ -1342,10 +1343,10 @@ function decisionLabel(choice: Decision) {
   return label(choice);
 }
 
-function Change({ board, kind, item, target = "", picker: directory, choices = [], closed, release, options = [], restart, current, working, initialOpen, question, dialog }: {
+function Change({ board, kind, item, target = "", picker: directory, choices = [], closed, release, template, options = [], restart, current, working, initialOpen, question, dialog }: {
   dialog?: AskDialog;
   initialOpen?: boolean; question?: string; item?: Item;
-  board: Board; kind: Command; target?: string; picker?: Picker; choices?: string[]; closed?: boolean; release?: string;
+  board: Board; kind: Command; target?: string; picker?: Picker; choices?: string[]; closed?: boolean; release?: string; template?: boolean;
   options?: Decision[]; restart?: boolean; current?: Actor | null; working?: boolean;
 }) {
   const navigate = useNavigate();
@@ -1494,11 +1495,11 @@ function Change({ board, kind, item, target = "", picker: directory, choices = [
           {needsText && <>
             {!!choices.length && <fieldset className="space-y-2">
               <Label asChild><legend>{field}</legend></Label>
-              {release && <p className={secondary}>{translateUi("Continues with {{choice}}", { choice: isolate(release) })}</p>}
+              {release && <p className={secondary}>{translateUi("Continues with {{choice}}", { choice: choiceLabel(release, template) })}</p>}
               <div className="flex flex-wrap gap-2">{choices.map((option, i) =>
                 <Button key={i} type="button" variant={reply === option ? "primary" : "ghost"}
                   className="h-auto whitespace-pre-wrap [overflow-wrap:anywhere]" aria-pressed={reply === option}
-                  onClick={() => form.setValue("text", option)}><bdi>{option}</bdi></Button>)}</div>
+                  onClick={() => form.setValue("text", option)}><bdi>{template ? words(option) : option}</bdi></Button>)}</div>
             </fieldset>}
             {!closed && <Label className="block space-y-2"><span>{field}</span>
               <Textarea required={kind !== "accept"} maxLength={kind === "cancel" ? 2000 : 20000} {...form.register("text")} />

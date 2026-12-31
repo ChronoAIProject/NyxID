@@ -97,6 +97,10 @@ struct Offer {
     #[serde(default)]
     item: Option<WorkItemId>,
     revision: Revision,
+    // Only pending closed notices carry this field. Older readers deny
+    // unknown fields and cannot approve unchecked text for these notices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closed_choices: Option<Vec<String>>,
     // A question notice begins with neither a draft nor an answer.
     draft: Option<String>,
     body: Option<String>,
@@ -106,6 +110,10 @@ struct Offer {
 struct Decision {
     by: String,
     id: String,
+    // Keep the same matching rules on retries. Older replicas can still
+    // introspect a confirmed answer and require byte-identical resubmission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closed_choices: Option<Vec<String>>,
 }
 
 fn routed(thread: &AssistantConversation) -> bool {
@@ -264,10 +272,44 @@ pub(crate) fn parse(text: &str) -> Option<(&str, Reply<'_>)> {
     reply.valid_code(id).then_some((id, reply))
 }
 
-#[derive(Debug, PartialEq)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) enum Receipt {
     Answer(&'static str),
+    Choose(String),
     Expired(String),
+}
+
+fn match_choice<'a>(choices: &'a [String], reply: &str) -> Option<&'a str> {
+    // Prefer an exact answer. Never guess between two distinct choices
+    // that look the same after trimming and case conversion.
+    if let Some(exact) = choices.iter().find(|s| *s == reply) {
+        return Some(exact);
+    }
+    let key = reply.trim().to_lowercase();
+    let mut matches = choices.iter().filter(|s| s.trim().to_lowercase() == key);
+    let choice = matches.next()?;
+    matches.next().is_none().then_some(choice)
+}
+
+async fn choose_again(
+    db: &Database,
+    origin: Option<&ChannelOrigin>,
+    choices: &[String],
+) -> Result<Receipt> {
+    // Web events are translated when the transcript is displayed.
+    let language = match origin {
+        Some(origin) => crate::services::channel_notices::chat_language(
+            db,
+            &origin.nyxbot_channel_id,
+            &origin.partition,
+        )
+        .await?
+        .unwrap_or_default(),
+        None => crate::models::nyxbot_channel::NoticeLanguage::English,
+    };
+    Ok(Receipt::Choose(guild::requester::choice_prompt(
+        choices, language,
+    )))
 }
 
 pub(crate) async fn receive(
@@ -308,10 +350,28 @@ pub(crate) async fn receive(
     }
     let body = match (reply, offer.draft.as_ref()) {
         (Reply::Approve, Some(_)) => offer.body.clone().ok_or(Error::Changed)?,
-        (Reply::Typed(s), None)
-            if !s.trim().is_empty() && s.chars().count() <= 20_000 && !team::looks_secret(s) =>
-        {
-            bytes(Answer::Question { text: s.to_owned() })?
+        (Reply::Typed(s), None) if s.chars().count() <= 20_000 => {
+            let choices = offer
+                .closed_choices
+                .as_deref()
+                .or_else(|| offer.decision.as_ref()?.closed_choices.as_deref());
+            let text = if let Some(choices) = choices {
+                let Some(choice) = match_choice(choices, s) else {
+                    if offer.decision.is_some() {
+                        return Err(Error::Changed);
+                    }
+                    return choose_again(&state.db, origin, choices).await;
+                };
+                choice
+            } else {
+                s
+            };
+            if text.trim().is_empty() || text.chars().count() > 20_000 || team::looks_secret(text) {
+                return Err(Error::Invalid);
+            }
+            bytes(Answer::Question {
+                text: text.to_owned(),
+            })?
         }
         _ => return Err(Error::Invalid),
     };
@@ -321,6 +381,7 @@ pub(crate) async fn receive(
         offer.decision = Some(Decision {
             by: "user".into(),
             id: row.id.clone(),
+            closed_choices: offer.closed_choices.take(),
         });
         let approved_at = bson::DateTime::now();
         row.approved_at = Some(approved_at.to_chrono());
@@ -363,12 +424,18 @@ pub(crate) async fn question(
     binding: Option<String>,
 ) -> Result<Proposal> {
     let member = MemberId::try_from(link.member_id.clone()).map_err(|_| Error::Invalid)?;
+    let AskBody::Question {
+        choices, closed, ..
+    } = &ask.body
+    else {
+        return Err(Error::Refused);
+    };
     if !link.owner_kind.is_person()
         || link.parent.is_some()
         || link.communication.is_some()
         || ask.state != AskState::Open
         || ask.to != Party::Member(member.clone())
-        || !matches!(ask.body, AskBody::Question { .. })
+        || (*closed && choices.is_empty())
         || !supported(state).await
     {
         return Err(Error::Refused);
@@ -390,6 +457,7 @@ pub(crate) async fn question(
         ask: ask.id.clone(),
         item: ask.work_item_id.clone(),
         revision: ask.revision,
+        closed_choices: closed.then(|| choices.clone()),
         draft: None,
         body: None,
         decision: None,
@@ -450,6 +518,9 @@ pub(crate) async fn button(
     else {
         return Err(Error::Reason(reqwest::StatusCode::GONE, "expired"));
     };
+    if status == send::PERSON_REQUIRED {
+        return Ok(json!({"outcome":"refused","reason":"person_required"}));
+    }
     Ok(json!({"outcome": match status {
         send::SENT=>"sent", send::SETTLED=>"settled", send::CHANGED=>"changed", _=>"refused"
     }}))
@@ -512,6 +583,7 @@ pub(crate) fn outcome(state: &AppState, result: Result<Receipt>) -> String {
     let frontend = state.config.frontend_url.trim_end_matches('/');
     match result {
         Ok(Receipt::Answer(message)) => message,
+        Ok(Receipt::Choose(message)) => return message,
         Ok(Receipt::Expired(path)) => return format!("This code expired, so open the question in Workspaces at {frontend}{path}"),
         Err(Error::Missing) => return format!("This code is no longer available, so open Workspaces at {frontend}/assistant/workspaces"),
         Err(Error::Unavailable | Error::Busy | Error::RetryAfter(..)) => {

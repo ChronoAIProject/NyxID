@@ -136,6 +136,42 @@ async fn reads_exact_versions_without_program_files_and_keeps_erasure() {
 }
 
 #[tokio::test]
+async fn approval_conflict_keeps_only_the_validated_role_pointer() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    enable(&state, &auth).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let binding = json!({"roles":{"writer":{"type":"member","id":MEMBER},
+        "review_id":{"type":"agent","id":AGENT}},"checks":{},"hash":"ab".repeat(32)});
+    Mock::given(method("PUT"))
+        .and(path(format!(
+            "/v1/workspaces/{WS}/contracts/{ID}/versions/1/approval"
+        )))
+        .and(body_json(&binding))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "code":"not_independent","errors":[
+                {"field":"/roles/bad/extra","message":"private"},
+                {"field":"/needs/writer","message":"private"},
+                {"field":"/roles/review_id","message":"must be independent of writer"}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let approve = write(
+        json!({"kind":"approve","id":ID,"number":1,"binding":binding}),
+        Uuid::new_v4(),
+    );
+    assert_eq!(
+        change(&state, person, approve).await,
+        Err(Error::RequestBody {
+            path: "/roles/review_id".to_owned(),
+            reason: "not_independent",
+            expected: Value::Null
+        })
+    );
+}
+
+#[tokio::test]
 async fn approval_is_natural_start_is_keyed_and_only_safe_field_names_come_back() {
     let server = MockServer::start().await;
     let (state, auth) = fixture(&server.uri()).await;
