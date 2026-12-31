@@ -10,7 +10,6 @@ use axum::{
     Json,
     extract::{Query, State},
 };
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
@@ -48,8 +47,8 @@ pub async fn get(
             "page must be between 1 and 100000".into(),
         ));
     }
-    let now = Utc::now();
     let result = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        let now = billing::database_now(&state.db).await?;
         let summary =
             billing::summaries::allocations(&state.db, Some(&owner.owner_id), now).await?;
         let (grants, total_grants) = billing::grants::list_grants(
@@ -60,13 +59,17 @@ pub async fn get(
             u64::from(page - 1) * 50,
         )
         .await?;
-        let allowances =
-            billing::allowances::list_current_for_user(&state.db, &owner.owner_id, now).await?;
+        let allowances = billing::allowances::list_current_for_user(
+            &state.db,
+            &owner.owner_id,
+            billing::app_now(),
+        )
+        .await?;
         Ok::<_, AppError>(BenefitsResponse {
             summary,
             grants: grants
                 .into_iter()
-                .map(|g| super::billing_credits::grant_response(g, None, None))
+                .map(|g| super::billing_credits::grant_response(g, None, None, now))
                 .collect::<AppResult<_>>()?,
             total_grants,
             page,

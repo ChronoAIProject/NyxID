@@ -45,50 +45,71 @@ pub async fn resolve_implicit_for_request(
         .org_agent_access
         .as_ref()
         .and_then(|access| access.shared());
-    let mut rows: Vec<UserService> = if let Some(shared) = shared {
-        shared.catalog_connections(catalog, inference_catalog)
-    } else {
-        let memberships = crate::services::org_service::list_memberships_for_member(
-            &state.db,
-            &chat.user_id,
-            false,
-        )
-        .await?;
-        let rows =
-        crate::services::user_service_service::list_user_services_with_sources_selected_in_group(
-            &state.db,
-            &chat.user_id,
-            false,
-            false,
-            &memberships,
-            crate::services::user_service_service::ServiceSelection {
-                ids: None,
-                catalog_service_id: Some(catalog),
-            },
-        )
-        .await?;
-        rows.into_iter()
-            .filter(|row| {
-                !matches!(
-                    row.source,
-                    crate::services::user_service_service::CredentialSource::Org {
-                        allowed: false,
-                        ..
-                    }
-                ) && (chat.turn_live || row.service.user_id == chat.user_id)
-                    && (auth.allow_all_services
-                        || auth.allowed_service_ids.contains(&row.service.id)
-                        || inference_catalog)
-            })
-            .map(|row| row.service)
-            .collect()
-    };
     let selected = selection::selected(&state.db, chat).await?;
     let selected_id = selected
         .as_ref()
         .and_then(|row| row.get_str("connection_id").ok());
-    order_candidates(&state.db, &chat.user_id, &mut rows, selected_id).await?;
-    let selection_applies = selected.as_ref().is_some_and(|selection| {
+    // Exact selections may name an organization and shared callers have
+    // a dedicated resolver. Only unpinned calls can defer the second tier.
+    let defer_org = shared.is_none() && selected_id.is_none();
+    let eligible = |row: &UserService| {
+        (chat.turn_live || row.user_id == chat.user_id)
+            && (auth.allow_all_services
+                || auth.allowed_service_ids.contains(&row.id)
+                || inference_catalog)
+    };
+    let rows = if let Some(shared) = shared {
+        shared.catalog_connections(catalog, inference_catalog)
+    } else {
+        let memberships = if defer_org || !chat.turn_live {
+            Vec::new()
+        } else {
+            crate::services::org_service::list_memberships_for_member(
+                &state.db,
+                &chat.user_id,
+                false,
+            )
+            .await?
+        };
+        catalog_candidates(
+            &state.db,
+            &chat.user_id,
+            Some(catalog),
+            &memberships,
+            eligible,
+        )
+        .await?
+    };
+    let resolve =
+        |rows| resolve_implicit_tier(state, auth, chat, catalog, request, selected.as_ref(), rows);
+    let resolved = Box::pin(resolve(rows)).await?;
+    if resolved.is_some() || !defer_org || !chat.turn_live {
+        return Ok(resolved);
+    }
+    let memberships =
+        crate::services::org_service::list_memberships_for_member(&state.db, &chat.user_id, false)
+            .await?;
+    let rows =
+        user_service_service::organization_catalog_candidates(&state.db, &memberships, catalog)
+            .await?;
+    Box::pin(resolve(eligible_services(rows, eligible))).await
+}
+
+async fn resolve_implicit_tier(
+    state: &crate::AppState,
+    auth: &crate::mw::auth::AuthUser,
+    chat: &acks::ChatAuthority,
+    catalog: &str,
+    request: Option<HttpResolutionRequest<'_>>,
+    selected: Option<&Document>,
+    mut rows: Vec<UserService>,
+) -> AppResult<Option<proxy_service::UserServiceResolution>> {
+    let shared = auth
+        .org_agent_access
+        .as_ref()
+        .and_then(|access| access.shared());
+    let selected_id = selected.and_then(|row| row.get_str("connection_id").ok());
+    let selection_applies = selected.is_some_and(|selection| {
         selection.get_str("catalog_service_id") == Ok(catalog)
             || selection
                 .get_document("operation")
@@ -98,16 +119,15 @@ pub async fn resolve_implicit_for_request(
             || selected_id.is_some_and(|id| rows.iter().any(|row| row.id == id))
     });
     let selected_in_group = selected_id.filter(|_| selection_applies);
-    if let Some(selected) = selected_in_group {
-        rows.retain(|row| row.id == selected);
-        if rows.is_empty() {
-            return Err(AppError::Forbidden(
-                "Selected connection is unavailable or outside current authority".into(),
-            ));
-        }
+    order_candidates(&state.db, &chat.user_id, &mut rows, selected_in_group).await?;
+    if selected_in_group.is_some() && rows.is_empty() {
+        return Err(AppError::Forbidden(
+            "Selected connection is unavailable or outside current authority".into(),
+        ));
     }
     let legacy_personal = shared.is_none()
         && selected_in_group.is_none()
+        && rows.iter().any(|row| row.user_id != chat.user_id)
         && crate::services::proxy_service::user_has_legacy_personal_connection(
             &state.db,
             &chat.user_id,
@@ -162,8 +182,7 @@ pub async fn resolve_implicit_for_request(
                             headers,
                             projection,
                         )
-                    {
-                        if verified_unavailable(
+                        && super::availability::unavailable_for_selection(
                             &state.db,
                             &state.node_ws_manager,
                             chat,
@@ -171,22 +190,8 @@ pub async fn resolve_implicit_for_request(
                             &operation,
                         )
                         .await?
-                        {
-                            continue;
-                        }
-                        let mut evidence = scope(chat)?;
-                        evidence.extend(doc! {"kind":"unavailable_bucket","entries":{"$elemMatch":{
-                                "connection_id":&row.id,"binding":connection_binding(&state.db,&row.id,&chat.api_key_id).await?,
-                                "selection_operation":selection_fingerprint(&operation),"expires_at":{"$gt":bson::DateTime::now()}}}});
-                        if state
-                            .db
-                            .collection::<Document>(COLLECTION)
-                            .find_one(evidence)
-                            .await?
-                            .is_some()
-                        {
-                            continue;
-                        }
+                    {
+                        continue;
                     }
                 }
                 return Ok(Some(resolved));
@@ -208,12 +213,105 @@ pub async fn resolve_implicit_for_request(
     Ok(None)
 }
 
+fn eligible_services(
+    rows: Vec<user_service_service::UserServiceWithSource>,
+    eligible: impl Fn(&UserService) -> bool,
+) -> Vec<UserService> {
+    rows.into_iter()
+        .filter(|row| {
+            !matches!(
+                row.source,
+                user_service_service::CredentialSource::Org { allowed: false, .. }
+            )
+        })
+        .map(|row| row.service)
+        .filter(eligible)
+        .collect()
+}
+
+async fn catalog_candidates(
+    db: &Database,
+    owner: &str,
+    catalog: Option<&str>,
+    memberships: &[crate::models::org_membership::OrgMembership],
+    eligible: impl Fn(&UserService) -> bool,
+) -> AppResult<Vec<UserService>> {
+    let rows = user_service_service::list_user_services_with_sources_selected_in_group(
+        db,
+        owner,
+        false,
+        false,
+        memberships,
+        user_service_service::ServiceSelection {
+            ids: None,
+            catalog_service_id: catalog,
+        },
+    )
+    .await?;
+    Ok(eligible_services(rows, |row| {
+        row.catalog_service_id.as_deref() == catalog && eligible(row)
+    }))
+}
+
+/// Exact selections have already been handled. Only candidates preceding
+/// the proposed service can affect this decision. Authorization of the
+/// operation and the final dispatch are independent of discovery.
+pub(super) async fn priority_candidates(
+    db: &Database,
+    owner: &str,
+    target: &UserService,
+    eligible: impl Fn(&UserService) -> bool,
+) -> AppResult<Vec<UserService>> {
+    let load = async |memberships: &[crate::models::org_membership::OrgMembership]| {
+        catalog_candidates(
+            db,
+            owner,
+            target.catalog_service_id.as_deref(),
+            memberships,
+            &eligible,
+        )
+        .await
+    };
+
+    let mut candidates = if target.user_id == owner {
+        load(&[]).await?
+    } else {
+        Vec::new()
+    };
+    // A stale or filtered personal target proves nothing about the order.
+    // Rebuild the full group in that case, as for an organization target.
+    if !candidates.iter().any(|row| row.id == target.id) {
+        let memberships =
+            crate::services::org_service::list_memberships_for_member(db, owner, false).await?;
+        candidates = load(&memberships).await?;
+    }
+    order_candidates(db, owner, &mut candidates, None).await?;
+    Ok(candidates)
+}
+
 pub(super) async fn order_candidates(
     db: &Database,
     owner: &str,
-    rows: &mut [UserService],
+    rows: &mut Vec<UserService>,
     selected_id: Option<&str>,
 ) -> AppResult<()> {
+    // Both implicit gateways and default model proposals must honor the
+    // selected account even when another permitted route has higher priority.
+    if let Some(id) = selected_id {
+        rows.retain(|row| row.id == id);
+        return Ok(());
+    }
+    if rows.len() < 2 {
+        return Ok(());
+    }
+    // Preferences can never put an organization ahead of a personal
+    // connection. If each tier is a singleton, ownership decides the order.
+    if rows.len() == 2 && (rows[0].user_id == owner) != (rows[1].user_id == owner) {
+        if rows[1].user_id == owner {
+            rows.swap(0, 1);
+        }
+        return Ok(());
+    }
     let order = preferences::get(db, owner)
         .await?
         .map(|row| row.ordered)
@@ -225,7 +323,6 @@ pub(super) async fn order_candidates(
         .collect();
     rows.sort_by_key(|row| {
         (
-            Some(row.id.as_str()) != selected_id,
             row.user_id != owner,
             positions
                 .get(row.id.as_str())
@@ -364,9 +461,7 @@ pub(crate) async fn default_model_choice(
         return Ok(None);
     }
     order_candidates(db, &chat.user_id, &mut rows, selected_id).await?;
-    let mut eligible = rows
-        .iter()
-        .filter(|r| selected_id.is_none_or(|id| r.id == id));
+    let mut eligible = rows.iter();
     let candidate = loop {
         let Some(row) = eligible.next() else {
             return Ok(None);

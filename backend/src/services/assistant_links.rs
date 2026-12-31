@@ -81,6 +81,9 @@ pub enum AssistantPage<'a> {
         conversation: &'a str,
         card: &'a str,
     },
+    Offer {
+        id: uuid::Uuid,
+    },
     Billing {
         tab: &'a str,
         section: Option<&'a str>,
@@ -172,6 +175,7 @@ impl AssistantPage<'_> {
                 }
                 "/assistant".into()
             }
+            Self::Offer { id } => format!("/credits/offers/{id}"),
             Self::Billing { tab, section } => {
                 query
                     .append_pair("panel", "billing")
@@ -313,6 +317,12 @@ mod tests {
                 "/assistant?panel=nyxbot&panelTab=tasks/organizations",
             ),
             (Approvals, "/assistant/approvals"),
+            (
+                Offer {
+                    id: uuid::Uuid::nil(),
+                },
+                "/credits/offers/00000000-0000-0000-0000-000000000000",
+            ),
             (
                 Billing {
                     tab: "billing",

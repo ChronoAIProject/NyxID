@@ -36,6 +36,74 @@ async fn journal(
     Ok(row)
 }
 
+pub(super) enum Evidence {
+    Unknown,
+    Allocated(Option<String>),
+    Absent,
+}
+
+// A stopped job cannot advance its steps. Recovery can still enrich the
+// exact creation journal, which is safe to read without contacting CMA.
+pub(super) async fn evidence(db: &Database, h: &Proposal, payload: &Value) -> Result<Evidence> {
+    let (_, c) = parts(h)?;
+    let wire = payload["wire"].as_str().ok_or(Error::Changed)?;
+    let deployment = payload["facts"]["deployment"]
+        .as_str()
+        .ok_or(Error::Changed)?;
+    let row = match journal(db, h, wire, deployment).await {
+        Ok(Some(row)) => row,
+        Ok(None) | Err(Error::Changed) => return Ok(Evidence::Unknown),
+        Err(error) => return Err(error),
+    };
+    if row.creates_sandbox != (payload["form"]["parent"]["kind"] == "new")
+        || c.sandbox_generation
+            .is_some_and(|g| g != row.sandbox_generation)
+        || (c.operation.is_some() && c.operation != row.operation_id)
+    {
+        return Ok(Evidence::Unknown);
+    }
+    if row.cma_agent_id.is_some() || (row.creates_sandbox && row.cma_sandbox_id.is_some()) {
+        return Ok(Evidence::Allocated(
+            row.cma_agent_id.filter(|id| remote(id).is_ok()),
+        ));
+    }
+    let proof = match row.covered_key.as_deref() {
+        Some(key) => !key.is_empty(),
+        None => {
+            row.credential_refusal
+                && row.operation_id.is_none()
+                && row.first_dispatched_at.is_some()
+                && c.sandbox_generation == Some(row.sandbox_generation)
+        }
+    };
+    if !row.creates_sandbox
+        || !proof
+        || row.submission_state != "confirmed_not_created"
+        || row.released_by_inventory
+    {
+        return Ok(Evidence::Unknown);
+    }
+    let mut filter = sandboxes::created_filter(&h.user_id);
+    filter.extend(doc! {
+        "_id":&row.sandbox_ref_id, "generation":row.sandbox_generation,
+        "cma_service_id":&row.cma_service_id, "idempotency_key":&row.idempotency_key,
+        "request_hash":&row.request_hash, "operation_id":&row.operation_id,
+        "submission_state":"confirmed_not_created", "occupies_account_slot":false,
+        "cma_sandbox_id":null,
+    });
+    let released = transaction_service::durable_database(db)
+        .collection::<Document>(crate::models::assistant_cma_sandbox::COLLECTION_NAME)
+        .find_one(filter)
+        .projection(doc! {"_id":1})
+        .await?
+        .is_some();
+    Ok(if released {
+        Evidence::Absent
+    } else {
+        Evidence::Unknown
+    })
+}
+
 fn receipt(
     value: &Value,
     operation: Option<&str>,
@@ -199,7 +267,7 @@ pub(super) async fn create(
         }
         Box::pin(ctx.links.submit(key, wire, ticket)).await?
     };
-    let earlier_unknown = run.steps[1].attempted_at.is_some() && !c.credential_retry;
+    let earlier_unknown = ticket.earlier_creation_uncertain;
     let (operation, agent) = match receipt(&value, op, status) {
         Err(Error::Reason(_, SIGN_IN)) => {
             set.extend(
@@ -421,8 +489,10 @@ async fn settle(state: &AppState, p: Person, id: &str) -> Result<()> {
         .as_str()
         .ok_or(Error::Changed)?;
     let row = journal(&state.db, &h, wire, deployment).await?;
+    let no_unknown_send = run.steps[1].attempted_at.is_none() || c.credential_retry;
     let confirmed = if let Some(r) = row.as_ref().filter(|r| r.first_dispatched_at.is_none()) {
-        admission::withdraw_pending(&state.db, r).await.is_ok()
+        // Withdrawal releases this generation even if an older send is unresolved.
+        admission::withdraw_pending(&state.db, r).await.is_ok() && no_unknown_send
     } else {
         let links = Links::setup(state, &Session(p)).await?;
         if deployment != links.deployment {
@@ -450,11 +520,31 @@ async fn settle(state: &AppState, p: Person, id: &str) -> Result<()> {
             .as_deref()
             .or_else(|| row.as_ref()?.operation_id.as_deref())
         {
-            links.gateway.cancel_creation(&h.user_id, op).await.is_ok()
+            match links.gateway.cancel_creation(&h.user_id, op).await {
+                Ok(Some(agent)) => {
+                    if let Some(row) = &row {
+                        admission::record_cancel_agent(&state.db, row, op, agent).await?;
+                    } else {
+                        // An existing, untracked parent has no creation journal.
+                        // Keep the ID for display only, never as a grant target.
+                        state
+                            .db
+                            .collection::<Proposal>(COLLECTION_NAME)
+                            .update_one(
+                                doc! {"_id":&h.id,"user_id":&h.user_id,"creation.stopped":true,
+                                "cma.operation":op,"cma.failed_agent":null},
+                                doc! {"$set":{"cma.failed_agent":agent}},
+                            )
+                            .await?;
+                    }
+                    false
+                }
+                Ok(None) => true,
+                Err(_) => false,
+            }
         } else {
-            // Dispatch clears this flag in the same transaction as attempted_at.
-            // Only the stopped job can prove that every send was refused.
-            run.steps[1].attempted_at.is_none() || c.credential_retry
+            // Dispatch clears credential_retry in the same transaction as attempted_at.
+            no_unknown_send
         }
     };
     if confirmed && run.stopped {

@@ -70,6 +70,8 @@ crate::exact_credit_model! {
         pub batch_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub schedule_origin: Option<CreditGrantScheduleOrigin>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub offer_id: Option<String>,
         pub recipient_user_id: String,
         #[serde(default)]
         pub allow_org_transfer: bool,

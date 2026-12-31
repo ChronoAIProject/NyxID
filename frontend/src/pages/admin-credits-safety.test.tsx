@@ -4,6 +4,8 @@ import { beforeEach, expect, it, vi } from "vitest";
 import { AdminCreditsPage } from "./admin-credits";
 import { useSyncExternalStore } from "react";
 const mock = vi.hoisted(() => ({
+  admin: true,
+  offers: false,
   allowanceActive: true,
   extraDisabled: false,
   replaceAllowance: vi.fn(),
@@ -40,7 +42,10 @@ vi.mock("@tanstack/react-router", async (importOriginal) => ({
 }));
 vi.mock("@/stores/auth-store", () => ({
   useAuthStore: (select: (s: unknown) => unknown) =>
-    select({ user: { is_admin: true } }),
+    select({ user: { is_admin: mock.admin } }),
+}));
+vi.mock("@/hooks/use-credit-offers", () => ({
+  useCreditOffers: () => ({ data: { enabled: mock.offers } }),
 }));
 vi.mock("@/hooks/use-services", () => ({
   useServices: () => ({
@@ -162,6 +167,8 @@ vi.mock("@/hooks/use-billing-credits", () => ({
 }));
 beforeEach(() => {
   vi.clearAllMocks();
+  mock.admin = true;
+  mock.offers = false;
   mock.allowanceActive = true;
   mock.extraDisabled = false;
   mock.targetKind = "all_users";
@@ -373,4 +380,18 @@ it("shows one exact summary headline with closed balance details and identifies 
   const details = screen.getByText("Balance details").closest("details");
   expect(details).not.toHaveAttribute("open");
   expect(screen.getByText(/stale/i)).toBeInTheDocument();
+});
+
+it("removes an unavailable offer tab from a saved address", async () => {
+  mock.search = { tab: "offers" };
+  render(<AdminCreditsPage />);
+  await waitFor(() => expect(mock.search.tab).toBe("grants"));
+  expect(screen.queryByRole("tab", { name: "Offers" })).toBeNull();
+});
+
+it.each([[true, false], [false, true], [true, true]])("shows offers only for an admin with the gate on (%s, %s)", (admin, enabled) => {
+  mock.admin = admin;
+  mock.offers = enabled;
+  render(<AdminCreditsPage />);
+  expect(Boolean(screen.queryByRole("tab", { name: "Offers" }))).toBe(admin && enabled);
 });

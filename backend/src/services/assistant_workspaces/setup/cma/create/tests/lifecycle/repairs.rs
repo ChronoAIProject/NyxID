@@ -464,6 +464,7 @@ async fn a_rename_after_the_receipt_requires_fresh_permission() {
 }
 
 mod capacity;
+mod followup;
 mod readback;
 mod review2;
 mod sign_in;

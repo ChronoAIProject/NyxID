@@ -57,6 +57,31 @@ afterEach(async () => {
 });
 
 describe("VerifyEmailPage", () => {
+  it("offers sign-in and carries only the offer id into a new email for a used link", async () => {
+    const id = crypto.randomUUID();
+    window.history.replaceState(null, "", `/verify-email/confirm#token=${token}&offer_id=${id}&return_to=/other`);
+    post.mockRejectedValueOnce(new ApiError(400, { error: "invalid", error_code: 1008, message: "Expired" }));
+    render(<VerifyEmailPage />);
+    fireEvent.click(screen.getByRole("button", { name: "Verify email" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Sign in to continue to the offer");
+    expect(screen.queryByRole("alert")).toBeNull();
+    const signIn = screen.getByRole<HTMLAnchorElement>("link", { name: "Sign in" });
+    expect(new URL(signIn.href).searchParams.get("return_to")).toBe(`${location.origin}/credits/offers/${id}`);
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "user@example.test" } });
+    fireEvent.click(screen.getByRole("button", { name: "Resend verification email" }));
+    await waitFor(() => expect(post).toHaveBeenLastCalledWith("/auth/resend-verification", {
+      email: "user@example.test", from_mobile: false, offer_id: id,
+    }));
+  });
+
+  it.each(["/other", "https://example.test", crypto.randomUUID() + "&offer_id=" + crypto.randomUUID()])(
+    "ignores invalid or ambiguous offer destinations (%s)", (id) => {
+      window.history.replaceState(null, "", `/verify-email/confirm?return_to=/other#offer_id=${id}&return_to=/other`);
+      render(<VerifyEmailPage />);
+      expect(screen.getByRole("link", { name: "Sign in" })).toHaveAttribute("href", "/login?enable_email=true");
+    },
+  );
+
   it("preserves a valid link across reload before explicit verification", async () => {
     window.history.replaceState(
       null,

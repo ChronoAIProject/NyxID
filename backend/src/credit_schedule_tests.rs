@@ -339,6 +339,7 @@ async fn elapsed_incomplete_period_is_abandoned_without_dead_credit_backfill() {
             revoke_requested_by: None,
             id: "crash-inserted-scheduled-grant".to_string(),
             batch_id: old_id.clone(),
+            offer_id: None,
             schedule_origin: Some(CreditGrantScheduleOrigin {
                 schedule_id: schedule.id.clone(),
                 period_start: old_period.start,

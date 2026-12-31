@@ -321,6 +321,19 @@ pub(crate) async fn confirm(
     key: &str,
     form: Form,
 ) -> Result<(bool, Value)> {
+    let (accepted, job) = record_confirmation(state, p, key, form).await?;
+    if accepted {
+        apply::kick(state, &job.id);
+    }
+    Ok((accepted, progress(state, &job).await?))
+}
+
+async fn record_confirmation(
+    state: &AppState,
+    p: Person,
+    key: &str,
+    form: Form,
+) -> Result<(bool, Proposal)> {
     p.revalidate(state).await?;
     let key = Uuid::parse_str(key).map_err(|_| Error::Invalid)?;
     let body = canonical_digest(&json!(form));
@@ -428,10 +441,7 @@ pub(crate) async fn confirm(
             e
         }
     })?;
-    if accepted {
-        apply::kick(state, id);
-    }
-    Ok((accepted, progress(state, &job).await?))
+    Ok((accepted, job))
 }
 
 fn parts(h: &Proposal) -> Result<(&Creation, &CmaSetup)> {
@@ -478,28 +488,46 @@ async fn describe(state: &AppState, h: &Proposal, payload: &Value) -> Result<Val
     let poll = (!run.complete && c.action.as_deref() != Some("review"))
         .then_some(step.retry.as_ref().map_or(3, |r| r.delay_seconds));
     let end = c.finished.map(|v| v.to_chrono()).unwrap_or_else(Utc::now);
-    let agent = run.steps[1]
+    let mut reason = step.reason.as_deref();
+    let stopped = run.stopped || (status == "failed" && reason == Some("expired"));
+    let mut agent = run.steps[1]
         .result
         .as_ref()
         .or(c.agent.as_ref())
         .or(c.failed_agent.as_ref());
-    let slot_reason =
+    let own_slot =
         if run.complete && status != "ready" && payload["form"]["parent"]["kind"] == "new" {
-            slot(&state.db, &h.user_id, None, Some(&run.steps[1].key))
-                .await?
-                .filter(|&reason| reason == HELD)
+            slot(&state.db, &h.user_id, None, Some(&run.steps[1].key)).await?
         } else {
             None
         };
+    let slot_reason = own_slot.filter(|&reason| reason == HELD);
+    let evidence = if stopped && agent.is_none() && run.steps[1].attempted_at.is_some() {
+        worker::evidence(&state.db, h, payload).await?
+    } else {
+        worker::Evidence::Unknown
+    };
+    if let worker::Evidence::Allocated(id) = &evidence {
+        agent = id.as_ref();
+    }
+    let absent = matches!(evidence, worker::Evidence::Absent)
+        && c.spent.is_none()
+        && c.grant.is_none()
+        && own_slot.is_none();
+    if absent && run.stopped && reason == Some("creation_cancellation_unavailable") {
+        reason = None;
+    }
+    let uncertain_send = !absent
+        && run.steps[1].attempted_at.is_some()
+        && (reason == Some("creation_cancellation_unavailable")
+            || (!c.credential_retry
+                && (reason == Some("expired") || (!run.complete && c.operation.is_none()))));
     let check_first = status != "ready"
         && ((agent.is_some() && run.complete)
+            || matches!(evidence, worker::Evidence::Allocated(_))
+            || (stopped && own_slot.is_some())
             || slot_reason.is_some()
-            || (run.steps[1].attempted_at.is_some()
-                && (matches!(
-                    step.reason.as_deref(),
-                    Some("expired" | "creation_cancellation_unavailable")
-                ) || (!run.complete && c.operation.is_none() && !c.credential_retry))));
-    let reason = step.reason.as_deref();
+            || uncertain_send);
     let permission = match reason {
         Some("cma_permission_absent" | LINK_ENDED) => "none",
         Some(AGENT_DELETED) if c.spent.is_none() && c.grant.is_none() => "none",

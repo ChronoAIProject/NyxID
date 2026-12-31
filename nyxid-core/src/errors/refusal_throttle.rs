@@ -80,6 +80,8 @@ impl AppError {
             | Self::AssistantActionRefusal(_)
             | Self::Conflict(_)
             | Self::CreationConflict(_)
+            | Self::CreditOfferConflict(_)
+            | Self::CreditOfferForbidden(_)
             | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)

@@ -99,6 +99,7 @@ mod tests {
         ];
         let reads = [
             "/api/v1/admin/billing/cma-rate-cards".to_string(),
+            "/api/v1/admin/billing/sandbox-usage/summary".to_string(),
             "/api/v1/admin/billing/config".to_string(),
             "/api/v1/admin/billing/rates".to_string(),
             "/api/v1/admin/billing/overview".to_string(),
