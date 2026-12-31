@@ -2001,6 +2001,7 @@ mod signup_journey_tests {
                 HeaderMap::new(),
                 Json(RegisterRequest {
                     from_mobile: false,
+                    offer_id: None,
                     email: email.clone(),
                     password: password.clone(),
                     invite_code: None,
@@ -2024,6 +2025,7 @@ mod signup_journey_tests {
                 HeaderMap::new(),
                 Json(RegisterRequest {
                     from_mobile: false,
+                    offer_id: None,
                     email: email.clone(),
                     password: password.clone(),
                     invite_code: None,
@@ -2056,6 +2058,7 @@ mod signup_journey_tests {
             HeaderMap::new(),
             Json(RegisterRequest {
                 from_mobile: false,
+                offer_id: None,
                 email: email.clone(),
                 password: password.clone(),
                 invite_code: Some(invite.code),

@@ -1247,3 +1247,81 @@ async fn managed_cap_funding_commits_authority_and_preserves_duplicate_boundarie
     assert_eq!(grant(&db, &id).await.reserved, pico(3));
     db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn billing_benefits_and_charge_share_the_daily_allowance_before_midnight() {
+    use crate::handlers::billing_benefits;
+    use crate::services::billing;
+    use crate::test_utils::{test_app_state, test_auth_user};
+    use axum::extract::{Query, State};
+
+    let (db, mut ctx, wallet, layers) = super::pool_tests::fixture("benefits_midnight").await;
+    ctx.pool_attempt = None;
+    let now = billing::database_now(&db).await.unwrap();
+    let midnight = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc();
+    db.collection::<Document>("usage_allowances")
+        .update_one(doc! {}, doc! {"$set":{"recurrence":"daily"}})
+        .await
+        .unwrap();
+    db.collection::<Document>(CREDIT_GRANTS)
+        .update_one(
+            doc! {},
+            doc! {"$set":{"expires_at":bson::DateTime::from_chrono(midnight)}},
+        )
+        .await
+        .unwrap();
+    billing::TEST_APP_NOW
+        .scope(midnight - Duration::seconds(1), async {
+            let hold = reserve_and_open_ordinary(&db, &ctx, &wallet, layers)
+                .await
+                .unwrap();
+            assert_eq!(hold.total_reserved_credits, pico(6));
+            let row = finalize(&db, &ctx.billing_request_id, 2).await;
+            let charge = settle_usage_funding(&db, &row).await.unwrap();
+            assert_eq!(charge.wallet_charge_credits, Credits::ZERO);
+
+            let preview = billing_benefits::get(
+                State(test_app_state(db.clone())),
+                test_auth_user(&ctx.billing_owner_id),
+                Query(Default::default()),
+            )
+            .await
+            .unwrap()
+            .0;
+            assert_eq!(preview.summary.unreserved, Credits::ZERO);
+            assert_eq!(preview.grants[0].available, "0");
+            let balance = &preview.allowances[0];
+            assert_eq!(balance.period_end, Some(midnight));
+            assert_eq!(balance.total_quantity, 2);
+            assert_eq!(balance.consumed_quantity, 2);
+            assert_eq!(balance.remaining_quantity, 0);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn credit_offer_reservation_and_extra_usage_ignore_a_fast_clock() {
+    let (db, ctx, wallet, mut layers, id) = fixture("offer_grant_funding").await;
+    db.collection::<Document>(CREDIT_GRANTS)
+        .update_one(
+            doc! {"_id":&id},
+            vec![doc! {"$set":{"offer_id":"offer", "expires_at":{"$add":["$$NOW",60_000]}}}],
+        )
+        .await
+        .unwrap();
+    layers[0].estimated_quantity = 1;
+    layers[0].reserved_credits = pico(2);
+    super::super::TEST_APP_NOW
+        .scope(Utc::now() + Duration::minutes(2), async {
+            let hold = reserve_and_open_ordinary(&db, &ctx, &wallet, layers)
+                .await
+                .unwrap();
+            assert_eq!(hold.total_reserved_credits, Credits::ZERO);
+            assert_eq!(grant(&db, &id).await.reserved, pico(2));
+            let row = finalize(&db, &ctx.billing_request_id, 2).await;
+            let result = settle_usage_funding(&db, &row).await.unwrap();
+            assert_eq!(result.wallet_charge_credits, pico(1));
+            assert_eq!(grant(&db, &id).await.remaining, pico(7));
+        })
+        .await;
+}

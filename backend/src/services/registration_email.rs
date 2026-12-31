@@ -24,7 +24,12 @@ pub(crate) fn enabled(config: &AppConfig) -> bool {
     settings(config).is_some()
 }
 
-fn verification_link(frontend: &str, token: &str, from_mobile: bool) -> Option<Url> {
+fn verification_link(
+    frontend: &str,
+    token: &str,
+    from_mobile: bool,
+    offer_id: Option<uuid::Uuid>,
+) -> Option<Url> {
     let mut url = Url::parse(frontend)
         .ok()?
         .join("/verify-email/confirm")
@@ -39,6 +44,9 @@ fn verification_link(frontend: &str, token: &str, from_mobile: bool) -> Option<U
     // Keep the credential out of request URLs and server access logs.
     let mut fragment = url::form_urlencoded::Serializer::new(String::new());
     fragment.append_pair("token", token);
+    if let Some(id) = offer_id {
+        fragment.append_pair("offer_id", &id.to_string());
+    }
     if from_mobile {
         fragment.append_pair("from", "mobile");
     }
@@ -52,11 +60,12 @@ pub(crate) fn dispatch(
     recipient: String,
     token: Zeroizing<String>,
     from_mobile: bool,
+    offer_id: Option<uuid::Uuid>,
 ) {
     let Some((host, sender)) = settings(config) else {
         return;
     };
-    let Some(link) = verification_link(&config.frontend_url, &token, from_mobile) else {
+    let Some(link) = verification_link(&config.frontend_url, &token, from_mobile, offer_id) else {
         tracing::warn!("Invalid frontend URL for registration verification delivery");
         return;
     };
@@ -128,13 +137,29 @@ mod tests {
     use super::verification_link;
 
     #[test]
+    fn offer_return_uses_only_the_verification_fragment() {
+        let id = uuid::Uuid::new_v4();
+        let url =
+            verification_link("https://studio.example.test/", "fixture", false, Some(id)).unwrap();
+        assert_eq!(url.path(), "/verify-email/confirm");
+        assert!(url.query().is_none());
+        assert_eq!(
+            url.fragment().unwrap(),
+            format!("token=fixture&offer_id={id}")
+        );
+    }
+
+    #[test]
     fn puts_verifier_in_the_fragment_on_the_configured_origin() {
-        let url = verification_link("https://studio.example.test/", "fixture", true).unwrap();
+        let url = verification_link("https://studio.example.test/", "fixture", true, None).unwrap();
         assert_eq!(
             url.as_str(),
             "https://studio.example.test/verify-email/confirm#token=fixture&from=mobile"
         );
         assert!(url.query().is_none());
-        assert!(verification_link("https://user@studio.example.test/", "fixture", false).is_none());
+        assert!(
+            verification_link("https://user@studio.example.test/", "fixture", false, None)
+                .is_none()
+        );
     }
 }

@@ -169,7 +169,7 @@ pub(crate) async fn observe_for_service(
         {
             use crate::models::credit_grant::{CreditGrant, COLLECTION_NAME};
             let mut active = db.collection::<CreditGrant>(COLLECTION_NAME)
-                .find(billing::grants::active_for_user_filter(owner, now))
+                .find(billing::grants::active_for_user_filter(owner, None))
                 .session(&mut session).await?;
             while let Some(grant) = active.next(&mut session).await.transpose()? {
                 if billing::grants::service_scope_applies(&grant.scope, Some(id), Some(slug)) {

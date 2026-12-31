@@ -43,6 +43,7 @@ pub struct RegisterRequest {
     pub display_name: Option<String>,
     #[serde(default)]
     pub from_mobile: bool,
+    pub offer_id: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, Serialize)]
@@ -472,6 +473,7 @@ pub async fn register(
             body.email.to_lowercase(),
             token,
             body.from_mobile,
+            body.offer_id,
         );
     }
 

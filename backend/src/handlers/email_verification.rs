@@ -20,6 +20,7 @@ pub(crate) struct ResendRequest {
     pub email: String,
     #[serde(default)]
     pub from_mobile: bool,
+    pub offer_id: Option<uuid::Uuid>,
 }
 
 #[derive(Serialize)]
@@ -51,6 +52,7 @@ pub(crate) async fn resend(
             body.email,
             token,
             body.from_mobile,
+            body.offer_id,
         );
     }
     Ok(Json(ResendResponse {
@@ -104,6 +106,7 @@ mod tests {
             Json(ResendRequest {
                 email: email.clone(),
                 from_mobile: false,
+                offer_id: None,
             }),
         )
         .await
