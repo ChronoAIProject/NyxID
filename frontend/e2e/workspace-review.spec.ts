@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import type { AssistantHttpMockHandler } from "../src/lib/assistant/assistant-http";
 
 const id = "66973522-e335-4028-98a3-ebeb9f9ee537";
 const account = {
@@ -762,6 +763,14 @@ test("the ordinary request link requires a fresh press on settled details after 
   const state = await setup(page);
   Object.assign(state.request, { requests: [specialistRequest("shareSpecialist")] });
   await page.setViewportSize({ width: 480, height: 640 });
+  await page.addInitScript(() => {
+    let fixture: AssistantHttpMockHandler;
+    Object.defineProperty(window, "__nyxidAssistantHttpMock", {
+      set: (handler: AssistantHttpMockHandler) => { fixture = handler; },
+      get: (): AssistantHttpMockHandler => request =>
+        request.endpoint.includes("/workspaces/requests/") ? undefined : fixture?.(request),
+    });
+  });
   await page.goto("/assistant/workspace-requests/" + id);
   const approve = page.getByRole("button", { name: "Approve", exact: true });
   await expect(approve).toBeDisabled();
