@@ -153,9 +153,10 @@ async fn exact_cap_admission_actual_extras_and_reclaim_conserve_one_identity() {
     assert_eq!(current.service_limits[0].consumed, pico(3));
     assert_eq!(current.service_limits[0].reserved, Credits::ZERO);
     assert_eq!(settle_usage_funding(&db, &row).await.unwrap(), result);
-    let revoked = super::super::grants::request_revoke_grant(&db, &id, Some("admin"))
+    let (revoked, changed) = super::super::grants::request_revoke_grant(&db, &id, Some("admin"))
         .await
         .unwrap();
+    assert!(changed);
     assert_eq!(revoked.terminal_amount, pico(7));
     assert_eq!(
         revoked.status,
@@ -166,7 +167,7 @@ async fn exact_cap_admission_actual_extras_and_reclaim_conserve_one_identity() {
         super::super::grants::request_revoke_grant(&db, &id, Some("other"))
             .await
             .unwrap(),
-        revoked
+        (revoked.clone(), false)
     );
     assert_eq!(grant(&db, &id).await, revoked);
     let wallet_now = db
@@ -184,9 +185,10 @@ async fn held_reclaim_fences_new_admission_and_extra_but_honors_reserved_work() 
     reserve_and_open_ordinary(&db, &ctx, &wallet, layers.clone())
         .await
         .unwrap();
-    let pending = super::super::grants::request_revoke_grant(&db, &id, Some("admin"))
+    let (pending, changed) = super::super::grants::request_revoke_grant(&db, &id, Some("admin"))
         .await
         .unwrap();
+    assert!(changed);
     assert!(pending.revoke_requested_at.is_some());
     assert_eq!(pending.reserved, pico(3));
     let summary =

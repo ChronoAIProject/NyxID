@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { BillingUsageRow } from "@/schemas/billing";
+import { billingUsage } from "@/test/billing-fixture";
+import { billingUsageResponseSchema, type BillingUsageRow } from "@/schemas/billing";
 import {
   serviceUsageDaily,
   serviceUsageSummary,
@@ -22,6 +23,28 @@ const row = (overrides: Partial<BillingUsageRow>): BillingUsageRow => ({
 });
 
 describe("serviceUsageSummary", () => {
+  it("keeps a UTC return day and nets both days by service and funding source", () => {
+    const metric = "sandbox_cpu_millis_seconds";
+    const usage = (day: string, credits: number) => row({
+      service_slug: "sandbox", metric, day, events: 1, quantity: credits * 100,
+      estimated_credits_micros: credits * 1_000_000,
+      wallet_credits_micros: credits * 600_000,
+      grant_credits_micros: credits * 400_000,
+    });
+    const charge = usage("2026-01-02T00:00:00Z", 10);
+    const correction = usage("2026-01-03T00:00:00Z", -2);
+    const oneDay = billingUsageResponseSchema.parse(billingUsage([correction]));
+    expect(oneDay.totals).toMatchObject({ quantity: -200, wallet_credits_micros: -1_200_000 });
+    const { rows } = billingUsageResponseSchema.parse(billingUsage([charge, correction]));
+    const days = serviceUsageDaily(rows, "sandbox", "7d", new Date(correction.day!));
+    expect(days?.at(-1)).toMatchObject({
+      quantities: [{ metric, quantity: -200 }], charged: "-2", wallet: "-1.2", grant: "-0.8",
+    });
+    expect(serviceUsageSummary(rows, "sandbox")).toMatchObject({
+      quantities: [{ metric, quantity: 800 }], charged: "8", wallet: "4.8", grant: "3.2",
+    });
+  });
+
   it("marks provisional funding in the period and the affected day", () => {
     const day = "2026-01-03T00:00:00Z";
     const rows = [row({ day, funding_pending: true, estimated_credits: "1", wallet_credits: "1" })];

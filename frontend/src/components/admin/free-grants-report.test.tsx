@@ -72,6 +72,19 @@ beforeEach(() => {
   get.mockReset();
   get.mockResolvedValue(response());
 });
+it("keeps a net return in the grant total, daily trend, account and service", async () => {
+  const report = response();
+  report.used = report.trend[0]!.used = report.accounts[0]!.used = report.services[0]!.used = "-2";
+  get.mockResolvedValue(report);
+  mount();
+  await screen.findByRole("img", { name: /Daily grant credits/ });
+  await userEvent.click(screen.getByText("View chart data"));
+  expect(screen.getByRole("table", { name: /Exact daily grant credits/ })).toHaveTextContent("-2");
+  await expand();
+  expect(screen.getAllByTitle("-2")).toHaveLength(2);
+  await userEvent.click(screen.getByRole("tab", { name: "Service" }));
+  expect(screen.getByRole("tabpanel", { name: "Service" })).toHaveTextContent("-2 credits used");
+});
 it("shows complete granted and used totals before the collapsed breakdown, without a utilization rate", async () => {
   mount();
   expect(await screen.findByTitle("123.000000000001")).toHaveTextContent(

@@ -21,6 +21,7 @@ import { DepartmentDialog } from "../workspace-departments";
 import { focus } from "./canvas";
 import { WorkReview } from "../workspace-reviews";
 import { myAsk, teamModel, type WaitViewer } from "./model";
+import { WorkspaceStreamStatus } from "../workspace-stream-status";
 import { WorkspaceStop } from "../workspace-stop";
 import { WorkCost } from "../workspace-work";
 import { Feedback } from "../workspace-activity/common";
@@ -244,11 +245,7 @@ export default function WorkspaceMap({ board, refused, workspace, organization, 
   return <>
     <div className="flex flex-wrap items-center justify-between gap-3">
       {back}
-      <span role="status" className="flex items-center gap-2 type-secondary text-text-tertiary">
-        <span className={`size-1.5 rounded-full ${live === "live" ? "bg-success" : "bg-warning"}`} />
-        {live === "limited" ? t("Live update limit reached. Retrying automatically.") :
-          live === "live" ? t("Live") : live === "connecting" ? t("Connecting…") : t("Reconnecting")}
-      </span>
+      <WorkspaceStreamStatus live={live} />
     </div>
     <WorkspaceStop stopped={workspace.stopped} />
     <header className="flex flex-wrap items-center justify-between gap-3">{header}</header>

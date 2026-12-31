@@ -293,6 +293,7 @@ async fn create(w: &Work<'_>, ticket: &Ticket, s: &Step) -> Result<String> {
         return Err(Error::Unavailable);
     }
     let mut input = CreateWorkspace {
+        questions_to_people: None,
         external_id: external,
         owner: owner(w),
         name: w.plan.name.clone(),

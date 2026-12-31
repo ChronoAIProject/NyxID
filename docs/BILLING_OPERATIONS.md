@@ -763,15 +763,40 @@ debug logging for `nyxid` (`RUST_LOG=nyxid=debug,tower_http=info`) to see
 For failures, check `wallet_balances` in Integrity's `billing_reconcile_steps`
 diagnostic and the provider error logs. Check active
 settlement, transfer or expiry operations and outstanding deliveries. For raw
-Sandbox wallets, also check `billing:sandbox-raw-finance-v2` in
+Sandbox wallets, also check `billing:sandbox-raw-finance-v4` in
 `GET /api/v1/admin/security-readiness`. Webhooks can refresh eligible wallets
 independently of the scan. [Sandbox delivery and wallet publication](CMA_BILLING.md#ledger-and-provider-recovery)
 
+Set the standing receiver only after raw debit is active on every server
+for the selected person, and clear it before the first server disables debit.
+Without an active debit a restriction would skip the wallet confirmation.
+No crossing is saved until the receiver is set. Clearing it automatically
+removes pending crossings and preserves restriction history.
+
+A v3 standing record alone passes the rollback preflight.
+After activation, even with debit off, the next observation can store
+a period for an existing restriction and block downgrade. Check the
+[CMA rollout and rollback rules](CMA_BILLING.md#rollout-and-remaining-launch-work).
+
+With raw debit enabled, the one-second pass shares the maintenance lease.
+It checks for a new crossing after settlement and sends up to 100 raw rows.
+Check `sandbox_application` and `sandbox_delivery` separately. A pending
+`cma_crossing` means the producer gets 503 until verification succeeds.
+Check the refresh queue, pending deliveries and the last full wallet sync.
+A partial refresh drops `cma_wallet_pair`. Never set it or clear a crossing
+by hand. See [confirmation and paused disk](CMA_BILLING.md#confirming-a-crossing).
+
 Raw Sandbox settlement attempts one unfinished fact per call, with up to 32
-calls per application pass. A large event or many persistent holds can consume
-this budget. Failed attempts still count and a partial event keeps its rotation
-hint across passes. A failure at the highest unfinished index backs off for
-five seconds. Requeued events yield to older due events as time advances.
+calls per application pass. First attempts have 16 reserved calls. Either queue
+can use spare capacity, with up to 16 retries each per producer namespace and
+per owner. Failed attempts count and a partial event keeps its rotation hint
+across passes. Retry waits start at five seconds and double up to five minutes.
+Progress or a different reason resets the wait. A temporary reservation or
+settlement lock follows this schedule without an alarm.
+Requeued events yield to older due events in their queue.
+If a selected receipt cannot be decoded, its attempt counts toward the pass
+and the worker reports a failure. The pass continues with other receipts.
+The next pass can select that receipt again.
 Each attempt rereads the event's application summaries, so larger events
 increase database reads. [Investigating held settlement](CMA_BILLING.md#investigating-held-settlement)
 

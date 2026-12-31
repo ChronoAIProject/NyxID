@@ -108,19 +108,22 @@ pub(super) async fn transaction_retry(attempt: &mut u32) {
     *attempt = attempt.saturating_add(1);
 }
 
-pub(super) fn retryable(error: &AppError) -> bool {
+pub(super) fn is_write_conflict(error: &mongodb::error::Error) -> bool {
     use mongodb::error::{ErrorKind, WriteFailure};
+    match error.kind.as_ref() {
+        ErrorKind::Command(command) => command.code == 112,
+        ErrorKind::Write(WriteFailure::WriteError(write)) => write.code == 112,
+        _ => false,
+    }
+}
+
+pub(super) fn retryable(error: &AppError) -> bool {
     match error {
         error if super::recovery_batch::is_wait(error) => true,
         AppError::Conflict(_) => true,
         AppError::DatabaseError(error) => {
             !error.contains_label("UnknownTransactionCommitResult")
-                && (error.contains_label("TransientTransactionError")
-                    || match error.kind.as_ref() {
-                        ErrorKind::Command(command) => command.code == 112,
-                        ErrorKind::Write(WriteFailure::WriteError(write)) => write.code == 112,
-                        _ => false,
-                    })
+                && (error.contains_label("TransientTransactionError") || is_write_conflict(error))
         }
         _ => false,
     }

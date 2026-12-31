@@ -1960,6 +1960,8 @@ mod tests {
             reserve_before_return: None,
             reservation_applied: AtomicBool::new(false),
         };
+        use crate::services::billing::sandbox_standing::pair_fixture;
+        pair_fixture::seed(&db, &["owner-1"]).await;
         let expired = expire_purchased_credits(&db, &lago, now)
             .await
             .expect("expire purchased credits");
@@ -1981,6 +1983,7 @@ mod tests {
             .await
             .expect("find ledger")
             .expect("expiry ledger entry exists");
+        pair_fixture::assert_removed(&db, &["owner-1"]).await;
         assert_eq!(expired, 1);
         assert_eq!(lago.void_calls.load(Ordering::SeqCst), 1);
         assert_eq!(

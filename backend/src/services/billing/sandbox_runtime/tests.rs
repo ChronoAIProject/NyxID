@@ -17,8 +17,13 @@ struct Provider {
     rates: Mutex<Vec<PlanRate>>,
     available: AtomicBool,
     tax_available: AtomicBool,
+    tax_percent: Mutex<Credits>,
     lost_ack: AtomicBool,
     balance_readback: AtomicBool,
+    pair: Mutex<Option<WalletPair>>,
+    reads: AtomicUsize,
+    accrued: Mutex<Option<Credits>>,
+    usage_reads: AtomicUsize,
     attempts: AtomicUsize,
     wallet_checks: AtomicUsize,
     events: Mutex<std::collections::BTreeMap<String, LagoEvent>>,
@@ -73,6 +78,7 @@ impl LagoApi for Provider {
         panic!("unused")
     }
     async fn current_usage(&self, customer: &str, subscription: &str) -> AppResult<LagoUsage> {
+        self.usage_reads.fetch_add(1, Ordering::SeqCst);
         crate::services::billing::lago_client::require_subscription_id(subscription)?;
         if !self.balance_readback.load(Ordering::SeqCst) {
             return Err(unavailable("Usage read unavailable in this fixture"));
@@ -80,34 +86,69 @@ impl LagoApi for Provider {
         let events = self.events.lock().unwrap();
         let rates = self.rates.lock().unwrap();
         let mut accrued = Credits::ZERO;
-        let mut charges = std::collections::BTreeMap::<String, i64>::new();
+        let mut charges = std::collections::BTreeMap::<String, Credits>::new();
         for event in events.values() {
-            let quantity = event
-                .properties
-                .quantity
-                .as_i64()
-                .expect("whole sandbox units");
-            *charges.entry(event.code.clone()).or_default() += quantity;
+            let quantity = &event.properties.quantity;
+            let units = match quantity.as_str() {
+                Some(decimal) => decimal.parse::<Credits>().unwrap(),
+                None => Credits::from_whole(quantity.as_i64().unwrap()),
+            };
+            let total = charges.entry(event.code.clone()).or_default();
+            *total = total.checked_add(units)?;
+        }
+        let percent = *self.tax_percent.lock().unwrap();
+        for (code, units) in &charges {
             let rate = rates
                 .iter()
-                .find(|rate| rate.lago_metric_code == event.code)
+                .find(|rate| &rate.lago_metric_code == code)
                 .unwrap();
-            accrued = accrued
-                .checked_add(
-                    Credits::from_pico(i128::from(rate.credits_per_unit_pico.unwrap()))
-                        .unwrap()
-                        .checked_mul(quantity)
-                        .unwrap(),
-                )
+            let product = units
+                .pico()
+                .checked_mul(i128::from(rate.credits_per_unit_pico.unwrap()))
                 .unwrap();
+            let scale = crate::models::credits::SCALE;
+            assert_eq!(product % scale, 0);
+            let base = Credits::from_pico(product / scale)?;
+            accrued = accrued.checked_add(base)?;
+            if percent != Credits::ZERO {
+                accrued = accrued.checked_add(super::super::taxes::tax_half_up(base, percent)?)?;
+            }
+        }
+        if let Some(amount) = *self.accrued.lock().unwrap() {
+            accrued = amount;
         }
         Ok(LagoUsage {
             customer_id: customer.into(),
             subscription_id: subscription.into(),
             raw: serde_json::json!({
                 "amount_cents": accrued.checked_mul(100).unwrap().to_string(),
-                "charges": charges.into_iter().map(|(code, units)| serde_json::json!({"code": code, "units": units})).collect::<Vec<_>>()
+                "charges": charges.into_iter().map(|(code, units)| {
+                    let units = if units.pico() % crate::models::credits::SCALE == 0 {
+                        serde_json::json!(units.legacy_whole().unwrap())
+                    } else {
+                        serde_json::json!(units.to_string())
+                    };
+                    serde_json::json!({"code": code, "units": units})
+                }).collect::<Vec<_>>()
             }),
+        })
+    }
+    async fn wallet_reading(
+        &self,
+        customer: &str,
+        wallet_id: Option<&str>,
+    ) -> AppResult<WalletReading> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let balance = self.wallet_balance_exact(customer).await?;
+        let pair = self.pair.lock().unwrap().clone();
+        if let (Some(expected), Some(pair)) = (wallet_id, &pair)
+            && expected != pair.wallet_id.as_str()
+        {
+            return Err(unavailable("Wallet binding changed"));
+        }
+        Ok(WalletReading {
+            balance: pair.as_ref().map_or(balance, |p| p.settled),
+            pair,
         })
     }
     async fn wallet_balance(&self, _: &str) -> AppResult<i64> {
@@ -127,7 +168,13 @@ impl LagoApi for Provider {
         if !self.tax_available.load(Ordering::SeqCst) {
             return Err(unavailable("Tax read unavailable in this fixture"));
         }
-        Ok(super::super::taxes::zero_config())
+        let mut config = super::super::taxes::zero_config();
+        let percent = *self.tax_percent.lock().unwrap();
+        if percent != Credits::ZERO {
+            config.plan["taxes"] =
+                serde_json::json!([{"code":"sales","name":"Sales tax","rate":percent.to_string()}]);
+        }
+        Ok(config)
     }
     async fn verify_sandbox_wallet(&self, customer_id: &str, wallet_id: &str) -> AppResult<()> {
         self.wallet_checks.fetch_add(1, Ordering::SeqCst);
@@ -183,6 +230,10 @@ async fn fixture(name: &str) -> Fixture {
 }
 
 async fn fixture_with_database(db: Database) -> Fixture {
+    fixture_with_rates(db, |_| "0.00000001".parse().unwrap()).await
+}
+
+async fn fixture_with_rates(db: Database, rate: impl Fn(BillingMetric) -> Credits) -> Fixture {
     super::super::ledger::init_billing_ledger_hmac_key(zeroize::Zeroizing::new(
         super::super::ledger::TEST_BILLING_LEDGER_HMAC_KEY,
     ));
@@ -240,7 +291,7 @@ async fn fixture_with_database(db: Database) -> Fixture {
         .map(|metric| SandboxPriceSnapshot {
             metric,
             lago_metric_code: format!("cma_{}_v1", metric.as_str()),
-            credits_per_unit: "0.00000001".parse().unwrap(),
+            credits_per_unit: rate(metric),
         })
         .collect::<Vec<_>>();
     let mut rates = vec![];
@@ -285,8 +336,13 @@ async fn fixture_with_database(db: Database) -> Fixture {
         rates: Mutex::new(rates),
         available: AtomicBool::new(true),
         tax_available: AtomicBool::new(true),
+        tax_percent: Mutex::new(Credits::ZERO),
         lost_ack: AtomicBool::new(false),
         balance_readback: AtomicBool::new(false),
+        pair: Mutex::new(None),
+        reads: AtomicUsize::new(0),
+        accrued: Mutex::new(None),
+        usage_reads: AtomicUsize::new(0),
         attempts: AtomicUsize::new(0),
         wallet_checks: AtomicUsize::new(0),
         events: Mutex::new(Default::default()),
@@ -806,4 +862,16 @@ async fn country_unresolved_sandbox_wallet_share_refuses_and_full_grant_share_ad
         "all Sandbox components use grant-only funding"
     );
     f.db.drop().await.unwrap();
+}
+
+async fn select_payer(f: &Fixture) {
+    f.db.collection::<Document>(crate::models::sandbox_billing_settings::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&f.service.id},
+            doc! {"$set":{
+                "fixture_payer":&f.owner, "standing_low_limit_credits":Credits::from_whole(5)
+            }},
+        )
+        .await
+        .unwrap();
 }

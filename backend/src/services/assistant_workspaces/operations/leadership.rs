@@ -21,7 +21,7 @@ mod runs_with;
 #[derive(Deserialize, Serialize)]
 struct Listing {
     #[serde(default, skip_serializing)]
-    supports: Vec<String>,
+    capabilities: Vec<String>,
     #[serde(skip_serializing)]
     external_id: Option<String>,
     #[serde(default, skip_serializing)]
@@ -214,7 +214,20 @@ pub(super) async fn agents(
                 }
             }
         }
+        if assignment::runs_commands(&row.agent.supports) {
+            output["items"][i]["supports"] = json!(["commands"]);
+            output["items"][i]["capabilities"] = json!(
+                row.capabilities
+                    .iter()
+                    .filter(|cap| {
+                        cap.strip_prefix("command:")
+                            .is_some_and(super::workflows::command_name)
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
         if row
+            .agent
             .supports
             .iter()
             .any(|feature| feature == "expected_values")

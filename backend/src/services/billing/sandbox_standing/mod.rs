@@ -1,7 +1,13 @@
 //! An observation and its targeted hint are one durable operation. This path
 //! never reserves or consumes funds.
-mod rules;
+mod crossing;
+#[cfg(test)]
+pub(crate) mod pair_fixture;
+mod refresh;
+pub(super) use refresh::Refresh;
+pub(super) mod rules;
 mod snapshot;
+pub(super) use snapshot::unsupported_allowances;
 mod worker;
 #[cfg(test)]
 pub(crate) use worker::Worker;
@@ -62,6 +68,7 @@ pub(crate) struct Standing {
 }
 
 struct Binding {
+    payer: Option<String>,
     service: String,
     receiver: String,
     revision: i64,
@@ -86,13 +93,18 @@ impl BillingService {
         let receiver = settings
             .standing_receiver_client_id
             .ok_or(Error::Disabled)?;
-        // Until the raw debit uses plan_cma, a wallet-only debit could contradict this answer.
-        if config.debit_enabled() || !self.billing_enabled() {
+        if !self.billing_enabled() {
             return Err(Error::Unavailable);
         }
         sandbox_usage::schema::require_standing_ready(&self.db).await?;
         exact_migration::require_ready(&self.db).await?;
+        let payer = if config.debit_enabled() {
+            Some(sandbox_usage::debit_payer(&self.db, &service.id, None).await?)
+        } else {
+            None
+        };
         Ok(Binding {
+            payer,
             service: service.id,
             receiver,
             revision: settings.revision,
@@ -175,13 +187,25 @@ impl BillingService {
         if let Some(amount) = cached {
             cache.insert(owner.to_owned(), amount);
         }
+        let mut proof: Option<Box<crossing::Check>> = None;
         for attempt in 0..2 {
-            let context = (&self.db, binding, owner, producer, &cache);
+            let context = (
+                &self.db,
+                binding,
+                owner,
+                producer,
+                &cache,
+                proof.as_deref(),
+                attempt,
+            );
             let outcome = transaction_service::run_journaled(
                 &self.db,
                 &context,
-                |tx, &(db, binding, owner, producer, cache)| {
+                |tx, &(db, binding, owner, producer, cache, proof, attempt)| {
                     Box::pin(async move {
+                        if binding.payer.as_deref() == Some(owner) {
+                            sandbox_usage::fleet::require_raw_financial_fleet_in_session(db, tx).await?;
+                        }
                         let settings = binding.current(db, tx).await?;
                         if let Some(p) = producer
                             && settings.authorized_producer_service_account_id.as_deref()
@@ -190,15 +214,32 @@ impl BillingService {
                             return Err(AppError::Forbidden("Sandbox producer changed".into()));
                         }
                         let at = now();
-                        let mut page =
-                            snapshot::evaluate(db, tx, &settings, &[owner], at, cache).await?;
+                        let mut page = snapshot::evaluate(
+                            db, tx, &settings, &[owner], at, cache, (binding.payer.as_deref(), proof),
+                        ).await?;
                         match page.evaluations.remove(owner) {
                             Some(Evaluation::Ready(decision)) => {
                                 let standing =
-                                    publish(db, tx, binding, owner, producer, at, decision).await?;
+                                    publish(db, tx, binding, owner, producer, at, *decision).await?;
                                 Ok(Ok(standing))
                             }
-                            Some(Evaluation::Refresh(wallet)) => Ok(Err(wallet)),
+                            Some(Evaluation::Check(mut check)) if attempt == 0 => {
+                                check.claim(db, tx, at, binding).await?;
+                                Ok(Err(Evaluation::Check(check)))
+                            }
+                            Some(Evaluation::Refresh(wallet, cancel)) if attempt == 0 => {
+                                // Cancel before any independent refresh of an expired answer.
+                                if let Some(token) = cancel {
+                                    if let Some(p) = producer {
+                                        sandbox_runtime::fence_producer(db, tx, p).await?;
+                                    }
+                                    db.collection::<Document>(WALLETS)
+                                        .update_one(doc! {"_id":&wallet.id,"cma_crossing.token":token},
+                                            doc! {"$unset":{"cma_crossing":""}})
+                                        .session(tx).await?;
+                                }
+                                Ok(Err(Evaluation::Refresh(wallet, None)))
+                            }
                             _ => Err(unknown()),
                         }
                     })
@@ -210,7 +251,12 @@ impl BillingService {
             .await?;
             let wallet = match outcome {
                 Ok(standing) => return Ok(standing),
-                Err(wallet) if attempt == 0 => wallet,
+                Err(Evaluation::Check(check)) => {
+                    check.verify(self).await?;
+                    proof = Some(check);
+                    continue;
+                }
+                Err(Evaluation::Refresh(wallet, _)) => wallet,
                 Err(_) => return Err(Error::Unavailable),
             };
             // Never wait on Lago in a transaction. The existing refresh uses
@@ -218,7 +264,7 @@ impl BillingService {
             let lago = self.lago.as_deref().ok_or(Error::Unavailable)?;
             let amount = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                webhook::provider_effective_balance(lago, &wallet),
+                webhook::provider_snapshot(lago, &wallet),
             )
             .await
             .map_err(|_| Error::Unavailable)??;
@@ -234,6 +280,14 @@ impl Binding {
         db: &Database,
         tx: &mut ClientSession,
     ) -> AppResult<SandboxBillingSettings> {
+        if let Some(expected) = &self.payer
+            && sandbox_usage::debit_payer(db, &self.service, Some(&mut *tx))
+                .await
+                .map_err(|_| unknown())?
+                != *expected
+        {
+            return Err(unknown());
+        }
         let filter = doc! {
             "_id": &self.service,
             "standing_receiver_client_id": &self.receiver,
@@ -283,10 +337,15 @@ async fn publish(
         revision,
     )?;
     let low = answer.threshold.is_some();
+    if decision.needs_observation()
+        && let Some(producer) = producer
+    {
+        sandbox_runtime::fence_producer(db, tx, producer).await?;
+    }
+    decision
+        .observe_history(db, tx, owner, at.timestamp_millis())
+        .await?;
     if decision.changed() {
-        if let Some(producer) = producer {
-            sandbox_runtime::fence_producer(db, tx, producer).await?;
-        }
         let mut filter = doc! {"owner_id":owner};
         if decision.previous.revision == 0 {
             filter.insert("cma_standing", doc! {"$exists":false});
@@ -296,6 +355,7 @@ async fn publish(
         let mut state = doc! {
             "service_id": &binding.service,
             "revision": revision,
+            "observed_at_ms":at.timestamp_millis(),
             "reason": bson::to_bson(&answer.reason).map_err(|_| unknown())?,
             "threshold": answer.threshold,
             "watch": low || answer.reason.is_restricted(),
@@ -334,4 +394,136 @@ async fn publish(
         observed_at_ms: at.timestamp_millis(),
         valid_until_ms: answer.until.timestamp_millis(),
     })
+}
+
+/// Stored beside the latest standing revision, independent of outbox TTL.
+/// Serialize transitions with the same wallet write as the debit or answer.
+#[derive(Default)]
+pub(super) struct RestrictionHistory {
+    pub periods: Vec<rules::Restriction>,
+    pub crossing: Option<crossing::Crossing>,
+    legacy: bool,
+}
+
+impl RestrictionHistory {
+    fn from_wallet(wallet: &Document) -> AppResult<Self> {
+        let crossing = wallet
+            .get("cma_crossing")
+            .cloned()
+            .map(bson::from_bson)
+            .transpose()
+            .map_err(|_| unknown())?;
+        match wallet.get("cma_restrictions") {
+            Some(periods) => Ok(Self {
+                periods: bson::from_bson(periods.clone()).map_err(|_| unknown())?,
+                legacy: false,
+                crossing,
+            }),
+            // A standing-only server did not timestamp the stop. Protect all
+            // potentially overlapping usage without guessing a revision.
+            None if wallet
+                .get_document("cma_standing")
+                .ok()
+                .and_then(|s| s.get("reason"))
+                .is_some_and(|r| {
+                    bson::from_bson::<Reason>(r.clone()).is_ok_and(Reason::is_restricted)
+                }) =>
+            {
+                Ok(Self {
+                    periods: vec![rules::Restriction {
+                        start_ms: 0,
+                        end_ms: None,
+                    }],
+                    legacy: true,
+                    crossing,
+                })
+            }
+            None => Ok(Self {
+                crossing,
+                ..Self::default()
+            }),
+        }
+    }
+
+    pub async fn read(
+        db: &Database,
+        tx: Option<&mut ClientSession>,
+        owner: &str,
+    ) -> AppResult<Self> {
+        let wallets = db.collection::<Document>(WALLETS);
+        let read = wallets
+            .find_one(doc! {"owner_id":owner})
+            .projection(doc! {"cma_crossing":1,"cma_restrictions":1, "cma_standing.reason":1});
+        let wallet = match tx {
+            Some(tx) => read.session(tx).await?,
+            None => read.await?,
+        }
+        .ok_or_else(unknown)?;
+        Self::from_wallet(&wallet)
+    }
+
+    // Unlike restriction_start, keep the waiver open on NotBilled. Leaving selection proves no recovery.
+    fn needs_transition(&self, reason: Reason) -> bool {
+        self.legacy
+            || reason != Reason::NotBilled
+                && self.periods.last().is_some_and(|p| p.end_ms.is_none()) != reason.is_restricted()
+    }
+
+    fn resolved_crossing(&self, reason: Reason) -> Option<&crossing::Crossing> {
+        self.crossing
+            .as_ref()
+            .filter(|_| reason != Reason::NotBilled)
+    }
+}
+
+impl snapshot::Decision {
+    async fn observe_history(
+        &self,
+        db: &Database,
+        tx: &mut ClientSession,
+        owner: &str,
+        at: i64,
+    ) -> AppResult<()> {
+        let reason = self.answer.reason;
+        let history = &self.history;
+        let resolved = history.resolved_crossing(reason);
+        let mut update = if !self.write_period {
+            if resolved.is_none() {
+                return Ok(());
+            }
+            doc! {}
+        } else if history.legacy || reason.is_restricted() {
+            let start = if history.legacy {
+                0
+            } else {
+                resolved.map_or(at, |c| c.at_ms)
+            };
+            let end = (reason == Reason::Ok).then_some(at);
+            doc! {"$push":{"cma_restrictions":{"start_ms":start,"end_ms":end}}}
+        } else {
+            let index = history.periods.len() - 1;
+            let mut fields = doc! {};
+            fields.insert(
+                format!("cma_restrictions.{index}.end_ms"),
+                at.max(history.periods[index].start_ms.saturating_add(1)),
+            );
+            doc! {"$set":fields}
+        };
+        let mut filter = doc! {"owner_id":owner};
+        if let Some(crossing) = resolved {
+            filter.insert("cma_crossing.token", &crossing.token);
+            update.insert("$unset", doc! {"cma_crossing":""});
+        }
+        if db
+            .collection::<Document>(WALLETS)
+            .update_one(filter, update)
+            .session(tx)
+            .await?
+            .matched_count
+            != 1
+        {
+            return Err(unknown());
+        }
+        Ok(())
+    }
 }

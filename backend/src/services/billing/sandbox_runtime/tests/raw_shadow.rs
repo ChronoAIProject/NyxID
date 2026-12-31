@@ -78,7 +78,7 @@ async fn shadow_correction_advances_before_a_billable_correction_and_later_fact(
     f.db.collection::<Document>(PREPAID_POLICIES)
         .insert_one(doc! {
             "schema_version":1,"policy_version":"fixture-next-policy","currency":"USD",
-            "buffer_credits":Credits::ZERO,"service_id":&f.service.id,
+            "buffer_credits":Credits::from_whole(1),"service_id":&f.service.id,
             "effective_at_ms":60_000_i64,"revision":2_i64,
         })
         .await

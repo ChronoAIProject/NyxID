@@ -2826,7 +2826,7 @@ dependencies = [
 [[package]]
 name = "guild-client"
 version = "0.1.0"
-source = "git+https://github.com/ChronoAIProject/chrono-guild.git?rev=3aec28cf36dc128297f2976ee4f9aff13d6f90d7#3aec28cf36dc128297f2976ee4f9aff13d6f90d7"
+source = "git+https://github.com/ChronoAIProject/chrono-guild.git?rev=1b094e418965fc2d6884e2cb1940b4e7b0ed13eb#1b094e418965fc2d6884e2cb1940b4e7b0ed13eb"
 dependencies = [
  "futures-util",
  "guild-contract",
@@ -2840,7 +2840,7 @@ dependencies = [
 [[package]]
 name = "guild-contract"
 version = "0.1.0"
-source = "git+https://github.com/ChronoAIProject/chrono-guild.git?rev=3aec28cf36dc128297f2976ee4f9aff13d6f90d7#3aec28cf36dc128297f2976ee4f9aff13d6f90d7"
+source = "git+https://github.com/ChronoAIProject/chrono-guild.git?rev=1b094e418965fc2d6884e2cb1940b4e7b0ed13eb#1b094e418965fc2d6884e2cb1940b4e7b0ed13eb"
 dependencies = [
  "base64 0.23.1",
  "guild-rules",
@@ -2851,13 +2851,14 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "thiserror 2.0.24",
+ "url",
  "zeroize",
 ]
 
 [[package]]
 name = "guild-rules"
 version = "0.1.0"
-source = "git+https://github.com/ChronoAIProject/chrono-guild.git?rev=3aec28cf36dc128297f2976ee4f9aff13d6f90d7#3aec28cf36dc128297f2976ee4f9aff13d6f90d7"
+source = "git+https://github.com/ChronoAIProject/chrono-guild.git?rev=1b094e418965fc2d6884e2cb1940b4e7b0ed13eb#1b094e418965fc2d6884e2cb1940b4e7b0ed13eb"
 
 [[package]]
 name = "h2"

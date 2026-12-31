@@ -479,7 +479,7 @@ const WORKSPACE_TEMPLATES_FLAG: FeatureFlagDef = FeatureFlagDef {
 pub const WORKSPACE_CONTRACTS_FLAG_KEY: &str = "assistant:workspace-contracts";
 const WORKSPACE_CONTRACTS_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: WORKSPACE_CONTRACTS_FLAG_KEY,
-    description: "Show workspace contracts as programs with a graph, approvals and runs.",
+    description: "Show workflows of a workspace with a graph, approvals and runs.",
     default_enabled: false,
 };
 
@@ -3653,11 +3653,12 @@ mod tests {
     }
 
     #[test]
-    fn every_workspace_flag_follows_guild_and_no_chain_exists() {
+    fn five_flags_are_independent_and_the_rest_follow_guild_without_chains() {
         assert_eq!(
             followed_flag("assistant:workspace-requests"),
             Some(ASSISTANT_GUILD_FLAG_KEY)
         );
+        // Guild is the root. Preview, templates, workflows and CMA each roll out separately.
         let others = [
             ASSISTANT_GUILD_FLAG_KEY,
             ASSISTANT_WORKSPACE_PREVIEW_FLAG_KEY,

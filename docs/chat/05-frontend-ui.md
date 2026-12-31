@@ -858,6 +858,127 @@ keeps its place in every view. On narrow screens the switch hides its icons
 to keep labels readable. From 1280 px the buttons of a view sit beside the
 name, below that they follow the switch.
 The directory uses a narrower layout.
+
+The optional **Workflows** view (`workflows=1`) requires the
+[workspace contracts flag](14-guild.md#availability). Without it, the link
+opens the ordinary workspace and the tab is absent. The fifth label fits on
+a phone by hiding the icons and allowing the switch to wrap. Reads and
+changes go through the [workspace route](14-guild.md#assistant-workspaces).
+An unavailable service shows a retry action without sample data. A 403
+explains the access denial without offering a retry. A 404 for a workflow,
+version or run identifies the missing record. These rules also apply to
+history verification. A temporary error loading more rows leaves the
+earlier pages visible beside a retry for the same cursor. Recent
+runs come from the loaded pages of newest work, including closed items.
+Their cursor and retry state are separate from the task list. The workspace
+owner, role, state and stop notice remain visible on this tab. The list,
+version and run share the board’s live update status, including reconnection
+and automatic retries at the stream limit.
+Links retain `workspace` and `workflows=1`. Use `run` with a work item ID,
+`contract` with an optional positive `version`, or `builtin` with the library
+key. The optional `example` selects `all_good` or `changes_once`. The
+optional `step` identifies a node of that graph or the run. A run opened
+from a version retains that version as its return destination. A run
+opened from the list returns directly to the list. Opening a page moves
+focus to its heading. The Workflows heading receives focus without a
+visible outline. Changing only the version keeps focus on the selector.
+Closing a page or step restores focus to its row or
+card when available. A run gets its title from its own item even outside
+the recent list.
+The library, directory, recent runs, names, run title, decision version and
+history can load and retry independently.
+
+The list shows origin, approval, a short description, recent runs and
+built-in workflows. A version shows example paths, what can follow each
+state, roles, checks, limits and proven or stated promises. Only an exact
+library version hash enables translation of names, inputs, roles and their
+descriptions, steps, outputs, questions, choices, states and conditions.
+The run header and back button also require the workflow name to match
+the library entry.
+English preserves the library wording. The page uses the state's name even
+when its library block has a separate `phase`. A proven promise gets a short
+heading when its ID and exact wording match the library statement, whoever
+built the version. **What exactly is proven** reveals the original sentence.
+Authors' statements stay literal. A proof covers program behavior, never
+the quality of a review.
+Approval shows the role assignments and owners of check agents. Start
+builds fields from the version's inputs and preserves the types of answers.
+A nonblank number must be a whole decimal integer between −9,007,199,254,740,991
+and 9,007,199,254,740,991 inclusive. Start and assignment drafts stay in
+memory per version while the workflow is open. Closing the form or
+publishing another version keeps them. Success clears the submitted draft.
+The inputs are visible before approval. A new input type uses plain text
+for server validation. Assignments are checked again on each edit. No
+approval can be submitted with an empty candidate list. A pending action
+or verification blocks a second submission immediately.
+Mixed lists mark each promise as proven or unproven. Only a fully proven
+version gets the overall badge. An active workflow opens its approved
+version when the version and approval hashes agree. Archived workflows
+show their state. When a newer version awaits approval, both numbers
+appear in the list. Changing approval affects future runs only. A built
+version can be approved with unproven promises. The approval form counts
+and lists them before submission. When the overall proof is false but
+every promise claims proof, both views mark all promises unproven.
+Departments with unknown routing are unavailable. Guild’s independence
+refusal marks the role it identifies and preserves the other choices.
+Command agents appear only for matching
+checks in assignments. A decision for a person needs an active member with
+at least the effective member role.
+
+The workspace map viewport groups steps by `wave`. Fit respects the same
+20% minimum as manual zoom, including on the work map. On a run, planned
+cards show the planned state alongside the role. Examples show planned
+steps and their assumed outcomes. Order numbers start at one after Start
+at zero. Step details distinguish the outline step and version that issued
+the order. Parallel orders of the same step are separate. Repeats use the
+outline step within its version across waves. A superseded step retains
+its outcome and points to the replacement by node ID. Arrows connect adjacent
+waves, even when a parallel group wraps onto several rows. Longer
+dependencies and repetitions have separate local references. Keyboard
+activation and the unscaled **Step list** expose the same assignments,
+dependencies, parallel steps, check types, waits, repeats, replacements and
+evidence. Checks show the raw output hash, byte count and command hash
+when available, and the short ending commit ID with a full copy action.
+Only explicit `timed_out` shows **Stopped at the time limit** on the card,
+in the list and in the dialog. Exit code 124 alone is an ordinary failure.
+A check ordered for a specific commit also needs a matching ending commit
+to pass.
+
+Run details explain [order counts and run states](14-guild.md#assistant-workspaces).
+History distinguishes workspace stops and resumptions from the end of a run,
+keeps unfamiliar event names as text and shows the object or marks it erased
+when the service sets `erased`.
+**Verify history** reloads the run and graph first. A match requires the current head
+and one result per entry from one through that head, each following the
+chain or erased. A finished step gets a green mark only for a successful
+known outcome. Contradictory evidence overrides a successful outcome.
+A failed state or outcome also takes precedence over positive check or
+review evidence, including in the evidence line itself.
+The evidence line shows **Passed** or **Approved** only for the matching
+outcome. A check must pass with exit code zero and a review must approve.
+A `changes` outcome shows
+**Changes requested**. Open and canceled steps show the command or findings
+without a verdict.
+The list distinguishes sequence, ordering and use of a
+result even where the graph summarizes a long list of connections. Unknown
+step, state, wait and evidence kinds show their label without enabling actions for them.
+
+A closed question offers exact choices as buttons followed by confirmation.
+Other questions allow free text even when suggestions are present. The graph
+and the decision show which answer continues the work when the version and
+a unique outline step identify it. The step number takes precedence over
+the name. If either the step item or graph node omits its outline step
+number, their names must match. Without a number, the outline lookup
+requires a unique name match within the relevant state, role and options.
+Orders from a different version never borrow the current version's release
+or labels. A library hash match enables
+translated decision labels and continuation hints. The reply always uses
+the original choice. Runs, checks and decisions omit the warning about
+unassigned work. A run cannot be assigned or restarted.
+A decision cannot be assigned or resumed. Check assignments stay bound to
+their command. The item editor offers only the title for runs and steps.
+Cancel remains available under the usual rules. Copy creates ordinary work.
+
 The optional `item` opens the goal, result, runs, messages, comments,
 child work (plan parts) and questions. **Facts to report** lists the
 [expected values](14-guild.md#expected-values) of open work with readable
@@ -1186,8 +1307,8 @@ account and login has its own queries. A single stream invalidates views
 without polling. Use the [change hints](14-guild.md#assistant-workspaces)
 to refresh only the lists an event concerns. Start the first refresh after
 200 ms and subsequent ones at least two seconds apart per query. Include
-the last change even if a read is still in flight. Only work item and run
-changes narrow the refresh. Any other change in a batch, or a missing or
+the last change even if a read is still in flight. Only work item, run
+and contract changes narrow the refresh. Any other change in a batch, or a missing or
 invalid hint, refreshes the whole workspace, including open dialogs and
 the directory. A gap does this immediately. A hidden tab starts no reads
 and catches up once on return.
@@ -1399,8 +1520,10 @@ for the unsent entries. After a decision, a valid `return_to` offers
 A [workspace answer](14-guild.md#answers-from-a-private-chat) shows its
 whole proposed text as plain text. Only **Send this answer** or the
 owner’s exact confirmation with the draft code sends it. A question
-notice with a reply code explains how to send the owner’s own text and
-keeps its link to the question. Show the code and its seven-day lifetime
+notice with a reply code explains how to send a listed choice or the
+owner’s own text and keeps its link to the question. If confirmation
+requires a person, direct them to answer on the workspace page.
+Show the code and its seven-day lifetime
 in all three languages. An expired code or draft links to the question
 when available and otherwise to Workspaces.
 Render only the server’s confirmed outcome as success.

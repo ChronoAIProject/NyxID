@@ -1021,7 +1021,7 @@ async fn reconcile_order(
         doc! {"$set": {"lago_wallet_transaction_id": &receipt.wallet_transaction_id,
             "credits_expire_at": bson::DateTime::from_chrono(receipt.settled_at + Duration::days(365))}},
     ).await?;
-    let balance = super::webhook::provider_effective_balance(lago, &wallet).await?;
+    let balance = super::webhook::provider_snapshot(lago, &wallet).await?;
     let Some(outcome) = super::webhook::refresh_wallet_balance(db, &wallet, balance).await? else {
         // An intervening wallet write deferred this refresh. Keep this order
         // pending until a later attempt reads back the available balance.

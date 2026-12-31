@@ -2,7 +2,7 @@ import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it } from "vitest";
 import { newPanel } from "@/lib/usage-analytics";
-import type { AnalyticsResult } from "@/schemas/usage-analytics";
+import { analyticsResponseSchema, type AnalyticsResult } from "@/schemas/usage-analytics";
 import { usageStats } from "@/test/admin-usage-fixture";
 import { ChartView } from "./chart-view";
 
@@ -33,6 +33,33 @@ const data: AnalyticsResult = {
     },
   ],
 };
+
+it("plots a return as a signed bar for single and mixed categories", () => {
+  const point = { bucket: data.window.from, value: -2, requests: 0, unknown_cost_events: 0 };
+  const result = {
+    ...data,
+    unit: "microcredits",
+    total: -2,
+    totals: usageStats({ requests: 0, events: 1, gross_cost_micros: -2 }),
+    points: [point],
+    series: [{ label: "Sandbox", is_other: false, points: [point] }],
+    slices: [{ ...data.slices[0]!, label: "Sandbox", value: -2 }],
+  };
+  const panel = newPanel({ title: "Funding", chart: "pie", measure: "cost" });
+  const view = render(<ChartView data={analyticsResponseSchema.parse(result)} panel={panel} />);
+  expect(screen.getByRole("img", { name: /Funding: bar chart/ })).toBeVisible();
+  expect(screen.queryByText(/No usage|No positive values/)).toBeNull();
+  expect(screen.getByRole("table")).toHaveTextContent("-0.000002");
+  const mixed = { ...result, total: 5, slices: [...result.slices, data.slices[0]!] };
+  view.rerender(<ChartView data={mixed} panel={panel} />);
+  expect(screen.getByRole("img", { name: /Funding: bar chart/ })).toBeVisible();
+  expect(analyticsResponseSchema.safeParse({ ...result, unit: "new_unit" }).success).toBe(true);
+  for (const invalid of [{ requests: -1 }, { unknown_cost_events: -1 }]) {
+    expect(analyticsResponseSchema.safeParse({
+      ...result, points: [{ ...point, ...invalid }],
+    }).success).toBe(false);
+  }
+});
 
 it("shows the plotted data table by default", () => {
   render(

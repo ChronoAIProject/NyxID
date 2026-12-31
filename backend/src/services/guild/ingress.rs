@@ -204,6 +204,7 @@ fn matches_subject(body: &EventBody, subject: &str, workspace: &WorkspaceId) -> 
         GuidanceSent(e) | GuidanceTaken(e) => e.work_item_id.as_str(),
         CommentCreated(e) => e.work_item_id.as_str(),
         ArtifactCreated(e) => e.work_item_id.as_str(),
+        ContractChanged(e) => e.change.id.as_str(),
         TriggerUpdated(e) => e.change.id.as_str(),
         TriggerFiredEvent(e) => e.id.as_str(),
         // A line limit can refer to a different root from the triggering item.

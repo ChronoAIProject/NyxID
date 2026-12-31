@@ -212,6 +212,17 @@ pub async fn update(
         .upsert(true)
         .session(&mut session)
         .await?;
+    if old_receiver.is_some() && next.standing_receiver_client_id.is_none() {
+        // The single CMA receiver serves all crossings. Preserve every
+        // published period, including those needed by late disk facts.
+        db.collection::<Document>(crate::models::billing_wallet::COLLECTION_NAME)
+            .update_many(
+                doc! {"cma_crossing":{"$exists":true}},
+                doc! {"$unset":{"cma_crossing":""}},
+            )
+            .session(&mut session)
+            .await?;
+    }
     audit_service::log_actor_event_in_session(db, &mut session, key, actor, "sandbox_billing_producer_updated", serde_json::json!({
         "previous_receiver": old_receiver, "receiver": next.standing_receiver_client_id,
         "previous_limit": old_limit, "limit": limit,
@@ -219,4 +230,64 @@ pub async fn update(
     })).await?;
     session.commit_transaction().await?;
     Ok(next)
+}
+
+/// Shared by policy preview and publication. Both amounts include the maximum
+/// tax and segment rounding. Lag includes reporting, transit and pending work.
+/// Stop time includes a retried pause. Round the two delays up separately.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "policy publication consumes this interface")
+)]
+pub fn minimum_prepaid_buffer(
+    quota: u32,
+    peak_per_minute: Credits,
+    max_fact: Credits,
+    lag_ms: u64,
+    stop_ms: u64,
+) -> AppResult<Credits> {
+    if quota == 0
+        || peak_per_minute <= Credits::ZERO
+        || max_fact <= Credits::ZERO
+        || lag_ms == 0
+        || stop_ms == 0
+    {
+        return Err(AppError::ValidationError(
+            "Sandbox buffer inputs must be positive".into(),
+        ));
+    }
+    let minutes = lag_ms.div_ceil(60_000) + stop_ms.div_ceil(60_000);
+    let minutes = i64::try_from(minutes).map_err(|_| crate::models::credits::CreditsError)?;
+    Ok(max_fact.max(
+        peak_per_minute
+            .checked_mul(i64::from(quota))?
+            .checked_mul(minutes)?,
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn buffer_uses_one_quota_rounded_lag_and_stop_including_retry() {
+    let rate: Credits = "0.009064704".parse().unwrap();
+    assert_eq!(
+        minimum_prepaid_buffer(10, rate, rate, 300_000, 120_001).unwrap(),
+        "0.72517632".parse::<Credits>().unwrap()
+    );
+    let large = Credits::from_whole(1);
+    assert_eq!(minimum_prepaid_buffer(1, rate, large, 1, 1).unwrap(), large);
+    assert_eq!(
+        minimum_prepaid_buffer(1, rate, rate, 60_001, 60_001).unwrap(),
+        rate.checked_mul(4).unwrap()
+    );
+    assert!(minimum_prepaid_buffer(0, rate, rate, 1, 1).is_err());
+    assert!(
+        minimum_prepaid_buffer(
+            u32::MAX,
+            Credits::from_whole(i64::MAX),
+            rate,
+            u64::MAX,
+            u64::MAX
+        )
+        .is_err()
+    );
 }

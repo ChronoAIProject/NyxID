@@ -217,11 +217,12 @@ async fn duplicate_epoch_cutoff_is_rejected_and_raw_worker_holds_ambiguous_prepa
 async fn raw_debit_startup_samples_the_latest_effective_epoch_and_prepaid_policy() {
     let f = fixture("sandbox_epoch_startup").await;
     let stream = Stream::open(&f).await;
+    raw_readiness::set_activation_lead(&f, 600_000).await;
     stream.first_epoch(&f).await;
     let epochs = f.db.collection::<Document>(POLICY_EPOCHS);
     let account_without_wallet = "ffffffff-ffff-4fff-bfff-ffffffffffff";
     assert!(f.owner.as_str() < account_without_wallet);
-    for (label, effective) in [("tie", BOUNDARY), ("future", FUTURE)] {
+    for (label, effective) in [("earlier", 0), ("tie", BOUNDARY), ("future", FUTURE)] {
         epochs
             .insert_one(doc! {
                 "account_ref":account_without_wallet,"service_id":&f.service.id,
