@@ -743,7 +743,7 @@ async fn model_2142_consent_survives_access_mode_change_without_changing_action_
         .await
         .unwrap();
     mode(&f, AccessMode::Nyxmode).await;
-    let decision = check(
+    let decision = check_inner(
         &f.state.db,
         &f.state.node_ws_manager,
         &f.chat,
@@ -755,20 +755,23 @@ async fn model_2142_consent_survives_access_mode_change_without_changing_action_
         "model",
         false,
         None,
-        true,
+        ModelConsent::Stored(cached_binding.clone()),
+        None,
+        false,
+        false,
         None,
     )
     .await
     .unwrap();
-    assert!(
-        super::super::http::validate_model_consent_snapshot(
-            &f.state.db,
-            decision.admission.as_ref(),
-            &cached_binding
-        )
-        .await
-        .is_ok()
+    let admission = decision.admission.unwrap();
+    assert_ne!(admission.binding, cached_binding);
+    assert_eq!(
+        admission.binding,
+        connection_binding(&f.state.db, &id, &f.chat.api_key_id)
+            .await
+            .unwrap()
     );
+    f.state.db.drop().await.unwrap();
 }
 
 #[tokio::test]
@@ -1066,6 +1069,78 @@ async fn personal_model_revalidation_reloads_each_turn_and_fences_the_original_k
     assert!(matches!(
         personal_authority(db, &newer, "assistant.service_egress", Some(&id), false).await,
         Err(AppError::Unauthorized(_))
+    ));
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn joined_execution_checks_current_user_credential_and_stored_consent() {
+    use crate::services::user_api_key_service::{CreateApiKeyParams, create_api_key};
+    let f = orchestrator_fixture("joined_user_credential").await;
+    let catalog = catalog(&f).await;
+    let id = connection(&f, &f.owner, "catalog-key", Some(&catalog)).await;
+    let credential = create_api_key(
+        &f.state.db,
+        &f.state.encryption_keys,
+        &f.owner,
+        CreateApiKeyParams {
+            label: "model route",
+            credential_type: "bearer",
+            credential: "test-only-model-key",
+            access_token: None,
+            refresh_token: None,
+            token_scopes: None,
+            expires_at: None,
+            provider_config_id: None,
+            connection_id: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            status: "active",
+            source: None,
+            source_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    f.state.db.collection::<Document>("user_services").update_one(doc! {"_id":&id},
+        doc! {"$set":{"api_key_id":&credential.id,"auth_method":"bearer","credential_binding":"user"}}).await.unwrap();
+    let db = &f.state.db;
+    let stored = connection_binding(db, &id, &f.chat.api_key_id)
+        .await
+        .unwrap();
+    // Non-platform model comparisons still read each input individually.
+    assert!(
+        authority::model_bindings_match(db, &id, &f.chat, &[&stored])
+            .await
+            .unwrap()
+    );
+    let consent = ModelConsent::Stored(stored.clone());
+    assert_eq!(
+        authority::admission_binding(db, &f.chat, &id, &consent)
+            .await
+            .unwrap(),
+        stored
+    );
+    let keys = db.collection::<Document>("user_api_keys");
+    keys.update_one(
+        doc! {"_id":&credential.id},
+        doc! {"$inc":{"credential_epoch":1_i64}},
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        authority::admission_binding(db, &f.chat, &id, &consent).await,
+        Err(AppError::AssistantModelAuthorityChanged)
+    ));
+    keys.update_one(
+        doc! {"_id":&credential.id},
+        doc! {"$set":{"user_id":"other-owner"}},
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        connection_binding(db, &id, &f.chat.api_key_id).await,
+        Err(AppError::NotFound(_))
     ));
     db.drop().await.unwrap();
 }

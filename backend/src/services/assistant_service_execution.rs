@@ -311,7 +311,7 @@ pub fn check<'a>(
         summary,
         pool,
         target,
-        model_consent,
+        ModelConsent::preapproved(model_consent),
         semantic_input,
         false,
         false,
@@ -350,7 +350,7 @@ pub(crate) fn check_mcp<'a>(
         summary,
         false,
         Some(target),
-        false,
+        ModelConsent::Absent,
         semantic_input,
         resource_replay,
         false,
@@ -369,6 +369,24 @@ where
     Box::pin(make())
 }
 
+/// A stored grant is evidence to check against the live execution binding.
+/// Only an already approved caller may supply consent without a grant.
+enum ModelConsent {
+    Absent,
+    Preapproved,
+    Stored(String),
+}
+
+impl ModelConsent {
+    fn preapproved(approved: bool) -> Self {
+        if approved {
+            Self::Preapproved
+        } else {
+            Self::Absent
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn check_inner(
     db: &Database,
@@ -382,7 +400,7 @@ async fn check_inner(
     summary: &str,
     pool: bool,
     target: Option<&super::proxy_service::ProxyTarget>,
-    model_consent: bool,
+    consent: ModelConsent,
     semantic_input: Option<(&[u8], Option<&str>)>,
     resource_replay: bool,
     archive_leg: bool,
@@ -395,11 +413,10 @@ async fn check_inner(
     }
     let service =
         super::user_service_service::get_user_service(db, effective_owner, connection_id).await?;
-    let instruction_covered = instruction::covered(db, chat, &service).await?
-        && !matches!(
-            operation["kind"].as_str(),
-            Some("raw_inference" | "legacy_inference" | "machine_job")
-        );
+    let instruction_covered = !matches!(
+        operation["kind"].as_str(),
+        Some("raw_inference" | "legacy_inference" | "machine_job")
+    ) && instruction::covered(db, chat, &service).await?;
     let instruction_required =
         instruction_covered && !instruction::owner_instruction(db, chat, &service).await?;
     if let Some(access) = chat.org_agent_access.as_ref().and_then(|a| a.shared()) {
@@ -429,7 +446,7 @@ async fn check_inner(
         {
             return Err(AppError::Forbidden("Use the person's exact selected connection; choose a new connection before changing accounts".into()));
         }
-        let binding = connection_binding(db, connection_id, &chat.api_key_id).await?;
+        let binding = authority::admission_binding(db, chat, connection_id, &consent).await?;
         let approval =
             approval_binding(db, chat, connection_id, &binding, instruction_covered).await?;
         let needs_connection_consent = service.user_id == chat.user_id
@@ -560,7 +577,8 @@ async fn check_inner(
     if !eligible || !access.allows_resource(connection_id) {
         return Err(AppError::Forbidden("Service access revoked".into()));
     }
-    let binding = connection_binding(db, connection_id, &chat.api_key_id).await?;
+    let binding = authority::admission_binding(db, chat, connection_id, &consent).await?;
+    let model_consent = !matches!(consent, ModelConsent::Absent);
     let approval = approval_binding(db, chat, connection_id, &binding, instruction_covered).await?;
     if pool
         && let Some(failure) =

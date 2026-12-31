@@ -30,22 +30,22 @@ fn connection_projection<'a>(
     })
 }
 
-/// Read only the inputs of one platform projection. The credential override,
+/// Read only the inputs of one catalog projection. The credential override,
 /// key expiry and chat checks still run afterwards against current rows.
 #[derive(serde::Deserialize)]
-struct ModelInputs {
+struct CatalogInputs {
     endpoint: UserEndpoint,
     catalog: Document,
     binding: Option<Document>,
     nodes: Vec<crate::models::node_service_binding::NodeServiceBinding>,
 }
 
-async fn model_inputs(
+async fn catalog_inputs(
     db: &Database,
     service: &UserService,
     catalog: &str,
     key: &str,
-) -> AppResult<Option<ModelInputs>> {
+) -> AppResult<Option<CatalogInputs>> {
     // Use indexed constant predicates. Keep the catalog isolated from the
     // temporary fields, and never join a retained, inactive BYOK credential.
     let pipeline = [
@@ -74,7 +74,7 @@ async fn model_inputs(
     Ok(db
         .collection::<Document>("downstream_services")
         .aggregate(pipeline)
-        .with_type::<ModelInputs>()
+        .with_type::<CatalogInputs>()
         .await?
         .try_next()
         .await?)
@@ -151,32 +151,29 @@ fn projection_for_service<'a>(
                     .await
             }
         };
-        // Rebuild every binding from live rows. Only the override depends on
-        // another read here. Check the chat key and expiry after these reads.
-        let joined = if matches!(purpose, Projection::ModelComparison(_))
-            && platform
-            && let Some(catalog_id) = service.catalog_service_id.as_deref()
-        {
-            Box::pin(model_inputs(db, &service, catalog_id, api_key_id)).await?
-        } else {
-            None
+        // Read the active credential once, concurrently with the inputs
+        // that can be joined. An oversized route falls back to complete
+        // readers without reloading the credential or truncating the digest.
+        let inputs = async {
+            if (matches!(purpose, Projection::Execution)
+                || (matches!(purpose, Projection::ModelComparison(_)) && platform))
+                && let Some(catalog_id) = service.catalog_service_id.as_deref()
+                && let Some(rows) =
+                    Box::pin(catalog_inputs(db, &service, catalog_id, api_key_id)).await?
+            {
+                return Ok((
+                    rows.endpoint,
+                    rows.catalog,
+                    rows.binding,
+                    crate::services::node_routing_service::collect_ordered_node_ids(
+                        None, rows.nodes,
+                    ),
+                ));
+            }
+            tokio::try_join!(endpoint, catalog, agent_binding, configured_nodes)
         };
-        let (endpoint, credential, catalog, agent_binding, configured_nodes) = match joined {
-            Some(rows) => (
-                rows.endpoint,
-                Value::Null,
-                rows.catalog,
-                rows.binding,
-                crate::services::node_routing_service::collect_ordered_node_ids(None, rows.nodes),
-            ),
-            None => tokio::try_join!(
-                endpoint,
-                credential,
-                catalog,
-                agent_binding,
-                configured_nodes
-            )?,
-        };
+        let (credential, (endpoint, catalog, agent_binding, configured_nodes)) =
+            tokio::try_join!(credential, Box::pin(inputs))?;
         let override_key = if let Some(key) = agent_binding
             .as_ref()
             .and_then(|row| row.get_str("user_api_key_id").ok())
@@ -343,6 +340,27 @@ pub fn connection_binding<'a>(
             connection_projection(db, id, api_key_id, Projection::Execution).await?,
         ))
     })
+}
+
+/// Bind the decision and validate any stored consent before asking for
+/// approval or recording a selection. No grant can supply its own authority.
+pub(super) async fn admission_binding(
+    db: &Database,
+    chat: &acks::ChatAuthority,
+    id: &str,
+    consent: &ModelConsent,
+) -> AppResult<String> {
+    let ModelConsent::Stored(expected) = consent else {
+        return connection_binding(db, id, &chat.api_key_id).await;
+    };
+    let projection = connection_projection(db, id, &chat.api_key_id, Projection::Execution).await?;
+    let current = digest(projection.clone());
+    if current != *expected
+        && (is_shared_chat(chat) || !model_projection_matches(projection, &[expected]))
+    {
+        return Err(AppError::AssistantModelAuthorityChanged);
+    }
+    Ok(current)
 }
 
 /// Identity of an organization-instruction card. It omits only the access-mode
