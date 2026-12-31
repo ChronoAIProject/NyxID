@@ -1116,10 +1116,10 @@ async fn joined_execution_checks_current_user_credential_and_stored_consent() {
     );
     let consent = ModelConsent::Stored(stored.clone());
     assert_eq!(
-        authority::admission_binding(db, &f.chat, &id, &consent)
+        authority::admission_bindings(db, &f.chat, &id, &consent, false)
             .await
             .unwrap(),
-        stored
+        (stored.clone(), stored.clone())
     );
     let keys = db.collection::<Document>("user_api_keys");
     keys.update_one(
@@ -1129,7 +1129,7 @@ async fn joined_execution_checks_current_user_credential_and_stored_consent() {
     .await
     .unwrap();
     assert!(matches!(
-        authority::admission_binding(db, &f.chat, &id, &consent).await,
+        authority::admission_bindings(db, &f.chat, &id, &consent, false).await,
         Err(AppError::AssistantModelAuthorityChanged)
     ));
     keys.update_one(

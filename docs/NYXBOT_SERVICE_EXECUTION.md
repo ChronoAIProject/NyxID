@@ -168,6 +168,10 @@ credential generation and original server-admitted input. Model/tool/model round
 may change prompts and transport tracing within that grant. A new turn, model,
 semantic target/header or authority/config change requires fresh admission.
 Personal stateless model calls preserve existing no-extra-prompt behavior.
+Organization instruction cards derive their mode-independent identity and
+the mode-sensitive execution binding from one live projection. Resuming a
+card compares the supported formats against one new projection.
+
 A stored grant is checked against the same live projection used to bind the
 admission before any approval or selection is recorded. An invalid grant
 fails closed. Only non-shared model consent tolerates a confirmation-mode

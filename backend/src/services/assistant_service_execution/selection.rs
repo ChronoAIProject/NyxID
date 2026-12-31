@@ -272,18 +272,13 @@ pub async fn bind_owner_selection(
             // Organization cards store the mode-free card identity; every
             // other card stores the mode-sensitive connection binding.
             let stored = binding.get_str("binding").unwrap_or_default();
-            if stored
-                != connection_binding(db, connection_id, &row.credential_api_key_id)
-                    .await?
-                    .as_str()
-                && stored
-                    != super::authority::org_card_binding(
-                        db,
-                        connection_id,
-                        &row.credential_api_key_id,
-                    )
-                    .await?
-                    .as_str()
+            if !super::authority::card_binding_matches(
+                db,
+                connection_id,
+                &row.credential_api_key_id,
+                stored,
+            )
+            .await?
             {
                 return Err(AppError::Conflict(
                     "Confirmed service changed; request a new confirmation".into(),

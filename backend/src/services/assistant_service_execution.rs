@@ -56,8 +56,8 @@ pub(crate) async fn observe_legacy_model_refusal_for_test(
 #[cfg(test)]
 pub(crate) use card_binding::publish as publish_card_binding;
 mod authority;
+pub use authority::connection_binding;
 pub(crate) use authority::{checkpoint_binding_matches, watch_binding};
-pub use authority::{connection_binding, org_card_binding};
 mod availability;
 pub(crate) mod guest_model;
 pub(crate) mod model_diagnostic;
@@ -446,9 +446,9 @@ async fn check_inner(
         {
             return Err(AppError::Forbidden("Use the person's exact selected connection; choose a new connection before changing accounts".into()));
         }
-        let binding = authority::admission_binding(db, chat, connection_id, &consent).await?;
-        let approval =
-            approval_binding(db, chat, connection_id, &binding, instruction_covered).await?;
+        let (binding, approval) =
+            authority::admission_bindings(db, chat, connection_id, &consent, instruction_covered)
+                .await?;
         let needs_connection_consent = service.user_id == chat.user_id
             && !shared_platform_model(chat, &service, operation, target)
             && !super::execution_permission_dispatch::covers(
@@ -577,9 +577,10 @@ async fn check_inner(
     if !eligible || !access.allows_resource(connection_id) {
         return Err(AppError::Forbidden("Service access revoked".into()));
     }
-    let binding = authority::admission_binding(db, chat, connection_id, &consent).await?;
+    let (binding, approval) =
+        authority::admission_bindings(db, chat, connection_id, &consent, instruction_covered)
+            .await?;
     let model_consent = !matches!(consent, ModelConsent::Absent);
-    let approval = approval_binding(db, chat, connection_id, &binding, instruction_covered).await?;
     if pool
         && let Some(failure) =
             availability::pool_predispatch_failure(db, chat, connection_id, &binding, operation)
@@ -1026,30 +1027,6 @@ pub(crate) async fn workspace_connection(
         target.service.auth_scheme,
         target.service.destination_targets
     ]))))
-}
-
-/// Organization cards omit access mode. Execution keeps the live binding.
-async fn approval_binding(
-    db: &Database,
-    chat: &acks::ChatAuthority,
-    connection_id: &str,
-    binding: &str,
-    instruction_covered: bool,
-) -> AppResult<String> {
-    if chat
-        .org_agent_access
-        .as_ref()
-        .is_some_and(|a| a.workspace().is_some())
-    {
-        return workspace_connection(db, &chat.user_id, connection_id)
-            .await?
-            .ok_or(AppError::AssistantTurnRequired);
-    }
-    if instruction_covered {
-        org_card_binding(db, connection_id, &chat.api_key_id).await
-    } else {
-        Ok(binding.to_owned())
-    }
 }
 
 async fn attach_org_offer(

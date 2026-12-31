@@ -345,43 +345,64 @@ pub fn connection_binding<'a>(
 
 /// Bind the decision and validate any stored consent before asking for
 /// approval or recording a selection. No grant can supply its own authority.
-pub(super) async fn admission_binding(
+pub(super) async fn admission_bindings(
     db: &Database,
     chat: &acks::ChatAuthority,
     id: &str,
     consent: &ModelConsent,
-) -> AppResult<String> {
-    let ModelConsent::Stored(expected) = consent else {
-        return connection_binding(db, id, &chat.api_key_id).await;
-    };
+    instruction_covered: bool,
+) -> AppResult<(String, String)> {
+    let workspace = chat
+        .org_agent_access
+        .as_ref()
+        .is_some_and(|a| a.workspace().is_some());
     let projection = connection_projection(db, id, &chat.api_key_id, Projection::Execution).await?;
-    let current = digest(projection.clone());
-    if current != *expected
-        && (is_shared_chat(chat) || !model_projection_matches(projection, &[expected]))
-    {
-        return Err(AppError::AssistantModelAuthorityChanged);
-    }
-    Ok(current)
+    let binding = if let ModelConsent::Stored(expected) = consent {
+        let current = digest(projection.clone());
+        if current != *expected
+            && (is_shared_chat(chat) || !model_projection_matches(projection, &[expected]))
+        {
+            return Err(AppError::AssistantModelAuthorityChanged);
+        }
+        // Raw inference never uses an organization instruction card.
+        current
+    } else if instruction_covered && !workspace {
+        return Ok((digest(projection.clone()), org_card_digest(projection)));
+    } else {
+        digest(projection)
+    };
+    let approval = if workspace {
+        workspace_connection(db, &chat.user_id, id)
+            .await?
+            .ok_or(AppError::AssistantTurnRequired)?
+    } else {
+        binding.clone()
+    };
+    Ok((binding, approval))
+}
+
+/// A resumed selection accepts either persisted card format. Both
+/// comparisons must use the same current credential generation.
+pub(super) async fn card_binding_matches(
+    db: &Database,
+    id: &str,
+    key: &str,
+    stored: &str,
+) -> AppResult<bool> {
+    let projection = connection_projection(db, id, key, Projection::Execution).await?;
+    Ok(stored == digest(projection.clone()) || stored == org_card_digest(projection))
 }
 
 /// Identity of an organization-instruction card. It omits only the access-mode
 /// preference, so a pending org card stays redeemable across a mode switch.
 /// Execution admissions keep the mode-sensitive `connection_binding`, so a
 /// mode change after admission still fences the action before egress.
-pub fn org_card_binding<'a>(
-    db: &'a Database,
-    id: &'a str,
-    api_key_id: &'a str,
-) -> futures::future::BoxFuture<'a, AppResult<String>> {
-    Box::pin(async move {
-        let mut projection =
-            connection_projection(db, id, api_key_id, Projection::Execution).await?;
-        if let Some(authority) = projection["authority"].as_object_mut() {
-            authority.remove("mode");
-            authority.insert("binding_version".into(), json!(2));
-        }
-        Ok(digest(projection))
-    })
+fn org_card_digest(mut projection: Value) -> String {
+    if let Some(authority) = projection["authority"].as_object_mut() {
+        authority.remove("mode");
+        authority.insert("binding_version".into(), json!(2));
+    }
+    digest(projection)
 }
 
 pub(super) fn personal_reader(chat: &acks::ChatAuthority) -> bool {
