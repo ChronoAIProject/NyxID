@@ -2,6 +2,8 @@ import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
 import { getFormattingLocale } from "@/lib/formatting-locale";
+import { CreditOffers } from "@/components/admin-credits/credit-offers";
+import { useCreditOffers } from "@/hooks/use-credit-offers";
 import { AllocateDialog } from "@/components/admin-credits/allocate-dialog";
 import { useAllocationOverview } from "@/hooks/use-billing-credits";
 import {
@@ -18,7 +20,7 @@ import {
   normalizedSet,
 } from "@/lib/form-changes";
 import { useChangeReview } from "@/components/shared/change-review-dialog";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import {
   ADMIN_CREDITS_TABS,
@@ -135,6 +137,13 @@ export function AdminCreditsPage() {
   const currentUser = useAuthStore((state) => state.user);
   const canWrite = canAdminWrite(currentUser);
   const canManageGrants = canManageCreditGrants(currentUser);
+  const offers = useCreditOffers(canWrite);
+  const showOffers = canWrite && !offers.isError && offers.data?.enabled === true;
+  useEffect(() => {
+    if (tab === "offers" && !showOffers && (!canWrite || !offers.isPending)) {
+      void navigate({ to: "/admin/credits", search: { tab: ADMIN_CREDITS_TAB_DEFAULT }, replace: true });
+    }
+  }, [tab, showOffers, canWrite, offers.isPending, navigate]);
   const overview = useAllocationOverview();
   const allocationPolicies =
     overview.data?.allocations_v1 === true && !overview.isError;
@@ -579,7 +588,7 @@ export function AdminCreditsPage() {
       </section>
 
       <Tabs
-        value={tab}
+        value={tab === "offers" && !showOffers ? ADMIN_CREDITS_TAB_DEFAULT : tab}
         onValueChange={(value) => {
           void navigate({
             to: "/admin/credits",
@@ -592,6 +601,7 @@ export function AdminCreditsPage() {
           <TabsTrigger value="grants">{translateUi("Credit grants")}</TabsTrigger>
           <TabsTrigger value="allowances">{translateUi("Free allowances")}</TabsTrigger>
           <TabsTrigger value="schedules">{translateUi("Schedules")}</TabsTrigger>
+          {showOffers && <TabsTrigger value="offers">{translateUi("Offers")}</TabsTrigger>}
         </TabsList>
 
         <TabsContent value="grants" className="space-y-4">
@@ -662,6 +672,17 @@ export function AdminCreditsPage() {
             />
           )}
         </TabsContent>
+
+        {showOffers && (
+          <TabsContent value="offers">
+            <CreditOffers
+              key={currentUser?.id}
+              services={services}
+              servicesUnavailable={servicesQuery.isError || servicesQuery.isLoading}
+              retryServices={() => void servicesQuery.refetch()}
+            />
+          </TabsContent>
+        )}
 
         <TabsContent value="schedules" className="space-y-4">
           <div className="flex items-center justify-between gap-3">

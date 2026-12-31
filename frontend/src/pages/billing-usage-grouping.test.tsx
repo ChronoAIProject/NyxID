@@ -47,6 +47,7 @@ vi.mock("@/hooks/use-billing", async (importOriginal) => ({
   useProvisionBillingWallet: () => ({ isPending: false }),
   useTopUpBilling: () => ({ isPending: false }),
 }));
+vi.mock("@/hooks/use-credit-offers", () => ({ useCreditOffers: () => query(undefined) }));
 vi.mock("@/hooks/use-billing-benefits", () => ({
   useBillingBenefits: () => query(undefined),
 }));

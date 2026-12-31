@@ -34,6 +34,9 @@ export const NyxbotOnboardingPage = lazy(() =>
   })),
 );
 
+export const BillingOfferPage = lazy(() =>
+  import("@/pages/billing-offer").then((m) => ({ default: m.BillingOfferPage })),
+);
 export const ActivityPage = lazy(() =>
   import("@/pages/activity").then((m) => ({ default: m.ActivityPage })),
 );

@@ -2,16 +2,19 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 import { api, ApiError } from "@/lib/api-client";
+import { offerId, offerLoginUrl, offerUrl } from "@/lib/credit-offer-url";
 import { ResendVerification } from "@/components/auth/resend-verification";
 
 function readVerificationLink(hash: string) {
   const params = new URLSearchParams(hash.slice(1));
   const tokens = params.getAll("token");
+  const ids = params.getAll("offer_id");
   return {
     token:
       tokens.length === 1 && /^[a-f0-9]{64}$/.test(tokens[0] ?? "")
         ? tokens[0]
         : undefined,
+    id: ids.length === 1 ? offerId.safeParse(ids[0]).data : undefined,
     fromMobile: params.get("from") === "mobile",
     fragment: hash,
   };
@@ -43,6 +46,7 @@ export function VerifyEmailPage() {
     <VerificationConfirmation
       key={link.revision}
       token={link.token}
+      id={link.id}
       fromMobile={link.fromMobile}
       fragment={link.fragment}
     />
@@ -51,6 +55,7 @@ export function VerifyEmailPage() {
 
 function VerificationConfirmation({
   token,
+  id,
   fromMobile,
   fragment,
 }: ReturnType<typeof readVerificationLink>) {
@@ -82,12 +87,13 @@ function VerificationConfirmation({
       await api.post("/auth/verify-email", { token });
       if (current()) {
         window.history.replaceState(window.history.state, "", pathname.current);
-        setStatus("verified");
+        if (id) window.location.replace(offerUrl(id));
+        else setStatus("verified");
       }
     } catch (error) {
       if (current())
         setStatus(
-          error instanceof ApiError && [400, 404].includes(error.status)
+          error instanceof ApiError && ([400, 404].includes(error.status) || (id && error.status === 410))
             ? "invalid"
             : "retry",
         );
@@ -104,6 +110,10 @@ function VerificationConfirmation({
       {status === "verified" ? (
         <p role="status" className="type-body text-muted-foreground">
           {translateUi("Email verified. You can now sign in.")}
+        </p>
+      ) : status === "invalid" && id ? (
+        <p role="status" className="type-body text-muted-foreground">
+          {translateUi("Sign in to continue to the offer. If you still need to verify your email, request a new link.")}
         </p>
       ) : status === "invalid" ? (
         <p role="alert" className="type-body text-destructive">
@@ -142,10 +152,10 @@ function VerificationConfirmation({
           variant={fromMobile && status === "verified" ? "outline" : "default"}
           className="w-full"
         >
-          <a href="/login?enable_email=true">{translateUi("Sign in")}</a>
+          <a href={id ? offerLoginUrl(id) : "/login?enable_email=true"}>{translateUi("Sign in")}</a>
         </Button>
       )}
-      {status === "invalid" && <ResendVerification fromMobile={fromMobile} />}
+      {status === "invalid" && <ResendVerification fromMobile={fromMobile} offerId={id} />}
     </div>
   );
 }
