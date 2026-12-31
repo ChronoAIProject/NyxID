@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CatalogEntry, KeyInfo } from "@/types/keys";
 import { ApiError } from "@/lib/api-client";
+import { appI18n } from "@/i18n";
 import { SPEC_CATALOG_SLUGS } from "@/components/service-icons";
 import { useOAuthPopupStore } from "@/stores/oauth-popup-store";
 import { AddKeyDialog } from "./add-key-dialog";
@@ -1508,6 +1509,32 @@ describe("AddKeyDialog — managed OAuth popup", () => {
       expect(screen.queryByRole("link", { name: /Open X/i })).toBeNull();
     } else {
       expect(await screen.findByRole("link", { name: /Open X/i })).toHaveAttribute("href", url);
+    }
+    expect(mockApiDelete).not.toHaveBeenCalled();
+  });
+
+  it("shows the regular reconnect instruction when the shared grant has ended", async () => {
+    catalog.entries = [{ ...OAUTH_ENTRY, slug: "api-twitter", name: "X" }];
+    const key = makeReconnectKey({
+      status: "active",
+      catalog_service_slug: "api-twitter",
+      granted_scopes: ["tweet.read", "users.read", "tweet.write"],
+    });
+    const reason = "The shared connection has expired. Use the regular reconnect option first.";
+    initiateOAuthMutateAsync.mockRejectedValue(new ApiError(400, {
+      error: "bad_request", error_code: 1000, message: `Bad request: ${reason}`,
+    }));
+    vi.spyOn(window, "open").mockReturnValue(null);
+    render(<AddKeyDialog open onOpenChange={vi.fn()} reconnectKey={key} imageConsent />);
+    await userEvent.click(screen.getByRole("button", { name: "Allow images" }));
+    expect(await screen.findByText(reason)).toBeVisible();
+    try {
+      for (const [language, instruction] of [["zh-CN", /重新连接/], ["zh-TW", /重新連線/]] as const) {
+        await act(async () => { await appI18n.changeLanguage(language); });
+        expect(await screen.findByText(instruction)).toBeVisible();
+      }
+    } finally {
+      await act(async () => { await appI18n.changeLanguage("en"); });
     }
     expect(mockApiDelete).not.toHaveBeenCalled();
   });

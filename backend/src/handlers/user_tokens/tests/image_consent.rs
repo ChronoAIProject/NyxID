@@ -630,3 +630,127 @@ async fn image_launch_limit_is_shared_and_returns_a_retry_time_before_account_lo
     assert!((1..=3600).contains(&wait));
     assert_eq!(f.server.received_requests().await.unwrap().len(), 10);
 }
+
+async fn idle_shared_connections() -> (Fixture, String, String) {
+    let f = Fixture::new(true).await;
+    let db = &f.app.db;
+    let (service, key) = insert_failed_oauth_service(db, &f.owner, &f.provider).await;
+    db.collection::<UserApiKey>(USER_API_KEYS)
+        .update_one(
+            doc! {"_id": &key},
+            doc! {"$set": {"connection_id": null, "status":"active"}},
+        )
+        .await
+        .unwrap();
+    let mut token = test_provider_token(&Uuid::new_v4().to_string(), &f.owner, &f.provider);
+    token.expires_at = Some(Utc::now() - Duration::hours(1));
+    token.token_scopes.clone_from(&f.key.token_scopes);
+    set_provider_tokens(&f.app.encryption_keys, &mut token, "original", "refresh").await;
+    db.collection(USER_PROVIDER_TOKENS)
+        .insert_one(token)
+        .await
+        .unwrap();
+    user_api_key_service::sync_refreshed_provider_token_to_api_keys(
+        db,
+        &f.app.encryption_keys,
+        &f.owner,
+        &f.provider,
+    )
+    .await
+    .unwrap();
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .and(body_string_contains("grant_type=refresh_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token":"renewed", "refresh_token":"rotated", "expires_in":3600
+        })))
+        .up_to_n_times(1)
+        .mount(&f.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(serde_json::json!({"error":"invalid_grant"})),
+        )
+        .mount(&f.server)
+        .await;
+    f.account("renewed", serde_json::json!({"data":{"id":"42"}}))
+        .await;
+    (f, service, key)
+}
+
+async fn assert_text_access(f: &Fixture, id: &str) {
+    let key = get_api_key(&f.app.db, id).await;
+    assert_eq!(key.status, "active");
+    assert_eq!(key.token_scopes, f.key.token_scopes);
+    assert!(key.connection_id.is_none());
+    assert!(key.expires_at.unwrap() > Utc::now());
+    let record = credential_record_service::CredentialRecord::key(&key);
+    let access = record
+        .text(
+            &f.app.encryption_keys,
+            "access_token_encrypted",
+            key.access_token_encrypted.as_deref().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(access.as_str() == "renewed");
+    let refresh = record
+        .text(
+            &f.app.encryption_keys,
+            "refresh_token_encrypted",
+            key.refresh_token_encrypted.as_deref().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(refresh.as_str() == "rotated");
+}
+
+#[tokio::test]
+async fn shared_refresh_keeps_both_idle_connections_usable_after_denial() {
+    let (mut f, second_service, second_key) = idle_shared_connections().await;
+    assert_eq!(f.finish(f.launch().await, true).await, "error");
+    f.service = second_service;
+    assert_eq!(f.finish(f.launch().await, true).await, "error");
+    assert_text_access(&f, &f.key.id).await;
+    assert_text_access(&f, &second_key).await;
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn newer_shared_token_is_used_without_replaying_an_old_refresh() {
+    let (f, _, second_key) = idle_shared_connections().await;
+    user_token_service::get_active_token(
+        &f.app.db,
+        &f.app.encryption_keys,
+        &f.owner,
+        &f.provider,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(f.current().await.expires_at.unwrap() < Utc::now());
+    assert_eq!(f.finish(f.launch().await, true).await, "error");
+    assert_text_access(&f, &f.key.id).await;
+    assert_text_access(&f, &second_key).await;
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn dead_shared_token_points_to_ordinary_reconnect_without_using_the_key_copy() {
+    let (f, _, _) = idle_shared_connections().await;
+    f.app
+        .db
+        .collection::<UserProviderToken>(USER_PROVIDER_TOKENS)
+        .update_one(
+            doc! {"user_id": &f.owner},
+            doc! {"$set": {"status":"refresh_failed"}},
+        )
+        .await
+        .unwrap();
+    let result = f.start(f.image_query(SCOPES)).await;
+    assert!(
+        matches!(result, Err(AppError::BadRequest(reason)) if reason.contains("regular reconnect"))
+    );
+    assert!(f.server.received_requests().await.unwrap().is_empty());
+}

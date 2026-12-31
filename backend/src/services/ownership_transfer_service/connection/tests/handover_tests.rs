@@ -2162,3 +2162,54 @@ async fn combined_gate_and_nyxbot_probe() {
     .unwrap();
     assert!(!probe.can_transfer && probe.reason.is_some());
 }
+
+#[tokio::test]
+async fn reconnect_accepts_either_media_scope_for_the_same_provider() {
+    let b = Box::pin(Bundle::new(1)).await;
+    let (invitation, slot) = b.dropped().await;
+    let db = &b.f.state.db;
+    let catalog = db
+        .collection::<DownstreamService>(CATALOG)
+        .find_one(doc! {"slug":"api-twitter"})
+        .await
+        .unwrap()
+        .unwrap();
+    let mine = destination_connection(&b.f).await;
+    db.collection::<Document>(SERVICES)
+        .update_one(
+            doc! {"_id": &mine.id},
+            doc! {"$set": {"catalog_service_id": &catalog.id}},
+        )
+        .await
+        .unwrap();
+    let mut key = db
+        .collection::<UserApiKey>(KEYS)
+        .find_one(doc! {"_id": &mine.api_key_id})
+        .await
+        .unwrap()
+        .unwrap();
+    key.provider_config_id
+        .clone_from(&catalog.provider_config_id);
+    key.credential_type = "oauth2".into();
+    key.access_token_encrypted = key.credential_encrypted.take();
+    for (required, granted) in [("media.write", "media"), ("media", "media.write")] {
+        db.collection::<Document>(RECEIPTS)
+            .update_one(
+                doc! {"invitation_id": &invitation},
+                doc! {"$set": {
+                    "handover.reconnect.0.catalog": &catalog.id,
+                    "handover.reconnect.0.provider": &catalog.provider_config_id,
+                    "handover.reconnect.0.scopes": [required],
+                }},
+            )
+            .await
+            .unwrap();
+        key.token_scopes = Some(granted.into());
+        db.collection::<UserApiKey>(KEYS)
+            .replace_one(doc! {"_id": &key.id}, &key)
+            .await
+            .unwrap();
+        let review = b.review_slot(&invitation, &slot).await.unwrap();
+        assert_eq!(review["choices"][0]["id"], mine.id);
+    }
+}
