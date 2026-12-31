@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { openAgentDetails, openAssistant } from "./helpers";
+import { openAssistant, openThreads, waitForAssistantNavigation } from "./helpers";
 
 test.beforeEach(async ({ page }) => {
   await page.route("**/api/v1/assistant/nyxagent/machines?**", route => route.fulfill({ json: [] }));
@@ -7,9 +7,28 @@ test.beforeEach(async ({ page }) => {
   await page.route("**/api/v1/assistant/nyxagent/cma-sessions?**", (route) => route.fulfill({ json: { sessions: [], connections: [], next_cursor: null } }));
 });
 
+/** Opens the details of the researcher whose chat is open, from the chat's header. */
+async function openChatDetails(page: Page) {
+  const threads = await openThreads(page, "researcher");
+  await threads.getByRole("button", { name: "Agent details", exact: true }).click();
+  const details = page.getByRole("dialog", { name: "Agent details" });
+  await expect(details).toBeVisible();
+  return details;
+}
+
+/** Opens the researcher's chat, then its details: a deep link to details applies to the agent of the open chat. */
 async function openResearcherDetails(page: Page) {
   await openAssistant(page, { faults: { nyxagentEnabled: true } });
-  return openAgentDetails(page, "researcher");
+  const drawer = page.getByRole("button", { name: "Open chats", exact: true });
+  const mobile = await drawer.isVisible();
+  if (mobile) await drawer.click();
+  const sidebar = page.locator('aside[data-tour="sidebar"]:visible');
+  await sidebar.getByRole("button", { name: /^researcher, specialist/ }).click();
+  // On phones the drawer lists the agent's threads first.
+  if (mobile) await sidebar.getByRole("button", { name: "researcher", exact: true }).click();
+  await expect(page).toHaveURL(/[?&]c=nyxa-/);
+  await waitForAssistantNavigation(page);
+  return openChatDetails(page);
 }
 
 for (const width of [390, 1280]) {
@@ -56,7 +75,7 @@ for (const width of [390, 1280]) {
     await expect(bar).toHaveCount(0);
     await sheet.getByRole("button", { name: "Close agent details" }).click();
     await page.reload();
-    await openAgentDetails(page, "researcher");
+    await openChatDetails(page);
     await expect(instructions).toHaveValue("Review urgent issues carefully.");
     await sheet.getByRole("tab", { name: "Access", exact: true }).click();
     await expect(sheet.getByRole("combobox", { name: "Agent approval behavior" })).toHaveText("Ask every time");
@@ -326,6 +345,8 @@ for (const width of [390, 1280]) {
         get: () => handler,
         set: (next: typeof previous) => { previous = next; },
       });
+      // A request still under way would replace the machine below.
+      await client.cancelQueries({ queryKey: ["nodes"] });
       client.setQueryDefaults(["nodes"], { staleTime: Infinity });
       client.setQueryData(["nodes"], [{ id: "node-beta", name: "Beta workstation", owner: { id: user.id, kind: "user", display_name: "Owner" }, machine: { shell: true }, is_connected: true }]);
       await client.invalidateQueries({ predicate: query => query.queryKey.includes("machine-access") });

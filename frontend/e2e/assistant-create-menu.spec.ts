@@ -18,7 +18,23 @@ const JUNIPER = { id: "org-juniper", display_name: "Juniper", your_role: "member
 const QUARTZ = { id: "org-quartz", display_name: "Quartz", your_role: "admin" };
 const ITEMS = ["Personal agent", "Personal crew", "Organization agent", "Organization crew"];
 
-/** Every scale the element's own animation passes through, sampled from its keyframes. */
+/** Adds an agent that belongs to Quartz to the person's agents. */
+async function addQuartzAgent(page: Page) {
+  await page.evaluate(async (owner) => {
+    const previous = globalThis.__nyxidAssistantHttpMock;
+    globalThis.__nyxidAssistantHttpMock = async (request) => {
+      const response = await previous?.(request);
+      if (!/\/agents(\?|$)/.test(request.endpoint) || (request.init.method ?? "GET") !== "GET" || !response?.ok) return response;
+      const data = await response.clone().json();
+      const researcher = data.agents.find((agent: { name: string }) => agent.name === "researcher");
+      return Response.json({ ...data, agents: [...data.agents, { ...researcher, id: "00000000-0000-4000-8000-0000000000a1", name: "quartz-scout",
+        owner_id: owner, owner_kind: "org", owner_name: "Quartz", org_role: "admin", can_use: true, can_maintain: true }] });
+    };
+    await window.__nyxQueryClient!.invalidateQueries({ predicate: (query) => query.queryKey.includes("agents") });
+  }, QUARTZ.id);
+}
+
+/** How long the menu's own animation takes, and the point of the page it grows from. */
 const growth = (menu: Locator) => menu.evaluate((element) => {
   const animation = element.getAnimations().find((candidate) => candidate.effect instanceof KeyframeEffect);
   const origin = getComputedStyle(element).transformOrigin.split(" ").map(Number.parseFloat);
@@ -79,6 +95,7 @@ for (const width of [1280, 390]) {
   test(`an organization crew needs its organization before it can be created at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 });
     await openWithOrgs(page, [JUNIPER, QUARTZ]);
+    await addQuartzAgent(page);
     if (width === 390) await page.getByRole("button", { name: "Open chats", exact: true }).click();
     await page.getByRole("button", { name: "Create new agent", exact: true }).click();
     await page.getByRole("menuitem", { name: "Organization crew", exact: true }).click();
@@ -108,11 +125,15 @@ for (const width of [1280, 390]) {
     const box = (await list.boundingBox())!;
     expect(box.y).toBeGreaterThanOrEqual(0);
     expect(box.y + box.height).toBeLessThanOrEqual(844);
+    // The list moves its focus a moment after the key.
     await page.keyboard.press("ArrowDown");
+    await expect(list.getByRole("option", { name: "Quartz", exact: true })).toBeFocused();
     await page.keyboard.press("Enter");
     await expect(ownership).toHaveText("Quartz");
     await expect(ownership).toBeFocused();
-    await expect(dialog.getByRole("list", { name: "Agents" })).toBeVisible();
+    // Only that organization's agents can join.
+    await expect(dialog.getByRole("list", { name: "Agents" }).getByRole("checkbox")).toHaveCount(1);
+    await expect(dialog.getByRole("checkbox", { name: /quartz-scout/ })).toBeVisible();
   });
 }
 

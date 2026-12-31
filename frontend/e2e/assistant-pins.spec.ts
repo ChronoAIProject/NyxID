@@ -14,11 +14,11 @@ async function showChats(page: Page) {
   if (page.viewportSize()!.width < 768) {
     const drawer = page.locator('aside[data-tour="sidebar"]:visible');
     if (!(await drawer.isVisible())) await page.getByRole("button", { name: "Open chats", exact: true }).click();
-    await expect(drawer).toBeVisible();
-    if (!(await drawer.getByRole("navigation", { name: "Threads with NyxBot", exact: true }).isVisible())) {
-      await drawer.getByRole("button", { name: /^NyxBot —/ }).click();
-    }
     const list = drawer.getByRole("navigation", { name: "Threads with NyxBot", exact: true });
+    const nyxbot = drawer.getByRole("button", { name: /^NyxBot —/ });
+    // The drawer opens on the agent's threads or on the workspace.
+    await expect(list.or(nyxbot).filter({ visible: true }).first()).toBeVisible();
+    if (!(await list.isVisible())) await nyxbot.click();
     await expect(list).toBeVisible();
     return drawer;
   }

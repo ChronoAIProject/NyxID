@@ -281,7 +281,8 @@ test("New chat clears only Home's message and focuses it; the logo keeps the mes
   await newChat.click();
   await expect(input).toHaveText("");
   await expect(input).toBeFocused();
-  await page.reload();
+  // A fresh load; the links above dropped the address's fixture switch.
+  await page.goto("/assistant?mock=1");
   await expect(homeHeading(page)).toBeVisible();
   await expect(input).toHaveText("");
 

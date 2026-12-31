@@ -106,8 +106,10 @@ export async function openThreads(page: Page, agent = "NyxBot") {
 /** Opens an agent's details from its sidebar row, through the drawer on narrow viewports. */
 export async function openAgentDetails(page: Page, agent: string) {
   const drawer = page.getByRole("button", { name: "Open chats" });
-  if (await drawer.isVisible()) await drawer.click();
   const options = page.getByRole("button", { name: `Options for ${agent}`, exact: true });
+  // The page shows one or the other once it has loaded.
+  await expect(drawer.or(options).filter({ visible: true }).first()).toBeVisible();
+  if (await drawer.isVisible()) await drawer.click();
   await options.focus();
   await options.press("Enter");
   await page.getByRole("menuitem", { name: "Agent details", exact: true }).click();
