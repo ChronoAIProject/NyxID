@@ -683,6 +683,13 @@ was refused for missing credentials before admission and no place remains
 held, return `cancelled` with no reason and `check_first: false`. The person
 can confirm again with a new key. A later credential refusal cannot resolve
 an earlier lost reply. Keep `check_first: true` while the outcome is uncertain.
+If background recovery later proves absence for the covered key, job detail
+and history derive the same certain result from the settled journal and
+released Sandbox generation. The stored stop stays unchanged. Neither read
+contacts CMA. An inventory release alone cannot prove absence. While a
+cancelled job still holds the place, the open progress view reads it once
+a minute for up to 15 reads. It stops when the place is released or the
+view closes. A longer server retry delay takes precedence.
 
 The job stores the confirming session ID. Before each call, check the live
 session, including revocation and MFA. Recheck the exact agent and active
@@ -726,7 +733,11 @@ permission, the active mapping remains. It grants no access. A fresh review
 of a waiting job reuses that mapping. The owner can manage it through the
 existing link controls or end it with Unlink.
 
-The job expires after 24 hours. Terminal records remain for seven days.
+The job expires after 24 hours. When every send was refused before admission
+and no place remains held, keep `expired` and return `check_first: false`.
+Show the expiry without a warning and offer **Create again** with a fresh
+key. Keep the warning for a lost answer or a known agent.
+Terminal records remain for seven days.
 Cancellation withdraws unspent consent before asking CMA to cancel. Creation
 may finish after allocation. Cancellation never deletes an agent or disconnects
 CMA. Once dispatch wins, use the existing stop and unlink controls.

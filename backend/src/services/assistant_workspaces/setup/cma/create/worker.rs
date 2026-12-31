@@ -36,6 +36,47 @@ async fn journal(
     Ok(row)
 }
 
+// A covered key cannot be reopened. Only the journal and released parent
+// settled together for this exact request can resolve a stopped job on read.
+pub(super) async fn covered_absence(db: &Database, h: &Proposal, payload: &Value) -> Result<bool> {
+    let (_, c) = parts(h)?;
+    let wire = payload["wire"].as_str().ok_or(Error::Changed)?;
+    let deployment = payload["facts"]["deployment"]
+        .as_str()
+        .ok_or(Error::Changed)?;
+    let row = match journal(db, h, wire, deployment).await {
+        Ok(Some(row)) => row,
+        Ok(None) | Err(Error::Changed) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !row.creates_sandbox
+        || row.covered_key.as_deref().is_none_or(str::is_empty)
+        || row.submission_state != "confirmed_not_created"
+        || row.released_by_inventory
+        || row.cma_agent_id.is_some()
+        || row.cma_sandbox_id.is_some()
+        || c.sandbox_generation
+            .is_some_and(|g| g != row.sandbox_generation)
+        || (c.operation.is_some() && c.operation != row.operation_id)
+    {
+        return Ok(false);
+    }
+    let mut filter = sandboxes::created_filter(&h.user_id);
+    filter.extend(doc! {
+        "_id":&row.sandbox_ref_id, "generation":row.sandbox_generation,
+        "cma_service_id":&row.cma_service_id, "idempotency_key":&row.idempotency_key,
+        "request_hash":&row.request_hash, "operation_id":&row.operation_id,
+        "submission_state":"confirmed_not_created", "occupies_account_slot":false,
+        "cma_sandbox_id":null,
+    });
+    Ok(transaction_service::durable_database(db)
+        .collection::<Document>(crate::models::assistant_cma_sandbox::COLLECTION_NAME)
+        .find_one(filter)
+        .projection(doc! {"_id":1})
+        .await?
+        .is_some())
+}
+
 fn receipt(
     value: &Value,
     operation: Option<&str>,

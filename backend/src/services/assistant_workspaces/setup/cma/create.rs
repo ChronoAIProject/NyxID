@@ -491,15 +491,24 @@ async fn describe(state: &AppState, h: &Proposal, payload: &Value) -> Result<Val
         } else {
             None
         };
+    let mut reason = step.reason.as_deref();
+    if run.stopped
+        && reason == Some("creation_cancellation_unavailable")
+        && payload["form"]["parent"]["kind"] == "new"
+        && agent.is_none()
+        && c.spent.is_none()
+        && c.grant.is_none()
+        && slot_reason.is_none()
+        && worker::covered_absence(&state.db, h, payload).await?
+    {
+        reason = None;
+    }
+    let uncertain_send = run.steps[1].attempted_at.is_some()
+        && (reason == Some("creation_cancellation_unavailable")
+            || (!c.credential_retry
+                && (reason == Some("expired") || (!run.complete && c.operation.is_none()))));
     let check_first = status != "ready"
-        && ((agent.is_some() && run.complete)
-            || slot_reason.is_some()
-            || (run.steps[1].attempted_at.is_some()
-                && (matches!(
-                    step.reason.as_deref(),
-                    Some("expired" | "creation_cancellation_unavailable")
-                ) || (!run.complete && c.operation.is_none() && !c.credential_retry))));
-    let reason = step.reason.as_deref();
+        && ((agent.is_some() && run.complete) || slot_reason.is_some() || uncertain_send);
     let permission = match reason {
         Some("cma_permission_absent" | LINK_ENDED) => "none",
         Some(AGENT_DELETED) if c.spent.is_none() && c.grant.is_none() => "none",
