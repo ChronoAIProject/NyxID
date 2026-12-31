@@ -15,7 +15,8 @@ import { workspaceLimit } from "@/lib/assistant/workspace-limit";
 import { appointment, workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { Capacity, CapacityVisible, ServiceWait } from "@/components/assistant/workspace-capacity";
 import { WorkspaceCmaAgents } from "@/components/assistant/workspace-cma-agents";
-import { WorkCost, WorkSearch, WorkTime } from "@/components/assistant/workspace-work";
+import { failureMessage } from "@/components/assistant/workspace-failure";
+import { WorkCost, WorkFailure, WorkSearch, WorkTime } from "@/components/assistant/workspace-work";
 import { WORKSPACE_TAB_WIDTH } from "@/components/assistant/ui/surfaces";
 import { WorkspaceStop } from "@/components/assistant/workspace-stop";
 import { WorkspaceReply } from "@/components/assistant/workspace-guidance";
@@ -51,7 +52,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useAppForm } from "@/components/ui/form";
 import { useFeature } from "@/hooks/use-feature-flag";
 import {
-  retryWorkspaceRead, useReadRefused, useShareReturn, useWorkspaceChange, useWorkspacePages, useWorkspaceRead, useWorkspaceSnapshot, useWorkspaceStream,
+  retryWorkspaceRead, useItemAgents, useReadRefused, useShareReturn, useWorkspaceChange, useWorkspacePages, useWorkspaceRead, useWorkspaceSnapshot, useWorkspaceStream,
   type Board, type Session, type WorkspacePages as Pages,
 } from "@/hooks/use-assistant-workspaces";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
@@ -149,18 +150,6 @@ function label(code: string): string {
     agent: translateUi("Agent"), department: translateUi("Department"), system: translateUi("System"), unknown: translateUi("Unknown"),
   };
   return Object.hasOwn(labels, code) ? labels[code]! : translateUi("Unknown");
-}
-
-function failureMessage(failure: NonNullable<Item["failure"]>) {
-  if (failure.code === "delivery_timeout")
-    return translateUi("The organization agent could not deliver its result within 24 hours. Check the agent’s settings before starting again.");
-  switch (failure.message) {
-    case "The agent could not provide the requested result fields.": return translateUi("The agent could not provide the requested result fields. Check the required fields and try again.");
-    case "This work needed confirmation. The action was not taken.": return translateUi("This work needed confirmation. The action was not taken. Review the work details before starting again.");
-    case "This work reached its time limit.": return translateUi("This work reached its time limit. Check the progress before trying again.");
-    case "This work could not be completed safely.": return translateUi("This work could not be completed safely. Check the instructions and agent permissions before trying again.");
-    default: return failure.message;
-  }
 }
 
 function problem(error: unknown, command?: Command | "new_workspace" | "reviewer") {
@@ -361,7 +350,9 @@ function Directory({ session }: { session: Session }) {
     }
     openChat?.("setup", button);
   }
-  const places = useWorkspaceRead({ ...session, view: "mine" }, schema.directory);
+  // The workspace stream keeps the open list of requests current. Recheck
+  // the counts across memberships when the directory itself is shown.
+  const places = useWorkspaceRead({ ...session, view: "mine" }, schema.directory, { staleTime: 0 });
   const guild = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
   const first = places.isSuccess && !places.data.partial && !places.data.workspaces.length;
   const active = places.data?.workspaces.filter((p) => p.state !== "archived") ?? [];
@@ -498,11 +489,11 @@ function BoardView({ board, refused, work, item, recurring, initial, workspace, 
   const writable = participant && !workspace.stopped;
   const setupEnabled = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP) && writable;
   const computers = setupEnabled ? workspace.computer_runtimes : undefined;
-  const live = useWorkspaceStream(board, initial, tasks && !item);
-  // Keep the full directory for names and sharing. Only assignment options
+  const live = useWorkspaceStream(board, initial, tasks || !!item);
+  // Keep the full directory for names and sharing. Assignment and review options
   // use the service's decision for this person and the exact work item.
   const agents = useWorkspacePages({ ...board, view: "agents",
-    filters: !activity ? { may_start_for: item ?? "new" } : undefined }, schema.agent, { staleTime: 0 });
+    filters: !activity ? { may_start_for: "new" } : undefined }, schema.agent, { staleTime: 0 });
   const members = useWorkspacePages({ ...board, view: "members" }, schema.member);
   const departments = useWorkspacePages({ ...board, view: "departments" }, schema.department);
   const connections = useWorkspacePages({ ...board, view: "connections" }, schema.connection);
@@ -544,7 +535,8 @@ function BoardView({ board, refused, work, item, recurring, initial, workspace, 
     connect={connect} empty={noAgents || emptyPicker} />;
   const computer = computers && identity.isSuccess && identity.data && connections.isSuccess &&
     <AddComputer board={board} admin={manage} runtimes={computers} connections={connections.rows} more={connections.hasNextPage} />;
-  const labels = workspaceLabels(agents.rows, members.rows, identity.data, organization);
+  const labelsFor = (rows: Agent[]) => workspaceLabels(rows, members.rows, identity.data, organization);
+  const labels = labelsFor(agents.rows);
   const member = identity.isSuccess ? identity.data : null;
   const needs = personalNeeds(waits.data?.pages[0]?.needs_you, member, canRespond);
   const names = new Map([...labels.names, ...labels.people]);
@@ -561,8 +553,8 @@ function BoardView({ board, refused, work, item, recurring, initial, workspace, 
   const contact = workspace.escalation_contact;
   const picker: Picker = {
     contact: contact ? { id: contact, name: labels.people.get(contact) } : undefined,
-    workspace, onWorkChanged, waits: listWaits ? waits.data?.pages.flatMap(p => p.items) ?? [] : [],
-    agents, departments, who, labels, setup: setup(true), connections, runtime: workspace.nyxid_runtime, manage,
+    workspace, item, onWorkChanged, waits: listWaits ? waits.data?.pages.flatMap(p => p.items) ?? [] : [],
+    agents, departments, who, labels, labelsFor, setup: setup(true), connections, runtime: workspace.nyxid_runtime, manage,
     computers: new Set([...(workspace.computer_runtimes ?? []), ...connections.rows.filter(c => c.computer).map(c => c.runtime_id)]),
     member, canRespond,
   };
@@ -874,6 +866,7 @@ function ItemLink({ board, item, picker, writable }: { board: Board; item: Item;
       <div className="min-w-0 flex-1 [&>*]:max-w-[80ch]">
         <div className="flex flex-wrap items-baseline gap-x-2"><span className={secondary}>{item.key}</span><span className="type-secondary-emphasis">{item.title}</span></div>
         <p className={secondary}>{[picker.who(item.assignee), waitFor(item, picker)].filter(Boolean).join(" · ")}</p>
+        <WorkFailure item={item} />
         <WorkTime item={item} />
         {away && <OfflineWork label={away} until={item.unclaimed_until} />}
         {!item.assignee && ["backlog", "queued"].includes(item.status) && <Unassigned />}
@@ -882,15 +875,9 @@ function ItemLink({ board, item, picker, writable }: { board: Board; item: Item;
     </Link>
     {picker.canRespond(item.approval_review) && !finished.includes(workStatus(item)) && <WorkReview key={item.approval_review?.card} board={board} item={item.id}
       approval={item.approval_review} ask={myAsk(picker.waits.filter(q => q.item === item.id), picker.member, item.unknown_review)} />}
-    {away && writable && planner(item, picker) && <QuickReassign board={board} item={item} picker={picker} />}
+    {away && writable && planner(item, picker) &&
+      <Change board={board} kind="assign" item={item} target={item.id} picker={picker} current={item.assignee} />}
   </div>;
-}
-
-function QuickReassign({ board, item, picker }: { board: Board; item: Item; picker: Picker }) {
-  const [open, setOpen] = useState(false);
-  const agents = useWorkspacePages({ ...board, view: "agents", filters: { may_start_for: item.id } }, schema.agent, { enabled: open });
-  return <Change board={board} kind="assign" item={item} target={item.id} picker={{ ...picker, agents }}
-    current={item.assignee} onOpen={setOpen} />;
 }
 
 function Section({ title, query, empty, children, recent }: {
@@ -932,12 +919,14 @@ function ResumeWork({ board, item, run, picker }: { board: Board; item: Item; ru
 }
 
 type Picker = {
+  item?: string;
   onWorkChanged: (item?: Item) => void;
   contact?: EscalationContact;
   waits: Wait[];
   workspace: WorkspaceInfo;
   computers: Set<string>;
   labels: ReturnType<typeof workspaceLabels>;
+  labelsFor: (rows: Agent[]) => ReturnType<typeof workspaceLabels>;
   setup: ReactNode;
   connections: Pages;
   agents: Pages & { rows: Agent[] };
@@ -1146,8 +1135,7 @@ function Detail({ board, id, picker, writable, identity }: { board: Board; id: s
         {canPlan && open && item.revision != null && (item.reviewer || item.leader_review) &&
           <WorkspaceReviewer board={board} item={id} revision={item.revision} inReview={item.status === "in_review"}
             canReview={!!member && !asked.has(member) && !workers.has(member)} problem={problem}
-            agents={reviewerChoices(picker, new Set([...workers, ...asked]), item.status === "in_review")}
-            directory={<DirectoryStatus query={picker.agents} kind="agents" />} />}
+            choices={agents => reviewerChoices(itemPicker(picker, agents), new Set([...workers, ...asked]), item.status === "in_review")} />}
       </div>}
       {current?.to.type === "agent" && current.created_at && <p className={secondary}>
         {agentAskLine({ ...current, kind: current.body.kind }, item.key, picker.contact, now)}
@@ -1279,6 +1267,12 @@ function Ask({ board, question: q, picker, answerable, unknownReview, linked, di
 }
 
 type Command = "start" | "assign" | "route" | "decide" | "create" | "cancel" | "answer" | "accept" | "revise";
+
+// The dialog can load more agents than the workspace roster has loaded.
+function itemPicker(directory: Picker, agents: Picker["agents"]): Picker {
+  return { ...directory, agents, labels: directory.labelsFor(agents.rows) };
+}
+
 function agentChoices(picker: Picker, current?: Actor | null) {
   return picker.agents.rows.filter((a) => schema.mayReceiveWork(a) && current?.id !== a.id)
     .sort((a, b) => Number(!!a.may_start?.obstacles.length) - Number(!!b.may_start?.obstacles.length));
@@ -1331,9 +1325,9 @@ function decisionLabel(choice: Decision) {
   return label(choice);
 }
 
-function Change({ board, kind, item, target = "", picker, choices = [], options = [], restart, current, working, initialOpen, question, onOpen, dialog }: {
+function Change({ board, kind, item, target = "", picker: directory, choices = [], options = [], restart, current, working, initialOpen, question, dialog }: {
   dialog?: AskDialog;
-  initialOpen?: boolean; question?: string; item?: Item; onOpen?: (value: boolean) => void;
+  initialOpen?: boolean; question?: string; item?: Item;
   board: Board; kind: Command; target?: string; picker?: Picker; choices?: string[];
   options?: Decision[]; restart?: boolean; current?: Actor | null; working?: boolean;
 }) {
@@ -1345,14 +1339,16 @@ function Change({ board, kind, item, target = "", picker, choices = [], options 
     if (value) capture(item?.revision);
     if (dialog) dialog.onOpen(value);
     else toggle(value);
-    onOpen?.(value);
   };
   const [checks, setChecks] = useState(0);
-  const submit = useWorkspaceChange(board, { onWorkChanged: picker?.onWorkChanged });
+  const submit = useWorkspaceChange(board, { onWorkChanged: directory?.onWorkChanged });
   const form = useAppForm({ defaultValues: { title: "", text: "", assignee: "", choice: "" } });
   const requested = form.watch("choice");
   const choice = options.find((v) => v === requested);
   const pick = kind === "create" || kind === "assign" || kind === "route" || choice === "reassign";
+  const assigning = open && pick && kind !== "create" ? item?.id ?? directory?.item : undefined;
+  const eligible = useItemAgents(board, assigning);
+  const picker = assigning && directory ? itemPicker(directory, eligible) : directory;
   const agents = picker && pick ? agentChoices(picker, current) : [];
   const duplicates = duplicateNames(agents);
   const startingAgent = kind === "start" && current?.type === "agent";
