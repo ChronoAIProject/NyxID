@@ -68,6 +68,23 @@ async function open(page: Page, theme: string, language = "en", target?: string,
       }
       const current = runs.find(r => r.info.work_item_id === url.searchParams.get("item"));
       const id = url.searchParams.get("contract");
+      const decision = runs[0]!.graph.nodes.at(-1)!;
+      if (url.searchParams.get("item") === decision.work_item_id) {
+        const start = "## Publish the reading room guide?\n\nThe revised guide includes weekend hours and directions to the accessible entrance.\n\n" +
+          "| Check | Result |\n| --- | --- |\n| Opening hours | Verified |\n| Links | Passed |\n\n" +
+          "> The new directions are clear. The guide is ready to publish.\n\n### Review notes\n\n";
+        const end = "\n\nEnd of review.";
+        const text = start.padEnd(16_000 - end.length, "The guide lists the facilities on each floor and explains how to reserve a room.\n\n") + end;
+        if (url.searchParams.get("view") === "item") return Response.json({
+          id: decision.work_item_id, key: decision.key, status: "waiting", title: decision.name, goal: text,
+          step: { run_item_id: runs[0]!.info.work_item_id, number: decision.number, kind: decision.kind, name: decision.name },
+          holds: [], blocked_by: [], acceptance_criteria: [],
+        });
+        if (url.searchParams.get("view") === "questions") return listing([{
+          id: decision.ask_id, from: { type: "system" }, to: decision.who, state: "open",
+          body: { kind: "question", text, closed: true, choices: decision.options },
+        }]);
+      }
       switch (url.searchParams.get("view")) {
         case "contracts": return listing(contracts);
         case "contract": return Response.json(contracts.find(c => c.id === id));
@@ -100,6 +117,35 @@ async function open(page: Page, theme: string, language = "en", target?: string,
 
 for (const width of [1440, 390]) test.describe(width + "px", () => {
   test.use({ viewport: { width, height: width === 390 ? 844 : 990 }, isMobile: width === 390, hasTouch: width === 390 });
+  test("keeps the choices in view while reading a 16,000 character decision", async ({ page }) => {
+    if (width === 390) await page.setViewportSize({ width, height: 640 });
+    await open(page, "light");
+    await page.getByRole("button", { name: /Reading room guide/ }).click();
+    await page.getByRole("button", { name: /Waiting for a decision/ }).click();
+    await page.getByRole("dialog").getByRole("link", { name: /EX-/ }).click();
+    const dialog = page.getByRole("dialog", { name: "Answer" });
+    const quote = dialog.getByRole("blockquote");
+    await expect(quote).toContainText("ready to publish");
+    await expect(dialog.getByRole("table")).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    const height = await quote.evaluate(el => {
+      let region = el.parentElement;
+      while (region && getComputedStyle(region).overflowY !== "auto") region = region.parentElement;
+      return (region?.clientHeight ?? 0) / window.innerHeight;
+    });
+    expect(height).toBeGreaterThanOrEqual(0.6);
+    const actions = dialog.getByRole("button", { name: /^(Approve|Stop|Back|Answer)$/ });
+    await expect(actions).toHaveCount(4);
+    for (const button of await actions.all()) await expect(button).toBeInViewport({ ratio: 1 });
+    if (process.env.NYX_REVIEW_SHOTS) await page.screenshot({
+      path: join(process.env.NYX_REVIEW_SHOTS, `decision-${width}.png`), animations: "disabled",
+    });
+    await dialog.getByText("End of review.").scrollIntoViewIfNeeded();
+    for (const button of await actions.all()) await expect(button).toBeInViewport({ ratio: 1 });
+    await dialog.getByRole("button", { name: "Approve", exact: true }).click();
+    await expect(dialog.getByRole("button", { name: "Answer" })).toBeEnabled();
+  });
+
   for (const theme of ["light", "dark"]) test("published harness and human decision in " + theme, async ({ page }) => {
     await page.setViewportSize({ width, height: 1260 });
     await open(page, theme, "en", undefined, true);

@@ -1578,6 +1578,26 @@ it.each([true, false])("keeps choices exact and permits free text only on open q
   await waitFor(() => expect(actions).toContainEqual({ kind: "answer", ask: "ask_00000000000000000000000000", text: closed ? " Yes " : "Tomorrow" }));
 });
 
+it("shows a repeated goal once and keeps the full Markdown question in the answer dialog", async () => {
+  location.item = item;
+  askKind = "question";
+  const text = "> Ready for review\n\n| Check | Result |\n| --- | --- |\n| Links | Passed |\n\n" +
+    "![Preview](https://example.invalid/preview) <img src='ignored'>";
+  planning = { goal: text, acceptance_criteria: ["Keep the references"] };
+  questionFields = { text };
+  show();
+  const answer = await screen.findByRole("button", { name: "Answer" });
+  expect(screen.getAllByText("Ready for review")).toHaveLength(1);
+  expect(screen.getByText("Keep the references")).toBeVisible();
+  await userEvent.click(answer);
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByRole("blockquote")).toHaveTextContent("Ready for review");
+  expect(dialog.getByRole("table")).toHaveTextContent("LinksPassed");
+  expect(dialog.getByText(/<img src='ignored'>/)).toBeVisible();
+  expect(dialog.queryByRole("img")).toBeNull();
+  expect(dialog.getByRole("textbox")).toBeVisible();
+});
+
 it("maps an unavailable workflow server to a retryable page with no sample fallback", async () => {
   enableWorkflows();
   location.workflows = 1;
@@ -1658,6 +1678,50 @@ function workflowRead(fixture: (view: string, params: URLSearchParams) => unknow
 }
 
 const deniedWorkflow = "You don’t have access to this workspace or action.";
+it("links a waiting decision and a routing request to their own questions from one workspace read", async () => {
+  const { graph } = workflowExamples(workspace).runs[0]!;
+  const decision = graph.nodes.at(-1)!;
+  const routing = graph.nodes[0]!;
+  routing.state = "waiting";
+  routing.waits_for = "unrouted";
+  const routeAsk = "ask_00000000000000000000000002";
+  const other = { type: "member", id: member.slice(0, -1) + "2" };
+  workflowRead(view => {
+    if (view === "contract_graph") return graph;
+    if (view === "members") return { items: [{ ...other, active: true, display_name: "Project lead" }] };
+    if (view === "waits") return { items: [
+      { item: decision.work_item_id, kind: "question", id: decision.ask_id, to: person },
+      { item: routing.work_item_id, kind: "routing", id: routeAsk, to: other },
+    ] };
+  });
+  const mine = "Waiting for your decision";
+  const theirs = /Project lead.*has to choose a worker/;
+  expect(await screen.findByRole("link", { name: mine })).toHaveAttribute("href",
+    expect.stringContaining(`item=${decision.work_item_id}&ask=${decision.ask_id}`));
+  expect(await screen.findByRole("link", { name: theirs })).toHaveAttribute("href",
+    expect.stringContaining(`item=${routing.work_item_id}&ask=${routeAsk}`));
+  await userEvent.click(screen.getByRole("button", { name: "Step list" }));
+  expect(screen.getByRole("link", { name: mine })).toBeVisible();
+  expect(screen.getByRole("link", { name: theirs })).toBeVisible();
+  expect(seen.filter(path => path.includes("view=waits"))).toHaveLength(1);
+  expect(seen.some(path => path.includes("view=questions"))).toBe(false);
+});
+
+it("keeps the recipient’s name on a read-only run and ignores questions on completed steps", async () => {
+  role = "viewer";
+  const { graph } = workflowExamples(workspace).runs[0]!;
+  const decision = graph.nodes.at(-1)!;
+  workflowRead(view => {
+    if (view === "waits") return { items: [
+      { item: decision.work_item_id, kind: "question", id: decision.ask_id, to: person },
+      { item: graph.nodes[0]!.work_item_id, kind: "routing", id: "ask_00000000000000000000000002", to: person },
+    ] };
+  });
+  expect(await screen.findByRole("link", { name: /Taylor.*has to decide/ })).toBeVisible();
+  expect(screen.queryByText("Waiting for your decision")).toBeNull();
+  expect(screen.queryByText(/choose a worker/)).toBeNull();
+});
+
 it.each([
   ["work", 403, deniedWorkflow], ["contract", 403, deniedWorkflow], ["contract_run", 403, deniedWorkflow],
   ["contract", 404, "Workflow not found."], ["contract_versions", 404, "Workflow not found."],
@@ -1895,6 +1959,61 @@ it.each([
   for (const name of ["Change assignments", "Revoke approval", "Start workflow"]) {
     expect(!!screen.queryByRole("button", { name })).toBe(name === "Start workflow" ? write : manage);
   }
+});
+
+it("hides Load more after a full page when the next pages contain no workflows or runs", async () => {
+  enableWorkflows();
+  location.workflows = 1;
+  const { contracts, runs } = workflowExamples(workspace);
+  const { info } = runs[0]!;
+  const rows = Array.from({ length: 30 }, (_, i) => ({ ...entry, id: "wrk_" + String(i + 1).padStart(26, "0"),
+    title: "Run " + i, contract: { ...info, head: info.head.number } }));
+  mapResponses((view, params) => {
+    if (view === "contracts") return params.has("cursor") ? { items: [] } : { items: contracts, next_cursor: "end" };
+    if (view === "work") return params.has("cursor") ? { items: [entry] } : { items: rows, next_cursor: "older" };
+  });
+  show();
+  expect(await screen.findByText("Run 29")).toBeVisible();
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+});
+
+it("offers another run only after finding it beyond ordinary work", async () => {
+  enableWorkflows();
+  location.workflows = 1;
+  const { runs } = workflowExamples(workspace);
+  const [first, last] = runs.map(({ info, title }) => ({ ...entry, id: info.work_item_id, title,
+    contract: { ...info, head: info.head.number } }));
+  mapResponses((view, params) => {
+    if (view !== "work") return;
+    switch (params.get("cursor")) {
+      case "older": return { items: [entry], next_cursor: "last" };
+      case "last": return { items: [last] };
+      default: return { items: [first], next_cursor: "older" };
+    }
+  });
+  show();
+  const more = await screen.findByRole("button", { name: "Load more" });
+  expect(screen.queryByText(last!.title)).toBeNull();
+  await userEvent.click(more);
+  expect(await screen.findByText(last!.title)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+});
+
+it("offers a returned page of workflows and stops at the end", async () => {
+  enableWorkflows();
+  location.workflows = 1;
+  const { contracts } = workflowExamples(workspace);
+  mapResponses((view, params) => {
+    if (view === "contracts") return params.has("cursor") ? { items: contracts.slice(1) }
+      : { items: contracts.slice(0, 1), next_cursor: "second" };
+  });
+  show();
+  const more = await screen.findByRole("button", { name: "Load more" });
+  expect(screen.queryByText("Prepare a brief")).toBeNull();
+  await userEvent.click(more);
+  expect(await screen.findByText("Prepare a brief")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
 });
 
 it("keeps a failed task list cursor out of Workflows", async () => {
