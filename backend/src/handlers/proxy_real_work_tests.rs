@@ -364,6 +364,18 @@ struct Commands {
 }
 
 impl Commands {
+    fn read_count(&self) -> usize {
+        self.started
+            .iter()
+            .filter(|(_, cmd)| {
+                matches!(
+                    cmd.split_once(' ').map(|(name, _)| name),
+                    Some("find" | "aggregate" | "getMore" | "count" | "distinct")
+                )
+            })
+            .count()
+    }
+
     fn observe(&mut self, event: CommandEvent) {
         if self.sent {
             return;
@@ -631,8 +643,13 @@ async fn platform_model_refuses_node_attachment_after_forwarded() {
     Box::pin(platform_model_case(Some(ModelChange::AttachNode))).await;
 }
 
-fn verify_permission_reads(observed: &Commands) {
+fn verify_permission_reads(observed: &Commands, first: bool) {
     assert!(observed.sent && observed.pending.is_empty());
+    // This single-price fixture starts at 167 reads, then 155 per repeat.
+    assert!(
+        observed.read_count() <= if first { 159 } else { 147 },
+        "{observed:?}"
+    );
     let ops = &observed.started;
     let at = |name: &str| {
         ops.iter()
@@ -912,8 +929,8 @@ async fn platform_model_case(change: Option<ModelChange>) {
             "{required}"
         );
     }
-    for request in std::iter::once(&observed).chain(&repeats) {
-        verify_permission_reads(request);
+    for (index, request) in std::iter::once(&observed).chain(&repeats).enumerate() {
+        verify_permission_reads(request, index == 0);
     }
     // Authentication through the final send guards, including both consent
     // and owner route persistence. Pool scheduling can vary the depth.
