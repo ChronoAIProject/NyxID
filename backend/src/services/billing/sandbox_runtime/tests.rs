@@ -265,6 +265,8 @@ async fn fixture_with_database(db: Database) -> Fixture {
     )
     .insert_one(
         crate::models::sandbox_billing_settings::SandboxBillingSettings {
+            standing_receiver_client_id: None,
+            standing_low_limit_credits: None,
             service_id: service.id.clone(),
             authorized_producer_service_account_id: Some(producer_id.clone()),
             revision: 1,
@@ -741,6 +743,7 @@ mod raw_readiness;
 mod raw_shadow;
 mod routes;
 mod settings;
+mod standing;
 
 mod rates;
 

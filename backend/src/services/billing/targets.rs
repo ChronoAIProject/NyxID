@@ -264,36 +264,44 @@ pub(super) async fn active_person_targets(
     db: &mongodb::Database,
     owner_id: &str,
 ) -> AppResult<Option<ActivePersonTargets>> {
-    let Some(owner) = db
-        .collection::<Document>(USERS)
-        .aggregate([
-            doc! { "$match": { "_id": owner_id, "is_active": true, "user_type": { "$ne": "org" } } },
-            doc! { "$lookup": {
-                "from": MEMBERSHIPS, "localField": "_id", "foreignField": "member_user_id",
-                "pipeline": [
-                    { "$match": { "revoked_at": bson::Bson::Null } },
-                    { "$lookup": {
-                        "from": USERS, "localField": "org_user_id", "foreignField": "_id",
-                        "pipeline": [
-                            { "$match": { "is_active": true, "user_type": "org" } },
-                            { "$project": { "_id": 1 } },
-                        ],
-                        "as": "active_org",
-                    } },
-                    { "$match": { "active_org.0": { "$exists": true } } },
-                    { "$group": { "_id": "$org_user_id" } },
-                ],
-                "as": "memberships",
-            } },
-            doc! { "$project": {
-                "group_ids": { "$ifNull": ["$group_ids", []] },
-                "org_ids": "$memberships._id",
-            } },
-        ])
-        .await?
-        .try_next()
-        .await?
-    else {
+    active_person_targets_in_session(db, owner_id, None).await
+}
+
+pub(super) async fn active_person_targets_in_session(
+    db: &mongodb::Database,
+    owner_id: &str,
+    session: Option<&mut mongodb::ClientSession>,
+) -> AppResult<Option<ActivePersonTargets>> {
+    let people = db.collection::<Document>(USERS);
+    let query = people.aggregate([
+        doc! { "$match": { "_id": owner_id, "is_active": true, "user_type": { "$ne": "org" } } },
+        doc! { "$lookup": {
+            "from": MEMBERSHIPS, "localField": "_id", "foreignField": "member_user_id",
+            "pipeline": [
+                { "$match": { "revoked_at": bson::Bson::Null } },
+                { "$lookup": {
+                    "from": USERS, "localField": "org_user_id", "foreignField": "_id",
+                    "pipeline": [
+                        { "$match": { "is_active": true, "user_type": "org" } },
+                        { "$project": { "_id": 1 } },
+                    ],
+                    "as": "active_org",
+                } },
+                { "$match": { "active_org.0": { "$exists": true } } },
+                { "$group": { "_id": "$org_user_id" } },
+            ],
+            "as": "memberships",
+        } },
+        doc! { "$project": {
+            "group_ids": { "$ifNull": ["$group_ids", []] },
+            "org_ids": "$memberships._id",
+        } },
+    ]);
+    let result = match session {
+        Some(tx) => query.session(&mut *tx).await?.next(tx).await.transpose()?,
+        None => query.await?.try_next().await?,
+    };
+    let Some(owner) = result else {
         return Ok(None);
     };
     let ids = |field| {

@@ -191,9 +191,9 @@ and wait audit with that card. A failed commit cannot publish a wait.
   available. Omit `message` when none exists. A read may be requested
   again in a new position. A wait and an uncertain change stay outside
   JavaScript.
-* Count original UTF-8 text bytes or compact JSON array bytes before
-  parsing, including failed answers. Count each answer once. A complete
-  answer above 1 MiB gives `answer_too_large` with `max_bytes: 1048576`.
+* Count the compact JSON that the program receives, with its quotes and
+  escapes, and for a rejection the whole envelope. Count each answer once.
+  A complete answer above 1 MiB gives `answer_too_large` with `max_bytes: 1048576`.
   Crossing 4 MiB total gives `answers_too_large` with `max_bytes: 4194304`.
   Supply no partial input to the program. Keep each disposition, charge
   and completed effect. Neither error authorizes another send.
@@ -431,25 +431,29 @@ dispatch, history, storage and delivery.
 
 ### Interface and limits
 
-Use the crate's `load`, `call` and `replay(program, input, history, limits)`
-interface. `load` prepares a program. `call` supports direct invocation.
-For tool requests start with `replay` and an empty history. Append answers
-and call `replay` again. No interpreter or promise survives a return to
-the host. Only immutable program data can be reused.
+Use the crate's `replay` interface with its feature `code`. (`load` and
+`call` belong to workflow contracts.) Start with an empty history. Append
+new requests and answers and call `replay` again. No interpreter or promise
+survives a return to the host. Only immutable program data can be reused.
+
+The host hands in three separate kinds of data. `input` is the caller's
+value and visible to the program. `bindings` carries the names from section 6
+to the prelude and is gone before the program starts. The prelude is fixed
+JavaScript of NyxID. It checks that arguments are one JSON object and
+names an unknown tool in its error.
 
 The crate defines exactly two profiles. `Contract` uses the complete
-Contract limits table in the pinned crate unchanged, including 250,000,000
-fuel. That table is authoritative for workflow contracts. NyxID selects
+Contract limits table in the pinned crate unchanged. That table is authoritative for workflow contracts. NyxID selects
 `Code` for source, private programs and built-ins. The caller cannot
 select or override the profile.
 
 | Code resource | Inclusive limit | Scope |
 |---|---:|---|
-| Wasmi fuel | 250,000,000 | Each replay from the beginning |
+| Wasmi fuel | 2,000,000,000 | Each replay from the beginning |
 | Instance memory | 64 MiB | One instance |
 | Interpreter heap | 48 MiB | Within the 64 MiB |
 | Original source | 32 KiB | Before erasing types |
-| One answer | 1 MiB | Before parsing |
+| One answer | 1 MiB | Compact JSON as the program receives it |
 | All answers | 4 MiB | Distinct positions in the run |
 | Requests | 50 | Entire run including continuations |
 | Returned value | 256 KiB | Maximum prefix available to the host, with full byte size on overflow |
@@ -471,15 +475,20 @@ code loading, timers, shared memory or access to host objects.
    Each call queues one promise and one request with a 1-based position,
    exact name and JSON object arguments. Drain ready jobs before yielding
    the outstanding requests in creation order. The engine sends nothing.
-2. Compare each recorded boundary before advancing. Supply the matching
-   answers and rejections in position order. Keep per-answer byte counts.
-   Resolve promise reactions deterministically. At the first unanswered
-   group return the requests to the host. The host reuses any recorded
-   members, applies sections 4 and 5 to new work, appends the completed
-   group and calls `replay` again. A host approval wait stays in the journal
+2. The history is one ordered list. After each answer the program runs until
+   it is idle, and the requests this answer made possible are recorded before
+   the next answer. The host supplies answers in position order. With A and B
+   open, where A leads to C, the list is `ask A, ask B, answer A, ask C,
+   answer B`. Compare each entry before advancing. Resolve promise reactions
+   deterministically. When no recorded entry is left, return the new requests.
+   The host applies sections 4 and 5 to them, keeps finished answers in the
+   journal and appends one at a time. A host approval wait stays in the journal
    until the real disposition is available.
-3. Return the next requests, a final JSON value or a fault, with ordered
-   log, fuel used and engine identity. Replace the previous replay's log.
+3. Return the new requests, a final JSON value, a cut value with its full size
+   or a fault. Each comes with the ordered log, the fuel used, the number of
+   requests issued and the positions still open. Replace the previous
+   replay's log. A fault caused by an uncaught tool rejection names its
+   position.
    An uncaught program exception or unhandled program rejection gives
    `uncaught`. Preserve a tool rejection as described in section 3.
    A finished body with outstanding requests fails with `unsettled` before
@@ -487,10 +496,13 @@ code loading, timers, shared memory or access to host objects.
    fails with `unsettled`.
 
 The fuel allowance starts afresh on **each replay**, including the cost of
-reconstructing the entire prefix. Save fuel and engine identity for each
-boundary. A history check runs the current engine against the recorded source,
+reconstructing the entire prefix. The host also adds up the fuel of all
+replays of one run and stops with `fuel_limit` above 10,000,000,000. The
+interpreter's main loop is charged for every instruction, so a simple loop
+costs far more fuel than its time suggests. Save fuel and engine identity
+for each boundary. A history check runs the current engine against the recorded source,
 input and bindings. It requires identical results, states and order,
-including batch boundaries, exact requests, canonical arguments, answers,
+including open positions, exact requests, canonical arguments, answers,
 faults and logs. Compare fuel only when engine identities match.
 Never require a historical executable or a lookup of an old library
 version. Missing, duplicate, reordered or foreign answers are invalid.
@@ -501,7 +513,9 @@ new dispatch. A history check alone never invokes a tool.
 
 Run interpreter work in the server on blocking threads. Acquire a permit
 on a server-wide semaphore **before** scheduling the blocking work.
-Up to 8 executions run at once. At most 32 more wait for a permit for
+As many executions run at once as the server has CPU cores, at least 2
+and at most 8. One caller holds at most one permit, so the other programs of
+the same caller wait for their turn. At most 32 more wait for a permit for
 up to 5 seconds. A full queue or elapsed wait gives `capacity_limit`.
 Remove timed-out and cancelled waiters. A cancelled running job holds
 its permit until the blocking work really ends. Release it on every
@@ -528,8 +542,8 @@ limits survive waits and resumes. Section 8 owns the engine profile.
 | Source | 32,768 bytes | `invalid_input` |
 | Tool name / arguments per call | 200 / 32,768 bytes | `invalid_arguments` |
 | Requests / parallel reads / active changes per run | 50 / 8 / 1 | `call_limit` or queue within this run |
-| Complete answer / sum including rejections | 1,048,576 / 4,194,304 bytes | `answer_too_large` / `answers_too_large` |
-| Fuel per replay | 250,000,000 | `fuel_limit` |
+| Complete answer / sum including rejections, as compact JSON | 1,048,576 / 4,194,304 bytes | `answer_too_large` / `answers_too_large` |
+| Fuel per replay / sum of all replays of a run | 2,000,000,000 / 10,000,000,000 | `fuel_limit` |
 | Instance / included heap | 64 / 48 MiB | `memory_limit` |
 | Returned JSON value | 262,144 bytes | Return a marked prefix and original size |
 | Log including separators and cut mark | 16 lines and 1,024 bytes | Mark the cut and continue |
@@ -537,7 +551,8 @@ limits survive waits and resumes. Section 8 owns the engine profile.
 | Service call / active run including tool I/O | 30,000 / 120,000 ms | `time_limit` subject to section 5 |
 | Total elapsed time including approvals | 86,400 seconds | `expired` subject to section 5 |
 | Running / waiting per caller / open cards per workspace job | 4 / 10 / 1 | Section 2 |
-| Interpreter permits / queued per server / queue wait | 8 / 32 / 5 seconds | `capacity_limit` |
+| Interpreter permits per server / per caller | CPU cores, 2 to 8 / 1 | Wait in the queue |
+| Queued per server / queue wait | 32 / 5 seconds | `capacity_limit` |
 
 Charge actual replay time, including repeated computation, to active
 time. Pause active time during approval waits. Keep the original source

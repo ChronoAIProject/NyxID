@@ -11943,8 +11943,8 @@ own eligibility checks and records an inventory decision.
 
 ## CMA Sandbox billing producer API
 
-The routes below require a verified service-account JWT from the single
-configured CMA producer and issued/live `billing:sandbox:write` scope. They do
+The paid-window routes in the table require a verified service-account JWT
+from the configured CMA producer and issued/live `billing:sandbox:write` scope. They do
 not accept user sessions, user access tokens, API keys, delegated or relay
 credentials. New admission defaults to disabled. Full request/response examples,
 units, retry semantics and rollout requirements are in [CMA billing](CMA_BILLING.md).
@@ -11962,23 +11962,81 @@ price/amount fields and other unknown fields are rejected. A reused request ID
 with different input, changed final evidence, or changed retained ledger
 revision is a conflict. Evidence acceptance is distinct from provider emission.
 
-CMA service-owned producer settings: `GET` (admin/operator) and `PUT` (platform
-admin only) at `/api/v1/admin/billing/services/{id}/sandbox`. `{id}` must be the
+### Sandbox billing settings
+
+`/api/v1/admin/billing/services/{id}/sandbox` accepts `GET` from admins and
+operators and `PUT` from platform admins only. `{id}` must be the
 unique active catalog service with slug `cma`. GET returns `service_id`,
 `authorized_producer_service_account_id` (null when unset), and `revision` (0
 before configuration). PUT requires both `expected_revision` and
 `authorized_producer_service_account_id` (a canonical UUID v4 or explicit null).
-Stale revisions and changes with unreported funded windows return 409. Only an
-active General-purpose account with `billing:sandbox:write` can be selected;
-saving protects its credential management and atomically appends a chained audit.
+Stale revisions and producer changes with unreported funded windows return 409.
+An active General-purpose account needs `billing:sandbox:write` or both
+`billing:sandbox-usage:read` and `billing:sandbox-usage:write`.
+Saving protects its credential management and atomically appends a chained audit.
 No setting means no authorized producer. These settings do not enable admission
 or alter prices; `experimental:cma-sandbox-billing` controls admission rollout.
+
+GET also returns `standing_receiver_client_id` (active identity-event receiver
+record UUID) and `standing_low_limit_credits` (positive exact decimal string).
+Both default to null. On PUT omission preserves each field and null clears it.
+Enabling the receiver requires a limit and a producer with usage read scope.
 
 CMA runtime price configuration: `GET /api/v1/admin/billing/cma-rate-cards`
 (admin/operator) and `POST /api/v1/admin/billing/cma-rate-cards` (admin-only)
 list and publish immutable effective-dated resource prices. See
 [CMA billing](CMA_BILLING.md#enablement-and-runtime-rate-configuration) for
 exact decimal payloads, validation, audit and activation semantics.
+
+### Sandbox credit standing
+
+`GET /api/v1/billing/sandboxes/standing/{owner_id}` accepts only the configured
+producer's service-account JWT with issued and live `billing:sandbox-usage:read`.
+Send a canonical UUID v4, no query and no body. Responses are private, no-store.
+Each producer has a separate standing quota of 600 requests per minute.
+Every successful read includes the numeric `schema_version` 1, the CMA
+catalog `service_id` used by the usage producer and signed hint, and
+`owner_ref`. The owner carries the usage issuer, the fixed kind `user` and
+the requested ID as `subject`, including for a `not_billed` answer.
+A restricted response has the following fields.
+
+```json
+{
+  "schema_version": 1,
+  "service_id": "00000000-0000-4000-8000-000000000001",
+  "owner_ref": {
+    "issuer": "https://identity.example",
+    "kind": "user",
+    "subject": "00000000-0000-4000-8000-000000000002"
+  },
+  "funding_state": "restricted",
+  "reason_code": "credits_exhausted",
+  "allowed_actions": ["read_history", "download_files", "delete_sandbox", "top_up"],
+  "standing_revision": "2",
+  "restricted_since_revision": "2",
+  "observed_at_ms": "1800000000000",
+  "valid_until_ms": "1800000300000",
+  "top_up_url": "https://example.invalid/billing?tab=billing&action=topup",
+  "low": true
+}
+```
+
+A `normal` response prepends `create_sandbox`, `resume_sandbox`, `new_conversation`
+and `continue_compute`. Its reason is `ok` or `not_billed`. Compare revisions
+numerically. Millisecond timestamps are UTC and the end is exclusive.
+`restricted_since_revision` is always present and gives the decimal string
+of the first revision of the current restriction, or `null` while normal.
+A suspended wallet or a collection state other than good gives
+`restricted/wallet_on_hold` with the same actions as `credits_exhausted`.
+A change between these reasons advances `standing_revision` and keeps
+`restricted_since_revision`. Incomplete or unavailable wallet data gives 503.
+Malformed input returns 400, missing credentials 401, insufficient authority 403
+and throttling 429 with Retry-After. **Treat 404 (disabled, including an empty
+receiver) and 503 (unavailable) as unknown, never as a refusal.** Only a fresh
+restricted response authorizes a pause. Reads may commit a revision and a
+notification even if the caller disconnects. Retrying is safe. See
+[standing and notifications](CMA_BILLING.md#standing-and-notifications).
+
 ### Account data export
 
 `POST /api/v1/users/me/export` returns the bounded `nyxid.account-export` JSON

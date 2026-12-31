@@ -1567,6 +1567,15 @@ pub(crate) async fn personal_batch(
     owners: &[&str],
     keys: &[&str],
 ) -> AppResult<HashSet<String>> {
+    personal_batch_in_session(db, owners, keys, None).await
+}
+
+pub(crate) async fn personal_batch_in_session(
+    db: &mongodb::Database,
+    owners: &[&str],
+    keys: &[&str],
+    session: Option<&mut mongodb::ClientSession>,
+) -> AppResult<HashSet<String>> {
     let definitions = keys
         .iter()
         .map(|k| {
@@ -1575,7 +1584,7 @@ pub(crate) async fn personal_batch(
                 .ok_or_else(|| AppError::Internal("Unknown built-in flag".into()))
         })
         .collect::<AppResult<Vec<_>>>()?;
-    Ok(personal_page(db, owners, &definitions)
+    Ok(personal_page_in_session(db, owners, &definitions, session)
         .await?
         .into_iter()
         .filter_map(|(id, enabled)| (enabled.len() == keys.len()).then_some(id))
@@ -1588,17 +1597,33 @@ pub(crate) async fn personal_page(
     owners: &[&str],
     definitions: &[(&str, bool, Option<&str>)],
 ) -> AppResult<HashMap<String, Vec<String>>> {
+    personal_page_in_session(db, owners, definitions, None).await
+}
+
+async fn personal_page_in_session(
+    db: &mongodb::Database,
+    owners: &[&str],
+    definitions: &[(&str, bool, Option<&str>)],
+    mut session: Option<&mut mongodb::ClientSession>,
+) -> AppResult<HashMap<String, Vec<String>>> {
     use crate::models::org_membership::{self, OrgMembership};
     if owners.is_empty() {
         return Ok(HashMap::new());
     }
     let keys: Vec<_> = definitions.iter().map(|d| d.0).collect();
-    let memberships: Vec<OrgMembership> = db
-        .collection(org_membership::COLLECTION_NAME)
-        .find(doc! {"member_user_id":{"$in":owners},"revoked_at":null})
-        .await?
-        .try_collect()
-        .await?;
+    let members = db.collection::<OrgMembership>(org_membership::COLLECTION_NAME);
+    let query = members.find(doc! {"member_user_id":{"$in":owners},"revoked_at":null});
+    let memberships: Vec<_> = match session.as_deref_mut() {
+        Some(tx) => {
+            query
+                .session(&mut *tx)
+                .await?
+                .stream(tx)
+                .try_collect()
+                .await?
+        }
+        None => query.await?.try_collect().await?,
+    };
     let mut scopes = vec![bson::Bson::Null];
     let mut roles: HashMap<String, Vec<_>> = HashMap::new();
     for m in memberships {
@@ -1615,12 +1640,19 @@ pub(crate) async fn personal_page(
     if definitions.iter().all(|d| d.2.is_none()) {
         filter.insert("definition_id", bson::Bson::Null);
     }
-    let rows: Vec<FeatureFlagOverride> = db
-        .collection(COLLECTION_NAME)
-        .find(filter)
-        .await?
-        .try_collect()
-        .await?;
+    let overrides = db.collection::<FeatureFlagOverride>(COLLECTION_NAME);
+    let query = overrides.find(filter);
+    let rows: Vec<_> = match session {
+        Some(tx) => {
+            query
+                .session(&mut *tx)
+                .await?
+                .stream(tx)
+                .try_collect()
+                .await?
+        }
+        None => query.await?.try_collect().await?,
+    };
     let (org, platform): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.org_user_id.is_some());
     Ok(owners
         .iter()
