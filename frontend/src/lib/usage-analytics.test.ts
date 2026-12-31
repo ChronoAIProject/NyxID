@@ -50,6 +50,38 @@ it("accepts twenty chart series plus Other", () => {
   ).toBe(true);
 });
 
+it("checks count units on chart totals, points, series and slices independently", () => {
+  const data = sampleAnalytics(EMPTY_FILTERS, newPanel({ top: 5 }));
+  const points = [{ ...data.points[0]!, value: -1 }];
+  const series = [{ ...data.series[0]!, points }];
+  const slices = [{ ...data.slices[0]!, value: -1 }];
+  const counts = {
+    ...data,
+    unit: "requests",
+    total: 0,
+    points: [{ ...data.points[0]!, value: null }],
+  };
+  expect(analyticsResponseSchema.safeParse(counts).success).toBe(true);
+  for (const invalid of [
+    { unit: "requests", total: -1 },
+    { unit: "events", points },
+    { unit: "tokens", series },
+    { unit: "unknown_cost_events", slices },
+  ]) {
+    expect(
+      analyticsResponseSchema.safeParse({ ...data, ...invalid }).success,
+    ).toBe(false);
+  }
+  for (const unit of [
+    "sandbox_disk_gib_seconds",
+    "microcredits",
+    "future_tokens",
+  ]) {
+    const result = { ...data, unit, total: -1, points, series, slices };
+    expect(analyticsResponseSchema.safeParse(result).success).toBe(true);
+  }
+});
+
 it("aligns calendar intervals in UTC and marks clipped edge buckets", () => {
   expect(
     new Date(

@@ -199,6 +199,9 @@ instance so duplicated panels render independently.
 Sandbox CPU, memory and disk corrections can land on a later UTC day.
 A day with only a return has negative units and costs, including wallet and
 grant shares. Counts of requests, events and tokens remain nonnegative.
+The web client checks known count units in quantity maps, chart totals,
+points, series and slices. It accepts signed values for Sandbox units,
+costs and unfamiliar units so a new unit can appear before a client update.
 Each period, service and account includes those signed amounts in its net
 total. A pie with a negative category displays horizontal bars for that
 response. Combined charts stack positive and negative bars separately.

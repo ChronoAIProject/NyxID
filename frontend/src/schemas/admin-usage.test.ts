@@ -3,12 +3,26 @@ import {
   adminUsageResponseSchema,
   normalizeAdminUsageSearch,
   usageRangeError,
+  usageStatsSchema,
 } from "./admin-usage";
 import { metricLabel } from "./billing-metrics";
-import { usageFixture } from "@/test/admin-usage-fixture";
-import { usageStatsSchema } from "./admin-usage";
+import { usageFixture, usageStats } from "@/test/admin-usage-fixture";
 
 describe("admin usage contracts", () => {
+  it.each(["requests", "events", "input_tokens", "images"])(
+    "rejects a negative %s quantity alongside a Sandbox return",
+    (unit) => {
+      const quantities = { sandbox_cpu_millis_seconds: -10, [unit]: 0 };
+      expect(
+        usageStatsSchema.safeParse(usageStats({ quantities })).success,
+      ).toBe(true);
+      quantities[unit] = -1;
+      expect(
+        usageStatsSchema.safeParse(usageStats({ quantities })).success,
+      ).toBe(false);
+    },
+  );
+
   it("accepts net returns in totals, services and account rankings while counting events", () => {
     const response = usageFixture();
     const correction = {
