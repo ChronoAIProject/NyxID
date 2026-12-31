@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, atomic::Ordering::SeqCst};
 use tokio::time::Instant;
 
+mod routing;
+
 struct Request {
     prompt: String,
     input: Value,
