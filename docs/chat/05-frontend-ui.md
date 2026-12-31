@@ -1197,6 +1197,10 @@ and refresh the board on success or a stale revision.
 
 ### Personal CMA links
 
+Keep an open **CMA agent** dialog, its draft and any running creation in
+place as workspace connections load. When **Add an agent** replaces the
+standalone button, return focus to **Add an agent** on close.
+
 The [new agent form](14-guild.md#personal-cma-agents) asks for a name, system
 prompt, explicit rules and 1, 7, 14 or 30 days. Trim the name and check for
 controls and both creation limits before confirmation. Allow up to 64
@@ -1240,7 +1244,8 @@ preserving the original draft. Refresh the list after cancellation.
 Keep progress in the workspace with elapsed time, observed phase and cancel.
 Use “Creation may still finish in CMA” when cancellation is uncertain and
 there is no agent ID. For a cancelled or expired job with a held place,
-continue [limited progress reads](14-guild.md#personal-cma-agents).
+continue [limited progress reads](14-guild.md#personal-cma-agents) even if
+recovery finds the Sandbox before it reports the agent ID.
 For sign-in open the supplied login link on a click and keep polling the same
 job automatically, including when CMA requires credentials before admission.
 Keep the elapsed time and **Cancel** visible. Show a fresh review
@@ -1265,6 +1270,8 @@ end reason, stopping progress and separate stop and unlink controls. Explain
  again. A permanently closed link directs the person to choose another agent.
  An agent deleted in CMA appears only while its link is active, says that it was
  deleted and offers no link or renewal.
+Only for rows marked `cma: true`, the **Remove from workspace** dialog on the
+workspace page explains that the agent and its Sandbox stay in CMA.
 If the agent was removed from the workspace, explain how to share it again.
 Show **Ended** for an unknown end reason. Allow renewal when an owner-only
 grant has ended and stopping is done. For other unknown values show **Unavailable**.

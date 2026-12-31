@@ -102,9 +102,13 @@ export function CreationProgress({ board, view, back, existing, fromList, releas
     queryFn: ({ signal }) => request(client, board, path, schema, { signal }),
     refetchIntervalInBackground: true,
     refetchInterval: ({ state }) => {
-      let delay = state.data?.poll_after_seconds;
-      if (state.data?.slot_reason === "cma_sandbox_slot_held" &&
-        (state.data.status === "cancelled" || (state.data.status === "failed" && state.data.reason === "expired"))) {
+      const { data } = state;
+      if (!data) return false;
+      let delay = data.poll_after_seconds;
+      // Recovery can bind the Sandbox one pass before it finds the agent.
+      const awaitingAgent = held.current?.job === job && data.check_first && !data.agent_id;
+      if ((data.slot_reason === "cma_sandbox_slot_held" || awaitingAgent) &&
+        (data.status === "cancelled" || (data.status === "failed" && data.reason === "expired"))) {
         // Count completed reads, including failures, from cancellation or expiry.
         const reads = state.dataUpdateCount + state.errorUpdateCount;
         if (held.current?.job !== job) held.current = { job, start: reads };

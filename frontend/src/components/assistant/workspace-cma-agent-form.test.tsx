@@ -3,10 +3,12 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { z } from "zod";
-import { accountKey } from "@/hooks/use-assistant-workspaces";
+import { accountKey, useWorkspaceChange, useWorkspacePages } from "@/hooks/use-assistant-workspaces";
 import { appI18n } from "@/i18n";
 import { getAssistantIdentityRevision, transitionAssistantIdentity } from "@/lib/assistant/identity";
+import { connection } from "@/schemas/assistant_workspaces";
 import { useAuthStore } from "@/stores/auth-store";
+import { PersonalWorkspaceAgents } from "./workspace-agents";
 import { WorkspaceCmaAgents } from "./workspace-cma-agents";
 import { catalog, type places, type Progress, type Review } from "./workspace-cma-creation";
 
@@ -65,7 +67,7 @@ async function fillFields(rules = true) {
 beforeEach(() => {
   transitionAssistantIdentity("owner");
   useAuthStore.setState({ user: { id: "owner", capabilities: { enabled_features: [
-    "assistant:workspaces", "assistant:workspace-cma-agents", "assistant:workspace-setup", "assistant:nyxagent-engine",
+    "assistant:workspaces", "assistant:guild", "assistant:workspace-cma-agents", "assistant:workspace-setup", "assistant:nyxagent-engine",
   ] } } as never });
   catalogData = { ...destination, slot: { used: 0, limit: 1 }, quota: { used: 5, limit: 8, free: 3 },
     choices: [{ parent: { kind: "new" }, label: "New Sandbox", blocked_by: [], review: "fresh" }],
@@ -117,6 +119,50 @@ afterEach(async () => {
   globalThis.__nyxidAssistantHttpMock = undefined;
   useAuthStore.setState({ user: null });
   await appI18n.changeLanguage("en");
+});
+
+it("keeps the CMA dialog and draft as connections load and the running job when sharing becomes ready", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const board = { user: "owner", revision: getAssistantIdentityRevision(), workspace };
+  const runtime = "rtm_00000000000000000000000000";
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  let finish!: (reply: Response) => void;
+  const pending = new Promise<Response>(resolve => { finish = resolve; });
+  globalThis.__nyxidAssistantHttpMock = args => args.endpoint.includes("view=connections") ? pending : request(args);
+  function Sharing() {
+    const connections = useWorkspacePages({ ...board, view: "connections" }, connection);
+    const connect = useWorkspaceChange(board);
+    return <PersonalWorkspaceAgents board={board} workspace={{ id: workspace, name: "Studio", state: "active",
+      revision: 1, owner: { type: "person", id: board.user }, nyxid_runtime: runtime, spend_unit: "credit" }}
+      connections={connections.rows} complete={connections.isSuccess && !connections.hasNextPage}
+      connect={connect} empty manage onShare={vi.fn()} />;
+  }
+  render(<QueryClientProvider client={client}><Sharing /></QueryClientProvider>);
+  expect(screen.getByText("Load the remaining connections to check sharing.")).toBeVisible();
+  fireEvent.click(button("CMA agent"));
+  await fillFields();
+  const dialog = screen.getByRole("dialog");
+  finish(Response.json({ items: [] }));
+  await screen.findByText("Turn on agents");
+  expect(screen.queryByRole("dialog")).toBe(dialog);
+  expect(screen.getByLabelText("Name")).toHaveValue("Writer");
+  fireEvent.click(radio(/New Sandbox/));
+  fireEvent.click(create());
+  await screen.findByText(/Starting the Sandbox/);
+  globalThis.__nyxidAssistantHttpMock = args => args.endpoint.includes("view=connections")
+    ? Response.json({ items: [{ runtime_id: runtime, delivery_state: "healthy", scopes: ["work_create", "work_perform", "agents_manage"] }] })
+    : request(args);
+  await act(() => client.invalidateQueries({ queryKey: [...accountKey(board), workspace, "connections"] }));
+  await screen.findByText("Add an agent");
+  expect(screen.queryByRole("button", { name: "CMA agent", hidden: true })).toBeNull();
+  expect(screen.queryByRole("dialog")).toBe(dialog);
+  current = ready;
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  expect(await screen.findByText("Your agent is ready to take work.")).toBeVisible();
+  expect(writes).toHaveLength(1);
+  vi.useRealTimers();
+  fireEvent.click(button("Close"));
+  await waitFor(() => expect(button("Add an agent")).toHaveFocus());
 });
 
 it("requires an explicit rules choice and submits exactly the reviewed new Sandbox", async () => {
@@ -659,21 +705,29 @@ it("reads a held cancellation slowly until recovery proves absence without a sec
   expect(writes).toHaveLength(3);
 });
 
-it("stops reading after release but keeps the warning when absence is unproven", async () => {
+it("keeps reading when recovery binds the Sandbox before reporting the agent ID", async () => {
   await cancelHeld();
   current = { ...current, slot_reason: null };
   await act(() => vi.advanceTimersByTimeAsync(60000));
   await waitFor(() => expect(screen.queryByText(/An earlier creation still holds/)).toBeNull());
-  await act(() => vi.advanceTimersByTimeAsync(120000));
   expect(progressReads()).toBe(1);
   expect(screen.getByText(/An agent may already exist/)).toBeVisible();
   expect(screen.queryByText("Create again")).toBeNull();
+  current = { ...current, agent_id: "writer" };
+  await act(() => vi.advanceTimersByTimeAsync(60000));
+  expect(progressReads()).toBe(2);
+  expect(await screen.findByText("writer")).toBeVisible();
+  expect(screen.getByText("CMA reported an agent. Linking stopped.")).toBeVisible();
+  await act(() => vi.advanceTimersByTimeAsync(120000));
+  expect(progressReads()).toBe(2);
   expect(writes).toHaveLength(2);
 });
 
-it("stops after fifteen slow reads if a cancelled creation still holds the place", async () => {
+it.each([false, true])("stops after fifteen slow reads across recovery (Sandbox bound = %s)", async bound => {
   await cancelHeld();
-  for (let i = 0; i < 15; i++) await act(() => vi.advanceTimersByTimeAsync(60000));
+  await act(() => vi.advanceTimersByTimeAsync(60000));
+  if (bound) current = { ...current, slot_reason: null };
+  for (let i = 1; i < 15; i++) await act(() => vi.advanceTimersByTimeAsync(60000));
   expect(progressReads()).toBe(15);
   await act(() => vi.advanceTimersByTimeAsync(300000));
   expect(progressReads()).toBe(15);
@@ -735,6 +789,8 @@ it.each([false, true])("keeps the expiry warning only for an uncertain sign-in w
     expect(await screen.findByRole("alert")).toHaveTextContent("The request expired. Check CMA before trying again.");
     expect(screen.getByText(/An agent may already exist/)).toBeVisible();
     expect(screen.queryByText("Create again")).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(120000));
+    expect(progressReads()).toBe(1);
     return;
   }
   expect(await screen.findByText("Request expired")).toBeVisible();

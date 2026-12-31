@@ -690,13 +690,17 @@ can confirm again with a new key. A later credential refusal cannot resolve
 an earlier lost reply. Keep `check_first: true` while the outcome is uncertain.
 After cancellation or expiry, job detail and history can confirm absence
 from the exact journal and released Sandbox generation. The evidence can
-come from a covered outcome or a late uncovered credential refusal that
-accounts for every send. The stored stop or expiry stays unchanged. Neither
-read contacts CMA. An inventory release alone cannot prove absence.
-While a cancelled or expired job still holds the place, the open progress
-view reads it once a minute for up to 15 reads. It stops when the place is
-released, the Sandbox is bound or the view closes. A longer server retry
-delay takes precedence.
+come from a covered outcome. For a new Sandbox without outcome lookup,
+only an exact late [HTTP 422 `connection_required` refusal](12-cma-sessions.md#sandbox-creation-refusals)
+can confirm absence, and only if every send is accounted for. A late legacy
+409 leaves the outcome uncertain. The stored stop or expiry stays unchanged.
+Neither read contacts CMA. An inventory release alone cannot prove absence.
+
+When a cancelled or expired job holds the place, the open progress view
+reads it once a minute for up to 15 reads. A longer server retry delay takes
+precedence. Once the hold clears, continue within the same limit while
+`check_first` is true and the agent ID is missing. Recovery can bind the
+Sandbox before it reports the agent. Closing the view stops these reads.
 
 The job stores the confirming session ID. Before each call, check the live
 session, including revocation and MFA. Recheck the exact agent and active
