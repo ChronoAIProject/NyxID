@@ -653,3 +653,128 @@ async fn edit_work_requires_a_valid_patch() {
     assert!(server.received_requests().await.unwrap().is_empty());
     state.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn edit_delivery_effect_is_optional_and_bounded() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    for effect in ["woken", "told", "restarted", "next_start", "future"] {
+        server.reset().await;
+        membership(&server, person.user, "member").await;
+        saved(&server, "New goal", json!({"paused_run_id":RUN})).await;
+        run(&server, ITEM, "paused", false).await;
+        Mock::given(method("POST"))
+            .and(path(route()))
+            .respond_with(move |req: &wiremock::Request| {
+                let mut data = message();
+                data["text"] = req.body_json::<Value>().unwrap()["text"].clone();
+                data["effect"] = json!(effect);
+                ResponseTemplate::new(201).set_body_json(data)
+            })
+            .mount(&server)
+            .await;
+        let action = edit(json!({"goal":"New goal","restart":true}));
+        let result = change(&state, person, request_change(action, Uuid::new_v4()))
+            .await
+            .unwrap();
+        assert_eq!(result["agent"], "told");
+        assert_eq!(
+            result["effect"].as_str(),
+            (effect != "future").then_some(effect)
+        );
+    }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn continue_now_guards_time_and_start_and_reads_the_new_hold() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let route = format!("/v1/workspaces/{WS}/work-items/{ITEM}");
+    let work = json!({"id":ITEM,"revision":7,"key":"T-1","title":"Notes","goal":"Read",
+        "originator":MEMBER,"status":"queued","holds":[],"blocked_by":[],"acceptance_criteria":[]});
+    for timed in [true, false] {
+        server.reset().await;
+        let mut original = work.clone();
+        if timed {
+            original["status"] = json!("waiting");
+            original["waiting_for"] = json!({"type":"time","until":"2099-01-01T00:00:00Z"});
+            original["paused_run_id"] = json!(RUN);
+        } else {
+            original["not_before"] = json!("2099-01-01T00:00:00Z");
+        }
+        let mut after = work.clone();
+        after["holds"] = json!(["capacity"]);
+        for row in [original, after] {
+            Mock::given(method("GET"))
+                .and(path(&route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(row))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method(if timed { "POST" } else { "PATCH" }))
+            .and(path(if timed {
+                format!("{route}/resume")
+            } else {
+                route.clone()
+            }))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":ITEM})))
+            .mount(&server)
+            .await;
+        let act = json!({"kind":"continue_now","item":ITEM,"revision":7});
+        let result = change(&state, person, request_change(act, Uuid::new_v4()))
+            .await
+            .unwrap();
+        assert_eq!(result["item"]["holds"], json!(["capacity"]));
+        let calls = server.received_requests().await.unwrap();
+        assert_eq!(calls.len(), 3);
+        let write = &calls[1];
+        if timed {
+            assert_eq!(write.body_json::<Value>().unwrap()["run_id"], RUN);
+            assert!(!write.headers.contains_key("if-match"));
+        } else {
+            assert_eq!(
+                write.body_json::<Value>().unwrap(),
+                json!({"not_before":null})
+            );
+            assert_eq!(write.headers["if-match"], r#""7""#);
+        }
+    }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn continue_now_refuses_a_changed_item_or_an_implicit_delay() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    for fields in [
+        json!({"status":"waiting","waiting_for":{"type":"children"},"paused_run_id":RUN}),
+        json!({"status":"waiting","waiting_for":{"type":"time","until":"2099-01-01T00:00:00Z"}}),
+        json!({"status":"queued","holds":["not_before"]}),
+        json!({"status":"queued","not_before":"2020-01-01T00:00:00Z"}),
+        json!({"status":"queued","revision":8,"not_before":"2099-01-01T00:00:00Z"}),
+    ] {
+        server.reset().await;
+        let mut row = json!({"id":ITEM,"revision":7,"key":"T-1","title":"Notes","goal":"Read",
+            "originator":MEMBER,"holds":[],"blocked_by":[],"acceptance_criteria":[]});
+        row.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/workspaces/{WS}/work-items/{ITEM}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(row))
+            .mount(&server)
+            .await;
+        let act = json!({"kind":"continue_now","item":ITEM,"revision":7});
+        assert_eq!(
+            change(&state, person, request_change(act, Uuid::new_v4())).await,
+            Err(Error::Changed)
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+    state.db.drop().await.unwrap();
+}

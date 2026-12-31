@@ -2833,3 +2833,57 @@ async fn follow_up_goal_uses_only_the_source_of_the_continued_chat_until_the_lim
     })
     .await
 }
+
+#[tokio::test]
+async fn open_work_wait_facts_match_the_board() {
+    scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(id("agt"));
+        c.team();
+        c.set("asks", json!({"items":[]}));
+        let args = c.goal().await;
+        let cases: Vec<Value> = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../frontend/src/components/assistant/workspace-board/waits.json"
+        )))
+        .unwrap();
+        for case in cases {
+            let mut items = vec![];
+            for (i, fields) in case["items"].as_array().unwrap().iter().enumerate() {
+                let mut item = work();
+                item["id"] = json!(format!("wrk_{:026}", i + 1));
+                item["key"] = json!(format!("T-{}", i + 1));
+                item["created_at"] = json!("2019-01-01T00:00:00Z");
+                item["updated_at"] = json!("2020-01-01T00:00:00Z");
+                item.as_object_mut()
+                    .unwrap()
+                    .extend(fields.as_object().unwrap().clone());
+                items.push(item);
+            }
+            for status in ["waiting", "queued", "working", "backlog", "in_review"] {
+                let rows: Vec<_> = items.iter().filter(|w| w["status"] == status).collect();
+                c.set(&format!("work-items/{status}"), json!({"items":rows}));
+            }
+            let limit = if case["partial"] == true { 1 } else { 10 };
+            let page = c
+                .ok(
+                    "guild_list_open_work",
+                    &json!({"workspace":args["workspace"],"limit":limit}),
+                )
+                .await;
+            let facts = &page["items"][0]["wait"];
+            for (key, expected) in case["expected"].as_object().unwrap() {
+                assert_eq!(&facts[key], expected, "{} {key} {facts}", case["name"]);
+            }
+            if case["expected"]["action"].is_string() {
+                assert_eq!(facts["by"], json!(["originator", "leader", "admin"]));
+            }
+            let stuck = if case["expected"]["stuck"].is_string() {
+                json!(["T-1"])
+            } else {
+                json!([])
+            };
+            assert_eq!(page["stuck_keys"], stuck);
+        }
+    })
+    .await;
+}

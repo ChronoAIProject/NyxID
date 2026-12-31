@@ -1,0 +1,63 @@
+[
+  {
+    "name": "the oldest part is blocked by a scheduled task",
+    "items": [
+      {"status":"waiting","waiting_for":{"type":"children"}},
+      {"status":"queued","parent_id":"wrk_00000000000000000000000001","holds":["blocked"],"blocked_by":["wrk_00000000000000000000000004"]},
+      {"status":"backlog","parent_id":"wrk_00000000000000000000000001"},
+      {"status":"queued","holds":["not_before"],"not_before":"2099-06-20T08:30:00Z"}
+    ],
+    "expected": {"group":"work","reason":"scheduled","waiting_on":"T-4","until":"2099-06-20T08:30:00Z","stuck":null,"action":null}
+  },
+  {
+    "name": "backlog is open",
+    "items": [
+      {"status":"waiting","waiting_for":{"type":"children"}},
+      {"status":"backlog","parent_id":"wrk_00000000000000000000000001"}
+    ],
+    "expected": {"group":"work","reason":"backlog","waiting_on":"T-2","stuck":null}
+  },
+  {
+    "name": "no open part remains",
+    "items": [{"status":"waiting","waiting_for":{"type":"children"}}],
+    "expected": {"group":"stuck","reason":"children","stuck":"no_open_parts","action":"assign","basis":"minimum","since":"2020-01-01T00:00:00Z"}
+  },
+  {
+    "name": "an unfinished list cannot prove absence",
+    "partial": true,
+    "items": [{"status":"waiting","waiting_for":{"type":"children"}},{"status":"queued"}],
+    "expected": {"group":"work","reason":"children","stuck":null,"action":null}
+  },
+  {
+    "name": "a cycle stops at the original wait",
+    "items": [
+      {"status":"queued","holds":["blocked"],"blocked_by":["wrk_00000000000000000000000002"]},
+      {"status":"queued","holds":["blocked"],"blocked_by":["wrk_00000000000000000000000001"]}
+    ],
+    "expected": {"group":"work","reason":"blocked","waiting_on":null,"stuck":null}
+  },
+  {
+    "name": "only capacity holds count in creation order",
+    "items": [
+      {"status":"queued","holds":["capacity"],"created_at":"2020-01-01T00:00:00Z"},
+      {"status":"queued","holds":["capacity"],"created_at":"2019-01-01T00:00:00Z"},
+      {"status":"queued","holds":["capacity","blocked"],"created_at":"2018-01-01T00:00:00Z"}
+    ],
+    "expected": {"group":"work","reason":"capacity","position":2,"basis":"queue","stuck":null}
+  },
+  {
+    "name": "a short service delay has no start to clear",
+    "items": [{"status":"queued","holds":["not_before"]}],
+    "expected": {"reason":"scheduled","until":null,"action":null,"stuck":null}
+  },
+  {
+    "name": "a scheduled start can be cleared",
+    "items": [{"status":"queued","not_before":"2099-01-01T00:00:00Z"}],
+    "expected": {"group":"time","reason":"scheduled","action":"continue_now","stuck":null}
+  },
+  {
+    "name": "a time pause can be resumed",
+    "items": [{"status":"waiting","waiting_for":{"type":"time","until":"2099-06-20T08:30:00Z"}}],
+    "expected": {"group":"time","reason":"time","action":"continue_now","stuck":null}
+  }
+]

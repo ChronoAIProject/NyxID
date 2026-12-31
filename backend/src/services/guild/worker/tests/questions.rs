@@ -314,6 +314,7 @@ async fn roundtrip(reply: Reply) {
         .unwrap();
     assert!(!waiting.answered && waiting.sealed.is_none() && waiting.arguments_until.is_none());
     assert!(store::acquire(db, &row.runtime_id).await.unwrap().is_none());
+    stub.wake_with_edit();
     reoffer(&state, &stub, 5, 2).await;
     let reserved = store::reserve(db, &acquire(&state).await)
         .await
@@ -390,6 +391,7 @@ async fn roundtrip(reply: Reply) {
     // No copy of the answer was present in the new briefing.
     let (resumed, continued) = Box::pin(start(&state, &driver, &next, &lease)).await;
     assert_eq!(continued.id, thread.id);
+    driver.assert_edited_turn();
     assert_eq!(resumed.item, row.item);
     assert!(resumed.approved_call.is_none());
     assert_eq!(

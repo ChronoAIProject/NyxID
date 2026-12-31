@@ -1160,7 +1160,7 @@ it("shows the entire sealed edit before sending only the signed decision", async
   globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
     if (init.method === "POST") {
       writes.push({ path: endpoint, data: JSON.parse(String(init.body)) });
-      return Response.json({ ok: true, agent: writes.length === 1 ? "not_told" : "told" });
+      return Response.json(writes.length === 1 ? { ok: true, agent: "not_told" } : { ok: true, agent: "told", effect: "restarted" });
     }
     if (endpoint.startsWith(base)) return Response.json({ proposals: [], action_button: proposal });
     return Response.json({ workspace: "wsp_00000000000000000000000000", name: "Studio", conversation,
@@ -1182,6 +1182,7 @@ it("shows the entire sealed edit before sending only the signed decision", async
   await waitFor(() => expect(writes).toHaveLength(2));
   expect(writes[1]!.data.key).toEqual(writes[0]!.data.key);
   expect(writes[1]!.data.action).toEqual({ kind: "edit_work", ...edit });
+  expect(await screen.findByText("The agent started again with the new text.")).toBeVisible();
   await waitFor(() => expect(screen.queryByText("Start again with the new text")).toBeNull());
 });
 

@@ -1,0 +1,50 @@
+import { expect, it } from "vitest";
+import { workItem } from "@/schemas/assistant_workspaces";
+import { waitFacts } from "./model";
+import cases from "./waits.json";
+
+const agent = "agt_00000000000000000000000001";
+const now = Date.parse("2026-01-01T12:00:00Z");
+const assignee = { type: "agent", id: agent };
+const complete = { open: true, queued: true, asks: true, team: true, agents: true };
+function item(fields: object, index = 0) {
+  return workItem.parse({
+    id: "wrk_" + String(index + 1).padStart(26, "0"), key: "T-" + (index + 1),
+    title: "Notes", goal: "Read", holds: [], blocked_by: [], acceptance_criteria: [], assignee,
+    created_at: "2019-01-01T00:00:00Z", updated_at: "2020-01-01T00:00:00Z", ...fields,
+  });
+}
+
+it.each(cases)("$name", test => {
+  const rows = test.items.map(item);
+  const facts = waitFacts(rows, [], [], [], { ...complete, open: !test.partial }, now);
+  expect(facts.get(rows[0]!.id)).toMatchObject(test.expected);
+});
+
+it("requires explicit offline evidence and an hour for a holder, even on an old task", () => {
+  const work = item({ status: "working" });
+  const holder = { id: agent, name: "Editor", department_ids: [], department_count: 0, enabled: true, connected: true,
+    capabilities: [], state: "active", active_runs: 1, work: [{ ...work, root_id: work.id }] };
+  function evidence(offline: boolean, minutes: number, team = true) {
+    const agents = [{ ...holder, offline, last_seen_at: new Date(now - minutes * 60000).toISOString() }];
+    return waitFacts([work], [], [{ agents, departments: [], partial: false, as_of: "1" }], [], { ...complete, team }, now).get(work.id)?.stuck;
+  }
+  expect(evidence(false, 120)).toBeNull();
+  expect(evidence(true, 59)).toBeNull();
+  expect(evidence(true, 61, false)).toBeNull();
+  expect(evidence(true, 61)).toBe("holder_offline");
+});
+
+it("counts a person and unknown memberships before declaring a department unavailable", () => {
+  const department = "dep_00000000000000000000000001";
+  const work = item({ status: "queued", assignee: { type: "department", id: department } });
+  function evidence(person: boolean, count: number) {
+    const agents = [{ id: agent, name: "Editor", department_ids: [department], department_count: count, enabled: false,
+      connected: true, capabilities: [], state: "active", active_runs: 0 }];
+    const departments = [{ id: department, name: "Writing", person }];
+    return waitFacts([work], [], [{ agents, departments, partial: false, as_of: "1" }], [], complete, now).get(work.id)?.stuck;
+  }
+  expect(evidence(true, 1)).toBeNull();
+  expect(evidence(false, 2)).toBeNull();
+  expect(evidence(false, 1)).toBe("department_unavailable");
+});
