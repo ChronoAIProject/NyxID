@@ -651,9 +651,13 @@ or role changed. A timeout, throttle or upstream server error retries with
 backoff. On the first dispatch into an existing workspace, CMA's exact
 `agent_limit_reached` problem with status 429 and no IDs ends setup with
 `cma_parent_unavailable`. If any earlier send is uncertain, this answer is
-inconclusive. Only a successful receipt identifies the agent for permission. A failed or
-cancelled operation can name an agent that already exists. Keep that ID for
-display, set `check_first` and end setup without linking or granting access.
+inconclusive. Only a successful receipt identifies the agent for permission.
+CMA accepts owner cancellation only before allocation. NyxID can stop linking
+after allocation, and even a failed lifecycle can name an agent. Show any
+agent ID from the exact cancellation reply or recovered creation journal
+with `check_first` and **Use one I already have**. This ID is for display only.
+A stopped job keeps the warning while its own key holds a place or has a
+bound Sandbox, even before recovery can identify the agent.
 A matching name or an early ID cannot identify success. No model, app, key
 or ordinary setup proposal can authorize the worker to grant access.
 

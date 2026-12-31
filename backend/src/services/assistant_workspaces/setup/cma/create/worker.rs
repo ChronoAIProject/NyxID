@@ -36,9 +36,15 @@ async fn journal(
     Ok(row)
 }
 
-// A covered key cannot be reopened. Only the journal and released parent
-// settled together for this exact request can resolve a stopped job on read.
-pub(super) async fn covered_absence(db: &Database, h: &Proposal, payload: &Value) -> Result<bool> {
+pub(super) enum Evidence {
+    Unknown,
+    Allocated(Option<String>),
+    Absent,
+}
+
+// A stopped job cannot advance its steps. Recovery can still enrich the
+// exact creation journal, which is safe to read without contacting CMA.
+pub(super) async fn evidence(db: &Database, h: &Proposal, payload: &Value) -> Result<Evidence> {
     let (_, c) = parts(h)?;
     let wire = payload["wire"].as_str().ok_or(Error::Changed)?;
     let deployment = payload["facts"]["deployment"]
@@ -46,20 +52,27 @@ pub(super) async fn covered_absence(db: &Database, h: &Proposal, payload: &Value
         .ok_or(Error::Changed)?;
     let row = match journal(db, h, wire, deployment).await {
         Ok(Some(row)) => row,
-        Ok(None) | Err(Error::Changed) => return Ok(false),
+        Ok(None) | Err(Error::Changed) => return Ok(Evidence::Unknown),
         Err(error) => return Err(error),
     };
-    if !row.creates_sandbox
-        || row.covered_key.as_deref().is_none_or(str::is_empty)
-        || row.submission_state != "confirmed_not_created"
-        || row.released_by_inventory
-        || row.cma_agent_id.is_some()
-        || row.cma_sandbox_id.is_some()
+    if row.creates_sandbox != (payload["form"]["parent"]["kind"] == "new")
         || c.sandbox_generation
             .is_some_and(|g| g != row.sandbox_generation)
         || (c.operation.is_some() && c.operation != row.operation_id)
     {
-        return Ok(false);
+        return Ok(Evidence::Unknown);
+    }
+    if row.cma_agent_id.is_some() || (row.creates_sandbox && row.cma_sandbox_id.is_some()) {
+        return Ok(Evidence::Allocated(
+            row.cma_agent_id.filter(|id| remote(id).is_ok()),
+        ));
+    }
+    if !row.creates_sandbox
+        || row.covered_key.as_deref().is_none_or(str::is_empty)
+        || row.submission_state != "confirmed_not_created"
+        || row.released_by_inventory
+    {
+        return Ok(Evidence::Unknown);
     }
     let mut filter = sandboxes::created_filter(&h.user_id);
     filter.extend(doc! {
@@ -69,12 +82,17 @@ pub(super) async fn covered_absence(db: &Database, h: &Proposal, payload: &Value
         "submission_state":"confirmed_not_created", "occupies_account_slot":false,
         "cma_sandbox_id":null,
     });
-    Ok(transaction_service::durable_database(db)
+    let released = transaction_service::durable_database(db)
         .collection::<Document>(crate::models::assistant_cma_sandbox::COLLECTION_NAME)
         .find_one(filter)
         .projection(doc! {"_id":1})
         .await?
-        .is_some())
+        .is_some();
+    Ok(if released {
+        Evidence::Absent
+    } else {
+        Evidence::Unknown
+    })
 }
 
 fn receipt(
@@ -491,7 +509,28 @@ async fn settle(state: &AppState, p: Person, id: &str) -> Result<()> {
             .as_deref()
             .or_else(|| row.as_ref()?.operation_id.as_deref())
         {
-            links.gateway.cancel_creation(&h.user_id, op).await.is_ok()
+            match links.gateway.cancel_creation(&h.user_id, op).await {
+                Ok(Some(agent)) => {
+                    if let Some(row) = &row {
+                        admission::record_cancel_agent(&state.db, row, op, agent).await?;
+                    } else {
+                        // An existing, untracked parent has no creation journal.
+                        // Keep the ID for display only, never as a grant target.
+                        state
+                            .db
+                            .collection::<Proposal>(COLLECTION_NAME)
+                            .update_one(
+                                doc! {"_id":&h.id,"user_id":&h.user_id,"creation.stopped":true,
+                                "cma.operation":op,"cma.failed_agent":null},
+                                doc! {"$set":{"cma.failed_agent":agent}},
+                            )
+                            .await?;
+                    }
+                    false
+                }
+                Ok(None) => true,
+                Err(_) => false,
+            }
         } else {
             // Dispatch clears this flag in the same transaction as attempted_at.
             // Only the stopped job can prove that every send was refused.

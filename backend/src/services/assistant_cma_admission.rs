@@ -782,6 +782,25 @@ pub(super) async fn withdraw_pending(db: &Database, row: &AssistantCmaCreation) 
         .await
         .map(|_| ())
 }
+
+pub(super) async fn record_cancel_agent(
+    db: &Database,
+    row: &AssistantCmaCreation,
+    operation: &str,
+    agent: String,
+) -> AppResult<()> {
+    if row.path != "/api/v1/agents" || row.operation_id.as_deref() != Some(operation) {
+        return Err(drift());
+    }
+    change_creation(
+        db,
+        row,
+        CreationChange::Receipt(CreationReceipt::Agent(agent)),
+    )
+    .await
+    .map(|_| ())
+}
+
 async fn change_creation(
     db: &Database,
     expected: &AssistantCmaCreation,

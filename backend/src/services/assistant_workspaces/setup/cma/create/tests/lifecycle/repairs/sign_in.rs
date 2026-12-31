@@ -201,23 +201,7 @@ async fn occupied_place_during_sign_in_delays_the_original_job_without_a_send() 
     assert_eq!(t.remote.lock().unwrap().created.len(), 1);
 }
 
-#[tokio::test]
-async fn covered_cancel_waits_for_proof_of_absence() {
-    use crate::services::{
-        assistant_cma_gateway::CatalogCmaGateway, assistant_cma_reservation_recovery::recover_one,
-    };
-    let mut t = Box::pin(Case::new()).await;
-    t.state.config.cma_creation_outcome_epoch = Some("e".repeat(32));
-    t.refuse_credentials(422, false, 1).await;
-    let id = Box::pin(t.new_box()).await;
-    let row = t
-        .state
-        .db
-        .collection::<AssistantCmaCreation>(assistant_cma_creation::COLLECTION_NAME)
-        .find_one(doc! {"user_id":t.p.user.to_string()})
-        .await
-        .unwrap()
-        .unwrap();
+async fn lookup(t: &Case, row: &AssistantCmaCreation, result: Value) {
     assert!(row.covered_key.is_some());
     let catalog = t
         .state
@@ -227,15 +211,101 @@ async fn covered_cancel_waits_for_proof_of_absence() {
         .await
         .unwrap()
         .unwrap();
-    let deployment = creation_outcome::fixture_deployment(&row, &catalog);
-    let lookup = |result| {
-        let body = creation_outcome::fixture_response(&row, &deployment, result);
-        Mock::given(path("/api/v1/sandbox-creation-outcomes/lookup"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .with_priority(1)
-            .up_to_n_times(1)
-    };
-    lookup(json!({"kind":"in_progress"})).mount(&t.server).await;
+    let deployment = creation_outcome::fixture_deployment(row, &catalog);
+    let body = creation_outcome::fixture_response(row, &deployment, result);
+    Mock::given(path("/api/v1/sandbox-creation-outcomes/lookup"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&t.server)
+        .await;
+}
+
+#[tokio::test]
+async fn covered_cancel_naming_an_agent_cannot_release_on_contradictory_absence() {
+    let mut t = Box::pin(Case::new()).await;
+    t.state.config.cma_creation_outcome_epoch = Some("e".repeat(32));
+    let op = "1".repeat(32);
+    Mock::given(path("/api/v1/agents"))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({"id":op,"status":"queued"})))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&t.server)
+        .await;
+    let id = Box::pin(t.new_box()).await;
+    let row = t.creation_row(&id).await;
+    Mock::given(path(format!("/api/v1/agent-lifecycle/{op}/cancel")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"id":op,"status":"failed","agent_id":"writer"})),
+        )
+        .with_priority(1)
+        .mount(&t.server)
+        .await;
+    lookup(
+        &t,
+        &row,
+        json!({"kind":"refused","code":"creation_cancelled","operation_id":op,"proof_id":"a".repeat(64)}),
+    )
+    .await;
+    let v = Box::pin(get(&t.state, t.p, &id, true)).await.unwrap();
+    assert_eq!(v["agent_id"], "writer");
+    assert_eq!(v["check_first"], true);
+    assert!(t.recover(&row).await.is_err());
+    let v = t.settled(&id).await;
+    assert_eq!(v["slot_reason"], HELD);
+    assert_eq!(v["agent_id"], "writer");
+    t.assert_no_permission();
+}
+
+#[tokio::test]
+async fn expired_job_keeps_the_warning_until_recovery_proves_absence() {
+    for lost in [true, false] {
+        let mut t = Box::pin(Case::new()).await;
+        t.state.config.cma_creation_outcome_epoch = Some("e".repeat(32));
+        if lost {
+            t.remote.lock().unwrap().lose_creation = true;
+        } else {
+            t.refuse_credentials(422, false, 1).await;
+        }
+        let id = Box::pin(t.new_box()).await;
+        let row = t.creation_row(&id).await;
+        lookup(&t, &row, json!({"kind":"in_progress"})).await;
+        let expired = t
+            .leased(&id, doc! {"created_at":apply::later(-86401)})
+            .await;
+        Box::pin(drive(&t.state, &expired)).await.unwrap();
+        let v = t.settled(&id).await;
+        assert_eq!(v["reason"], "expired");
+        assert_eq!(v["slot_reason"], HELD);
+        assert_eq!(v["check_first"], true);
+        lookup(
+            &t,
+            &row,
+            json!({"kind":"refused","code":"creation_expired","proof_id":"a".repeat(64)}),
+        )
+        .await;
+        assert_eq!(
+            t.recover(&row).await.unwrap(),
+            "creation_confirmed_not_created"
+        );
+        let v = t.settled(&id).await;
+        assert_eq!(v["reason"], "expired");
+        assert!(v["slot_reason"].is_null());
+        assert_eq!(v["check_first"], false);
+        assert_eq!(t.agent_posts().await.len(), 1);
+        t.assert_no_permission();
+    }
+}
+
+#[tokio::test]
+async fn covered_cancel_waits_for_proof_of_absence() {
+    let mut t = Box::pin(Case::new()).await;
+    t.state.config.cma_creation_outcome_epoch = Some("e".repeat(32));
+    t.refuse_credentials(422, false, 1).await;
+    let id = Box::pin(t.new_box()).await;
+    let row = t.creation_row(&id).await;
+    lookup(&t, &row, json!({"kind":"in_progress"})).await;
     let stopped = t.cancel_wait(&id).await;
     assert_eq!(stopped["slot_reason"], HELD);
     assert_eq!(stopped["reason"], "creation_cancellation_unavailable");
@@ -244,25 +314,24 @@ async fn covered_cancel_waits_for_proof_of_absence() {
 
     // The unlinked lease can expire before CMA publishes the terminal proof.
     let db = &t.state.db;
-    let gateway = CatalogCmaGateway::for_service(&t.state, &row.cma_service_id);
-    let parent = sandboxes::get_owned(db, &row.user_id, &row.sandbox_ref_id)
-        .await
-        .unwrap();
-    lookup(json!({"kind":"unknown","reason":"recovery_required"}))
-        .mount(&t.server)
-        .await;
-    assert_eq!(
-        Box::pin(recover_one(db, &gateway, &parent)).await.unwrap(),
-        "creation_outcome_unknown"
-    );
+    lookup(
+        &t,
+        &row,
+        json!({"kind":"unknown","reason":"recovery_required"}),
+    )
+    .await;
+    assert_eq!(t.recover(&row).await.unwrap(), "creation_outcome_unknown");
     let pending = Box::pin(get(&t.state, t.p, &id, false)).await.unwrap();
     assert_eq!(pending["slot_reason"], HELD);
     assert_eq!(pending["check_first"], true);
-    lookup(json!({"kind":"refused","code":"creation_expired","proof_id":"a".repeat(64)}))
-        .mount(&t.server)
-        .await;
+    lookup(
+        &t,
+        &row,
+        json!({"kind":"refused","code":"creation_expired","proof_id":"a".repeat(64)}),
+    )
+    .await;
     assert_eq!(
-        Box::pin(recover_one(db, &gateway, &parent)).await.unwrap(),
+        t.recover(&row).await.unwrap(),
         "creation_confirmed_not_created"
     );
     let calls = t.server.received_requests().await.unwrap().len();

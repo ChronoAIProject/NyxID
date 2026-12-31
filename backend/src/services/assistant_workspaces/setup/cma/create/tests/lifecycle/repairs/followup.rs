@@ -1,5 +1,8 @@
 use super::*;
-use crate::services::assistant_cma_gateway::workspace::Links;
+use crate::services::{
+    assistant_cma_gateway::{CatalogCmaGateway, workspace::Links},
+    assistant_cma_reservation_recovery::recover_one,
+};
 
 async fn before_reservation(t: &Case, retry: bool) -> Proposal {
     if retry {
@@ -149,6 +152,52 @@ async fn stop_after_reservation_withdraws_exactly_the_undispatched_generation() 
 }
 
 impl Case {
+    pub(super) async fn creation_row(&self, id: &str) -> AssistantCmaCreation {
+        let h = load(&self.state, self.p, id).await.unwrap();
+        let key = &parts(&h).unwrap().0.steps[1].key;
+        self.state
+            .db
+            .collection::<AssistantCmaCreation>(assistant_cma_creation::COLLECTION_NAME)
+            .find_one(doc! {"user_id":&h.user_id,"idempotency_key":key})
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    pub(super) async fn recover(
+        &self,
+        row: &AssistantCmaCreation,
+    ) -> crate::errors::AppResult<&'static str> {
+        let db = &self.state.db;
+        let gateway = CatalogCmaGateway::for_service(&self.state, &row.cma_service_id);
+        let parent = sandboxes::get_owned(db, &row.user_id, &row.sandbox_ref_id)
+            .await
+            .unwrap();
+        self.remote.lock().unwrap().background_recovery = true;
+        let result = Box::pin(recover_one(db, &gateway, &parent)).await;
+        self.remote.lock().unwrap().background_recovery = false;
+        result
+    }
+
+    async fn check_cancelled_agent(&self, id: &str) {
+        let calls = self.server.received_requests().await.unwrap().len();
+        let v = Box::pin(get(&self.state, self.p, id, false)).await.unwrap();
+        assert_eq!(v["status"], "cancelled");
+        assert_eq!(v["check_first"], true);
+        assert_eq!(v["agent_id"], "writer");
+        assert_eq!(v["permission"], "none");
+        let q = serde_json::from_value(json!({"workspace":WS})).unwrap();
+        let history = Box::pin(jobs(&self.state, self.p, q)).await.unwrap();
+        assert_eq!(history["jobs"][0]["job"], id);
+        assert_eq!(history["jobs"][0]["check_first"], true);
+        assert_eq!(self.server.received_requests().await.unwrap().len(), calls);
+        let h = load(&self.state, self.p, id).await.unwrap();
+        let (run, c) = parts(&h).unwrap();
+        assert!(run.steps[1].result.is_none() && c.agent.is_none() && c.spent.is_none());
+        assert_eq!(self.agent_posts().await.len(), 1);
+        self.assert_no_permission();
+    }
+
     async fn refusal_count(&self, status: i32) -> u64 {
         self.state
             .db
@@ -158,6 +207,87 @@ impl Case {
             .await
             .unwrap()
     }
+}
+
+#[tokio::test]
+async fn cancelled_after_202_keeps_the_agent_found_by_background_recovery() {
+    let t = Box::pin(Case::new()).await;
+    let id = Box::pin(t.new_box()).await;
+    let row = t.creation_row(&id).await;
+    assert_eq!(row.operation_id.as_deref(), Some("job"));
+    let cancelled = Box::pin(get(&t.state, t.p, &id, true)).await.unwrap();
+    assert_eq!(cancelled["slot_reason"], HELD);
+    assert!(cancelled["reason"].is_null());
+    assert_eq!(t.recover(&row).await.unwrap(), "creation_confirmed");
+    let saved = t.creation_row(&id).await;
+    assert_eq!(saved.cma_sandbox_id.as_deref(), Some("box"));
+    assert_eq!(saved.cma_agent_id.as_deref(), Some("writer"));
+    let v = Box::pin(get(&t.state, t.p, &id, false)).await.unwrap();
+    assert!(v["slot_reason"].is_null());
+    t.check_cancelled_agent(&id).await;
+
+    // A mismatched journal cannot supply an ID. The bound slot under the
+    // job's own key still rules out offering another creation.
+    t.state
+        .db
+        .collection::<AssistantCmaCreation>(assistant_cma_creation::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&row.id},
+            doc! {"$set":{"request_hash":"different"}},
+        )
+        .await
+        .unwrap();
+    let v = Box::pin(get(&t.state, t.p, &id, false)).await.unwrap();
+    assert!(v["agent_id"].is_null());
+    assert!(v["slot_reason"].is_null());
+    assert_eq!(v["check_first"], true);
+}
+
+#[tokio::test]
+async fn agent_in_cancel_reply_is_display_only_even_without_a_sandbox_journal() {
+    for existing in [true, false] {
+        let t = Box::pin(Case::new()).await;
+        let id = if existing {
+            Box::pin(t.submit_existing()).await
+        } else {
+            Box::pin(t.new_box()).await
+        };
+        Mock::given(path("/api/v1/agent-lifecycle/job/cancel"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id":"job","status":"failed","agent_id":"writer"})),
+            )
+            .with_priority(1)
+            .mount(&t.server)
+            .await;
+        let v = Box::pin(get(&t.state, t.p, &id, true)).await.unwrap();
+        assert_eq!(v["check_first"], true);
+        assert_eq!(v["agent_id"], "writer");
+        t.check_cancelled_agent(&id).await;
+    }
+}
+
+#[tokio::test]
+async fn invalid_cancel_replies_neither_identify_an_agent_nor_prove_absence() {
+    let t = Box::pin(Case::new()).await;
+    let id = Box::pin(t.submit_existing()).await;
+    for reply in [
+        json!({"id":"other","status":"failed","agent_id":"writer"}),
+        json!({"id":"job","status":"failed","agent_id":"bad/id"}),
+        json!({"id":"job","status":"failed","sandbox_id":"box"}),
+    ] {
+        Mock::given(path("/api/v1/agent-lifecycle/job/cancel"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+            .with_priority(1)
+            .up_to_n_times(1)
+            .mount(&t.server)
+            .await;
+        let v = Box::pin(get(&t.state, t.p, &id, true)).await.unwrap();
+        assert_eq!(v["reason"], "creation_cancellation_unavailable");
+        assert_eq!(v["check_first"], true);
+        assert!(v["agent_id"].is_null());
+    }
+    t.assert_no_permission();
 }
 
 #[tokio::test]
