@@ -1019,6 +1019,19 @@ it("shows the literal proposed answer and sends only the decision code in this c
   expect(writes[0]!.data.action).toEqual({ kind: "confirm_answer", conversation, code });
 });
 
+it.each([
+  [{ outcome: "refused", reason: "person_required" }, "Please answer this question on the workspace page."],
+  [{ outcome: "refused" }, "The workspace did not accept this answer."],
+] as const)("explains a confirmed answer refusal for %j", async (reply, message) => {
+  globalThis.__nyxidAssistantHttpMock = ({ init }) => init.method === "POST" ? Response.json(reply)
+    : Response.json({ proposals: [], answers: [{
+      code: "D0123456789", text: "Yes", confirmed: false, expires_at: new Date(Date.now() + 600000).toISOString(),
+    }] });
+  const actor = mount();
+  await actor.click(await screen.findByRole("button", { name: "Send this answer" }));
+  expect(await screen.findByText(message)).toBeVisible();
+});
+
 it("links an expired answer draft back to its question without offering to send it", async () => {
   const path = "/assistant/workspaces?workspace=wsp_00000000000000000000000001&item=wrk_00000000000000000000000001&ask=ask_00000000000000000000000001";
   globalThis.__nyxidAssistantHttpMock = () => Response.json({ proposals: [], answers: [{

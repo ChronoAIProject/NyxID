@@ -7,6 +7,7 @@ use std::{
 
 use guild_client::contract::{
     common::Sequence,
+    event::ContractChanged,
     ids::{WorkItemId, WorkspaceId},
     lifecycle::Status,
     operation::EventQuery,
@@ -126,6 +127,13 @@ impl Position<'_> {
         }
         let foreign =
             |id: &Option<WorkspaceId>| id.as_ref().is_some_and(|id| id != &self.workspaceid);
+        if self.kind == "contract.changed" {
+            let data: ContractChanged = serde_json::from_str(self.data?.get()).ok()?;
+            if data.change.id.as_str() != self.subject? || data.newest_version == 0 {
+                return None;
+            }
+            return Some(vec![Hint::new("contract.changed")]);
+        }
         let kind = match self.kind {
             "work_item.created" => "work_item.created",
             "work_item.moved" => "work_item.moved",
@@ -488,6 +496,29 @@ mod tests {
             assert_eq!(hints.len(), 1, "{kind}");
             assert_eq!(hints[0].kind, hint, "{kind}");
         }
+    }
+
+    #[test]
+    fn contract_hints_only_identify_the_kind_after_matching_the_subject() {
+        let id = "ctr_00000000000000000000000001";
+        let mut row = event(
+            5,
+            "contract.changed",
+            json!({
+                "id":id, "newest_version":1, "revision":2, "fields":["approval"], "name":"omitted"
+            }),
+        );
+        let read = |row: &Value| {
+            let Notice::Changed(_, hints) = query().advance(&row.to_string()).unwrap() else {
+                panic!("expected a change");
+            };
+            serde_json::to_value(hints).unwrap()
+        };
+        assert_eq!(read(&row), json!([]));
+        row["subject"] = json!(id);
+        assert_eq!(read(&row), json!([{"kind":"contract.changed"}]));
+        row["source"] = json!("elsewhere");
+        assert_eq!(read(&row), json!([]));
     }
 
     #[test]

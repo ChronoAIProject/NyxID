@@ -15,11 +15,14 @@ import { changes, workspaceRefresh } from "./workspace-refresh";
 import { workspaceRead } from "./workspace-read";
 
 const path = "/assistant/nyxagent/workspaces";
-export type View = "roles" | "workspace_action" | "agent_keys" | "github_issues" | "github_connections" | "start_limit" | "recurring" | "computer" | "leave" | "activity" | "usage" | "work_stats" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
+const workflowViews = ["contracts", "built_in_contracts", "contract", "contract_versions", "contract_version",
+  "contract_run", "contract_graph", "contract_history", "contract_verification"] as const;
+type WorkflowView = typeof workflowViews[number];
+export type View = WorkflowView | "roles" | "workspace_action" | "agent_keys" | "github_issues" | "github_connections" | "start_limit" | "recurring" | "computer" | "leave" | "activity" | "usage" | "work_stats" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
 export type Session = { user: string; revision: number };
 export type Board = Session & { workspace: string };
-type Request = Session & { workspace?: string; item?: string; view: View; cacheScope?: "team"; filters?: Partial<
-  Record<"q" | "status" | "from_comment_id" | "ask" | "proposal" | "may_start_for" | "agent" | "root" | "kind" | "department" | "by" | "from" | "to" | "all" | "limit", string>
+type Request = Session & { workspace?: string; item?: string; view: View; cacheScope?: "team" | "workflows"; filters?: Partial<
+  Record<"contract" | "number" | "q" | "status" | "from_comment_id" | "ask" | "proposal" | "may_start_for" | "agent" | "root" | "kind" | "department" | "by" | "from" | "to" | "all" | "limit", string>
 > };
 
 export function accountKey({ user, revision }: Session) {
@@ -34,9 +37,11 @@ function sessionUser(session: Session) {
   return user;
 }
 
-export function guard(session: Session) {
+export function guard(session: Session, workflows = false) {
   return () => {
-    if (!userHasFeature(sessionUser(session), FEATURE_FLAG.ASSISTANT_WORKSPACES)) {
+    const user = sessionUser(session);
+    if (!userHasFeature(user, FEATURE_FLAG.ASSISTANT_WORKSPACES) ||
+        (workflows && !userHasFeature(user, FEATURE_FLAG.ASSISTANT_WORKSPACE_CONTRACTS))) {
       throw new DOMException("Session ended", "AbortError");
     }
   };
@@ -56,7 +61,7 @@ async function read<T>(request: Request, schema: z.ZodType<T>, signal?: AbortSig
     if (value) params.set(name, value);
   }
   if (cursor) params.set("cursor", cursor);
-  const authorityGuard = guard(request);
+  const authorityGuard = guard(request, workflowViews.some(view => view === request.view));
   const data = await workspaceRead(() => assistantJson(`${path}?${params}`, { signal, authorityGuard, reportErrors: false }), signal);
   authorityGuard();
   return schema.parse(data);
@@ -116,8 +121,8 @@ export function useWorkspaceSnapshot<T extends { next_cursor?: string | null }>(
     enabled,
     ...options,
     ...config,
-    // A refresh replays every cached page. Keep Team's bounded work history
-    // separate from pages the person opened in List or on the Work map.
+    // Team and Workflows keep their own work pages. A cursor failure or
+    // a long list of cached pages must stay in the view that requested it.
     queryKey: request.cacheScope ? [...key(request), request.cacheScope] : key(request),
     initialPageParam: undefined as string | undefined,
     queryFn: ({ signal, pageParam }) => read(request, schema, signal, pageParam),
@@ -313,7 +318,12 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
         if (action.kind === "recurring") {
           z.union([z.object({ deleted: z.literal(true) }), z.object({ enabled: z.boolean(), revision: z.number().positive() })]).parse(response);
         }
-        if (action.kind === "confirm_answer") return z.object({ outcome: z.enum(["sent", "settled", "changed", "refused"]) }).parse(response).outcome;
+        if (action.kind === "confirm_answer") {
+          const { outcome, reason } = z.object({
+            outcome: z.enum(["sent", "settled", "changed", "refused"]), reason: z.string().optional(),
+          }).parse(response);
+          return outcome === "refused" && reason === "person_required" ? reason : outcome;
+        }
         if (action.kind === "remove_agent" || action.kind === "restore_agent" || action.kind === "change_role" || action.kind === "leave" || action.kind === "start_limit" || action.kind === "archive" ||
           action.kind === "restore" || (action.kind === "workspace_action" && action.expected !== "copy")) z.object({ ok: z.literal(true) }).parse(response);
       } catch (error) {
@@ -399,7 +409,7 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
   });
 }
 
-type LiveState = "connecting" | "live" | "reconnecting" | "limited" | "refused";
+export type LiveState = "connecting" | "live" | "reconnecting" | "limited" | "refused";
 export function useWorkspaceStream({ user, revision, workspace }: Board, initial?: string | null, snapshotOnly = false) {
   const onlySnapshot = useEffectEvent(() => snapshotOnly);
   const client = useQueryClient();

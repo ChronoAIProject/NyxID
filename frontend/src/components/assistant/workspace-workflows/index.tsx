@@ -1,0 +1,444 @@
+import { useSearch, useNavigate } from "@tanstack/react-router";
+import { WorkspaceStreamStatus } from "../workspace-stream-status";
+import { SectionState } from "./section";
+import { workspaceDate } from "@/lib/assistant/workspace-question";
+import { useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { ArrowLeft, BadgeCheck, ChevronRight, GitBranch, Play, RotateCcw } from "lucide-react";
+import { useUiTranslation, translateUi as t } from "@/i18n/use-ui-translation";
+import { retryWorkspaceRead, useWorkspaceRead, useWorkspaceStream, type Board, type LiveState, type WorkspacePages } from "@/hooks/use-assistant-workspaces";
+import { ApiError } from "@/lib/api-error";
+import type { Item } from "@/schemas/assistant_workspaces";
+import { fromLibrary, retryable, workflowError, workflowMessage, useWorkflows, type Page, type Recent, type WorkflowAction, type WorkflowData, type WorkflowService } from "@/hooks/use-workflows";
+import { version as versionSchema, approved, hasProof, provenPromises, knownStep, knownInput, supported, type Candidate, type Version, type Workflow } from "@/schemas/workspace-contracts";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { NativeSelect } from "@/components/ui/native-select";
+import { AssistantButton as Button } from "../ui/button";
+import { ASSISTANT_BOX, ASSISTANT_LIST, ASSISTANT_QUIET_BOX, ASSISTANT_ROW_PRESS } from "../ui/surfaces";
+import { WorkflowGraph } from "./graph";
+import { RunPage } from "./run";
+import { ApproveForm, StartForm, type Draft } from "./forms";
+import { choiceLabel, isolate, labels, promiseHeading, other, nameOf, runName, status, summary, words } from "./words";
+
+type Open = (page: Page) => void;
+type Access = { write: boolean; manage: boolean };
+const panel = `${ASSISTANT_BOX} min-w-0 space-y-3 p-4 type-body`;
+const row = `${ASSISTANT_ROW_PRESS} flex w-full items-center gap-3 p-4 text-left hover:bg-overlay`;
+const hint = "type-secondary text-muted-foreground";
+const versionName = (number: number) => t("Version {{number}}", { number });
+
+function RecentRuns({ runs, open, state, from }: { from?: Page; runs: Recent[]; open: Open; state: WorkflowService["recent"] }) {
+  return <section className="min-w-0 space-y-3">
+    <h3 className="type-assistant-row-title">{t("Recent runs")}</h3>
+    <SectionState section={state} label={t("Recent runs")} />
+    {runs.length ? <div className={ASSISTANT_LIST}>
+      {runs.map(r => <button type="button" className={row} key={r.work_item_id} data-workflow-row={r.work_item_id}
+        onClick={() => open({ ...from, run: r.work_item_id })}>
+        <span className="min-w-0 flex-1">
+          <bdi className="block type-body-strong">{r.title}</bdi>
+          <span className={hint}>{versionName(r.version)} · {status(r.state)}</span>
+        </span>
+        <ChevronRight className="size-4 shrink-0 text-faint" />
+      </button>)}
+    </div> : !state && <p className={hint}>{t("No recent runs.")}</p>}
+  </section>;
+}
+
+function Promises({ version: v, people, template }: { version: Version; people: Candidate[]; template: boolean }) {
+  const proven = hasProof(v);
+  const checked = provenPromises(v);
+  const count = checked.length;
+  const mixed = count > 0 && count < v.promises.length;
+  return <section className={panel}>
+    <h3 className="flex items-center gap-2 type-assistant-row-title">
+      {proven && <BadgeCheck className="size-5 text-done" />}{proven ? t("Proven") : mixed ? t("{{proven}} of {{total}} promises proven", { proven: count, total: v.promises.length }) : t("Rules not proven")}
+    </h3>
+    {!!v.promises.length && <>
+      {!proven && !mixed && <p className={hint}>{t("Written by the author, not checked automatically.")}</p>}
+      <ul className="list-disc space-y-2 pl-5">{v.promises.map(p => {
+        const verified = checked.includes(p);
+        const heading = verified && promiseHeading(p);
+        return <li key={p.id}>
+          {heading ? <>
+            <h4 className="type-body-strong">{heading}</h4>
+            <details className="type-secondary text-muted-foreground">
+              <summary className="cursor-pointer">{t("What exactly is proven")}</summary>
+              <p lang="en">{p.text}</p>
+            </details>
+          </> : <bdi>{verified && template ? words(p.text) : p.text}</bdi>}
+          {!proven && <span className={`block type-secondary ${verified ? "text-done" : "text-muted-foreground"}`}>
+            {verified ? t("Proven") : t("Not proven")}
+          </span>}
+        </li>;
+      })}</ul>
+    </>}
+    <p className={hint}>{t("A proof checks that the workflow follows the step order and rules above. It cannot judge the quality of anyone's writing, source code, or review.")}</p>
+    {v.build && <details className="type-secondary text-muted-foreground">
+      <summary className="cursor-pointer">{t("Build details")}</summary>
+      <p className="mt-2"><bdi>{nameOf(people, v.build.built_by)}</bdi> · {workspaceDate(v.build.built_at)}</p>
+      <p>{t("Source hash")} <code>{v.build.source_sha256}</code></p>
+      <p>{t("Program hash")} <code>{v.build.module_sha256}</code></p>
+    </details>}
+  </section>;
+}
+
+function Rules({ version: v, people, valid, template }: { template: boolean; version: Version; people: Candidate[]; valid?: boolean }) {
+  const label = labels(template);
+  const { roles, commands, limits, needs } = v.outline;
+  const assigned = valid ? v.approval : undefined;
+  return <section className={panel}>
+    {!!needs.length && <>
+      <h3 className="type-assistant-row-title">{t("Start inputs")}</h3>
+      <ul className="list-disc space-y-2 pl-5">{needs.map(need => <li key={need.name}>
+        <bdi>{label(need.about || need.name)}</bdi>
+        {!knownInput(need.type) && <> · {other(need.type)}</>}
+        {!need.required && <> · {t("Optional")}</>}
+        {need.choices && <p className={hint}>{need.choices.map(c => isolate(label(c))).join(" / ")}</p>}
+      </li>)}</ul>
+    </>}
+    <h3 className="type-assistant-row-title">{t("Roles")}</h3>
+    {roles.map(role => <div key={role.name}>
+      <p className="type-body-strong"><bdi>{label(role.name)}</bdi></p>
+      <p>{label(role.about)}</p>
+      {role.person && <p className={hint}>{t("A person must fill this role.")}</p>}
+      {!!role.never?.length && <p className={hint}>{t("Cannot be the same assignee as {{roles}}.", { roles: role.never.map(r => isolate(label(r))).join(", ") })}</p>}
+      {role.apart === "owners" && !!role.never?.length && <p className={hint}>{t("Cannot belong to the same person as {{roles}}.", { roles: role.never.map(r => isolate(label(r))).join(", ") })}</p>}
+      {assigned && <p className="mt-1 text-violet-deep"><bdi>{nameOf(people, assigned.roles[role.name])}</bdi></p>}
+    </div>)}
+    {!!commands.length && <h3 className="border-t border-line pt-3 type-assistant-row-title">{t("Automated checks")}</h3>}
+    {commands.map(c => <p key={c}><code>{c}</code>{assigned && <> · <bdi>{nameOf(people, { type: "agent", id: assigned.checks[c] })}</bdi></>}</p>)}
+    <h3 className="border-t border-line pt-3 type-assistant-row-title">{t("Limits")}</h3>
+    <p>{t("Up to {{steps}} steps · {{at_once}} at once · {{days}} days", limits)}</p>
+  </section>;
+}
+
+function Paths({ version: v, template }: { version: Version; template: boolean }) {
+  const label = labels(template);
+  const { states, steps } = v.outline;
+  const describe = (n: number) => {
+    const step = steps.find(s => s.number === n);
+    if (!step) return t("Details unavailable");
+    return [isolate(label(step.name)), !knownStep(step.kind) && other(step.kind), step.run, step.role && isolate(label(step.role)), step.options?.map(c => choiceLabel(c, template)).join(" / "),
+      step.release && step.options?.includes(step.release) && t("Continues with {{choice}}", { choice: choiceLabel(step.release, template) }),
+      step.gives?.length && t("Produces {{names}}", { names: step.gives.map(g => isolate(label(g.description || g.name))).join(" · ") })].filter(Boolean).join(" · ");
+  };
+  return <section className={panel}>
+    <h3 className="type-assistant-row-title">{t("How steps move forward")}</h3>
+    <ol className="divide-y divide-line">
+      {states.map(s => <li key={s.number} className="space-y-1 py-3">
+        <p className="type-body-strong"><bdi>{label(s.name)}</bdi></p>
+        {s.steps.map(n => <p key={n}>{describe(n)}</p>)}
+        {s.next.map((next, i) => {
+          const target = states.find(state => state.number === next.to);
+          return <p className={hint} key={i}>
+            {next.to <= s.number && <RotateCcw className="mr-1 inline size-3" />}
+            {!target ? t("Details unavailable") : next.when
+              ? <><bdi>{label(next.when)}</bdi> → <bdi>{label(target.name)}</bdi></>
+              : t("Next, {{state}}", { state: isolate(label(target.name)) })}
+          </p>;
+        })}
+        {!s.next.length && <p className={hint}>{t("The workflow ends here.")}</p>}
+      </li>)}
+    </ol>
+  </section>;
+}
+
+type Mode = "approve" | "start" | "revoke" | "add";
+function Detail({ service, version: v, contract: c, access, open, page, drafts, keepVersion }: {
+  drafts: RefObject<Map<string, Draft>>; keepVersion: (number: number) => void;
+  service: WorkflowService; version: Version; contract?: Workflow; access: Access; open: Open; page: Page;
+}) {
+  const { people, versions, recent } = service.data!;
+  const example = Math.max(0, v.examples.findIndex(e => e.example === page.example));
+  const [mode, edit] = useState<Mode>();
+  const draftKey = v.number + ":" + v.hash;
+  const [draft, setDraft] = useState<Draft>();
+  function begin(mode: Mode) {
+    if (page.id && !page.version) keepVersion(v.number);
+    setDraft(drafts.current.get(draftKey));
+    edit(mode);
+  }
+  const [busy, setBusy] = useState(false);
+  const submitting = useRef(false);
+  const [error, setError] = useState<string>();
+  const [field, setField] = useState<{ path: string; roleConflict: boolean }>();
+  const sample = v.examples[example];
+  const valid = c && approved(c, v);
+  const available = v.state === "built" && supported(v);
+  const archived = c && c.state !== "active";
+  const template = fromLibrary(service.data!.library, v.hash);
+  const name = c && c.name !== v.outline.name ? c.name : labels(template)(v.outline.name);
+  const choices = versions.filter(row => row.contract_id === c?.id);
+  const button = mode === "approve" ? t("Approve version") : mode === "start" ? t("Start workflow") :
+    mode === "revoke" ? t("Revoke approval") : t("Add to workspace");
+  function cancel() { if (!submitting.current) { edit(undefined); setError(undefined); setField(undefined); } }
+  async function submit(action: WorkflowAction) {
+    if (!available || submitting.current || (action.kind === "approve" || action.kind === "revoke" ? !access.manage : !access.write) ||
+        (action.kind === "start" && !valid)) return;
+    submitting.current = true;
+    setBusy(true);
+    setError(undefined);
+    setField(undefined);
+    try {
+      const target = await service.change(action);
+      const saved = drafts.current.get(draftKey);
+      if (saved && (action.kind === "approve" || action.kind === "start")) delete saved[action.kind];
+      edit(undefined);
+      if (target) open(action.kind === "start" ? { id: c!.id, run: target, version: v.number } : { id: target });
+    } catch (e) {
+      const error = e instanceof ApiError ? e : undefined;
+      const problems = error && "problems" in error.errorResponse ? error.errorResponse.problems : undefined;
+      if (Array.isArray(problems) && typeof problems[0]?.path === "string") {
+        setField({ path: problems[0].path, roleConflict: error?.errorResponse.error === "not_independent" });
+      }
+      setError(error?.status === 404 ? t("Workflows are not available here.") :
+        error?.errorResponse.error === "not_independent" ? t("Choose someone independent of the other role.") :
+        error?.status === 403 ? t("You don’t have access to this workspace or action.") :
+        t("Couldn’t save this change. Check the details and try again."));
+    } finally { submitting.current = false; setBusy(false); }
+  }
+  const form = { version: v, template, submit, cancel, error, field: field?.path, roleConflict: field?.roleConflict, draft,
+    onEdit: (changes: Draft) => {
+      drafts.current.set(draftKey, { ...drafts.current.get(draftKey), ...changes });
+      setField(undefined);
+      setError(undefined);
+    } };
+  return <>
+    <div className="flex flex-wrap items-center gap-3">
+      <div className="min-w-0 flex-1 basis-64">
+        <h2 tabIndex={-1} className="type-assistant-section"><bdi>{name}</bdi></h2>
+        <p className={hint}>{versionName(v.number)} · {c && !c.built_in ? t("Custom workflow") : t("From a template")}
+          {c && <> · {archived ? status(c.state) : valid ? t("Approved") : !access.manage && v.state === "built" ? t("Waiting for an administrator to approve") : status(v.state)}</>}</p>
+      </div>
+      {choices.length > 1 && <NativeSelect data-workflow-version aria-label={t("Version")} value={v.number}
+        onChange={e => open({ id: page.id, version: Number(e.target.value) })}>
+        {choices.map(other => <option value={other.number} key={other.number}>{versionName(other.number)}</option>)}
+      </NativeSelect>}
+      {available && !service.roster && access.manage && c?.state === "active" && v.state === "built" && <>
+        {valid && <Button variant="deny" onClick={() => begin("revoke")}>{t("Revoke approval")}</Button>}
+        <Button variant={valid ? "quiet" : "tint"} onClick={() => begin("approve")}>{valid ? t("Change assignments") : t("Approve")}</Button>
+      </>}
+      {available && access.write && valid && <Button onClick={() => begin("start")}><Play />{t("Start workflow")}</Button>}
+      {available && access.write && page.builtin && <Button onClick={() => begin("add")}>{t("Add to workspace")}</Button>}
+    </div>
+    <SectionState section={page.builtin ? service.library : service.versions} label={t("Version")} />
+    <SectionState section={service.roster} label={t("Roles")} />
+    {!!v.problems?.length && <div role="alert" className={panel}>
+      <h3 className="type-assistant-row-title text-stop">{t("What needs fixing")}</h3>
+      {v.problems.map((p, i) => <p key={i}><code>{p.file} ({p.line}, {p.column})</code> · <bdi>{p.text}</bdi></p>)}
+    </div>}
+    <div className="grid min-w-0 items-start gap-5 xl:grid-cols-[minmax(0,1fr)_20rem]">
+      <div className="min-w-0 space-y-4">
+        {sample && <>
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="mr-auto type-assistant-row-title">{t("Example paths")}</h3>
+            {v.examples.map((e, i) => <Button key={i} size="sm" aria-pressed={example === i}
+              variant={example === i ? "tint" : "quiet"} onClick={() => open({ ...page, step: undefined,
+                example: e.example === "changes_once" ? "changes_once" : "all_good" })}>
+              {e.example === "all_good" ? t("All goes well") : e.example === "changes_once" ? t("One revision") : t("Example")}
+            </Button>)}
+          </div>
+          {sample.graph.contract.hash === v.hash && sample.graph.contract.version === v.number
+            ? <WorkflowGraph template={template} key={example} step={page.step} onStep={step => open({ ...page, step })} graph={sample.graph} version={v} people={people} />
+            : <p role="alert">{t("Details unavailable")}</p>}
+        </>}
+        <Paths version={v} template={template} />
+      </div>
+      <div className="min-w-0 space-y-4">
+        <Promises template={template} version={v} people={people} />
+        {c && <RecentRuns from={{ ...page, version: v.number }} state={service.recent} runs={recent.filter(r => r.contract_id === c.id)} open={open} />}
+        <Rules template={template} version={v} people={people} valid={valid} />
+      </div>
+    </div>
+    <Dialog open={!!mode} onOpenChange={visible => { if (!visible) cancel(); }}>
+      <DialogContent className="bg-panel md:max-h-[90dvh] [overflow-wrap:anywhere]">
+        <DialogHeader><DialogTitle>{button}</DialogTitle>
+          <DialogDescription><bdi>{name}</bdi> · {versionName(v.number)}</DialogDescription>
+        </DialogHeader>
+        {mode === "approve" && !valid && <p>{t("New runs will use version {{number}}. Runs already in progress keep their version.", { number: v.number })}</p>}
+        {mode === "approve" && <ApproveForm {...form} people={people} />}
+        {mode === "start" && <StartForm {...form} />}
+        {(mode === "add" || mode === "revoke") && <>
+          <p className="type-body">{mode === "revoke"
+            ? t("Members will no longer be able to start new runs of this version. Runs already in progress keep going.")
+            : t("Add this template to the workspace so an administrator can assign roles and approve it.")}</p>
+          {error && <p role="alert">{error}</p>}
+          <DialogFooter className="bg-panel">
+            <Button variant="quiet" disabled={busy} onClick={cancel}>{t("Back")}</Button>
+            <Button variant={mode === "revoke" ? "deny" : "tint"} isLoading={busy}
+              onClick={() => void submit(mode === "add" ? { kind: "add", built_in: page.builtin! } :
+                { kind: "revoke", id: c!.id, number: v.number })}>{button}</Button>
+          </DialogFooter>
+        </>}
+      </DialogContent>
+    </Dialog>
+  </>;
+}
+
+function WorkflowRow({ workflow: c, versions, open, board, library }: {
+  library: WorkflowData["library"];
+  workflow: Workflow; versions: Version[]; open: Open; board?: Board;
+}) {
+  const number = c.approved_version ?? (c.built_in ? c.newest_version : undefined);
+  const version = versions.find(v => v.contract_id === c.id && v.number === number);
+  if (board && c.state === "active" && number && !version) {
+    return <VersionRow number={number} library={library} board={board} workflow={c} open={open} />;
+  }
+  return <Row library={library} workflow={c} version={version} open={open} />;
+}
+
+function VersionRow({ number, workflow, board, open, library }: {
+  number: number; library: WorkflowData["library"]; workflow: Workflow; board: Board; open: Open;
+}) {
+  const query = useWorkspaceRead({ ...board, view: "contract_version",
+    filters: { contract: workflow.id, number: String(number) } }, versionSchema);
+  const error = query.isError && workflowError(query.error, "version");
+  const matches = query.isSuccess && query.data.contract_id === workflow.id && query.data.number === number;
+  return <>
+    <Row library={library} workflow={workflow} version={matches ? query.data : undefined} open={open}
+      message={query.isPending ? t("Loading…") : error ? workflowMessage(error) : undefined} />
+    {error && retryable(error) && <Button variant="quiet" onClick={() => void query.refetch()}>{t("Retry")}</Button>}
+  </>;
+}
+
+function Row({ workflow: c, version: v, open, message, library }: {
+  library: WorkflowData["library"];
+  workflow: Workflow; version?: Version; open: Open; message?: string;
+}) {
+  const builtin = library.find(b => b.version.hash === v?.hash);
+  const valid = approved(c, v);
+  const newer = valid && c.newest_version > c.approved_version!;
+  return <button type="button" className={row} data-workflow-row={c.id} onClick={() => open({ id: c.id, version: valid ? c.approved_version : message ? undefined : c.newest_version })}>
+    <GitBranch className="size-5 shrink-0 text-violet-deep" />
+    <span className="min-w-0 flex-1 space-y-1">
+      <span className="flex flex-wrap items-center gap-2 type-assistant-row-title">
+        <bdi>{builtin?.name === c.name ? words(c.name) : c.name}</bdi>
+        <span className={valid && !newer ? "type-secondary text-done" : hint}>
+          {message ?? (c.state !== "active" ? status(c.state) : newer
+            ? t("Version {{approved}} approved, version {{latest}} waits for approval", { approved: c.approved_version, latest: c.newest_version })
+            : valid ? t("Version {{number}} approved", { number: c.approved_version }) : t("Not approved"))}
+        </span>
+      </span>
+      <span className="block type-body text-muted-foreground">{summary(builtin?.key, v)}</span>
+      <span className="block type-secondary text-faint">{c.built_in ? t("From a template") : t("Custom workflow")} · {versionName(c.newest_version)}</span>
+    </span>
+    <ChevronRight className="size-4 shrink-0 text-faint" />
+  </button>;
+}
+
+type PageProps = {
+  live: Exclude<LiveState, "refused">;
+  service: WorkflowService; page: Page; open: Open; access: Access; workspace: string;
+};
+
+export function WorkflowPages(props: PageProps) {
+  const { workspace, page, service, access } = props;
+  const key = [workspace, service.board?.user, service.board?.revision, page.id, page.builtin, page.run, access];
+  return <WorkflowContent key={JSON.stringify(key)} {...props} />;
+}
+
+function WorkflowContent({ service, page, open, access, workspace, live }: PageProps) {
+  const drafts = useRef(new Map<string, Draft>());
+  // A direct link can omit the version. Once editing begins, a publication
+  // must not redirect the form to a different version.
+  const [implicitVersion, keepVersion] = useState<number>();
+  const { data, error } = service;
+  if (error) return <>
+    {(page.id || page.run || page.builtin) && <Button variant="text" onClick={() => open({})}><ArrowLeft />{t("Workflows")}</Button>}
+    <p role="alert" className={ASSISTANT_QUIET_BOX}>
+      {workflowMessage(error)}{" "}
+      {retryable(error) && <Button variant="quiet" onClick={service.retry}>{t("Retry")}</Button>}
+    </p>
+  </>;
+  if (!data) return <p role="status">{t("Loading…")}</p>;
+  const { contracts, versions, recent, current, library } = data;
+  const selected = contracts.find(c => c.id === page.id);
+  const builtin = library.find(b => b.key === page.builtin);
+  const v = builtin?.version ?? versions.find(v => v.contract_id === selected?.id && v.number === (page.version ?? implicitVersion ?? selected?.approved_version ?? selected?.newest_version));
+  const detail = !!(page.id || page.run || page.builtin);
+  const fromDetail = page.run && current && current.info.contract_id === page.id;
+  const unavailable = <p role="status">{t("Details unavailable")}</p>;
+  return <section aria-label={t("Workflows")} className="min-w-0 space-y-5 [overflow-wrap:anywhere]">
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      {detail ? <Button variant="text" className="-ml-2" onClick={() => open(fromDetail ? { id: page.id, version: page.version, example: page.example } : {})}>
+        <ArrowLeft /><bdi>{fromDetail ? runName(library, current.graph.contract) : t("Workflows")}</bdi>
+      </Button> : <h2 tabIndex={-1} className="type-assistant-section outline-none">{t("Workflows")}</h2>}
+      <WorkspaceStreamStatus live={live} />
+    </div>
+    {!!service.pages?.length && <Button variant="quiet" isLoading={service.pages.some(q => q.isFetchingNextPage)}
+      onClick={() => { for (const q of service.pages ?? []) void q.fetchNextPage(); }}>{t("Load more")}</Button>}
+    {page.run ? current && current.info.work_item_id === page.run
+      ? <RunPage key={page.run} step={page.step} onStep={step => open({ ...page, step })} service={service} current={current} workspace={workspace} people={data.people} /> : unavailable
+      : detail ? v && (selected || builtin) ? <Detail service={service} version={v} page={page} open={open}
+        contract={selected} access={access} drafts={drafts} keepVersion={keepVersion}
+        key={JSON.stringify([v.number, v.hash, v.approval?.revision, selected?.state])} /> : unavailable
+      : <>
+        <div className="grid min-w-0 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_19rem]">
+          <div className="min-w-0 space-y-4">
+            <p className="type-body text-muted-foreground">{t("See how work moves from one step to the next before you start.")}</p>
+            <SectionState section={service.directory} label={t("Workflows")} />
+            {!service.directory && !contracts.length && <p className={ASSISTANT_QUIET_BOX}>{t("No workflows in this workspace yet.")}</p>}
+            {!!contracts.length && <div className={ASSISTANT_LIST}>
+              {contracts.map(c => <WorkflowRow library={library} key={c.id} workflow={c} versions={versions} open={open} board={service.board} />)}
+            </div>}
+            <SectionState section={service.library} label={t("Templates you can add")} />
+            {!!library.length && <section className="space-y-3 pt-2">
+              <h3 className="type-assistant-row-title">{t("Templates you can add")}</h3>
+              <div className="grid gap-3 sm:grid-cols-2">
+                {library.map(b => <button key={b.key} type="button" data-workflow-row={b.key} onClick={() => open({ builtin: b.key })}
+                  className={`${panel} ${ASSISTANT_ROW_PRESS} text-left hover:bg-overlay`}>
+                  <span className="flex justify-between gap-2 type-assistant-row-title"><bdi>{words(b.name)}</bdi><ChevronRight className="size-4" /></span>
+                  <span className="block type-secondary text-muted-foreground">{summary(b.key, b.version)}</span>
+                </button>)}
+              </div>
+            </section>}
+          </div>
+          <RecentRuns state={service.recent} runs={recent} open={open} />
+        </div>
+      </>}
+  </section>;
+}
+
+export default function Workflows({ board, role, writable, work, initial, organization }: {
+  board: Board; organization?: string; role?: string; writable: boolean; work: WorkspacePages & { rows: Item[] }; initial?: string | null;
+}) {
+  useUiTranslation();
+  const { contract, builtin, version, run, step, example } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
+  const navigate = useNavigate();
+  const page: Page = { id: contract, version, builtin, run, step, example };
+  const open = (next: Page) => {
+    void navigate({ to: "/assistant/workspaces", replace: !!step && !next.step,
+      search: { workspace: board.workspace, workflows: 1, contract: next.id, version: next.version,
+        builtin: next.builtin, run: next.run, step: next.step, example: next.example } });
+  };
+  const top = useRef<HTMLDivElement>(null);
+  const previous = useRef<Page>({});
+  const live = useWorkspaceStream(board, initial);
+  const service = useWorkflows(board, page, work.isError && !work.isFetchNextPageError ? [] : work.rows, organization);
+  // A list can paint before its rows. Restore the specific trigger when its
+  // section is ready, without taking focus again on a background refresh.
+  const focused = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    const root = top.current;
+    const key = JSON.stringify([contract, version, builtin, run]);
+    if (!root || focused.current === key || !service.data) return;
+    const prior = previous.current;
+    const returning = !run && (contract ? prior.id === contract && prior.run : !builtin && (prior.id || prior.builtin || prior.run));
+    if (returning && (returning === prior.run ? work.isPending :
+      returning === prior.builtin ? service.library?.loading : service.directory?.loading)) return;
+    const rows = root.querySelectorAll<HTMLButtonElement>("[data-workflow-row]");
+    const switching = contract && contract === prior.id && !run && !prior.run && version !== prior.version;
+    const target = (switching ? root.querySelector<HTMLSelectElement>("[data-workflow-version]") :
+      Array.from(rows).find(b => b.dataset.workflowRow === returning)) ?? root.querySelector("h2");
+    if (!target) return;
+    previous.current = page;
+    focused.current = key;
+    if (!step) target.focus();
+  });
+  if (live === "refused") return <p role="alert">{t("You don’t have access to this workspace or action.")}</p>;
+  const pages = [...(service.pages ?? []), ...(!page.run && !page.builtin && work.hasNextPage && !work.isError ? [work] : [])];
+  const manage = writable && (role === "owner" || role === "admin");
+  const recent = work.isPending || work.isError
+    ? { loading: work.isPending, error: workflowError(work.error), retry: () => retryWorkspaceRead(work) } : undefined;
+  return <div ref={top}><WorkflowPages live={live} workspace={board.workspace} service={{ ...service, pages, recent }} page={page} open={open}
+    access={{ manage, write: manage || (writable && role === "member") }} /></div>;
+}

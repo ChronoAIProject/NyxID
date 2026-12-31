@@ -595,6 +595,10 @@ fn reply(result: Result<Value, Error>) -> Response {
             );
         }
         Error::Reason(status, reason) | Error::RetryAfter(status, reason, _) => (status, reason),
+        Error::RequestBody { path, reason: "not_independent", .. } => {
+            let problem = json!({"path":path,"reason":"not_independent"});
+            return private((StatusCode::CONFLICT, Json(json!({"error":"not_independent","problems":[problem]}))).into_response());
+        }
         Error::RequestBody { path, reason, expected } => {
             let fix = match reason {
                 "missing_field" => "Supply this required field.",
@@ -749,6 +753,24 @@ mod tests {
     use super::*;
     use crate::services::assistant_workspaces::stream::Notice;
     use guild_client::contract::common::Sequence;
+
+    #[tokio::test]
+    async fn role_conflict_preserves_status_and_field() {
+        let response = reply(Err(Error::RequestBody {
+            path: "/roles/review_id".into(),
+            reason: "not_independent",
+            expected: Value::Null,
+        }));
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"error":"not_independent","problems":[
+                {"path":"/roles/review_id","reason":"not_independent"}]})
+        );
+    }
 
     #[tokio::test]
     async fn human_plan_errors_match_tools_and_never_echo_input() {

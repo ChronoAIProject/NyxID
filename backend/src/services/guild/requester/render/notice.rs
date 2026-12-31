@@ -51,6 +51,27 @@ fn quote(raw: &str, language: Language) -> String {
     text
 }
 
+pub(crate) fn choice_prompt(choices: &[String], language: Language) -> String {
+    let list = choices
+        .iter()
+        .map(|s| quote(s, language))
+        .collect::<Vec<_>>();
+    match language {
+        English => format!(
+            "Try the same code again with one of these answers ({}).",
+            list.join(", ")
+        ),
+        Simplified => format!(
+            "请从以下答案中选择一个，用相同的代码重新回复（{}）。",
+            list.join("、")
+        ),
+        Traditional => format!(
+            "請從以下答案中選擇一個，用相同的代碼重新回覆（{}）。",
+            list.join("、")
+        ),
+    }
+}
+
 fn sentence(raw: &str) -> String {
     let mut text = quoted(raw);
     if !text
@@ -125,9 +146,13 @@ impl Notice {
         &mut self,
         language: Language,
         code: Option<&str>,
+        closed: bool,
         url: &str,
     ) {
         self.text.push_str(&match (language, code) {
+            (English, Some(code)) if closed => format!("\nTo answer, start with {code} and a space. Choose one of the listed answers. This code works for 7 days.\nAnswer here: {url}"),
+            (Simplified, Some(code)) if closed => format!("\n回复时，请先输入 {code} 和一个空格，再输入一个列出的答案。此代码 7 天内有效。\n也可以在这里回答：{url}"),
+            (Traditional, Some(code)) if closed => format!("\n回覆時，請先輸入 {code} 和一個空格，再輸入一個列出的答案。此代碼 7 天內有效。\n也可以在這裡回答：{url}"),
             (English, Some(code)) => format!("\nTo answer, start with {code} and a space. Your exact words go to the workspace. This code works for 7 days.\nAnswer here: {url}"),
             (Simplified, Some(code)) => format!("\n回复时，请先输入 {code} 和一个空格，再写下答案。工作区会收到你的原话。此代码 7 天内有效。\n也可以在这里回答：{url}"),
             (Traditional, Some(code)) => format!("\n回覆時，請先輸入 {code} 和一個空格，再寫下答案。工作區會收到你的原話。此代碼 7 天內有效。\n也可以在這裡回答：{url}"),

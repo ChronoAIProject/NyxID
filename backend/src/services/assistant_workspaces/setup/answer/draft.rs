@@ -29,9 +29,15 @@ impl Request {
         let target = self.agent_id.map(Assignee::Agent);
         let n = note.chars().count();
         match (self.kind.as_str(), ask, self.verdict, self.choice, target) {
-            ("question", AskBody::Question { .. }, None, None, None)
-                if !note.trim().is_empty() && n <= 20000 =>
-            {
+            (
+                "question",
+                AskBody::Question {
+                    closed, choices, ..
+                },
+                None,
+                None,
+                None,
+            ) if !note.trim().is_empty() && n <= 20000 && (!closed || choices.contains(&note)) => {
                 Ok(Answer::Question { text: note })
             }
             ("review", AskBody::Review { .. }, Some(verdict), None, None)
@@ -219,7 +225,7 @@ async fn display(
         usage = Some(item.usage);
     }
     let question = match &ask.body {
-        AskBody::Question { text, choices } => {
+        AskBody::Question { text, choices, .. } => {
             let mut q = quote(text);
             if !choices.is_empty() {
                 q.push_str(&format!(
@@ -284,6 +290,13 @@ async fn display(
         _ => return Err(Error::Invalid),
     };
     if let Some(Assignee::Agent(id)) = recipient {
+        if team.as_ref().is_some_and(|team| {
+            team.agents
+                .iter()
+                .any(|a| &a.id == id && guild::assignment::runs_commands(&a.supports))
+        }) {
+            return Err(Error::Invalid);
+        }
         response.push_str(&format!("\nAssign to {}", name(id)?))
     }
     let label = match language {
@@ -509,6 +522,7 @@ pub(crate) async fn prepare(
         ask: proposal.ask_id,
         item: ask.work_item_id,
         revision: proposal.ask_revision,
+        closed_choices: None,
         draft: Some(display),
         body: Some(proposal.body),
         decision: None,

@@ -633,11 +633,11 @@ async fn create(
     body.expected_values = w.expected_values;
     body.review = match w.review {
         ReviewPolicy::Unknown => ReviewPolicy::None,
-        ReviewPolicy::Leader => {
-            if !matches!(assignee, Assignee::Department(_)) {
+        leader @ ReviewPolicy::Leader { .. } => {
+            if !matches!(assignee, Assignee::Department { .. }) {
                 body.department_id = Some(w.department_id.ok_or(Error::Changed)?);
             }
-            ReviewPolicy::Leader
+            leader
         }
         other => other,
     };

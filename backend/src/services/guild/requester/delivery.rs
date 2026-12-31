@@ -680,7 +680,11 @@ pub(super) async fn process(
         } else {
             None
         };
-        text.reply_instructions(language, offer.as_ref().map(answer::code), &url);
+        let closed = matches!(
+            ask.body,
+            guild_client::contract::ask::AskBody::Question { closed: true, .. }
+        );
+        text.reply_instructions(language, offer.as_ref().map(answer::code), closed, &url);
         notice(db, row, d, &text, offer.as_ref()).await?;
         // Commit the transcript and receipt together before best-effort
         // external delivery. Never repeat an uncertain send on replay.

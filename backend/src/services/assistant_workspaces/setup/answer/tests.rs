@@ -16,6 +16,37 @@ fn ask() -> Value {
 }
 
 #[test]
+fn closed_choices_keep_the_original_spelling_and_never_guess_between_matches() {
+    let choices = [
+        " Yes ".to_owned(),
+        "Été".to_owned(),
+        "GO".to_owned(),
+        "Go".to_owned(),
+    ];
+    assert_eq!(match_choice(&choices, "yes"), Some(" Yes "));
+    assert_eq!(match_choice(&choices, "  ÉTÉ "), Some("Été"));
+    assert_eq!(match_choice(&choices, "go"), None);
+    assert_eq!(match_choice(&choices, "Go"), Some("Go"));
+    assert_eq!(match_choice(&choices, "Maybe"), None);
+}
+
+#[test]
+fn closed_choice_accepts_the_quotes_shown_in_the_notice() {
+    let original = "Keep “Draft”";
+    let choices = [original.to_owned()];
+    let prompt = guild::requester::choice_prompt(
+        &choices,
+        crate::models::nyxbot_channel::NoticeLanguage::English,
+    );
+    let shown = prompt.split_once('“').unwrap().1.split_once('”').unwrap().0;
+    assert_eq!(shown, r#"Keep "Draft""#);
+    assert_eq!(match_choice(&choices, shown), Some(original));
+    let ambiguous = [original.to_owned(), shown.to_owned()];
+    assert_eq!(match_choice(&ambiguous, &shown.to_lowercase()), None);
+    assert_eq!(match_choice(&ambiguous, original), Some(original));
+}
+
+#[test]
 fn only_an_exact_draft_confirmation_or_a_question_code_is_an_answer() {
     for s in [
         "yes",
@@ -75,6 +106,7 @@ async fn routed_nyxbot_answers_store_the_expired_line_without_sending() {
         ask: AskId::try_from(ASK.to_owned()).unwrap(),
         item: None,
         revision: Revision(3),
+        closed_choices: None,
         draft: None,
         body: None,
         decision: None,
@@ -182,6 +214,7 @@ async fn an_expired_code_links_to_its_question_until_the_row_is_gone_and_never_s
             ask: ask.id.clone(),
             item: ask.work_item_id.clone(),
             revision: ask.revision,
+            closed_choices: None,
             draft: draft.then(|| "Use main".into()),
             body: draft.then(|| {
                 bytes(Answer::Question {
@@ -440,6 +473,9 @@ async fn review_routing_and_decision_need_the_exact_choice_and_current_revision(
             return ok(decisions::work(WS, decisions::ITEM));
         }
         if path.ends_with("/answer") {
+            if live.lock().unwrap()["body"]["closed"] == true {
+                return ResponseTemplate::new(403).set_body_json(json!({"code":"person_required"}));
+            }
             return ResponseTemplate::new(412).set_body_json(json!({"code":"revision_mismatch"}))
         }
         assert!(path.ends_with(ASK));
@@ -455,7 +491,21 @@ async fn review_routing_and_decision_need_the_exact_choice_and_current_revision(
         )
         .await
         .unwrap();
+    let closed = json!({"kind":"question","text":"Go ahead?","choices":["Yes","No"],"closed":true});
+    current.lock().unwrap()["body"] = closed.clone();
+    let invalid =
+        json!({"kind":"question","text":"yes","ask_id":ASK,"workspace_id":WS,"revision":3});
+    assert!(matches!(
+        Box::pin(prepare(&f.state, &f.chat, &invalid)).await,
+        Err(Error::Invalid)
+    ));
     for (body, mut args, words) in [
+        (closed, json!({"text":"Yes"}), "Yes"),
+        (
+            json!({"kind":"question","text":"Go ahead?","choices":["Yes","No"]}),
+            json!({"text":"Later"}),
+            "Later",
+        ),
         (
             json!({"kind":"review","round":2,"run_id":"run_00000000000000000000000001"}),
             json!({"verdict":"request_changes","text":"Fix the tests."}),
@@ -494,7 +544,14 @@ async fn review_routing_and_decision_need_the_exact_choice_and_current_revision(
         }
         let id = shown[0]["code"].as_str().unwrap();
         let status = button(&f.state, person, &f.row.id, id).await.unwrap();
-        assert_eq!(status["outcome"], "changed");
+        if args["text"] == "Yes" {
+            assert_eq!(
+                status,
+                json!({"outcome":"refused","reason":"person_required"})
+            );
+        } else {
+            assert_eq!(status["outcome"], "changed");
+        }
         assert!(button(&f.state, person, &f.row.id, id).await.is_err());
     }
     let invalid =
@@ -510,7 +567,7 @@ async fn review_routing_and_decision_need_the_exact_choice_and_current_revision(
         .into_iter()
         .filter(|r| r.method == "POST")
         .count();
-    assert_eq!(posts, 4);
+    assert_eq!(posts, 6);
     f.state.db.drop().await.unwrap();
 }
 

@@ -1,3 +1,5 @@
+import { useWorkflows } from "@/hooks/use-workflows";
+import { workflowExamples } from "@/test/fixtures/workflows";
 import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
 import { workspaceDraftKey } from "@/lib/assistant/search";
 import { NyxAgentAcknowledgementCard } from "@/components/assistant/nyxagent-acknowledgement-card";
@@ -9,7 +11,7 @@ import { appI18n } from "@/i18n";
 import { counter, id, page, position as streamPosition } from "@/schemas/assistant_workspaces";
 import cmaCost from "@/schemas/fixtures/workspace-cma-cost.json";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
@@ -22,7 +24,7 @@ import { captureWorkspaceInvite, clearWorkspaceInvite, workspaceLink } from "@/l
 import { WorkspaceAgentPage, WorkspaceSharePage, WorkspacesPage } from "./assistant_workspaces";
 
 const navigate = vi.hoisted(() => vi.fn());
-const location = vi.hoisted(() => ({ workspace: "", item: "" } as { ask?: string; comment?: string; recurring?: string; agent?: string; tab?: string; client_id?: string; return_to?: string; workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1; board?: 1; settings?: 1 }));
+const location = vi.hoisted(() => ({ workspace: "", item: "" } as { ask?: string; comment?: string; recurring?: string; agent?: string; tab?: string; client_id?: string; return_to?: string; workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1; workflows?: 1; run?: string; contract?: string; board?: 1; settings?: 1 }));
 vi.mock("@tanstack/react-router", async (load) => ({
   ...await load<typeof import("@tanstack/react-router")>(),
   useSearch: () => location,
@@ -67,6 +69,7 @@ let pausedRun: string | undefined;
 let actions: unknown[];
 let recipient: string;
 let askKind: string;
+let questionFields: Record<string, unknown>;
 let askState: string;
 let planning: Record<string, unknown>;
 let options: string[];
@@ -124,6 +127,9 @@ beforeEach(() => {
   delete location.activity;
   delete location.board;
   delete location.settings;
+  delete location.contract;
+  delete location.workflows;
+  delete location.run;
   login("first");
   seen.length = 0;
   keys.length = 0;
@@ -132,6 +138,7 @@ beforeEach(() => {
   status = "queued";
   pausedRun = undefined;
   recipient = member;
+  questionFields = {};
   askKind = "review";
   askState = "open";
   worker = false;
@@ -219,7 +226,7 @@ beforeEach(() => {
     }
     if (view === "questions") return Response.json({ items: [{
       id: "ask_00000000000000000000000000", state: askState, from: agent.owner, to: { type: "member", id: recipient },
-      body: { kind: askKind, options, text: askKind === "question" ? "Ready?" : undefined },
+      body: { kind: askKind, options, text: askKind === "question" ? "Ready?" : undefined, ...questionFields },
     }] });
     return Response.json({ items: view === "work" ? [entry] : view === "agents" ? [agent, pixel] : [], as_of: position });
   };
@@ -1506,6 +1513,427 @@ it("shows reported facts literally including zero, false and missing ones", asyn
   }
   expect(within(section).getByText("<a>Arrival</a>")).toBeVisible();
   expect(section.querySelector("a, b")).toBeNull();
+});
+
+it("ignores a workflow link when the personal feature is off", async () => {
+  location.workflows = 1;
+  show();
+  const tabs = await screen.findByRole("navigation", { name: "Workspace view" });
+  expect(within(tabs).getAllByRole("link")).toHaveLength(4);
+  expect(screen.queryByText("Workflows")).toBeNull();
+  expect(seen.some(path => path.includes("contract"))).toBe(false);
+});
+
+function enableWorkflows() {
+  const user = useAuthStore.getState().user!;
+  useAuthStore.setState({ user: { ...user, capabilities: { ...user.capabilities!,
+    enabled_features: ["assistant:workspaces", "assistant:workspace-contracts"],
+  } } });
+}
+
+it("opens workflows only for an enabled workspace reader", async () => {
+  location.workflows = 1;
+  enableWorkflows();
+  show();
+  expect(await screen.findByText("No workflows in this workspace yet.")).toBeVisible();
+  expect(screen.getByRole("link", { name: "Workflows" })).toHaveAttribute("href", expect.stringContaining("workflows=1"));
+  expect(seen.some(path => path.includes("view=contracts"))).toBe(true);
+  expect(actions).toEqual([]);
+});
+
+it.each([
+  [429, "stream_limit", "Live update limit reached. Retrying automatically."],
+  [503, "unavailable", "Reconnecting"],
+] as const)("shows the board stream status on Workflows after a %s response", async (status, error, message) => {
+  enableWorkflows();
+  location.workflows = 1;
+  const original = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = request => request.endpoint.includes("/events?")
+    ? Response.json({ error }, { status }) : original(request);
+  show();
+  expect(await screen.findByText(message)).toHaveAttribute("role", "status");
+  expect(screen.getByRole("heading", { name: "Workflows" })).toHaveFocus();
+});
+
+it.each([true, false])("keeps choices exact and permits free text only on open questions (closed %s)", async closed => {
+  const user = userEvent.setup();
+  location.item = item;
+  askKind = "question";
+  questionFields = { choices: [" Yes ", "Later"], ...(closed && { closed }) };
+  show();
+  await user.click(await screen.findByRole("button", { name: "Answer" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  if (closed) {
+    expect(dialog.queryByRole("textbox")).toBeNull();
+    expect(dialog.getByRole("button", { name: "Answer" })).toBeDisabled();
+    await user.click(dialog.getByRole("button", { name: "Yes" }));
+  } else {
+    await user.click(dialog.getByRole("button", { name: "Later" }));
+    const answer = dialog.getByRole("textbox");
+    expect(answer).toHaveValue("Later");
+    await user.clear(answer);
+    await user.type(answer, "Tomorrow");
+  }
+  await user.click(dialog.getByRole("button", { name: "Answer" }));
+  await waitFor(() => expect(actions).toContainEqual({ kind: "answer", ask: "ask_00000000000000000000000000", text: closed ? " Yes " : "Tomorrow" }));
+});
+
+it("maps an unavailable workflow server to a retryable page with no sample fallback", async () => {
+  enableWorkflows();
+  location.workflows = 1;
+  failing.contracts = 404;
+  show();
+  expect(await screen.findByRole("alert")).toHaveTextContent("Workflows are not available here.");
+  expect(screen.queryByText("Write a text")).toBeNull();
+  delete failing.contracts;
+  await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText("No workflows in this workspace yet.")).toBeVisible();
+});
+
+async function workflowAssignments() {
+  enableWorkflows();
+  location.workflows = 1;
+  role = "owner";
+  const { contracts, versions } = workflowExamples(workspace);
+  location.contract = contracts[0]!.id;
+  const v = versions[0]!;
+  v.outline.roles[1]!.name = "review_id";
+  v.approval = undefined;
+  mapResponses(view => {
+    if (view === "contract") return contracts[0];
+    if (view === "contract_versions") return { items: [v] };
+    if (view === "departments") return { items: [department, { ...second, routing: "unknown" }] };
+    if (view === "members") return { items: [{ id: member, display_name: "Taylor", active: true, effective_role: "member" }] };
+  });
+  show();
+  await userEvent.click(await screen.findByRole("button", { name: "Approve" }));
+  return within(screen.getByRole("dialog")).getAllByRole("combobox");
+}
+
+it("excludes departments with unknown routing from approval", async () => {
+  const [, reviewer] = await workflowAssignments();
+  expect(within(reviewer!).getByRole("option", { name: "Editorial" })).toBeInTheDocument();
+  expect(within(reviewer!).queryByRole("option", { name: "Design" })).toBeNull();
+});
+
+it("keeps all assignments and marks the role named by Guild on an independence conflict", async () => {
+  const [writer, reviewer, approver] = await workflowAssignments();
+  const user = userEvent.setup();
+  await user.selectOptions(writer!, member);
+  await user.selectOptions(reviewer!, department.id);
+  await user.selectOptions(approver!, member);
+  const original = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = request => request.init.method === "POST"
+    ? Response.json({ error: "not_independent", problems: [{ path: "/roles/review_id", reason: "not_independent" }] }, { status: 409 })
+    : original(request);
+  await user.click(screen.getByRole("button", { name: "Approve version" }));
+  expect(await screen.findAllByText("Choose someone independent of the other role.")).toHaveLength(2);
+  expect(reviewer).toHaveAccessibleDescription(/Choose someone independent/);
+  expect(reviewer).toHaveAttribute("aria-invalid", "true");
+  expect(writer).toHaveAttribute("aria-invalid", "false");
+  expect(writer).toHaveValue(member);
+  expect(reviewer).toHaveValue(department.id);
+  expect(approver).toHaveValue(member);
+});
+
+function workflowRead(fixture: (view: string, params: URLSearchParams) => unknown) {
+  enableWorkflows();
+  location.workflows = 1;
+  const { runs, versions, contracts, library } = workflowExamples(workspace);
+  const current = runs[0]!;
+  if (!location.contract) location.run = current.info.work_item_id;
+  mapResponses((view, params) => {
+    const custom = fixture(view, params);
+    if (custom !== undefined) return custom;
+    if (view === "contract") return contracts[0];
+    if (view === "contract_versions") return { items: [versions[0]] };
+    if (view === "contract_version") return versions[0];
+    if (view === "built_in_contracts") return { items: library };
+    if (view === "contract_run") return current.info;
+    if (view === "contract_graph") return current.graph;
+    if (view === "contract_history") return { items: current.history };
+    if (view === "item") return { ...entry, id: current.info.work_item_id, title: current.title };
+  });
+  show();
+}
+
+const deniedWorkflow = "You don’t have access to this workspace or action.";
+it.each([
+  ["work", 403, deniedWorkflow], ["contract", 403, deniedWorkflow], ["contract_run", 403, deniedWorkflow],
+  ["contract", 404, "Workflow not found."], ["contract_versions", 404, "Workflow not found."],
+  ["contract_run", 404, "Run not found."], ["contract_version", 404, "Version not found."],
+] as const)("distinguishes workflow access and missing records for %s (%i)", async (view, status, message) => {
+  if (view === "contract" || view === "contract_versions") location.contract = workflowExamples(workspace).contracts[0]!.id;
+  workflowRead(name => name === view ? Response.json({ error: "refused" }, { status }) : undefined);
+  expect(await screen.findByRole("alert")).toHaveTextContent(message);
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+});
+
+it.each([[403, deniedWorkflow], [404, "Run not found."]] as const)("hides earlier rows on a refused workflow history read (%i)", async (status, message) => {
+  const [first] = workflowExamples(workspace).runs[0]!.history;
+  workflowRead((view, params) => {
+    if (view === "contract_history") return params.has("cursor") ? Response.json({ error: "refused" }, { status })
+      : { items: [first], next_cursor: "more" };
+  });
+  expect(await screen.findByText(/#1 · Started/)).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Load more" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(message);
+  expect(screen.queryByText(/#1 · Started/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+});
+
+it.each([[403, deniedWorkflow], [404, "Run not found."]] as const)("describes verify refusals (%i)", async (status, message) => {
+  workflowRead(name => name === "contract_verification" ? Response.json({ error: "refused" }, { status }) : undefined);
+  await userEvent.click(await screen.findByRole("button", { name: "Verify history" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(message);
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+});
+
+it("keeps history rows through a failed Load more and retries the same cursor", async () => {
+  const rows = workflowExamples(workspace).runs[0]!.history;
+  let attempts = 0;
+  workflowRead((view, params) => {
+    if (view !== "contract_history") return;
+    if (!params.has("cursor")) return { items: rows.slice(0, 1), next_cursor: "more" };
+    if (params.get("cursor") === "more" && ++attempts === 3) return { items: rows.slice(1) };
+    return Response.json({}, { status: 503 });
+  });
+  await userEvent.click(await screen.findByRole("button", { name: "Load more" }));
+  const retry = await screen.findByRole("button", { name: "Retry" }, { timeout: 3000 });
+  expect(screen.getByText(/#1 · Started/)).toBeVisible();
+  await userEvent.click(retry);
+  expect(await screen.findByText(/Details removed/)).toBeVisible();
+  expect(screen.getByText(/#1 · Started/)).toBeVisible();
+  expect(attempts).toBe(3);
+});
+
+it.each(["run", "check", "decide"])("omits the agent warning for unassignable workflow %s items", async kind => {
+  enableWorkflows();
+  location.item = item;
+  const { info } = workflowExamples(workspace).runs[0]!;
+  planning = kind === "run" ? { contract: { ...info, head: info.head.number } }
+    : { step: { run_item_id: info.work_item_id, kind, number: 1, name: "Step" } };
+  mapResponses(view => view === "work" ? { items: [{ ...entry, ...planning }], as_of: position } : undefined);
+  show();
+  expect(await screen.findByText("Goal")).toBeVisible();
+  expect(screen.queryAllByText(/No one will start this work/)).toHaveLength(0);
+});
+
+function showClosedDecision(numbered: "item" | "node" | "both") {
+  enableWorkflows();
+  role = "owner";
+  location.item = item;
+  status = "waiting";
+  pausedRun = "run_00000000000000000000000001";
+  const { runs, versions, library } = workflowExamples(workspace);
+  const current = runs[0]!;
+  const node = current.graph.nodes.at(-1)!;
+  node.work_item_id = item;
+  node.ask_id = "ask_00000000000000000000000000";
+  const step = versions[0]!.outline.steps.find(s => s.release)!.number;
+  if (numbered !== "item") node.step = step;
+  planning = { revision: 2, step: { run_item_id: current.info.work_item_id, number: node.number,
+    step: numbered === "node" ? undefined : step, version: current.info.version, kind: "decide", name: "Earlier display name" } };
+  askKind = "question";
+  questionFields = { closed: true, choices: node.options, text: "Approve the text" };
+  const original = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = request => {
+    if (request.endpoint.includes("view=built_in_contracts")) return Response.json({ items: library });
+    if (request.endpoint.includes("view=contract_graph")) return Response.json(current.graph);
+    if (request.endpoint.includes("view=contract_version")) return Response.json(versions[0]);
+    return original(request);
+  };
+  show();
+  return node;
+}
+
+it.each(["item", "node"] as const)("checks the name when only the %s has an outline step number", async numbered => {
+  showClosedDecision(numbered);
+  const answer = await screen.findByRole("button", { name: "Answer" });
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  await userEvent.click(answer);
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(dialog.getByRole("button", { name: "Approve" })).toBeVisible();
+  expect(screen.queryAllByText(/Continues with/)).toHaveLength(0);
+});
+
+it("marks the exact releasing choice on a closed decision and hides refused operations", async () => {
+  const node = showClosedDecision("both");
+  expect(await screen.findByText(/Continues with .*Approve/)).toBeVisible();
+  expect(screen.queryByText("Resume work")).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Answer" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(dialog.getByText(/Continues with .*Approve/)).toBeVisible();
+  expect(dialog.queryByRole("textbox")).toBeNull();
+  onTestFinished(async () => { await appI18n.changeLanguage("en"); });
+  await act(async () => { await appI18n.changeLanguage("zh-CN"); });
+  expect(await dialog.findByText(/选择.*批准.*后继续/)).toBeVisible();
+  expect(dialog.getByText("批准文稿")).toBeVisible();
+  await userEvent.click(dialog.getByRole("button", { name: "批准" }));
+  await userEvent.click(dialog.getByRole("button", { name: "回答" }));
+  await waitFor(() => expect(actions).toContainEqual({ kind: "answer", ask: node.ask_id, text: "Approve" }));
+});
+
+it("keeps title edits but drops assignment, goal, criteria and restarts for a workflow run", async () => {
+  role = "owner";
+  location.item = item;
+  const { info } = workflowExamples(workspace).runs[0]!;
+  planning = { revision: 2, edit_work: "active", contract: { ...info, head: info.head.number } };
+  show();
+  await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(dialog.getByLabelText("Title")).toBeVisible();
+  expect(dialog.queryByLabelText("Goal")).toBeNull();
+  expect(dialog.queryByText("Add criterion")).toBeNull();
+  expect(dialog.queryByRole("checkbox")).toBeNull();
+  expect(screen.queryByText("Assign work")).toBeNull();
+});
+
+it("sends typed workflow inputs through the page route and reuses only an uncertain request key", async () => {
+  enableWorkflows();
+  const board = { workspace, user: useAuthStore.getState().user!.id, revision: getAssistantIdentityRevision() };
+  const { result } = renderHook(() => useWorkflows(board, {}, []), {
+    wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+  });
+  await waitFor(() => expect(result.current.data).toBeDefined());
+  const id = workflowExamples(workspace).contracts[0]!.id;
+  const command = { kind: "start", id, number: 1, needs: { "draft.v1": false, copies: 0, topic: "private input" } } as const;
+  response = 503;
+  await expect(result.current.change(command)).rejects.toThrow();
+  expect(sessionStorage.getItem("nyxid:pending-work:v1")).not.toContain("private input");
+  expect(seen).toContain("/assistant/nyxagent/workspaces");
+  expect(actions).toEqual([{ kind: "workflow", command }]);
+  response = 200;
+  await act(async () => { expect(await result.current.change(command)).toBe(item); });
+  expect(keys[0]).toBeTruthy();
+  expect(keys[1]).toBe(keys[0]);
+  await act(async () => { await result.current.change(command); });
+  expect(keys[2]).not.toBe(keys[0]);
+  const stale = result.current;
+  login(board.user);
+  await expect(stale.change(command)).rejects.toMatchObject({ name: "AbortError" });
+  enableWorkflows();
+  login("another-account");
+  await expect(stale.change(command)).rejects.toMatchObject({ name: "AbortError" });
+  expect(actions).toHaveLength(3);
+});
+
+it("keeps command agents out of ordinary assignments even when may_start permits work", async () => {
+  location.item = item;
+  role = "owner";
+  mapResponses(view => view === "agents" ? { items: [agent, { ...pixel, supports: ["commands"], capabilities: ["command:check"] }] } : undefined);
+  show();
+  await userEvent.click(await screen.findByRole("button", { name: "Assign work" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(await dialog.findByRole("option", { name: /Editor/ })).toBeInTheDocument();
+  expect(dialog.queryByRole("option", { name: /Pixel/ })).toBeNull();
+});
+
+it("opens a direct run with its own title, retries history separately and reloads before verifying", async () => {
+  enableWorkflows();
+  location.workflows = 1;
+  const current = workflowExamples(workspace).runs[0]!;
+  location.run = current.info.work_item_id;
+  const original = globalThis.__nyxidAssistantHttpMock!;
+  const order: string[] = [];
+  let versionUnavailable = true;
+  let unavailable = true;
+  globalThis.__nyxidAssistantHttpMock = request => {
+    const url = new URL(request.endpoint, "http://localhost");
+    const view = url.searchParams.get("view") ?? "";
+    if (view === "contract_version") return versionUnavailable ? Response.json({}, { status: 503 })
+      : Response.json(workflowExamples(workspace).versions[0]);
+    if (url.searchParams.get("item") === current.info.work_item_id) {
+      order.push(view);
+      if (view === "item") return Response.json({ ...entry, id: location.run, title: "New run title" });
+      if (view === "contract_run") return Response.json(current.info);
+      if (view === "contract_graph") return Response.json(current.graph);
+      if (view === "contract_history") return unavailable ? Response.json({ error: "unavailable" }, { status: 503 })
+        : Response.json({ items: current.history });
+      if (view === "contract_verification") return Response.json(current.verification);
+    }
+    return original(request);
+  };
+  show();
+  expect(await screen.findByRole("heading", { name: "New run title" })).toBeVisible();
+  expect(screen.getByText("Live")).toHaveAttribute("role", "status");
+  expect(await screen.findByText(/History · Couldn’t load workflows/, {}, { timeout: 3000 })).toBeVisible();
+  expect(screen.getByRole("button", { name: /Waiting for a decision/ })).toBeVisible();
+  const failed = await screen.findByText(/Version · Couldn’t load workflows/, {}, { timeout: 3000 });
+  versionUnavailable = false;
+  await userEvent.click(within(failed).getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText(/Continues with .*Approve/)).toBeVisible();
+  unavailable = false;
+  await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText(/Details removed/)).toBeVisible();
+  order.length = 0;
+  await userEvent.click(screen.getByRole("button", { name: "Verify history" }));
+  expect(await screen.findByText("The history does not match.")).toBeVisible();
+  expect(order).toEqual(["contract_run", "contract_graph", "contract_verification"]);
+});
+
+it.each([
+  ["member", "active", true, false], ["admin", "active", true, true], ["owner", "active", true, true],
+  ["viewer", "active", false, false], ["admin", "archived", false, false], ["owner", "stopped", false, false],
+] as const)("workflow permissions and status for %s in %s", async (access, state, write, manage) => {
+  enableWorkflows();
+  role = access;
+  location.workflows = 1;
+  const { contracts, versions } = workflowExamples(workspace);
+  location.contract = contracts[0]!.id;
+  mapResponses(view => {
+    if (view === "workspace") return { ...place, state: state === "archived" ? "archived" : "active",
+      stopped: state === "stopped" ? stopped : undefined };
+    if (view === "contract") return contracts[0];
+    if (view === "contract_versions") return { items: [versions[0]] };
+  });
+  show();
+  expect(await screen.findByRole("heading", { name: "Write a text" })).toHaveFocus();
+  if (state === "archived") expect(screen.getByText(/Organization .* Archived/)).toBeVisible();
+  if (state === "stopped") expect(screen.getByText(/workspace is stopped by a platform administrator/)).toBeVisible();
+  await waitFor(() => expect(screen.queryByText(/Roles · Loading/)).toBeNull());
+  for (const name of ["Change assignments", "Revoke approval", "Start workflow"]) {
+    expect(!!screen.queryByRole("button", { name })).toBe(name === "Start workflow" ? write : manage);
+  }
+});
+
+it("keeps a failed task list cursor out of Workflows", async () => {
+  enableWorkflows();
+  mapResponses((view, params) => {
+    if (view === "work") return params.has("cursor") ? Response.json({}, { status: 503 })
+      : { items: [entry], as_of: position, next_cursor: "more-work" };
+  });
+  const app = show();
+  await userEvent.click(await screen.findByRole("button", { name: "Load more" }));
+  await screen.findByRole("button", { name: "Retry" }, { timeout: 3000 });
+  location.workflows = 1;
+  app.rerender(<QueryClientProvider client={client}><WorkspacesPage /></QueryClientProvider>);
+  expect(await screen.findByText("No recent runs.")).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("can retry recent work without hiding the workflow directory", async () => {
+  enableWorkflows();
+  location.workflows = 1;
+  failing.work = 503;
+  show();
+  expect(await screen.findByText("No workflows in this workspace yet.")).toBeVisible();
+  expect(await screen.findByRole("alert", {}, { timeout: 3000 })).toHaveTextContent("Recent runs");
+  expect(screen.queryByText("No recent runs.")).toBeNull();
+  delete failing.work;
+  await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText("No recent runs.")).toBeVisible();
+});
+
+it("keeps the contract list readable while the built-in library is unavailable", async () => {
+  enableWorkflows();
+  location.workflows = 1;
+  const rows = workflowExamples(workspace);
+  failing.built_in_contracts = 404;
+  mapResponses(view => view === "contracts" ? { items: rows.contracts } : view === "contract_version" ? rows.versions[0] : undefined);
+  show();
+  expect(await screen.findByRole("button", { name: /Write a text Version 1 approved/ })).toBeVisible();
+  expect(await screen.findByText(/Templates you can add · Workflows are not available/)).toBeVisible();
 });
 
 it("keeps the view tabs in a row of their own in every view", async () => {
