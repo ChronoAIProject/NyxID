@@ -1410,7 +1410,6 @@
   "Shared legacy": "Shared legacy",
   "Shared legacy access": "Shared legacy access",
   "Shared legacy desktop": "Shared legacy desktop",
-  "Shared with me": "Shared with me",
   "Shared workspace and browser": "Shared workspace and browser",
   "Shell commands": "Shell commands",
   "Shell commands can read and write anything their OS user can access, even with file tools off. Saving changes cancels this agent’s current work on this machine.": "Shell commands can read and write anything their OS user can access, even with file tools off. Saving changes cancels this agent’s current work on this machine.",

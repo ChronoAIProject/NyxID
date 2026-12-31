@@ -71,6 +71,7 @@ frontend/src/components/service-icons/api-linear.tsx
 frontend/src/components/service-icons/api-linkedin.tsx
 frontend/src/components/service-icons/api-microsoft.tsx
 frontend/src/components/service-icons/api-miro.tsx
+frontend/src/components/service-icons/api-n8n.tsx
 frontend/src/components/service-icons/api-notion.tsx
 frontend/src/components/service-icons/api-pagerduty.tsx
 frontend/src/components/service-icons/api-posthog-eu.tsx
@@ -84,6 +85,7 @@ frontend/src/components/service-icons/api-slack-bot.tsx
 frontend/src/components/service-icons/api-slack.tsx
 frontend/src/components/service-icons/api-spotify.tsx
 frontend/src/components/service-icons/api-square.tsx
+frontend/src/components/service-icons/api-stripe.tsx
 frontend/src/components/service-icons/api-supabase-management.tsx
 frontend/src/components/service-icons/api-supabase.tsx
 frontend/src/components/service-icons/api-telegram-bot.tsx

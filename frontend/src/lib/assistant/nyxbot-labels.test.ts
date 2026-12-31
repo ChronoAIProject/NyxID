@@ -69,7 +69,7 @@ describe("owner sections", () => {
     const [unnamed] = agentOwnerSections([{ id: "a", kind: "specialist", owner_kind: "org", owner_id: "org", owner_name: null }] as unknown as Agents);
     expect(agentSectionTitle(unnamed!)).toBe("Organization agents");
     await appI18n.changeLanguage("zh-CN");
-    expect(agentOwnerSections(agents).map(agentSectionTitle)).toEqual(["个人智能体", "Acme 的智能体", "Acme 的智能体", "Zeta 的智能体", "与我共享"]);
+    expect(agentOwnerSections(agents).map(agentSectionTitle)).toEqual(["个人智能体", "Acme 的智能体", "Acme 的智能体", "Zeta 的智能体", "与我分享"]);
   });
 });
 

@@ -1410,7 +1410,6 @@
   "Shared legacy": "旧版共享",
   "Shared legacy access": "旧版共享访问",
   "Shared legacy desktop": "共享的旧版桌面",
-  "Shared with me": "与我共享",
   "Shared workspace and browser": "共享工作区和浏览器",
   "Shell commands": "Shell 命令",
   "Shell commands can read and write anything their OS user can access, even with file tools off. Saving changes cancels this agent’s current work on this machine.": "即使关闭文件工具，Shell 命令仍可读写其操作系统用户可访问的任何内容。保存更改会取消此智能体在此机器上的当前工作。",
