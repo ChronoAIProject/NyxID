@@ -3,7 +3,8 @@ use crate::models::billing_topup_session::{
     StripeFinanceCorrection, StripeReversal, StripeReversalAction, StripeReversalDecision,
     StripeReversalState,
 };
-use crate::services::audit_service;
+use crate::models::billing_wallet::COLLECTION_NAME as WALLETS;
+use crate::services::{audit_service, transaction_service};
 
 const WON: &str = "won";
 const WITHDRAWN: [&str; 3] = ["failed", "canceled", WON];
@@ -396,6 +397,59 @@ pub(super) fn pending(reversals: &[StripeReversal]) -> bool {
     })
 }
 
+// Only a new void on a wallet with raw history needs a wallet write in
+// the order transaction to detect delivery during the provider usage read.
+async fn claim_dispatch(
+    db: &Database,
+    order_id: &str,
+    authority: &bson::Document,
+    raw_wallet: Option<&BillingWallet>,
+) -> AppResult<bool> {
+    let mut expected = authority.clone();
+    if raw_wallet.is_some() {
+        expected.insert("decision.dispatch_started", false);
+    }
+    let filter = doc! {
+        "_id": order_id,
+        "stripe_purchase.reversal_totals_agree": true,
+        "stripe_purchase.reversals": {"$elemMatch": expected},
+    };
+    let update = doc! {"$set": {"stripe_purchase.reversals.$.decision.dispatch_started": true}};
+    let Some(wallet) = raw_wallet else {
+        return Ok(sessions(db).update_one(filter, update).await?.matched_count == 1);
+    };
+    let mut tx = transaction_service::begin_journaled(db).await?;
+    let result = async {
+        let claimed = sessions(db)
+            .update_one(filter, update)
+            .session(&mut tx)
+            .await?;
+        if claimed.matched_count == 0 {
+            return Ok(false);
+        }
+        let funds = doc! {
+            "_id": &wallet.id,
+            "lago_wallet_id": &wallet.lago_wallet_id,
+            "stripe_enrollment.reversal_holds": order_id,
+            "active_topup_expiry": null,
+            "reserved_credits": {"$in": [0_i64, null]},
+            "pending_lago_debits": {"$in": [0_i64, null]},
+            "$expr": {"$eq": [{"$ifNull": ["$snapshot_generation", 0_i64]}, wallet.snapshot_generation]},
+        };
+        let fenced = db
+            .collection::<BillingWallet>(WALLETS)
+            .update_one(funds, doc! {"$inc": {"snapshot_generation": 1_i64}})
+            .session(&mut tx)
+            .await?;
+        if fenced.matched_count == 0 {
+            return Err(AppError::Conflict("Wallet changed before credit reversal".into()));
+        }
+        Ok(true)
+    }
+    .await;
+    transaction_service::finish(&mut tx, result).await
+}
+
 pub(super) async fn apply(
     db: &Database,
     lago: &dyn LagoApi,
@@ -408,9 +462,14 @@ pub(super) async fn apply(
         .await?
         .ok_or_else(unavailable)?;
     let purchase = order.stripe_purchase.as_ref().ok_or_else(unavailable)?;
-    let wallet = provisioning::get_wallet(db, &order.owner_id)
+    let wallets = db.collection::<bson::Document>(WALLETS);
+    let initial = wallets
+        .find_one(doc! {"owner_id": &order.owner_id})
         .await?
         .ok_or_else(unavailable)?;
+    let raw_history =
+        initial.contains_key(super::super::sandbox_financial_revision::REVISION_FIELD);
+    let mut wallet: BillingWallet = super::super::recovery_batch::decode(&initial)?;
     if wallet.lago_wallet_id.as_deref() != Some(order.lago_wallet_id.as_str()) {
         return Err(unavailable());
     }
@@ -448,11 +507,25 @@ pub(super) async fn apply(
             authority.insert("decision.dispatch_started", false);
             (StripeReversalState::Refused, None)
         } else {
+            let new_raw_void = raw_history && !decision.dispatch_started;
             let protected_minor = if cancel_only {
                 0
             } else {
                 if fresh.credits_available_at.is_none() {
                     continue;
+                }
+                if new_raw_void {
+                    let raw = wallets
+                        .find_one(doc! {"_id": &wallet.id, "owner_id": &order.owner_id,
+                        "lago_wallet_id": &order.lago_wallet_id})
+                        .await?
+                        .ok_or_else(unavailable)?;
+                    wallet = super::super::recovery_batch::decode(&raw)?;
+                    if !super::super::sandbox_usage::delivery::can_start_void(db, &wallet, &raw)
+                        .await?
+                    {
+                        continue;
+                    }
                 }
                 if !wallet
                     .stripe_enrollment
@@ -479,14 +552,7 @@ pub(super) async fn apply(
                 i64::try_from((protected.pico().max(0) + cent - 1) / cent)
                     .map_err(|_| unavailable())?
             };
-            let matched = rows
-                .update_one(
-                    doc! {"_id": &order.id, "stripe_purchase.reversal_totals_agree": true,
-                    "stripe_purchase.reversals": {"$elemMatch": &authority}},
-                    doc! {"$set": {"stripe_purchase.reversals.$.decision.dispatch_started": true}},
-                )
-                .await?;
-            if matched.matched_count == 0 {
+            if !claim_dispatch(db, &order.id, &authority, new_raw_void.then_some(&wallet)).await? {
                 continue;
             }
             let input = super::super::lago_client::external_purchases::ExternalReversal {
@@ -518,7 +584,9 @@ pub(super) async fn apply(
             let current = provisioning::get_wallet(db, &order.owner_id)
                 .await?
                 .ok_or_else(unavailable)?;
-            let balance = super::super::webhook::provider_effective_balance(lago, &current).await?;
+            let mut balance = super::super::webhook::provider_snapshot(lago, &current).await?;
+            // Reversal readback has never supplied a standing confirmation pair.
+            balance.pair = None;
             if super::super::webhook::refresh_wallet_balance(db, &current, balance)
                 .await?
                 .is_none()
@@ -602,6 +670,76 @@ pub(super) async fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn changed_wallet_aborts_the_first_reversal_dispatch_with_its_order_write() {
+        let db = crate::test_utils::connect_transaction_test_database("reversal_fence").await;
+        let at = bson::DateTime::now();
+        let wallets = db.collection::<bson::Document>(WALLETS);
+        wallets.insert_one(doc! {
+            "_id":"wallet", "owner_id":"owner", "lago_wallet_id":"provider", "lago_customer_id":"owner",
+            "plan_kind":"prepaid","collection_state":"good","balance_synced_at":at,"created_at":at,"updated_at":at,
+            "sandbox_financial_revision":1_i64,"snapshot_generation":3_i64,
+            "stripe_enrollment":{"stripe_account_id":"account","stripe_customer_id":"customer",
+                "lago_wallet_id":"provider","lago_subscription_id":"subscription","plan_code":"plan",
+                "reversal_holds":["order"]},
+        }).await.unwrap();
+        let orders = db.collection::<bson::Document>(COLLECTION_NAME);
+        orders
+            .insert_one(doc! {"_id":"order","stripe_purchase":{
+            "reversal_totals_agree":true,"reversals":[{"provider_id":"re_1",
+                "decision":{"state":"pending","dispatch_started":false}}]}})
+            .await
+            .unwrap();
+        let wallet = db
+            .collection::<BillingWallet>(WALLETS)
+            .find_one(doc! {"_id":"wallet"})
+            .await
+            .unwrap()
+            .unwrap();
+        wallets
+            .update_one(
+                doc! {"_id":"wallet"},
+                doc! {"$inc":{"snapshot_generation":1_i64}},
+            )
+            .await
+            .unwrap();
+        let authority = doc! {"provider_id":"re_1","decision.state":"pending"};
+        assert!(matches!(
+            claim_dispatch(&db, "order", &authority, Some(&wallet)).await,
+            Err(AppError::Conflict(_))
+        ));
+        assert_eq!(
+            orders
+                .count_documents(
+                    doc! {"stripe_purchase.reversals.0.decision.dispatch_started":false}
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        let latest = db
+            .collection::<BillingWallet>(WALLETS)
+            .find_one(doc! {"_id":"wallet"})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            claim_dispatch(&db, "order", &authority, Some(&latest))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            orders
+                .count_documents(
+                    doc! {"stripe_purchase.reversals.0.decision.dispatch_started":true}
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        db.drop().await.unwrap();
+    }
 
     #[test]
     fn withdrawn_stripe_outcome_keeps_hold_through_pending_receipt_recovery() {

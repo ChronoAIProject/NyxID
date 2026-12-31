@@ -25,6 +25,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+mod recovery;
 mod returns;
 
 #[tokio::test]
