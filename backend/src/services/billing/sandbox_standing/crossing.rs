@@ -179,7 +179,7 @@ impl RestrictionHistory {
         let continuing = self.crossing.is_none()
             && previous.reason.is_restricted()
             && !self.needs_transition(Reason::CreditsExhausted);
-        if self.crossing.is_none() && !restricted {
+        if !restricted && (self.crossing.is_none() || !previous.reason.is_restricted()) {
             return Ok(None);
         }
         if continuing

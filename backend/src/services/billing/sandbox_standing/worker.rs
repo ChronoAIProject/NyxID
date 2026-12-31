@@ -96,7 +96,7 @@ impl Worker {
             .into_iter()
             .filter_map(|(id, result)| match result {
                 Evaluation::Ready(d) if d.needs_observation() => Some(id),
-                Evaluation::Refresh(_) => Some(id),
+                Evaluation::Refresh(..) => Some(id),
                 Evaluation::Check(c) if c.due(at) => Some(id),
                 _ => None,
             });
@@ -113,6 +113,9 @@ impl Worker {
             .buffer_unordered(8)
             .fold(0, |acc, n| async move { acc + n })
             .await;
+        if let Some(wallet_id) = page.recheck {
+            webhook::ensure_refresh(db, &wallet_id).await?;
+        }
         if errors > 0 {
             tracing::warn!(errors, "Standing observations deferred");
         }

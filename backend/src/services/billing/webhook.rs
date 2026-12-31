@@ -232,6 +232,21 @@ async fn refresh_wallet_balance_with_receipt(
     Ok(outcome)
 }
 
+/// A periodic check must not move a queued top-up to the back of the queue
+/// or invalidate a refresh already in progress.
+pub(super) async fn ensure_refresh(db: &mongodb::Database, wallet_id: &str) -> AppResult<()> {
+    db.collection::<bson::Document>("billing_wallet_refresh_requests")
+        .update_one(
+            doc! {"_id":wallet_id},
+            doc! {"$setOnInsert":{
+                "requested_at":bson::DateTime::now(), "token":uuid::Uuid::new_v4().to_string(),
+            }},
+        )
+        .upsert(true)
+        .await?;
+    Ok(())
+}
+
 pub(super) async fn queue_refresh(
     db: &mongodb::Database,
     wallet_id: &str,
@@ -593,8 +608,7 @@ async fn apply_provider_snapshot(
     };
     let has_sandbox_application =
         wallet_document.contains_key(super::sandbox_financial_revision::REVISION_FIELD);
-    let cma =
-        super::sandbox_standing::Refresh::read(&wallet_document, has_sandbox_application, snapshot);
+    let cma = super::sandbox_standing::Refresh::read(&wallet_document, has_sandbox_application);
     let wallet: BillingWallet = bson::from_document(wallet_document)
         .map_err(|_| AppError::Internal("Unable to decode wallet for refresh".into()))?;
     // Reservation/settlement counters may advance while Lago is read. Use the
@@ -719,6 +733,9 @@ async fn apply_provider_snapshot(
         refreshed.balance_credits = balance;
         refreshed.balance_synced_at = now.to_chrono();
         refreshed.pending_lago_debits = pending;
+        if expiry.is_some() {
+            refreshed.pending_topup_expiry_credits = Credits::ZERO;
+        }
         cma.apply(db, session, &refreshed, pair, &mut update)
             .await?;
     }

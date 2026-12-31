@@ -302,43 +302,142 @@ async fn partial_refresh_invalidates_pair_and_four_credits_survive_full_refresh(
 }
 
 #[tokio::test]
-async fn same_pair_positive_waits_for_late_usage_or_ten_minutes() {
-    for late in [true, false] {
-        let (f, router, token) = setup_debit("crossing_lag").await;
+async fn local_recovery_cancels_before_retry_even_when_the_answer_does_not_change() {
+    for gift in [true, false] {
+        let (f, router, token) = setup_debit("crossing_local").await;
         select_payer(&f).await;
-        baseline(&f, 10).await;
-        let at = Utc::now();
-        pending(&f, at.timestamp_millis()).await;
-        refresh(&f, 0).await;
         let read = || status(&router, &token, &f);
-        assert_eq!(read().await, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(count(&f).await, 0);
-        assert!(history(&f).await.periods.is_empty());
-        if late {
-            refresh(&f, 10).await;
-            assert_eq!(
-                standing::CLOCK
-                    .scope(at + Duration::seconds(10), read())
-                    .await,
-                StatusCode::OK
-            );
-            let periods = history(&f).await.periods;
-            assert_eq!(periods.len(), 1);
-            assert_eq!(periods[0].start_ms, at.timestamp_millis());
+        assert_eq!(read().await, StatusCode::OK);
+        let hints = count(&f).await;
+        let at = Utc::now();
+        let now = bson::DateTime::from_chrono(at);
+        if gift {
+            pending(&f, at.timestamp_millis()).await;
         } else {
-            standing::CLOCK
-                .scope(at + Duration::seconds(599), refresh(&f, 0))
-                .await;
-            assert!(history(&f).await.crossing.is_some());
-            standing::CLOCK
-                .scope(at + Duration::seconds(600), refresh(&f, 0))
-                .await;
-            assert!(history(&f).await.periods.is_empty());
-            assert_eq!(read().await, StatusCode::OK);
+            change(&f, doc! {"suspended":true}).await;
         }
-        assert!(history(&f).await.crossing.is_none());
+        // No pair. Claim and back off before the local recovery.
+        assert_eq!(
+            standing::CLOCK.scope(at, read()).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(history(&f).await.crossing.is_some());
+        if gift {
+            f.db.collection::<Document>("credit_grants").insert_one(doc!{
+                "_id":Uuid::new_v4().to_string(),"batch_id":"standing","recipient_user_id":&f.owner,"target_kind":"selected_users",
+                "amount_credits":10_i64,"amount":Credits::from_whole(10),"remaining":Credits::from_whole(10),
+                "scope":{"all_services":true},"status":"active","issued_ledgered_at":now,"reserved":Credits::ZERO,
+                "granted_by":"admin","created_at":now,"updated_at":now,
+            }).await.unwrap();
+            assert_eq!(standing::CLOCK.scope(at, read()).await, StatusCode::OK);
+        } else {
+            change(&f, doc! {"suspended":false}).await;
+            standing::CLOCK
+                .scope(at, Worker::default().pass(&f.billing))
+                .await
+                .unwrap();
+        }
+        let after = history(&f).await;
+        assert!(after.crossing.is_none());
+        assert!(after.periods.is_empty());
+        assert_eq!(f.provider.reads.load(Ordering::SeqCst), 0);
+        assert_eq!(count(&f).await, hints);
         f.db.drop().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn local_recovery_cancels_even_when_the_expired_answer_cannot_refresh() {
+    let (f, router, token) = setup_debit("crossing_stale_recovery").await;
+    select_payer(&f).await;
+    let at = Utc::now();
+    pending(&f, at.timestamp_millis()).await;
+    change(
+        &f,
+        doc! {"pending_lago_debits":Credits::ZERO,
+        "balance_synced_at":bson::DateTime::from_chrono(at-Duration::minutes(6))},
+    )
+    .await;
+    assert_eq!(
+        status(&router, &token, &f).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let after = history(&f).await;
+    assert!(after.crossing.is_none());
+    assert!(after.periods.is_empty());
+    assert_eq!(count(&f).await, 0);
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn partial_topup_restores_local_credit_during_delivery() {
+    let (f, router, token) = setup_debit("crossing_partial_topup").await;
+    select_payer(&f).await;
+    baseline(&f, 10).await;
+    pending(&f, Utc::now().timestamp_millis()).await;
+    f.db.collection::<Document>(USAGE)
+        .insert_one(delivery_row(&wallet(&f).await, BillingMetric::Requests))
+        .await
+        .unwrap();
+    provider(&f, 20, 0);
+    refresh(&f, 0).await;
+    assert!(!has_pair(&f).await);
+    assert_eq!(
+        wallet(&f).await.pending_lago_debits,
+        Credits::from_whole(10)
+    );
+    assert!(history(&f).await.crossing.is_none());
+    assert_eq!(status(&router, &token, &f).await, StatusCode::OK);
+    assert_eq!(f.provider.reads.load(Ordering::SeqCst), 1);
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn worker_rechecks_positive_snapshots_until_usage_catches_up_without_new_debits() {
+    let (f, router, token) = setup_debit("crossing_lag").await;
+    select_payer(&f).await;
+    baseline(&f, 10).await;
+    pending(&f, Utc::now().timestamp_millis()).await;
+    refresh(&f, 0).await;
+    assert!(history(&f).await.crossing.is_none());
+    assert_eq!(status(&router, &token, &f).await, StatusCode::OK);
+    let mut worker = Worker::default();
+    let start = Utc::now();
+    for (age, accrued) in [(60, 0), (120, 10)] {
+        let at = start + Duration::seconds(age);
+        // Simulate the age of the last real refresh on the worker clock.
+        change(
+            &f,
+            doc! {"balance_synced_at":bson::DateTime::from_chrono(at-Duration::seconds(60)),
+            "cma_wallet_pair.synced_ms":(at-Duration::seconds(60)).timestamp_millis()},
+        )
+        .await;
+        *f.provider.accrued.lock().unwrap() = Some(Credits::from_whole(accrued));
+        standing::CLOCK
+            .scope(at, worker.pass(&f.billing))
+            .await
+            .unwrap();
+        assert!(history(&f).await.periods.is_empty());
+        webhook::service_refresh_requests(&f.db, f.provider.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            wallet(&f).await.balance_credits,
+            Credits::from_whole(10 - accrued)
+        );
+    }
+    assert_eq!(f.provider.usage_reads.load(Ordering::SeqCst), 3);
+    let stop = start + Duration::seconds(125);
+    standing::CLOCK
+        .scope(stop, worker.pass(&f.billing))
+        .await
+        .unwrap();
+    let after = history(&f).await;
+    assert!(after.crossing.is_none());
+    assert_eq!(after.periods.len(), 1);
+    assert_eq!(after.periods[0].start_ms, stop.timestamp_millis());
+    assert_eq!(count(&f).await, 2);
+    f.db.drop().await.unwrap();
 }
 
 #[tokio::test]

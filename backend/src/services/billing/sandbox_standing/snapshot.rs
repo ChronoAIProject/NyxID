@@ -36,7 +36,9 @@ pub(super) struct Decision {
 
 impl Decision {
     pub fn needs_observation(&self) -> bool {
-        self.changed() || self.history.needs_transition(self.answer.reason)
+        self.changed()
+            || self.history.needs_transition(self.answer.reason)
+            || self.history.resolved_crossing(self.answer.reason).is_some()
     }
 
     pub fn changed(&self) -> bool {
@@ -47,12 +49,13 @@ impl Decision {
 
 pub(super) enum Evaluation {
     Ready(Box<Decision>),
-    Refresh(Box<BillingWallet>),
+    Refresh(Box<BillingWallet>, Option<String>),
     Check(Box<crossing::Check>),
     Unknown,
 }
 
 pub(super) struct Page {
+    pub recheck: Option<String>,
     pub evaluations: HashMap<String, Evaluation>,
     pub spend: HashMap<String, Credits>,
 }
@@ -221,6 +224,7 @@ pub(super) async fn evaluate(
             .collect();
         spend = hourly(db, tx, &missing, at).await?;
     }
+    let mut recheck = None;
     let mut evaluations = HashMap::new();
     for &owner in owners {
         let mut evaluate_one = || -> AppResult<Evaluation> {
@@ -265,13 +269,26 @@ pub(super) async fn evaluate(
                     return Ok(Evaluation::Unknown);
                 }
                 if plan.fresh_until(at).is_none() && at >= wallet.balance_synced_at {
-                    return Ok(Evaluation::Refresh(Box::new(wallet)));
+                    // Only a locally recovered candidate can get past confirmation
+                    // with a marker still present and no fresh proof.
+                    let cancel = history.crossing.map(|c| c.token);
+                    return Ok(Evaluation::Refresh(Box::new(wallet), cancel));
                 }
                 let spent = cache
                     .get(owner)
                     .or_else(|| spend.get(owner))
                     .ok_or_else(unknown)?;
-                plan.answer(at, *spent, limit, previous.threshold)?
+                let answer = plan.answer(at, *spent, limit, previous.threshold)?;
+                // Lago may still have been counting at the last positive refresh.
+                // Recheck even if no further usage or hints arrive.
+                if payer == Some(owner)
+                    && history.crossing.is_none()
+                    && answer.reason == Reason::Ok
+                    && at - wallet.balance_synced_at >= Duration::seconds(60)
+                {
+                    recheck = Some(wallet.id);
+                }
+                answer
             };
             Ok(Evaluation::Ready(Box::new(Decision {
                 previous,
@@ -284,5 +301,9 @@ pub(super) async fn evaluate(
             evaluate_one().unwrap_or(Evaluation::Unknown),
         );
     }
-    Ok(Page { evaluations, spend })
+    Ok(Page {
+        evaluations,
+        spend,
+        recheck,
+    })
 }

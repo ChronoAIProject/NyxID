@@ -348,12 +348,14 @@ A stale wallet with unsent usage can verify a follow-up GET the same way.
 This check leaves the shared balance and sync time untouched.
 
 A missing pair, a difference or provider failure queues a normal refresh.
-Until the crossing is resolved, return 503. The provider may still be
-counting events when the refresh first reports positive credit. With the
-same pair, repeat refreshes and clear the marker only on a positive result
-at least ten minutes after the crossing. A changed pair or the first full
-measurement after a missing pair clears it immediately on positive credit.
-No positive result authorizes a pause.
+While confirmation is pending, return 503. Before a restriction is
+published, positive local credit in good standing clears the candidate
+immediately, including during backoff or a partial refresh. This takes no
+provider read. A stale answer still requires its usual refresh.
+Lago can still be counting when a snapshot first looks positive. Once that
+snapshot is 60 seconds old, the worker requests another for the selected
+payer even without new usage. If credit is exhausted then, a new crossing
+starts at the next observation. No positive result authorizes a pause.
 
 Only a full refresh clearing all pending debits can save `cma_wallet_pair`.
 It must match the active wallet, `balance_synced_at` and `balance_credits`.
