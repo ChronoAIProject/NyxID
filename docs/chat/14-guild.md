@@ -31,11 +31,16 @@ no database commands.
 The page and chat setup take their defaults from `assistant:guild`, person by
 person. A global, organization or personal
 override of one of these flags wins over that default, so a global off still
-turns one part off for everyone without an override of their own. Add a new
-workspace flag to `FOLLOWED_FLAGS` in `feature_flag_service.rs`. The independent
+turns one part off for everyone without an override of their own. Only flags in
+[`FOLLOWED_FLAGS`](../../backend/src/services/feature_flag_service.rs)
+inherit this default. The independent
 [CMA link switch](#personal-cma-agents) stays outside this list until CMA supports
 the required identity in the target environment. A followed flag never replaces the readiness or configuration
 that a part needs.
+
+The personal flag `assistant:workspace-contracts` is off by default and
+independent of `assistant:guild`. It is reserved for the contracts pages,
+which also require [`assistant:workspaces`](#assistant-workspaces).
 
 [Readiness](../SECURITY_ROLLOUT_READINESS.md) advertises `assistant:guild-v1`
 for personal registration and doing assigned work, including receiving input
