@@ -7,7 +7,7 @@ use crate::services::billing::config::{
 };
 use crate::services::{
     audit_service::AuditActor,
-    billing::model_resolution,
+    billing::{model_resolution, sandbox_usage::summary},
     platform_model_execution::{self, PendingPage},
 };
 use crate::{
@@ -22,6 +22,16 @@ use axum::{
     http::StatusCode,
 };
 use serde::{Deserialize, Serialize};
+
+pub(crate) async fn sandbox_usage_summary(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<summary::Query>,
+) -> AppResult<Json<summary::Summary>> {
+    crate::mw::auth::require_first_party_human(&auth)?;
+    require_admin_or_operator(&state, &auth, "admin.billing.sandbox_usage.summary").await?;
+    Ok(Json(summary::read(&state.db, query).await?))
+}
 
 #[derive(Deserialize, utoipa::IntoParams)]
 pub struct ModelAttemptQuery {
