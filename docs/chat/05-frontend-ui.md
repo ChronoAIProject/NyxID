@@ -858,6 +858,28 @@ keeps its place in every view. On narrow screens the switch hides its icons
 to keep labels readable. From 1280 px the buttons of a view sit beside the
 name, below that they follow the switch.
 The directory uses a narrower layout.
+
+The optional **Workflows** view (`workflows=1`) requires the
+[workspace contracts flag](14-guild.md#availability). Without it, the link
+opens the ordinary workspace and the tab is absent. The fifth label fits on
+a phone by hiding the icons and allowing the switch to wrap. The preview
+labels example data and keeps changes local to the open view.
+
+The list shows origin, approval, a short description, recent runs and
+built-in workflows. A version shows example paths, what can follow each
+state, roles, checks, limits and proven or stated promises. Names, role
+descriptions and promises use exact translations with the original text
+as fallback. A proof covers program behavior, never the quality of a review.
+Approval shows the role assignments and owners of check agents. Start
+builds fields from the version's inputs and preserves the types of answers.
+
+The workspace map viewport groups steps by `wave`. Adjacent steps have
+arrows, longer dependencies and repetitions have local references. Keyboard
+activation and the unscaled **Step list** expose the same assignments,
+dependencies, waits, replacements and evidence. The run shows an absent
+history body as erased and preserves a JSON null. A verification applies
+only to the displayed history head.
+
 The optional `item` opens the goal, result, runs, messages, comments,
 child work (plan parts) and questions. **Facts to report** lists the
 [expected values](14-guild.md#expected-values) of open work with readable

@@ -21,7 +21,7 @@ import { captureWorkspaceInvite, clearWorkspaceInvite, workspaceLink } from "@/l
 import { WorkspaceAgentPage, WorkspaceSharePage, WorkspacesPage } from "./assistant_workspaces";
 
 const navigate = vi.hoisted(() => vi.fn());
-const location = vi.hoisted(() => ({ workspace: "", item: "" } as { ask?: string; comment?: string; recurring?: string; agent?: string; tab?: string; client_id?: string; return_to?: string; workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1; board?: 1; settings?: 1 }));
+const location = vi.hoisted(() => ({ workspace: "", item: "" } as { ask?: string; comment?: string; recurring?: string; agent?: string; tab?: string; client_id?: string; return_to?: string; workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1; workflows?: 1; board?: 1; settings?: 1 }));
 vi.mock("@tanstack/react-router", async (load) => ({
   ...await load<typeof import("@tanstack/react-router")>(),
   useSearch: () => location,
@@ -123,6 +123,7 @@ beforeEach(() => {
   delete location.activity;
   delete location.board;
   delete location.settings;
+  delete location.workflows;
   login("first");
   seen.length = 0;
   keys.length = 0;
@@ -1485,6 +1486,28 @@ it("shows reported facts literally including zero, false and missing ones", asyn
   }
   expect(within(section).getByText("<a>Arrival</a>")).toBeVisible();
   expect(section.querySelector("a, b")).toBeNull();
+});
+
+it("ignores a workflow link when the personal feature is off", async () => {
+  location.workflows = 1;
+  show();
+  const tabs = await screen.findByRole("navigation", { name: "Workspace view" });
+  expect(within(tabs).getAllByRole("link")).toHaveLength(4);
+  expect(screen.queryByText("Workflows")).toBeNull();
+  expect(seen.some(path => path.includes("contract"))).toBe(false);
+});
+
+it("opens the workflow preview only for an enabled workspace reader", async () => {
+  location.workflows = 1;
+  const user = useAuthStore.getState().user!;
+  useAuthStore.setState({ user: { ...user, capabilities: { ...user.capabilities!,
+    enabled_features: ["assistant:workspaces", "assistant:workspace-contracts"],
+  } } });
+  show();
+  expect(await screen.findByText("Example data. Changes stay on this page.")).toBeVisible();
+  expect(screen.getByRole("link", { name: "Workflows" })).toHaveAttribute("href", expect.stringContaining("workflows=1"));
+  expect(seen.some(path => path.includes("contract"))).toBe(false);
+  expect(actions).toEqual([]);
 });
 
 it("keeps the view tabs in a row of their own in every view", async () => {

@@ -39,7 +39,7 @@ the required identity in the target environment. A followed flag never replaces 
 that a part needs.
 
 The personal flag `assistant:workspace-contracts` is off by default and
-independent of `assistant:guild`. It is reserved for the contracts pages,
+independent of `assistant:guild`. It enables the [Workflows pages](05-frontend-ui.md#workspaces),
 which also require [`assistant:workspaces`](#assistant-workspaces).
 
 [Readiness](../SECURITY_ROLLOUT_READINESS.md) advertises `assistant:guild-v1`
@@ -90,6 +90,17 @@ runtime. It checks the owner turn again before returning the projection.
 The receiver verifies each candidate and returns accessible workspaces,
 effective roles, entry state and organizations eligible for creation. NyxID
 supplies organization names. No browser input selects the subject or candidates.
+
+The **Workflows** preview uses local examples only. It makes no contract
+requests and grants no authority. Only a built version with a matching
+source hash, a positive proof result and a nonempty set of proven promises
+can show **Proven**. A shared copy needs its own build in the destination
+workspace. Approval binds the exact version hash to roles and checks.
+People making a decision must be active members or higher. Command agents
+need both `commands` in `supports` and the exact `command:<name>` capability.
+They cannot fill ordinary roles. The run graph uses `state` for status and
+`ordered_in` for the outline state number. A mismatched graph or verification
+cannot describe the current run.
 
 The [workspace chat panel](05-frontend-ui.md#workspaces) can identify the
 open workspace and work item for one private, first-party owner message.

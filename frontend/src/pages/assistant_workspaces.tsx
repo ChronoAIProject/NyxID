@@ -37,7 +37,7 @@ import { PersonalWorkspaceAgents, WorkspaceShareActions, WorkspaceAgentPicker, W
 import { toast } from "sonner";
 import { LimitHold } from "@/components/assistant/workspace-activity/room";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
-import { Columns3, History, List, Network, ArrowLeft, Bot, Building2, CheckCircle2, ChevronRight, Circle, CircleDashed, CircleDot, Clock3, Layers3, Plus, UserRound } from "lucide-react";
+import { Columns3, GitBranch, History, List, Network, ArrowLeft, Bot, Building2, CheckCircle2, ChevronRight, Circle, CircleDashed, CircleDot, Clock3, Layers3, Plus, UserRound } from "lucide-react";
 import { RecurringWork, RecurringReview } from "@/components/assistant/workspace-recurring";
 import { AgentSwitch } from "@/components/assistant/workspace-switch";
 import { PeopleRoles } from "@/components/assistant/workspace-roles";
@@ -64,15 +64,21 @@ import * as schema from "@/schemas/assistant_workspaces";
 import type { Access, Action, Actor, Agent, Decision, Department, Item, Membership, Question } from "@/schemas/assistant_workspaces";
 
 const Activity = lazy(() => import("@/components/assistant/workspace-activity"));
+const Workflows = lazy(() => import("@/components/assistant/workspace-workflows"));
 const WorkspaceMap = lazy(() => import("@/components/assistant/workspace-map"));
 const WorkspaceBoard = lazy(() => import("@/components/assistant/workspace-board"));
 const route = "/assistant/workspaces";
 
-function BoardSwitch({ workspace, tasks = false, map = false, activity = false }: { workspace: string; tasks?: boolean; map?: boolean; activity?: boolean }) {
+function BoardSwitch({ workspace, tasks = false, map = false, activity = false, workflows = false }: {
+  workspace: string; tasks?: boolean; map?: boolean; activity?: boolean; workflows?: boolean;
+}) {
+  const contracts = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_CONTRACTS);
   const style = (active: boolean) => `flex items-center gap-1.5 rounded-full px-3 py-1.5 type-secondary-emphasis focus-visible:outline-2 focus-visible:outline-violet-deep ${active ? "bg-lilac-soft text-violet-deep" : "text-muted-foreground hover:bg-overlay"}`;
   // A row of its own right under the name: the buttons beside the name differ between the views and must not move the tabs.
-  return <div className="@container w-full xl:order-last"><nav aria-label={translateUi("Workspace view")} className="flex w-fit gap-1 rounded-full border border-hairline p-1 @max-xs:[&_svg]:hidden">
-    <Link className={style(!tasks && !map && !activity)} to={route} search={{ workspace }} aria-current={!tasks && !map && !activity ? "page" : undefined}>
+  return <div className="@container w-full xl:order-last"><nav aria-label={translateUi("Workspace view")} className={contracts
+    ? "flex w-fit max-w-full flex-wrap gap-1 rounded-2xl border border-hairline p-1 @sm:rounded-full @max-lg:[&_svg]:hidden @max-sm:[&_a]:px-1.5"
+    : "flex w-fit gap-1 rounded-full border border-hairline p-1 @max-xs:[&_svg]:hidden"}>
+    <Link className={style(!tasks && !map && !activity && !workflows)} to={route} search={{ workspace }} aria-current={!tasks && !map && !activity && !workflows ? "page" : undefined}>
       <List className="size-4" />{translateUi("List")}
     </Link>
     <Link className={style(tasks)} to={route} search={{ workspace, board: 1 }} aria-current={tasks ? "page" : undefined}>
@@ -84,6 +90,9 @@ function BoardSwitch({ workspace, tasks = false, map = false, activity = false }
     <Link className={style(activity)} to={route} search={{ workspace, activity: 1 }} aria-current={activity ? "page" : undefined}>
       <History className="size-4" />{translateUi("Activity")}
     </Link>
+    {contracts && <Link className={style(workflows)} to={route} search={{ workspace, workflows: 1 }} aria-current={workflows ? "page" : undefined}>
+      <GitBranch className="size-4" />{translateUi("Workflows")}
+    </Link>}
   </nav></div>;
 }
 const secondary = "type-secondary text-text-tertiary";
@@ -418,7 +427,8 @@ function WorkspaceList({ places, organizations, session }: { session?: Session; 
 }
 
 function Workspace({ board, item, recurring }: { board: Board; item?: string; recurring?: boolean }) {
-  const { map, tree, activity, board: tasks } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
+  const contracts = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_CONTRACTS);
+  const { map, tree, activity, board: tasks, workflows } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
   const directory = useWorkspaceRead({ user: board.user, revision: board.revision, view: "mine" }, schema.directory);
   const info = useWorkspaceRead({ ...board, view: "workspace" }, schema.workspace);
   const work = useWorkspacePages({ ...board, view: "work", cacheScope: map === "team" ? "team" : undefined }, schema.workItem);
@@ -431,7 +441,7 @@ function Workspace({ board, item, recurring }: { board: Board; item?: string; re
     useReadRefused(directory, { accessOnly: true }) && directory,
   ].filter(query => query !== false);
   // Keep the view's readers mounted so Retry can resume their failed cursors.
-  const overview = map || (tasks && !item && !activity);
+  const overview = !(contracts && workflows) && (map || (tasks && !item && !activity));
   if (refused.length && (!info.data || !work.data || !overview)) return <>
     <Back>{translateUi("Workspaces")}</Back><WorkspaceRefusal reads={refused} problem={problem} />
   </>;
@@ -453,7 +463,14 @@ function Workspace({ board, item, recurring }: { board: Board; item?: string; re
       {work.isError && !nextPage && !map && !activity && <Feedback query={work} />}
     </>}
     <CapacityVisible active={!stopped && state === "active"} canReview={canReview}>
-    {map ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
+    {contracts && workflows ? <div className="min-w-0 space-y-5">
+      <Back>{translateUi("Workspaces")}</Back>
+      <h1 className={heading}>{info.data.name}</h1>
+      <BoardSwitch workspace={board.workspace} workflows />
+      <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
+        <Workflows board={board} role={role} writable={state === "active" && !stopped} />
+      </Suspense>
+    </div> : map ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
       <WorkspaceMap refused={refused} organization={directory.data?.organizations[info.data.owner.id ?? ""]} board={board} mode={map} tree={!!tree} selected={map === "work" ? item : undefined}
         work={work} workspace={info.data} role={role} identity={identity} canRespond={canRespond} label={label} problem={problem}
         header={<><div className="min-w-0"><div className={secondary}>{ownerLabel(info.data.owner)}{role && ` · ${label(role)}`}{info.data.state !== "active" && ` · ${label(info.data.state)}`}</div>

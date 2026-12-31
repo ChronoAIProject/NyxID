@@ -928,12 +928,13 @@ const assistantWorkspacesRoute = createRoute({
   getParentRoute: () => assistantLayout,
   beforeLoad: standaloneAuthBeforeLoad,
   validateSearch: withAccountPanelSearch((search: Record<string, unknown>): {
-    workspace?: string; recurring?: string; item?: string; ask?: string; comment?: string; map?: "team" | "work"; tree?: true; activity?: 1; board?: 1; settings?: 1; chat?: string;
+    workspace?: string; recurring?: string; item?: string; ask?: string; comment?: string; map?: "team" | "work"; tree?: true; activity?: 1; workflows?: 1; board?: 1; settings?: 1; chat?: string;
   } => ({
     ...(typeof search.chat === "string" && workspaceChatSearch(search.chat) ? { chat: search.chat } : {}),
     ...(typeof search.comment === "string" ? { comment: search.comment } : {}),
     ...(typeof search.ask === "string" ? { ask: search.ask } : {}),
     ...(typeof search.recurring === "string" ? { recurring: search.recurring } : {}),
+    ...(search.workflows === 1 ? { workflows: 1 as const } : {}),
     ...(search.activity === 1 ? { activity: 1 as const } : {}),
     ...(search.settings === 1 ? { settings: 1 as const } : {}),
     ...(search.board === 1 ? { board: 1 as const } : {}),
