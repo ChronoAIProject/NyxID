@@ -594,8 +594,9 @@ async fn admission_commands_batch_org_slug_candidates() {
 }
 #[tokio::test]
 async fn admission_commands_chat() {
-    // The organization has no matching connection, so admission skips its profile.
-    Box::pin(admission_case(Route::Chat, 205)).await;
+    // Each direct tool check authenticates the live thread once and uses
+    // the active connection to establish both binding and route ownership.
+    Box::pin(admission_case(Route::Chat, 134)).await;
 }
 #[tokio::test]
 async fn admission_commands_mcp() {
