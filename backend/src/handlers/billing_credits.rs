@@ -124,6 +124,9 @@ pub struct CreditGrantResponse {
     pub service_limits: Vec<ServiceLimitResponse>,
     pub reclaimed: String,
     pub terminal_amount: String,
+    /// Exact net usage after all returns, including those sent to write-off.
+    #[schema(required = false)]
+    pub used: String,
     pub held: String,
     pub available: String,
     pub revoke_requested_at: Option<DateTime<Utc>>,
@@ -809,6 +812,7 @@ pub(super) fn grant_response(
         })
         .collect::<AppResult<Vec<_>>>()?;
     Ok(CreditGrantResponse {
+        used: grant.net_consumption()?.to_string(),
         id: grant.id,
         batch_id: grant.batch_id,
         schedule_id,

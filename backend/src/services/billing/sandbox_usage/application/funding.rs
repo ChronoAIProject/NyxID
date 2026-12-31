@@ -372,6 +372,11 @@ async fn change_grant(
         if spend {
             return Err(Error::Unavailable);
         }
+        // Preserve the original terminal movement for journal recovery.
+        fields.insert(
+            "written_off_returns",
+            grant.written_off_returns.checked_sub(share.amount)?,
+        );
         let kind = if revoked {
             "grant_revoked"
         } else {

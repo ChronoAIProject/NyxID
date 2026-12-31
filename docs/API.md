@@ -11658,7 +11658,9 @@ are ceilings inside a shared total, not earmarked pots; unspecified eligible
 services remain unrestricted. Returned rules include exact limit/consumed/raw
 reserved/additive held values and canonical members. Grant responses preserve
 legacy fields and add exact `held`, `terminal_amount`, `reclaimed`, pending reclaim
-and rule details. Money supports twelve fractional digits without JSON-number loss.
+and rule details. The optional exact decimal string `used` gives net consumption
+after returns, excluding transfers and any unspent terminal amount. Older
+servers omit it. Money supports twelve fractional digits without JSON-number loss.
 
 An actor-scoped request UUID freezes payload and recipients. Retrying the same
 payload resumes safely; reusing the UUID for different settings returns conflict.

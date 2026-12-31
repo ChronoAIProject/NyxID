@@ -774,6 +774,7 @@ async fn gift_race_split_replay_and_fractional_refund() {
     assert!(billing.apply_sandbox_usage().await.unwrap());
     let expired = grants.find_one(doc! {}).await.unwrap().unwrap();
     assert_eq!(expired.remaining, after.remaining);
+    assert_eq!(expired.net_consumption().unwrap().pico(), 6_000_000);
     assert_eq!(expired.service_limits[0].consumed.pico(), 6_000_000);
     assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 2_560_000);
     assert_eq!(

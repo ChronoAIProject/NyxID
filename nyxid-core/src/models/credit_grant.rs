@@ -1,4 +1,4 @@
-use crate::models::credits::Credits;
+use crate::models::credits::{Credits, CreditsError};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -122,6 +122,10 @@ crate::exact_credit_model! {
         #[serde(with = "crate::models::credits::whole")]
         #[serde(rename = "terminal_amount", alias = "terminal_amount_micros")]
         pub terminal_amount: Credits,
+        /// Usage reversed after the allocation stopped accepting returns.
+        /// Separate from the original terminal movement used by recovery.
+        #[serde(default, with = "crate::models::credits::whole", skip_serializing_if = "is_zero")]
+        pub written_off_returns: Credits,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub active_settlement: Option<CreditGrantSettlementLock>,
         #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
@@ -138,5 +142,19 @@ crate::exact_credit_model! {
         pub revoke_requested_at: Option<DateTime<Utc>>,
         #[serde(default)]
         pub revoke_requested_by: Option<String>,
+    }
+}
+
+fn is_zero(value: &Credits) -> bool {
+    *value == Credits::ZERO
+}
+
+impl CreditGrant {
+    pub fn net_consumption(&self) -> Result<Credits, CreditsError> {
+        self.amount
+            .checked_sub(self.remaining)?
+            .checked_sub(self.transferred_out)?
+            .checked_sub(self.terminal_amount)?
+            .checked_sub(self.written_off_returns)
     }
 }

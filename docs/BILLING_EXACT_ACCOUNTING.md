@@ -265,6 +265,15 @@ Ordinary and durable public/pool/managed admission commit total/rule holds, allo
 
 Sandbox corrections reverse the original consumption. A return that the original allocation can no longer accept goes to the corresponding write-off account. Its wallet share is calculated separately.
 
+The grant response reports exact net consumption in `used`. A return to an
+open allocation increases `remaining`. A return to a closed allocation adds
+to `written_off_returns` in the same transaction as the write-off. This
+counter defaults to zero and leaves the original `terminal_amount` intact
+for recovery. Net consumption is the issued amount less remaining credit,
+transfers out, the original terminal movement and returns sent to write-off.
+The table uses the previous balance calculation only for older responses
+without `used`.
+
 Resource lock acquisition checks durable operation history and writes the usage row under its immutable invocation claim in the same transaction. Takeover drains locks for the usage, including exhausted resources, before recomputing coverage. Allowance and grant coverage comes from recorded histories, so a competing consumer reducing an extra operation cannot reduce wallet funding incorrectly. New admissions cannot create a hold without recoverable usage intent. Dropping the last request owner before forwarding releases its hold immediately;
 the abandonment sweep remains the backstop. Never-forwarded cancellation and abandonment commit the terminal meter transition and exact tax-inclusive wallet hold release in one transaction; benefit release then resumes through its existing operation locks and history. Old binaries retain the separate-write release gap during rollout or rollback. The account runner also compares reservation counters with live meter holds; it returns a persistent, unlocked wallet excess after two unchanged scheduled observations as described below.
 

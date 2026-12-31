@@ -253,18 +253,36 @@ async fn returns_to_closed_allocations_balance_the_writeoff() {
     let cap = Credits::from_pico(10_000_000).unwrap();
     for (amount, status) in [
         (Credits::from_whole(1), CreditGrantStatus::Revoked),
+        (Credits::from_whole(1), CreditGrantStatus::Expired),
         (cap, CreditGrantStatus::Consumed),
     ] {
         let f = fixture("sandbox_return_postings").await;
         let (producer, billing, mut event, bytes, statement) = ready_fact(&f).await;
         issue(&f, amount, cap).await;
         assert!(billing.apply_sandbox_usage().await.unwrap());
-        let closed = grants::request_revoke_grant(&f.db, "gift", Some("admin"))
-            .await
-            .unwrap();
+        let gifts = f.db.collection::<CreditGrant>(GRANTS);
+        let closed = if status == CreditGrantStatus::Expired {
+            gifts
+                .update_one(
+                    doc! {"_id":"gift"},
+                    doc! {"$set":{"expires_at":bson::DateTime::now()}},
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                grants::expire_due_grants(&f.db, Utc::now()).await.unwrap(),
+                1
+            );
+            gifts.find_one(doc! {"_id":"gift"}).await.unwrap().unwrap()
+        } else {
+            grants::request_revoke_grant(&f.db, "gift", Some("admin"))
+                .await
+                .unwrap()
+        };
         assert_eq!(closed.status, status);
         assert_eq!(closed.remaining, Credits::ZERO);
         assert_eq!(closed.service_limits[0].consumed, cap);
+        assert_eq!(closed.net_consumption().unwrap(), cap);
 
         revise_event(&mut event, &bytes, 2, 800, 256);
         let correction = serde_json::to_vec(&event).unwrap();
@@ -276,19 +294,22 @@ async fn returns_to_closed_allocations_balance_the_writeoff() {
         )
         .await;
         assert!(billing.apply_sandbox_usage().await.unwrap());
-        let after =
-            f.db.collection::<CreditGrant>(GRANTS)
-                .find_one(doc! {"_id":"gift"})
-                .await
-                .unwrap()
-                .unwrap();
+        let after = gifts.find_one(doc! {"_id":"gift"}).await.unwrap().unwrap();
+        assert_eq!(after.terminal_amount, closed.terminal_amount);
+        assert_eq!(after.written_off_returns.pico(), 2_000_000);
+        assert_eq!(after.net_consumption().unwrap().pico(), 8_000_000);
         assert_eq!(after.status, status);
         assert_eq!(after.remaining, Credits::ZERO);
         assert_eq!(after.service_limits[0].consumed.pico(), 8_000_000);
         assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 2_560_000);
         let totals = balances(&f).await;
         assert_eq!(totals["grant:gift"], 0);
-        assert_eq!(totals["writeoff:grant_revoked"], amount.pico() - 8_000_000);
+        let account = if status == CreditGrantStatus::Expired {
+            "writeoff:grant_expired"
+        } else {
+            "writeoff:grant_revoked"
+        };
+        assert_eq!(totals[account], amount.pico() - 8_000_000);
         f.db.drop().await.unwrap();
     }
 }
