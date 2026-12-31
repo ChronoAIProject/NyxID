@@ -749,9 +749,12 @@ test("two windows keep the saved writer visible when the editor window also appr
   const writer = await choose(choices[1]!);
   const closed = writer.waitForEvent("close");
   await writer.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+  await expect(writer.getByRole("button", { name: "Approve" })).toBeEnabled();
   await writer.getByRole("button", { name: "Approve" }).click();
+  await expect.poll(() => approved).toEqual(["b"]);
   await closed;
   await editor.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+  await expect(editor.getByRole("button", { name: "Approve" })).toBeEnabled();
   await editor.getByRole("button", { name: "Approve" }).click();
   await expect(editor.getByText("Already decided: writer")).toBeVisible();
   await expect(editor.getByRole("article")).toContainText("writer");
@@ -806,6 +809,17 @@ test("a mixed refusal shows the saved restriction and the rejected widening", as
   await expect(article).toContainText("Who can assign work · Only me");
   await expect(article).toContainText("Not applied · Everyone in this workspace");
   await expect(page.getByRole("button", { name: "Approve" })).toHaveCount(0);
+});
+
+test("a refused first share leaves the specialist unshared", async ({ page }) => {
+  const state = await setup(page);
+  Object.assign(state.request, { status: "failed", reason_code: "registration_refused", digest: undefined,
+    requests: [specialistRequest("shareSpecialist")] });
+  await page.goto(path("requests"));
+  const article = page.getByRole("article");
+  await expect(article).toContainText("Not shared with this workspace");
+  await expect(article).toContainText("Not applied");
+  await expect(article).not.toContainText("Saved in NyxID");
 });
 
 test("a paused specialist remains visible but cannot be picked among many choices", async ({ page }) => {
