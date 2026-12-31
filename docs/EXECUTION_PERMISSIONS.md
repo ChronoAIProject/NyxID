@@ -237,6 +237,14 @@ permissions are never spliced. Marked in-flight work rechecks enrollment and bot
 readiness capabilities before dispatch, including a gap independently allowed by
 the legacy gates. Disabling cannot downgrade already admitted coverage to Full.
 
+Each live enrollment check outside a transaction reads the active person and
+bounded memberships together before resolving overrides. At each gate the two
+readiness checks share current fleet evidence and test their own activation and
+support. Admission batches the authority selectors by dependency, preserving
+empty sets, membership limits and row order. The transaction still compares
+and fences each selector independently. No admission snapshot replaces the
+dispatch check.
+
 ### Adapter boundary
 
 | Adapter | Dispatch behavior |

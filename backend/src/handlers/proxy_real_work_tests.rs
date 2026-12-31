@@ -631,6 +631,41 @@ async fn platform_model_refuses_node_attachment_after_forwarded() {
     Box::pin(platform_model_case(Some(ModelChange::AttachNode))).await;
 }
 
+fn verify_permission_reads(observed: &Commands) {
+    assert!(observed.sent && observed.pending.is_empty());
+    let ops = &observed.started;
+    let at = |name: &str| {
+        ops.iter()
+            .position(|(_, cmd)| cmd == name)
+            .unwrap_or_else(|| panic!("missing {name}: {observed:?}"))
+    };
+    let start = at("find service_endpoints") + 1;
+    let end = at("find approval_grants") + 1;
+    let end = end
+        + ops[end..]
+            .iter()
+            .position(|(_, cmd)| cmd == "find assistant_conversations")
+            .unwrap();
+    assert!(end - start <= 16, "permission admission: {observed:?}");
+    let drain = ops
+        .iter()
+        .rposition(|(_, cmd)| cmd == "aggregate users")
+        .unwrap();
+    assert!(
+        drain > at("update usage_meter") && ops.len() - drain <= 7,
+        "permission drain: {observed:?}"
+    );
+    for block in [&ops[start..end], &ops[drain..]] {
+        for expected in [
+            "find security_replicas",
+            "find security_rollouts",
+            "find feature_flag_overrides",
+        ] {
+            assert!(block.iter().any(|(_, cmd)| cmd == expected), "{observed:?}");
+        }
+    }
+}
+
 async fn platform_model_case(change: Option<ModelChange>) {
     use crate::billing_integration_tests::{FakeLago, billing_service, create_usage_index, rate};
     use crate::models::{billing_wallet::BillingWallet, credits::Credits};
@@ -745,14 +780,16 @@ async fn platform_model_case(change: Option<ModelChange>) {
         .unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
     let router = super::super::curation_tests::router(&f.state);
-    let request = axum::http::Request::post(format!("/api/v1/proxy/s/{}/responses", model.slug))
-        .header("authorization", format!("Bearer {}", key.as_str()))
-        .header("content-type", "application/json")
-        .body(axum::body::Body::from(
-            json!({"model":"gpt-5.6-sol","input":"hello","store":false}).to_string(),
-        ))
-        .unwrap();
-    let pending = ADMISSION.scope((), router.oneshot(request));
+    let request = || {
+        axum::http::Request::post(format!("/api/v1/proxy/s/{}/responses", model.slug))
+            .header("authorization", format!("Bearer {}", key.as_str()))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({"model":"gpt-5.6-sol","input":"hello","store":false}).to_string(),
+            ))
+            .unwrap()
+    };
+    let pending = ADMISSION.scope((), router.clone().oneshot(request()));
     tokio::pin!(pending);
     let wallets = db.collection::<BillingWallet>("billing_wallet");
     let meters = db.collection::<Document>("usage_meter");
@@ -820,6 +857,21 @@ async fn platform_model_case(change: Option<ModelChange>) {
         .await
         .unwrap();
     let observed = std::mem::take(&mut *commands.lock().unwrap());
+    if change.is_none() {
+        verify_permission_reads(&observed);
+        for _ in 0..2 {
+            let response = ADMISSION
+                .scope((), router.clone().oneshot(request()))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            axum::body::to_bytes(response.into_body(), 1_000_000)
+                .await
+                .unwrap();
+            let repeat = std::mem::take(&mut *commands.lock().unwrap());
+            verify_permission_reads(&repeat);
+        }
+    }
     server.abort();
     if let Some(change) = change {
         assert!(status.is_client_error(), "{change:?}: {status}");

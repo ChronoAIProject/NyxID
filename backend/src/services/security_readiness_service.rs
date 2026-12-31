@@ -774,6 +774,18 @@ async fn report_with_declarations(
     capability: &str,
 ) -> AppResult<(Readiness, bool)> {
     let rows = rows(db).await?;
+    let (cutover, activations) = rollout_state(db, &[capability]).await?;
+    assess_report(db, local, capability, &rows, cutover, &activations).await
+}
+
+async fn assess_report(
+    db: &Database,
+    local: &Runtime,
+    capability: &str,
+    rows: &[SecurityReplica],
+    cutover: bool,
+    activations: &BTreeMap<String, DateTime<Utc>>,
+) -> AppResult<(Readiness, bool)> {
     // False is the historical default and cannot distinguish an explicit false
     // from an unset env. Only a roster or a positive drain assertion declares
     // something to compare; an entirely undeclared fleet is a supported default.
@@ -782,8 +794,7 @@ async fn report_with_declarations(
         || rows
             .iter()
             .any(|row| !row.expected_replicas.is_empty() || row.drained);
-    let (cutover, activations) = rollout_state(db, &[capability]).await?;
-    let mut report = assess(&rows, local, capability, cutover, Utc::now());
+    let mut report = assess(rows, local, capability, cutover, Utc::now());
     inventory(db, capability, &mut report).await?;
     if report.serving_blockers.is_empty() && !activations.contains_key(capability) {
         report.activation_pending_seconds = local.pending_seconds(capability, Instant::now());
@@ -1054,10 +1065,38 @@ async fn serving_report_for(
     capability: &str,
 ) -> AppResult<Readiness> {
     let (report, declared) = report_with_declarations(db, local, capability).await?;
-    if declared && report.serving_with_roster_warnings && OBSERVATIONAL.try_with(|_| ()).is_err() {
-        diagnostics::warn(db, capability, &report);
-    }
+    warn_if_declared(db, capability, &report, declared);
     Ok(report)
+}
+
+fn warn_if_declared(db: &Database, capability: &str, report: &Readiness, declared: bool) {
+    if declared && report.serving_with_roster_warnings && OBSERVATIONAL.try_with(|_| ()).is_err() {
+        diagnostics::warn(db, capability, report);
+    }
+}
+
+/// Share only the fleet evidence for this gate. Check the enforcement and
+/// reader contracts independently, including both activation records.
+pub(super) async fn require_execution_serving(db: &Database) -> AppResult<()> {
+    let capabilities = [
+        super::execution_permission_dispatch::READINESS,
+        super::feature_flag_service::EXECUTION_PERMISSIONS_FLAG_KEY,
+    ];
+    if !capabilities.iter().all(|cap| known_capability(cap)) {
+        return Err(AppError::SecurityReadinessUnavailable);
+    }
+    let local = runtime()?;
+    let rows = rows(db).await?;
+    let (cutover, activations) = rollout_state(db, &capabilities).await?;
+    for capability in capabilities {
+        let (report, declared) =
+            assess_report(db, local, capability, &rows, cutover, &activations).await?;
+        warn_if_declared(db, capability, &report, declared);
+        if !report.serving_ready {
+            return Err(AppError::SecurityReadinessUnavailable);
+        }
+    }
+    Ok(())
 }
 
 fn known_capability(capability: &str) -> bool {

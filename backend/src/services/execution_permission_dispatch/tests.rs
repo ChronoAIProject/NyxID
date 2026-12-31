@@ -1847,6 +1847,25 @@ async fn enrollment_disable_fences_even_an_admitted_legacy_gap() {
     assert!(target.execution_permission.is_none());
     let context = target.execution_request.as_ref().unwrap();
     context.check_drain().await.unwrap();
+    use super::super::security_readiness_service as readiness;
+    let other = readiness::overlapping_test_replica(&f.state.db).await;
+    for capability in [
+        READINESS,
+        super::super::feature_flag_service::EXECUTION_PERMISSIONS_FLAG_KEY,
+    ] {
+        readiness::remove_test_replica_capability(&f.state.db, &other, capability).await;
+        assert!(matches!(
+            context.check_drain().await,
+            Err(AppError::SecurityReadinessUnavailable)
+        ));
+        f.state
+            .db
+            .collection::<Document>("security_replicas")
+            .replace_one(doc! {"_id":&other.id}, bson::to_document(&other).unwrap())
+            .await
+            .unwrap();
+        context.check_drain().await.unwrap();
+    }
     f.enroll(false).await;
     assert!(context.check_drain().await.is_err());
     assert!(f.server.received_requests().await.unwrap().is_empty());

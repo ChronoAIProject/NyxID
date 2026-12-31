@@ -74,12 +74,12 @@ async fn memberships(
     } else {
         query.await?.try_collect().await?
     };
-    if rows.len() > MAX_MEMBERSHIPS {
-        return Ok(None);
-    }
-    Ok(Some(
-        rows.into_iter().map(|m| (m.org_user_id, m.role)).collect(),
-    ))
+    Ok(membership_scopes(rows))
+}
+
+fn membership_scopes(rows: Vec<OrgMembership>) -> Option<Vec<(String, OrgRole)>> {
+    (rows.len() <= MAX_MEMBERSHIPS)
+        .then(|| rows.into_iter().map(|m| (m.org_user_id, m.role)).collect())
 }
 
 async fn rows(
@@ -121,14 +121,25 @@ async fn rows(
 }
 
 // A personal override wins even if the lower-precedence org set overflows.
-// Keep the common path at three reads; this extra lookup is only for overflow.
+// The additional personal lookup is only needed for overflow.
 async fn scoped_enabled(
     db: &Database,
     actor: &str,
     include_global: bool,
     mut session: Option<&mut ClientSession>,
 ) -> AppResult<Option<bool>> {
-    if let Some(memberships) = memberships(db, actor, session.as_deref_mut()).await?
+    let scopes = memberships(db, actor, session.as_deref_mut()).await?;
+    resolve_scopes(db, actor, include_global, scopes, session).await
+}
+
+async fn resolve_scopes(
+    db: &Database,
+    actor: &str,
+    include_global: bool,
+    scopes: Option<Vec<(String, OrgRole)>>,
+    mut session: Option<&mut ClientSession>,
+) -> AppResult<Option<bool>> {
+    if let Some(memberships) = scopes
         && let Some(rows) = rows(db, actor, &memberships, session.as_deref_mut()).await?
     {
         return Ok(Some(resolve(&rows, &memberships, actor, include_global)));
@@ -154,9 +165,46 @@ pub(crate) async fn live_enabled(
     mut session: Option<&mut ClientSession>,
 ) -> AppResult<bool> {
     let collection = db.collection::<Document>(USERS);
-    let query = collection.find_one(doc! {
+    let active_filter = doc! {
         "_id":actor,"user_type":"person","is_active":true,"platform_personal_deleting":{"$ne":true}
-    }).projection(doc! {"_id":1}).max_time(READ_TIMEOUT);
+    };
+    if session.is_none() {
+        // Only the active person contributes scopes. Keep the same limit,
+        // typed validation and personal override precedence as the session path.
+        #[derive(serde::Deserialize)]
+        struct ActivePerson {
+            memberships: Option<Vec<OrgMembership>>,
+        }
+        let pipeline = [
+            doc! {"$match":&active_filter},
+            doc! {"$project":{"_id":1}},
+            doc! {"$lookup":{"from":MEMBERSHIPS,"pipeline":[
+                {"$match":{"member_user_id":actor,"revoked_at":null}},
+                {"$limit":MAX_MEMBERSHIPS as i64+1}
+            ],"as":"memberships"}},
+            doc! {"$project":{"memberships":{"$cond":[{"$lt":[{"$bsonSize":"$$ROOT"},16*1024*1024]},"$memberships",null]}}},
+        ];
+        let Some(person) = collection
+            .aggregate(pipeline)
+            .max_time(READ_TIMEOUT)
+            .with_type::<ActivePerson>()
+            .await?
+            .try_next()
+            .await?
+        else {
+            return Ok(false);
+        };
+        if let Some(memberships) = person.memberships {
+            let scopes = membership_scopes(memberships);
+            return resolve_scopes(db, actor, true, scopes, None)
+                .await?
+                .ok_or_else(limit_error);
+        }
+    }
+    let query = collection
+        .find_one(active_filter)
+        .projection(doc! {"_id":1})
+        .max_time(READ_TIMEOUT);
     let active = if let Some(tx) = session.as_deref_mut() {
         query.session(tx).await?
     } else {

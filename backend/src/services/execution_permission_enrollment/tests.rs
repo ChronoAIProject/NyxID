@@ -651,7 +651,7 @@ async fn live_read_budget_is_constant_and_ordinary_snapshot_checks_issue_zero_co
     }
     assert!(captured.lock().unwrap().is_empty());
     assert!(live_enabled(&db, &f.person, None).await.unwrap());
-    assert_eq!(*captured.lock().unwrap(), vec!["find", "find", "find"]);
+    assert_eq!(*captured.lock().unwrap(), vec!["aggregate", "find"]);
     f.db.drop().await.unwrap();
 }
 
