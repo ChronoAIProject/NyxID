@@ -152,8 +152,8 @@ async fn owner_selection_rejects_changed_catalog_but_leaves_other_families_unpin
 
 #[tokio::test]
 async fn missing_preferred_endpoint_does_not_admit_another_account() {
-    let f = orchestrator_fixture("missing_preferred_endpoint").await;
-    let db = &f.state.db;
+    let mut f = orchestrator_fixture("missing_preferred_endpoint").await;
+    let db = f.state.db.clone();
     let catalog = catalog(&f).await;
     let first = connection(&f, &f.owner, "first", Some(&catalog)).await;
     let second = connection(&f, &f.owner, "second", Some(&catalog)).await;
@@ -162,7 +162,7 @@ async fn missing_preferred_endpoint_does_not_admit_another_account() {
     db.collection::<Document>("service_preferences").insert_one(doc! {
         "_id":&f.owner,"ordered":[&first,&second,&third],"created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
     }).await.unwrap();
-    let service = crate::services::user_service_service::find_user_service_by_id(db, &first)
+    let service = crate::services::user_service_service::find_user_service_by_id(&db, &first)
         .await
         .unwrap()
         .unwrap();
@@ -170,13 +170,21 @@ async fn missing_preferred_endpoint_does_not_admit_another_account() {
         .delete_one(doc! {"_id":service.endpoint_id})
         .await
         .unwrap();
-    for (id, owner) in [(&second, &f.owner), (&third, &org)] {
+    for (id, owner, idle) in [
+        (&second, f.owner.clone(), false),
+        (&third, org, false),
+        (&second, f.owner.clone(), true),
+    ] {
+        if idle {
+            compatibility::flag(&f, false).await;
+            compatibility::idle(&mut f).await;
+        }
         let decision = check(
-            db,
+            &db,
             &f.state.node_ws_manager,
             &f.chat,
             id,
-            owner,
+            &owner,
             &json!({"kind":"raw_inference","model":"m","provider":catalog}),
             acks::ActionFacts::of(acks::OwnerActionClass::Read),
             None,
@@ -189,6 +197,77 @@ async fn missing_preferred_endpoint_does_not_admit_another_account() {
         .await;
         assert!(
             matches!(decision, Err(AppError::NotFound(message)) if message == "Service destination unavailable")
+        );
+    }
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn retained_user_keys_never_rank_or_disqualify_platform_routes() {
+    use crate::services::user_api_key_service::{CreateApiKeyParams, create_api_key};
+    let f = orchestrator_fixture("retained_user_key").await;
+    let catalog = catalog(&f).await;
+    let id = connection(&f, &f.owner, "platform-route", Some(&catalog)).await;
+    let credential = create_api_key(
+        &f.state.db,
+        &f.state.encryption_keys,
+        &f.owner,
+        CreateApiKeyParams {
+            label: "retained",
+            credential_type: "bearer",
+            credential: "test-only-retained",
+            access_token: None,
+            refresh_token: None,
+            token_scopes: None,
+            expires_at: None,
+            provider_config_id: None,
+            connection_id: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            status: "active",
+            source: None,
+            source_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let db = &f.state.db;
+    db.collection::<Document>("user_api_keys")
+        .update_one(
+            doc! {"_id":&credential.id},
+            doc! {"$set":{"status":"revoked"}},
+        )
+        .await
+        .unwrap();
+    let operation = json!({"kind":"raw_inference","model":"m"});
+    let services = db.collection::<UserService>("user_services");
+    for (binding, unavailable) in [("platform", false), ("user", true)] {
+        services
+            .update_one(
+                doc! {"_id":&id},
+                doc! {"$set":{
+                    "api_key_id":&credential.id,"credential_binding":binding,"auth_method":"bearer"
+                }},
+            )
+            .await
+            .unwrap();
+        let service = services.find_one(doc! {"_id":&id}).await.unwrap().unwrap();
+        let mut other = service.clone();
+        other.id = Uuid::new_v4().to_string();
+        other.credential_binding = Some("user".into());
+        assert_eq!(equivalent(&service, &other, false), binding == "user");
+        let nodes = &f.state.node_ws_manager;
+        assert_eq!(
+            verified_unavailable(db, nodes, &f.chat, &service, &operation)
+                .await
+                .unwrap(),
+            unavailable
+        );
+        assert_eq!(
+            availability::unavailable_for_selection(db, nodes, &f.chat, &service, &operation)
+                .await
+                .unwrap(),
+            unavailable
         );
     }
     db.drop().await.unwrap();

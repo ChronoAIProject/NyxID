@@ -396,11 +396,30 @@ async fn personal_priority_stops_only_at_an_eligible_target() {
     };
     // Counters cover membership discovery and saved order respectively.
     assert_eq!(discover(&a, "").await, expected(&["a"], [0, 0]));
-    assert_eq!(discover(&b, "").await, expected(&["a", "o"], [1, 1]));
+    assert_eq!(discover(&b, "").await, expected(&["a", "o"], [1, 0]));
     services.insert_one(b.clone()).await.unwrap();
     assert_eq!(discover(&a, "").await, expected(&["b", "a"], [0, 1]));
-    assert_eq!(discover(&a, "a").await, expected(&["b", "o"], [1, 1]));
+    assert_eq!(discover(&a, "a").await, expected(&["b", "o"], [1, 0]));
     assert_eq!(discover(&org, "").await, expected(&["b", "a", "o"], [1, 1]));
+    *reads.lock().unwrap() = [0, 0];
+    let mut reversed = vec![org.clone(), a.clone()];
+    resolution::order_candidates(&db, "me", &mut reversed, None)
+        .await
+        .unwrap();
+    assert_eq!(reversed[0].id, a.id);
+    for id in ["a", "o", "missing"] {
+        let mut rows = vec![org.clone(), a.clone(), b.clone()];
+        resolution::order_candidates(&db, "me", &mut rows, Some(id))
+            .await
+            .unwrap();
+        if id == "missing" {
+            assert!(rows.is_empty());
+        } else {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].id, id);
+        }
+    }
+    assert_eq!(*reads.lock().unwrap(), [0, 0]);
     db.drop().await.unwrap();
 }
 

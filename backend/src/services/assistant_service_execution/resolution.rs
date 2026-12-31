@@ -119,15 +119,11 @@ async fn resolve_implicit_tier(
             || selected_id.is_some_and(|id| rows.iter().any(|row| row.id == id))
     });
     let selected_in_group = selected_id.filter(|_| selection_applies);
-    if let Some(selected) = selected_in_group {
-        rows.retain(|row| row.id == selected);
-        if rows.is_empty() {
-            return Err(AppError::Forbidden(
-                "Selected connection is unavailable or outside current authority".into(),
-            ));
-        }
-    } else {
-        order_candidates(&state.db, &chat.user_id, &mut rows, None).await?;
+    order_candidates(&state.db, &chat.user_id, &mut rows, selected_in_group).await?;
+    if selected_in_group.is_some() && rows.is_empty() {
+        return Err(AppError::Forbidden(
+            "Selected connection is unavailable or outside current authority".into(),
+        ));
     }
     let legacy_personal = shared.is_none()
         && selected_in_group.is_none()
@@ -296,10 +292,24 @@ pub(super) async fn priority_candidates(
 pub(super) async fn order_candidates(
     db: &Database,
     owner: &str,
-    rows: &mut [UserService],
+    rows: &mut Vec<UserService>,
     selected_id: Option<&str>,
 ) -> AppResult<()> {
+    // Both implicit gateways and default model proposals must honor the
+    // selected account even when another permitted route has higher priority.
+    if let Some(id) = selected_id {
+        rows.retain(|row| row.id == id);
+        return Ok(());
+    }
     if rows.len() < 2 {
+        return Ok(());
+    }
+    // Preferences can never put an organization ahead of a personal
+    // connection. If each tier is a singleton, ownership decides the order.
+    if rows.len() == 2 && (rows[0].user_id == owner) != (rows[1].user_id == owner) {
+        if rows[1].user_id == owner {
+            rows.swap(0, 1);
+        }
         return Ok(());
     }
     let order = preferences::get(db, owner)
@@ -313,7 +323,6 @@ pub(super) async fn order_candidates(
         .collect();
     rows.sort_by_key(|row| {
         (
-            Some(row.id.as_str()) != selected_id,
             row.user_id != owner,
             positions
                 .get(row.id.as_str())
@@ -452,9 +461,7 @@ pub(crate) async fn default_model_choice(
         return Ok(None);
     }
     order_candidates(db, &chat.user_id, &mut rows, selected_id).await?;
-    let mut eligible = rows
-        .iter()
-        .filter(|r| selected_id.is_none_or(|id| r.id == id));
+    let mut eligible = rows.iter();
     let candidate = loop {
         let Some(row) = eligible.next() else {
             return Ok(None);

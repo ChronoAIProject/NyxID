@@ -99,21 +99,17 @@ fn projection_for_service<'a>(
         // platform route when it is subsequently deleted or rotated.
         let platform = crate::services::platform_key_service::binding(&service) == "platform";
         let credential = async {
-            Ok::<_, AppError>(
-                if let Some(key) = service.api_key_id.as_ref().filter(|_| !platform) {
-                    let key = db
-                        .collection::<UserApiKey>("user_api_keys")
-                        .find_one(doc! {"_id": key, "user_id": &service.user_id})
-                        .await?
-                        .ok_or_else(|| {
-                            AppError::NotFound("Service credential unavailable".into())
-                        })?;
-                    json!({"id": key.id, "owner": key.user_id, "epoch": key.credential_epoch,
+            Ok::<_, AppError>(if let Some(key) = active_user_key(&service) {
+                let key = db
+                    .collection::<UserApiKey>("user_api_keys")
+                    .find_one(doc! {"_id": key, "user_id": &service.user_id})
+                    .await?
+                    .ok_or_else(|| AppError::NotFound("Service credential unavailable".into()))?;
+                json!({"id": key.id, "owner": key.user_id, "epoch": key.credential_epoch,
             "provider": key.provider_config_id, "connection": key.connection_id, "source": key.credential_source})
-                } else {
-                    Value::Null
-                },
-            )
+            } else {
+                Value::Null
+            })
         };
         // Catalog updates, including destination/policy/publication/credential changes,
         // invalidate pending consent. Lazy OAuth refresh is intentionally absent.

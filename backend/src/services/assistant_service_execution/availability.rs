@@ -84,7 +84,7 @@ async fn unavailable(
             return Ok(true);
         }
     }
-    if let Some(id) = &service.api_key_id
+    if let Some(id) = active_user_key(service)
         && let Some(key) = db
             .collection::<UserApiKey>("user_api_keys")
             .find_one(doc! {"_id": id, "user_id": &service.user_id})

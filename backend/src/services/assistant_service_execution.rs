@@ -161,6 +161,15 @@ fn digest(value: Value) -> String {
     mcp_service::canonical_sha256(value)
 }
 
+/// A retained user key on a platform route is neither the account being
+/// used nor a source of availability evidence for the current connection.
+fn active_user_key(service: &UserService) -> Option<&str> {
+    service
+        .api_key_id
+        .as_deref()
+        .filter(|_| super::platform_key_service::binding(service) != "platform")
+}
+
 /// Alternatives must preserve account as well as destination. Shared credential
 /// identity is provable; unrelated OAuth authorizations are never equivalent just
 /// because they have the same provider or URL. Inference has no implicit account
@@ -170,7 +179,7 @@ fn equivalent(a: &UserService, b: &UserService, inference: bool) -> bool {
         && a.catalog_service_id == b.catalog_service_id
         && a.service_type == b.service_type
         && (inference
-            || (a.api_key_id.is_some() && a.api_key_id == b.api_key_id)
+            || active_user_key(a).is_some_and(|id| Some(id) == active_user_key(b))
             || (a.auth_method == "none" && b.auth_method == "none"))
 }
 
