@@ -1730,9 +1730,11 @@ it("marks the exact releasing choice on a closed decision and hides refused oper
   const node = current.graph.nodes.at(-1)!;
   node.work_item_id = item;
   node.ask_id = "ask_00000000000000000000000000";
-  planning = { revision: 2, step: { run_item_id: current.info.work_item_id, number: node.number, kind: "decide", name: node.name } };
+  node.step = versions[0]!.outline.steps.find(s => s.release)!.number;
+  planning = { revision: 2, step: { run_item_id: current.info.work_item_id, number: node.number,
+    step: node.step, version: current.info.version, kind: "decide", name: "Earlier display name" } };
   askKind = "question";
-  questionFields = { closed: true, choices: node.options };
+  questionFields = { closed: true, choices: node.options, text: "Approve the text" };
   const original = globalThis.__nyxidAssistantHttpMock!;
   globalThis.__nyxidAssistantHttpMock = request => {
     if (request.endpoint.includes("view=built_in_contracts")) return Response.json({ items: library });
@@ -1750,6 +1752,7 @@ it("marks the exact releasing choice on a closed decision and hides refused oper
   onTestFinished(async () => { await appI18n.changeLanguage("en"); });
   await act(async () => { await appI18n.changeLanguage("zh-CN"); });
   expect(await dialog.findByText(/选择.*批准.*后继续/)).toBeVisible();
+  expect(dialog.getByText("批准文稿")).toBeVisible();
   await userEvent.click(dialog.getByRole("button", { name: "批准" }));
   await userEvent.click(dialog.getByRole("button", { name: "回答" }));
   await waitFor(() => expect(actions).toContainEqual({ kind: "answer", ask: node.ask_id, text: "Approve" }));

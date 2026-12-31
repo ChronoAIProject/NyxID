@@ -31,6 +31,22 @@ fn closed_choices_keep_the_original_spelling_and_never_guess_between_matches() {
 }
 
 #[test]
+fn closed_choice_accepts_the_quotes_shown_in_the_notice() {
+    let original = "Keep “Draft”";
+    let choices = [original.to_owned()];
+    let prompt = guild::requester::choice_prompt(
+        &choices,
+        crate::models::nyxbot_channel::NoticeLanguage::English,
+    );
+    let shown = prompt.split_once('“').unwrap().1.split_once('”').unwrap().0;
+    assert_eq!(shown, r#"Keep "Draft""#);
+    assert_eq!(match_choice(&choices, shown), Some(original));
+    let ambiguous = [original.to_owned(), shown.to_owned()];
+    assert_eq!(match_choice(&ambiguous, &shown.to_lowercase()), None);
+    assert_eq!(match_choice(&ambiguous, original), Some(original));
+}
+
+#[test]
 fn only_an_exact_draft_confirmation_or_a_question_code_is_an_answer() {
     for s in [
         "yes",

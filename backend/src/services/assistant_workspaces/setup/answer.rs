@@ -280,13 +280,14 @@ pub(crate) enum Receipt {
 }
 
 fn match_choice<'a>(choices: &'a [String], reply: &str) -> Option<&'a str> {
-    // Prefer an exact answer. Never guess between two distinct choices
-    // that look the same after trimming and case conversion.
+    // Prefer an exact answer. Notices display inner curly quotes as straight
+    // quotes. Accept that spelling only if it identifies one original choice.
     if let Some(exact) = choices.iter().find(|s| *s == reply) {
         return Some(exact);
     }
-    let key = reply.trim().to_lowercase();
-    let mut matches = choices.iter().filter(|s| s.trim().to_lowercase() == key);
+    let key = |s: &str| s.trim().replace(['“', '”'], "\"").to_lowercase();
+    let reply_key = key(reply);
+    let mut matches = choices.iter().filter(|s| key(s) == reply_key);
     let choice = matches.next()?;
     matches.next().is_none().then_some(choice)
 }

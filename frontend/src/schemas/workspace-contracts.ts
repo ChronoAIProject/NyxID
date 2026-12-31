@@ -24,6 +24,7 @@ const report = { run_id: id("run").optional(), by: actor.optional() };
 const knownEvidence = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("work"), values, ...report }),
   z.object({ kind: z.literal("check"), command, exit_code: z.int(), duration_ms: count,
+    timed_out: z.boolean().optional(), argv_sha256: hash.optional(), output_bytes: count.optional(),
     output_sha256: hash, commit: commit.optional(), passed: z.boolean(), ...report }),
   z.object({ kind: z.literal("review"), approved: z.boolean(), findings: text, cut: z.boolean(), ...report }),
   z.object({ kind: z.literal("decide"), choice: text, by: actor.optional(), at }),
@@ -32,7 +33,7 @@ const evidence = z.union([knownEvidence, z.object({ kind: text })
   .refine(e => !["work", "check", "review", "decide"].includes(e.kind))
   .transform(e => ({ kind: "unknown" as const, name: e.kind }))]);
 const node = z.object({
-  id: text.min(1), number: count, kind: text, name: text, wave: count, ordered_in: number.optional(),
+  id: text.min(1), number: count, step: number.optional(), version: number.optional(), kind: text, name: text, wave: count, ordered_in: number.optional(),
   state: text, outcome: text.optional(), role: role.optional(), who: actor.optional(), waits_for: text.optional(),
   work_item_id: itemId.optional(), key: text.optional(), ask_id: id("ask").optional(), options,
   subject: z.object({ of: text, digest: hash.optional(), commit: text.optional() }).optional(),
@@ -51,15 +52,15 @@ const outline = z.object({
   roles: z.object({ name: role, about: text, never: strings, apart: text.optional(), person: z.boolean().optional() }).array(),
   limits: z.object({ steps: number.max(200), at_once: number.max(20), days: number.max(30) }),
   steps: z.object({ number, name: text, kind: text, role: role.optional(), run: command.optional(), options, release: text.min(1).max(200).optional(),
-    gives: z.object({ name, type: text, required: z.boolean(), description: text.optional(), choices: strings }).array().optional(),
+    gives: z.object({ name, type: text, required: z.boolean().default(false), description: text.optional(), choices: strings }).array().max(30).optional(),
   }).array(),
-  states: z.object({ number, name: text, steps: number.array(), next: z.object({ to: number, when: text.optional() }).array() }).array(),
+  states: z.object({ number, name: text, phase: text.optional(), steps: number.array(), next: z.object({ to: number, when: text.optional() }).array() }).array(),
   commands: command.array(),
 });
 export const version = z.object({
   contract_id: contractId.optional(), number, hash, state: text, outline,
   promises: z.object({ id: role, text, proven: z.boolean() }).array(), proven: z.boolean(),
-  build: z.object({ source_sha256: hash, module_sha256: hash, compiler: text, verus: text, library: text,
+  build: z.object({ source_sha256: hash, logic_sha256: hash.optional(), module_sha256: hash, compiler: text, verus: text, library: text,
     built_by: actor, built_at: at }).optional(),
   problems: z.object({ file: text, line: count, column: count, text }).array().optional(),
   examples: z.object({ example: text, needs: values, graph }).array().max(2),
@@ -134,13 +135,13 @@ export function approved(c: Workflow, v?: Version) {
     v.state === "built" && v.approval?.hash === v.hash;
 }
 
-// An order number may recur in another version or refer to a later loop.
-// Only the exact version and a single matching outline step identify a release.
+// Order numbers count executions. Only older replies need the unique-name fallback.
 export function releaseFor(g: Graph, step: Step, v?: Version) {
   if (!v || !knownNode(step) || step.kind !== "decide" || v.hash !== g.contract.hash || v.number !== g.contract.version ||
-      (g.contract.id && g.contract.id !== v.contract_id)) return;
+      (step.version ?? g.contract.version) !== v.number || (g.contract.id && g.contract.id !== v.contract_id)) return;
   const state = v.outline.states.find(s => s.number === step.ordered_in);
-  const matches = v.outline.steps.filter(s => s.kind === "decide" && s.name === step.name &&
+  const matches = v.outline.steps.filter(s => s.kind === "decide" &&
+    (step.step == null ? s.name === step.name : s.number === step.step) &&
     (!step.role || s.role === step.role) && (step.ordered_in == null || state?.steps.includes(s.number)) &&
     (!step.options?.length || (s.options?.length === step.options.length && step.options.every((choice, i) => choice === s.options?.[i]))));
   const only = matches.length === 1 ? matches[0] : undefined;

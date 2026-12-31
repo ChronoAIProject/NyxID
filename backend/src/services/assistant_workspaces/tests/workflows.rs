@@ -107,11 +107,13 @@ async fn reads_exact_versions_without_program_files_and_keeps_erasure() {
     let hash = "ab".repeat(32);
     let row = json!({"number":1,"kind":"started","at":AT,"prev":"0".repeat(64),"hash":hash,
         "body_sha256":hash,"contract":hash,"erased":true});
+    let future = json!({"number":2,"kind":"future_turn","at":AT,"prev":hash,"hash":hash,
+        "body_sha256":hash,"contract":hash,"body":{"count":2}});
     Mock::given(method("GET"))
         .and(path(format!("{root}/work-items/{ITEM}/contract/history")))
         .and(query_param("cursor", "next"))
         .and(query_param("limit", "30"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[row]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[row,future]})))
         .expect(1)
         .mount(&server)
         .await;
@@ -122,7 +124,7 @@ async fn reads_exact_versions_without_program_files_and_keeps_erasure() {
     )
     .await
     .unwrap();
-    assert_eq!(rows["items"][0], row);
+    assert_eq!(rows["items"], json!([row, future]));
     Mock::given(method("GET"))
         .and(path("/v1/built-in-contracts"))
         .respond_with(ResponseTemplate::new(404))
@@ -258,13 +260,21 @@ async fn built_in_directory_publishing_and_run_reads_use_the_person_and_exact_pa
         "newest_version":1,"created_at":AT,"updated_at":AT,"created_by":{"type":"member","id":MEMBER}});
     let mut builtin = version();
     builtin.as_object_mut().unwrap().remove("contract_id");
+    builtin["outline"]["steps"] = json!([{"number":1,"name":"Build","kind":"work",
+        "gives":[{"name":"link","type":"url","required":true},{"name":"commit","type":"commit","required":true}]}]);
+    builtin["outline"]["states"] =
+        json!([{"number":1,"name":"Writing","phase":"Building","steps":[1],"next":[]}]);
     let library = json!({"items":[{"key":"a-b_2","name":"Check","version":builtin}]});
     let hash = "ab".repeat(32);
     let head = json!({"number":1,"hash":hash});
     let run = json!({"work_item_id":ITEM,"contract_id":ID,"version":1,"hash":hash,"head":head,"state":"running",
         "steps":{"ordered":1,"open":1,"limit":2},"started_by":{"type":"member","id":MEMBER},"started_at":AT});
-    let graph = json!({"contract":{"name":"Check","hash":hash,"id":ID,"version":1},
-        "run":{"work_item_id":ITEM,"state":"running","head":1},"partial":false,"nodes":[],"edges":[]});
+    let graph = json!({"contract":{"name":"Check","hash":hash,"id":ID,"version":2},
+        "run":{"work_item_id":ITEM,"state":"running","head":1},"partial":false,"edges":[],
+        "nodes":[{"id":"1","number":1,"step":3,"version":1,"wave":1,"name":"Test","kind":"check",
+            "state":"done","outcome":"failed","evidence":{"kind":"check","command":"test",
+            "exit_code":124,"timed_out":true,"passed":false,"duration_ms":100,
+            "argv_sha256":hash,"output_bytes":0,"output_sha256":hash}}]});
     let verification = json!({"ok":true,"head":head,"entries":[{"number":1,"result":"follows"}]});
     for (resource, view, reply) in [
         (
@@ -306,6 +316,12 @@ async fn built_in_directory_publishing_and_run_reads_use_the_person_and_exact_pa
         if view == "built_in_contracts" {
             assert!(result["items"][0]["version"].get("source").is_none());
             assert_eq!(result["items"][0]["key"], "a-b_2");
+            let outline = &result["items"][0]["version"]["outline"];
+            assert_eq!(outline["states"][0]["phase"], "Building");
+            assert_eq!(
+                outline["steps"][0]["gives"],
+                builtin["outline"]["steps"][0]["gives"]
+            );
         } else if view == "contracts" {
             assert_eq!(result["items"], reply["items"]);
         } else {

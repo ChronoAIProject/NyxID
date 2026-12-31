@@ -14,8 +14,10 @@ type Props = { graph: Graph; template?: boolean; version?: Version; people: Cand
   step?: string; onStep?: (step?: string) => void };
 
 function outcome(step: Step) {
+  if (step.state === "failed" || step.outcome === "failed") return "failed";
   const e = step.evidence;
-  if (e?.kind === "check" && (!e.passed || e.exit_code !== 0)) return "failed";
+  if (e?.kind === "check" && (e.timed_out || !e.passed || e.exit_code !== 0 ||
+      (step.subject?.commit && step.subject.commit !== e.commit))) return "failed";
   if (e?.kind === "review" && !e.approved) return "changes";
   return step.outcome;
 }
@@ -34,17 +36,35 @@ function mark(step: Step) {
   }
 }
 
-function stepName(s: Step) {
-  return t("{{number}}. {{step}}", { number: s.number, step: isolate(words(s.name)) });
+function currentTemplate(graph: Graph, step: Step, template?: boolean) {
+  return template && (step.version ?? graph.contract.version) === graph.contract.version;
 }
 
-function caption(step: Step, run: boolean) {
+function stepName(g: Graph, s: Step, template?: boolean) {
+  const name = currentTemplate(g, s, template) ? words(s.name) : s.name;
+  return t("{{number}}. {{step}}", { number: s.number, step: isolate(name) });
+}
+
+function resultLabel(step: Step, result: string) {
+  return step.evidence?.kind === "check" && step.evidence.timed_out ? t("Stopped at the time limit") : status(result);
+}
+
+function caption(step: Step, template?: boolean) {
   if (!knownStep(step.kind) && !["start", "end"].includes(step.kind)) return other(step.kind);
-  if (step.waits_for) return waiting(step.waits_for);
-  if (step.state === "planned" && step.role) return run ? [status(step.state), words(step.role)].join(" · ") : words(step.role);
   const result = outcome(step);
-  if (step.state === "done" && result) return status(result);
+  if (step.state === "stale" || step.state === "planned") {
+    const role = step.state === "planned" && step.role;
+    return [status(step.state), result && resultLabel(step, result), role && (template ? words(role) : role)].filter(Boolean).join(" · ");
+  }
+  if (step.waits_for) return waiting(step.waits_for);
+  if (step.state === "done" && result) return resultLabel(step, result);
+  if (step.state === "failed") return resultLabel(step, step.state);
   return status(step.state);
+}
+
+function replacement(g: Graph, s: Step, template?: boolean) {
+  const row = g.nodes.find(n => n.id === s.replaced_by);
+  return t("Replaced by {{step}}", { step: isolate(row ? stepName(g, row, template) : s.replaced_by!) });
 }
 
 function Commit({ value }: { value: string }) {
@@ -71,14 +91,16 @@ function Evidence({ step, people, dialog, template }: { step: Step; template?: b
       <dd className="whitespace-pre-wrap">{typeof value === "string" ? value : JSON.stringify(value)}</dd>
     </div>)}</dl>}
     {e.kind === "review" && <>
-      <p>{e.approved ? t("Approved") : t("Changes requested")}</p>
+      <p>{outcome(step) === "failed" ? t("Failed") : e.approved ? t("Approved") : t("Changes requested")}</p>
       <p className="whitespace-pre-wrap">{e.findings}</p>
       {e.cut && <p>{t("Only part of the review is shown.")}</p>}
     </>}
     {e.kind === "check" && <>
-      <p><code>{e.command}</code> · {outcome(step) === "failed" ? t("Failed") : t("Passed")}</p>
+      <p><code>{e.command}</code> · {resultLabel(step, outcome(step) === "failed" ? "failed" : "passed")}</p>
       <p>{t("Exit code {{code}} · {{ms}} ms", { code: e.exit_code, ms: e.duration_ms })}</p>
       {e.commit && <p>{t("Commit")} <Commit key={e.commit} value={e.commit} /></p>}
+      {e.argv_sha256 && <p>{t("Command and arguments hash")} <code>{e.argv_sha256}</code></p>}
+      {e.output_bytes != null && <p>{t("Raw output · {{size}} bytes", { size: e.output_bytes })}</p>}
       <p>{t("Raw output hash")} <code>{e.output_sha256}</code></p>
     </>}
     {e.kind === "decide" && <p><bdi>{template ? words(e.choice) : e.choice}</bdi> · {workspaceDate(e.at)}</p>}
@@ -87,25 +109,32 @@ function Evidence({ step, people, dialog, template }: { step: Step; template?: b
 }
 
 function repeatOf(graph: Graph, step: Step) {
-  return graph.nodes.find(n => n.number < step.number && n.ordered_in && n.ordered_in === step.ordered_in &&
-    n.name === step.name && n.kind === step.kind && n.role === step.role && n.wave !== step.wave);
+  const version = graph.contract.version;
+  return graph.nodes.find(n => n.number < step.number && n.wave !== step.wave &&
+    (n.version ?? version) === (step.version ?? version) &&
+    (step.step != null ? n.step === step.step :
+      n.step == null && n.ordered_in && n.ordered_in === step.ordered_in &&
+      n.name === step.name && n.kind === step.kind && n.role === step.role));
 }
 
-function Details({ step, graph, version, people, workspace, dialog, template }: Omit<Props, "step"> & { step: Step; dialog?: boolean }) {
+function Details({ step, graph, version, people, workspace, dialog, template: library }: Omit<Props, "step"> & { step: Step; dialog?: boolean }) {
+  const template = currentTemplate(graph, step, library);
   const result = outcome(step);
   const release = releaseFor(graph, step, version);
   const ref = (id: string) => {
     const row = graph.nodes.find(n => n.id === id);
-    return row ? isolate(stepName(row)) : t("Details unavailable");
+    return row ? isolate(stepName(graph, row, library)) : t("Details unavailable");
   };
   const parallel = graph.nodes.filter(s => s.wave === step.wave && s.id !== step.id);
   const repeat = repeatOf(graph, step);
   const before = graph.edges.filter(e => e.to === step.id);
   const next = graph.edges.filter(e => e.from === step.id).map(e => ref(e.to));
   return <div className="space-y-2 type-body [overflow-wrap:anywhere]">
-    <p className="flex items-center gap-2">{mark(step)}{status(step.state)}{result && result !== step.state && <> · {status(result)}</>}</p>
+    <p className="flex items-center gap-2">{mark(step)}{status(step.state)}{result && result !== step.state && <> · {resultLabel(step, result)}</>}</p>
+    {step.step != null ? <p>{t("Outline step {{step}} · Version {{version}}", { step: step.step, version: step.version ?? graph.contract.version })}</p>
+      : step.version != null && <p>{t("Version {{number}}", { number: step.version })}</p>}
     {step.kind === "check" && <p>{t("Automated check")}</p>}
-    {step.role && <p><bdi>{words(step.role)}</bdi></p>}
+    {step.role && <p><bdi>{template ? words(step.role) : step.role}</bdi></p>}
     {!!parallel.length && <p>{t("In parallel with {{steps}}", { steps: parallel.map(s => ref(s.id)).join(", ") })}</p>}
     {repeat && <p>{t("Repeat of step {{number}}", { number: repeat.number })}</p>}
     {graph.run && <p><bdi>{nameOf(people, step.who)}</bdi></p>}
@@ -118,7 +147,7 @@ function Details({ step, graph, version, people, workspace, dialog, template }: 
         e.kind === "order" ? t("Ordered by {{steps}}", { steps }) : <>{other(e.kind)} · {steps}</>}</p>;
     })}
     {!!next.length && <p>{t("Next · {{steps}}", { steps: next.join(", ") })}</p>}
-    {step.replaced_by && <p>{t("Replaced by {{step}}", { step: ref(step.replaced_by) })}</p>}
+    {step.replaced_by && <p>{replacement(graph, step, library)}</p>}
     {!!step.options?.length && <p>{t("Choices · {{choices}}", { choices: step.options.map(c => choiceLabel(c, template)).join(" / ") })}</p>}
     {release && <p className="type-body-strong">{t("Continues with {{choice}}", { choice: choiceLabel(release, template) })}</p>}
     {step.subject && <p>{t("Result from {{step}}", { step: ref(step.subject.of) })}
@@ -181,6 +210,7 @@ function Waves({ graph, version, rows, columns, select, people, template }: {
     <Arrows graph={graph} waves={waves} />
     {rows.map((row, i) => <div key={row[0]!.wave} className="flex flex-wrap justify-center gap-y-9" style={{ columnGap: 16 }}>
       {row.map(step => {
+        const local = currentTemplate(graph, step, template);
         const outgoing = graph.edges.filter(e => e.from === step.id);
         const jumps = outgoing.length > 6 ? outgoing : outgoing.filter(e => waves.get(e.to) !== i + 1);
         const targets = jumps.flatMap(e => graph.nodes.find(n => n.id === e.to)?.number ?? []);
@@ -192,11 +222,12 @@ function Waves({ graph, version, rows, columns, select, people, template }: {
           style={{ width: 256, minHeight: 88 }}
           className={cn("assistant-ui", card, focus, "flex flex-col justify-center gap-1 overflow-hidden px-3 py-2 text-left [overflow-wrap:anywhere] hover:bg-overlay",
             (step.waits_for || step.state === "waiting") && "border-ask")}>
-          <span className="flex w-full items-center gap-2 type-assistant-row-title">{mark(step)}<bdi>{stepName(step)}</bdi></span>
-          <span className="max-w-full type-secondary text-muted-foreground">{caption(step, !!graph.run)}</span>
+          <span className="flex w-full items-center gap-2 type-assistant-row-title">{mark(step)}<bdi>{stepName(graph, step, template)}</bdi></span>
+          <span className="max-w-full type-secondary text-muted-foreground">{caption(step, local)}</span>
+          {step.replaced_by && <span className="max-w-full type-secondary text-muted-foreground">{replacement(graph, step, template)}</span>}
           {step.who && <bdi className="max-w-full type-secondary text-muted-foreground">{nameOf(people, step.who)}</bdi>}
           {row.length > columns && <span className="type-secondary text-muted-foreground">{t("Parallel steps · {{numbers}}", { numbers: row.map(n => n.number).join(", ") })}</span>}
-          {release && <span className="max-w-full type-secondary text-violet-deep">{t("Continues with {{choice}}", { choice: choiceLabel(release, template) })}</span>}
+          {release && <span className="max-w-full type-secondary text-violet-deep">{t("Continues with {{choice}}", { choice: choiceLabel(release, local) })}</span>}
           {repeat && <span className="type-secondary text-violet-deep"><RotateCcw className="mr-1 inline size-3" />{t("Repeat of step {{number}}", { number: repeat.number })}</span>}
           {note && <span className="max-w-full type-secondary text-violet-deep">{note}</span>}
         </button>;
@@ -233,7 +264,7 @@ export function WorkflowGraph(props: Props) {
       </Button>}>
       {columns => !rows.length ? <p className="p-4 type-body">{t("No steps yet.")}</p> : outline
         ? <ol className="divide-y divide-line md:px-4">{rows.flat().map(step => <li key={step.id} className="py-3">
-          <h4 className="mb-2 type-assistant-row-title"><bdi>{stepName(step)}</bdi></h4>
+          <h4 className="mb-2 type-assistant-row-title"><bdi>{stepName(graph, step, props.template)}</bdi></h4>
           <Details {...props} step={step} />
         </li>)}</ol>
         : <Waves template={props.template} graph={graph} version={props.version} rows={rows} people={props.people} columns={columns} select={s => select(s.id)} />}
@@ -245,7 +276,7 @@ export function WorkflowGraph(props: Props) {
           const buttons = root.current?.querySelectorAll<HTMLButtonElement>("button[data-step]");
           if (buttons) Array.from(buttons).find(b => b.dataset.step === last.current)?.focus();
         }}>
-        <DialogHeader><DialogTitle><bdi>{node && stepName(node)}</bdi></DialogTitle></DialogHeader>
+        <DialogHeader><DialogTitle><bdi>{node && stepName(graph, node, props.template)}</bdi></DialogTitle></DialogHeader>
         <div className="pb-[max(1.25rem,env(safe-area-inset-bottom))] md:pb-0">
           {node && <Details {...props} step={node} dialog />}
         </div>

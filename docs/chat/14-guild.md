@@ -118,10 +118,30 @@ coordinator’s roster. Closed questions require one exact choice.
 When a question omits `closed` or sets it to false, the person can answer
 in their own words even if the question suggests choices.
 Private chat uses the existing confirmed answer path. A person-only
-refusal directs the person to the workspace page. The run graph uses `state` for status and
-`ordered_in` for the outline state number. A mismatched graph or verification
-cannot describe the current run. The history preserves object bodies,
-including fields added by later services. Erasure leaves the hash and
+refusal directs the person to the workspace page.
+
+A run's `steps.ordered` counts orders carried out, including End. Refused
+turns appear only in history. `steps.open` counts unanswered steps while
+the run is open, excludes End and falls to zero when the run ends.
+`steps.limit` comes from the outline. A `running` run stays open while its
+workspace is stopped. History records `stopped` and `continued` for the
+workspace. A run ends with a result (`done`), without one or when the person
+assigned to a decision leaves (`stopped`), on a fault (`failed`) or when
+someone closes the run item (`canceled`). End carries outcome `canceled`
+when the contract ends without a result.
+
+Graph nodes and step items use `number` for the order, `step` for the outline
+step and `version` for the issuing version. Older replies can omit the last
+two. A graph node defaults to the graph version. Start and End omit `step`.
+The graph uses `state` for status and `ordered_in` for the outline state number.
+A replaced result and checks or reviews of that result become `stale` with
+the original outcome and the replacement node ID in `replaced_by`.
+The outline preserves each state's optional library `phase` and each step's
+`gives`, including URL and commit fields. Check evidence can include
+`timed_out`, the command and arguments hash (`argv_sha256`) and the raw byte
+count (`output_bytes`) alongside the raw output hash. A mismatched graph
+or verification cannot describe the current run. History preserves unknown
+kind names and object bodies, including fields added by later services. Erasure leaves the hash and
 `erased` marker without the body. Verification comes from the service.
 The page checks coverage and the current head before reporting a match.
 
@@ -2013,7 +2033,8 @@ Accept a space, newline, colon or comma immediately after the code. Keep
 everything after that separator verbatim for a free-text question. For a
 closed question, seal the choices with the notice. Prefer an exact match,
 then accept a unique match ignoring case and surrounding whitespace.
-Send the original listed choice. If the reply does not identify one choice,
+For that comparison, treat inner curly double quotes like the straight
+quotes shown in the notice. Send the original listed choice. If the reply does not identify one choice,
 show the choices and keep the code and expiry unchanged. No decision or
 request is made. On expiry link back to the question, or to Workspaces
 if the record has gone.

@@ -1237,6 +1237,7 @@ function Ask({ board, question: q, picker, answerable, unknownReview, linked, di
   release?: string; template?: boolean; itemKey?: string; now?: number; dialog?: AskDialog; linked?: boolean; unknownReview?: boolean; board: Board; question: Question; picker: Picker; answerable: boolean }) {
   const { who } = picker;
   const reason = passReason(q.pass_reason);
+  const question = template && q.body.text ? words(q.body.text) : q.body.text;
   const previous = q.state === "canceled" && q.to.type === "agent" ? q.to : q.escalated_from;
   const options = q.body.options?.filter((v): v is Decision => !(unknownReview && v === "accept") && ["accept","cancel","continue","reassign"].includes(v));
   useEffect(() => {
@@ -1265,7 +1266,7 @@ function Ask({ board, question: q, picker, answerable, unknownReview, linked, di
     {q.pass_note && <p className={prose}>{translateUi("Agent note")} · <bdi>{q.pass_note}</bdi></p>}
     {q.body.kind === "decision" && q.body.reason && <p className="type-secondary-emphasis">{stopReason(q.body.reason)}</p>}
     {q.body.kind === "routing" && q.body.unclaimed && <p className="type-secondary-emphasis">{stopReason("unclaimed")}</p>}
-    <WorkspaceText text={q.body.text ?? q.body.detail ?? q.body.declined_reason ?? label(q.body.kind)} />
+    <WorkspaceText text={question ?? q.body.detail ?? q.body.declined_reason ?? label(q.body.kind)} />
     {q.answer && <>
       <p className={prose}>{[q.answer.verdict && label(q.answer.verdict), q.answer.choice && label(q.answer.choice),
         q.answer.assignee && who(q.answer.assignee)].filter(Boolean).join(" · ")}</p>
@@ -1276,7 +1277,7 @@ function Ask({ board, question: q, picker, answerable, unknownReview, linked, di
     {answerable && q.body.kind === "decision" && !!options?.length && <Change board={board} kind="decide" target={q.id} picker={picker} options={options}
       initialOpen={linked} dialog={dialog} question={[q.body.reason && stopReason(q.body.reason), q.body.detail].filter(Boolean).join("\n")} />}
     {release && <p className="type-body-strong">{translateUi("Continues with {{choice}}", { choice: choiceLabel(release, template) })}</p>}
-    {answerable && q.body.kind === "question" && <Change board={board} kind="answer" target={q.id} choices={q.body.choices} closed={q.body.closed} template={template} release={release} initialOpen={linked} dialog={dialog} question={q.body.text} />}
+    {answerable && q.body.kind === "question" && <Change board={board} kind="answer" target={q.id} choices={q.body.choices} closed={q.body.closed} template={template} release={release} initialOpen={linked} dialog={dialog} question={question} />}
     {answerable && !unknownReview && q.body.kind === "review" && <div className="flex flex-wrap gap-2">
       <Change board={board} kind="accept" target={q.id} />
       <Change board={board} kind="revise" target={q.id} />

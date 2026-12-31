@@ -6,6 +6,7 @@ import type { WorkflowService } from "@/hooks/use-workflows";
 import { approved, builtIn, entry, graph, hasProof, releaseFor, version } from "@/schemas/workspace-contracts";
 import { nameOf, words } from "./words";
 import { WorkflowPages } from "./index";
+import { harness, writing } from "@/test/fixtures/workflow-library";
 import { workflowExamples } from "@/test/fixtures/workflows";
 import { ApproveForm, StartForm } from "./forms";
 import { MapViewport } from "../workspace-map/canvas";
@@ -620,4 +621,154 @@ it.each(["zh-CN", "zh-TW"])("localizes built-in choices and releases but keeps c
     rerender(ui());
     check("Approve", "Stop");
   } finally { await appI18n.changeLanguage("en"); }
+});
+
+it("identifies orders by outline step and version even when names repeat or change", () => {
+  const v = harness.version;
+  const g = v.examples[0]!.graph;
+  const decision = g.nodes.find(n => n.kind === "decide")!;
+  expect(decision.number).toBe(6);
+  expect(decision.step).toBe(7);
+  expect(releaseFor(g, { ...decision, name: "Earlier name" }, v)).toBe("Yes");
+  expect(releaseFor(g, { ...decision, step: 11 }, v)).toBeUndefined();
+  expect(releaseFor(g, { ...decision, version: 2 }, v)).toBeUndefined();
+  const review = g.nodes[4]!;
+  const both = g.nodes.filter(n => n.step === review.step);
+  const later = { ...review, wave: 9, number: 20, id: "20" };
+  render(<WorkflowGraph graph={{ ...g, nodes: [...both, { ...later, name: "Another label" },
+    { ...later, number: 21, id: "21", version: 2 }, { ...later, number: 22, id: "22", step: 10 }] }} people={[]} />);
+  expect(screen.getAllByText("Repeat of step 4")).toHaveLength(1);
+  expect(button(/Another label/)).toHaveTextContent("Repeat of step 4");
+});
+
+it("distinguishes explicit timeouts from exit 124 and keeps stale outcomes and replacements", async () => {
+  const { runs, people } = sample();
+  const g = runs[3]!.graph;
+  const check = g.nodes.find(n => n.kind === "check")!;
+  const timed = { ...check, id: "3", number: 3, step: 3, version: 2, state: "stale", replaced_by: "9",
+    evidence: { ...check.evidence, timed_out: true, argv_sha256: "b".repeat(64), output_bytes: 0 } };
+  const failed = { ...check, id: "9", number: 9, evidence: { ...check.evidence, exit_code: 124 } };
+  const mismatch = { ...check, id: "10", number: 10, evidence: { ...check.evidence, commit: "f".repeat(40) } };
+  render(<WorkflowGraph graph={graph.parse({ ...g, nodes: [timed, failed, mismatch] })} people={people} />);
+  const card = button(/3\. .*Run tests/);
+  expect(card).toHaveTextContent(/Superseded.*Stopped at the time limit.*Replaced by.*9/);
+  expect(button(/^9\. .*Run tests/)).toHaveTextContent("Failed");
+  expect(button(/^9\. .*Run tests/)).not.toHaveTextContent("time limit");
+  expect(button(/10\. .*Run tests/)).toHaveTextContent("Failed");
+  await userEvent.click(card);
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveTextContent("Outline step 3 · Version 2");
+  expect(dialog).toHaveTextContent("b".repeat(64));
+  expect(dialog).toHaveTextContent("0 bytes");
+});
+
+it("separates workspace stops, terminal results, and unknown history names", () => {
+  const rows = sample();
+  const current = rows.runs[0]!;
+  current.history.forEach((h, i) => { h.kind = ["stopped", "continued", "a.future.kind"][i]!; });
+  const ui = () => <WorkflowPages {...props} page={{ run: current.info.work_item_id }}
+    service={{ ...service(), data: { ...rows, current, recent: [] } }} />;
+  const { rerender } = render(ui());
+  expect(screen.getByText(/orders · 1 awaiting an answer/)).toBeVisible();
+  expect(screen.getByText(/remains open/)).toBeVisible();
+  expect(screen.getByText(/Workspace stopped/)).toBeVisible();
+  expect(screen.getByText(/Workspace resumed/)).toBeVisible();
+  expect(screen.getByText("a.future.kind")).toBeVisible();
+  current.info.steps.open = 0;
+  current.graph.run!.state = current.info.state = "stopped";
+  rerender(ui());
+  expect(screen.getByText(/without a result/)).toBeVisible();
+  current.graph.run!.state = current.info.state = "canceled";
+  rerender(ui());
+  expect(screen.getByText("Someone closed the run item.")).toBeVisible();
+});
+
+it.each(["en", "zh-CN", "zh-TW"])("covers the exact library words and all proven headings in %s", async language => {
+  await appI18n.changeLanguage(language);
+  try {
+    for (const b of [writing, harness]) {
+      const v = b.version, o = v.outline;
+      const labels = [o.name, ...o.needs.map(n => n.about!), ...o.roles.flatMap(r => [r.name, r.about]),
+        ...o.steps.flatMap(s => [s.name, ...s.options ?? [], ...s.gives?.map(g => g.description || g.name) ?? []]),
+        ...o.states.flatMap(s => [s.name, ...s.next.flatMap(n => n.when ?? [])])];
+      for (const label of labels) expect(words(label) === label, label).toBe(language === "en");
+      const { container, unmount } = render(<WorkflowPages {...props} page={{ builtin: b.key }}
+        service={{ ...service(), data: { ...sample(), library: [b], recent: [] } }} />);
+      for (const p of v.promises) {
+        const exact = screen.getByText(p.text);
+        const heading = exact.closest("li")?.querySelector("h4")?.textContent;
+        expect(heading).toBeTruthy();
+        expect(heading).not.toBe(p.text);
+        expect(exact.closest("details")?.querySelector("summary")?.textContent === "What exactly is proven").toBe(language === "en");
+        expect(/\p{Script=Han}/u.test(heading!)).toBe(language !== "en");
+      }
+      expect(container).toHaveTextContent(words(o.roles[0]!.about));
+      unmount();
+    }
+  } finally { await appI18n.changeLanguage("en"); }
+});
+
+it("keeps custom versions, changed guarantees and author promises literal", async () => {
+  const data = { ...sample(), library: [writing], recent: [] };
+  const c = data.contracts[0]!;
+  const v = structuredClone(writing.version);
+  v.contract_id = c.id;
+  v.hash = v.build!.source_sha256 = "e".repeat(64);
+  v.examples[0]!.graph.contract.hash = v.hash;
+  v.proven = false;
+  v.promises[0]!.proven = false;
+  v.promises[1]!.text = "Read the draft";
+  data.versions[0] = v;
+  await appI18n.changeLanguage("zh-TW");
+  try {
+    render(<WorkflowPages {...props} page={{ id: c.id }} service={{ ...service(), data }} />);
+    expect(screen.getByRole("heading", { name: "Write a text" })).toBeVisible();
+    expect(screen.getByText("Writes and revises the text")).toBeVisible();
+    expect(button(/Read the draft/)).toBeVisible();
+    expect(screen.getByText(v.promises[0]!.text).closest("li")!.querySelector("details")).toBeNull();
+    expect(screen.getByText("Read the draft").closest("li")!.querySelector("details")).toBeNull();
+  } finally { await appI18n.changeLanguage("en"); }
+});
+
+it("keeps earlier orders in their own language after the run changes version", async () => {
+  const g = structuredClone(harness.version.examples[0]!.graph);
+  const node = g.nodes.find(n => n.kind === "decide")!;
+  node.version = 1;
+  g.contract.version = 2;
+  await appI18n.changeLanguage("zh-CN");
+  try {
+    render(<WorkflowGraph graph={g} template version={{ ...harness.version, number: 2 }} people={[]} />);
+    expect(button(/Merge this change/)).not.toHaveTextContent(/选择.*是.*后继续/);
+    expect(button(/规划/)).toBeVisible();
+    fireEvent.click(button(/Merge this change/));
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveTextContent(/No.*Yes/);
+    expect(dialog).toHaveTextContent("大纲步骤 7 · 版本 1");
+  } finally { await appI18n.changeLanguage("en"); }
+});
+
+it("keeps the state name separate from its library phase and accepts optional outputs", () => {
+  const v = structuredClone(writing.version);
+  const state = v.outline.states[0]!;
+  expect([state.name, state.phase]).toEqual(["Writing", "Building"]);
+  const output = v.outline.steps[0]!.gives![0]!;
+  const parsed = version.parse({ ...v, outline: { ...v.outline,
+    steps: [{ ...v.outline.steps[0], gives: [{ ...output, required: undefined }] }] } });
+  expect(parsed.outline.steps[0]!.gives![0]!.required).toBe(false);
+});
+
+it("never presents positive evidence for failed checks or reviews", async () => {
+  const { runs, people } = sample();
+  const g = runs[3]!.graph;
+  const check = g.nodes.find(n => n.kind === "check")!;
+  const review = g.nodes.find(n => n.kind === "review")!;
+  const nodes = [{ ...check, state: "failed" }, { ...review, state: "failed" },
+    { ...check, id: "failed-check", outcome: "failed" }, { ...review, id: "failed-review", outcome: "failed" }];
+  render(<WorkflowGraph graph={{ ...g, nodes }} people={people} />);
+  await userEvent.click(button("Step list"));
+  for (const row of screen.getAllByRole("listitem")) {
+    const evidence = within(row).getByText("Step evidence").closest("section")!;
+    expect(evidence).toHaveTextContent("Failed");
+    expect(row).not.toHaveTextContent(/Passed|Approved/);
+  }
 });

@@ -9,7 +9,7 @@ import { translateUi as t } from "@/i18n/use-ui-translation";
 import type { WorkflowAction } from "@/hooks/use-workflows";
 import { binding, provenPromises, knownInput, type Candidate, type Inputs, type Need, type Version } from "@/schemas/workspace-contracts";
 import { AssistantButton as Button } from "../ui/button";
-import { isolate, nameOf, words } from "./words";
+import { isolate, labels, nameOf } from "./words";
 
 export type Draft = {
   start?: { title: string; inputs: string[] };
@@ -17,6 +17,7 @@ export type Draft = {
 };
 
 type Props = {
+  template?: boolean;
   draft?: Draft;
   roleConflict?: boolean;
   version: Version;
@@ -57,7 +58,8 @@ function inputValue(need: Need, raw: string) {
   }
 }
 
-export function StartForm({ version: v, submit, field, draft, onEdit, ...rest }: Props) {
+export function StartForm({ version: v, template, submit, field, draft, onEdit, ...rest }: Props) {
+  const label = labels(template);
   const needs = v.outline.needs;
   const form = useAppForm({ defaultValues: draft?.start ?? { title: "", inputs: needs.map(() => "") } });
   const group = useId();
@@ -85,10 +87,10 @@ export function StartForm({ version: v, submit, field, draft, onEdit, ...rest }:
       const input = { ...form.register(`inputs.${i}`), id, required: need.required, "aria-invalid": invalid,
         "aria-describedby": invalid ? id + "-error" : undefined };
       return <div key={need.name} className="space-y-2">
-        <Label htmlFor={id}><bdi>{words(need.about || need.name)}</bdi>{!need.required && <> · {t("Optional")}</>}</Label>
+        <Label htmlFor={id}><bdi>{label(need.about || need.name)}</bdi>{!need.required && <> · {t("Optional")}</>}</Label>
         {need.type === "choice" || need.type === "yes_no" ? <NativeSelect {...input}>
           <option value="">{t("Choose an option")}</option>
-          {need.type === "choice" ? need.choices?.map(c => <option key={c} value={c}>{words(c)}</option>) :
+          {need.type === "choice" ? need.choices?.map(c => <option key={c} value={c}>{label(c)}</option>) :
             <><option value="yes">{t("Yes")}</option><option value="no">{t("No")}</option></>}
         </NativeSelect> : need.type === "text" || !knownInput(need.type) ? <Textarea {...input} /> :
           <Input {...input} type="text" inputMode={need.type === "number" ? "decimal" : undefined} />}
@@ -102,7 +104,8 @@ export function StartForm({ version: v, submit, field, draft, onEdit, ...rest }:
   </form>;
 }
 
-export function ApproveForm({ version: v, people, submit, field, draft, roleConflict, onEdit, ...rest }: Props & { people: Candidate[] }) {
+export function ApproveForm({ version: v, template, people, submit, field, draft, roleConflict, onEdit, ...rest }: Props & { people: Candidate[] }) {
+  const label = labels(template);
   const { roles, commands } = v.outline;
   const proven = provenPromises(v);
   const unproven = v.promises.filter(p => !proven.includes(p));
@@ -116,7 +119,7 @@ export function ApproveForm({ version: v, people, submit, field, draft, roleConf
   const available = people.filter(p => p.eligible);
   const fields = [
     ...roles.map((role, i) => ({
-      name: ("roles." + i) as `roles.${number}`, title: words(role.name), help: words(role.about),
+      name: ("roles." + i) as `roles.${number}`, title: label(role.name), help: label(role.about),
       options: available.filter(p => role.person ? p.type === "member" : !p.supports?.includes("commands")),
     })),
     ...commands.map((cmd, i) => ({
@@ -140,7 +143,7 @@ export function ApproveForm({ version: v, people, submit, field, draft, roleConf
         return q && (person.id === q.id || (role.apart === "owners" && (person.ownerId ?? person.id) === (q.ownerId ?? q.id)));
       });
       if (!conflicts?.length) return;
-      const names = conflicts.map(r => isolate(words(r))).join(", ");
+      const names = conflicts.map(r => isolate(label(r))).join(", ");
       return role?.apart === "owners"
         ? t("Choose a different person, or an agent with a different owner, than {{roles}}.", { roles: names })
         : t("Cannot be the same assignee as {{roles}}.", { roles: names });
@@ -180,7 +183,7 @@ export function ApproveForm({ version: v, people, submit, field, draft, roleConf
     })}
     {!!unproven.length && <div className="space-y-1">
       <p className="type-body-strong">{t("Promises not proven · {{total}}", { total: unproven.length })}</p>
-      <ul className="list-disc pl-5">{unproven.map(p => <li key={p.id}><bdi>{words(p.text)}</bdi></li>)}</ul>
+      <ul className="list-disc pl-5">{unproven.map(p => <li key={p.id}><bdi>{p.text}</bdi></li>)}</ul>
     </div>}
     <Footer {...rest} label={t("Approve version")} disabled={fields.some(f => !f.options.length)} busy={form.formState.isSubmitting} />
   </form>;

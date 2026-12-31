@@ -890,9 +890,14 @@ history can load and retry independently.
 
 The list shows origin, approval, a short description, recent runs and
 built-in workflows. A version shows example paths, what can follow each
-state, roles, checks, limits and proven or stated promises. Names, role
-descriptions and promises use exact translations with the original text
-as fallback. A proof covers program behavior, never the quality of a review.
+state, roles, checks, limits and proven or stated promises. Only an exact
+library version hash enables translation of names, inputs, roles and their
+descriptions, steps, outputs, questions, choices, states and conditions.
+English preserves the library wording. The page uses the state's name even
+when its library block has a separate `phase`. A known proven promise gets
+a short heading matched by ID and exact statement. **What exactly is proven**
+reveals the original sentence. Authors' statements stay literal. A proof
+covers program behavior, never the quality of a review.
 Approval shows the role assignments and owners of check agents. Start
 builds fields from the version's inputs and preserves the types of answers.
 A nonblank number must be a whole decimal integer between −9,007,199,254,740,991
@@ -919,17 +924,32 @@ at least the effective member role.
 
 The workspace map viewport groups steps by `wave`. Fit respects the same
 20% minimum as manual zoom, including on the work map. On a run, planned
-cards show the planned state alongside the role. Arrows connect adjacent
+cards show the planned state alongside the role. Examples show planned
+steps and their assumed outcomes. Order numbers start at one after Start
+at zero. Step details distinguish the outline step and version that issued
+the order. Parallel orders of the same step are separate. Repeats use the
+outline step within its version across waves. A superseded step retains
+its outcome and points to the replacement by node ID. Arrows connect adjacent
 waves, even when a parallel group wraps onto several rows. Longer
 dependencies and repetitions have separate local references. Keyboard
 activation and the unscaled **Step list** expose the same assignments,
-dependencies, parallel steps, check types, waits, repeats, replacements and evidence. A check shows the raw output
-hash and, when present, the short commit ID with a full copy action.
-History shows the object or marks it erased when the service sets `erased`.
+dependencies, parallel steps, check types, waits, repeats, replacements and
+evidence. Checks show the raw output hash, byte count and command hash
+when available, and the short ending commit ID with a full copy action.
+Only explicit `timed_out` shows **Stopped at the time limit**. Exit code 124
+alone is an ordinary failure. A check ordered for a specific commit also
+needs a matching ending commit to pass.
+
+Run details explain [order counts and run states](14-guild.md#assistant-workspaces).
+History distinguishes workspace stops and resumptions from the end of a run,
+keeps unfamiliar event names as text and shows the object or marks it erased
+when the service sets `erased`.
 **Verify history** reloads the run and graph first. A match requires the current head
 and one result per entry from one through that head, each following the
 chain or erased. A finished step gets a green mark only for a successful
 known outcome. Contradictory evidence overrides a successful outcome.
+A failed state or outcome also takes precedence over positive check or
+review evidence, including in the evidence line itself.
 A check must pass with exit code zero and a review must approve.
 The list distinguishes sequence, ordering and use of a
 result even where the graph summarizes a long list of connections. Unknown
@@ -938,7 +958,10 @@ step, state, wait and evidence kinds show their label without enabling actions f
 A closed question offers exact choices as buttons followed by confirmation.
 Other questions allow free text even when suggestions are present. The graph
 and the decision show which answer continues the work when the version and
-a unique outline step identify it. A version matching a library hash uses
+a unique outline step identify it. The step number takes precedence over
+the name. Older replies without a step number require a unique name match
+within the relevant state, role and options. Orders from a different version
+never borrow the current version's release or labels. A library hash match enables
 translated decision labels and continuation hints. The reply always uses
 the original choice. Runs, checks and decisions omit the warning about
 unassigned work. A run cannot be assigned or restarted.

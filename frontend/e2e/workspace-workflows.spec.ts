@@ -2,7 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { join } from "node:path";
 
 const workspace = "wsp_00000000000000000000000000";
-async function open(page: Page, theme: string, language = "en", target?: string) {
+async function open(page: Page, theme: string, language = "en", target?: string, published = false) {
   if (!target) await page.route(/^https?:\/\/(?!localhost:)/, route => route.abort());
   if (!target) await page.route("**/api/v1/assistant/nyxagent/**", route => route.fulfill({ json: null }));
   if (!target) await page.addInitScript(({ theme, language }) => {
@@ -12,10 +12,15 @@ async function open(page: Page, theme: string, language = "en", target?: string)
   }, { theme, language });
   await page.goto(target ?? "/assistant/workspaces?mock=1&workflows=1&workspace=" + workspace, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => window.__nyxApp?.authStore.getState().user && !!globalThis.__nyxidAssistantHttpMock);
-  await page.evaluate(async workspace => {
+  await page.evaluate(async ({ workspace, published }) => {
     const file = "/src/test/fixtures/workflows.ts";
-    const { workflowExamples } = await import(file) as typeof import("../src/test/fixtures/workflows");
-    const { contracts, library, versions, people, runs } = workflowExamples(workspace);
+    const { workflowExamples, waitingHarness } = await import(file) as typeof import("../src/test/fixtures/workflows");
+    const data = workflowExamples(workspace);
+    if (published) {
+      const source = "/src/test/fixtures/workflow-library.ts";
+      waitingHarness(data, (await import(source)).harness);
+    }
+    const { contracts, library, versions, people, runs } = data;
     contracts[0]!.newest_version = 2;
     versions.push({ ...versions[0]!, number: 2, approval: undefined, examples: [] });
     let added = false;
@@ -90,11 +95,43 @@ async function open(page: Page, theme: string, language = "en", target?: string)
     authStore.setState({ user: { ...user, display_name: "Workspace owner", email: "owner@example.org", capabilities: { ...user.capabilities,
       enabled_features: ["assistant:workspaces", "assistant:workspace-contracts"],
     } } });
-  }, workspace);
+  }, { workspace, published });
 }
 
 for (const width of [1440, 390]) test.describe(width + "px", () => {
   test.use({ viewport: { width, height: width === 390 ? 844 : 990 }, isMobile: width === 390, hasTouch: width === 390 });
+  for (const theme of ["light", "dark"]) test("published harness and human decision in " + theme, async ({ page }) => {
+    await page.setViewportSize({ width, height: 1260 });
+    await open(page, theme, "en", undefined, true);
+    const capture = async (scene: string) => {
+      await page.evaluate(() => document.fonts.ready);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      if (process.env.NYX_REVIEW_SHOTS) await page.screenshot({
+        path: join(process.env.NYX_REVIEW_SHOTS, `contract-pages-D-${scene}-${width}-${theme}.png`), animations: "disabled",
+      });
+    };
+    const map = page.getByRole("region", { name: "Map", exact: true });
+    await page.getByRole("button", { name: /Chrono Harness Engineering.*Not approved/ }).click();
+    await expect(map.getByRole("button", { name: /Review the change/ })).toHaveCount(2);
+    await expect(map.getByText(/Repeat of/)).toHaveCount(0);
+    await expect(page.getByText("What exactly is proven")).toHaveCount(12);
+    await expect(map.getByRole("button", { name: /Merge this change.*Continues with .*Yes/ })).toBeVisible();
+    await page.getByRole("button", { name: "Fit", exact: true }).click();
+    await map.evaluate(el => el.scrollIntoView({ block: "end", behavior: "instant" }));
+    await expect(map.getByRole("button", { name: /10\. .*Done/ })).toBeInViewport({ ratio: 0.99 });
+    await capture("version");
+    await page.getByRole("button", { name: /Waiting for merge approval/ }).click();
+    const question = map.getByRole("button", { name: /Merge this change.*Waiting for a person.*Continues with .*Yes/ });
+    await expect(question).toBeVisible();
+    await expect(page.getByText(/6 orders · 1 awaiting an answer · limit 39/)).toBeVisible();
+    await page.getByRole("button", { name: "Fit", exact: true }).click();
+    await question.scrollIntoViewIfNeeded();
+    await expect(question).toBeInViewport({ ratio: 0.99 });
+    await capture("waiting");
+    await question.click();
+    await expect(page.getByRole("dialog")).toContainText("Outline step 7 · Version 1");
+  });
+
   for (const theme of ["light", "dark"]) test("workflow pages in " + theme, async ({ page }) => {
     await open(page, theme);
     const button = (name: string | RegExp) => page.getByRole("button", { name, exact: typeof name === "string" });
@@ -222,6 +259,9 @@ for (const width of [1440, 390]) test.describe(width + "px", () => {
 for (const [language, title, proof] of [["zh-CN", "撰写文本", "已证明"], ["zh-TW", "撰寫文章", "已證明"]] as const) {
   test("localizes the workflow and promises in " + language, async ({ page }) => {
     await open(page, "light", language);
+    const copy = page.locator('[data-workflow-row^="ctr_"]').filter({ hasText: /Chrono/ });
+    await expect(copy).toHaveCount(1);
+    await expect(copy).toContainText(language === "zh-CN" ? "Chrono 工程工作流" : "Chrono 工程工作流程");
     await page.getByRole("button", { name: new RegExp(title) }).first().click();
     await expect(page.getByText(proof, { exact: true })).toBeVisible();
     await expect(page.getByText("Each new draft gets a fresh review.")).toHaveCount(0);

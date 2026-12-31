@@ -147,10 +147,13 @@ export function useDecisionRelease(board: Board, item: Item | undefined, enabled
     if (!item || !g || !v || !choices) return;
     const nodes = g.nodes.filter(n => n.ask_id === ask && n.work_item_id === item.id && n.state === "waiting");
     const node = nodes.length === 1 ? nodes[0] : undefined;
-    if (!node || !item.step || item.step.number !== node.number || item.step.name !== node.name ||
+    if (!node || node.kind !== "decide" || !item.step || item.step.number !== node.number ||
+        (item.step.version ?? v.number) !== v.number || (node.version ?? v.number) !== v.number ||
+        (item.step.step != null && node.step != null && item.step.step !== node.step) ||
+        (item.step.step == null && node.step == null && item.step.name !== node.name) ||
         (item.step.role && node.role !== item.step.role) || choices.length !== node.options?.length ||
         choices.some((choice, i) => choice !== node.options?.[i])) return;
-    return { release: releaseFor(g, node, v), template: fromLibrary(loaded(library), v.hash) };
+    return { release: releaseFor(g, { ...node, step: node.step ?? item.step.step }, v), template: fromLibrary(loaded(library), v.hash) };
   };
 }
 

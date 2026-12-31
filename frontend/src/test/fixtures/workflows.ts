@@ -238,3 +238,28 @@ export function workflowExamples(workspace_id: string) {
     sampleRun(versions[1]!, 7, "done", "Repair on the test system"),
   ] };
 }
+
+// Model the live run at order 6 of the published all_good example.
+export function waitingHarness(data: ReturnType<typeof workflowExamples>, builtin: ReturnType<typeof built>) {
+  const c = data.contracts[1]!;
+  const v = { ...builtin.version, contract_id: c.id };
+  data.library[0] = builtin;
+  data.versions[1] = v;
+  const run = data.runs[5]!;
+  const sample = v.examples[0]!.graph;
+  const selected = sample.nodes.filter(n => n.number <= 6);
+  const nodes = selected.map((n): Step => {
+    if (n.kind === "start") return { ...n, state: "done" };
+    const who = n.number === 5 ? { type: "member" as const, id: id("mem", 3) } :
+      n.kind === "decide" ? member : agent([0, 1, 4, 3, 2][n.number]!);
+    const step = { ...n, who, work_item_id: id("wrk", 600 + n.number), key: "EX-" + (600 + n.number) };
+    return n.kind === "decide"
+      ? { ...step, state: "waiting", waits_for: "person", ask_id: id("ask", 6), outcome: undefined }
+      : { ...step, state: "done" };
+  });
+  run.info.hash = v.hash;
+  run.info.steps = { ordered: 6, open: 1, limit: v.outline.limits.steps };
+  run.graph = { ...run.graph, contract: { ...sample.contract, id: c.id }, nodes,
+    edges: sample.edges.filter(e => selected.some(n => n.id === e.to)) };
+  for (const entry of run.history) entry.contract = v.hash;
+}
