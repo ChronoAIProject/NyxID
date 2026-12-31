@@ -718,6 +718,113 @@ async fn full_price_guard_precedes_gifts_and_grant_holds_are_quiet() {
 }
 
 #[tokio::test]
+async fn stale_wallet_settles_an_increase_with_an_unsent_row_but_cannot_restrict() {
+    use super::{raw_custody::call_raw, standing};
+    use crate::services::{billing::sandbox_standing::RestrictionHistory, identity_event_service};
+    use axum::http::StatusCode;
+
+    let f = fixture("sandbox_stale_split").await;
+    let (producer, billing, mut event, bytes, statement) = ready_fact(&f).await;
+    let pico = |n| Credits::from_pico(n).unwrap();
+    let rows = f.db.collection::<UsageMeterRow>(USAGE);
+    let wallets = f.db.collection::<Document>(WALLETS);
+    // Cover CPU with a gift. Memory leaves one unacknowledged row and one
+    // picocredit of settled wallet credit. No worker or read runs here.
+    f.db.collection::<Document>("credit_grants")
+        .insert_one(gift(&f, pico(10_000_000)))
+        .await
+        .unwrap();
+    wallets
+        .update_one(doc! {}, doc! {"$set":{"balance_credits":pico(2_560_001)}})
+        .await
+        .unwrap();
+    assert!(billing.apply_sandbox_usage().await.unwrap());
+    assert_eq!(
+        rows.count_documents(doc! {"lago_acked":false})
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(wallet(&f).await.pending_lago_debits, pico(2_560_000));
+
+    let old = bson::DateTime::from_chrono(Utc::now() - Duration::minutes(6));
+    wallets
+        .update_one(doc! {}, doc! {"$set":{"balance_synced_at":old}})
+        .await
+        .unwrap();
+    // The CPU decrease restores half the memory increase to the gift.
+    // Admit only when the full revised price fits, even with a stale wallet.
+    revise_event(&mut event, &bytes, 2, 900, 456);
+    let correction = serde_json::to_vec(&event).unwrap();
+    accept_event(&f, &producer, &correction).await;
+    accept_statement(
+        &f,
+        &producer,
+        &corrected_statement(&event, &correction, &statement, 2),
+    )
+    .await;
+    let id = event["event_id"].as_str().unwrap();
+    let policies = f.db.collection::<Document>(PREPAID_POLICIES);
+    policies
+        .update_one(doc! {}, doc! {"$set":{"buffer_credits":pico(13_559_999)}})
+        .await
+        .unwrap();
+    assert!(billing.apply_sandbox_usage().await.is_err());
+    assert_eq!(
+        raw_event_status(&f.db.collection(EVENTS), id)
+            .await
+            .hold_reason
+            .as_deref(),
+        Some("fact_over_buffer")
+    );
+    policies
+        .update_one(doc! {}, doc! {"$set":{"buffer_credits":pico(13_560_000)}})
+        .await
+        .unwrap();
+    retry_raw_event(&f, id).await;
+    assert!(billing.apply_sandbox_usage().await.unwrap());
+    assert_eq!(raw_status(&f, id).await, FinancialStatus::Applied);
+    let memory = rows.find_one(doc! {"quantity":200}).await.unwrap().unwrap();
+    let split = memory.funding.unwrap();
+    assert_eq!(split.grant_funded, Some(pico(1_000_000)));
+    assert_eq!(split.wallet_funded, Some(pico(1_000_000)));
+    let after = wallet(&f).await;
+    assert_eq!(after.pending_lago_debits, pico(3_560_000));
+    assert_eq!(after.balance_synced_at, old.to_chrono());
+    assert!(
+        RestrictionHistory::read(&f.db, None, &f.owner)
+            .await
+            .unwrap()
+            .periods
+            .is_empty()
+    );
+
+    // The provider responds, but delivery still prevents a verified read.
+    f.provider.balance_readback.store(true, Ordering::SeqCst);
+    let (f, router, token) = standing::configure(Fixture { billing, ..f }).await;
+    standing::enable(&f).await;
+    let path = format!("/standing/{}", f.owner);
+    let (status, _) = call_raw(&router, Some(&token), "GET", &path, vec![]).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(wallet(&f).await.balance_synced_at, old.to_chrono());
+    assert!(
+        f.db.collection::<Document>("billing_wallet_refresh_requests")
+            .find_one(doc! {"_id":&after.id})
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        f.db.collection::<Document>(identity_event_service::COLLECTION_NAME)
+            .count_documents(doc! {"standing_service_id":&f.service.id})
+            .await
+            .unwrap(),
+        0
+    );
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn parallel_zero_stamps_the_stop_in_the_winning_debit() {
     use crate::services::billing::sandbox_standing::RestrictionHistory;
     let f = fixture("sandbox_crossing").await;

@@ -85,7 +85,11 @@ fn lease_ends_at_last_support_or_freshness_to_the_millisecond() {
     }
     assert_eq!(read(sync_end - ms, &w).until, sync_end);
     for t in [now - ms, sync_end, sync_end + ms] {
-        assert!(plan_cma(t, "service", &w, &grants).is_err());
+        let plan = plan_cma(t, "service", &w, &grants).unwrap();
+        assert!(
+            plan.answer(t, Credits::ZERO, Credits::from_whole(1), None)
+                .is_err()
+        );
     }
     w.balance_synced_at = now;
     w.overdraft_cap_credits = Credits::from_whole(100);

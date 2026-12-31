@@ -71,7 +71,7 @@ pub(crate) struct Plan<'a> {
     pub grants: Vec<(&'a CreditGrant, Credits)>,
     wallet: Credits,
     on_hold: bool,
-    fresh_until: DateTime<Utc>,
+    synced_at: DateTime<Utc>,
 }
 
 pub(crate) fn plan_cma<'a>(
@@ -80,13 +80,6 @@ pub(crate) fn plan_cma<'a>(
     wallet: &BillingWallet,
     grants: &'a [CreditGrant],
 ) -> AppResult<Plan<'a>> {
-    let fresh_until = wallet
-        .balance_synced_at
-        .checked_add_signed(Duration::minutes(5))
-        .ok_or_else(unknown)?;
-    if now < wallet.balance_synced_at || now >= fresh_until {
-        return Err(unknown());
-    }
     let mut eligible = Vec::new();
     for grant in grants {
         if grant.recipient_user_id != wallet.owner_id
@@ -117,11 +110,18 @@ pub(crate) fn plan_cma<'a>(
         grants: eligible,
         wallet: settled,
         on_hold: super::super::sandbox_runtime::eligibility::wallet_on_hold(wallet),
-        fresh_until,
+        synced_at: wallet.balance_synced_at,
     })
 }
 
 impl Plan<'_> {
+    // Local settlement uses the journal even while Lago delivery is pending.
+    // Only a fresh wallet can authorize standing or a change in waiver history.
+    pub fn fresh_until(&self, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let end = self.synced_at.checked_add_signed(Duration::minutes(5))?;
+        (self.synced_at <= at && at < end).then_some(end)
+    }
+
     fn total(&self) -> AppResult<Credits> {
         Ok(
             Credits::checked_sum(self.grants.iter().map(|(_, amount)| *amount))?
@@ -156,6 +156,7 @@ impl Plan<'_> {
         limit: Credits,
         entry: Option<Credits>,
     ) -> AppResult<Answer> {
+        let mut until = self.fresh_until(now).ok_or_else(unknown)?;
         let credit = self.total()?;
         let reason = self.reason(credit);
         let threshold = spent.max(limit);
@@ -163,7 +164,6 @@ impl Plan<'_> {
         // last support. Ignore expiries that leave both decisions unchanged.
         let horizon = now + Duration::minutes(10);
         let mut remaining = credit;
-        let mut until = self.fresh_until;
         for (grant, amount) in &self.grants {
             let Some(end) = grant.expires_at.filter(|t| *t <= horizon) else {
                 break;

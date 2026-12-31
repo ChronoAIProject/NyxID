@@ -16,7 +16,7 @@ async fn setup(name: &str) -> (Fixture, Router, String) {
     configure(fixture(name).await).await
 }
 
-async fn configure(f: Fixture) -> (Fixture, Router, String) {
+pub(super) async fn configure(f: Fixture) -> (Fixture, Router, String) {
     configure_producer(f, READ_SCOPE, "https://example.test").await
 }
 
@@ -26,7 +26,10 @@ async fn configure_producer(
     frontend: &str,
 ) -> (Fixture, Router, String) {
     let cfg = AppConfig {
-        sandbox_usage: Config::test_ingest(NAMESPACE),
+        sandbox_usage: Config {
+            debit: f.billing.config.sandbox_usage.debit,
+            ..Config::test_ingest(NAMESPACE)
+        },
         jwt_issuer: ISSUER.into(),
         frontend_url: frontend.into(),
         ..(*f.billing.config).clone()
@@ -58,7 +61,7 @@ async fn configure_producer(
     (f, mounted.with_state(state), token)
 }
 
-async fn enable(f: &Fixture) {
+pub(super) async fn enable(f: &Fixture) {
     let id = Uuid::new_v4().to_string();
     f.db.collection::<Document>("oauth_clients")
         .insert_one(doc! {"_id":&id,"is_active":true,"identity_event_generation":"current"})

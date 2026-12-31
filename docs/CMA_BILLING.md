@@ -318,8 +318,10 @@ matching write-off. An increase uses current eligible gifts. Keep the
 original price, tax, provider target and the immutable service prepaid policy
 effective at the original epoch cutoff. Drift or ambiguous cutoffs hold work.
 
-**Paused disk.** The debit that exhausts credit opens a period on the wallet
-in the same transaction. Standing observations also record restriction.
+**Paused disk.** Settlement uses local grants and wallet entries even while
+a balance refresh is pending. Only a fresh balance can open or close a period.
+With a fresh balance, the debit that exhausts credit opens the period on the
+wallet in the same transaction. Standing observations also record restriction.
 The first observed positive balance with the wallet in good standing
 closes the open period. A switch between restricted reasons keeps it open. Keep every
 `cma_restrictions` period, including one that ends before standing publishes

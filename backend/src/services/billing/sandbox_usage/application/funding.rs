@@ -162,16 +162,7 @@ impl FactPlan {
             .stream(&mut *tx)
             .try_collect()
             .await?;
-        let mut sources = match rules::plan_cma(now, service, &wallet, &active) {
-            Ok(plan) => Some(plan),
-            Err(error) if self.increases() => return Err(error.into()),
-            // A stale snapshot cannot prevent returning funds.
-            Err(_) => None,
-        };
-        let pool = sources
-            .as_mut()
-            .map(|plan| plan.grants.as_mut_slice())
-            .unwrap_or_default();
+        let mut plan = rules::plan_cma(now, service, &wallet, &active)?;
         self.adjustment = Credits::ZERO;
         let mut gift = Credits::ZERO;
         for metric in self.metrics.iter_mut().filter(|m| !m.replayed) {
@@ -179,7 +170,7 @@ impl FactPlan {
                 let price = &mut metric.application.cumulative[delta.segment];
                 let prior = metric.previous.get(delta.segment);
                 let mut needed = delta.base;
-                for (grant, left) in pool.iter_mut() {
+                for (grant, left) in &mut plan.grants {
                     if needed <= Credits::ZERO {
                         break;
                     }
@@ -216,8 +207,8 @@ impl FactPlan {
             // A gift appeared after a wallet-only refund was admitted. Reprove.
             return Err(Error::Unavailable);
         }
-        if let Some(plan) = sources {
-            let at = Utc::now();
+        let at = Utc::now();
+        if plan.fresh_until(at).is_some() {
             let reason = plan.reason_after(at, self.adjustment)?;
             RestrictionHistory::read(db, Some(&mut *tx), owner)
                 .await?
