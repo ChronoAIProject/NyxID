@@ -593,12 +593,18 @@ for diagnosis. Cohorts persist so later usage at the same rate can spend residue
 Only wallet-funded quantities go to Lago or drift comparison.
 
 Provider JSON decimal tokens are preserved before floating-point conversion.
-Webhook, reconciliation and expiry share one effective-balance calculation:
-settled balance less exact accrued, uninvoiced usage. Read `credits_balance`
-only from an active Lago wallet with the requested external customer ID and
-a nonempty Lago ID matching the local wallet binding when present. A missing
-`consumed_credits` leaves the balance usable but cannot prove a Sandbox pair.
-Invalid identity, settled credit or accrued usage fails closed. A refresh blocked by a money lock creates a durable request and returns
+Webhook, reconciliation and expiry subtract exact accrued, uninvoiced usage
+from the provider balance. Prefer `credits_balance` on an active wallet with
+the requested external customer ID and a nonempty Lago ID matching the local
+binding when present. Only that same wallet can supply `consumed_credits`
+for a Sandbox confirmation pair.
+
+If the strict read fails, ordinary billing uses its existing balance reader
+on the same response. It skips terminated wallets and accepts the existing
+balance aliases. A fallback balance or missing consumption supplies no pair.
+It can release a restriction on positive credit in good standing, but cannot
+confirm or renew one. An unreadable balance or invalid accrued usage fails
+closed. A refresh blocked by a money lock creates a durable request and returns
 `wallet_refresh_deferred`, never `ignored`. A one-second worker fetches a fresh
 provider snapshot, commits it and deletes only the request token it serviced.
 If a newer deferral changed that token, the worker releases only its own lease

@@ -2593,8 +2593,7 @@ async fn country_full_billing_pass_releases_lease_and_runs_downstream_on_two_tic
         .with_priority(1).mount(&f.provider).await;
     Mock::given(wiremock::matchers::path("/api/v1/wallets"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"wallets":[{
-            "lago_id":&f.wallet.lago_wallet_id,"external_customer_id":&f.wallet.lago_customer_id,
-            "status":"active","credits_balance":"100"
+            "lago_id":"full-pass-wallet","status":"active","credits_balance":"100"
         }]})))
         .with_priority(1)
         .mount(&f.provider)

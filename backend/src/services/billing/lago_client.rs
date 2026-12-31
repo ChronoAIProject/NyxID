@@ -1618,11 +1618,13 @@ impl LagoApi for LagoClient {
             )
             .await
             .map_err(lago_error_to_app)?;
-        parse_wallet_reading(&value, customer_id, wallet_id).ok_or_else(|| {
-            AppError::BillingProviderUnavailable(
-                "Lago wallet identity or settled balance is unavailable".to_string(),
-            )
-        })
+        parse_wallet_reading(&value, customer_id, wallet_id)
+            .or_else(|| extract_active_wallet_balance_credits(&value).map(WalletReading::from))
+            .ok_or_else(|| {
+                AppError::BillingProviderUnavailable(
+                    "Lago wallet balance response did not include a balance".to_string(),
+                )
+            })
     }
 
     async fn entitlements(&self, subscription_id: &str) -> AppResult<Vec<Entitlement>> {
@@ -2936,7 +2938,7 @@ fn active_wallet_value(value: &Value) -> Option<&Value> {
     }
 }
 
-// Never substitute ongoing usage or a legacy balance alias for settled credit.
+// Only a bound active wallet with exact settled credit can supply a pair.
 fn parse_wallet_reading(
     value: &Value,
     customer: &str,
@@ -2974,6 +2976,14 @@ pub fn extract_active_wallet(value: &Value) -> Option<LagoWallet> {
         return active_wallet_value(value).and_then(extract_wallet);
     }
     extract_wallet(value)
+}
+
+/// Extract a balance from a Lago wallets list, skipping terminated entries.
+pub fn extract_active_wallet_balance_credits(value: &Value) -> Option<Credits> {
+    if matches!(value.get("wallets"), Some(Value::Array(_))) {
+        return active_wallet_value(value).and_then(extract_wallet_balance_credits);
+    }
+    extract_wallet_balance_credits(value)
 }
 
 pub fn extract_wallet(value: &Value) -> Option<LagoWallet> {
@@ -4855,7 +4865,7 @@ mod tests {
                 Some("owner-1")
             );
             axum::Json(json!({
-                "wallets": [{ "credits_balance": "77","external_customer_id":"owner-1","status":"active","lago_id":"w1" }]
+                "wallets": [{ "credits_balance": "77" }]
             }))
         }
 
@@ -4871,6 +4881,33 @@ mod tests {
             .expect("wallet balance");
 
         assert_eq!(balance, 77);
+    }
+
+    #[tokio::test]
+    async fn wallet_reading_preserves_ordinary_balances_without_confirmation_evidence() {
+        for wallet in [
+            json!({"status":"active","external_customer_id":"owner-1","lago_id":"other",
+                   "credits_balance":"12.75","consumed_credits":"2"}),
+            json!({"status":"active","external_customer_id":"owner-1","lago_id":"expected",
+                   "credits_ongoing_balance":"12.75","consumed_credits":"2"}),
+        ] {
+            let app = axum::Router::new().route(
+                "/api/v1/wallets",
+                axum::routing::get(move || async move {
+                    axum::Json(json!({"wallets":[
+                        {"status":"terminated","credits_balance":"99"}, wallet
+                    ]}))
+                }),
+            );
+            let client =
+                LagoClient::new(spawn_lago_mock(app).await, "test-key".to_string()).unwrap();
+            let reading = client
+                .wallet_reading("owner-1", Some("expected"))
+                .await
+                .unwrap();
+            assert_eq!(reading.balance, Credits::from_micros(12_750_000));
+            assert!(reading.pair.is_none());
+        }
     }
 
     #[tokio::test]
