@@ -61,13 +61,23 @@ pub(super) fn verify_route<'a>(
                     "Resolved credential node authority changed".into(),
                 ));
             }
-        } else if !crate::services::proxy_service::uses_server_held_master(target)
-            && service.node_id.as_ref().is_some_and(|id| !id.is_empty())
-        {
-            return Err(AppError::Conflict(
-                "Resolved credential node route changed".into(),
-            ));
+        } else {
+            verify_server_route(&service, target)?;
         }
         Ok(())
     })
+}
+
+pub(super) fn verify_server_route(
+    service: &UserService,
+    target: &crate::services::proxy_service::ProxyTarget,
+) -> AppResult<()> {
+    if !crate::services::proxy_service::uses_server_held_master(target)
+        && service.node_id.as_ref().is_some_and(|id| !id.is_empty())
+    {
+        return Err(AppError::Conflict(
+            "Resolved credential node route changed".into(),
+        ));
+    }
+    Ok(())
 }

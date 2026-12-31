@@ -596,7 +596,7 @@ async fn admission_commands_batch_org_slug_candidates() {
 async fn admission_commands_chat() {
     // Each direct tool check authenticates the live thread once and uses
     // the active connection to establish both binding and route ownership.
-    Box::pin(admission_case(Route::Chat, 154)).await;
+    Box::pin(admission_case(Route::Chat, 134)).await;
 }
 #[tokio::test]
 async fn admission_commands_mcp() {
