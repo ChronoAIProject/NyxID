@@ -1,7 +1,9 @@
 //! A journal crossing is a candidate, never permission to pause or waive.
 use super::super::lago_client::WalletPair;
 use super::*;
-use crate::models::billing_wallet::BillingWallet;
+use crate::models::{
+    billing_wallet::BillingWallet, sandbox_billing_settings::COLLECTION_NAME as SETTINGS,
+};
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub(in crate::services::billing) struct Crossing {
