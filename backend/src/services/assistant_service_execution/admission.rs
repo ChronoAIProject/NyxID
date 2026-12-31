@@ -325,7 +325,7 @@ impl Admission {
             } else {
                 if before != binding {
                     return Err(AppError::Conflict(
-                        "Resolved service connection changed before execution".into(),
+                        "Service selection changed; request a new exact confirmation".into(),
                     ));
                 }
                 super::node_routes::verify_server_route(
