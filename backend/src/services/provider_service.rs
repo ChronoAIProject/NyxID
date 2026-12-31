@@ -12985,14 +12985,6 @@ mod tests {
 
     #[test]
     fn twitter_default_scopes_are_allowed_on_platform_app() {
-        assert_eq!(
-            super::TWITTER_DEFAULT_SCOPES
-                .iter()
-                .filter(|&&s| s == "media")
-                .count(),
-            1
-        );
-        assert!(!super::TWITTER_DEFAULT_SCOPES.contains(&"media.write"));
         let allowed = crate::services::scope_catalog::platform_scope_allowlist("twitter")
             .expect("Twitter shared app must have an allowlist");
         for scope in super::TWITTER_DEFAULT_SCOPES {
@@ -13024,7 +13016,7 @@ mod tests {
                 doc! { "$set": {
                     "credential_mode": "admin",
                     "token_endpoint_auth_method": "client_secret_post",
-                    "default_scopes": ["tweet.read", "dm.read", "custom.scope", "media.write", "media"],
+                    "default_scopes": ["tweet.read", "dm.read", "custom.scope"],
                 }},
             )
             .await
@@ -13042,8 +13034,13 @@ mod tests {
         // ordering is unspecified. Check preservation and additions as a set.
         let scope_set: std::collections::BTreeSet<_> = scopes.iter().collect();
         assert_eq!(scope_set.len(), scopes.len(), "scopes must remain unique");
-        assert!(!scopes.iter().any(|s| s == "media.write"));
-        for scope in ["tweet.read", "dm.read", "custom.scope", "media", "dm.write"] {
+        for scope in [
+            "tweet.read",
+            "dm.read",
+            "custom.scope",
+            "media.write",
+            "dm.write",
+        ] {
             assert!(scopes.iter().any(|s| s == scope), "missing scope {scope}");
         }
         super::seed_default_providers(&db, &enc).await.unwrap();

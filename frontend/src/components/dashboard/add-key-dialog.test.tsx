@@ -1494,12 +1494,13 @@ describe("AddKeyDialog — managed OAuth popup", () => {
     initiateOAuthMutateAsync.mockResolvedValue({ authorization_url: url, attempt_nonce: nonce });
     vi.spyOn(window, "open").mockReturnValue(null);
     const key = makeReconnectKey({
-      status: "active", catalog_service_slug: "api-twitter", granted_scopes: null,
+      status: "active", catalog_service_slug: "api-twitter", granted_scopes: ["tweet.read", "users.read", "tweet.write"],
     });
     render(<AddKeyDialog open onOpenChange={vi.fn()} reconnectKey={key} imageConsent />);
+    expect(screen.getByText(/grant agents permanent permissions again/i)).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Allow images" }));
     expect(initiateOAuthMutateAsync).toHaveBeenCalledWith({
-      providerId: "provider-oauth", keyId: key.id, flow: "cc",
+      providerId: "provider-oauth", keyId: key.id, flow: "cc", allowImages: true,
       scopeOverride: ["tweet.read", "users.read", "tweet.write", "media"],
     });
     if (prefix === "1cc_") {
@@ -1516,7 +1517,7 @@ describe("AddKeyDialog — managed OAuth popup", () => {
     const key = makeReconnectKey({
       status: "active",
       catalog_service_slug: "api-twitter",
-      granted_scopes: ["tweet.write", "offline.access", "media.write"],
+      granted_scopes: ["tweet.write", "offline.access", "tweet.read", "users.read"],
     });
     initiateOAuthMutateAsync.mockResolvedValue({
       authorization_url: `https://provider.example/authorize?state=2cc_${nonce}`,
@@ -1556,7 +1557,7 @@ describe("AddKeyDialog — managed OAuth popup", () => {
   it("stops when the service now points to a different credential", async () => {
     catalog.entries = [{ ...OAUTH_ENTRY, slug: "api-twitter" }];
     const key = makeReconnectKey({
-      status: "active", catalog_service_slug: "api-twitter", granted_scopes: ["tweet.write"],
+      status: "active", catalog_service_slug: "api-twitter", granted_scopes: ["tweet.read", "users.read", "tweet.write"],
     });
     freshReconnectRead.value = { api_key_id: "replacement" };
     vi.spyOn(window, "open").mockReturnValue(null);

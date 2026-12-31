@@ -1,6 +1,6 @@
 use super::*;
 use crate::handlers::credential_record_fixtures::KeySecret;
-use wiremock::matchers::{bearer_token, method, path};
+use wiremock::matchers::{bearer_token, body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const SCOPES: &str = "tweet.read users.read tweet.write offline.access media";
@@ -92,20 +92,30 @@ impl Fixture {
             .await;
     }
 
-    async fn launch(&self) -> (String, HeaderMap) {
-        let (headers, Json(response)) = initiate_oauth_connect(
+    fn image_query(&self, scopes: &str) -> Query<OAuthInitiateQuery> {
+        Query(serde_json::from_value(serde_json::json!({
+            "flow": "cc", "key_id": self.service, "scope_override": scopes, "allow_images": true,
+        })).unwrap())
+    }
+
+    async fn start(
+        &self,
+        query: Query<OAuthInitiateQuery>,
+    ) -> AppResult<(HeaderMap, Json<OAuthInitiateResponse>)> {
+        initiate_oauth_connect(
             State(self.app.clone()),
             crate::test_utils::test_auth_user(&self.owner),
             Path(self.provider.clone()),
-            Query(OAuthInitiateQuery {
-                flow: Some("cc".into()),
-                key_id: Some(self.service.clone()),
-                scope_override: Some(format!("{SCOPES} media.write media")),
-                ..Default::default()
-            }),
+            query,
         )
         .await
-        .unwrap();
+    }
+
+    async fn launch(&self) -> (String, HeaderMap) {
+        let (headers, Json(response)) = self
+            .start(self.image_query(&format!("{SCOPES} media.write media")))
+            .await
+            .unwrap();
         let url = &response.authorization_url;
         assert_eq!(
             redirect_query_param(url, "code_challenge_method").as_deref(),
@@ -123,6 +133,11 @@ impl Fixture {
             user_token_service::chat_attempt_nonce_from_state(&state),
             response.attempt_nonce.as_deref()
         );
+        assert!(state.starts_with("2cc_"));
+        (state, Self::cookie(headers))
+    }
+
+    fn cookie(headers: HeaderMap) -> HeaderMap {
         let mut request = HeaderMap::new();
         let cookie = headers[header::SET_COOKIE]
             .to_str()
@@ -131,7 +146,7 @@ impl Fixture {
             .next()
             .unwrap();
         request.insert(header::COOKIE, cookie.parse().unwrap());
-        (state, request)
+        request
     }
 
     async fn finish(&self, (state, headers): (String, HeaderMap), deny: bool) -> String {
@@ -159,6 +174,33 @@ impl Fixture {
             .mount(&self.server)
             .await;
         self.account("replacement", account).await;
+    }
+
+    async fn assert_recorded_media(&self, scope: &str) {
+        use crate::models::service_change_event::{COLLECTION_NAME, ServiceChangeEvent};
+        let event = self
+            .app
+            .db
+            .collection::<ServiceChangeEvent>(COLLECTION_NAME)
+            .find_one(doc! {"service_id": &self.service, "changes.field": "token_scopes"})
+            .await
+            .unwrap()
+            .unwrap();
+        let change = event
+            .changes
+            .iter()
+            .find(|c| c.field == "token_scopes")
+            .unwrap();
+        assert!(
+            change
+                .after
+                .as_ref()
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s == scope)
+        );
     }
 
     async fn current(&self) -> UserApiKey {
@@ -191,7 +233,16 @@ async fn upgrades_only_one_legacy_key_and_preserves_refresh() {
     assert!(f.current().await.connection_id.is_none());
     assert_eq!(f.finish(launched, false).await, "complete");
     let key = f.current().await;
+    f.assert_recorded_media("media.write").await;
     assert!(key.connection_id.is_some());
+    let requests = f.server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.url.path() == "/2/users/me")
+            .count(),
+        2
+    );
     assert_eq!(key.credential_epoch, f.key.credential_epoch + 1);
     assert_ne!(key.access_token_encrypted, f.key.access_token_encrypted);
     assert_eq!(key.refresh_token_encrypted, f.key.refresh_token_encrypted);
@@ -262,12 +313,7 @@ async fn image_consent_requires_the_personal_owner_and_exact_scope_union() {
             State(f.app.clone()),
             user,
             Path(f.provider.clone()),
-            Query(OAuthInitiateQuery {
-                flow: Some("cc".into()),
-                key_id: Some(f.service.clone()),
-                scope_override: Some(requested),
-                ..Default::default()
-            }),
+            f.image_query(&requested),
         )
         .await;
         assert!(result.is_err());
@@ -306,6 +352,7 @@ async fn only_current_attempt_can_swap_and_old_writer_cannot_install() {
     let (stale, current) = tokio::join!(f.finish(first, false), f.finish(second, false));
     assert_eq!(stale, "error");
     assert_eq!(current, "complete");
+    f.assert_recorded_media("media").await;
     let key = f.current().await;
     assert_eq!(key.connection_id, f.key.connection_id);
     assert_eq!(key.credential_epoch, f.key.credential_epoch + 1);
@@ -361,4 +408,225 @@ async fn changed_service_app_or_credential_rejects_callback() {
             f.key.access_token_encrypted
         );
     }
+}
+
+#[tokio::test]
+async fn chat_reconnect_with_media_and_other_permissions_keeps_legacy_callback() {
+    for scopes in [
+        "tweet.read users.read tweet.write offline.access media.write",
+        "tweet.read users.read tweet.write offline.access media.write like.read",
+    ] {
+        let f = Fixture::new(false).await;
+        let (headers, Json(response)) = f
+            .start(Query(OAuthInitiateQuery {
+                flow: Some("cc".into()),
+                key_id: Some(f.service.clone()),
+                scope_override: Some(scopes.into()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let state = redirect_query_param(&response.authorization_url, "state").unwrap();
+        assert!(state.starts_with("1cc_"));
+        assert_eq!(
+            redirect_query_param(&response.authorization_url, "scope").as_deref(),
+            Some(scopes)
+        );
+        assert_eq!(
+            f.current().await.oauth_attempt_nonce,
+            response.attempt_nonce
+        );
+        f.app
+            .db
+            .collection::<bson::Document>(OAUTH_STATES)
+            .update_one(doc! {"_id": &state}, doc! {"$unset": {"image_consent": ""}})
+            .await
+            .unwrap();
+        f.grant(Some(scopes), serde_json::json!({})).await;
+        assert_eq!(
+            f.finish((state, Fixture::cookie(headers)), false).await,
+            "complete"
+        );
+        assert_eq!(f.current().await.token_scopes.as_deref(), Some(scopes));
+        assert!(
+            f.server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|r| r.url.path() == "/token")
+        );
+    }
+}
+
+#[tokio::test]
+async fn organization_admin_can_reconnect_with_media_without_image_consent() {
+    let f = Fixture::new(false).await;
+    let admin = Uuid::new_v4().to_string();
+    f.app
+        .db
+        .collection(USERS)
+        .replace_one(doc! {"_id": &f.owner}, test_user(&f.owner, UserType::Org))
+        .await
+        .unwrap();
+    f.app
+        .db
+        .collection(ORG_MEMBERSHIPS)
+        .insert_one(test_membership(
+            &f.owner,
+            &admin,
+            crate::models::org_membership::OrgRole::Admin,
+            None,
+        ))
+        .await
+        .unwrap();
+    let (_, Json(response)) = initiate_oauth_connect(
+        State(f.app.clone()),
+        crate::test_utils::test_auth_user(&admin),
+        Path(f.provider.clone()),
+        Query(OAuthInitiateQuery {
+            flow: Some("cc".into()),
+            key_id: Some(f.service.clone()),
+            target_org_id: Some(f.owner.clone()),
+            scope_override: Some("tweet.read media.write".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        redirect_query_param(&response.authorization_url, "state")
+            .unwrap()
+            .starts_with("1cc_")
+    );
+    assert!(f.server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn only_existing_text_grants_can_add_media() {
+    let f = Fixture::new(false).await;
+    for grant in [
+        None,
+        Some(" "),
+        Some("tweet.read users.read"),
+        Some("tweet.write users.read"),
+        Some("tweet.read tweet.write"),
+        Some("tweet.read tweet.write users.read media.write"),
+    ] {
+        f.app
+            .db
+            .collection::<UserApiKey>(USER_API_KEYS)
+            .update_one(
+                doc! {"_id": &f.key.id},
+                doc! {"$set":{"token_scopes": grant}},
+            )
+            .await
+            .unwrap();
+        let result = f
+            .start(f.image_query("tweet.read tweet.write users.read media"))
+            .await;
+        assert!(
+            matches!(result, Err(AppError::BadRequest(reason)) if reason.contains("reconnect"))
+        );
+        assert!(f.current().await.oauth_attempt_nonce.is_none());
+    }
+    assert!(f.server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn expired_image_connection_refreshes_before_the_only_account_lookup() {
+    for (legacy, shared) in [(true, true), (true, false), (false, false)] {
+        let f = Fixture::new(legacy).await;
+        let expired = Utc::now() - Duration::hours(1);
+        let token_id = Uuid::new_v4().to_string();
+        if shared {
+            let mut token = test_provider_token(&token_id, &f.owner, &f.provider);
+            token.expires_at = Some(expired);
+            token.token_scopes.clone_from(&f.key.token_scopes);
+            set_provider_tokens(&f.app.encryption_keys, &mut token, "original", "refresh").await;
+            f.app
+                .db
+                .collection(USER_PROVIDER_TOKENS)
+                .insert_one(token)
+                .await
+                .unwrap();
+        }
+        f.app
+            .db
+            .collection::<UserApiKey>(USER_API_KEYS)
+            .update_one(
+                doc! {"_id": &f.key.id},
+                doc! {"$set": {"expires_at": bson::DateTime::from_chrono(expired)}},
+            )
+            .await
+            .unwrap();
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("grant_type=refresh_token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token":"renewed","expires_in":3600,"refresh_token":"rotated"
+            })))
+            .mount(&f.server)
+            .await;
+        f.account("renewed", serde_json::json!({"data":{"id":"42"}}))
+            .await;
+        let launch = f.launch().await;
+        let requests = f.server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].url.path(), "/token");
+        assert_eq!(requests[1].headers["authorization"], "Bearer renewed");
+        let refreshed = f.current().await;
+        assert_eq!(refreshed.connection_id, f.key.connection_id);
+        assert_ne!(
+            refreshed.refresh_token_encrypted,
+            f.key.refresh_token_encrypted
+        );
+        if shared {
+            let token = f
+                .app
+                .db
+                .collection::<UserProviderToken>(USER_PROVIDER_TOKENS)
+                .find_one(doc! {"_id": &token_id})
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(token.expires_at.unwrap() > Utc::now());
+        }
+        f.grant(Some(SCOPES), serde_json::json!({"data":{"id":"42"}}))
+            .await;
+        assert_eq!(f.finish(launch, false).await, "complete");
+        let updated = f.current().await;
+        assert_eq!(
+            updated.refresh_token_encrypted,
+            refreshed.refresh_token_encrypted
+        );
+        assert!(updated.connection_id.is_some());
+    }
+}
+
+#[tokio::test]
+async fn image_launch_limit_is_shared_and_returns_a_retry_time_before_account_lookup() {
+    let f = Fixture::new(false).await;
+    for _ in 0..10 {
+        f.launch().await;
+    }
+    let result = initiate_oauth_connect(
+        State(test_app_state(f.app.db.clone())),
+        crate::test_utils::test_auth_user(&f.owner),
+        Path(f.provider.clone()),
+        f.image_query(SCOPES),
+    )
+    .await;
+    let Err(error) = result else {
+        panic!("expected rate limit")
+    };
+    let response = error.into_response();
+    assert_eq!(response.status(), 429);
+    let wait = response.headers()[header::RETRY_AFTER]
+        .to_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!((1..=3600).contains(&wait));
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 10);
 }

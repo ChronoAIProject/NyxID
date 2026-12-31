@@ -2236,6 +2236,13 @@ async fn x_public_event_transfer_requires_public_scopes_and_preserves_selected_e
     .await
     .unwrap();
     assert!(reviewed.blockers.is_empty(), "{:?}", reviewed.blockers);
+    f.db.collection::<Document>(USER_API_KEYS)
+        .update_one(
+            doc! { "_id": &key.id },
+            doc! { "$set": { "token_scopes": PUBLIC_SCOPES.join(" ").replace("media.write", "media") } },
+        )
+        .await
+        .unwrap();
     move_resource(
         &f,
         ResourceKind::ChannelBot,

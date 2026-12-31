@@ -1323,9 +1323,12 @@ mod tests {
     }
 
     #[test]
-    fn twitter_includes_media_as_sensitive() {
+    fn twitter_includes_media_write_as_sensitive() {
         let cat = for_provider("twitter").unwrap();
-        let media = cat.iter().find(|e| e.scope == "media").unwrap();
+        let media = cat.iter().find(|e| e.scope == "media.write").unwrap();
+        assert_eq!(cat.iter().filter(|e| e.label == "Upload media").count(), 1);
+        let allowed = platform_scope_allowlist("twitter").unwrap();
+        assert!(allowed.contains(&"media") && allowed.contains(&"media.write"));
         assert!(media.sensitive);
     }
 

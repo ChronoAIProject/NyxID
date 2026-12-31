@@ -646,10 +646,13 @@ describe("KeysPage", () => {
       catalog_service_slug: "api-twitter",
       credential_type: "oauth2",
       auth_method: "oauth2",
-      granted_scopes: null,
+      granted_scopes: ["tweet.read", "users.read", "tweet.write"],
     });
     state.keys = [
       connection,
+      { ...connection, id: "unknown", granted_scopes: null },
+      { ...connection, id: "blank", granted_scopes: [] },
+      { ...connection, id: "read", granted_scopes: ["tweet.read", "users.read"] },
       ...["media.write", "media"].map((scope) => ({
         ...connection,
         id: scope,
