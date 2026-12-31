@@ -156,6 +156,7 @@ describe("feature flag catalog", () => {
       ASSISTANT_WORKSPACES: "assistant:workspaces",
       ASSISTANT_WORKSPACE_SETUP: "assistant:workspace-setup",
       ASSISTANT_WORKSPACE_TEMPLATES: "assistant:workspace-templates",
+      ASSISTANT_WORKSPACE_CONTRACTS: "assistant:workspace-contracts",
       ASSISTANT_WORKSPACE_REQUESTS: "assistant:workspace-requests",
       ASSISTANT_WORKSPACE_CMA_AGENTS: "assistant:workspace-cma-agents",
       ASSISTANT_AVATARS: "assistant:avatars",
