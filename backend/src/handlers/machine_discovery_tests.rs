@@ -396,6 +396,28 @@ fn chat_search_reserves_short_rows_and_counts_only_missing_matches() {
 }
 
 #[test]
+fn chat_search_keeps_long_escaped_previews_within_the_wire_limit() {
+    let mut matches = vec![json!({
+        "name":"top", "description":"First", "inputSchema":{"title":"a".repeat(9500)}
+    })];
+    let line = "雪\\\"".repeat(500);
+    for i in 1..=8 {
+        matches.push(json!({"name":format!("tool_{i}"), "description":line, "inputSchema":{}}));
+    }
+    let text = bounded_chat_search_result(json!({"matches":matches, "count":9}));
+    let wire = json!({"content":[{"type":"text","text":&text}], "isError":false});
+    assert!(wire.to_string().len() <= 10_000);
+    let result: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(result["count"], 8);
+    assert_eq!(result["omitted"], 1);
+    assert_eq!(result["matches"][0]["name"], "top");
+    for row in &result["matches"].as_array().unwrap()[1..] {
+        let preview = row["description"].as_str().unwrap();
+        assert!(!preview.is_empty() && line.starts_with(preview));
+    }
+}
+
+#[test]
 fn machine_discovery_natural_queries_share_ranking_without_filler_matches() {
     for (query, expected) in [
         ("run python code on my machine", "nyx__machine_exec"),
