@@ -137,6 +137,9 @@ pub(super) async fn submit(
                     Ok(()) => SENT,
                     Err(Error::Reason(_, "already_answered")) => SETTLED,
                     Err(Error::Changed) => CHANGED,
+                    Err(Error::Reason(_, "person_required")) => {
+                        "Please answer this question on the workspace page."
+                    }
                     Err(_) => {
                         "The workspace did not accept this answer. Check the current question in Workspaces."
                     }

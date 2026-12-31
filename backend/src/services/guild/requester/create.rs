@@ -166,6 +166,7 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
     }
     let part = request.part.as_ref();
     Ok(CreateWorkItem {
+        checks_id: None,
         participants: vec![],
         title,
         goal: request.goal.clone(),

@@ -54,6 +54,9 @@ pub(crate) fn allows_start(start: &MayStart) -> bool {
 }
 
 pub(super) fn check(agent: &Agent) -> Result<(), Refusal> {
+    if agent.supports.iter().any(|s| s == "commands") {
+        return Err(Refusal::Unavailable);
+    }
     let Some(start) = &agent.may_start else {
         return Err(Refusal::Unavailable);
     };
@@ -211,6 +214,9 @@ mod tests {
             assert_eq!(connected(&agent), obstacle != "disconnected");
         }
         agent.may_start.as_mut().unwrap().allowed = true;
+        agent.supports.push("commands".into());
+        assert!(matches!(check(&agent), Err(Refusal::Unavailable)));
+        agent.supports.clear();
         agent.state = AgentState::Unknown;
         assert!(matches!(check(&agent), Err(Refusal::Unavailable)));
         agent.state = AgentState::Archived;

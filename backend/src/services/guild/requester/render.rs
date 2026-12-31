@@ -24,10 +24,18 @@ pub(super) async fn question(a: &Access, w: &WorkItem, id: &AskId) -> AppResult<
 }
 
 fn question_data(ask: &Ask) -> Option<Value> {
-    let AskBody::Question { text, choices } = &ask.body else {
+    let AskBody::Question {
+        text,
+        choices,
+        closed,
+    } = &ask.body
+    else {
         return None;
     };
     let mut data = json!({"sender":ask.from,"question":text,"choices":choices});
+    if *closed {
+        data["closed"] = json!(true);
+    }
     answers::movement(&mut data, ask);
     Some(data)
 }
@@ -150,7 +158,7 @@ pub(super) async fn owner_question(
 }
 
 pub(super) fn answerable(notice: &Notice, ask: &Ask, url: &str, language: Language) -> bool {
-    let AskBody::Question { text, choices } = &ask.body else {
+    let AskBody::Question { text, choices, .. } = &ask.body else {
         return false;
     };
     safe(text)

@@ -8,6 +8,9 @@ const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const at = z.iso.datetime({ offset: true });
 const text = z.string();
 const name = text.regex(/^[A-Za-z0-9_.-]{1,64}$/);
+const builtInKey = text.regex(/^[a-z0-9_-]{1,64}$/);
+const commit = text.regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
+const options = text.min(1).max(200).array().max(10).optional();
 const command = text.regex(/^[A-Za-z0-9_.-]{1,56}$/);
 const role = text.regex(/^[a-z0-9_]{1,64}$/);
 const party = z.discriminatedUnion("type", [
@@ -18,18 +21,21 @@ const party = z.discriminatedUnion("type", [
 const strings = text.array().optional();
 const values = z.record(text, z.unknown());
 const report = { run_id: id("run").optional(), by: actor.optional() };
-const evidence = z.discriminatedUnion("kind", [
+const knownEvidence = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("work"), values, ...report }),
-  z.object({ kind: z.literal("check"), command, exit_code: count, duration_ms: count,
-    output_sha256: hash, commit: text.optional(), passed: z.boolean(), ...report }),
+  z.object({ kind: z.literal("check"), command, exit_code: z.int(), duration_ms: count,
+    output_sha256: hash, commit: commit.optional(), passed: z.boolean(), ...report }),
   z.object({ kind: z.literal("review"), approved: z.boolean(), findings: text, cut: z.boolean(), ...report }),
   z.object({ kind: z.literal("decide"), choice: text, by: actor.optional(), at }),
 ]);
+const evidence = z.union([knownEvidence, z.object({ kind: text })
+  .refine(e => !["work", "check", "review", "decide"].includes(e.kind))
+  .transform(e => ({ kind: "unknown" as const, name: e.kind }))]);
 const node = z.object({
   id: text.min(1), number: count, kind: text, name: text, wave: count, ordered_in: number.optional(),
   state: text, outcome: text.optional(), role: role.optional(), who: actor.optional(), waits_for: text.optional(),
-  work_item_id: itemId.optional(), key: text.optional(), ask_id: id("ask").optional(), options: strings,
-  subject: z.object({ of: text, digest: text.optional(), commit: text.optional() }).optional(),
+  work_item_id: itemId.optional(), key: text.optional(), ask_id: id("ask").optional(), options,
+  subject: z.object({ of: text, digest: hash.optional(), commit: text.optional() }).optional(),
   evidence: evidence.optional(), replaced_by: text.optional(), started_at: at.optional(), ended_at: at.optional(),
 });
 export const graph = z.object({
@@ -41,10 +47,10 @@ export const graph = z.object({
 
 export const binding = z.object({ hash, roles: z.record(role, party), checks: z.record(command, id("agt")) });
 const outline = z.object({
-  name: text, needs: z.object({ name, type: text, required: z.boolean(), about: text.optional(), choices: strings }).array(),
+  name: text, needs: z.object({ name, type: text, required: z.boolean(), about: text.optional(), choices: text.min(1).max(200).array().max(50).optional() }).array(),
   roles: z.object({ name: role, about: text, never: strings, apart: text.optional(), person: z.boolean().optional() }).array(),
   limits: z.object({ steps: number.max(200), at_once: number.max(20), days: number.max(30) }),
-  steps: z.object({ number, name: text, kind: text, role: role.optional(), run: command.optional(), options: strings,
+  steps: z.object({ number, name: text, kind: text, role: role.optional(), run: command.optional(), options, release: text.min(1).max(200).optional(),
     gives: z.object({ name, type: text, required: z.boolean(), description: text.optional(), choices: strings }).array().optional(),
   }).array(),
   states: z.object({ number, name: text, steps: number.array(), next: z.object({ to: number, when: text.optional() }).array() }).array(),
@@ -60,9 +66,9 @@ export const version = z.object({
   published_by: actor, published_at: at,
   approval: binding.extend({ approved_by: memberId, approved_at: at, revision: number }).optional(),
 });
-export const builtIn = z.object({ key: text, name: text, version });
+export const builtIn = z.object({ key: builtInKey, name: text, version });
 export const contract = z.object({
-  id: contractId, workspace_id: workspaceId, revision: number, name: text, state: text, built_in: text.optional(),
+  id: contractId, workspace_id: workspaceId, revision: number, name: text, state: text, built_in: builtInKey.optional(),
   newest_version: number, approved_version: number.optional(), created_by: actor, created_at: at, updated_at: at,
 });
 const head = z.object({ number: count, hash });
@@ -71,8 +77,9 @@ export const run = z.object({
   steps: z.object({ ordered: count, open: count, limit: number }), ordered_in: number.optional(),
   started_by: actor, started_at: at, ended_at: at.optional(),
 });
-export const entry = z.object({ number: count, prev: hash, contract: hash, kind: text, at,
-  body_sha256: hash, hash, body: z.unknown().optional() });
+export const entry = z.object({ number, prev: hash, contract: hash, kind: text, at,
+  body_sha256: hash, hash, body: values.optional(), erased: z.boolean().optional() })
+  .refine(row => row.erased ? row.body === undefined : row.body !== undefined);
 export const verification = z.object({ ok: z.boolean(), head,
   entries: z.object({ number: count, result: text, problem: text.optional() }).array() });
 
@@ -92,12 +99,48 @@ export type Candidate = {
   eligible: boolean; supports?: string[]; capabilities?: string[];
 };
 
-export function hasProof(v: Version) {
-  return v.state === "built" && v.proven && v.build?.source_sha256 === v.hash &&
-    !!v.promises.length && v.promises.every(p => p.proven);
+export function knownInput(value: string) {
+  return ["text", "number", "choice", "yes_no", "commit", "url"].includes(value);
 }
 
-export function approved(c: Workflow, v: Version) {
-  return c.state === "active" && v.contract_id === c.id && v.number === c.approved_version &&
+export function knownStep(value: string) {
+  return ["work", "check", "review", "decide"].includes(value);
+}
+
+export function knownNode(step: Step) {
+  return (knownStep(step.kind) || step.kind === "start" || step.kind === "end") &&
+    ["planned", "pending", "queued", "working", "waiting", "in_review", "done", "failed", "canceled", "stale"].includes(step.state) &&
+    (!step.waits_for || ["blocked", "capacity", "limit", "unrouted", "not_before", "stopped", "person", "decision", "place"].includes(step.waits_for)) &&
+    step.evidence?.kind !== "unknown";
+}
+
+export function supported(v: Version) {
+  return v.outline.steps.every(s => knownStep(s.kind)) &&
+    v.examples.every(e => e.graph.nodes.every(knownNode));
+}
+
+export function provenPromises(v: Version) {
+  return v.state === "built" && v.build?.source_sha256 === v.hash ? v.promises.filter(p => p.proven) : [];
+}
+
+export function hasProof(v: Version) {
+  return v.proven && !!v.promises.length && provenPromises(v).length === v.promises.length;
+}
+
+export function approved(c: Workflow, v?: Version) {
+  return !!v && c.state === "active" && v.contract_id === c.id && v.number === c.approved_version &&
     v.state === "built" && v.approval?.hash === v.hash;
+}
+
+// An order number may recur in another version or refer to a later loop.
+// Only the exact version and a single matching outline step identify a release.
+export function releaseFor(g: Graph, step: Step, v?: Version) {
+  if (!v || !knownNode(step) || step.kind !== "decide" || v.hash !== g.contract.hash || v.number !== g.contract.version ||
+      (g.contract.id && g.contract.id !== v.contract_id)) return;
+  const state = v.outline.states.find(s => s.number === step.ordered_in);
+  const matches = v.outline.steps.filter(s => s.kind === "decide" && s.name === step.name &&
+    (!step.role || s.role === step.role) && (step.ordered_in == null || state?.steps.includes(s.number)) &&
+    (!step.options?.length || (s.options?.length === step.options.length && step.options.every((choice, i) => choice === s.options?.[i]))));
+  const only = matches.length === 1 ? matches[0] : undefined;
+  return only?.release && only.options?.includes(only.release) ? only.release : undefined;
 }

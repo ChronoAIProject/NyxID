@@ -455,7 +455,21 @@ async fn review_routing_and_decision_need_the_exact_choice_and_current_revision(
         )
         .await
         .unwrap();
+    let closed = json!({"kind":"question","text":"Go ahead?","choices":["Yes","No"],"closed":true});
+    current.lock().unwrap()["body"] = closed.clone();
+    let invalid =
+        json!({"kind":"question","text":"yes","ask_id":ASK,"workspace_id":WS,"revision":3});
+    assert!(matches!(
+        Box::pin(prepare(&f.state, &f.chat, &invalid)).await,
+        Err(Error::Invalid)
+    ));
     for (body, mut args, words) in [
+        (closed, json!({"text":"Yes"}), "Yes"),
+        (
+            json!({"kind":"question","text":"Go ahead?","choices":["Yes","No"]}),
+            json!({"text":"Later"}),
+            "Later",
+        ),
         (
             json!({"kind":"review","round":2,"run_id":"run_00000000000000000000000001"}),
             json!({"verdict":"request_changes","text":"Fix the tests."}),
@@ -510,7 +524,7 @@ async fn review_routing_and_decision_need_the_exact_choice_and_current_revision(
         .into_iter()
         .filter(|r| r.method == "POST")
         .count();
-    assert_eq!(posts, 4);
+    assert_eq!(posts, 6);
     f.state.db.drop().await.unwrap();
 }
 

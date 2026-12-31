@@ -1,19 +1,25 @@
 import { workspaceDate } from "@/lib/assistant/workspace-question";
-import { useId, useState } from "react";
+import { cn } from "@/lib/utils";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { CheckCircle2, Circle, CircleAlert, Clock3, FileCheck2, List, Network, RotateCcw } from "lucide-react";
 import { Link } from "@tanstack/react-router";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { translateUi as t } from "@/i18n/use-ui-translation";
-import type { Candidate, Graph, Step } from "@/schemas/workspace-contracts";
+import { knownNode, knownStep, releaseFor, type Candidate, type Graph, type Step, type Version } from "@/schemas/workspace-contracts";
 import { AssistantButton as Button } from "../ui/button";
 import { MapViewport, card, focus } from "../workspace-map/canvas";
-import { nameOf, status, waiting, words } from "./words";
+import { isolate, other, nameOf, status, waiting, words } from "./words";
 
-type Props = { graph: Graph; people: Candidate[]; workspace?: string };
+type Props = { graph: Graph; version?: Version; people: Candidate[]; workspace?: string;
+  step?: string; onStep?: (step?: string) => void };
 
 function mark(step: Step) {
   switch (step.state) {
-    case "done": return <CheckCircle2 className="size-4 shrink-0 text-done" />;
+    case "done":
+      if (knownNode(step) && ["passed", "approved", "chosen", "done"].includes(step.outcome ?? ""))
+        return <CheckCircle2 className="size-4 shrink-0 text-done" />;
+      return step.outcome === "failed" ? <CircleAlert className="size-4 shrink-0 text-stop" /> :
+        <Circle className="size-4 shrink-0 text-faint" />;
     case "failed": return <CircleAlert className="size-4 shrink-0 text-stop" />;
     case "waiting": return <Clock3 className="size-4 shrink-0 text-ask" />;
     case "stale": return <RotateCcw className="size-4 shrink-0 text-faint" />;
@@ -22,22 +28,36 @@ function mark(step: Step) {
 }
 
 function stepName(s: Step) {
-  return t("{{number}}. {{step}}", { number: s.number, step: words(s.name) });
+  return t("{{number}}. {{step}}", { number: s.number, step: isolate(words(s.name)) });
 }
 
 function caption(step: Step) {
+  if (!knownStep(step.kind) && !["start", "end"].includes(step.kind)) return other(step.kind);
   if (step.waits_for) return waiting(step.waits_for);
   if (step.state === "planned" && step.role) return words(step.role);
   if (step.state === "done" && step.outcome) return status(step.outcome);
   return status(step.state);
 }
 
-function Evidence({ step, people }: { step: Step; people: Candidate[] }) {
+function Commit({ value }: { value: string }) {
+  const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
+  return <span className="inline-flex flex-wrap items-center gap-1">
+    <code title={value}>{state === "failed" ? value : value.slice(0, 10)}</code>
+    <Button variant="quiet" size="sm" onClick={async () => {
+      try { await navigator.clipboard.writeText(value); setState("copied"); }
+      catch { setState("failed"); }
+    }}>{state === "copied" ? t("Copied") : t("Copy full commit ID")}</Button>
+  </span>;
+}
+
+function Evidence({ step, people, dialog }: { step: Step; people: Candidate[]; dialog?: boolean }) {
+  const Heading = dialog ? "h3" : "h5";
   const e = step.evidence;
   if (!e) return <p className="type-secondary text-faint">{t("No evidence yet.")}</p>;
   return <section className="space-y-2 border-t border-line pt-3">
-    <h4 className="flex items-center gap-2 type-body-strong"><FileCheck2 className="size-4" />{t("Evidence")}</h4>
-    {e.by && <p>{nameOf(people, e.by)}</p>}
+    <Heading className="flex items-center gap-2 type-body-strong"><FileCheck2 className="size-4" />{t("Step evidence")}</Heading>
+    {e.kind === "unknown" && <p>{other(e.name)}</p>}
+    {"by" in e && e.by && <p><bdi>{nameOf(people, e.by)}</bdi></p>}
     {e.kind === "work" && <dl>{Object.entries(e.values).map(([key, value]) => <div key={key}>
       <dt className="type-secondary text-faint">{key}</dt>
       <dd className="whitespace-pre-wrap">{typeof value === "string" ? value : JSON.stringify(value)}</dd>
@@ -50,91 +70,142 @@ function Evidence({ step, people }: { step: Step; people: Candidate[] }) {
     {e.kind === "check" && <>
       <p><code>{e.command}</code> · {e.passed ? t("Passed") : t("Failed")}</p>
       <p>{t("Exit code {{code}} · {{ms}} ms", { code: e.exit_code, ms: e.duration_ms })}</p>
-      {e.commit && <p>{t("Commit")} <code>{e.commit}</code></p>}
-      <p>{t("Output hash")} <code>{e.output_sha256}</code></p>
+      {e.commit && <p>{t("Commit")} <Commit key={e.commit} value={e.commit} /></p>}
+      <p>{t("Raw output hash")} <code>{e.output_sha256}</code></p>
     </>}
-    {e.kind === "decide" && <p>{words(e.choice)} · {workspaceDate(e.at)}</p>}
+    {e.kind === "decide" && <p><bdi>{words(e.choice)}</bdi> · {workspaceDate(e.at)}</p>}
     {"run_id" in e && e.run_id && <p className="type-secondary text-faint">{e.run_id}</p>}
   </section>;
 }
 
-function Details({ step, graph, people, workspace }: Props & { step: Step }) {
+function repeatOf(graph: Graph, step: Step) {
+  return graph.nodes.find(n => n.number < step.number && n.ordered_in && n.ordered_in === step.ordered_in &&
+    n.name === step.name && n.kind === step.kind && n.role === step.role && n.wave !== step.wave);
+}
+
+function Details({ step, graph, version, people, workspace, dialog }: Omit<Props, "step"> & { step: Step; dialog?: boolean }) {
+  const release = releaseFor(graph, step, version);
   const ref = (id: string) => {
     const row = graph.nodes.find(n => n.id === id);
-    return row ? stepName(row) : t("Details unavailable");
+    return row ? isolate(stepName(row)) : t("Details unavailable");
   };
-  const before = graph.edges.filter(e => e.to === step.id).map(e => ref(e.from));
+  const parallel = graph.nodes.filter(s => s.wave === step.wave && s.id !== step.id);
+  const repeat = repeatOf(graph, step);
+  const before = graph.edges.filter(e => e.to === step.id);
   const next = graph.edges.filter(e => e.from === step.id).map(e => ref(e.to));
   return <div className="space-y-2 type-body [overflow-wrap:anywhere]">
     <p className="flex items-center gap-2">{mark(step)}{status(step.state)}{step.outcome && step.outcome !== step.state && <> · {status(step.outcome)}</>}</p>
-    {step.role && <p>{words(step.role)}</p>}
-    {graph.run && <p>{nameOf(people, step.who)}</p>}
+    {step.kind === "check" && <p>{t("Automated check")}</p>}
+    {step.role && <p><bdi>{words(step.role)}</bdi></p>}
+    {!!parallel.length && <p>{t("In parallel with {{steps}}", { steps: parallel.map(s => ref(s.id)).join(", ") })}</p>}
+    {repeat && <p>{t("Repeat of step {{number}}", { number: repeat.number })}</p>}
+    {graph.run && <p><bdi>{nameOf(people, step.who)}</bdi></p>}
     {step.waits_for && <p className="text-ask">{waiting(step.waits_for)}</p>}
-    {!!before.length && <p>{t("After {{steps}}", { steps: before.join(", ") })}</p>}
+    {!knownStep(step.kind) && !["start", "end"].includes(step.kind) && <p>{other(step.kind)}</p>}
+    {before.map((e, i) => {
+      const steps = ref(e.from);
+      return <p key={i}>{e.kind === "after" ? t("After {{steps}}", { steps }) :
+        e.kind === "result" ? t("Uses the result of {{steps}}", { steps }) :
+        e.kind === "order" ? t("Ordered by {{steps}}", { steps }) : <>{other(e.kind)} · {steps}</>}</p>;
+    })}
     {!!next.length && <p>{t("Next · {{steps}}", { steps: next.join(", ") })}</p>}
     {step.replaced_by && <p>{t("Replaced by {{step}}", { step: ref(step.replaced_by) })}</p>}
-    {!!step.options?.length && <p>{t("Choices · {{choices}}", { choices: step.options.map(words).join(" / ") })}</p>}
+    {!!step.options?.length && <p>{t("Choices · {{choices}}", { choices: step.options.map(isolate).join(" / ") })}</p>}
+    {release && <p className="type-body-strong">{t("Continues with {{choice}}", { choice: isolate(release) })}</p>}
     {step.subject && <p>{t("Result from {{step}}", { step: ref(step.subject.of) })}
-      {step.subject.commit && <code className="block">{step.subject.commit}</code>}
+      {step.subject.commit && (step.evidence?.kind !== "check" || step.subject.commit !== step.evidence.commit) &&
+        <Commit key={step.subject.commit} value={step.subject.commit} />}
       {step.subject.digest && <code className="block">{step.subject.digest}</code>}</p>}
-    {graph.run && <Evidence step={step} people={people} />}
-    {workspace && step.work_item_id && <Link className="type-action-link text-violet-deep" to="/assistant/workspaces"
+    {graph.run && <Evidence dialog={dialog} step={step} people={people} />}
+    {workspace && knownNode(step) && step.work_item_id && <Link className="type-action-link text-violet-deep" to="/assistant/workspaces"
       search={{ workspace, item: step.work_item_id, ask: step.ask_id }}>{step.key || t("Open work")}</Link>}
   </div>;
 }
 
-// The service assigns waves. Only draw adjacent connections. Long dependencies
-// and returns stay beside their source, with both endpoints in the text view.
-function Waves({ graph, rows, columns, select, people }: {
-  graph: Graph; people: Candidate[]; rows: Step[][]; columns: number; select: (node: Step) => void;
-}) {
+// Cards grow with display text. Measure before the map zoom transform and
+// route connections around wrapped rows in the two outside gutters.
+function Arrows({ graph, waves }: { graph: Graph; waves: Map<string, number> }) {
   const id = useId();
-  const positions = new Map<string, { x: number; y: number }>();
-  const span = 272, pitch = 126;
-  let top = 12;
-  for (const row of rows) {
-    const across = Math.min(row.length, columns);
-    for (const [i, step] of row.entries()) {
-      const width = Math.min(across, row.length - Math.floor(i / across) * across);
-      positions.set(step.id, { x: (columns - width) * span / 2 + (i % across) * span + 16,
-        y: top + Math.floor(i / across) * pitch });
+  const svg = useRef<SVGSVGElement>(null);
+  const [paths, setPaths] = useState<string[]>([]);
+  useLayoutEffect(() => {
+    const root = svg.current?.parentElement;
+    if (!root) return;
+    const container = root;
+    const cards = new Map(Array.from(root.querySelectorAll<HTMLButtonElement>("button[data-step]"), el => [el.dataset.step!, el]));
+    function measure() {
+      const right = container.offsetWidth - 8;
+      setPaths(graph.edges.flatMap(edge => {
+        const a = cards.get(edge.from), b = cards.get(edge.to);
+        if (!a || !b || waves.get(edge.to) !== waves.get(edge.from)! + 1) return [];
+        const x = a.offsetLeft + a.offsetWidth / 2, y = a.offsetTop + a.offsetHeight;
+        const u = b.offsetLeft + b.offsetWidth / 2, v = b.offsetTop;
+        const bottom = a.parentElement!.offsetTop + a.parentElement!.offsetHeight;
+        const top = b.parentElement!.offsetTop;
+        const middle = (top + bottom) / 2;
+        const from = y < bottom ? `V${y + 10} H${right} V${middle}` : `V${middle}`;
+        const to = v > top ? `H8 V${v - 12} H${u}` : `H${u}`;
+        return [`M${x} ${y} ${from} ${to} V${v - 1}`];
+      }));
     }
-    top += Math.ceil(row.length / across) * pitch;
-  }
-  return <div className="relative mx-auto" style={{ width: columns * span + 16, height: top - 18 }}>
-    <svg aria-hidden className="pointer-events-none absolute inset-0 size-full">
-      <defs><marker id={id} markerWidth="7" markerHeight="7" refX="5" refY="3" orient="auto">
-        <path d="M0 0L6 3L0 6Z" fill="var(--color-text-tertiary)" />
-      </marker></defs>
-      {graph.edges.map((e, i) => {
-        const a = positions.get(e.from), b = positions.get(e.to);
-        if (!a || !b || b.y - a.y !== pitch) return null;
-        return <path key={i} d={`M${a.x + 128} ${a.y + 88} v10 Q${a.x + 128} ${a.y + 106} ${(a.x + b.x) / 2 + 128} ${a.y + 106} T${b.x + 128} ${b.y - 10} V${b.y - 2}`}
-          fill="none" stroke="var(--color-text-tertiary)" strokeWidth="1.4" markerEnd={`url(#${id})`} />;
+    measure();
+    if (!window.ResizeObserver) return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(root);
+    for (const card of cards.values()) observer.observe(card);
+    return () => observer.disconnect();
+  }, [graph.edges, waves]);
+  return <svg ref={svg} aria-hidden className="pointer-events-none absolute inset-0 size-full">
+    <defs><marker id={id} markerWidth="7" markerHeight="7" refX="5" refY="3" orient="auto">
+      <path d="M0 0L6 3L0 6Z" fill="var(--color-text-tertiary)" />
+    </marker></defs>
+    {paths.map((path, i) => <path key={i} d={path} fill="none" stroke="var(--color-text-tertiary)" strokeWidth="1.4" markerEnd={`url(#${id})`} />)}
+  </svg>;
+}
+
+function Waves({ graph, version, rows, columns, select, people }: {
+  graph: Graph; version?: Version; people: Candidate[]; rows: Step[][]; columns: number; select: (node: Step) => void;
+}) {
+  const waves = new Map(rows.flatMap((row, i) => row.map(s => [s.id, i] as const)));
+  return <div className="relative mx-auto flex flex-col gap-10 py-3" style={{ width: columns * 272 + 24, paddingInline: 20 }}>
+    <Arrows graph={graph} waves={waves} />
+    {rows.map((row, i) => <div key={row[0]!.wave} className="flex flex-wrap justify-center gap-y-9" style={{ columnGap: 16 }}>
+      {row.map(step => {
+        const outgoing = graph.edges.filter(e => e.from === step.id);
+        const jumps = outgoing.length > 6 ? outgoing : outgoing.filter(e => waves.get(e.to) !== i + 1);
+        const targets = jumps.flatMap(e => graph.nodes.find(n => n.id === e.to)?.number ?? []);
+        const repeat = repeatOf(graph, step);
+        const release = releaseFor(graph, step, version);
+        const note = targets.length > 6 ? t("To step {{number}} and {{more}} more", { number: targets.slice(0, 6).join(", "), more: targets.length - 6 }) :
+          targets.length ? t("To step {{number}}", { number: targets.join(", ") }) : null;
+        return <button key={step.id} data-step={step.id} type="button" onClick={() => select(step)}
+          style={{ width: 256, minHeight: 88 }}
+          className={cn("assistant-ui", card, focus, "flex flex-col justify-center gap-1 overflow-hidden px-3 py-2 text-left [overflow-wrap:anywhere] hover:bg-overlay",
+            (step.waits_for || step.state === "waiting") && "border-ask")}>
+          <span className="flex w-full items-center gap-2 type-assistant-row-title">{mark(step)}<bdi>{stepName(step)}</bdi></span>
+          <span className="max-w-full type-secondary text-muted-foreground">{caption(step)}</span>
+          {step.who && <bdi className="max-w-full type-secondary text-muted-foreground">{nameOf(people, step.who)}</bdi>}
+          {row.length > columns && <span className="type-secondary text-muted-foreground">{t("Parallel steps · {{numbers}}", { numbers: row.map(n => n.number).join(", ") })}</span>}
+          {release && <span className="max-w-full type-secondary text-violet-deep">{t("Continues with {{choice}}", { choice: isolate(release) })}</span>}
+          {repeat && <span className="type-secondary text-violet-deep"><RotateCcw className="mr-1 inline size-3" />{t("Repeat of step {{number}}", { number: repeat.number })}</span>}
+          {note && <span className="max-w-full type-secondary text-violet-deep">{note}</span>}
+        </button>;
       })}
-    </svg>
-    {rows.flat().map(step => {
-      const point = positions.get(step.id)!;
-      const jumps = graph.edges.filter(e => e.from === step.id && (positions.get(e.to)?.y ?? point.y) - point.y !== pitch);
-      const targets = jumps.flatMap(e => graph.nodes.find(n => n.id === e.to)?.number ?? []);
-      const repeat = graph.nodes.find(n => n.number < step.number && n.ordered_in && n.ordered_in === step.ordered_in && n.name === step.name && n.wave !== step.wave);
-      const note = targets.length ? t("To step {{number}}", { number: targets.join(", ") }) :
-        repeat ? t("Repeat of step {{number}}", { number: repeat.number }) : null;
-      return <button key={step.id} type="button" onClick={() => select(step)}
-        className={`assistant-ui ${card} ${focus} flex flex-col justify-center gap-1 px-3 text-left hover:border-violet ${step.waits_for ? "border-ask" : ""}`}
-        style={{ position: "absolute", width: 256, height: 88, left: point.x, top: point.y }}>
-        <span className="flex w-full items-center gap-2 type-assistant-row-title">{mark(step)}<bdi className="truncate">{stepName(step)}</bdi></span>
-        <span className="max-w-full truncate type-secondary text-muted-foreground">{caption(step)}{step.who && <> · {nameOf(people, step.who)}</>}</span>
-        {note && <span className="flex items-center gap-1 type-secondary text-violet-deep"><RotateCcw className="size-3" />{note}</span>}
-      </button>;
-    })}
+    </div>)}
   </div>;
 }
 
 export function WorkflowGraph(props: Props) {
   const { graph } = props;
   const [outline, toggle] = useState(false);
-  const [selected, select] = useState<string>();
+  const [localStep, setLocalStep] = useState<string>();
+  const selected = props.onStep ? props.step : localStep;
+  const select = props.onStep ?? setLocalStep;
+  const root = useRef<HTMLDivElement>(null);
+  const last = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (selected) last.current = selected;
+  }, [selected]);
   const node = graph.nodes.find(s => s.id === selected);
   const waves = new Map<number, Step[]>();
   for (const step of graph.nodes) {
@@ -145,22 +216,29 @@ export function WorkflowGraph(props: Props) {
   const rows = [...waves.entries()].sort(([a], [b]) => a - b).map(([, row]) => row);
   const ids = new Set(graph.nodes.map(n => n.id));
   const incomplete = graph.partial || graph.edges.some(e => !ids.has(e.from) || !ids.has(e.to));
-  return <div className="min-w-0 rounded-[14px] border border-line p-3 md:overflow-hidden md:p-0">
+  return <div ref={root} className="min-w-0 rounded-[14px] border border-line p-3 md:overflow-hidden md:p-0">
     <MapViewport outline={outline} columns={Math.max(1, ...rows.map(r => r.length))} incomplete={incomplete}
       toolbar={<Button variant="quiet" onClick={() => toggle(!outline)}>
         {outline ? <><Network />{t("Graph view")}</> : <><List />{t("Step list")}</>}
       </Button>}>
       {columns => !rows.length ? <p className="p-4 type-body">{t("No steps yet.")}</p> : outline
         ? <ol className="divide-y divide-line md:px-4">{rows.flat().map(step => <li key={step.id} className="py-3">
-          <h4 className="mb-2 type-assistant-row-title">{stepName(step)}</h4>
+          <h4 className="mb-2 type-assistant-row-title"><bdi>{stepName(step)}</bdi></h4>
           <Details {...props} step={step} />
         </li>)}</ol>
-        : <Waves graph={graph} rows={rows} people={props.people} columns={columns} select={s => select(s.id)} />}
+        : <Waves graph={graph} version={props.version} rows={rows} people={props.people} columns={columns} select={s => select(s.id)} />}
     </MapViewport>
     <Dialog open={!!node} onOpenChange={open => { if (!open) select(undefined); }}>
-      <DialogContent className="max-h-[85dvh] overflow-y-auto [overflow-wrap:anywhere]" aria-describedby={undefined}>
-        <DialogHeader><DialogTitle>{node && stepName(node)}</DialogTitle></DialogHeader>
-        {node && <Details {...props} step={node} />}
+      <DialogContent className="bg-panel md:max-h-[85dvh] [overflow-wrap:anywhere]" aria-describedby={undefined}
+        onCloseAutoFocus={event => {
+          event.preventDefault();
+          const buttons = root.current?.querySelectorAll<HTMLButtonElement>("button[data-step]");
+          if (buttons) Array.from(buttons).find(b => b.dataset.step === last.current)?.focus();
+        }}>
+        <DialogHeader><DialogTitle><bdi>{node && stepName(node)}</bdi></DialogTitle></DialogHeader>
+        <div className="pb-[max(1.25rem,env(safe-area-inset-bottom))] md:pb-0">
+          {node && <Details {...props} step={node} dialog />}
+        </div>
       </DialogContent>
     </Dialog>
   </div>;

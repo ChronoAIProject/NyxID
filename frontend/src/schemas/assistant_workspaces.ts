@@ -64,6 +64,7 @@ const runsWith = z.object({
 export const agent = z.object({
   runs_with: runsWith,
   computer: z.string().optional(), cma: z.boolean().optional(),
+  supports: z.array(z.string()).optional(), capabilities: z.array(z.string()).optional(),
   supports_expected_values: z.boolean().optional(),
   leadership: z.union([
     z.object({ status: z.enum(["ready", "owner", "administrator", "unavailable", "saving"]) }),
@@ -80,7 +81,7 @@ export const agent = z.object({
   state: z.string(), enabled: z.boolean(), access: z.string().optional(),
 });
 export const member = z.object({
-  id: memberId, display_name: z.string(), active: z.boolean().optional(),
+  effective_role: z.string().optional(), id: memberId, display_name: z.string(), active: z.boolean().optional(),
 });
 const party = z.discriminatedUnion("type", [
   z.object({ type: z.literal("member"), id: memberId }),
@@ -133,6 +134,12 @@ export const heldLimit = z.object({
 });
 export const workItem = z.object({
   ...serviceWork,
+  contract: z.object({
+    contract_id: id("ctr"), version: z.int().positive(), state: z.string(), head: z.int().nonnegative(),
+    hash: z.string().regex(/^[a-f0-9]{64}$/),
+  }).optional(),
+  step: z.object({ run_item_id: itemId, number: z.int().nonnegative(), kind: z.string(), name: z.string(),
+    role: z.string().optional() }).optional(),
   unclaimed_until: z.string().nullish(),
   comment_count: z.number().int().nonnegative().nullish(),
   used_up_limit: heldLimit.nullish(), can_mention_agents: z.boolean().optional(),
@@ -180,7 +187,7 @@ export const question = z.object({
   local_wait: localWait,
   id: id("ask"), from: actor, to: actor, state: z.string(), pass_reason: z.string().nullish(), pass_note: z.string().nullish(), escalated_from: actor.nullish(),
   body: z.object({
-    kind: z.string(), round: z.number().int().positive().optional(), text: z.string().optional(), choices: z.array(z.string()).optional(),
+    closed: z.boolean().optional(), kind: z.string(), round: z.number().int().positive().optional(), text: z.string().optional(), choices: z.array(z.string()).optional(),
     options: z.array(z.string()).optional(), unclaimed: z.boolean().optional(),
     detail: z.string().nullish(), reason: z.string().optional(), declined_reason: z.string().nullish(),
   }),
@@ -208,7 +215,7 @@ export type Actor = z.infer<typeof actor>;
 export type Membership = z.infer<typeof membership>;
 export type Agent = z.infer<typeof agent>;
 export function mayReceiveWork(a: Agent) {
-  return !a.removed && (a.state === "active" || a.state === "paused") && a.may_start?.allowed === true;
+  return !a.supports?.includes("commands") && !a.removed && (a.state === "active" || a.state === "paused") && a.may_start?.allowed === true;
 }
 export type Item = z.infer<typeof workItem>;
 export type Run = z.infer<typeof run>;

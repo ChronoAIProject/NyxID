@@ -4,10 +4,12 @@ import { itemId } from "@/schemas/assistant_workspaces";
 import type { View } from "./use-assistant-workspaces";
 
 const work = ["work", "item", "parts", "work_tree", "team", "waits", "agents", "activity", "recurring", "github_issues"] as const;
+const run = ["contract_run", "contract_graph", "contract_history"] as const;
 const viewsByKind = {
+  "contract.changed": ["contracts", "contract", "contract_versions", "contract_version"],
   "work_item.created": work,
-  "work_item.updated": [...work, "usage"],
-  "work_item.moved": [...work, "runs", "usage", "work_stats", "period_use", "cma-agents"],
+  "work_item.updated": [...work, ...run, "usage"],
+  "work_item.moved": [...work, ...run, "runs", "usage", "work_stats", "period_use", "cma-agents"],
   "run.changed": ["team", "runs"],
   "run.progressed": ["runs"],
 } satisfies Record<string, readonly (View | "cma-agents")[]>;
@@ -19,6 +21,7 @@ const hint = z.object({
   item: itemId.optional(), status: status.optional(), from: status.optional(),
 }).refine(change => {
   switch (change.kind) {
+    case "contract.changed": return !change.item && !change.status && !change.from;
     case "work_item.moved": return !!change.item && !!change.status && !!change.from;
     case "work_item.updated":
     case "work_item.created": return !!change.item && !!change.status;

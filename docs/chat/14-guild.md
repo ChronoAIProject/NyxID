@@ -39,8 +39,10 @@ the required identity in the target environment. A followed flag never replaces 
 that a part needs.
 
 The personal flag `assistant:workspace-contracts` is off by default and
-independent of `assistant:guild`. It enables the [Workflows pages](05-frontend-ui.md#workspaces),
-which also require [`assistant:workspaces`](#assistant-workspaces).
+independent of `assistant:guild`. It enables the [Workflows pages](05-frontend-ui.md#workspaces)
+and their workspace operations. Both require
+[`assistant:workspaces`](#assistant-workspaces). A disabled contract operation
+returns not found.
 
 [Readiness](../SECURITY_ROLLOUT_READINESS.md) advertises `assistant:guild-v1`
 for personal registration and doing assigned work, including receiving input
@@ -91,16 +93,33 @@ The receiver verifies each candidate and returns accessible workspaces,
 effective roles, entry state and organizations eligible for creation. NyxID
 supplies organization names. No browser input selects the subject or candidates.
 
-The **Workflows** preview uses local examples only. It makes no contract
-requests and grants no authority. Only a built version with a matching
-source hash, a positive proof result and a nonempty set of proven promises
-can show **Proven**. A shared copy needs its own build in the destination
-workspace. Approval binds the exact version hash to roles and checks.
+The [Workflows page](05-frontend-ui.md#workspaces) uses the same personal
+session, bounded transport and pinned operation table as the other
+[workspace calls](../API.md). The library is readable by a signed-in subject.
+Workspace and run reads require viewer and item access as applicable.
+Members with permission to create work can add a built-in, publish a built-in
+version or start a run. The server uses a request key for those three calls.
+It supplies the same root attribution as ordinary work created by the page
+and sends no acting run. Approval and revocation require a person with
+administrator access and are naturally idempotent. The service enforces the
+current rights. No source files cross the browser boundary.
+
+Only a live workspace or library version with a matching build and source
+hash, a positive proof result and a nonempty list of entirely proven
+promises gets **Proven**. Mixed lists show each result separately.
+A shared copy needs its own build in the destination workspace. Approval
+binds the exact version hash to roles and checks.
 People making a decision must be active members or higher. Command agents
 need both `commands` in `supports` and the exact `command:<name>` capability.
-They cannot fill ordinary roles. The run graph uses `state` for status and
+They cannot fill ordinary roles or appear in routing choices or the
+coordinator’s roster. Closed questions require one exact choice. Private
+chat uses the existing confirmed answer path. A person-only refusal directs
+the person to the workspace page. The run graph uses `state` for status and
 `ordered_in` for the outline state number. A mismatched graph or verification
-cannot describe the current run.
+cannot describe the current run. The history preserves object bodies,
+including fields added by later services. Erasure leaves the hash and
+`erased` marker without the body. Verification comes from the service.
+The page checks coverage and the current head before reporting a match.
 
 The [workspace chat panel](05-frontend-ui.md#workspaces) can identify the
 open workspace and work item for one private, first-party owner message.
@@ -291,7 +310,9 @@ Work hints use `work_item.created`, `work_item.updated` or `work_item.moved`
 with `item` and `status`. A move also includes `from`. A run change on the
 same item adds `run.changed` for the holder and run views. Progress alone
 keeps its own notice. Chunks of work changes and progress include
-`run.progressed` once. Any other event in a chunk requires a full refresh.
+`run.progressed` once. A `contract.changed` hint carries only its kind after
+the service checks the workspace, source, contract ID and subject. Any
+other event in a chunk requires a full refresh.
 Omit hints for the entire chunk in that case. The page also treats any
 other hint from a different server version as a full refresh.
 
@@ -337,6 +358,8 @@ full refresh and local capacity rules above.
 | `team` | Agents, holders, active work and titles, open requests, leads, chat availability and waits | Work and `run.changed` refresh Team. Agent, department and ask changes trigger a full refresh. |
 | `work_tree` | Goal, parts, handoffs, asks, blockers outside the tree and local waits | Any work can affect the tree. Ask changes trigger a full refresh. The selected goal's costs come from `item`. |
 | `waits` | Open asks and **Needs you**, including permissions, work titles and departments | Any work can change a permission or the work named in a request. Ask changes and department changes trigger a full refresh. |
+| `contracts`, `contract`, `contract_versions`, `contract_version` | Directory, version and approval | Refresh on `contract.changed`. Read the built-in library on entry. |
+| `contract_run`, `contract_graph`, `contract_history` | Run state, steps, evidence and history | Refresh on an update or move of the run item, including a change to its `contract` field. Verification stays bound to its head and is requested explicitly. |
 | `runs` | Run history, holder, model, state, progress and result | Refresh for a move or `run.changed` on that item and for `run.progressed`. |
 | `messages` | Guidance, author, recipient and pickup | Sending or picking up guidance triggers a full refresh. |
 | `questions` | Open and previous asks, linked requests, recipients, answers and local waits | Opening, passing, answering or closing an ask triggers a full refresh. |
@@ -1932,10 +1955,11 @@ order from one workspace. Gaps are normal. Reject inconsistent subjects,
 malformed known events and invalid envelopes. A future type with a valid
 envelope receives a receipt only. The `work_item.unrouted` and
 `work_item.unclaimed` notices require the exact item ID as subject and
-produce receipts without a route or offer. A `limit.reached` receipt has
-no route. A period limit names the department in the event if present,
-otherwise the batch workspace. A root limit names the triggering work
-item, which can differ from the root.
+produce receipts without a route or offer. A `contract.changed` notice
+requires the exact contract ID as subject and produces only a receipt.
+A `limit.reached` receipt has no route. A period limit names the
+department in the event if present, otherwise the batch workspace. A root
+limit names the triggering work item, which can differ from the root.
 
 One journaled majority transaction records the batch in `guild_events`.
 Each event ID is unique, as is each runtime, workspace and sequence position.

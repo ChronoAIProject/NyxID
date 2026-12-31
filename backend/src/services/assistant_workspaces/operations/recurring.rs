@@ -424,7 +424,7 @@ impl Reader<'_> {
                 preview["target_name"] = json!(a.name);
                 preview["agent_owner"] = value(a.owner)?;
             }
-            Some(Assignee::Department(id)) if check => {
+            Some(Assignee::Department { id, .. }) if check => {
                 let d: Department = self
                     .get(call(
                         self.state,

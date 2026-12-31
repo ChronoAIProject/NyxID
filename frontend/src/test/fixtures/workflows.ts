@@ -1,4 +1,4 @@
-// Replace these example responses together. No request leaves the browser.
+// Wire fixtures shared by component, request and browser tests.
 import { builtIn, contract, entry, graph, run, verification, version,
   type Candidate, type Graph, type Outline, type Step, type Version } from "@/schemas/workspace-contracts";
 
@@ -16,7 +16,7 @@ const people: Candidate[] = [
   { ...agent(1), name: "Writer", owner: "Workspace owner", ownerId: member.id, eligible: true },
   { ...agent(2), name: "Editor", owner: "Project lead", ownerId: id("mem", 2), eligible: true },
   { ...agent(3), name: "Test runner", owner: "Project lead", ownerId: id("mem", 2), eligible: true,
-    supports: ["commands"], capabilities: ["command:test"] },
+    supports: ["commands"], capabilities: ["command:test", "command:safe", "command:deployed"] },
   { ...agent(4), name: "Builder", owner: "Workspace owner", ownerId: member.id, eligible: true },
   { type: "member", id: id("mem", 3), name: "Second reader", eligible: true },
   { type: "department", id: id("dep", 1), name: "Review team", eligible: true },
@@ -26,10 +26,11 @@ function outline(code: boolean): Outline {
   const maker = code ? "builder" : "writer";
   const output = code ? "commit" : "draft";
   const plan: Outline = {
-    name: code ? "Code change" : "Write a text",
+    name: code ? "Chrono Harness Engineering" : "Write a text",
     needs: code ? [
       { name: "repository", type: "url", required: true, about: "Repository address" },
       { name: "base", type: "commit", required: true, about: "Starting commit" },
+      { name: "ask_before_merge", type: "yes_no", required: false, about: "Ask before every merge?" },
       { name: "change", type: "text", required: true, about: "What should change?" },
     ] : [
       { name: "topic", type: "text", required: true, about: "What should the text cover?" },
@@ -42,31 +43,48 @@ function outline(code: boolean): Outline {
       { name: "reviewer", about: "Review each new version", never: [maker], apart: "owners" },
       ...(code ? [{ name: "second_reviewer", about: "Review each new version", never: [maker, "reviewer"], apart: "owners" }] : []),
       { name: "approver", about: "Make the final decision", person: true },
+      ...(code ? [
+        { name: "planner", about: "Define the goal and plan the checks" },
+        { name: "merger", about: "Merge the reviewed change" },
+        { name: "tester", about: "Try the change on the test system", never: [maker], apart: "owners" },
+      ] : []),
     ],
-    limits: { steps: code ? 20 : 8, at_once: code ? 3 : 1, days: 7 },
-    commands: code ? ["test"] : [],
+    limits: { steps: code ? 40 : 8, at_once: code ? 4 : 1, days: 7 },
+    commands: code ? ["test", "safe", "deployed"] : [],
     steps: [
-      ...(code ? [{ number: 1, kind: "work", name: "Plan", role: maker }] : []),
-      { number: 2, kind: "work", name: code ? "Make the change" : "Write a draft", role: maker,
+      ...(code ? [{ number: 1, kind: "work", name: "Plan", role: "planner" }] : []),
+      { number: 2, kind: "work", name: code ? "Build" : "Write a draft", role: maker,
         gives: [{ name: output, type: "text", required: true }] },
-      ...(code ? [{ number: 3, kind: "check", name: "Run tests", run: "test" }] : []),
+      ...(code ? [{ number: 3, kind: "check", name: "Run tests", run: "test" },
+        { number: 10, kind: "check", name: "Safe to merge alone?", run: "safe" }] : []),
       { number: 4, kind: "review", name: code ? "First review" : "Review the draft", role: "reviewer" },
       ...(code ? [{ number: 5, kind: "review", name: "Second review", role: "second_reviewer" }] : []),
-      { number: 6, kind: "work", name: code ? "Repair the change" : "Revise the draft", role: maker },
-      { number: 7, kind: "decide", name: "Decide", role: "approver", options: ["Approve", "Stop"] },
-      ...(code ? [{ number: 8, kind: "work", name: "Merge", role: maker }] : []),
-      { number: 9, kind: "decide", name: "Ask for help", role: "approver", options: ["Stop"] },
+      { number: 6, kind: "work", name: code ? "Repair" : "Revise the draft", role: maker },
+      { number: 7, kind: "decide", name: code ? "Merge this change?" : "Decide", role: "approver",
+        options: [code ? "Merge" : "Approve", "Stop"], release: code ? "Merge" : "Approve" },
+      ...(code ? [
+        { number: 8, kind: "work", name: "Merge", role: "merger" },
+        { number: 11, kind: "check", name: "Check where it runs", run: "deployed" },
+        { number: 12, kind: "review", name: "Try it", role: "tester" },
+      ] : []),
+      { number: 9, kind: "decide", name: "Ask what to do", role: "approver", options: ["Stop", "Ask for help"] },
     ],
     states: [
       ...(code ? [{ number: 1, name: "Planning", steps: [1], next: [{ to: 2 }] }] : []),
       { number: 2, name: code ? "Making the change" : "Drafting", steps: [2], next: [{ to: 3 }] },
-      { number: 3, name: "Review", steps: code ? [3, 4, 5] : [4], next: [
-        { to: 5, when: "If approved" }, { to: 4, when: "If changes are requested" }, { to: 7, when: "At the revision limit" },
+      { number: 3, name: "Review", steps: code ? [3, 10, 4, 5] : [4], next: [
+        ...(code ? [{ to: 5, when: "If a person is needed or requested" }, { to: 6, when: "If safe to merge automatically" }]
+          : [{ to: 5, when: "If approved" }]), { to: 4, when: "If changes are requested" }, { to: 7, when: "At the revision limit" },
       ] },
       { number: 4, name: "Revision", steps: [6], next: [{ to: 3 }] },
       { number: 5, name: "Decision", steps: [7], next: [{ to: code ? 6 : 8, when: "If approved" }, { to: 9, when: "If declined" }] },
-      ...(code ? [{ number: 6, name: "Merging", steps: [8], next: [{ to: 8 }] }] : []),
-      { number: 7, name: "Ask for help", steps: [9], next: [{ to: 9 }] },
+      ...(code ? [
+        { number: 6, name: "Merging", steps: [8], next: [{ to: 10 }] },
+        { number: 10, name: "Confirming", steps: [11, 12], next: [
+          { to: 8, when: "If both pass" }, { to: 4, when: "If either fails" }, { to: 7, when: "At the revision limit" },
+        ] },
+      ] : []),
+      { number: 7, name: "Ask what to do", steps: [9], next: [{ to: 9 }] },
       { number: 8, name: "Done", steps: [], next: [] }, { number: 9, name: "Stopped", steps: [], next: [] },
     ],
   };
@@ -81,7 +99,7 @@ function outline(code: boolean): Outline {
   return plan;
 }
 
-function example(o: Outline, hash: string, repair: boolean): Version["examples"][number] {
+function example(o: Outline, hash: string, repair: boolean, path: "usual" | "question" | "after" = "usual"): Version["examples"][number] {
   const code = !!o.commands.length;
   const example = repair ? "changes_once" : "all_good";
   const nodes: Step[] = [];
@@ -89,8 +107,13 @@ function example(o: Outline, hash: string, repair: boolean): Version["examples"]
   const review = code ? 2 : 1;
   const waves = o.states.slice(0, review + 1).map(s => s.steps);
   if (repair) waves.push(o.states[review + 1]!.steps, waves.at(-1)!);
-  waves.push(o.states[review + 2]!.steps);
-  if (code) waves.push(o.states[review + 3]!.steps);
+  if (!code || path === "question") waves.push(o.states[review + 2]!.steps);
+  else {
+    const merge = o.states[5]!.steps;
+    const confirm = o.states[6]!.steps;
+    waves.push(merge, confirm);
+    if (path === "after") waves.push(o.states[3]!.steps, o.states[2]!.steps, merge, confirm);
+  }
   let previous: Step[] = [];
   waves.forEach((numbers, wave) => {
     const current = numbers.map(number => {
@@ -114,13 +137,14 @@ function built(code: boolean) {
   const promises = code ? [
     "Tests must pass on the latest change before it can be merged.",
     "Two independent reviews must approve that same change.",
-    "A person must approve the change before it can be merged.",
+    "Each merge needs a person’s approval unless the safety check passes and approval was not requested.",
+    "The final checks and review must pass on the merged result.",
   ] : [
     "Each new draft gets a fresh review.",
     "The writer cannot review their own draft.",
     "Only the draft approved by a person can be the final text.",
   ];
-  return builtIn.parse({ key: code ? "code_change" : "write_text", name: plan.name, version: {
+  return builtIn.parse({ key: code ? "chrono-harness-engineering" : "write_text", name: plan.name, version: {
     number: 1, hash, state: "built", outline: plan, proven: true,
     build: { source_sha256: hash, module_sha256: "ef".repeat(32), compiler: "1", verus: "2", library: "3",
       built_by: system, built_at: at },
@@ -132,12 +156,16 @@ function built(code: boolean) {
 function sampleRun(v: Version, index: number, state: string, title: string) {
   const work_item_id = id("wrk", index);
   const code = !!v.outline.commands.length;
-  const repair = index === 1;
-  const plan = v.examples[repair ? 1 : 0]!.graph;
+  const repair = index === 1 || index === 5;
+  const plan = index === 6 || index === 7
+    ? example(v.outline, v.hash, false, index === 6 ? "question" : "after").graph
+    : v.examples[repair ? 1 : 0]!.graph;
+  const redo = plan.nodes.findIndex(node => node.name === "Repair");
+  const afterMerge = index === 7;
   const head = { number: 3, hash: digest };
   const nodes = plan.nodes.map((row, i): Step => {
     const who = row.kind === "decide" ? member : row.role === "second_reviewer" ?
-      { type: "member", id: id("mem", 3) } : agent(row.kind === "review" ? 2 : row.kind === "check" ? 3 : code ? 4 : 1);
+      { type: "member", id: id("mem", 3) } : agent(row.kind === "review" ? 2 : row.kind === "check" ? 3 : code && row.role !== "planner" ? 4 : 1);
     const step = { ...row, who, work_item_id: id("wrk", index * 100 + i), key: "EX-" + (index * 100 + i) };
     if (i === plan.nodes.length - 1 && state === "running")
       return { ...step, state: "waiting", waits_for: "decision", ask_id: id("ask", index) };
@@ -145,22 +173,40 @@ function sampleRun(v: Version, index: number, state: string, title: string) {
       if (i > 0) return { ...row, state: "planned" };
       return { ...step, state, ended_at: at };
     }
-    const stale = repair && i < 2;
-    const common = { ...step, state: stale ? "stale" : "done", ended_at: at, replaced_by: stale ? "n" + (i + 2) : undefined };
-    if (row.kind === "review") return { ...common, outcome: stale ? "changes" : "approved", subject: code ? { of: "n1", commit } : { of: "n" + (i - 1), digest },
-      evidence: { kind: "review", approved: !stale, findings: stale ? "Add the opening hours." : "The details are clear.", cut: false, by: who } };
-    if (row.kind === "check") return { ...common, outcome: "passed", subject: { of: "n1", commit }, evidence: { kind: "check", command: "test",
-      exit_code: 0, duration_ms: 100, output_sha256: digest, commit, passed: true, by: who } };
-    if (row.kind === "decide") return { ...common, outcome: "chosen", evidence: { kind: "decide", choice: "Approve", by: who, at } };
-    return { ...common, outcome: "done", evidence: { kind: "work", by: who, values: code ? { commit } :
-      { draft: stale ? "Welcome to the reading room." : "The reading room is open every day from nine to five." } } };
+    const stale = code ? redo > 0 && i > 0 && i < redo : repair && i < 2;
+    const replacement = plan.nodes.find((n, j) => j > i && (n.name === row.name || (row.kind === "work" && n.name === "Repair")));
+    const common = { ...step, state: stale ? "stale" : "done", ended_at: at, replaced_by: stale ? replacement?.id : undefined };
+    const second = redo > 0 && i >= redo;
+    const source = plan.nodes.slice(0, i).reverse().find(n => n.kind === "work");
+    const result = source?.name === "Merge";
+    const change = (second ? "2" : "0") + commit.slice(1);
+    const revision = result ? (second ? "3" : "1") + commit.slice(1) : change;
+    const subject = code && source ? { of: source.id, commit: revision } : { of: "n" + (i - 1), digest };
+    if (row.kind === "review") {
+      const changes = stale && (!code || (!afterMerge && row.name === "First review"));
+      return { ...common, outcome: changes ? "changes" : "approved", subject,
+        evidence: { kind: "review", approved: !changes, findings: changes ? code ? "Add a test." : "Add the opening hours." : "The details are clear.", cut: false, by: who } };
+    }
+    if (row.kind === "check") {
+      const command = v.outline.steps.find(s => s.name === row.name)!.run!;
+      const passed = !(command === "safe" && index === 6) && !(command === "deployed" && stale);
+      return { ...common, outcome: passed ? "passed" : "failed", subject, evidence: { kind: "check", command,
+        exit_code: passed ? 0 : 1, duration_ms: 100, output_sha256: digest, commit: revision, passed, by: who } };
+    }
+    if (row.kind === "decide") return { ...common, outcome: "chosen", evidence: { kind: "decide", choice: code ? "Merge" : "Approve", by: who, at } };
+    const values = row.name === "Plan" ? { plan: "Update search and test it." } : code ?
+      { commit: row.name === "Merge" ? (second ? "3" : "1") + commit.slice(1) : change } :
+      { draft: stale ? "Welcome to the reading room." : "The reading room is open every day from nine to five." };
+    return { ...common, outcome: "done", evidence: { kind: "work", by: who, values } };
   });
   const info = run.parse({ work_item_id, contract_id: v.contract_id, version: v.number, hash: v.hash, state, head,
     steps: { ordered: nodes.filter(n => n.state !== "planned").length, open: state === "running" ? 1 : 0, limit: v.outline.limits.steps },
     started_by: member, started_at: at, ended_at: state === "running" ? undefined : at });
   const history = ["started", "event", "turn"].map((kind, i) => entry.parse({
     number: i + 1, prev: digest, contract: v.hash, kind, at, body_sha256: digest, hash: digest,
-    ...(i === 1 ? {} : { body: i === 0 ? null : { action: "again" } }),
+    ...(i === 1 ? { erased: true } : { body: i === 0 ? { version: 1, module_sha256: v.build?.module_sha256, approval: v.approval, needs: "AQ==",
+      engine: { release: "1", runtime: "1", metering: "1", profile: "default", abi: "1" }, limits: {}, format: 1 } :
+      { state: "AQ==", orders: "AQ==", fuel: 1 } }),
   }));
   return { info, title, graph: graph.parse({ contract: { ...plan.contract, id: v.contract_id },
     run: { work_item_id, state, head: head.number }, partial: false, nodes, edges: plan.edges }),
@@ -182,10 +228,13 @@ export function workflowExamples(workspace_id: string) {
   const rejected = version.parse({ ...versions[0], contract_id: refused.id, hash: "ae".repeat(32), state: "refused",
     outline: { ...versions[0]!.outline, name: refused.name }, approval: undefined, build: undefined, examples: [],
     promises: [], proven: false, problems: [{ file: "outline", line: 8, column: 2, text: "Missing step" }] });
-  return { library, people, contracts: [...contracts, refused], versions: [...versions, rejected], runs: [
+  return { library: [...library].reverse(), people, contracts: [...contracts, refused], versions: [...versions, rejected], runs: [
     sampleRun(versions[0]!, 1, "running", "Reading room guide"),
     sampleRun(versions[0]!, 2, "failed", "Welcome note"),
     sampleRun(versions[0]!, 3, "canceled", "Project update"),
     sampleRun(versions[1]!, 4, "done", "Search page"),
+    sampleRun(versions[1]!, 5, "done", "Repair before merge"),
+    sampleRun(versions[1]!, 6, "running", "Waiting for merge approval"),
+    sampleRun(versions[1]!, 7, "done", "Repair on the test system"),
   ] };
 }
