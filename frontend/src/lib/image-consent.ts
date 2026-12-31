@@ -10,8 +10,12 @@ export function imageScopes(scopes: readonly string[]) {
   return [...new Set([...scopes, "media"])];
 }
 
+export function canonicalMediaScope(slug: string, scope: string) {
+  return slug === "api-twitter" && scope === "media" ? "media.write" : scope;
+}
+
 function hasMedia(scopes?: readonly string[] | null) {
-  return scopes?.includes("media") || scopes?.includes("media.write");
+  return scopes?.some((scope) => canonicalMediaScope("api-twitter", scope) === "media.write");
 }
 
 export function hasImageGrant(scopes?: readonly string[] | null) {

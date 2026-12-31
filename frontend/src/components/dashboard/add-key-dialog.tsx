@@ -1997,7 +1997,7 @@ function OAuthStep({
 
       {error && (
         <div className="rounded-lg bg-destructive/10 p-3 text-14 text-destructive">
-          {translateUi(error)}
+          {translateUi(imageConsentKey ? error.replace(/^Bad request: /, "") : error)}
         </div>
       )}
 

@@ -65,34 +65,38 @@ async fn account(provider: &ProviderConfig, token: &str) -> AppResult<String> {
         .ok_or_else(changed)
 }
 
+fn reconnect() -> AppError {
+    AppError::BadRequest(
+        "The shared connection has expired. Use the regular reconnect option first.".into(),
+    )
+}
+
 async fn refresh(
     db: &mongodb::Database,
     keys: &EncryptionKeys,
     key: &UserApiKey,
     app: &user_credentials_service::ResolvedOAuthCredentials,
 ) -> AppResult<UserApiKey> {
-    let refresh = key.refresh_token_encrypted.as_deref().ok_or_else(changed)?;
-    // A legacy refresh token can be shared. Rotate under the provider lease
-    // in that case, but copy the result only to this connection.
     if key.connection_id.is_none()
         && let Some(token) = db
             .collection::<UserProviderToken>(COLLECTION_NAME)
-            .find_one(
-                doc! {"user_id":&key.user_id, "provider_config_id":&key.provider_config_id,
-                "connection_id":null, "token_type":"oauth2", "status":{"$in":["active","expired"]}},
-            )
+            .find_one(doc! {
+                "user_id": &key.user_id, "provider_config_id": &key.provider_config_id,
+                "connection_id": null, "token_type": "oauth2",
+            })
             .await?
-        && let Some(shared) = token.refresh_token_encrypted.as_deref()
-        && CredentialRecord::token(&token)
-            .text(keys, "refresh_token_encrypted", shared)
-            .await?
-            == CredentialRecord::key(key)
-                .text(keys, "refresh_token_encrypted", refresh)
-                .await?
     {
+        let expired = token.status == "expired"
+            || token.expires_at.is_some_and(|expiry| expiry <= Utc::now());
+        if !matches!(token.status.as_str(), "active" | "expired")
+            || (expired && token.refresh_token_encrypted.is_none())
+        {
+            return Err(reconnect());
+        }
         if token.credential_user_id != app.credential_user_id {
             return Err(changed());
         }
+        // Delegation can rotate the shared token without updating the key copies.
         refresh_provider_token_with_runtime(
             db,
             keys,
@@ -100,7 +104,14 @@ async fn refresh(
             coordination_service::cluster_lease_runtime(),
             true,
         )
-        .await?;
+        .await
+        .map_err(|error| match error {
+            AppError::ProviderConnection {
+                reason: ProviderConnectionFailure::Ended,
+                ..
+            } => reconnect(),
+            other => other,
+        })?;
         let current = load_provider_token(db, &token.id).await?;
         if current.state_version != token.state_version
             || current.status != "active"
@@ -115,30 +126,18 @@ async fn refresh(
         {
             return Err(changed());
         }
-        let mut set =
-            crate::services::user_api_key_service::rebound_provider_fields(keys, &current, key)
-                .await?;
-        set.insert(
-            "expires_at",
-            current.expires_at.map(bson::DateTime::from_chrono),
-        );
-        set.insert("updated_at", bson::DateTime::now());
-        return crate::services::service_history::collection::<UserApiKey>(db, USER_API_KEYS)
-            .find_one_and_update(
-                doc! {
-                    "_id": &key.id, "user_id": &key.user_id, "provider_config_id": &key.provider_config_id,
-                    "connection_id": null, "status": "active", "credential_type": "oauth2",
-                    "updated_at": bson::DateTime::from_chrono(key.updated_at),
-                    "$expr": { "$eq": [{"$ifNull": ["$credential_epoch", default_credential_epoch()]}, key.credential_epoch] },
-                },
-                doc! {"$set": set},
-            )
-            .routine_refresh()
-            .return_document(ReturnDocument::After)
-            .await?
-            .ok_or_else(changed);
+        crate::services::user_api_key_service::sync_refreshed_provider_token_to_api_keys(
+            db,
+            keys,
+            &key.user_id,
+            &token.provider_config_id,
+        )
+        .await?;
+        return load_user_api_key(db, &key.id).await;
     }
-    if app.credential_user_id.is_some() && key.user_oauth_client_id_encrypted.is_none() {
+    if key.refresh_token_encrypted.is_none()
+        || (app.credential_user_id.is_some() && key.user_oauth_client_id_encrypted.is_none())
+    {
         return Err(changed());
     }
     refresh_user_api_key_in_place(db, keys, key, None).await

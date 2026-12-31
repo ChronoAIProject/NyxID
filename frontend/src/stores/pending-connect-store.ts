@@ -3,6 +3,7 @@ import { create } from "zustand";
 export interface PendingConnectAuthorization {
   /** Placeholder key whose terminal status settles the card. */
   readonly keyId: string;
+  readonly catalogSlug?: string;
   /** One generation per initiation; scopes the watch's cache and settle guard. */
   readonly attemptId: string;
   /**

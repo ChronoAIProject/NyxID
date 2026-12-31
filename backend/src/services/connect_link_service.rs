@@ -81,6 +81,7 @@ pub struct CatalogConnectInfo {
     pub token_exchange_credential_fields:
         Option<Vec<crate::models::downstream_service::CredentialFieldSpec>>,
     pub provider_id: Option<String>,
+    pub(crate) provider_slug: Option<String>,
     pub provider_type: Option<String>,
     pub credential_mode: Option<String>,
     pub has_platform_oauth_credentials: bool,
@@ -1805,6 +1806,7 @@ async fn link_info(db: &mongodb::Database, link: &ConnectLink) -> AppResult<Cata
         auth_key_name: custom.auth_key_name.clone().unwrap_or_default(),
         token_exchange_credential_fields: None,
         provider_id: None,
+        provider_slug: None,
         provider_type: None,
         credential_mode: None,
         has_platform_oauth_credentials: false,
@@ -1895,6 +1897,7 @@ pub(crate) async fn catalog_info(
             .token_exchange_config
             .map(|config| config.credential_fields),
         provider_id: provider.as_ref().map(|provider| provider.id.clone()),
+        provider_slug: provider.as_ref().map(|provider| provider.slug.clone()),
         provider_type: provider
             .as_ref()
             .map(|provider| provider.provider_type.clone()),

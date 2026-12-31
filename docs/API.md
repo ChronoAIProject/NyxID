@@ -3720,8 +3720,9 @@ For **Allow images**, send `allow_images=true`, `flow=cc`, `key_id` and
 personal X OAuth connection with recorded `tweet.read`, `users.read` and
 `tweet.write` grants can add image access. If either `media` or `media.write`
 is already granted, image access is already present. For unknown or incomplete
-text grants, use ordinary reconnect first (400). Keep every existing scope,
-including `offline.access` when present, and add only `media`, once.
+text grants or a shared token that can no longer be refreshed, use ordinary
+reconnect first (400). Keep every existing scope, including `offline.access`
+when present, and add only `media`, once.
 The limit is ten image consent starts per person per hour across servers.
 Further starts return 429 with `Retry-After` in seconds. Omitting the flag keeps
 the ordinary OAuth flow even if a media permission appears in the scope list.

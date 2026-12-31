@@ -647,7 +647,7 @@ pub async fn sync_provider_token_to_api_keys_after_authorization(
 
 /// Rebind secrets without changing the target's creation identity. Multiple
 /// legacy keys can share a token, but (source, source_id) is globally unique.
-pub(super) async fn rebound_provider_fields(
+async fn rebound_provider_fields(
     keys: &EncryptionKeys,
     token: &UserProviderToken,
     target: &UserApiKey,
