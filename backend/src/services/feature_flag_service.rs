@@ -56,6 +56,11 @@ const AI_ASSISTANT_FLAG: FeatureFlagDef = FeatureFlagDef {
 /// the billing surface, even when `BILLING_ENABLED` and Lago are configured.
 /// Off by default so charging can be piloted on a staff-selected org cohort.
 pub const BILLING_FLAG_KEY: &str = "experimental:billing";
+const CLAIMS_REFILLS_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: super::billing::offers::FLAG,
+    description: "Enable credit offers and claims on compatible billing servers.",
+    default_enabled: false,
+};
 const ORG_CREDIT_FUNDING_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: super::billing::transfers::FLAG,
     description: "Enable personal-to-organization credit contributions and linked funding.",
@@ -464,6 +469,13 @@ const WORKSPACE_TEMPLATES_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
+pub const WORKSPACE_CONTRACTS_FLAG_KEY: &str = "assistant:workspace-contracts";
+const WORKSPACE_CONTRACTS_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: WORKSPACE_CONTRACTS_FLAG_KEY,
+    description: "Show workflows of a workspace with a graph, approvals and runs.",
+    default_enabled: false,
+};
+
 // Independent rollout. CMA must accept signed personal principals first.
 pub const WORKSPACE_CMA_FLAG_KEY: &str = "assistant:workspace-cma-agents";
 const WORKSPACE_CMA_FLAG: FeatureFlagDef = FeatureFlagDef {
@@ -559,6 +571,7 @@ const CHANNEL_GUEST_ACCESS_FLAG: FeatureFlagDef = FeatureFlagDef {
 
 /// Flags resolved without a user or organization; only a global override applies.
 const GLOBAL_ONLY_FLAG_KEYS: &[&str] = &[
+    CLAIMS_REFILLS_FLAG.key,
     OAUTH_REFRESH_CLIENT_AUTH_FLAG_KEY,
     INVITATION_CODE_FLAG_KEY,
     OAUTH_EXACT_REDIRECTS_FLAG_KEY,
@@ -709,6 +722,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     WORKSPACE_SETUP_FLAG,
     WORKSPACE_REQUESTS_FLAG,
     WORKSPACE_TEMPLATES_FLAG,
+    WORKSPACE_CONTRACTS_FLAG,
     WORKSPACE_CMA_FLAG,
     WORKSPACE_ORG_AGENTS_FLAG,
     ORG_AGENTS_FLAG,
@@ -726,6 +740,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     VOICE_GROK_PLATFORM_FLAG,
     AI_ASSISTANT_FLAG,
     BILLING_FLAG,
+    CLAIMS_REFILLS_FLAG,
     ORG_CREDIT_FUNDING_FLAG,
     CMA_SANDBOX_BILLING_FLAG,
     CMA_SANDBOX_RATE_SYNC_FLAG,
@@ -809,6 +824,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     WORKSPACE_SETUP_FLAG,
     WORKSPACE_REQUESTS_FLAG,
     WORKSPACE_TEMPLATES_FLAG,
+    WORKSPACE_CONTRACTS_FLAG,
     WORKSPACE_CMA_FLAG,
     WORKSPACE_ORG_AGENTS_FLAG,
     ORG_AGENTS_FLAG,
@@ -826,6 +842,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     VOICE_GROK_PLATFORM_FLAG,
     AI_ASSISTANT_FLAG,
     BILLING_FLAG_TEST,
+    CLAIMS_REFILLS_FLAG,
     ORG_CREDIT_FUNDING_FLAG,
     CMA_SANDBOX_BILLING_FLAG,
     CMA_SANDBOX_RATE_SYNC_FLAG,
@@ -858,9 +875,7 @@ pub fn find_flag(key: &str) -> Option<&'static FeatureFlagDef> {
 }
 
 /// Flags that take their default from another flag. Whoever has the second one
-/// also has the first, until an override of the first says otherwise. Every
-/// workspace feature belongs here, so people who try workspaces get new parts
-/// without another switch.
+/// also has the first, until an override of the first says otherwise.
 const FOLLOWED_FLAGS: &[(&str, &str)] = &[
     (WORKSPACES_FLAG_KEY, ASSISTANT_GUILD_FLAG_KEY),
     (WORKSPACE_SETUP_FLAG_KEY, ASSISTANT_GUILD_FLAG_KEY),
@@ -1550,6 +1565,15 @@ pub(crate) async fn personal_batch(
     owners: &[&str],
     keys: &[&str],
 ) -> AppResult<HashSet<String>> {
+    personal_batch_in_session(db, owners, keys, None).await
+}
+
+pub(crate) async fn personal_batch_in_session(
+    db: &mongodb::Database,
+    owners: &[&str],
+    keys: &[&str],
+    session: Option<&mut mongodb::ClientSession>,
+) -> AppResult<HashSet<String>> {
     let definitions = keys
         .iter()
         .map(|k| {
@@ -1558,7 +1582,7 @@ pub(crate) async fn personal_batch(
                 .ok_or_else(|| AppError::Internal("Unknown built-in flag".into()))
         })
         .collect::<AppResult<Vec<_>>>()?;
-    Ok(personal_page(db, owners, &definitions)
+    Ok(personal_page_in_session(db, owners, &definitions, session)
         .await?
         .into_iter()
         .filter_map(|(id, enabled)| (enabled.len() == keys.len()).then_some(id))
@@ -1571,17 +1595,33 @@ pub(crate) async fn personal_page(
     owners: &[&str],
     definitions: &[(&str, bool, Option<&str>)],
 ) -> AppResult<HashMap<String, Vec<String>>> {
+    personal_page_in_session(db, owners, definitions, None).await
+}
+
+async fn personal_page_in_session(
+    db: &mongodb::Database,
+    owners: &[&str],
+    definitions: &[(&str, bool, Option<&str>)],
+    mut session: Option<&mut mongodb::ClientSession>,
+) -> AppResult<HashMap<String, Vec<String>>> {
     use crate::models::org_membership::{self, OrgMembership};
     if owners.is_empty() {
         return Ok(HashMap::new());
     }
     let keys: Vec<_> = definitions.iter().map(|d| d.0).collect();
-    let memberships: Vec<OrgMembership> = db
-        .collection(org_membership::COLLECTION_NAME)
-        .find(doc! {"member_user_id":{"$in":owners},"revoked_at":null})
-        .await?
-        .try_collect()
-        .await?;
+    let members = db.collection::<OrgMembership>(org_membership::COLLECTION_NAME);
+    let query = members.find(doc! {"member_user_id":{"$in":owners},"revoked_at":null});
+    let memberships: Vec<_> = match session.as_deref_mut() {
+        Some(tx) => {
+            query
+                .session(&mut *tx)
+                .await?
+                .stream(tx)
+                .try_collect()
+                .await?
+        }
+        None => query.await?.try_collect().await?,
+    };
     let mut scopes = vec![bson::Bson::Null];
     let mut roles: HashMap<String, Vec<_>> = HashMap::new();
     for m in memberships {
@@ -1598,12 +1638,19 @@ pub(crate) async fn personal_page(
     if definitions.iter().all(|d| d.2.is_none()) {
         filter.insert("definition_id", bson::Bson::Null);
     }
-    let rows: Vec<FeatureFlagOverride> = db
-        .collection(COLLECTION_NAME)
-        .find(filter)
-        .await?
-        .try_collect()
-        .await?;
+    let overrides = db.collection::<FeatureFlagOverride>(COLLECTION_NAME);
+    let query = overrides.find(filter);
+    let rows: Vec<_> = match session {
+        Some(tx) => {
+            query
+                .session(&mut *tx)
+                .await?
+                .stream(tx)
+                .try_collect()
+                .await?
+        }
+        None => query.await?.try_collect().await?,
+    };
     let (org, platform): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.org_user_id.is_some());
     Ok(owners
         .iter()
@@ -1735,6 +1782,10 @@ pub async fn oauth_exact_redirects_enforced(db: &mongodb::Database) -> AppResult
 
 pub(crate) async fn channel_guest_access_enabled(db: &mongodb::Database) -> AppResult<bool> {
     global_flag_enabled(db, &CHANNEL_GUEST_ACCESS_FLAG).await
+}
+
+pub(crate) async fn credit_offers_enabled(db: &mongodb::Database) -> AppResult<bool> {
+    global_flag_enabled(db, &CLAIMS_REFILLS_FLAG).await
 }
 
 async fn global_flag_enabled(db: &mongodb::Database, flag: &FeatureFlagDef) -> AppResult<bool> {
@@ -3579,16 +3630,17 @@ mod tests {
     }
 
     #[test]
-    fn every_workspace_flag_follows_guild_and_no_chain_exists() {
+    fn five_flags_are_independent_and_the_rest_follow_guild_without_chains() {
         assert_eq!(
             followed_flag("assistant:workspace-requests"),
             Some(ASSISTANT_GUILD_FLAG_KEY)
         );
-        // Chat previews and the separate CMA principal rollout are independent.
+        // Guild is the root. Preview, templates, workflows and CMA each roll out separately.
         let others = [
             ASSISTANT_GUILD_FLAG_KEY,
             ASSISTANT_WORKSPACE_PREVIEW_FLAG_KEY,
             WORKSPACE_TEMPLATES_FLAG_KEY,
+            WORKSPACE_CONTRACTS_FLAG_KEY,
             WORKSPACE_CMA_FLAG_KEY,
         ];
         assert!(!find_flag(WORKSPACE_CMA_FLAG_KEY).unwrap().default_enabled);
@@ -3621,6 +3673,7 @@ mod tests {
     fn a_following_flag_takes_the_value_of_the_other_until_it_has_its_own() {
         use FlagTargetKind::{Global, Org, User};
         let (guild, pages) = (ASSISTANT_GUILD_FLAG_KEY, WORKSPACES_FLAG_KEY);
+        let contracts = WORKSPACE_CONTRACTS_FLAG_KEY;
         let me = Some("user-1");
         let row = |org, flag, kind, key, on| override_row(org, flag, kind, key, on);
         // The rows, and whether the page is on.
@@ -3672,6 +3725,7 @@ mod tests {
             let in_org = resolve_from_overrides(&platform, &org, "user-1", OrgRole::Member);
             for enabled in [personal, in_org] {
                 assert_eq!(enabled.iter().any(|key| key == pages), on, "case {case}");
+                assert!(!enabled.iter().any(|key| key == contracts), "case {case}");
             }
         }
         // A runtime definition of the same name follows nothing.
@@ -4446,6 +4500,7 @@ mod tests {
                 "assistant:workspace-setup",
                 "assistant:workspace-requests",
                 "assistant:workspace-templates",
+                "assistant:workspace-contracts",
                 "assistant:workspace-cma-agents",
                 "assistant:workspace-org-agents",
                 "assistant:org-agents",
@@ -4463,6 +4518,7 @@ mod tests {
                 "assistant:voice-grok-platform",
                 "experimental:ai-assistant",
                 "experimental:billing",
+                "billing:claims-refills",
                 "experimental:org-credit-funding",
                 "experimental:cma-sandbox-billing",
                 "experimental:cma-sandbox-rate-sync",

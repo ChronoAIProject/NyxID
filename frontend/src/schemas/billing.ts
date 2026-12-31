@@ -70,8 +70,8 @@ const fundingBreakdownShape = {
   wallet_credits: creditsSchema.nullable().optional(),
   grant_credits: creditsSchema.nullable().optional(),
   allowance_credits: creditsSchema.nullable().optional(),
-  wallet_credits_micros: z.number().int().nonnegative().nullable().optional(),
-  grant_credits_micros: z.number().int().nonnegative().nullable().optional(),
+  wallet_credits_micros: z.number().int().nullable().optional(),
+  grant_credits_micros: z.number().int().nullable().optional(),
   allowance_credits_micros: z
     .number()
     .int()

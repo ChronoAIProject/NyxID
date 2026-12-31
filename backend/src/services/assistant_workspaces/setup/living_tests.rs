@@ -26,6 +26,7 @@ struct Service {
     keyed: bool,
     removed: bool,
     linked: bool,
+    expected_values: Value,
     writes: Vec<Value>,
 }
 impl Default for Service {
@@ -40,6 +41,7 @@ impl Default for Service {
             keyed: false,
             removed: false,
             linked: false,
+            expected_values: json!([{"name":"count","type":"number","required":true}]),
             writes: vec![],
         }
     }
@@ -168,7 +170,7 @@ impl Service {
             "holds":[],"priority":"normal","labels":[],"root_id":if self.parent{parent.as_str()}else{ITEM},"depth":0,"blocked_by":[],
             "assignee":{"type":"agent","id":AGENT},"originator":ME,"created_by":{"type":"member","id":ME},
             "review":{"type":"reviewer","reviewer":{"type":"agent","id":REVIEW}},"resources":[],"limits":{"max_revisions":2},"attempts":1,
-            "expected_values":[{"name":"count","type":"number","required":true}],
+            "expected_values":self.expected_values,
             "input":{"private":"never duplicate"},"revisions_requested":0,"returns":0,"handoffs":0,"usage":{},"created_at":Utc::now(),"updated_at":Utc::now()});
             if self.linked && !root {
                 item["extensions"] =
@@ -421,6 +423,32 @@ async fn only_copy_reports_an_unavailable_inherited_reviewer() {
         );
         f.state.db.drop().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn page_copy_sends_commit_and_url_expected_values_unchanged() {
+    let (mut f, person) = tests::fixture().await;
+    let (_server, remote) = mock(&mut f, AccessMode::Nyxmode).await;
+    let expected = json!([
+        {"name":"revision","type":"commit","required":true,"description":"Full commit ID"},
+        {"name":"change","type":"url","required":false,"description":"Link to the change"}
+    ]);
+    {
+        let mut service = remote.lock().unwrap();
+        service.status = "completed";
+        service.expected_values = expected.clone();
+    }
+    let change = serde_json::from_value(json!({"workspace":WS,"key":Uuid::new_v4(),
+        "action":{"kind":"copy","item":ITEM,"revision":7,"assignee":AGENT}}))
+    .unwrap();
+    Box::pin(operations::change(&f.state, person, change))
+        .await
+        .unwrap();
+    assert_eq!(
+        remote.lock().unwrap().writes[0]["expected_values"],
+        expected
+    );
+    f.state.db.drop().await.unwrap();
 }
 
 #[tokio::test]

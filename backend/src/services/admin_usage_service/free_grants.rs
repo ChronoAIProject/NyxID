@@ -107,15 +107,21 @@ pub async fn report(db: &Database, q: Query, now: DateTime<Utc>) -> AppResult<Re
         if !params.selection.owners.is_empty() {
             filter.insert("owner_id", doc! {"$in": &params.selection.owners});
         }
-        // A v2 transfer has two balanced legs. Count only its matching financial
-        // source: promotions for issuance, grant:{reference_id} for consumption.
+        // Select one account per movement. A debit to the grant returns usage.
         let amount = doc! {"$cond": [
             {"$eq": ["$event_type", "accounting_v2"]},
             {"$reduce": {"input": {"$filter": {"input": "$postings", "as": "p", "cond": {"$and": [
                 {"$eq": ["$$p.account", {"$cond": [
                     {"$eq": ["$movement", "grant_issued"]}, "platform:promotions", {"$concat": ["grant:", "$reference_id"]}
-                ]}]}, {"$eq": ["$$p.side", "credit"]}
-            ]}}}, "initialValue": Credits::ZERO, "in": {"$add": ["$$value", "$$this.amount"]}}},
+                ]}]}, {"$or": [
+                    {"$eq": ["$$p.side", "credit"]},
+                    {"$and": [{"$eq": ["$movement", "grant_consumed"]}, {"$eq": ["$$p.side", "debit"]}]}
+                ]}
+            ]}}}, "initialValue": Credits::ZERO, "in": {"$cond": [
+                {"$eq": ["$$this.side", "debit"]},
+                {"$subtract": ["$$value", "$$this.amount"]},
+                {"$add": ["$$value", "$$this.amount"]}
+            ]}}},
             {"$ifNull": [{"$divide": [{"$toDecimal": "$amount_micros"}, 1_000_000]}, {"$toDecimal": "$amount_credits"}]}
         ]};
         let account_group = doc! {"$group": {"_id": "$owner_id", "issued": {"$sum": "$issued"}, "used": {"$sum": "$used"}, "grants": {"$sum": "$grants"}}};
@@ -413,6 +419,48 @@ mod tests {
         assert_eq!(o.accounts[0].account_kind, "org");
         assert!(report(&db, query(0, None), now).await.is_err());
     }
+    #[tokio::test]
+    async fn grant_usage_nets_each_return_on_its_posting_day() {
+        let db = crate::test_utils::connect_transaction_test_database("grant-usage-returns").await;
+        let owner = Uuid::new_v4().to_string();
+        let from = DateTime::parse_from_rfc3339("2026-10-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let to = from + Duration::days(2);
+        let amount: Credits = "0.123456789012".parse().unwrap();
+        let ledger = db.collection::<Document>(crate::models::billing_ledger::COLLECTION_NAME);
+        for (at, grant, usage, value) in [
+            (from, "credit", "debit", Credits::from_whole(1)),
+            (from + Duration::days(1), "debit", "credit", amount),
+        ] {
+            ledger.insert_one(doc! {
+                "_id":Uuid::new_v4().to_string(),"event_type":"accounting_v2","movement":"grant_consumed",
+                "owner_id":&owner,"reference_id":"gift","service_slug":"cma","created_at":bson::DateTime::from_chrono(at),
+                "postings":[{"account":"grant:gift","side":grant,"amount":value},
+                    {"account":"usage:row","side":usage,"amount":value}]
+            }).await.unwrap();
+        }
+        for (start, expected) in [
+            (from, Credits::from_whole(1).checked_sub(amount).unwrap()),
+            (from + Duration::days(1), -amount),
+        ] {
+            let q = Query {
+                from: Some(start.to_rfc3339()),
+                to: Some(to.to_rfc3339()),
+                owners: Some(owner.clone()),
+                ..Default::default()
+            };
+            let result = report(&db, q, to).await.unwrap();
+            assert_eq!(result.issued, Credits::ZERO);
+            assert_eq!(result.used, expected);
+            assert_eq!(result.accounts[0].used, expected);
+            assert_eq!(result.services[0].service_slug.as_deref(), Some("cma"));
+            assert_eq!(result.services[0].used, expected);
+            assert_eq!(result.trend.last().unwrap().used, -amount);
+        }
+        db.drop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn free_grants_report_tracks_exact_movements_trend_and_independent_pages() {
         let db =

@@ -4,7 +4,7 @@
 use chrono::{DateTime, Duration, Utc};
 use futures::TryStreamExt;
 use mongodb::{
-    Database,
+    ClientSession, Database,
     bson::{self, doc},
 };
 use serde::Serialize;
@@ -170,6 +170,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::execution_permission_dispatch::proposals::continuation::READINESS,
     super::approval_service::RULES_READINESS,
     super::device_code_service::USER_CODE_READINESS,
+    super::billing::offers::READINESS,
     super::billing::schedules::recipients::READINESS,
     super::assistant_wake_service::READINESS,
     super::guild::READINESS,
@@ -696,11 +697,30 @@ fn assess(
 }
 
 async fn rows(db: &Database) -> AppResult<Vec<SecurityReplica>> {
+    read_rows(db, None).await
+}
+
+async fn read_rows(
+    db: &Database,
+    session: Option<&mut ClientSession>,
+) -> AppResult<Vec<SecurityReplica>> {
     // Old observations remain diagnostic only; bounded reads fail closed if a
     // malicious/misconfigured fleet exceeds the supported maximum.
-    let rows: Vec<_> = db.collection::<SecurityReplica>(COLLECTION_NAME)
+    let replicas = db.collection::<SecurityReplica>(COLLECTION_NAME);
+    let query = replicas
         .find(doc! {"observed_at": {"$gte": bson::DateTime::from_chrono(Utc::now() - Duration::seconds(MAX_AGE_SECS))}})
-        .limit(257).await?.try_collect().await?;
+        .limit(257);
+    let rows: Vec<_> = match session {
+        Some(tx) => {
+            query
+                .session(&mut *tx)
+                .await?
+                .stream(tx)
+                .try_collect()
+                .await?
+        }
+        None => query.await?.try_collect().await?,
+    };
     if rows.len() > 256 {
         return Err(AppError::SecurityReadinessUnavailable);
     }
@@ -732,18 +752,34 @@ async fn rollout_state(
     db: &Database,
     capabilities: &[&str],
 ) -> AppResult<(bool, BTreeMap<String, DateTime<Utc>>)> {
-    let records: Vec<bson::Document> = db
-        .collection(ROLLOUTS)
+    read_rollout_state(db, capabilities, None).await
+}
+
+async fn read_rollout_state(
+    db: &Database,
+    capabilities: &[&str],
+    session: Option<&mut ClientSession>,
+) -> AppResult<(bool, BTreeMap<String, DateTime<Utc>>)> {
+    let records = db.collection::<bson::Document>(ROLLOUTS);
+    let query = records
         .find(doc! {"$or": [
             {"_id": PLATFORM_CUTOVER},
             {"record_kind": RECORD_KIND, "capability": {"$in": capabilities}},
         ]})
         // At most one row per capability, one cutover marker, and one sentinel
         // to detect duplicate activations even without the unique index.
-        .limit((capabilities.len() + 2) as i64)
-        .await?
-        .try_collect()
-        .await?;
+        .limit((capabilities.len() + 2) as i64);
+    let records: Vec<_> = match session {
+        Some(tx) => {
+            query
+                .session(&mut *tx)
+                .await?
+                .stream(tx)
+                .try_collect()
+                .await?
+        }
+        None => query.await?.try_collect().await?,
+    };
     let mut cutover = false;
     let mut activations = BTreeMap::new();
     for record in records {
@@ -764,8 +800,41 @@ async fn rollout_state(
 }
 
 async fn report_for(db: &Database, local: &Runtime, capability: &str) -> AppResult<Readiness> {
-    let evidence = FleetEvidence::read(db, &[capability]).await?;
+    let evidence = FleetEvidence::read(db, &[capability], None).await?;
     evidence.report(db, local, capability).await
+}
+
+/// Restriction periods survive changes in live fleet membership.
+pub(crate) async fn sandbox_finance_activated_in_session(
+    db: &Database,
+    session: &mut ClientSession,
+) -> AppResult<bool> {
+    Ok(sandbox_finance_active_since(db, Some(session))
+        .await?
+        .is_some())
+}
+
+pub(crate) async fn sandbox_finance_active_since(
+    db: &Database,
+    session: Option<&mut ClientSession>,
+) -> AppResult<Option<DateTime<Utc>>> {
+    let capability = super::billing::sandbox_usage::fleet::CAPABILITY;
+    let (_, activations) = read_rollout_state(db, &[capability], session).await?;
+    Ok(activations.get(capability).copied())
+}
+
+/// Use the wallet writer's snapshot for both live membership and activation.
+pub(crate) async fn sandbox_finance_report_in_session(
+    db: &Database,
+    session: &mut ClientSession,
+) -> AppResult<Readiness> {
+    let capability = super::billing::sandbox_usage::fleet::CAPABILITY;
+    let evidence = FleetEvidence::read(db, &[capability], Some(session)).await?;
+    #[cfg(test)]
+    if let Ok(local) = TEST_REPORT_RUNTIME.try_with(Runtime::clone) {
+        return evidence.report(db, &local, capability).await;
+    }
+    evidence.report(db, runtime()?, capability).await
 }
 
 struct FleetEvidence {
@@ -775,9 +844,13 @@ struct FleetEvidence {
 }
 
 impl FleetEvidence {
-    async fn read(db: &Database, capabilities: &[&str]) -> AppResult<Self> {
-        let replicas = rows(db).await?;
-        let (cutover, activations) = rollout_state(db, capabilities).await?;
+    async fn read(
+        db: &Database,
+        capabilities: &[&str],
+        mut session: Option<&mut ClientSession>,
+    ) -> AppResult<Self> {
+        let replicas = read_rows(db, session.as_deref_mut()).await?;
+        let (cutover, activations) = read_rollout_state(db, capabilities, session).await?;
         Ok(Self {
             replicas,
             cutover,
@@ -1083,7 +1156,7 @@ async fn serving_report_for(
     local: &Runtime,
     capability: &str,
 ) -> AppResult<Readiness> {
-    let evidence = FleetEvidence::read(db, &[capability]).await?;
+    let evidence = FleetEvidence::read(db, &[capability], None).await?;
     evidence.serving_report(db, local, capability).await
 }
 
@@ -1108,7 +1181,7 @@ pub(crate) async fn require_serving_all(db: &Database, capabilities: &[&str]) ->
         return Err(AppError::SecurityReadinessUnavailable);
     }
     let local = runtime()?;
-    let evidence = FleetEvidence::read(db, capabilities).await?;
+    let evidence = FleetEvidence::read(db, capabilities, None).await?;
     for capability in capabilities {
         if !evidence
             .serving_report(db, local, capability)
@@ -1140,6 +1213,8 @@ pub async fn require_flag_enable(db: &Database, key: &str) -> AppResult<()> {
             super::feature_flag_service::COMBINED_OFFER,
             super::ownership_transfer_service::reconnect::READINESS,
         ][..]
+    } else if key == super::billing::offers::FLAG {
+        &[super::billing::offers::READINESS][..]
     } else if key == super::billing::transfers::FLAG {
         &[super::billing::transfers::READINESS][..]
     } else if key == super::saved_login_service::receipt_create::FLAG {

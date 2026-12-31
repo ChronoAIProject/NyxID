@@ -123,7 +123,7 @@ Public `/health` remains process health, not a fleet-support signal.
 | `platform_policy_required`, `catalog_missing_policy`, `catalog_explicit_empty_policy` | Existing sticky policy state and catalog inventory diagnostics. |
 
 Use `serving_blockers` to diagnose the shared serving gate. For
-`billing:sandbox-raw-finance-v2`, inspect `ready`, `blockers` and `activated`.
+`billing:sandbox-raw-finance-v4`, inspect `ready`, `blockers` and `activated`.
 Raw financial work requires both strict readiness and activation. A duplicate
 replica name can stop raw finance while `serving_ready=true`. See
 [CMA billing rollout](CMA_BILLING.md#rollout-and-remaining-launch-work).
@@ -222,11 +222,18 @@ and missing declared names can converge after the settle period.
   prerequisites. It uses the same serving gate. Unknown ordinary flag keys remain
   ungated with zero readiness I/O; unknown execution capabilities fail closed.
 - `report`: diagnostics expose both states. The heartbeat alone writes evidence.
-- `billing:sandbox-raw-finance-v2` uses the strict report. Cursor rotation,
+- `billing:sandbox-raw-finance-v4` uses the strict report. Cursor rotation,
   shadow settlement, financial application, delivery and marked-wallet balance
   publication require `ready=true` and `activated=true`, including a clean
-  declared roster. A cursor-only replica or a duplicate replica name blocks
-  v2 readiness. Keep raw debit disabled through the full v2 rollout. See
+  declared roster. All standing readers and balance writers must understand
+  pending `cma_crossing` records and the exact `cma_wallet_pair` bound to
+  `balance_synced_at` and `balance_credits`. A v3 replica or duplicate replica
+  name blocks v4 readiness. Keep raw debit disabled through the rollout.
+  The selected payer's standing requires both checks. For other observations,
+  durable activation alone gates storage of restriction periods so that
+  history continues during live support gaps. A pending crossing, stored
+  pair or stored period blocks downgrade even before the first debit
+  writes the permanent `sandbox_raw_financial_protocol_v3` floor. See
   [CMA billing rollout](CMA_BILLING.md#rollout-and-remaining-launch-work).
 
 Soft gates retain legacy fallback on hard support loss. Existing authorization,
@@ -343,6 +350,7 @@ feature flags requires deployment readiness:
 | `assistant:machine-capabilities` | Capability editing and deliberate legacy-assignment materialization behavior; stored assignments and live machine ACLs retain their execution checks. |
 | `assistant:machine-contexts` | Separated-context configuration; backend observations do not certify the node's OS implementation. |
 | `assistant:live-turn-gate` | Conditional execution/route gate; channel and platform turn fences and conversation-key management denial retain their stronger unconditional checks. |
+| `billing:claims-refills-v1` | Upgrade every API server and billing worker and drain old processes before activation. With exact accounting ready and `BILLING_ALLOCATIONS_ENABLED` set, enable the global `billing:claims-refills` flag. It defaults off and changes live. Claims and automatic offer closure require current readiness. Before rollback, stop any refills, disable the flag and drain in-flight work. Keep readers that understand offer records and grant origins. |
 | `billing:recipient-schedules-v1` | Recipient-cycle schedule readers and billing workers. New authoring, resuming a paused recipient schedule and the overview capability require this readiness plus allocation authoring. Pause every recipient schedule and drain upgraded workers before any binary rollback. |
 | `permissions:execution-v1` | Explicit execution-contract reader. Per-person activation requires reader/dispatch/authoring; broad activation additionally requires enrollment readiness below. See [contract](EXECUTION_PERMISSIONS.md). |
 | `permissions:execution-dispatch-v1` | Phase A coordinator, live egress fences and one-operation claims. |

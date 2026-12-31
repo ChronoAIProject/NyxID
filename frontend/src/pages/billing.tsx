@@ -23,6 +23,8 @@ import {
 import { rememberBillingCheckout } from "@/lib/billing-checkout-return";
 import { useBillingIdentityRevision } from "@/hooks/use-wallet-readiness";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
+import { useCreditOffers } from "@/hooks/use-credit-offers";
+import { formatCreditAmount } from "@/lib/credits";
 import { useAuthStore } from "@/stores/auth-store";
 import { isBillingAvailable } from "@/types/api";
 import { BillingProfileCard } from "@/components/billing/billing-profile-card";
@@ -188,6 +190,7 @@ function BillingContent({
   const [pageContainer, setPageContainer] = useState<HTMLDivElement | null>(null);
   const [topUpOpen, setTopUpOpen] = useState(false);
   const topUpInvokerRef = useRef<HTMLElement | null>(null);
+  const offers = useCreditOffers(!ownerId);
   const walletQuery = useBillingWallet(ownerId);
   const user = useAuthStore((state) => state.user);
   const revision = useBillingIdentityRevision();
@@ -391,6 +394,17 @@ function BillingContent({
           <CompactScroll active={!section} hidden={Boolean(section)} style={section ? { display: "none" } : undefined} className="assistant-scrollbar flex-1 space-y-6 pb-6">
             {filters}
             <AvailableBenefits catalog={catalog} view="summary" actions={walletActions} />
+            {!ownerId && !offers.isError && offers.data?.enabled && offers.data.items
+              .filter(offer => offer.state === "claimable")
+              .map(offer => (
+                <a key={offer.id} href={`/credits/offers/${offer.id}`}
+                  className="flex flex-wrap items-center gap-3 rounded-xl border border-border/50 bg-card p-4 hover:border-hairline-strong">
+                  <Gift className="size-5 text-muted-foreground" aria-hidden />
+                  <span className="min-w-0 flex-1 type-card-title [overflow-wrap:anywhere]">{offer.title}</span>
+                  <span className="type-body tabular-nums">{formatCreditAmount(offer.amount, 12)}</span>
+                  <span className="type-body-strong">{translateUi("View offer")}</span>
+                </a>
+              ))}
             {billingCapability && !billingReady && <GroupedList footer={translateUi("Billing is not available on this deployment.")} />}
             {catalogQuery.isError && <ErrorBanner message={translateUi("Service display names could not be loaded.")} onRetry={() => void catalogQuery.refetch()} />}
             {usageQuery.isError && !billingReady && <ErrorBanner message={translateUi("Billing availability could not be verified. Retry to enable wallet actions.")} onRetry={() => void usageQuery.refetch()} />}{usageQuery.isSuccess && <BillingUsageSummary rows={rows} compact={tab === "billing"} />}

@@ -408,6 +408,7 @@ Create a password account when `EMAIL_AUTH_ENABLED` is enabled. With SMTP delive
 | `display_name` | string | No       | User display name                         |
 | `invite_code`  | string | Conditional | Required when the invitation-code feature flag is enabled |
 | `from_mobile`  | boolean | No | Adds an app-return action to the verification page for the standard NyxID app |
+| `offer_id` | UUID | No | Carries the offer ID in the verification link fragment alongside `token`. |
 
 ```json
 {
@@ -894,7 +895,12 @@ Legacy first-party tokens without `sid` retain their existing compatibility beha
 
 Request a fresh password-account verification email. This public recovery route
 accepts `email` (a valid address, at most 254 characters) and optional
-`from_mobile` (boolean, default false). It is available independently of the
+`from_mobile` (boolean, default false) and `offer_id` (UUID). As at registration,
+the verification page receives `#token=…&offer_id=…` and can construct
+`/credits/offers/{id}` using only this ID. Verification does not create a
+session. A browser without a session can open the offer and sign in there.
+Social registration uses the existing trusted `return_to` for the same page.
+The resend route is available independently of the
 registration feature flag; delivery requires the configured registration SMTP
 mode. Unknown, inactive, verified, passwordless, deleting, and ineligible accounts
 receive the same HTTP 200 response:
@@ -10321,7 +10327,7 @@ rejected. Every read and preview uses the acting person's live source access.
 | `GET /api/v1/assistant/nyxagent/workspaces/cma-creations/places` | Query `workspace` and `sandbox`. Returns that Sandbox's choices with parent, label, blockers and opaque review. |
 | `POST /api/v1/assistant/nyxagent/workspaces/cma-creations` | One UUID `Idempotency-Key` and closed JSON up to 64 KiB. Send `workspace`, `parent` (kind `new` or `workspace` with both `sandbox_id` and `workspace_id`), `review`, `name` (trimmed, no control characters, 1–64 characters and at most 80 UTF-8 bytes), `system_prompt` (1–8192), `preset` (`guarded` or `autonomous`), `duration_days` (1, 7, 14 or 30), `payer` (`self`) and boolean `connects`. Returns 202 progress or 200 replay. Changed input conflicts. A replay after cleanup returns 410. A new key at the per-person limit returns 409 `cma_creation_limit_reached`. |
 | `GET /api/v1/assistant/nyxagent/workspaces/cma-creations/jobs` | Query `workspace` and optional `cursor`. Up to 20 jobs for this person, newest first, with `check_first` and `next_cursor`. Alternatively query only `open=true` for `limit` and all this person's unfinished, unstopped `jobs` across workspaces with `workspace`, `workspace_name` and `can_cancel`. |
-| `GET /api/v1/assistant/nyxagent/workspaces/cma-creations/{job}` | Owner progress with status, step, elapsed time, phase, permission, expiry and observed IDs. Poll using `poll_after_seconds` until null. If a cancelled or expired job still reports `cma_sandbox_slot_held`, the [form](chat/14-guild.md#personal-cma-agents) continues limited progress reads for background recovery. Waiting actions are `sign_in` and `review`. A credential wait before or after admission keeps polling and returns a nullable `login_url` from the confirmed deployment. A failed or cancelled job can report a display-only `agent_id` with `check_first: true`, including an ID found by later recovery. Failure reasons include `cma_parent_unavailable`, `cma_permission_absent`, `cma_agent_deleted` and `cma_link_changed`. For a changed link, use `permission` to distinguish `none` from `unknown`. When `check_first` is true show the job and inventory without offering repeat creation. A nullable `slot_reason` reports `cma_sandbox_slot_held` separately from failure or cancellation. |
+| `GET /api/v1/assistant/nyxagent/workspaces/cma-creations/{job}` | Owner progress with status, step, elapsed time, phase, permission, expiry and observed IDs. Poll using `poll_after_seconds` until null. If a cancelled or expired job reports `cma_sandbox_slot_held`, the [form](chat/14-guild.md#personal-cma-agents) continues limited progress reads, including when recovery binds the Sandbox before reporting the agent ID. Waiting actions are `sign_in` and `review`. A credential wait before or after admission keeps polling and returns a nullable `login_url` from the confirmed deployment. A failed or cancelled job can report a display-only `agent_id` with `check_first: true`, including an ID found by later recovery. Failure reasons include `cma_parent_unavailable`, `cma_permission_absent`, `cma_agent_deleted` and `cma_link_changed`. For a changed link, use `permission` to distinguish `none` from `unknown`. When `check_first` is true show the job and inventory without offering repeat creation, except for `cma_agent_start_failed`. This reason requires a failed CMA operation at step `cma_agent`, permission `none`, no registration and a matching owner and parent on a single read of the named agent with status `failed`, `deleting` or `deleted`. An inconclusive read keeps the original failure reason and warning. Show the unlinked ID and allow a new creation only after explicit confirmation with a new key. A nullable `slot_reason` reports `cma_sandbox_slot_held` separately from failure or cancellation. |
 | `POST /api/v1/assistant/nyxagent/workspaces/cma-creations/{job}/cancel` | Send `{}` before permission dispatch. Returns progress. A spent decision conflicts. |
 | `GET /api/v1/assistant/nyxagent/workspaces/cma-creations/{job}/review` | For `session_only: false`, read current workspace name, owner, role, place, rules, duration, payer, connection, `active_until` and `can_confirm`. After permission dispatch, `session_only: true` returns only `workspace` and `review` alongside the flag. If the agent is deleting or deleted, a permission review ends the job and returns 409 `cma_agent_deleted`. Refresh progress to see the ID. |
 | `POST /api/v1/assistant/nyxagent/workspaces/cma-creations/{job}/review` | Send `review` and the displayed `duration_days`. Omit duration when acknowledging an active permission or continuing a session-only review. Returns 202 progress. Stale reviews cannot authorize a grant. A deleting or deleted agent ends a permission review with the same 409 as GET. |
@@ -10338,6 +10344,8 @@ rejected. Every read and preview uses the acting person's live source access.
 | [Change a workspace role](chat/14-guild.md#leaving-and-switching-agents) | GET `view=roles` with `workspace` or private `proposal` returns workspace ID and name, a session-bound `review`, and active `members` (id, name, role, owns, choices). A proposal fixes `member` and `role` and includes `conversation` and `button`. POST `action.kind=change_role` with `member`, `role`, `review` and the same workspace or `action.proposal`. Demoting the personal owner requires `new_owner` naming another owner. Success returns `{"ok":true}`. |
 | [Leave a workspace](chat/14-guild.md#leaving-and-switching-agents) | GET with `view=leave` and either `workspace` or a private `proposal`. Returns the workspace name and ID, `organization` (boolean), `owners` (eligible successors), `last_owner`, `alone`, `candidates` (eligible for promotion) and a session-bound `review`. POST `action.kind=leave` with the reviewed `review` and the same workspace or `action.proposal`. Use `action.new_owner` for a transfer from `owners`. A last owner must name a member of `candidates` to promote before leaving. When `alone` and `archive` are true, `action.archive=true` without a successor archives the workspace and preserves membership. `owner_added_leave_unconfirmed` confirms only the promotion. `leave_unconfirmed` means the service could not confirm the outcome. Never automatically retry. |
 | [Connect a computer](chat/14-guild.md#connect-a-computer) | `view=workspace` optionally includes the person's `computer_runtimes`. GET `view=computer` with `workspace` and `agent` returns the verified name, last contact and settings for Claude Code and Codex with read or edit access. For an approved multi-agent file, each agent can include optional `plan.program` and `plan.repository_access` suggestions. With a private `proposal` alone, returns the owner's selection or addition to review. With `workspace` and a completed setup `proposal`, returns a settings `header` and an `agents` array of TOML sections by program and access for the owner's keyless computer agents. POST `action.kind=add_computer` with workspace, request key and `action.name`, or `action.heca_key` (ID only) for Heca. GET with just `view=computer` and `workspace` lists eligible Heca key IDs and labels. Heca settings return only `id` and `heca: true`. A chat confirmation supplies `action.proposal` instead of workspace and name, plus the selected ID for Heca. Returns the agent ID and workspace. |
+| [Workflow reads](chat/14-guild.md#assistant-workspaces) | Both personal workspace flags and `workspace` are required. GET `view=contracts` or `built_in_contracts` lists the workspace or library. With `contract`, use `contract`, `contract_versions` or `contract_version` (also needs positive `number`). With the run work `item`, use `contract_run`, `contract_graph`, `contract_history` or `contract_verification`. Only contracts, versions and history lists take `cursor`. Versions omit program files. Work items can carry `contract` or `step`. Questions can carry `closed`. |
+| Workflow changes | POST with `workspace`, UUID `key` and `action.kind=workflow`. Set `action.command.kind` to `add` with `built_in`, `publish` with `id` and `built_in`, or `approve`, `revoke` or `start` with contract `id` and positive `number`. Approval also needs `binding` with `hash`, `roles` and `checks`. Start takes `needs` and optional `title`. Add and start return the created `id`, publish the version `number`, and approve and revoke `ok`. Invalid inputs may identify a field under `/needs/`, `/roles/`, `/checks/` or `/answer/text` in `problems`. An approval conflict keeps HTTP 409 and `error: "not_independent"`. When Guild identifies a role, `problems[0].path` gives the validated `/roles/<name>` and `reason` is `not_independent`. |
 | [Recurring work](chat/14-guild.md#recurring-work) | Read `view=recurring` with `workspace` and optional `cursor`, or with a chat `proposal` for review. A proposal that its owner already confirmed returns only `confirmed_at` for seven days. POST `action.kind=recurring` with `command` for the page or `proposal` and `review` for a reviewed link. Commands have `action` create, edit, pause, resume or delete. Supply `id` and `revision` except on create. For create or edit include `name`, `title`, `goal`, `assignee`, five-field `cron`, IANA `time_zone` and optional `overlap` and `missed`. For a department, send its ID as `assignee` and its shown lead ID as `expected_lead`. The response gives the actual state or confirms deletion. |
 | [GitHub issues](chat/14-guild.md#github-issues) | Read `view=github_issues` with `workspace` and optional `cursor` for the list and last recorded issue. Use `view=recurring` for a proposal and POST the same recurring commands. For creation give `github` with `repository` (owner/name), optional `label`, `authors` (a subset of owner, member, collaborator) and `others` (list or ignore) in place of timing. A GitHub proposal can include an edited create or edit command on confirmation. `view=github_connections` returns only personal choices for the browser. Send the selected `connection` on the recurring action, or `manual` when no eligible connection is available. A permission failure returns `github_webhooks` or, for a new installation, `manual` with `url` and `secret`. `github_exists` indicates a conflicting setup and `github_delivery` an uncertain outcome. Use `repair` with the listed ID and revision to reconcile webhook delivery. Only a signed-in setup response can contain one-time manual setup details. |
 | Agent switches | The agent list includes `revision` and optional `switched_off.reason`. Send `action.kind=switch_agent`, `agent`, `revision` and `enabled` in the action. The revision supplies `If-Match`. The reply includes the actual agent state. Another switch may still keep it off. Refresh the list for assignment eligibility. |
@@ -10347,7 +10355,7 @@ rejected. Every read and preview uses the acting person's live source access.
 | `GET /api/v1/assistant/nyxagent/workspaces?view=agent_keys` | Signed-in owner only. Supply `workspace` and `agent`. Returns agent ID, configured, linked and available keys with ID, name and eligibility. The workspace view lists eligible private runtime IDs under `key_runtimes`. [Key management](chat/14-guild.md#connect-a-computer) actions take `agent` and UUID `key_id`, return `ok` and distinguish `key_inactive`, `key_service_denied`, `key_service_unavailable` and `key_taken`. |
 | `POST /api/v1/assistant/nyxagent/workspaces` | JSON with UUID `key`, `workspace` (except new workspace, a chat departure, a chat answer, role change, workspace action or a chat limit change) and `action` (kind new_workspace, settings, archive, restore, copy, workspace_action, start_limit, confirm_answer, change_role, leave, recurring, link_agent_key, remove_agent_key, switch_agent, grant_creation, create_department, edit_department, archive_department, create, edit_work, comment, guidance, answer, review, set_review, decide, route, assign, start, resume, cancel, connect_nyxid, create_invitation, revoke_invitation, preview_invitation or accept_invitation). [`edit_work`](chat/14-guild.md#review-rounds) saves text and reports whether the agent can receive it. [`set_review`](chat/14-guild.md#review-rounds) takes `item`, `revision` and `reviewer` with `type` of `agent` (with `id`), `me` or `none`. Resume takes `item` and the exact `run` from the item detail’s optional `resume_run` field. Preview and acceptance take an invitation ID and token in the request body. See [planning and invitations](chat/14-guild.md#planning-and-invitations). Each user action keeps its idempotency key across retries. Settings require the workspace revision. Both `settings` and `new_workspace` accept optional `starts` (1–100000, or 4294967295 for no limit). New workspaces default to 200 per rolling 24 hours. For `settings` only, optional `goal_credits` and `period_credits` are [decimal credit strings](chat/14-guild.md#assistant-workspaces) for one goal and the workspace period. Also for `settings` only, optional `max_depth` (1–10) and `max_children` (1–100) set the [split limits](chat/14-guild.md#workspace-setup-in-chat). Settings preserve the period and all omitted limits. A service ceiling refusal returns 400 `limit_spend_ceiling` with nullable `maximum_micros` in decimal-string millionths. Optional `coordinator` takes `action=remove` or `action=appoint` with `agent`, `reads_all=true` and optional `grant`. Department creation and edits accept optional `fields.instructions` (up to 20,000 characters). An empty string clears the instructions and omission preserves them on edit. Both actions accept `grant` beside `fields`. It echoes the agent’s review when granting creation. For repair, `grant_creation` takes `agent`, `grant` and the `department` for a lead. [Department edits and archives](chat/14-guild.md#departments) require the department revision. Each becomes the upstream `If-Match`. Body limit 96 KiB, upstream replies 2 MiB and 10 seconds. |
 | `GET` and `POST /api/v1/assistant/nyxagent/workspaces/proposals…` | [Workspace setup proposals](#workspace-setup-proposals) in a private owner chat. |
-| `GET /api/v1/assistant/nyxagent/workspaces/events` | Workspaces SSE with `workspace` and optional 19-digit `after`. The page receives live, changed, progress, gap, capacity, refused and retry signals. Progress says that only the progress of runs moved, so the page reads the runs of an open item again and nothing else. Their data is a sequence, or `none` without one. A retry signal can carry a minimum wait in milliseconds instead. A capacity signal refreshes the board without moving the cursor. Resume after the last sequence. A full subscription pool returns 429 `stream_limit`. |
+| `GET /api/v1/assistant/nyxagent/workspaces/events` | Workspaces SSE with `workspace` and optional 19-digit `after`. The page receives live, changed, progress, gap, capacity, refused and retry signals. Progress says that only the progress of runs moved, so the page reads the runs of an open item again and nothing else. Their data is a sequence, or `none` without one. On `changed`, the optional SSE `id` is a JSON array of [change hints](chat/14-guild.md#assistant-workspaces) with `kind` and, when applicable, `item`, `status` and previous status `from`. A `contract.changed` hint carries only the kind. Missing or unrecognized hints mean a full refresh. A retry signal can carry a minimum wait in milliseconds instead. A capacity signal refreshes the board without moving the cursor. Resume after the last sequence. A full subscription pool returns 429 `stream_limit`. |
 | `POST /api/v1/assistant/nyxagent/workspaces/share-return` | [Check a return link](#open-the-sharing-choice-from-another-product) for the signed-in person. Read only. |
 | `GET /api/v1/assistant/nyxagent/notifications` | Cursor-paged list, `limit` 1–50, `unread_only`, `pending_only`, comma-separated `kind` filter; returns previews, canonical links, `next_cursor` and server `as_of` fence. Clients advertise `workspace-asks-v1` in `X-NyxID-Chat-Capabilities` for [workspace requests](chat/12-notifications.md#http-contract) on list, summary and mark-all. |
 | `GET /api/v1/assistant/nyxagent/notifications/summary` | [Unread counts](chat/12-notifications.md#http-contract), exact unread decisions and bounded source markers. `unread_count_truncated` signals a lower bound on activity. |
@@ -11006,7 +11014,7 @@ view of the same connections.
 | Method and suffix | Request and result |
 |---|---|
 | GET `/inventory` | The same agents, currently usable services with operations, skills, machines, models and organizations as the inspect tool. A catalog listing alone does not establish a connection. |
-| GET `?conversation_id=…` | `proposals` lists up to 50 newest unexpired references with proposal_id, conversation_id, turn_id, version, digest, status and expires_at. Optional `answers` contains up to eight private drafts with `code`, `text`, `confirmed`, `expires_at` and optional local `question_path` to use after expiry. POST the [workspace answer](chat/14-guild.md#answers-from-a-private-chat) to the workspaces route with `action.kind=confirm_answer`, `action.conversation` and `action.code`. The outcome is `sent`, `settled`, `changed` or `refused`. Optional `action_button` names a ten-minute archive, restore or repeat review. Optional `role_button` and `settings_button` name ten-minute role and limit reviews. Optional `leave_button` names a ten-minute [departure review](chat/14-guild.md#leaving-and-switching-agents) in Full access. An approval card uses its acknowledgement ID instead. Optional `sharing` is this chat’s current private sharing draft (id, agent_id, agent_name, nullable workspace_id and description, optional show_skills, show_model and access, generation, expires_at). It grants nothing. |
+| GET `?conversation_id=…` | `proposals` lists up to 50 newest unexpired references with proposal_id, conversation_id, turn_id, version, digest, status and expires_at. Optional `answers` contains up to eight private drafts with `code`, `text`, `confirmed`, `expires_at` and optional local `question_path` to use after expiry. POST the [workspace answer](chat/14-guild.md#answers-from-a-private-chat) to the workspaces route with `action.kind=confirm_answer`, `action.conversation` and `action.code`. The outcome is `sent`, `settled`, `changed` or `refused`. A refusal can include `reason=person_required` when the owner must answer on the workspace page. Optional `action_button` names a ten-minute archive, restore or repeat review. Optional `role_button` and `settings_button` name ten-minute role and limit reviews. Optional `leave_button` names a ten-minute [departure review](chat/14-guild.md#leaving-and-switching-agents) in Full access. An approval card uses its acknowledgement ID instead. Optional `sharing` is this chat’s current private sharing draft (id, agent_id, agent_name, nullable workspace_id and description, optional show_skills, show_model and access, generation, expires_at). It grants nothing. |
 | GET `/{id}` | Current card. Optional `?version=…` selects an immutable earlier version. |
 | POST `/{id}/edit` | Supply version, digest, complete plan and optional daily_starts (1–100000, or 4294967295 for no limit, initially 200). Returns the revised card. |
 | POST `/{id}/confirm` | Supply version, digest and agent_ref. For an organization specialist also supply the reviewed organization.version as publication_version. Echo the reviewed agent’s `access` when set. An omitted choice can only confirm `owner`. |
@@ -11529,6 +11537,93 @@ binding/session authority and catalog operation policy remain mandatory at
 execution. Provider retries do not automatically repeat uncertain effects.
 
 
+### Credit offers
+
+Offer IDs and request IDs are UUIDs. Times are RFC 3339 UTC strings with
+milliseconds. Amounts are decimal strings with up to twelve fractional digits.
+Success returns HTTP 200 with `Cache-Control: private, no-store`. Writes use
+a first-party browser session and trusted frontend origin. An access token
+or API key cannot claim credits or manage offers.
+
+| Route | Result |
+| --- | --- |
+| `GET /api/v1/billing/offers` | `enabled`, `refills` and `items`. Items are claimable views for the signed-in person. Signed-out callers get an empty list. Refills are unavailable and `refills` is false. |
+| `GET /api/v1/billing/offers/{id}` | Public view with personal state when signed in. Drafts and missing offers both return 404. Reading never issues credits. |
+| `POST /api/v1/billing/offers/{id}/claim` | Send only `version`. Returns the claimed view. Replays return the same personal receipt even after closure. |
+| `GET /api/v1/admin/credits/offers` | Page of offers, including drafts. |
+| `POST /api/v1/admin/credits/offers` | Send `request_id` and all terms. Returns a draft. Reusing the same request by the same administrator returns that offer. |
+| `PATCH /api/v1/admin/credits/offers/{id}` | Send `version` and either `state` or changed terms. Returns the updated offer. |
+| `GET /api/v1/admin/credits/offers/{id}/claims` | Page of claims with grant `id`, `user_id`, nullable `user_name` and `user_email`, and `claimed_at`. |
+
+The global `billing:claims-refills` flag defaults off. It requires allocation
+authoring, exact accounting and [fleet readiness](SECURITY_ROLLOUT_READINESS.md).
+The list returns both flags false and no items when unavailable. Other routes
+return 404 when disabled, 503 for missing serving readiness or 402 during
+accounting cutover. On the public detail and claim routes, both 503
+(`security_readiness_unavailable`, 12900) and 402
+(`billing_provider_unavailable`, 11302) use the message
+"Credit offers are temporarily unavailable".
+
+A public view has `id`, `version`, `title`, `amount`, `starts_at`, `ends_at`,
+`expiry`, `restricted`, `state` and `receipt`. Service selection or a service
+limit makes the grant restricted. A claimed view shows the issued amount and
+the grant's restrictions even after an administrator edits the offer.
+The first matching state wins in this order:
+`claimed`, `ended`, `paused`, `not_started`, `all_claimed`, `signed_out`,
+`verify_email`, `not_eligible`, `claimable`. A signed-in browser account
+that fails the personal account checks gets `not_eligible` if the offer
+is otherwise available. Only a claimant receives a
+non-null receipt with the grant `id`, `expires_at` and `pending`. Pending
+credits become spendable once issuance reaches the ledger. MongoDB time
+determines when the grant reaches `expires_at`. Reservations made before
+that deadline can still settle afterward.
+
+The detail and claim routes together allow 600 requests per client address
+per fixed minute. Each person has five claim attempts per minute across all
+offers. Existing receipts bypass both limits and consume neither. The list
+does not consume these budgets. A refusal returns 429 with `Retry-After`
+set to the seconds left in the MongoDB window, rounded up to a whole
+second (1 through 60).
+
+Only platform admins can use the admin routes. Lists take optional `after`
+and `limit` (1 through 100, default 50). They return `items` newest first
+by creation or claim time then ID, both descending. Use the last ID in
+`next` as `after`. A null cursor ends the list. Claims show the current
+display name and email when available. Both fields are null if the user
+record no longer exists.
+
+Admin offers include `id`, `version`, `state`, `count`, `created_at` and
+these terms.
+
+* `title` has 1 through 120 Unicode code points after trimming. `amount`
+  is positive and subject to the grant maximum.
+* `starts_at` precedes `ends_at`, which must be in the future. `expiry`
+  contains either `at` at or after the end, or `days` from 1 through 3650
+  in 24-hour intervals from the claim.
+* `audience` is `both`, `before` or `after`. Account creation at `join_at`
+  belongs to `after`. The default boundary is `starts_at`.
+* `max_claims` is an integer from 1 through 9,007,199,254,740,991 and
+  must be at least `count`. The product of `amount` and `max_claims`
+  must fit the exact credit range.
+  `service_refs` is empty exactly when `all_services` is true.
+  `service_limits` follows [allocation rules](#credit-allocations).
+
+A draft or paused offer can become active before its deadline. An activation
+at or after the deadline returns 409 with reason `ended`. An administrator
+can set a new future deadline on an expired draft. An active offer can pause.
+Active and paused offers end permanently by hand or at the end time.
+Edits advance the version. A claim advances only the count and locks
+the amount and expiry. Once an active or paused offer reaches its deadline,
+edits return `ended` even if the version is stale or the terms are locked.
+This applies before the expiry sweep runs. Otherwise, a proposed `ends_at`
+at or before database time returns 400 `validation_error` and leaves the
+offer and its version unchanged. Other invalid input also returns 400.
+A missing session returns 401. A 403 may require MFA or include
+`details.reason` of `verify_email` or `not_eligible`. A 409 identifies
+`paused`, `ended`, `not_started`,
+`all_claimed`, `locked`, `stale`, `invalid_state`, `key_reused` or `busy`
+in the same field. Refresh before retrying a stale version.
+
 ### Credit Allocations
 
 All routes below require authentication and retain the existing admin Credits
@@ -11558,13 +11653,16 @@ creating an allocation or schedule. Sparse recurring updates preserve an
 omitted amount, and apply the same exact-field precedence when supplied.
 
 `service_limits` entries contain `service_refs` (one or more concrete catalog IDs
-or compatible slugs), exact decimal `amount`, and optional `label`. Canonical
-services must be disjoint across rules and within selected eligibility. Limits
+or compatible slugs), exact decimal `amount`, and optional `label`. A label
+has at most 120 Unicode code points after trimming. Canonical services
+must be disjoint across rules and within selected eligibility. Limits
 are ceilings inside a shared total, not earmarked pots; unspecified eligible
 services remain unrestricted. Returned rules include exact limit/consumed/raw
 reserved/additive held values and canonical members. Grant responses preserve
 legacy fields and add exact `held`, `terminal_amount`, `reclaimed`, pending reclaim
-and rule details. Money supports twelve fractional digits without JSON-number loss.
+and rule details. The optional exact decimal string `used` gives net consumption
+after returns, excluding transfers and any unspent terminal amount. Older
+servers omit it. Money supports twelve fractional digits without JSON-number loss.
 
 An actor-scoped request UUID freezes payload and recipients. Retrying the same
 payload resumes safely; reusing the UUID for different settings returns conflict.
@@ -11837,8 +11935,8 @@ own eligibility checks and records an inventory decision.
 
 ## CMA Sandbox billing producer API
 
-The routes below require a verified service-account JWT from the single
-configured CMA producer and issued/live `billing:sandbox:write` scope. They do
+The paid-window routes in the table require a verified service-account JWT
+from the configured CMA producer and issued/live `billing:sandbox:write` scope. They do
 not accept user sessions, user access tokens, API keys, delegated or relay
 credentials. New admission defaults to disabled. Full request/response examples,
 units, retry semantics and rollout requirements are in [CMA billing](CMA_BILLING.md).
@@ -11856,23 +11954,87 @@ price/amount fields and other unknown fields are rejected. A reused request ID
 with different input, changed final evidence, or changed retained ledger
 revision is a conflict. Evidence acceptance is distinct from provider emission.
 
-CMA service-owned producer settings: `GET` (admin/operator) and `PUT` (platform
-admin only) at `/api/v1/admin/billing/services/{id}/sandbox`. `{id}` must be the
+### Sandbox billing settings
+
+`/api/v1/admin/billing/services/{id}/sandbox` accepts `GET` from admins and
+operators and `PUT` from platform admins only. `{id}` must be the
 unique active catalog service with slug `cma`. GET returns `service_id`,
 `authorized_producer_service_account_id` (null when unset), and `revision` (0
 before configuration). PUT requires both `expected_revision` and
 `authorized_producer_service_account_id` (a canonical UUID v4 or explicit null).
-Stale revisions and changes with unreported funded windows return 409. Only an
-active General-purpose account with `billing:sandbox:write` can be selected;
-saving protects its credential management and atomically appends a chained audit.
+Stale revisions and producer changes with unreported funded windows return 409.
+An active General-purpose account needs `billing:sandbox:write` or both
+`billing:sandbox-usage:read` and `billing:sandbox-usage:write`.
+Saving protects its credential management and atomically appends a chained audit.
 No setting means no authorized producer. These settings do not enable admission
 or alter prices; `experimental:cma-sandbox-billing` controls admission rollout.
+
+GET also returns `standing_receiver_client_id` (active identity-event receiver
+record UUID) and `standing_low_limit_credits` (positive exact decimal string).
+Both default to null. On PUT omission preserves each field and null clears it.
+Enabling the receiver requires a limit and a producer with usage read scope.
 
 CMA runtime price configuration: `GET /api/v1/admin/billing/cma-rate-cards`
 (admin/operator) and `POST /api/v1/admin/billing/cma-rate-cards` (admin-only)
 list and publish immutable effective-dated resource prices. See
 [CMA billing](CMA_BILLING.md#enablement-and-runtime-rate-configuration) for
 exact decimal payloads, validation, audit and activation semantics.
+
+### Sandbox credit standing
+
+`GET /api/v1/billing/sandboxes/standing/{owner_id}` accepts only the configured
+producer's service-account JWT with issued and live `billing:sandbox-usage:read`.
+Send a canonical UUID v4, no query and no body. Responses are private, no-store.
+Each producer has a separate standing quota of 600 requests per minute.
+Every successful read includes the numeric `schema_version` 1, the CMA
+catalog `service_id` used by the usage producer and signed hint, and
+`owner_ref`. The owner carries the usage issuer, the fixed kind `user` and
+the requested ID as `subject`, including for a `not_billed` answer.
+A restricted response has the following fields.
+
+```json
+{
+  "schema_version": 1,
+  "service_id": "00000000-0000-4000-8000-000000000001",
+  "owner_ref": {
+    "issuer": "https://identity.example",
+    "kind": "user",
+    "subject": "00000000-0000-4000-8000-000000000002"
+  },
+  "funding_state": "restricted",
+  "reason_code": "credits_exhausted",
+  "allowed_actions": ["read_history", "download_files", "delete_sandbox", "top_up"],
+  "standing_revision": "2",
+  "restricted_since_revision": "2",
+  "observed_at_ms": "1800000000000",
+  "valid_until_ms": "1800000300000",
+  "top_up_url": "https://example.invalid/billing?tab=billing&action=topup",
+  "low": true
+}
+```
+
+A `normal` response prepends `create_sandbox`, `resume_sandbox`, `new_conversation`
+and `continue_compute`. Its reason is `ok` or `not_billed`. Compare revisions
+numerically. Millisecond timestamps are UTC and the end is exclusive.
+`restricted_since_revision` is always present and gives the decimal string
+of the first revision of the current restriction, or `null` while normal.
+A suspended wallet or a collection state other than good gives
+`restricted/wallet_on_hold` with the same actions as `credits_exhausted`.
+A change between these reasons advances `standing_revision` and keeps
+`restricted_since_revision`. Incomplete or unavailable wallet data gives 503.
+For a billed owner, zero or less means the sum of eligible CMA gifts and
+the signed settled wallet is exhausted. A reservation alone never restricts
+access. An unavailable policy or unsupported Sandbox allowance gives 503.
+With raw debit on, an unconfirmed crossing also gives 503, even if the
+last balance is less than five minutes old. Retry the read. A pending
+confirmation grants no lease and sends no restriction hint.
+Malformed input returns 400, missing credentials 401, insufficient authority 403
+and throttling 429 with Retry-After. **Treat 404 (disabled, including an empty
+receiver) and 503 (unavailable) as unknown, never as a refusal.** Only a fresh
+restricted response authorizes a pause. Reads may commit a revision and a
+notification even if the caller disconnects. Retrying is safe. See
+[standing and notifications](CMA_BILLING.md#standing-and-notifications).
+
 ### Account data export
 
 `POST /api/v1/users/me/export` returns the bounded `nyxid.account-export` JSON

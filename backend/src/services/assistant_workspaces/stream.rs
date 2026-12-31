@@ -5,9 +5,16 @@ use std::{
     time::Duration,
 };
 
-use guild_client::contract::{common::Sequence, ids::WorkspaceId, operation::EventQuery};
+use guild_client::contract::{
+    common::Sequence,
+    event::ContractChanged,
+    ids::{WorkItemId, WorkspaceId},
+    lifecycle::Status,
+    operation::EventQuery,
+};
 use reqwest::{StatusCode, header};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use tokio::{
     sync::mpsc,
     time::{Instant, sleep, sleep_until, timeout},
@@ -61,17 +68,117 @@ pub(crate) struct Query {
 }
 
 #[derive(Deserialize)]
-struct Position {
+struct Position<'a> {
     workspaceid: WorkspaceId,
     sequence: Sequence,
     #[serde(default, rename = "type")]
-    kind: String,
+    kind: &'a str,
+    source: Option<&'a str>,
+    subject: Option<&'a str>,
+    #[serde(borrow)]
+    data: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct WorkChange {
+    work_item: Work,
+    from: Option<Status>,
+    #[serde(alias = "workspaceid")]
+    workspace_id: Option<WorkspaceId>,
+    run: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct Work {
+    id: WorkItemId,
+    status: Status,
+    #[serde(alias = "workspaceid")]
+    workspace_id: Option<WorkspaceId>,
+}
+
+// Only the typed projection can cross the browser boundary. An empty list
+// means the client must refresh the whole snapshot.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct Hint {
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    item: Option<WorkItemId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<Status>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from: Option<Status>,
+}
+
+impl Hint {
+    fn new(kind: &'static str) -> Self {
+        Self {
+            kind,
+            item: None,
+            status: None,
+            from: None,
+        }
+    }
+}
+
+impl Position<'_> {
+    fn hints(&self) -> Option<Vec<Hint>> {
+        if self.source?.strip_prefix("/v1/workspaces/")? != self.workspaceid.as_str() {
+            return None;
+        }
+        let foreign =
+            |id: &Option<WorkspaceId>| id.as_ref().is_some_and(|id| id != &self.workspaceid);
+        if self.kind == "contract.changed" {
+            let data: ContractChanged = serde_json::from_str(self.data?.get()).ok()?;
+            if data.change.id.as_str() != self.subject? || data.newest_version == 0 {
+                return None;
+            }
+            return Some(vec![Hint::new("contract.changed")]);
+        }
+        let kind = match self.kind {
+            "work_item.created" => "work_item.created",
+            "work_item.moved" => "work_item.moved",
+            "work_item.updated"
+            | "work_item.blockers_changed"
+            | "work_item.offered"
+            | "work_item.overdue"
+            | "work_item.unclaimed"
+            | "work_item.unrouted" => "work_item.updated",
+            _ => return None,
+        };
+        let data: WorkChange = serde_json::from_str(self.data?.get()).ok()?;
+        let work = data.work_item;
+        if foreign(&data.workspace_id)
+            || foreign(&work.workspace_id)
+            || self.subject? != work.id.as_str()
+            || work.status == Status::Unknown
+        {
+            return None;
+        }
+        let from = if kind == "work_item.moved" {
+            Some(data.from.filter(|s| *s != Status::Unknown)?)
+        } else {
+            None
+        };
+        let mut hints = vec![Hint {
+            kind,
+            item: Some(work.id.clone()),
+            status: Some(work.status),
+            from,
+        }];
+        if data.run.is_some() {
+            hints.push(Hint {
+                item: Some(work.id),
+                ..Hint::new("run.changed")
+            });
+        }
+        Some(hints)
+    }
 }
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Notice {
     Live,
-    Changed(Sequence),
+    Changed(Sequence, Vec<Hint>),
     /// Only the progress of runs moved. No list or state changed.
     Progress(Sequence),
     Capacity,
@@ -98,7 +205,7 @@ impl Query {
         } else if position.kind == "run.progressed" {
             Some(Notice::Progress(next))
         } else {
-            Some(Notice::Changed(next))
+            Some(Notice::Changed(next, position.hints().unwrap_or_default()))
         }
     }
 
@@ -107,23 +214,43 @@ impl Query {
     fn chunk(&mut self, decoder: &mut BoundedEventDecoder, bytes: &[u8]) -> Option<Notice> {
         let start = self.after;
         let mut gap = false;
-        let mut changed = false;
+        let mut hints = Vec::new();
+        let mut full = false;
+        let mut progress = false;
         for frame in decoder.push(bytes) {
             match frame.map(|frame| self.advance(&frame.data)) {
                 Err(_) | Ok(Some(Notice::Gap(_))) => gap = true,
-                Ok(Some(Notice::Changed(_))) => changed = true,
+                Ok(Some(Notice::Progress(_))) => progress = true,
+                Ok(Some(Notice::Changed(_, changes))) if !full => {
+                    full = changes.is_empty();
+                    for change in changes {
+                        if !hints.contains(&change) {
+                            // Bound the outgoing frame even for a long upstream chunk.
+                            if hints.len() == 64 {
+                                full = true;
+                                break;
+                            }
+                            hints.push(change);
+                        }
+                    }
+                }
                 Ok(_) => {}
             }
         }
         if gap {
             return Some(Notice::Gap(self.after));
         }
-        let notice = if changed {
-            Notice::Changed
-        } else {
-            Notice::Progress
-        };
-        self.after.filter(|&pos| Some(pos) != start).map(notice)
+        let last = self.after.filter(|&pos| Some(pos) != start)?;
+        if full {
+            return Some(Notice::Changed(last, Vec::new()));
+        }
+        if hints.is_empty() {
+            return Some(Notice::Progress(last));
+        }
+        if progress {
+            hints.push(Hint::new("run.progressed"));
+        }
+        Some(Notice::Changed(last, hints))
     }
 
     async fn connect(
@@ -294,6 +421,7 @@ async fn start(
 mod tests {
     use super::super::tests::{WS, fixture};
     use super::*;
+    use serde_json::{Value, json};
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{method, query_param},
@@ -304,6 +432,192 @@ mod tests {
             workspace: WS.to_string().try_into().unwrap(),
             after: Sequence::new(4),
         }
+    }
+
+    const ITEM: &str = "wrk_00000000000000000000000000";
+
+    fn event(n: u64, kind: &str, data: Value) -> Value {
+        json!({
+            "workspaceid": WS, "sequence": format!("{n:019}"), "type": kind,
+            "source": format!("/v1/workspaces/{WS}"), "subject": ITEM, "data": data,
+        })
+    }
+
+    fn movement() -> Value {
+        event(
+            5,
+            "work_item.moved",
+            json!({
+                "from": "queued", "work_item": {"id": ITEM, "workspace_id": WS, "status":"working", "title":"omitted"},
+                "run": {"id":"run_00000000000000000000000000"},
+            }),
+        )
+    }
+
+    #[test]
+    fn guild_events_narrow_only_work_and_run_refreshes() {
+        use guild_client::contract::event::EVENT_TYPES;
+
+        let seq = Sequence::new(5).unwrap();
+        for kind in EVENT_TYPES.iter().map(|event| event.name) {
+            // Supply the item fields even for other events so missing fields
+            // cannot mask an unintended hint.
+            let row = event(
+                5,
+                kind,
+                json!({
+                    "work_item_id": ITEM,
+                    "work_item": {"id": ITEM, "status": "working"},
+                    "from": "queued",
+                }),
+            );
+            let notice = query().advance(&row.to_string()).unwrap();
+            let hint = match kind {
+                "run.progressed" => {
+                    assert_eq!(notice, Notice::Progress(seq));
+                    continue;
+                }
+                "work_item.created" => "work_item.created",
+                "work_item.moved" => "work_item.moved",
+                "work_item.updated"
+                | "work_item.blockers_changed"
+                | "work_item.offered"
+                | "work_item.overdue"
+                | "work_item.unclaimed"
+                | "work_item.unrouted" => "work_item.updated",
+                _ => {
+                    assert_eq!(notice, Notice::Changed(seq, vec![]), "{kind}");
+                    continue;
+                }
+            };
+            let Notice::Changed(_, hints) = notice else {
+                panic!("expected a change for {kind}");
+            };
+            assert_eq!(hints.len(), 1, "{kind}");
+            assert_eq!(hints[0].kind, hint, "{kind}");
+        }
+    }
+
+    #[test]
+    fn contract_hints_only_identify_the_kind_after_matching_the_subject() {
+        let id = "ctr_00000000000000000000000001";
+        let mut row = event(
+            5,
+            "contract.changed",
+            json!({
+                "id":id, "newest_version":1, "revision":2, "fields":["approval"], "name":"omitted"
+            }),
+        );
+        let read = |row: &Value| {
+            let Notice::Changed(_, hints) = query().advance(&row.to_string()).unwrap() else {
+                panic!("expected a change");
+            };
+            serde_json::to_value(hints).unwrap()
+        };
+        assert_eq!(read(&row), json!([]));
+        row["subject"] = json!(id);
+        assert_eq!(read(&row), json!([{"kind":"contract.changed"}]));
+        row["source"] = json!("elsewhere");
+        assert_eq!(read(&row), json!([]));
+    }
+
+    #[test]
+    fn change_hints_join_the_chunk_and_drop_unknown_or_inconsistent_data() {
+        let read = |events: Vec<Value>| {
+            let frames: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+            let mut decoder = BoundedEventDecoder::with_max_bytes(4 << 20);
+            query().chunk(&mut decoder, frames.as_bytes()).unwrap()
+        };
+        let update = event(
+            6,
+            "work_item.updated",
+            json!({"work_item":{"id":ITEM, "status":"working"}}),
+        );
+        let progress = event(7, "run.progressed", json!({}));
+        let Notice::Changed(last, hints) = read(vec![movement(), update.clone(), progress]) else {
+            panic!("expected a change");
+        };
+        assert_eq!(last.get(), 7);
+        assert_eq!(
+            serde_json::to_value(hints).unwrap(),
+            json!([
+                {"kind":"work_item.moved", "item":ITEM, "from":"queued", "status":"working"},
+                {"kind":"run.changed", "item":ITEM},
+                {"kind":"work_item.updated", "item":ITEM, "status":"working"},
+                {"kind":"run.progressed"},
+            ])
+        );
+
+        let other = "wsp_00000000000000000000000001";
+        let mut foreign = movement();
+        foreign["workspaceid"] = json!(other);
+        assert_eq!(read(vec![foreign]), Notice::Gap(Sequence::new(4)));
+        for (path, value) in [
+            ("/source", json!(format!("/v1/workspaces/{other}"))),
+            ("/subject", json!("wrk_00000000000000000000000001")),
+            ("/data/work_item/workspace_id", json!(other)),
+            ("/data/work_item/id", json!("bad")),
+            ("/data/work_item/status", json!("future")),
+            ("/data/from", Value::Null),
+            ("/type", json!("future.change")),
+        ] {
+            let mut invalid = movement();
+            *invalid.pointer_mut(path).unwrap() = value;
+            assert_eq!(
+                read(vec![invalid, update.clone()]),
+                Notice::Changed(Sequence::new(6).unwrap(), Vec::new())
+            );
+        }
+        let mut foreign = movement();
+        foreign["data"]["workspace_id"] = json!(other);
+        assert_eq!(
+            read(vec![foreign]),
+            Notice::Changed(Sequence::new(5).unwrap(), Vec::new())
+        );
+        let agent = event(6, "agent.updated", json!({"name":"omitted"}));
+        assert_eq!(
+            read(vec![movement(), agent]),
+            Notice::Changed(Sequence::new(6).unwrap(), Vec::new())
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_events_keep_the_cursor_separate_from_the_work_hint() {
+        use tokio_stream::StreamExt;
+
+        let server = MockServer::start().await;
+        let (state, auth) = fixture(&server.uri()).await;
+        let update = event(
+            5,
+            "work_item.updated",
+            json!({
+                "work_item":{"id":ITEM, "status":"queued", "title":"omitted"}
+            }),
+        );
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(format!("data: {update}\n\n"), "text/event-stream"),
+            )
+            .mount(&server)
+            .await;
+        let response = crate::handlers::assistant_workspaces::events(
+            axum::extract::State(state),
+            auth,
+            Ok(axum::extract::Query(query())),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut frames = response.into_body().into_data_stream();
+        let live = frames.next().await.unwrap().unwrap();
+        assert_eq!(live.as_ref(), b"event: live\ndata: none\n\n");
+        let change = frames.next().await.unwrap().unwrap();
+        assert_eq!(
+            std::str::from_utf8(&change).unwrap(),
+            format!(
+                "event: changed\nid: [{{\"kind\":\"work_item.updated\",\"item\":\"{ITEM}\",\"status\":\"queued\"}}]\ndata: 0000000000000000005\n\n"
+            )
+        );
     }
 
     #[test]
@@ -323,7 +637,7 @@ mod tests {
         assert_eq!(q.advance(&message(4)), None);
         assert_eq!(
             q.advance(&message(5)),
-            Some(Notice::Changed(Sequence::new(5).unwrap()))
+            Some(Notice::Changed(Sequence::new(5).unwrap(), Vec::new()))
         );
         assert_eq!(q.advance(&message(8)), Some(Notice::Gap(Sequence::new(8))));
         assert_eq!(q.advance("bad"), Some(Notice::Gap(Sequence::new(8))));
@@ -346,7 +660,7 @@ mod tests {
         );
         assert_eq!(
             read(event(7, "run.succeeded") + &event(8, progress)),
-            Sequence::new(8).map(Notice::Changed)
+            Sequence::new(8).map(|seq| Notice::Changed(seq, Vec::new()))
         );
         assert_eq!(read(event(8, progress)), None);
         assert_eq!(
@@ -365,7 +679,7 @@ mod tests {
             let mut q = query();
             let last = Sequence::new(105).unwrap();
             let expected = if first == 5 {
-                Notice::Changed(last)
+                Notice::Changed(last, Vec::new())
             } else {
                 Notice::Gap(Some(last))
             };
@@ -396,7 +710,7 @@ mod tests {
         assert_eq!(rx.recv().await, Some(Notice::Live));
         assert_eq!(
             rx.recv().await,
-            Some(Notice::Changed(Sequence::new(5).unwrap()))
+            Some(Notice::Changed(Sequence::new(5).unwrap(), Vec::new()))
         );
         assert_eq!(
             timeout(Duration::from_secs(8), rx.recv()).await.unwrap(),

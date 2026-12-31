@@ -48,9 +48,9 @@ const groupPath = (id: string) => `${ROOT}/groups/${encodeURIComponent(id)}`;
 /** NyxBot agents, settings and channel-bot endpoints. The server owns all state. */
 export const nyxBotApi = {
   /** NyxBot first, then specialists; NyxBot is created on first use. */
-  async agents(includeDestroyed = true, authorityGuard?: () => void) {
+  async agents(includeDestroyed = true, authorityGuard?: () => void, signal?: AbortSignal) {
     return assistantAgentListSchema.parse(
-      await assistantJson(`${ROOT}/agents?include_destroyed=${String(includeDestroyed)}`, { authorityGuard }),
+      await assistantJson(`${ROOT}/agents?include_destroyed=${String(includeDestroyed)}`, { authorityGuard, signal }),
     );
   },
   async activity(signal?: AbortSignal) {

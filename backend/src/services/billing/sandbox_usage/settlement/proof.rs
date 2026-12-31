@@ -11,7 +11,7 @@ use crate::{
         billing_tax_profile::BillingTaxProfile,
         billing_wallet::{BillingWallet, COLLECTION_NAME as WALLETS},
         downstream_service::COLLECTION_NAME as SERVICES,
-        sandbox_billing_settings::{COLLECTION_NAME as SETTINGS, SandboxBillingSettings},
+        sandbox_billing_settings::COLLECTION_NAME as SETTINGS,
         sandbox_rate_card::{COLLECTION_NAME as RATES, SandboxRateCard},
         sandbox_usage::{
             ProviderTarget,
@@ -82,6 +82,9 @@ impl BillingService {
         let selection = epoch::select(db, row, parsed, fact, &service.id, None).await?;
         let epoch = selection.epoch;
         let prepaid = require_policy(db, &service.id, epoch.effective_at_ms, None).await?;
+        if fact.evidence_revision.0 == 1 {
+            prepaid.require_selected(db, owner, None).await?;
+        }
         let start = fact.start_ms.bson().max(epoch.effective_at_ms);
         let mut cards = BTreeMap::new();
         let mut pinned_target = None;
@@ -369,11 +372,16 @@ pub(super) async fn revalidate_proof(
         "producer_namespace":&parsed.event.producer_namespace, "sandbox_id":&parsed.event.sandbox_id,
         "source_epoch":&parsed.event.source_epoch, "basis":"allocated",
     }).session(&mut *session).await?.ok_or(Error::Unavailable)?;
+    #[derive(serde::Deserialize)]
+    struct ProducerRevision {
+        revision: i64,
+    }
     let producer = db
-        .collection::<SandboxBillingSettings>(SETTINGS)
+        .collection::<ProducerRevision>(SETTINGS)
         .find_one(doc! {
             "_id":&proof.service_id,"authorized_producer_service_account_id":&stream.producer_id,
         })
+        .projection(doc! {"revision":1})
         .session(&mut *session)
         .await?
         .ok_or(Error::Unavailable)?;

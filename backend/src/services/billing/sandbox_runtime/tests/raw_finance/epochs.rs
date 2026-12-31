@@ -66,7 +66,7 @@ impl Stream {
         f.db.collection::<Document>(PREPAID_POLICIES)
             .insert_one(doc! {
                 "schema_version":1, "policy_version":"second-limit", "currency":"USD",
-                "buffer_credits":Credits::ZERO, "service_id":&f.service.id,
+                "buffer_credits":Credits::from_whole(4).checked_add(Credits::from_micros(30)).unwrap(), "service_id":&f.service.id,
                 "effective_at_ms":effective, "revision":2_i64,
             })
             .await
@@ -231,7 +231,7 @@ async fn new_raw_fact_uses_reduced_buffer_at_and_after_the_epoch_boundary() {
     stream.first_epoch(&f).await;
     let mut predecessor = stream.opening_digest.clone();
     for (sequence, start) in [(2, BOUNDARY), (3, 120_000)] {
-        let pending = Credits::from_whole(sequence - 2);
+        let pending = Credits::from_whole(sequence - 6);
         set_balance(&f, pending).await;
         let mut event = stream.fact(&f, start);
         event["sequence"] = number(sequence);

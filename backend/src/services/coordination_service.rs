@@ -513,6 +513,7 @@ pub struct RateAdmission {
     pub allowed: bool,
     pub remaining: u64,
     pub reset_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 pub struct RateWindowStore;
@@ -631,6 +632,7 @@ impl RateWindowStore {
             allowed,
             remaining,
             reset_at,
+            updated_at: record.updated_at,
         })
     }
 }
@@ -667,10 +669,12 @@ impl TokenBucketStore {
         burst: u32,
     ) -> AppResult<RateAdmission> {
         if refill_tokens == 0 || burst == 0 {
+            let now = chrono::Utc::now();
             return Ok(RateAdmission {
                 allowed: false,
                 remaining: 0,
-                reset_at: chrono::Utc::now(),
+                reset_at: now,
+                updated_at: now,
             });
         }
         let period_ms = duration_millis(refill_period, "token refill period")?;
@@ -723,6 +727,7 @@ impl TokenBucketStore {
             allowed,
             remaining,
             reset_at: record.last_refill_at + chrono::Duration::milliseconds(reset_ms),
+            updated_at: record.updated_at,
         })
     }
 }
@@ -1197,15 +1202,18 @@ tokio::task_local! {
     pub(crate) static TEST_RATE_WINDOW_NOW: std::cell::Cell<DateTime>;
 }
 
-fn rate_window_start(window_ms: i64) -> Document {
-    let now = Bson::String("$$NOW".into());
+fn rate_window_now() -> Bson {
     #[cfg(test)]
-    let now = TEST_RATE_WINDOW_NOW
-        .try_with(|clock| Bson::DateTime(clock.get()))
-        .unwrap_or(now);
+    if let Ok(now) = TEST_RATE_WINDOW_NOW.try_with(|clock| clock.get()) {
+        return Bson::DateTime(now);
+    }
+    Bson::String("$$NOW".into())
+}
+
+fn rate_window_start(window_ms: i64) -> Document {
     doc! {
         "$dateTrunc": {
-            "date": now,
+            "date": rate_window_now(),
             "unit": "millisecond",
             "binSize": window_ms,
         }
@@ -1263,7 +1271,7 @@ fn rate_window_pipeline(
                         { "$ifNull": ["$last_admission_id", Bson::Null] },
                     ]
                 },
-                "updated_at": "$$NOW",
+                "updated_at": rate_window_now(),
                 "expires_at": {
                     "$dateAdd": {
                         "startDate": "$__current_window",

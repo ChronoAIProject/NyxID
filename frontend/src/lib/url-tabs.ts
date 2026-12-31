@@ -43,7 +43,7 @@ export const KEYS_TAB_DEFAULT: KeysTab = "services";
 export const KEY_DETAIL_TABS = ["overview", "advanced", "history"] as const;
 export const KEY_DETAIL_TAB_DEFAULT = "overview";
 
-export const ADMIN_CREDITS_TABS = ["grants", "allowances", "schedules"] as const;
+export const ADMIN_CREDITS_TABS = ["grants", "allowances", "schedules", "offers"] as const;
 export const ADMIN_CREDITS_TAB_DEFAULT = "grants";
 
 export const ADMIN_BILLING_TABS = ["overview", "rates", "settings"] as const;

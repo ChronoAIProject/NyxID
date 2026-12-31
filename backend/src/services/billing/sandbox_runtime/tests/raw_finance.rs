@@ -18,9 +18,10 @@ mod cadence;
 mod epochs;
 mod fixtures;
 pub(super) mod hold_trace;
+mod scheduling;
 pub(super) mod settlement_assertions;
 mod source_revisions;
-pub(super) use fixtures::setup_authority;
+pub(super) use fixtures::{isolate_wallet_readback, setup_authority};
 
 pub(super) fn allocated_v2(owner: &str, stream: &str, predecessor: String) -> Value {
     let mut event = header(owner, stream, 2, Some(predecessor));
@@ -149,7 +150,7 @@ async fn raw_finance_needs_coverage_and_charges_only_the_prospective_slice() {
     assert_eq!(settled.pending_lago_debits.pico(), 12_560_000);
 
     let rows = f.db.collection::<Document>(USAGE);
-    fixtures::isolate_wallet_readback(&f.db).await;
+    isolate_wallet_readback(&f.db).await;
     let age = doc! {"$set":{
         "updated_at":bson::DateTime::from_chrono(Utc::now() - Duration::minutes(1)),
     }};
@@ -384,7 +385,7 @@ async fn accepted_raw_fact_waits_for_wallet_standing_and_capacity() {
     f.db.collection::<Document>(PREPAID_POLICIES)
         .update_one(
             doc! {"service_id":&f.service.id},
-            doc! {"$set":{"buffer_credits":Credits::ZERO}},
+            doc! {"$set":{"buffer_credits":Credits::from_micros(13)}},
         )
         .await
         .unwrap();
@@ -393,7 +394,7 @@ async fn accepted_raw_fact_waits_for_wallet_standing_and_capacity() {
         (true, "good", 0, 0),
         (false, "suspended", 0, 0),
         (false, "past_due", 0, 0),
-        (false, "good", 8, 2),
+        (false, "good", 9, 2),
     ] {
         let pending = Credits::from_whole(pending);
         wallets
@@ -407,13 +408,21 @@ async fn accepted_raw_fact_waits_for_wallet_standing_and_capacity() {
             .await
             .unwrap();
         retry_raw_event(&f, event_id).await;
-        assert!(matches!(
-            billing.apply_sandbox_usage().await,
-            Err(Error::Unavailable)
-        ));
+        let start = bson::DateTime::now().timestamp_millis();
+        let result = billing.apply_sandbox_usage().await;
+        if reserved > 0 {
+            assert!(result.unwrap());
+        } else {
+            assert!(matches!(result, Err(Error::Unavailable)));
+        }
         let held = raw_event_status(&events, event_id).await;
         assert_eq!(held.financial_status, FinancialStatus::Held);
         assert_eq!(held.receipt_id, before.receipt_id);
+        if reserved > 0 {
+            assert_eq!(held.hold_reason.as_deref(), Some("internal_retry"));
+            assert!(held.next_attempt_at.timestamp_millis() >= start + 5_000);
+            assert!(!billing.apply_sandbox_usage().await.unwrap());
+        }
         assert_eq!(held.payload_digest, before.payload_digest);
         assert_eq!(held.next_application_fact, 0);
         for collection in [APPLICATIONS, "billing_ledger", USAGE] {

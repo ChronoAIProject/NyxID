@@ -19,6 +19,7 @@ use crate::{
 
 pub(super) fn router() -> Router<AppState> {
     Router::new()
+        .route("/standing/{owner_id}", get(standing))
         .route("/usage-events", post(event).options(capabilities))
         .route("/usage-receipts/{event_id}", get(receipt))
         .route("/usage-cursors/{stream_id}", get(cursor))
@@ -224,4 +225,115 @@ async fn statement_receipt(
     Ok(private(Json(
         completeness::receipt(&state.db, &producer, &id).await?,
     )))
+}
+
+#[derive(serde::Serialize)]
+struct StandingOwner {
+    issuer: String,
+    kind: sandbox_usage::contract::OwnerKind,
+    subject: String,
+}
+
+#[derive(serde::Serialize)]
+struct StandingResponse {
+    schema_version: u8,
+    service_id: String,
+    owner_ref: StandingOwner,
+    funding_state: &'static str,
+    reason_code: crate::services::billing::sandbox_standing::Reason,
+    allowed_actions: Vec<&'static str>,
+    standing_revision: String,
+    restricted_since_revision: Option<String>,
+    observed_at_ms: String,
+    valid_until_ms: String,
+    top_up_url: String,
+    low: bool,
+}
+
+fn standing_principal(
+    auth: std::result::Result<AuthUser, AppError>,
+) -> std::result::Result<AuthUser, Error> {
+    let auth = auth.map_err(|e| match e {
+        AppError::ForbiddenWithGuidance { .. } => Error::Forbidden,
+        other => Error::from(other),
+    })?;
+    if auth.auth_method != AuthMethod::ServiceAccount {
+        return Err(Error::Forbidden);
+    }
+    Ok(auth)
+}
+
+async fn standing(
+    State(state): State<AppState>,
+    auth: std::result::Result<AuthUser, AppError>,
+    Path(owner): Path<String>,
+    RawQuery(query): RawQuery,
+    body: Body,
+) -> Result<Response> {
+    let auth = standing_principal(auth)?;
+    if query.is_some() {
+        return Err(Error::Invalid.into());
+    }
+    require_empty(body).await?;
+    let (answer, top_up_url) = state
+        .billing
+        .standing(
+            &auth.user_id.to_string(),
+            &auth.scope,
+            auth.token_jti.as_deref().unwrap_or_default(),
+            &owner,
+        )
+        .await?;
+    let restricted = answer.reason.is_restricted();
+    let mut allowed_actions = Vec::new();
+    if !restricted {
+        allowed_actions.extend([
+            "create_sandbox",
+            "resume_sandbox",
+            "new_conversation",
+            "continue_compute",
+        ]);
+    }
+    allowed_actions.extend(["read_history", "download_files", "delete_sandbox", "top_up"]);
+    Ok(private(Json(StandingResponse {
+        schema_version: 1,
+        service_id: answer.service_id,
+        owner_ref: StandingOwner {
+            issuer: state.config.jwt_issuer.clone(),
+            kind: sandbox_usage::contract::OwnerKind::User,
+            subject: owner,
+        },
+        funding_state: if restricted { "restricted" } else { "normal" },
+        reason_code: answer.reason,
+        allowed_actions,
+        standing_revision: answer.revision.to_string(),
+        restricted_since_revision: answer.restricted_since_revision.map(|r| r.to_string()),
+        observed_at_ms: answer.observed_at_ms.to_string(),
+        valid_until_ms: answer.valid_until_ms.to_string(),
+        top_up_url,
+        low: answer.low,
+    })))
+}
+
+#[cfg(test)]
+mod standing_tests {
+    use super::*;
+
+    #[test]
+    fn standing_rejects_non_producer_credentials_before_lookup() {
+        let mut auth = crate::test_utils::test_auth_user(&uuid::Uuid::new_v4().to_string());
+        for method in [
+            AuthMethod::Session,
+            AuthMethod::AccessToken,
+            AuthMethod::ApiKey,
+            AuthMethod::Delegated,
+            AuthMethod::Relay,
+        ] {
+            auth.auth_method = method;
+            assert!(matches!(
+                standing_principal(Ok(auth.clone())),
+                Err(Error::Forbidden)
+            ));
+        }
+    }
 }

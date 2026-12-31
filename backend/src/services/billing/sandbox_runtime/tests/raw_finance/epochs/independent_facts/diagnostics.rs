@@ -34,7 +34,7 @@ async fn multiple_holds_report_latest_failure() {
         .unwrap();
     let trace = HoldTrace::default();
     with_test_warnings(async {
-        set_balance(&f, Credits::ZERO).await;
+        set_balance(&f, Credits::from_whole(-5)).await;
         assert!(stream.billing.apply_sandbox_usage().await.is_err());
         assert_eq!(
             event_row(&f, &event).await.hold_reason.as_deref(),

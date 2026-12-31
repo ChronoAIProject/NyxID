@@ -253,7 +253,7 @@ For mixed billing lanes, the allowance unit selector follows [the metering and a
 
 ### Administrator credit allocations
 
-Only `/admin/credits` changes for allocation authoring. Its URL-backed tabs remain **Credit grants**, **Free allowances**, **Schedules**, in that order. A compact headline reports all remaining issued credits, with optional closed **Balance details**. The visible allocation list shows allocated, used, remaining and held amounts, expiry, recipient, inline service/group limits and reclaim. Future schedule values and free usage units are excluded from monetary totals. Cached summaries are labelled stale after a refresh failure; individual records and legacy actions remain usable when the summary is unavailable.
+`/admin/credits` has URL-backed tabs for **Credit grants**, **Free allowances** and **Schedules**. Platform administrators also see **Offers** when credit offers are available. A compact headline reports all remaining issued credits, with optional closed **Balance details**. The visible allocation list shows allocated, used, remaining and held amounts, expiry, recipient, inline service/group limits and reclaim. Future schedule values and free usage units are excluded from monetary totals. Cached summaries are labelled stale after a refresh failure; individual records and legacy actions remain usable when the summary is unavailable.
 
 **Allocate credits** combines recipient, exact amount, one-time or daily/weekly/monthly recurrence, expiry and optional eligible-service scope. Optional service limits are expanded initially. Each row can group multiple concrete services under one ceiling and optional label. Ceilings share the total; they do not set money aside or impose account-wide limits. Each recurring issuance has independent counters and frozen rules. Creating from Schedules defaults monthly. On supporting deployments, new recurring allocations default to **From when each recipient joins**; **Calendar periods (UTC)** remains available. Schedule edits affect future issuances, and pause stops future issuance independently from reclaiming an existing allocation.
 
@@ -262,6 +262,18 @@ Only `/admin/credits` changes for allocation authoring. Its URL-backed tabs rema
 New authoring requires explicit backend capability. Older servers retain the existing grant/schedule controls and allowance bundles. An exact amount in a read response alone does not establish exact-write capability: whole legacy schedules edit via `amount_credits`; fractional or capped schedules preserve exact state and permit safe sparse notes/status edits while unsupported policy changes are disabled. Credits Manager Operators can allocate/reclaim one-time credits; schedules and free-allowance writes remain admin-only.
 
 Amounts are canonical decimal-credit strings with up to 12 exact places. These balances are distinct from usage cost estimates. Purchased funds still expire 365 days after settlement; issued funds use each allocation's chosen expiry. The personal Billing wallet, top-up/receipt and usage surfaces below retain their existing scope and APIs.
+
+### Credit offers
+
+An **offer** gives each eligible person a one-time credit grant. The global `billing:claims-refills` flag defaults to off. Allocation authoring, exact accounting and `billing:claims-refills-v1` readiness are also required. Personal **Billing & Usage** and **Admin Credits** check `GET /api/v1/billing/offers` for `enabled`. An older server's missing route hides offers. Personal **Billing & Usage** links to each claimable offer. Organization views omit them.
+
+A link or QR code opens `/credits/offers/$id`. The page loads the offer or its receipt directly from `GET /api/v1/billing/offers/{id}` without fetching the list. If the ID is not a UUID, the page shows **Offer not found** without an offer request.
+
+**Sign in to claim** returns here after sign-in, social registration or a second factor. Email registration and resend carry the offer ID into the confirmation link. Verification builds a local return path from a single UUID in the fragment. On another device, sign in to continue. A used or expired link also offers sign-in and a new verification email.
+
+Only **Claim** submits the displayed version. Opening the page, returning from sign-in and retrying a read never claim credits. An uncertain result requires a fresh read before another attempt. Busy responses delay the next attempt. A **receipt** shows the amount and expiry even after the offer ends. Pending credits are saved and become available when posting finishes. The page checks pending receipts and refreshes balances when the credits arrive.
+
+Administrators save a draft, then start, pause or end it. Ending is final and preserves issued credits. **Maximum cost** multiplies the exact credits per claim by the claim limit. The limit cannot fall below the number of claims. The first claim fixes the amount and expiry. Credits expire on a fixed date or after a whole number of 24-hour days from each claim. The account creation cutoff defaults to the start time. The later group includes accounts created exactly at the cutoff. Service limits follow the same shared ceilings as allocations.
 
 ### Credit-benefit recipients
 

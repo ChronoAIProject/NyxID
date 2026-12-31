@@ -61,10 +61,7 @@ async fn list(
     let agents: Vec<_> = team
         .agents
         .into_iter()
-        .filter(|a| {
-            matches!(a.state, AgentState::Active | AgentState::Paused)
-                && a.may_start.as_ref().is_some_and(|m| m.allowed)
-        })
+        .filter(|a| check_assignee(a.state, &a.supports, a.may_start.as_ref()).is_ok())
         .map(|a| json!({"id":a.id,"name":a.name}))
         .collect();
     let departments: Vec<_> = team

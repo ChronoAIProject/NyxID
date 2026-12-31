@@ -74,6 +74,7 @@ export function useRegister() {
       display_name: string;
       invite_code: string;
       from_mobile?: boolean;
+      offer_id?: string;
     }): Promise<RegisterResponse> => {
       return api.post<RegisterResponse>("/auth/register", credentials);
     },

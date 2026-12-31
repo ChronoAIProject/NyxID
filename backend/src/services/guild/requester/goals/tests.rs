@@ -403,6 +403,10 @@ async fn expected_values_require_a_capable_target_before_any_write() {
         let mut invalid = args.clone();
         invalid["expected_values"][1]["name"] = json!("cost");
         assert!(c.call(CREATE, &invalid).await.1);
+        for kind in ["url", "commit", "future"] {
+            invalid["expected_values"] = json!([{"name":"result","type":kind}]);
+            assert!(c.call(CREATE, &invalid).await.1);
+        }
         assert!(c.remote.created.lock().unwrap().is_empty());
         c.ok(CREATE, &args).await;
         let posts = c.remote.created.lock().unwrap();

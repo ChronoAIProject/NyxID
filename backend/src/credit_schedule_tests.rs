@@ -339,6 +339,7 @@ async fn elapsed_incomplete_period_is_abandoned_without_dead_credit_backfill() {
             revoke_requested_by: None,
             id: "crash-inserted-scheduled-grant".to_string(),
             batch_id: old_id.clone(),
+            offer_id: None,
             schedule_origin: Some(CreditGrantScheduleOrigin {
                 schedule_id: schedule.id.clone(),
                 period_start: old_period.start,
@@ -361,6 +362,7 @@ async fn elapsed_incomplete_period_is_abandoned_without_dead_credit_backfill() {
             allow_org_transfer: false,
             transfer_origin: None,
             transferred_out: crate::models::credits::Credits::ZERO,
+            written_off_returns: crate::models::credits::Credits::ZERO,
             terminal_amount: crate::models::credits::Credits::from_micros(0),
             active_settlement: None,
             created_at: old_period.start,

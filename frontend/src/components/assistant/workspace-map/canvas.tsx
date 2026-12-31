@@ -81,7 +81,7 @@ export function MapViewport({ size, outline, showControls = true, toolbar, child
   const across = Math.max(1, Math.min(columns, columns === 4 && capacity === 3 ? 2 : capacity));
   const graph = size ?? { width: Math.max(width, across * 284 + 20), height };
   const body = typeof children === "function" ? children(outline ? 1 : across) : children;
-  const fit = Math.min(1, (width || graph.width) / graph.width, 760 / Math.max(graph.height, 1));
+  const fit = Math.max(.2, Math.min(1, (width || graph.width) / graph.width, 760 / Math.max(graph.height, 1)));
   const scale = zoom === "fit" ? fit : zoom ?? Math.max(.8, fit);
   // Keep the goal in view when a new page widens a layer. Zoom about the
   // viewport center and preserve manual pan through status-only updates.

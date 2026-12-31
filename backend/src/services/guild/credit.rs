@@ -233,7 +233,7 @@ impl Need {
         let now = Utc::now();
         let (id, slug) = (self.service.as_deref(), self.slug.as_deref());
         let mut grants = Credits::ZERO;
-        for g in billing::grants::list_active_for_user(db, owner, now).await? {
+        for g in billing::grants::list_active_for_user(db, owner, None).await? {
             if billing::grants::service_scope_applies(&g.scope, id, slug) {
                 grants = grants.checked_add(billing::service_limits::available_for_service(
                     &g, id, slug,

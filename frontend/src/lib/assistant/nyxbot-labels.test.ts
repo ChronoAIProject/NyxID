@@ -17,6 +17,8 @@ import {
 afterEach(async () => { await appI18n.changeLanguage("en"); });
 
 it.each([
+  ["Please answer this question on the workspace page.", "Please answer this question on the workspace page.", "请在工作区页面回答这个问题。"],
+  ["Try the same code again with one of these answers (“Yes”, “No”).", "Try the same code again with one of these answers (“Yes”, “No”).", "请从以下答案中选择一个，用相同的代码重新回复（“Yes”, “No”）。"],
   ['Specialist researcher replied. Reply excerpt: "Original English detail"', "researcher replied", "researcher 已回复"],
   ['Specialist researcher was stopped. Reply excerpt: "Original English detail"', "researcher was stopped", "researcher 已停止"],
   ['Specialist researcher failed (busy). Reply excerpt: "Original English detail"', "researcher failed", "researcher 执行失败"],
@@ -135,6 +137,10 @@ describe("workspace event notices", () => {
     const coded = describeEventNotice(question + " The choices are “A”, “B”.\nTo answer, start with Q0123456789 and a space. Your exact words go to the workspace. This code works for 7 days.\nAnswer here: https://app.test" + path);
     expect(coded).toMatchObject({ tone: "warning", answerHref: path });
     expect(coded.detail).toContain("Q0123456789");
+    const closed = describeEventNotice(question + " The choices are “A”, “B”.\nTo answer, start with Q0123456789 and a space. Choose one of the listed answers. This code works for 7 days.\nAnswer here: https://app.test" + path);
+    expect(closed.answerHref).toBe(path);
+    expect(closed.detail).toContain("Q0123456789");
+    expect(closed.detail).toContain(language === "en" ? "Choose one of the listed answers." : "列出的答案");
     const moved = describeEventNotice(question + " This is part of “Goal”.\nThe question moved. The previous recipient needed a person to answer. Agent note: “Choose <size>”\nNyxBot can’t answer for you. Answer here: https://app.test" + path);
     expect(moved.answerHref).toBe(path);
     expect(moved.detail).toContain(goal);
