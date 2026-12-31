@@ -587,12 +587,25 @@ a call. Cache eligible bounded answers under section 2.
 Use `mcp_code_runs` for the UUID string, owner ID, opaque caller and
 request lookup keys, admission sequence, state, lease generation, timestamps,
 counters, expiry and encrypted checkpoint. Store at most 50 positions.
-Keep one ordered history with the original bindings, each request and its
-disposition, decision links, answer sizes and sealed answers. Record
-batch boundaries, engine identities, fuel and comparison data without
-copying the entire prefix on every replay. The current checkpoint identifies
-the scheduled group and remaining budget. Bound the BSON document to
-12,582,912 bytes including encryption overhead. Reserve space for disposition
+Seal the original program with its bindings and prelude. Seal the ordered
+input separately. These immutable fields apply to every saved replay of
+this run. Keep the engine's compact `Data` text, including property order,
+for input, bindings, requests, answers and results. Match input in that
+order. Canonicalize arguments only for operation lookup.
+
+Keep one ordered list of request and answer positions. Append each new
+request before the next answer. Each position holds the exact name,
+arguments, decision link and answer in its own sealed payload. Count
+the compact JSON bytes of the whole value or rejection.
+
+Before appending the new requests, call `checkpoint` with the engine's
+`CodeId` and replay result. It seals the prefix length, engine identity,
+outcome, issued count, open positions, log and fuel. A host error charges
+the whole replay allowance and appends no program result. The latest
+checkpoint also stores the coordinator's remaining budget. Store the last replay's fuel in `fuel`
+and accumulate it in `steps` across replays. Above 10,000,000,000 the
+checkpoint returns `fuel_limit` and the run cannot dispatch further changes.
+Bound the BSON document to 12,582,912 bytes including encryption overhead. Reserve space for disposition
 and terminal metadata before dispatch. A failure before the marker
 or read admission gives `storage_unavailable`. Apply section 5 after
 read admission or an ambiguous marker commit.
@@ -608,12 +621,22 @@ marker and keep the digest only while an asynchronous owner can send.
 Transition that claim to a settled or unknown outcome on receipt or loss.
 Store the original access bindings for as long as a result is deliverable.
 
+The [journal service](../backend/src/services/mcp_code/mod.rs) takes the
+authenticated caller and exact request on selection. The coordinator
+keeps the acquired lease alive during replay and handler calls. It records
+a decision through `record_waiting` and verifies the original decision
+before `resume`. A resumed background change already has a sender. Settle
+its receipt without entering the handler again.
+
 Use BSON dates and a TTL index on `purge_at`. Readers enforce deadlines
 even before deletion. Every 30 seconds sweep at most 100 expired leases
 or waits per replica and repair slots conditionally. Empty quota rows
 expire after 86,400 seconds. An unresolved change keeps its opaque claim
 and state until reconciliation or owner erasure. Exclude it from automatic
-deletion. Retention deadlines never establish non-delivery.
+deletion. At 30 days the sweep reduces an unresolved row to its ID, owner,
+caller digest, operation digest and state. Reconciliation matches the
+original run and operation together. Retention deadlines never establish
+non-delivery.
 
 Use `EncryptionKeys` record encryption bound to collection, row, owner,
 field, run, position and revision. Seal source, input, name mappings,

@@ -233,6 +233,17 @@ the historical decoder only while legacy reads are enabled. BSON decoding,
 version-map validation and exact-source migration stay in services.
 [Crypto API](../../backend/src/crypto/record_field.rs) · [Storage orchestration](../../backend/src/services/record_field_service.rs)
 
+[MCP code mode](../MCP_CODE_MODE.md#10-storage-activity-and-audit) requires
+contextual writes. Both `mcp_code_runs` and `mcp_code_callers` have an
+`owner_id` index. The caller row holds quota metadata and keyed digests.
+Run fields `program`, `input`, `checkpoint`, `replays[]`, `journal[].payload`
+and `final_answer`
+each store a revision and binary ciphertext bound to the run, owner, field,
+position and revision. They cover source, input, name mappings, arguments,
+decisions, answers, logs and results. These transient fields have no legacy
+format or backfill. Drain live checkpoints and cached answers before key
+retirement. The migration registry does not rewrap them.
+
 The dedicated connector store owns `oauth_states.pending_callback.encrypted_code` and its `context_version` marker under the [browser callback storage contract](../BROWSER_SSO_OPERATIONS.md#prepare-the-browser-origins). This transient field is outside the generic OAuth-state migration adapter’s registered paths. Retirement evidence includes retained callback payloads, including expired rows awaiting purge.
 
 - The migration generation’s `provider_proof` authenticates its selected primary

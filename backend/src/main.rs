@@ -1647,6 +1647,7 @@ async fn server_run(cli: Cli) {
                 tracing::warn!("Pending group request index unavailable");
             }
         });
+    services::mcp_code::spawn_sweep(state.clone());
     services::call_channels::coordinator::spawn_sweep(state.clone());
     services::platform_manager_transport::spawn_sweeps(
         state.clone(),
