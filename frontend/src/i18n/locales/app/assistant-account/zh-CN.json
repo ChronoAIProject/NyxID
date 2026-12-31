@@ -95,6 +95,7 @@
   "CMA cannot take workspace assignments yet.": "CMA 尚无法接收工作区任务。",
   "CMA continues automatically after you sign in.": "登录后，CMA 将自动继续。",
   "CMA declined the request. Check your account in CMA.": "CMA 拒绝了请求。请在 CMA 中检查你的账户。",
+  "CMA reported an agent. Linking stopped.": "CMA 已返回智能体信息。已停止关联。",
   "Cannot take work yet": "暂时无法接收任务",
   "Capabilities unspecified": "未指定功能",
   "Change prefix and continue": "更改前缀并继续",

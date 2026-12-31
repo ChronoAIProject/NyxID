@@ -929,6 +929,7 @@ pub(crate) struct Ticket {
     filter: Document,
     observed: Option<String>,
     attempted_at: Option<bson::DateTime>,
+    pub(crate) earlier_creation_uncertain: bool,
     appointment_epoch: Option<i64>,
     slot: usize,
     person: Person,
@@ -951,6 +952,8 @@ impl Ticket {
             filter,
             observed: None,
             attempted_at: run.steps[slot].attempted_at,
+            earlier_creation_uncertain: run.steps[slot].attempted_at.is_some()
+                && !head.cma.as_ref().is_some_and(|c| c.credential_retry),
             appointment_epoch: (run.steps[slot].kind == "coordinator").then_some(run.epoch),
             slot,
             person,
@@ -989,10 +992,32 @@ impl Ticket {
         }
         self.update(state, set).await
     }
+    // Write the new generation against the same document as Stop. A snapshot
+    // read alone would allow both transactions to commit. This is not a send.
+    pub(crate) async fn reserve_creation(
+        &self,
+        db: &Database,
+        tx: &mut ClientSession,
+        generation: i64,
+    ) -> AppResult<()> {
+        self.write_creation(db, tx, doc! {"cma.sandbox_generation":generation})
+            .await
+    }
     pub(crate) async fn mark_creation(
         &self,
         db: &Database,
         tx: &mut ClientSession,
+    ) -> AppResult<()> {
+        // A lost reply to this dispatch must follow normal outcome recovery.
+        let set = doc! {format!("creation.steps.{}.attempted_at",self.slot):bson::DateTime::now(),
+        "cma.credential_retry":false};
+        self.write_creation(db, tx, set).await
+    }
+    async fn write_creation(
+        &self,
+        db: &Database,
+        tx: &mut ClientSession,
+        set: Document,
     ) -> AppResult<()> {
         store::recheck(
             tx,
@@ -1003,9 +1028,6 @@ impl Ticket {
         .await?;
         let mut filter = self.live();
         filter.insert("cma.operation", bson::Bson::Null);
-        // A lost reply to this dispatch must follow normal outcome recovery.
-        let set = doc! {format!("creation.steps.{}.attempted_at",self.slot):bson::DateTime::now(),
-        "cma.credential_retry":false};
         if db
             .collection::<Proposal>(COLLECTION_NAME)
             .update_one(filter, doc! {"$set":set})

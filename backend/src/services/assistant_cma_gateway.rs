@@ -305,7 +305,7 @@ pub trait CmaGateway: Send + Sync {
     async fn creation_outcome(&self, _owner: &str, _request: &Value) -> CmaResult<Value> {
         Err(CmaGatewayError::Unavailable)
     }
-    async fn cancel_creation(&self, _owner: &str, _operation: &str) -> CmaResult<()> {
+    async fn cancel_creation(&self, _owner: &str, _operation: &str) -> CmaResult<Option<String>> {
         Err(CmaGatewayError::Unavailable)
     }
     async fn list_sandboxes(
@@ -2744,7 +2744,7 @@ impl CmaGateway for CatalogCmaGateway {
         }
         Ok(body)
     }
-    async fn cancel_creation(&self, owner: &str, operation: &str) -> CmaResult<()> {
+    async fn cancel_creation(&self, owner: &str, operation: &str) -> CmaResult<Option<String>> {
         validate_remote_id(operation)?;
         let (status, body) = self
             .request(
@@ -2761,7 +2761,13 @@ impl CmaGateway for CatalogCmaGateway {
         {
             return Err(CmaGatewayError::InvalidResponse);
         }
-        Ok(())
+        // A successful cancellation normally names neither resource. Never
+        // interpret a reported allocation as proof that nothing was created.
+        match &body["agent_id"] {
+            Value::Null if body["sandbox_id"].is_null() => Ok(None),
+            Value::String(id) if validate_remote_id(id).is_ok() => Ok(Some(id.clone())),
+            _ => Err(CmaGatewayError::InvalidResponse),
+        }
     }
     async fn list_sandboxes(
         &self,

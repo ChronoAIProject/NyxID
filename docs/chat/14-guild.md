@@ -651,9 +651,13 @@ or role changed. A timeout, throttle or upstream server error retries with
 backoff. On the first dispatch into an existing workspace, CMA's exact
 `agent_limit_reached` problem with status 429 and no IDs ends setup with
 `cma_parent_unavailable`. If any earlier send is uncertain, this answer is
-inconclusive. Only a successful receipt identifies the agent for permission. A failed or
-cancelled operation can name an agent that already exists. Keep that ID for
-display, set `check_first` and end setup without linking or granting access.
+inconclusive. Only a successful receipt identifies the agent for permission.
+CMA accepts owner cancellation only before allocation. NyxID can stop linking
+after allocation, and even a failed lifecycle can name an agent. Show any
+agent ID from the exact cancellation reply or recovered creation journal
+with `check_first` and **Use one I already have**. This ID is for display only.
+A stopped job keeps the warning while its own key holds a place or has a
+bound Sandbox, even before recovery can identify the agent.
 A matching name or an early ID cannot identify success. No model, app, key
 or ordinary setup proposal can authorize the worker to grant access.
 
@@ -668,6 +672,12 @@ preserve the original deadlines and cancellation.
 For a new Sandbox without outcome lookup, an exact first
 [`connection_required` refusal](12-cma-sessions.md#sandbox-creation-refusals)
 releases the place during sign-in. Each retry must acquire the place again.
+Reserving or reacquiring the place writes its generation to the live leased
+job in the same transaction as the Sandbox and creation journal. A stop
+that commits first blocks reservation. A stop that follows reservation can
+withdraw the undispatched journal. Withdrawing a retry after a legacy 409
+leaves any earlier lost reply unresolved. Only dispatch records a send and
+consumes the credential retry flag.
 If another creation occupies it, retry with backoff until the place is free
 or the original 24 hours end. For a covered key, keep the place until CMA
 confirms the outcome, even after cancellation. A pending creation with no
@@ -678,6 +688,15 @@ was refused for missing credentials before admission and no place remains
 held, return `cancelled` with no reason and `check_first: false`. The person
 can confirm again with a new key. A later credential refusal cannot resolve
 an earlier lost reply. Keep `check_first: true` while the outcome is uncertain.
+After cancellation or expiry, job detail and history can confirm absence
+from the exact journal and released Sandbox generation. The evidence can
+come from a covered outcome or a late uncovered credential refusal that
+accounts for every send. The stored stop or expiry stays unchanged. Neither
+read contacts CMA. An inventory release alone cannot prove absence.
+While a cancelled or expired job still holds the place, the open progress
+view reads it once a minute for up to 15 reads. It stops when the place is
+released, the Sandbox is bound or the view closes. A longer server retry
+delay takes precedence.
 
 The job stores the confirming session ID. Before each call, check the live
 session, including revocation and MFA. Recheck the exact agent and active
@@ -721,7 +740,11 @@ permission, the active mapping remains. It grants no access. A fresh review
 of a waiting job reuses that mapping. The owner can manage it through the
 existing link controls or end it with Unlink.
 
-The job expires after 24 hours. Terminal records remain for seven days.
+The job expires after 24 hours. When every send was refused before admission
+and no place remains held, keep `expired` and return `check_first: false`.
+Show the expiry without a warning and offer **Create again** with a fresh
+key. Keep the warning for a lost answer or a known agent.
+Terminal records remain for seven days.
 Cancellation withdraws unspent consent before asking CMA to cancel. Creation
 may finish after allocation. Cancellation never deletes an agent or disconnects
 CMA. Once dispatch wins, use the existing stop and unlink controls.

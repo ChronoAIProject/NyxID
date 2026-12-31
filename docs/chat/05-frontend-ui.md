@@ -1229,15 +1229,18 @@ Reading history alone preserves an unconfirmed key. Resume running and waiting
 jobs. Automatically open a finished job marked `check_first` only when it is
 the newest request. Older results remain in **Recent requests**. When an
 agent may already exist, warn the person and show **Use one I already have**.
-Show the agent ID on failed jobs. Refresh progress if the review reports
-that the agent was deleted.
+Show the agent ID on failed or cancelled jobs. When CMA reports an agent
+after cancellation, explain that linking stopped and refresh the inventory.
+Refresh progress if the review reports that the agent was deleted.
 At the 24-hour deadline name the known agent and show the
 granted expiry or unverified access. A key conflict opens **Recent requests**.
 At the creation limit show jobs in progress across this person's workspaces.
 Identify each workspace and open the selected job in its own workspace,
 preserving the original draft. Refresh the list after cancellation.
 Keep progress in the workspace with elapsed time, observed phase and cancel.
-Use “Creation may still finish in CMA” when cancellation is uncertain.
+Use “Creation may still finish in CMA” when cancellation is uncertain and
+there is no agent ID. For a cancelled or expired job with a held place,
+continue [limited progress reads](14-guild.md#personal-cma-agents).
 For sign-in open the supplied login link on a click and keep polling the same
 job automatically, including when CMA requires credentials before admission.
 Keep the elapsed time and **Cancel** visible. Show a fresh review

@@ -1745,6 +1745,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::admin_sandbox_rates::list).post(handlers::admin_sandbox_rates::publish),
         )
         .route(
+            "/billing/sandbox-usage/summary",
+            get(handlers::admin_billing::sandbox_usage_summary),
+        )
+        .route(
             "/billing/overview",
             get(handlers::admin_billing::get_overview),
         )

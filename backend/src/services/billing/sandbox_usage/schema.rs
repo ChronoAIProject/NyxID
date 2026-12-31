@@ -45,6 +45,11 @@ pub(crate) async fn migrate(db: &Database) -> Result<(), Error> {
                 ),
                 index("stream_sequence", doc! {"stream_id":1,"sequence":1}, true),
                 index(
+                    "stream_accepted",
+                    doc! {"stream_id":1,"accepted_at":1},
+                    false,
+                ),
+                index(
                     "stream_source_anchor",
                     doc! {"stream_id":1,"correction":1,"sequence":-1},
                     false,
@@ -71,12 +76,22 @@ pub(crate) async fn migrate(db: &Database) -> Result<(), Error> {
                     false,
                 ),
                 index("stream_owner", doc! {"owner_id":1}, false),
+                index(
+                    "stream_producer",
+                    doc! {"producer_id":1,"producer_namespace":1},
+                    false,
+                ),
             ],
         ),
         (
             db.collection::<Document>(COMPLETENESS),
             vec![
                 index("statement_id", doc! {"statement_id":1}, true),
+                index(
+                    "statement_accepted",
+                    doc! {"producer_id":1,"producer_namespace":1,"accepted_at":1},
+                    false,
+                ),
                 index(
                     "statement_head_revision",
                     doc! {"producer_namespace":1,"sandbox_id":1,"source_epoch":1,"basis":1,"minute_start_ms":1,"revision":1},

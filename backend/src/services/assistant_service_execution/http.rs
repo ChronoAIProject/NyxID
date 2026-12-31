@@ -708,8 +708,7 @@ async fn check_http_projected_inner(
     let raw_inference = chat.turn_live && stateless && !chat.guest && !method_override;
     // An organization administrator already confirmed this exact route.
     // Never create a private connection-selection card for the organization.
-    let mut model_consent = workspace_model && raw_inference;
-    let mut consent_binding = None;
+    let mut consent = ModelConsent::preapproved(workspace_model && raw_inference);
     if raw_inference {
         operation["kind"] = json!("raw_inference");
 
@@ -768,18 +767,14 @@ async fn check_http_projected_inner(
             .find_one(grant_filter)
             .await?
         {
-            let binding = grant.get_str("binding").unwrap_or_default();
-            let matches = if !is_shared_chat(chat) {
-                super::authority::model_bindings_match(&state.db, id, chat, &[binding]).await?
-            } else {
-                binding == connection_binding(&state.db, id, &chat.api_key_id).await?
-            };
-            if matches {
-                model_consent = true;
-                consent_binding = grant.get_str("binding").ok().map(str::to_owned);
-            } else {
-                return Err(AppError::AssistantModelAuthorityChanged);
-            }
+            // Do not treat a lookup hit as permission. The common admission
+            // builds one current binding and checks the stored grant against it.
+            consent = ModelConsent::Stored(
+                grant
+                    .get_str("binding")
+                    .map_err(|_| AppError::AssistantModelAuthorityChanged)?
+                    .to_owned(),
+            );
         }
     }
     let summary = if matches!(
@@ -811,6 +806,7 @@ async fn check_http_projected_inner(
             crate::services::assistant_card_text::label(&target.service.name)
         )
     };
+    let needs_grant = raw_inference && matches!(consent, ModelConsent::Absent);
     let mut decision = Box::pin(check_inner(
         &state.db,
         &state.node_ws_manager,
@@ -826,7 +822,7 @@ async fn check_http_projected_inner(
         &summary,
         pool.is_some(),
         Some(target),
-        model_consent,
+        consent,
         Some((
             body,
             headers
@@ -843,15 +839,11 @@ async fn check_http_projected_inner(
     {
         admission.bound_skill_read = true;
     }
-    if let Some(binding) = consent_binding.as_deref() {
-        validate_model_consent_snapshot(&state.db, decision.admission.as_ref(), binding).await?;
-    }
     // An authenticated callback does not prove which model generation produced
     // it. Keep its durable card/refusal, but do not set or clear a generation's
     // fallback marker from the currently live window/authority snapshot.
     if let Some(admission) = decision.admission.as_ref().filter(|_| {
-        raw_inference
-            && !model_consent
+        needs_grant
             && chat
                 .execution_permission
                 .as_ref()
@@ -893,30 +885,6 @@ pub(super) async fn persist_model_consent(
         "expires_at":bson::DateTime::from_chrono(Utc::now()+Duration::minutes(35))},
     );
     crate::services::erasure_admission::insert_owned(db, COLLECTION, &chat.user_id, &grant).await?;
-    Ok(())
-}
-
-pub(super) async fn validate_model_consent_snapshot(
-    db: &Database,
-    admission: Option<&Admission>,
-    binding: &str,
-) -> AppResult<()> {
-    if let Some(admission) = admission
-        && admission.binding != binding
-    {
-        if !is_shared_chat(&admission.chat)
-            && super::authority::model_bindings_match(
-                db,
-                &admission.connection,
-                &admission.chat,
-                &[&admission.binding, binding],
-            )
-            .await?
-        {
-            return Ok(());
-        }
-        return Err(AppError::AssistantModelAuthorityChanged);
-    }
     Ok(())
 }
 

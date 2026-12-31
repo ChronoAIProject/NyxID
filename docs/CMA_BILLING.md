@@ -243,6 +243,34 @@ streams and completeness statements continue, and prevents migration readiness.
 Debit requires a positive billing reconciliation interval.
 See [billing environment settings](ENV.md#billing-meter-and-lago-sink).
 
+### Counting stored usage
+
+Platform administrators and operators read
+`GET /api/v1/admin/billing/sandbox-usage/summary` with a first-party human
+session, even when intake and charging are off. Optional `producer` (service
+account UUID) and `namespace` filters match exactly. Supply both `from` and
+`to` in Unix milliseconds for a positive window of at most 31 days. The
+default is the last 24 hours. NyxID uses `accepted_at`, including `from`
+and excluding `to`.
+
+The response echoes `from` and `to`. Each entry in `rows` groups one
+`producer` and `namespace` with stored events or statements, including
+groups with no activity in the window. Both `window` and `total` report
+`events`, completeness `statements`, `first_accepted_at_ms` and
+`last_accepted_at_ms`. Times refer to events and are null without events.
+Replays count once. `streams` counts distinct streams in the window.
+
+Window counts reflect current receipt states. `validation` groups by
+`status` and nullable `reason`. Each entry gives the `count` and the subset
+with financial status `held`. A hold with pending or rejected validation
+is a validation hold. A hold with validated evidence is a settlement hold.
+`owner_status` and `financial_status` count each observed value. Only
+`financial_status.held` counts all holds. The breakdowns overlap.
+
+Run `nyxid-server migrate-sandbox-usage` on existing installations to add
+the stream and acceptance-time indexes. The read has a ten-second MongoDB
+time limit and leaves intake and billing data unchanged.
+
 ### Investigating held settlement
 
 A worker with hold-reason support stores the latest failed attempt's internal

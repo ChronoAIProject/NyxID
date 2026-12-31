@@ -608,6 +608,142 @@ it.each([false, true])("cancels during CMA sign-in and retries only a certain re
   expect(writes[2]?.key === writes[0]?.key).toBe(false);
 });
 
+async function startCredentialWait() {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  current = { ...running, status: "waiting", action: "sign_in", phase: null,
+    reason: "sandbox_credential_setup_required", login_url: "https://cma.example/auth/login" };
+  await fill();
+  fireEvent.click(radio(/New Sandbox/));
+  fireEvent.click(create());
+  await screen.findByRole("link", { name: "Sign in to CMA" });
+}
+
+async function cancelHeld() {
+  await startCredentialWait();
+  current = { ...running, status: "cancelled", phase: null, can_cancel: false, poll_after_seconds: null,
+    reason: "creation_cancellation_unavailable", slot_reason: "cma_sandbox_slot_held", check_first: true };
+  fireEvent.click(button("Cancel"));
+  await screen.findByText(/An earlier creation still holds/);
+  expect(screen.queryByText("Create again")).toBeNull();
+  expect(writes.map(w => w.path)).toEqual([base, base + "/job/cancel"]);
+}
+
+async function createWithFreshKey() {
+  fireEvent.click(await screen.findByRole("button", { name: "Create again" }));
+  await waitFor(() => expect(create()).toBeEnabled());
+  post = () => Response.json({ ...running, job: "second" }, { status: 202 });
+  fireEvent.click(create());
+  await screen.findByText(/Starting the Sandbox/);
+  expect(writes.at(-1)?.body).toEqual(writes[0]?.body);
+  expect(writes.at(-1)?.key).toMatch(/^[\da-f-]{36}$/);
+  expect(writes.at(-1)?.key).not.toBe(writes[0]?.key);
+}
+
+const progressReads = () => reads.filter(path => path === base + "/job").length;
+
+it("reads a held cancellation slowly until recovery proves absence without a second cancel", async () => {
+  await cancelHeld();
+  await act(() => vi.advanceTimersByTimeAsync(59999));
+  expect(progressReads()).toBe(0);
+  await act(() => vi.advanceTimersByTimeAsync(1));
+  expect(progressReads()).toBe(1);
+  expect(screen.queryByText("Create again")).toBeNull();
+  current = { ...current, reason: null, slot_reason: null, check_first: false };
+  await act(() => vi.advanceTimersByTimeAsync(60000));
+  await screen.findByRole("button", { name: "Create again" });
+  expect(screen.queryByText(/An agent may already exist/)).toBeNull();
+  await act(() => vi.advanceTimersByTimeAsync(120000));
+  expect(progressReads()).toBe(2);
+  expect(writes).toHaveLength(2);
+  await createWithFreshKey();
+  expect(writes).toHaveLength(3);
+});
+
+it("stops reading after release but keeps the warning when absence is unproven", async () => {
+  await cancelHeld();
+  current = { ...current, slot_reason: null };
+  await act(() => vi.advanceTimersByTimeAsync(60000));
+  await waitFor(() => expect(screen.queryByText(/An earlier creation still holds/)).toBeNull());
+  await act(() => vi.advanceTimersByTimeAsync(120000));
+  expect(progressReads()).toBe(1);
+  expect(screen.getByText(/An agent may already exist/)).toBeVisible();
+  expect(screen.queryByText("Create again")).toBeNull();
+  expect(writes).toHaveLength(2);
+});
+
+it("stops after fifteen slow reads if a cancelled creation still holds the place", async () => {
+  await cancelHeld();
+  for (let i = 0; i < 15; i++) await act(() => vi.advanceTimersByTimeAsync(60000));
+  expect(progressReads()).toBe(15);
+  await act(() => vi.advanceTimersByTimeAsync(300000));
+  expect(progressReads()).toBe(15);
+  expect(screen.queryByText("Create again")).toBeNull();
+  expect(writes).toHaveLength(2);
+});
+
+it.each([false, true])("keeps the agent and link controls after cancellation (later recovery = %s)", async recovered => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  await fill();
+  fireEvent.click(radio(recovered ? /New Sandbox/ : /Build/));
+  await waitFor(() => expect(create()).toBeEnabled());
+  fireEvent.click(create());
+  await screen.findByText(/Starting the Sandbox/);
+  current = { ...running, status: "cancelled", phase: null, can_cancel: false, poll_after_seconds: null,
+    reason: recovered ? null : "creation_cancellation_unavailable", check_first: true,
+    slot_reason: recovered ? "cma_sandbox_slot_held" : null,
+    agent_id: recovered ? null : "writer" };
+  fireEvent.click(button("Cancel"));
+  if (recovered) {
+    await screen.findByText(/An earlier creation still holds/);
+    current = { ...current, slot_reason: null, agent_id: "writer" };
+    await act(() => vi.advanceTimersByTimeAsync(60000));
+  }
+  expect(await screen.findByText("writer")).toBeVisible();
+  expect(screen.getByText("CMA reported an agent. Linking stopped.")).toBeVisible();
+  expect(screen.queryByText(/Creation may still finish/)).toBeNull();
+  expect(screen.getByText(/CMA agent ID/)).toBeVisible();
+  expect(screen.getByText("Use one I already have")).toBeVisible();
+  expect(screen.queryByText("Create again")).toBeNull();
+  await act(() => vi.advanceTimersByTimeAsync(120000));
+  expect(progressReads()).toBe(recovered ? 1 : 0);
+  expect(writes.map(w => w.path)).toEqual([base, base + "/job/cancel"]);
+});
+
+it("waits for a held expired job to prove absence before offering a fresh confirmation", async () => {
+  await startCredentialWait();
+  current = { ...running, status: "failed", phase: null, reason: "expired", check_first: true,
+    can_cancel: false, poll_after_seconds: null, slot_reason: "cma_sandbox_slot_held" };
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  await screen.findByText(/An earlier creation still holds/);
+  expect(screen.queryByText("Create again")).toBeNull();
+  current = { ...current, slot_reason: null, check_first: false };
+  await act(() => vi.advanceTimersByTimeAsync(60000));
+  await screen.findByText("Request expired");
+  await act(() => vi.advanceTimersByTimeAsync(120000));
+  expect(progressReads()).toBe(2);
+  expect(screen.queryByText(/An agent may already exist/)).toBeNull();
+  await createWithFreshKey();
+  expect(writes).toHaveLength(2);
+});
+
+it.each([false, true])("keeps the expiry warning only for an uncertain sign-in wait (%s)", async uncertain => {
+  await startCredentialWait();
+  current = { ...running, status: "failed", phase: null, reason: "expired", check_first: uncertain,
+    can_cancel: false, poll_after_seconds: null };
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  if (uncertain) {
+    expect(await screen.findByRole("alert")).toHaveTextContent("The request expired. Check CMA before trying again.");
+    expect(screen.getByText(/An agent may already exist/)).toBeVisible();
+    expect(screen.queryByText("Create again")).toBeNull();
+    return;
+  }
+  expect(await screen.findByText("Request expired")).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByText(/An agent may already exist/)).toBeNull();
+  await createWithFreshKey();
+  expect(writes).toHaveLength(2);
+});
+
 it("shows the ID from a failed operation before another creation", async () => {
   current = { ...running, status: "failed", reason: "cma_creation_failed", agent_id: "agent-from-failure",
     poll_after_seconds: null, can_cancel: false, check_first: true };
