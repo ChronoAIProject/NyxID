@@ -7775,50 +7775,116 @@ async fn machine_discovery_definitions(
     }
 }
 
-/// NyxAgent serializes the whole MCP result and truncates it at 10,000 chars.
-/// Bound the escaped wire result in bytes (also safe for multi-byte text), keep
-/// complete schemas for the best matches, and explicitly report omitted rows.
+/// NyxAgent's limit includes the second round of escaping inside the MCP envelope.
 fn bounded_chat_search_result(mut result: serde_json::Value) -> String {
-    loop {
-        let text = result.to_string();
-        let wire =
-            serde_json::json!({"content": [{"type": "text", "text": &text}], "isError": false});
-        if wire.to_string().len() <= 10_000 {
-            return text;
-        }
-        result["truncated"] = serde_json::json!(true);
-        result["hint"] = serde_json::json!(
-            "Call a matching tool with nyx__call_tool. For more matches, narrow the query; tools/list provides complete input schemas."
-        );
-        let matches = result["matches"].as_array_mut().expect("search matches");
-        if matches.len() > 1 {
-            matches.pop();
-        } else if matches
-            .first()
-            .is_some_and(|tool| tool["input_schema_omitted"] == true)
-        {
-            // Even the compact metadata failed the escaped wire budget (for
-            // example a corrupt legacy tool name). Always make progress.
-            matches.clear();
-        } else if let Some(tool) = matches.first_mut() {
-            // A single schema can exceed the entire budget. Do not fabricate a
-            // partial JSON Schema or pretend no tool matched.
-            tool.as_object_mut()
-                .expect("tool match")
-                .remove("inputSchema");
-            tool["input_schema_omitted"] = serde_json::json!(true);
-            if let Some(description) = tool["description"].as_str() {
-                tool["description"] =
-                    serde_json::json!(description.chars().take(512).collect::<String>());
-            }
-            // Names are normally bounded by service/endpoint validation. A
-            // corrupt legacy row must not make this loop unbounded either.
-            if tool["name"].as_str().is_some_and(|name| name.len() > 1024) {
-                matches.clear();
-            }
-        }
-        result["count"] = serde_json::json!(result["matches"].as_array().unwrap().len());
+    use serde_json::{Value, json};
+
+    const LIMIT: usize = 10_000;
+    const RESERVE: usize = 1_200;
+    const SHORT_ROWS: usize = 8;
+
+    let wire_len = |body: &Value| {
+        json!({"content": [{"type": "text", "text": body.to_string()}], "isError": false})
+            .to_string()
+            .len()
+    };
+    result["omitted"] = json!(0);
+    if wire_len(&result) <= LIMIT {
+        return result.to_string();
     }
+
+    let ranked = std::mem::take(result["matches"].as_array_mut().expect("search matches"));
+    let total = ranked.len();
+    result["truncated"] = json!(true);
+    result["hint"] = json!(
+        "Call a matching tool with nyx__call_tool. For more matches, narrow the query. tools/list provides complete input schemas."
+    );
+    let row_len = |row: &Value| json!(row.to_string()).to_string().len() - 2;
+    let preview = |tool: &Value| {
+        let line = tool["description"]
+            .as_str()
+            .and_then(|text| text.lines().next())
+            .unwrap_or_default();
+        json!({
+            "name": tool["name"], "description": line,
+            "hint": "Search this exact name for its input."
+        })
+    };
+
+    // Reserve the largest possible counts before adding escaped rows and commas.
+    result["count"] = json!(total);
+    result["omitted"] = json!(total);
+    let mut remaining = LIMIT.saturating_sub(wire_len(&result));
+    let mut rows = Vec::new();
+    let mut ranked = ranked.into_iter();
+    while let Some(tool) = ranked.as_slice().first() {
+        let size = row_len(tool) + usize::from(!rows.is_empty());
+        if rows.is_empty() && size + RESERVE > remaining && tool.get("chat_access").is_none() {
+            result.as_object_mut().unwrap().remove("chat_access_hint");
+            remaining = LIMIT.saturating_sub(wire_len(&result));
+        }
+        if rows.is_empty() && size > remaining {
+            // A schema too large even on its own needs tools/list.
+            let mut tool = ranked.next().unwrap();
+            tool.as_object_mut().unwrap().remove("inputSchema");
+            tool["input_schema_omitted"] = json!(true);
+            if let Some(text) = tool["description"].as_str() {
+                tool["description"] = json!(text.chars().take(512).collect::<String>());
+            }
+            if let Some(left) = remaining.checked_sub(row_len(&tool)) {
+                remaining = left;
+                rows.push(tool);
+            }
+            break;
+        }
+        if size + RESERVE > remaining {
+            if !rows.is_empty() {
+                break;
+            }
+            let needed: usize = ranked
+                .as_slice()
+                .iter()
+                .skip(1)
+                .take(SHORT_ROWS)
+                .map(|tool| row_len(&preview(tool)) + 1)
+                .sum();
+            if size + needed > remaining {
+                break;
+            }
+        }
+        remaining -= size;
+        rows.push(ranked.next().unwrap());
+    }
+    let summaries = ranked.as_slice().iter().take(SHORT_ROWS).map(preview);
+    let count = summaries.len();
+    for (i, mut row) in summaries.enumerate() {
+        let budget = remaining / (count - i);
+        let comma = usize::from(!rows.is_empty());
+        let mut size = row_len(&row) + comma;
+        if size > budget {
+            let line = row["description"].as_str().unwrap();
+            let end = line
+                .len()
+                .saturating_sub(size - budget)
+                .max(16)
+                .min(line.len());
+            row["description"] = json!(&line[..line.floor_char_boundary(end)]);
+            size = row_len(&row) + comma;
+        }
+        if size > remaining {
+            break;
+        }
+        remaining -= size;
+        rows.push(row);
+    }
+    result["count"] = json!(rows.len());
+    result["omitted"] = json!(total - rows.len());
+    result["matches"] = Value::Array(rows);
+    if wire_len(&result) > LIMIT {
+        // Malformed ancillary metadata may itself exceed the envelope.
+        return json!({"matches": [], "count": 0, "omitted": total, "truncated": true}).to_string();
+    }
+    result.to_string()
 }
 
 async fn handle_meta_search(
@@ -7916,6 +7982,14 @@ async fn handle_meta_search(
     } else {
         Vec::new()
     };
+    if auth.chat.is_some()
+        && !exact_service_id_query
+        && let Some(index) = ranked_candidates
+            .iter()
+            .position(|tool| tool.name.eq_ignore_ascii_case(query.trim()))
+    {
+        ranked_candidates = vec![ranked_candidates.swap_remove(index)];
+    }
     if auth
         .chat
         .as_ref()

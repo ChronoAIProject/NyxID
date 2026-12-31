@@ -219,11 +219,12 @@ pub(crate) fn description(name: &str) -> &'static str {
         ),
         CREATE => concat!(
             "Ask an agent to do a new task. Hand off work, assign an issue or delegate a ticket.\n",
-            "Start one workspace goal per call, up to 10 independent goals per message. In chat omit agent_id to give work to the appointed coordinator or NyxBot. Only workers may assign parts to an eligible agent_id. Keep related parts together. Use copy_input, not_before, due_at, max_attempts, max_returns or up to five predecessors. For review set reviewer on the same item. Changes return to its writer. Never create separate review or repair work. Report each title with its key and Map link or pending receipt. Never poll or repeat a pending create."
+            "Use guild_list_workspaces to see which workspace allows goals. Start one goal per call, up to 10 independent goals per message. In chat omit agent_id to give work to the coordinator or NyxBot. Only workers may assign parts to an eligible agent_id. Keep related parts together. Use copy_input, not_before, due_at, max_attempts, max_returns or up to five predecessors. Set reviewer on the same item. Changes return to its writer. Never create separate review or repair work. Report each title with its key and Map link or pending receipt. Never poll or repeat a pending create."
         ),
-        "guild_list_agents" => {
+        "guild_list_agents" => concat!(
+            "See who leads each department.\n",
             "List agents, capabilities, expected_values support and load. In private owner chat, eligible is for the person. Use view=departments for leads, members and rules before creating a goal or explaining a department. During assigned work, eligible is for this agent and departments are included. Read them first. Join continued rows by ID. Use belongs_to to distinguish agents with the same name. Only say a computer is offline when the waiting note says so. Last seen is for display only. Use include_unavailable to explain exclusions. Follow next_cursor with the same options."
-        }
+        ),
         "guild_list_open_work" => concat!(
             "See who is working on what.\n",
             "Use finished for closed tasks, private timing for counts, mean and median by agent or department. q searches all states by title words or exact key. Say what you searched. Private costs use month (UTC YYYY-MM) and by. Keep filters with next_cursor. Lead with waiting_for_you. Schedules are read-only. In private owner chat use nyxid__workspace_answer {} for asks, choices and drafts for confirmation. Report actions, reviews, limits (scope, used, maximum, room_again, settings link) and partial or failed reads. Never infer inactivity from those or chat."

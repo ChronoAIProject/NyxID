@@ -3403,7 +3403,7 @@ fn fixed_tool_title(name: &str) -> Option<&'static str> {
         "nyxid__guild_list_agents" => "List workspace agents",
         "nyxid__guild_get_work" => "Read workspace work",
         "nyxid__guild_list_open_work" => "Check workspace progress and blockers",
-        "nyxid__guild_create_work" => "Delegate work on a workspace task or issue",
+        "nyxid__guild_create_work" => "Delegate a task or issue",
         "nyxid__draft_workspace" => "Draft a team or add an agent",
         "nyxid__guild_list_contacts" => "List workspace contacts",
         "nyxid__guild_send_message" => "Send a workspace message",
@@ -9077,26 +9077,29 @@ const FILLER_WORDS: &[&str] = &[
 
 /// Shared word matching and ranking for service and native tool discovery.
 pub struct ToolSearch {
+    query: String,
     tokens: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ToolRank {
+    exact: bool,
     matched: usize,
-    named: usize,
-    summary: usize,
     identifier: usize,
+    title: usize,
+    summary: usize,
 }
 
 impl ToolSearch {
     pub fn new(query: &str) -> Self {
-        let tokens: Vec<String> = query
-            .to_lowercase()
+        let query = query.trim().to_lowercase();
+        let mut tokens: Vec<_> = query
             .split(|c: char| !c.is_alphanumeric())
             .filter(|token| !token.is_empty() && !FILLER_WORDS.contains(token))
             .map(str::to_owned)
             .collect();
-        Self { tokens }
+        tokens.sort_by_key(|token| std::cmp::Reverse(token.len()));
+        Self { query, tokens }
     }
     pub(crate) fn matches_all(&self, name: &str, description: &str) -> bool {
         !self.tokens.is_empty()
@@ -9117,7 +9120,7 @@ impl ToolSearch {
             ("", "")
         };
         let mut matched = 0;
-        let mut in_name = 0;
+        let mut in_name = Vec::new();
         let mut in_title = 0;
         let mut in_summary = 0;
         for token in &self.tokens {
@@ -9125,21 +9128,31 @@ impl ToolSearch {
                 text.split(|c: char| !c.is_alphanumeric())
                     .any(|word| word.eq_ignore_ascii_case(token))
             };
-            let identifier = name.contains(token.as_str());
-            let titled = has_word(title);
+            // A single "workspace" matches both query words in "workspace work",
+            // but only earns one name hit. Match the longer word first.
+            let mut identifier = false;
+            for (start, word) in name.match_indices(token.as_str()) {
+                identifier = true;
+                let end = start + word.len();
+                if in_name.iter().all(|&(a, b)| b <= start || a >= end) {
+                    in_name.push((start, end));
+                    break;
+                }
+            }
+            let titled = !identifier && has_word(title);
             if !identifier && !titled && !description.contains(token.as_str()) {
                 continue;
             }
             matched += 1;
-            in_name += usize::from(identifier);
             in_title += usize::from(titled);
             in_summary += usize::from(has_word(summary));
         }
         (self.tokens.is_empty() || matched > 0).then_some(ToolRank {
+            exact: name == self.query,
             matched,
-            named: in_name.max(in_title),
+            identifier: in_name.len(),
+            title: in_title,
             summary: in_summary,
-            identifier: in_name,
         })
     }
 }
@@ -9223,13 +9236,6 @@ pub fn rank_search_candidates(
         })
         .collect();
     ranked.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
-    // Keep a direct operation lookup first even if a display name ties it.
-    if let Some(index) = ranked
-        .iter()
-        .position(|(rank, _)| rank.identifier == matcher.tokens.len())
-    {
-        ranked[..=index].rotate_right(1);
-    }
     ranked
         .into_iter()
         .take(MAX_SEARCH_RESULTS)
@@ -13249,6 +13255,14 @@ mod tests {
         let summary = query.rank("nyxid__other", "Add an agent.\nUse a card.");
         assert!(query.rank("nyxid__create_schedule", "") > title);
         assert!(title > summary);
+
+        for query in ["work workspace", "workspace work"] {
+            let matcher = ToolSearch::new(query);
+            let one = matcher.rank("svc__workspace", "").unwrap();
+            assert_eq!(one.identifier, 1);
+            assert_eq!(one.matched, 2);
+            assert!(matcher.rank("svc__workspace_work", "").unwrap() > one);
+        }
 
         let services = [make_service(
             "svc",

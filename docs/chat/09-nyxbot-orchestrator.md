@@ -146,13 +146,23 @@ collaboration-group, channel-chat and machine-setup tools, `update_settings` (ow
 settings, only when asked) and `channel_setup_guide` (the built-in channel setup
 procedure).
 
-`nyx__search_tools` counts query words in the tool identifier, native title
-and description. For equal totals it prefers the most matches in a single
-name (identifier or title). Whole words in a native tool's summary line
-break remaining ties. Chat keeps a tool whose identifier matches every
-query word first. With GitHub connected, “issue” lists repository issues
-first and also offers workspace work. “Schedule” starts with personal
+`nyx__search_tools` ranks by the number of query words matched. Ties favor
+non-overlapping matches in the tool identifier, then additional words in
+the native title, then whole words in the native summary. For example,
+“work” and “workspace” together score once against `workspace` in a name.
+With GitHub connected, “issue” shows repository operations before the
+workspace tool. “Schedule” starts with personal
 scheduling, while “make a schedule” finds workspace scheduling.
+
+Chat replies fit 10,000 bytes including the escaped MCP envelope. When the
+full results exceed that limit, chat reserves 1,200 bytes for up to eight
+short rows. The first definition stays complete if it fits alongside those
+rows. Each short row shows the name, a preview of the first description
+line and a hint. Search the exact name to get that tool's input schema.
+If a single schema is too large, `input_schema_omitted` flags the missing
+schema and the hint points to `tools/list` for the
+full definition. `count` includes short rows. `omitted` counts ranked matches
+left out of the reply. `truncated` marks any shortened reply.
 
 [Workspace goals and live facts](14-guild.md#work-and-return-routing) use
 the actor-specific workspace tools. In a private chat, personal NyxBot can

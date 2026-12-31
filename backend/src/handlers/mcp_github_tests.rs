@@ -172,13 +172,28 @@ async fn private_workspace_search_with_github_fits_the_chat_budget() {
         ("new task", &[create]),
         ("new goal", &[create]),
         ("new work", &[create]),
-        ("issue", &["personal__list_repo_issues", create]),
+        (
+            "issue",
+            &[
+                "personal__list_repo_issues",
+                "personal__create_issue",
+                "personal__create_issue_comment",
+                "personal__list_issue_comments",
+                "personal__get_issue",
+                "personal__update_issue",
+                "personal__search_issues",
+                create,
+            ],
+        ),
         ("ticket", &[create]),
         ("who is working on what", &["nyxid__guild_list_open_work"]),
         ("what is waiting for me", &[answer]),
         ("what needs me", &[answer]),
         ("what do you need from me", &[answer]),
-        ("add an agent", &[draft]),
+        (
+            "add an agent",
+            &["nyxid__set_agent_sharing", "nyxid__set_agent_skills", draft],
+        ),
         ("add a department", &[draft]),
         ("change the coordinator", &[draft]),
         ("make a schedule", &["nyxid__workspace_recurring"]),
@@ -201,6 +216,8 @@ async fn private_workspace_search_with_github_fits_the_chat_budget() {
             let name = &short["name"];
             let lookup = direct_call(&f, &auth, "nyx__search_tools", json!({"query":name})).await;
             let full = result(lookup, false).await;
+            assert_eq!(full["count"], 1);
+            assert_eq!(full["omitted"], 0);
             assert_eq!(full["matches"][0]["name"], *name);
             assert!(full["matches"][0]["inputSchema"].is_object());
         }
@@ -208,10 +225,10 @@ async fn private_workspace_search_with_github_fits_the_chat_budget() {
             .as_array()
             .unwrap()
             .iter()
-            .take(3.max(required.len()))
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        if names.first() != required.first() || !required.iter().all(|name| names.contains(name)) {
+        let top = &names[..names.len().min(3.max(required.len()))];
+        if top.first() != required.first() || !required.iter().all(|name| top.contains(name)) {
             misses.push(format!("{query:?} expected {required:?}, got {names:?}"));
         }
     }
