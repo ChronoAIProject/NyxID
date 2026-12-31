@@ -90,7 +90,7 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
   if (popup && decision.isSuccess) {
     const action = decision.variables.decision;
     const result = decision.data.status;
-    if (action === "approve" && result === "saved") {
+    if (action === "approve" && result === "saved" && data.status === "saved") {
       return <PopupDone message={t("Saved. Waiting for the workspace to confirm the change.")} />;
     }
     if ((action === "decline" && result === "declined")

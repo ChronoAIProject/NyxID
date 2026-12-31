@@ -411,14 +411,7 @@ async fn specialist_request_waits_without_stopping_the_running_turn() {
                     assert!(check_turn(db, &thread).await.is_err());
                     let (signal, mut wake) = broadcast::channel(1);
                     let (_lease, current) = tokio::sync::watch::channel(session);
-                    let mut run = Box::pin(execute(
-                        state,
-                        db,
-                        store::owned(db, &row).await.unwrap(),
-                        &driver,
-                        &mut wake,
-                        current,
-                    ));
+                    let mut run = Box::pin(execute(state, db, held, &driver, &mut wake, current));
                     assert!(
                         tokio::time::timeout(Duration::from_millis(200), &mut run)
                             .await
