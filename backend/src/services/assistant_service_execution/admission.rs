@@ -214,8 +214,12 @@ impl Admission {
         if let Some(binding) = &self.shared_detached {
             crate::services::shared_agent_transport::revalidate(db, binding).await?;
         }
-        let service =
-            crate::services::user_service_service::find_user_service_by_id(db, connection)
+        let compare = self.operation_identity["kind"] == "raw_inference"
+            && self.async_continuation.is_none()
+            && self.api_key_id == self.chat.api_key_id
+            && self.job_id.is_none();
+        let (service, inputs) =
+            super::authority::current_connection(db, connection, compare.then_some(&self.chat))
                 .await?
                 .ok_or_else(|| AppError::NotFound("Service unavailable".into()))?;
         if let Some(original) = self
@@ -344,8 +348,10 @@ impl Admission {
             && self.api_key_id == self.chat.api_key_id
             && service.user_id == self.chat.user_id
         {
-            super::authority::direct_binding_matches(db, service, &self.chat, model, expected)
-                .await?
+            super::authority::direct_binding_matches(
+                db, service, &self.chat, model, inputs, expected,
+            )
+            .await?
         } else if model {
             super::authority::model_bindings_match(db, connection, &self.chat, expected).await?
         } else {

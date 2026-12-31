@@ -3505,6 +3505,53 @@ fn box_resolution_future<F: std::future::Future>(
     Box::pin(make())
 }
 
+/// Keep the common platform route's catalog, endpoint and absence of
+/// provider overrides in one fresh read. An explicit requirement still goes
+/// through primary_requirement_filter, including its selection semantics.
+#[derive(serde::Deserialize)]
+struct PlatformRoute {
+    catalog: DownstreamService,
+    endpoint: UserEndpoint,
+}
+
+async fn platform_route(
+    db: &mongodb::Database,
+    service: &UserService,
+    owner: &str,
+) -> AppResult<Option<PlatformRoute>> {
+    let Some(id) = service.catalog_service_id.as_deref() else {
+        return Ok(None);
+    };
+    if super::platform_key_service::binding(service) != "platform"
+        || service.source.as_deref() != Some(AUTO_PROVISION_SOURCE)
+    {
+        return Ok(None);
+    }
+    let pipeline = [
+        doc! {"$match":{"_id":id,"platform_key":{"$ne":null}}},
+        doc! {"$replaceWith":{"catalog":"$$ROOT"}},
+        doc! {"$lookup":{"from":crate::models::service_provider_requirement::COLLECTION_NAME,
+        "pipeline":[{"$match":{"service_id":id}},{"$limit":1},{"$project":{"_id":1}}],"as":"requirements"}},
+        doc! {"$match":{"requirements.0":{"$exists":false}}},
+        doc! {"$lookup":{"from":USER_ENDPOINTS,"pipeline":[{"$match":{"_id":&service.endpoint_id}}],"as":"endpoint"}},
+        doc! {"$unwind":"$endpoint"},
+        doc! {"$match":{"$expr":{"$lt":[{"$bsonSize":"$$ROOT"},16*1024*1024]}}},
+    ];
+    let route = db
+        .collection::<mongodb::bson::Document>(DOWNSTREAM_SERVICES)
+        .aggregate(pipeline)
+        .with_type::<PlatformRoute>()
+        .await?
+        .try_next()
+        .await?;
+    if let Some(row) = &route {
+        // Same eligibility as eligible_auto_catalog. The later actor checks
+        // and credential materialization still run for this exact revision.
+        super::platform_key_service::require(db, &row.catalog, owner).await?;
+    }
+    Ok(route)
+}
+
 async fn finish_resolution(
     db: &mongodb::Database,
     encryption_keys: Option<&EncryptionKeys>,
@@ -3546,9 +3593,14 @@ async fn finish_resolution(
             })
     };
     // Keep eligibility refusals ahead of endpoint errors.
-    let (catalog, endpoint) = tokio::join!(Box::pin(catalog), endpoint);
-    let catalog = catalog?;
-    let mut endpoint = endpoint?;
+    let (catalog, mut endpoint, no_requirement) = if let Some(route) =
+        Box::pin(platform_route(db, &user_service, effective_owner_id)).await?
+    {
+        (Some(route.catalog), route.endpoint, true)
+    } else {
+        let (catalog, endpoint) = tokio::join!(Box::pin(catalog), endpoint);
+        (catalog?, endpoint?, false)
+    };
     let apex_catalog = catalog.as_ref();
     let mut resolution = box_resolution_future(|| async move {
     let materialize_credentials = credential_resolution.materialize_credentials && !defer_org;
@@ -3611,8 +3663,10 @@ async fn finish_resolution(
         }
         let (auth_method, auth_key_name) = if no_auth {
             ("none".into(), String::new())
-        } else {
-            box_resolution_future(|| super::platform_key_service::effective_auth(db, catalog_service)).await?
+        } else if no_requirement {
+                super::platform_key_service::auth_from_requirement(catalog_service,None)?
+            } else {
+                box_resolution_future(|| super::platform_key_service::effective_auth(db, catalog_service)).await?
         };
         // Catalog material belongs to the exact connection owner. Sharing adds
         // the recipient's audience ceiling; neither principal can lend the

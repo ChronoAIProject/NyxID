@@ -745,14 +745,16 @@ async fn platform_model_case(change: Option<ModelChange>) {
         .unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
     let router = super::super::curation_tests::router(&f.state);
-    let request = axum::http::Request::post(format!("/api/v1/proxy/s/{}/responses", model.slug))
-        .header("authorization", format!("Bearer {}", key.as_str()))
-        .header("content-type", "application/json")
-        .body(axum::body::Body::from(
-            json!({"model":"gpt-5.6-sol","input":"hello","store":false}).to_string(),
-        ))
-        .unwrap();
-    let pending = ADMISSION.scope((), router.oneshot(request));
+    let request = || {
+        axum::http::Request::post(format!("/api/v1/proxy/s/{}/responses", model.slug))
+            .header("authorization", format!("Bearer {}", key.as_str()))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({"model":"gpt-5.6-sol","input":"hello","store":false}).to_string(),
+            ))
+            .unwrap()
+    };
+    let pending = ADMISSION.scope((), router.clone().oneshot(request()));
     tokio::pin!(pending);
     let wallets = db.collection::<BillingWallet>("billing_wallet");
     let meters = db.collection::<Document>("usage_meter");
@@ -820,6 +822,21 @@ async fn platform_model_case(change: Option<ModelChange>) {
         .await
         .unwrap();
     let observed = std::mem::take(&mut *commands.lock().unwrap());
+    if change.is_none() {
+        verify_projection_reads(&observed, true);
+        for _ in 0..2 {
+            let response = ADMISSION
+                .scope((), router.clone().oneshot(request()))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            axum::body::to_bytes(response.into_body(), 1_000_000)
+                .await
+                .unwrap();
+            let repeat = std::mem::take(&mut *commands.lock().unwrap());
+            verify_projection_reads(&repeat, false);
+        }
+    }
     server.abort();
     if let Some(change) = change {
         assert!(status.is_client_error(), "{change:?}: {status}");
@@ -864,18 +881,18 @@ async fn platform_model_case(change: Option<ModelChange>) {
     // Authentication through the final send guards, including both consent
     // and owner route persistence. Pool scheduling can vary the depth.
     // Two reads look for another connection to the same platform model.
-    assert!(observed.started.len() <= 218, "{observed:?}");
+    assert!(observed.started.len() <= 197, "{observed:?}");
     // Only persisted consent needs a mode. Budget both find and aggregate
     // commands so a return to repeated standalone reads is visible.
     for (name, budget) in [
         ("find assistant_settings", 1),
         ("find api_keys", 14),
-        ("find user_services", 23),
+        ("find user_services", 15),
         ("find assistant_agent_credentials", 2),
-        ("aggregate assistant_agent_credentials", 12),
+        ("aggregate assistant_agent_credentials", 4),
         // The initial execution binding now uses the same catalog join.
         ("aggregate downstream_services", 9),
-        ("find user_endpoints", 6),
+        ("find user_endpoints", 1),
     ] {
         let reads = observed
             .started
@@ -884,6 +901,48 @@ async fn platform_model_case(change: Option<ModelChange>) {
             .count();
         assert!(reads <= budget, "{name}: {reads} > {budget}");
     }
+    eprintln!("{observed:?}");
+}
+
+fn verify_projection_reads(observed: &Commands, first: bool) {
+    assert!(observed.sent && observed.pending.is_empty());
+    let ops = &observed.started;
+    let at = |cmd: &str| {
+        ops.iter()
+            .position(|(_, v)| v == cmd)
+            .unwrap_or_else(|| panic!("missing {cmd}: {observed:?}"))
+    };
+    let start = at("aggregate user_services");
+    let input = at("find assistant_service_execution");
+    assert!(
+        input - start <= 9,
+        "initial target resolution: {observed:?}"
+    );
+    // After reservation the only commands up to the marker are the first
+    // independent guard. The second guard ends at its live comparison.
+    let reserved = at("insert usage_meter");
+    let commit = ops
+        .iter()
+        .enumerate()
+        .skip(reserved)
+        .find(|(_, (_, c))| c.starts_with("commitTransaction"))
+        .unwrap()
+        .0;
+    let marker = at("update usage_meter");
+    assert!(marker - commit - 1 <= 12, "pre-mark: {observed:?}");
+    let last = ops
+        .iter()
+        .rposition(|(_, c)| c == "aggregate user_services")
+        .unwrap();
+    assert!(
+        last > marker && last - marker <= 12,
+        "pre-send: {observed:?}"
+    );
+    let total = ops
+        .iter()
+        .filter(|(_, c)| c.starts_with("aggregate user_services"))
+        .count();
+    assert_eq!(total, if first { 8 } else { 7 }, "{observed:?}");
     // The final guard brackets credential resolution with two live reads.
     let forwarded = observed
         .started
@@ -893,7 +952,7 @@ async fn platform_model_case(change: Option<ModelChange>) {
     assert_eq!(
         observed.started[forwarded + 1..]
             .iter()
-            .filter(|(_, cmd)| cmd == "aggregate downstream_services")
+            .filter(|(_, cmd)| cmd == "aggregate user_services")
             .count(),
         2
     );
