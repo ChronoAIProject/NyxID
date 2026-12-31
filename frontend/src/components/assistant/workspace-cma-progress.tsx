@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { accountKey, type Board } from "@/hooks/use-assistant-workspaces";
@@ -84,6 +84,7 @@ export function CreationProgress({ board, view, back, existing, fromList, releas
   const path = "/" + job;
   const key = [...creationKey(board), job];
   const schema = progress.refine(data => data.job === job);
+  const held = useRef<{ job: string; start: number } | null>(null);
   const action = useMutation({
     retry: false, gcTime: 0,
     onMutate: () => client.cancelQueries({ queryKey: key, exact: true }),
@@ -101,7 +102,15 @@ export function CreationProgress({ board, view, back, existing, fromList, releas
     queryFn: ({ signal }) => request(client, board, path, schema, { signal }),
     refetchIntervalInBackground: true,
     refetchInterval: ({ state }) => {
-      const delay = state.data?.poll_after_seconds;
+      let delay = state.data?.poll_after_seconds;
+      if (state.data?.slot_reason === "cma_sandbox_slot_held" &&
+        (state.data.status === "cancelled" || (state.data.status === "failed" && state.data.reason === "expired"))) {
+        // Count completed reads, including failures, from cancellation or expiry.
+        const reads = state.dataUpdateCount + state.errorUpdateCount;
+        if (held.current?.job !== job) held.current = { job, start: reads };
+        if (reads - held.current.start >= 15) return false;
+        delay = 60;
+      }
       if (delay == null) return false;
       return Math.max(delay, state.error instanceof ApiError ? state.error.retryAfter ?? 0 : 0) * 1000;
     },
@@ -114,12 +123,13 @@ export function CreationProgress({ board, view, back, existing, fromList, releas
   const checkFirst = !!(row?.check_first || row?.slot_reason || row?.reason === "creation_cancellation_unavailable" ||
     (row?.agent_id && row.status !== "ready" && done));
   const again = !fromList && !checkFirst && (row?.status === "failed" || row?.status === "cancelled");
+  const expired = row?.status === "failed" && row.reason === "expired" && !checkFirst;
   const { user, revision, workspace } = board;
   useEffect(() => {
     if (!done) return;
     for (const list of ["agents", "connections", "cma-agents"])
       void client.invalidateQueries({ queryKey: [...accountKey({ user, revision }), workspace, list] });
-  }, [client, done, user, revision, workspace]);
+  }, [client, done, row?.agent_id, user, revision, workspace]);
   const refusedCancel = action.error instanceof ApiError && action.error.status === 409 && action.variables === null;
   const error = query.error ?? (row?.reason === "cma_agent_deleted" && deletedOnReview(action.error) ? null : action.error);
   const limited = useRetryAfter(error);
@@ -130,12 +140,13 @@ export function CreationProgress({ board, view, back, existing, fromList, releas
         {row.reason === "session_review_required" ? t("Continue") : row.action === "review" ? t("Review permission") : row.action === "sign_in" ? t("Sign in to CMA") : statusLabel(row.status)}
       </StepTitle>
       <p className="type-body-strong"><bdi>{row.name}</bdi></p>
-      {row.status === "failed" && row.agent_id && <p>{t("CMA agent ID")} · <bdi>{row.agent_id}</bdi></p>}
+      {(row.status === "failed" || row.status === "cancelled") && row.agent_id && <p>{t("CMA agent ID")} · <bdi>{row.agent_id}</bdi></p>}
       <div role="status" className="space-y-1">
         {!done && <p>{observed(row)} {phaseLabel(row.phase)}</p>}
         {row.status === "ready" && <p className="text-done">{t("Your agent is ready to take work.")}</p>}
-        {row.status === "cancelled" && <p>{row.reason === "creation_cancellation_unavailable"
-          ? t("Linking stopped. Creation may still finish in CMA.") : t("Cancelled")}</p>}
+        {expired && <p>{t("Request expired")}</p>}
+        {row.status === "cancelled" && <p>{row.agent_id ? t("CMA reported an agent. Linking stopped.")
+          : row.reason === "creation_cancellation_unavailable" ? t("Linking stopped. Creation may still finish in CMA.") : t("Cancelled")}</p>}
         {row.expires_at && row.permission === "granted" && <p>{row.reason === "expired"
           ? t("Access was granted until {{date}}.", { date: when(row.expires_at) })
           : t("Permission ends {{date}}.", { date: when(row.expires_at) })}</p>}
@@ -144,7 +155,7 @@ export function CreationProgress({ board, view, back, existing, fromList, releas
         {row.slot_reason && <p>{reason(row.slot_reason)}</p>}
       </div>
       <p className="tabular-nums">{t("Time elapsed · {{seconds}} s", { seconds: row.elapsed_seconds })}</p>
-      {row.status === "failed" && <p role="alert">{row.reason === "expired" && row.agent_id
+      {row.status === "failed" && !expired && <p role="alert">{row.reason === "expired" && row.agent_id
         ? t("{{name}} exists in CMA. Setup timed out.", { name: row.name })
         : reason(row.reason) ?? t("Check CMA before trying again.")}</p>}
       {row.action === "sign_in" && <div className="space-y-2">

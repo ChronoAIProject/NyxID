@@ -64,6 +64,9 @@ pub struct CmaSetup {
     /// CMA requested sign-in before admission. Consumed on the next dispatch.
     #[serde(default)]
     pub credential_retry: bool,
+    /// Bound under the live lease when this job acquires a new Sandbox slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_generation: Option<i64>,
     pub reviewed_facts: Option<String>,
     pub reviewed_connects: Option<bool>,
     pub reviewed_choice: Option<String>,
