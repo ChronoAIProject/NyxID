@@ -25,6 +25,7 @@ const STEPS: &[&str] = &[
     "abandon_unforwarded",
     "funding_releases",
     "grant_expiry",
+    "credit_offers",
     "schedules",
     "grant_ledger",
     "ledger_anchor",

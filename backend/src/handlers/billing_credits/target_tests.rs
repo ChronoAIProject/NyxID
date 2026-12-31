@@ -64,6 +64,7 @@ fn grant_and_allowance_target_dtos_preserve_new_fields_and_legacy_defaults() {
             revoke_requested_by: None,
             id: "grant".into(),
             batch_id: "batch".into(),
+            offer_id: None,
             schedule_origin: None,
             recipient_user_id: "person".into(),
             target_kind: grant.target_kind,
@@ -101,7 +102,7 @@ fn grant_and_allowance_target_dtos_preserve_new_fields_and_legacy_defaults() {
         assert!(legacy.target_org_ids.is_empty());
         assert!(legacy.target_group_ids.is_empty());
         let response =
-            serde_json::to_value(grant_response(grant.clone(), None, None).unwrap()).unwrap();
+            serde_json::to_value(grant_response(grant.clone(), None, None, now).unwrap()).unwrap();
         assert_eq!(response["target_kind"], kind);
         assert_eq!(response["target_org_ids"], json!(orgs));
         assert_eq!(response["target_group_ids"], json!(groups));

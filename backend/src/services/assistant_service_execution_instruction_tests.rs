@@ -253,9 +253,13 @@ async fn org_admission_stays_mode_sensitive_while_card_identity_ignores_mode() {
         .await
         .admission
         .unwrap();
-    let card_identity = org_card_binding(&f.state.db, &id, &f.chat.api_key_id)
-        .await
-        .unwrap();
+    let current = async || {
+        authority::admission_bindings(&f.state.db, &f.chat, &id, &ModelConsent::Absent, true)
+            .await
+            .unwrap()
+    };
+    let (execution, card_identity) = current().await;
+    assert_eq!(execution, admission.binding);
     assert_eq!(
         admission.binding,
         connection_binding(&f.state.db, &id, &f.chat.api_key_id)
@@ -268,12 +272,21 @@ async fn org_admission_stays_mode_sensitive_while_card_identity_ignores_mode() {
     mode(&f, AccessMode::AskEveryTime).await;
     assert!(admission.revalidate(&f.state.db, &id, None).await.is_err());
     // The organization card identity does not depend on the mode.
-    assert_eq!(
-        card_identity,
-        org_card_binding(&f.state.db, &id, &f.chat.api_key_id)
+    assert_eq!(card_identity, current().await.1);
+    let matches = async |stored: &str| {
+        authority::card_binding_matches(&f.state.db, &id, &f.chat.api_key_id, stored)
             .await
             .unwrap()
-    );
+    };
+    assert!(matches(&card_identity).await);
+    assert!(!matches(&execution).await);
+    f.state
+        .db
+        .collection::<Document>("user_services")
+        .update_one(doc! {"_id": &id}, doc! {"$inc":{"state_version":1_i64}})
+        .await
+        .unwrap();
+    assert!(!matches(&card_identity).await);
     f.state.db.drop().await.unwrap();
 }
 

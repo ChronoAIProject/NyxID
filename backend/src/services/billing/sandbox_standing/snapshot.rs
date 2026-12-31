@@ -202,7 +202,7 @@ pub(super) async fn evaluate(
     if !billed.is_empty() {
         let ids: Vec<_> = billed.iter().map(String::as_str).collect();
         unsupported = unsupported_allowances(db, tx, &settings.service_id, &ids).await?;
-        let mut filter = grants::active_for_user_filter("", at);
+        let mut filter = grants::active_for_user_filter("", Some(at));
         filter.insert("recipient_user_id", doc! {"$in":&ids});
         let mut cursor = db
             .collection::<CreditGrant>(GRANTS)

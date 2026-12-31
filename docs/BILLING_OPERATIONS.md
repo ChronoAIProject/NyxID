@@ -697,7 +697,10 @@ error code and the pass continues with independent later steps. The caller still
 receives one failed-pass result listing failed steps. Integrity's
 `billing_reconcile_steps` diagnostic shows each step's consecutive failed passes
 and database-time first/last failure; a successful attempt clears that step,
-while a drain/configuration skip preserves it. Status publication uses the existing
+while a drain/configuration skip preserves it. The `credit_offers` step keeps
+its last failure while offers are disabled, readiness is missing or accounting
+cutover is pending. A successful expiry update clears it even if no offers
+are due. Status publication uses the existing
 fenced release of the `billing:reconcile` lease and adds no database commands.
 Holders that predate reconcile status retain the checkpoint and keep their earlier
 stop-on-error behavior. Counts cover passes observed by holders that publish status.

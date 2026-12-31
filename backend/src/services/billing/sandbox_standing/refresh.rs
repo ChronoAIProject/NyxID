@@ -121,7 +121,7 @@ async fn recovered(
 ) -> AppResult<bool> {
     let active: Vec<CreditGrant> = db
         .collection::<CreditGrant>(GRANTS)
-        .find(grants::active_for_user_filter(&wallet.owner_id, at))
+        .find(grants::active_for_user_filter(&wallet.owner_id, Some(at)))
         .session(&mut *tx)
         .await?
         .stream(&mut *tx)

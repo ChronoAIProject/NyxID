@@ -231,6 +231,12 @@ pub enum AppError {
     #[error("Conflict: {0}")]
     Conflict(String),
 
+    #[error("Refresh the credit offer")]
+    CreditOfferConflict(&'static str),
+
+    #[error("This account cannot claim the offer")]
+    CreditOfferForbidden(&'static str),
+
     #[error("This Idempotency-Key already belongs to a creation attempt")]
     CreationConflict(CreationConflict),
 
@@ -1067,6 +1073,7 @@ impl AppError {
         matches!(
             self,
             Self::Forbidden(_)
+                | Self::CreditOfferForbidden(_)
                 | Self::ForbiddenWithGuidance { .. }
                 | Self::AssistantMissingAccess(_)
         )
@@ -1095,6 +1102,7 @@ impl AppError {
             }
             Self::OAuthAuthorityUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::Forbidden(_)
+            | Self::CreditOfferForbidden(_)
             | Self::ForbiddenWithGuidance { .. }
             | Self::AssistantMissingAccess(_) => StatusCode::FORBIDDEN,
             Self::CrashReportingUnavailable => StatusCode::NOT_FOUND,
@@ -1103,6 +1111,7 @@ impl AppError {
             Self::Conflict(_)
             | Self::AssistantActionRefusal(_)
             | Self::CreationConflict(_)
+            | Self::CreditOfferConflict(_)
             | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)
@@ -1373,12 +1382,14 @@ impl AppError {
             Self::Unauthorized(_) => 1001,
             Self::OAuthAuthorityUnavailable => 12900,
             Self::Forbidden(_)
+            | Self::CreditOfferForbidden(_)
             | Self::ForbiddenWithGuidance { .. }
             | Self::AssistantMissingAccess(_) => 1002,
             Self::NotFound(_) => 1003,
             Self::Conflict(_)
             | Self::AssistantActionRefusal(_)
             | Self::CreationConflict(_)
+            | Self::CreditOfferConflict(_)
             | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)
@@ -1696,12 +1707,15 @@ impl AppError {
             Self::RequestBodyTooLarge { .. } => "request_body_too_large",
             Self::Unauthorized(_) => "unauthorized",
             Self::OAuthAuthorityUnavailable => "oauth_authority_unavailable",
-            Self::Forbidden(_) | Self::ForbiddenWithGuidance { .. } => "forbidden",
+            Self::Forbidden(_)
+            | Self::CreditOfferForbidden(_)
+            | Self::ForbiddenWithGuidance { .. } => "forbidden",
             Self::AssistantMissingAccess(_) => "missing_access",
             Self::NotFound(_) => "not_found",
             Self::Conflict(_)
             | Self::AssistantActionRefusal(_)
             | Self::CreationConflict(_)
+            | Self::CreditOfferConflict(_)
             | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)
@@ -2052,6 +2066,9 @@ impl AppError {
             AppError::CmaSandboxSlotOccupied { details, .. } => Some(details.as_ref().clone()),
             AppError::SkillPublication(failure) => Some(serde_json::json!(failure)),
             AppError::CreationConflict(details) => Some(serde_json::json!(details)),
+            AppError::CreditOfferConflict(reason) | AppError::CreditOfferForbidden(reason) => {
+                Some(serde_json::json!({"reason": reason}))
+            }
             AppError::SkillsetConflict(reason) => Some(serde_json::json!({"reason": reason})),
             AppError::MemoryWrite(reason) => {
                 Some(serde_json::json!({"reason": reason, "category": reason.category()}))

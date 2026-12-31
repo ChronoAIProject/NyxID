@@ -633,6 +633,83 @@ async fn gift_race_split_replay_and_fractional_refund() {
 }
 
 #[tokio::test]
+async fn gift_expiring_between_plan_and_booking_retries_the_whole_fact() {
+    use crate::models::credit_grant::{COLLECTION_NAME as GRANTS, CreditGrant};
+    let f = fixture("sandbox_gift_deadline").await;
+    let (_, billing, event, _, _) = ready_fact(&f).await;
+    let id = event["event_id"].as_str().unwrap();
+    let grants = f.db.collection::<Document>(GRANTS);
+    let now = crate::services::billing::database_now(&f.db).await.unwrap();
+    let cap = Credits::from_pico(10_000_000).unwrap();
+    let mut first = gift(&f, cap);
+    first.insert("_id", "first");
+    first.insert("batch_id", "first-batch");
+    first.insert(
+        "expires_at",
+        bson::DateTime::from_chrono(now + Duration::minutes(5)),
+    );
+    let mut second = gift(&f, Credits::from_whole(1));
+    second.insert(
+        "expires_at",
+        bson::DateTime::from_chrono(now + Duration::minutes(10)),
+    );
+    grants
+        .insert_many([first.clone(), second.clone()])
+        .await
+        .unwrap();
+    let before = SettlementState::capture(&f).await;
+    let start = bson::DateTime::now().timestamp_millis();
+    // CPU has used the first gift when the memory share loses the second.
+    assert!(
+        sandbox_usage::application::EXPIRE_BEFORE_BOOKING
+            .scope("gift", billing.apply_sandbox_usage())
+            .await
+            .unwrap()
+    );
+    let held = raw_event_status(&f.db.collection(EVENTS), id).await;
+    assert_eq!(held.financial_status, FinancialStatus::Held);
+    assert_eq!(held.hold_reason.as_deref(), Some("internal_retry"));
+    assert!(held.next_attempt_at.timestamp_millis() >= start + 5_000);
+    before.assert_unchanged(&f).await;
+    assert_eq!(
+        grants
+            .find_one(doc! {"_id":"first"})
+            .await
+            .unwrap()
+            .unwrap(),
+        first
+    );
+    assert_eq!(
+        grants.find_one(doc! {"_id":"gift"}).await.unwrap().unwrap(),
+        second
+    );
+
+    // The simulated deadline rolled back too. Make it permanent for retry.
+    grants
+        .update_one(
+            doc! {"_id":"gift"},
+            doc! {"$set":{"expires_at":bson::DateTime::from_chrono(now)}},
+        )
+        .await
+        .unwrap();
+    retry_raw_event(&f, id).await;
+    assert!(billing.apply_sandbox_usage().await.unwrap());
+    assert_eq!(raw_status(&f, id).await, FinancialStatus::Applied);
+    let grants = f.db.collection::<CreditGrant>(GRANTS);
+    let first = grants
+        .find_one(doc! {"_id":"first"})
+        .await
+        .unwrap()
+        .unwrap();
+    let second = grants.find_one(doc! {"_id":"gift"}).await.unwrap().unwrap();
+    assert_eq!(first.service_limits[0].consumed, cap);
+    assert_eq!(second.remaining, second.amount);
+    assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 2_560_000);
+    assert!(!billing.apply_sandbox_usage().await.unwrap());
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn full_price_guard_precedes_gifts_and_grant_holds_are_quiet() {
     use super::raw_finance::hold_trace::HoldTrace;
     use tracing::instrument::WithSubscriber;

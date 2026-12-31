@@ -735,6 +735,7 @@ fn grants_for_recipients(
         .map(|recipient_user_id| CreditGrant {
             id: grant_id(&schedule.id, period.period_start, &recipient_user_id),
             batch_id: batch_id.clone(),
+            offer_id: None,
             schedule_origin: Some(CreditGrantScheduleOrigin {
                 schedule_id: schedule.id.clone(),
                 period_start: period.period_start,

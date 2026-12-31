@@ -37,6 +37,11 @@ mod funding;
 mod plan;
 use plan::{MetricPlan, plan_metric};
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(in crate::services::billing) static EXPIRE_BEFORE_BOOKING: &'static str;
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ApplicationContext<'a> {
     pub(super) event: &'a Event,

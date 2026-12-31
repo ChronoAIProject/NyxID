@@ -95,6 +95,7 @@
   "CMA cannot take workspace assignments yet.": "CMA 尚無法接收工作區任務。",
   "CMA continues automatically after you sign in.": "登入後，CMA 將自動繼續。",
   "CMA declined the request. Check your account in CMA.": "CMA 拒絕了請求。請在 CMA 中檢查你的帳戶。",
+  "CMA reported an agent. Linking stopped.": "CMA 已傳回代理程式資訊。已停止連結。",
   "Cannot take work yet": "暫時無法接收任務",
   "Capabilities unspecified": "未指定功能",
   "Change prefix and continue": "變更前綴並繼續",

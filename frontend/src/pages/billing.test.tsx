@@ -26,6 +26,7 @@ import {
 import { BillingPage } from "./billing";
 
 const mocks = vi.hoisted(() => ({
+  offers: vi.fn(),
   profile: vi.fn(),
   updateProfile: vi.fn(),
   syncProfile: vi.fn(),
@@ -76,6 +77,7 @@ vi.mock("@/hooks/use-billing", () => ({
   openStripePurchaseDocument: vi.fn(),
   createStripePortal: mocks.portal,
 }));
+vi.mock("@/hooks/use-credit-offers", () => ({ useCreditOffers: mocks.offers }));
 vi.mock("@/hooks/use-billing-benefits", () => ({
   useBillingBenefits: mocks.benefits,
 }));
@@ -213,6 +215,7 @@ function mockUsagePeriods(initialPeriod: string, rows: ReturnType<typeof row>[])
 beforeEach(() => {
   user = userEvent.setup({ delay: null });
   vi.resetAllMocks();
+  mocks.offers.mockReturnValue(query({ enabled: false, items: [] }));
   mocks.benefits.mockReturnValue(
     query({
       summary: {
@@ -336,6 +339,23 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     await act(() => history.forward());
     expect(await screen.findByRole("heading", { name: "Benefits & allowances" })).toBeVisible();
   });
+  it("links each claimable offer only on personal billing, without a claim action", async () => {
+    const id = crypto.randomUUID();
+    const item = { id, title: "Welcome credits", state: "claimable", amount: "1" };
+    mocks.offers.mockReturnValue(query({ enabled: true, items: [
+      item, { ...item, id: crypto.randomUUID(), title: "More credits" },
+      { ...item, id: crypto.randomUUID(), state: "claimed", title: "Past credits" },
+    ] }));
+    await renderPage("/billing");
+    expect(screen.getByRole("link", { name: /Welcome credits/ })).toHaveAttribute("href", `/credits/offers/${id}`);
+    expect(screen.getByRole("link", { name: /More credits/ })).toBeVisible();
+    expect(screen.queryByText("Past credits")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Claim" })).toBeNull();
+    await user.click(screen.getByRole("combobox", { name: "Billing owner" }));
+    await user.click(screen.getByRole("option", { name: "Merchant organization" }));
+    await waitFor(() => expect(screen.queryByText("Welcome credits")).toBeNull());
+  });
+
   it("selects only administered owners and scopes every view with URL history", async () => {
     const { history } = await renderPage("/billing");
     await user.click(screen.getByRole("combobox", { name: "Billing owner" }));

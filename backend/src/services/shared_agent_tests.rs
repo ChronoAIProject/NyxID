@@ -561,7 +561,10 @@ async fn shared_agent_write_rechecks_widening_and_requires_delegation_approval()
     f.state.db.drop().await.unwrap();
 }
 
-async fn publish(f: &Fixture, manager: bool) -> crate::models::assistant_agent::AssistantAgent {
+pub(super) async fn publish(
+    f: &Fixture,
+    manager: bool,
+) -> crate::models::assistant_agent::AssistantAgent {
     publish_named(f, manager, "shared-researcher").await
 }
 
@@ -1760,12 +1763,13 @@ fn shared_agent_adapter_withholds_absent_levels_and_uses_guest_effects() {
     assert!(!sharing::permits(Some(GuestAccess::Use), remote));
 }
 
-#[tokio::test]
-async fn shared_agent_consent_once_race_always_revoke_and_full_access() {
-    use super::shared_agent_consent as consent;
-    use crate::models::{assistant_sharing::ConsentDecision, user_service::UserService};
-    let f = Fixture::new("shared_agent_consent").await;
-    let agent = publish(&f, false).await;
+pub(super) async fn shared_service_chat(
+    f: &Fixture,
+    agent: &crate::models::assistant_agent::AssistantAgent,
+) -> (
+    super::assistant_acknowledgement_service::ChatAuthority,
+    String,
+) {
     let owner_connection = f.service(&f.admin, "owner-calendar").await;
     let actor_connection = f.service(&f.outsider, "my-calendar").await;
     let catalog = uuid::Uuid::new_v4().to_string();
@@ -1793,13 +1797,23 @@ async fn shared_agent_consent_once_race_always_revoke_and_full_access() {
         )
         .await
         .unwrap();
-    let row = team::home_thread_for(&f.state.db, &f.state.encryption_keys, &f.outsider, &agent)
+    let row = team::home_thread_for(&f.state.db, &f.state.encryption_keys, &f.outsider, agent)
         .await
         .unwrap();
     let row =
         super::assistant_authority_tests::pin_assignment(&f.state.db, &f.outsider, &row.id, None)
             .await;
     let chat = super::assistant_authority_tests::chat_for_row(&f.state, &f.outsider, &row).await;
+    (chat, actor_connection)
+}
+
+#[tokio::test]
+async fn shared_agent_consent_once_race_always_revoke_and_full_access() {
+    use super::shared_agent_consent as consent;
+    use crate::models::{assistant_sharing::ConsentDecision, user_service::UserService};
+    let f = Fixture::new("shared_agent_consent").await;
+    let agent = publish(&f, false).await;
+    let (chat, actor_connection) = shared_service_chat(&f, &agent).await;
     assert!(!chat.guest, "shared recipients never use the guest lane");
     assert!(super::assistant_service_execution::is_shared_chat(&chat));
     assert!(!super::assistant_service_execution::owner_model_route_allowed(&chat));

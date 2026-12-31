@@ -72,7 +72,7 @@ impl FactPlan {
                 .any(|m| m.previous.iter().any(|p| !p.grants.is_empty()))
             || db
                 .collection::<Document>(GRANTS)
-                .find_one(grants::active_for_user_filter(owner, Utc::now()))
+                .find_one(grants::active_for_user_filter(owner, None))
                 .projection(doc! {"_id":1})
                 .await?
                 .is_some())
@@ -87,9 +87,17 @@ impl FactPlan {
     ) -> Result<(), Error> {
         let owner = ctx.owner_id;
         let service = ctx.service_id;
-        let wallet = db
-            .collection::<BillingWallet>(WALLETS)
+        // Use the database clock for the shared planner and for reversals.
+        // A fast application clock must not discard a still-spendable gift.
+        #[derive(serde::Deserialize)]
+        struct FundingSnapshot {
+            wallet: BillingWallet,
+            now: bson::DateTime,
+        }
+        let FundingSnapshot { wallet, now } = db
+            .collection::<FundingSnapshot>(WALLETS)
             .find_one(doc! {"owner_id":owner,"balance_credits":{"$exists":true}})
+            .projection(doc! {"_id":0,"wallet":"$$ROOT","now":"$$NOW"})
             .session(&mut *tx)
             .await?
             .ok_or(Error::Unavailable)?;
@@ -142,7 +150,7 @@ impl FactPlan {
                         amount: -amount,
                         ..last.clone()
                     };
-                    change_grant(db, tx, ctx, &reversal).await?;
+                    change_grant(db, tx, ctx, &reversal, now).await?;
                     delta.grants.push(reversal);
                     last.amount = last.amount.checked_sub(amount)?;
                     if last.amount == Credits::ZERO {
@@ -153,16 +161,15 @@ impl FactPlan {
             }
         }
 
-        let now = Utc::now();
         let active: Vec<CreditGrant> = db
             .collection::<CreditGrant>(GRANTS)
-            .find(grants::active_for_user_filter(owner, now))
+            .find(grants::active_for_user_filter(owner, None))
             .session(&mut *tx)
             .await?
             .stream(&mut *tx)
             .try_collect()
             .await?;
-        let mut plan = rules::plan_cma(now, service, &wallet, &active)?;
+        let mut plan = rules::plan_cma(now.to_chrono(), service, &wallet, &active)?;
         self.adjustment = Credits::ZERO;
         let mut gift = Credits::ZERO;
         for metric in self.metrics.iter_mut().filter(|m| !m.replayed) {
@@ -185,7 +192,7 @@ impl FactPlan {
                             .map(|r| r.key.clone()),
                         amount,
                     };
-                    change_grant(db, tx, ctx, &share).await?;
+                    change_grant(db, tx, ctx, &share, now).await?;
                     *left = left.checked_sub(amount)?;
                     needed = needed.checked_sub(amount)?;
                     price.grants.push(share.clone());
@@ -257,10 +264,10 @@ async fn change_grant(
     tx: &mut ClientSession,
     ctx: ApplicationContext<'_>,
     share: &Share,
+    now: bson::DateTime,
 ) -> Result<(), Error> {
     let owner = ctx.owner_id;
     let id = &share.grant_id;
-    let now = Utc::now();
     let grant = db
         .collection::<CreditGrant>(GRANTS)
         .find_one(doc! {"_id":id,"recipient_user_id":owner})
@@ -275,7 +282,7 @@ async fn change_grant(
         if available_for_service(&grant, Some(ctx.service_id), Some(CMA_SLUG))? < share.amount {
             return Err(contention().into());
         }
-        spendable_grant_filter(id, share.amount, now)
+        spendable_grant_filter(id, share.amount)
     } else {
         doc! {"_id":id}
     };
@@ -289,7 +296,7 @@ async fn change_grant(
     {
         return Err(Error::Unavailable).hold(Reason::LineageInvalid);
     }
-    let mut fields = doc! {"updated_at":bson::DateTime::from_chrono(now)};
+    let mut fields = doc! {"updated_at":now};
     if let Some(key) = &share.service_limit_key {
         let (index, rule) = grant
             .service_limits
@@ -306,7 +313,7 @@ async fn change_grant(
     let revoked = grant.revoke_requested_at.is_some()
         || grant.revoked_at.is_some()
         || grant.status == CreditGrantStatus::Revoked;
-    let expired = grant.expires_at.is_some_and(|end| end <= now)
+    let expired = (!spend && grant.expires_at.is_some_and(|end| end <= now.to_chrono()))
         || grant.status == CreditGrantStatus::Expired;
     if revoked || expired {
         if spend {
@@ -345,11 +352,24 @@ async fn change_grant(
         fields.insert("remaining", remaining);
         if remaining == Credits::ZERO {
             fields.insert("status", "consumed");
-            fields.insert("consumed_at", bson::DateTime::from_chrono(now));
+            fields.insert("consumed_at", now);
         } else {
             fields.insert("status", "active");
             fields.insert("consumed_at", bson::Bson::Null);
         }
+    }
+    // Move just the test deadline to the database time, without sleeping
+    // or racing a separate writer that would cause a write conflict.
+    #[cfg(test)]
+    if spend
+        && EXPIRE_BEFORE_BOOKING
+            .try_with(|target| *target == id.as_str())
+            .unwrap_or(false)
+    {
+        db.collection::<Document>(GRANTS)
+            .update_one(doc! {"_id":id}, vec![doc! {"$set":{"expires_at":"$$NOW"}}])
+            .session(&mut *tx)
+            .await?;
     }
     if db
         .collection::<Document>(GRANTS)
@@ -359,6 +379,11 @@ async fn change_grant(
         .matched_count
         != 1
     {
+        // If the deadline passed between selection and the guarded write,
+        // abort all shares. The next attempt reads a new set of gifts.
+        if spend {
+            return Err(contention().into());
+        }
         return Err(Error::Unavailable);
     }
     Ok(())

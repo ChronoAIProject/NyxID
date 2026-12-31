@@ -179,7 +179,7 @@ async fn reserve_prepared(
                     WALLET,
                     &candidates,
                     layer(seconds),
-                    Utc::now(),
+                    crate::services::billing::app_now(),
                 )
                 .await?;
                 db.collection::<UsageMeterRow>("usage_meter")
@@ -1027,4 +1027,26 @@ async fn stripe_machine_admission_snapshots_usage_tax_and_rejects_an_expired_per
         reserve(&db, 1, "stripe-machine-expired").await,
         Err(AppError::BillingProviderUnavailable(_))
     ));
+}
+
+#[tokio::test]
+async fn credit_offer_machine_hold_uses_the_database_deadline() {
+    let db = fixture("offer_runtime", 5).await;
+    benefits(&db).await;
+    db.collection::<Document>(GRANTS)
+        .update_one(
+            doc! {"_id":"grant"},
+            vec![doc! {"$set":{"offer_id":"offer", "expires_at":{"$add":["$$NOW",60_000]}}}],
+        )
+        .await
+        .unwrap();
+    let hold = crate::services::billing::TEST_APP_NOW
+        .scope(
+            Utc::now() + chrono::Duration::minutes(2),
+            reserve(&db, 5, "runtime"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hold.total_reserved_credits, Credits::ZERO);
+    assert_eq!(hold.layers[0].grant_reservations[0].amount, credits(3));
 }

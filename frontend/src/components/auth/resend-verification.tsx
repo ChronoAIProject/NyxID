@@ -18,6 +18,7 @@ import {
 type ResendVerificationProps = {
   email?: string;
   fromMobile?: boolean;
+  offerId?: string;
 };
 
 export function ResendVerification(props: ResendVerificationProps) {
@@ -34,6 +35,7 @@ export function ResendVerification(props: ResendVerificationProps) {
       await api.post("/auth/resend-verification", {
         email,
         from_mobile: props.fromMobile ?? false,
+        ...(props.offerId && { offer_id: props.offerId }),
       });
       return true;
     } finally {

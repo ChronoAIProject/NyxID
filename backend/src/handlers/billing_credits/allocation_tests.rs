@@ -601,14 +601,14 @@ async fn response_preserves_raw_rule_reservations_and_exposes_exact_extra_commit
         applied: false,
         updated_at: Utc::now(),
     });
-    let response = grant_response(grant.clone(), None, None).unwrap();
+    let response = grant_response(grant.clone(), None, None, Utc::now()).unwrap();
     assert_eq!(response.reserved, "0");
     assert_eq!(response.held, "0.000000000001");
     assert_eq!(response.service_limits[0].reserved, "0");
     assert_eq!(response.service_limits[0].held, "0.000000000001");
     assert_eq!(response.service_limits[1].held, "0");
     grant.active_settlement.as_mut().unwrap().applied = true;
-    let response = grant_response(grant, None, None).unwrap();
+    let response = grant_response(grant, None, None, Utc::now()).unwrap();
     assert_eq!(response.held, "0");
     assert_eq!(response.service_limits[0].held, "0");
     state.db.drop().await.unwrap();

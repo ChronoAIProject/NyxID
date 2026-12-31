@@ -179,7 +179,7 @@ pub fn reservation_change(
     Option<String>,
 )> {
     use mongodb::bson::{self, Bson, doc};
-    let mut filter = super::funding::spendable_grant_filter(&grant.id, wanted, now);
+    let mut filter = super::funding::spendable_grant_filter(&grant.id, wanted);
     filter.insert("active_settlement", Bson::Null);
     filter.insert("revoke_requested_at", Bson::Null);
     let mut increments = doc! { "reserved": wanted };

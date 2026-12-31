@@ -357,8 +357,6 @@ pub async fn begin_creation(
     .await
 }
 
-type CreationJournal<'a> = dyn Fn(&AssistantCmaSandbox) -> AssistantCmaCreation + Send + Sync + 'a;
-
 pub(super) async fn begin_creation_with_journal(
     db: &Database,
     encryption_keys: &EncryptionKeys,
@@ -366,7 +364,7 @@ pub(super) async fn begin_creation_with_journal(
     owner_id: &str,
     idempotency_key: &str,
     request: &[u8],
-    journal_for: Option<&CreationJournal<'_>>,
+    journal: Option<&super::assistant_cma_admission::ReservationJournal<'_>>,
 ) -> AppResult<AssistantCmaSandbox> {
     validate_idempotency_key(idempotency_key)?;
     let normalized = prepare_creation_request(request)?;
@@ -461,11 +459,12 @@ pub(super) async fn begin_creation_with_journal(
         filter.insert("request_hash", normalized.hash.clone());
         let mut replacement = bson::to_document(&row).map_err(|_| invalid_request())?;
         replacement.remove("_id");
-        let context = (db.clone(), previous, filter, replacement);
+        let setup = journal.filter(|j| j.setup.is_some());
+        let context = (db.clone(), previous, filter, replacement, setup);
         match super::transaction_service::run_db_only(
             &db,
             &context,
-            |tx, (db, previous, filter, replacement)| {
+            |tx, (db, previous, filter, replacement, setup)| {
                 Box::pin(async move {
                     super::erasure_admission::fence_in_session(db, &previous.user_id, tx).await?;
                     // Recovery may have closed the key since proxy admission
@@ -486,12 +485,16 @@ pub(super) async fn begin_creation_with_journal(
                     {
                         return Err(covered_creation_settled());
                     }
-                    Ok(db
+                    let saved = db
                         .collection::<AssistantCmaSandbox>(COLLECTION_NAME)
                         .find_one_and_update(filter.clone(), doc! {"$set":replacement})
                         .return_document(ReturnDocument::After)
-                        .session(tx)
-                        .await?)
+                        .session(&mut *tx)
+                        .await?;
+                    if let (Some(parent), Some(journal)) = (&saved, setup) {
+                        journal.reserve(db, tx, parent).await?;
+                    }
+                    Ok(saved)
                 })
             },
         )
@@ -513,8 +516,8 @@ pub(super) async fn begin_creation_with_journal(
             Err(error) => return Err(error),
         }
     }
-    let inserted = if let Some(journal_for) = journal_for {
-        let context = (&db, &row, journal_for(&row));
+    let inserted = if let Some(journal) = journal {
+        let context = (&db, &row, journal);
         super::transaction_service::run_db_only(&db, &context, |tx, (db, row, journal)| {
             Box::pin(async move {
                 super::erasure_admission::fence_in_session(db, &row.user_id, tx).await?;
@@ -522,11 +525,7 @@ pub(super) async fn begin_creation_with_journal(
                     .insert_one(*row)
                     .session(&mut *tx)
                     .await?;
-                db.collection::<AssistantCmaCreation>(assistant_cma_creation::COLLECTION_NAME)
-                    .insert_one(journal)
-                    .session(tx)
-                    .await?;
-                Ok(())
+                journal.reserve(db, tx, row).await
             })
         })
         .await
