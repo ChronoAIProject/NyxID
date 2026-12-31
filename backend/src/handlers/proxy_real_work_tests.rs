@@ -604,7 +604,35 @@ async fn admission_commands_mcp() {
 
 #[tokio::test]
 async fn admission_commands_live_platform_model() {
+    Box::pin(platform_model_case(None)).await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ModelChange {
+    RevokeKey,
+    DisableConnection,
+    AttachNode,
+}
+
+#[tokio::test]
+async fn platform_model_refuses_key_revocation_after_forwarded() {
+    Box::pin(platform_model_case(Some(ModelChange::RevokeKey))).await;
+}
+
+#[tokio::test]
+async fn platform_model_refuses_disabled_connection_after_forwarded() {
+    Box::pin(platform_model_case(Some(ModelChange::DisableConnection))).await;
+}
+
+#[tokio::test]
+async fn platform_model_refuses_node_attachment_after_forwarded() {
+    Box::pin(platform_model_case(Some(ModelChange::AttachNode))).await;
+}
+
+async fn platform_model_case(change: Option<ModelChange>) {
     use crate::billing_integration_tests::{FakeLago, billing_service, create_usage_index, rate};
+    use crate::models::{billing_wallet::BillingWallet, credits::Credits};
+    use crate::services::billing::SettlementGate;
     use crate::services::{audit_service, feature_flag_admin_service as flags};
     use serde_json::json;
     use tower::ServiceExt;
@@ -636,7 +664,17 @@ async fn admission_commands_live_platform_model() {
     .unwrap();
 
     let lago = Arc::new(FakeLago::default());
-    f.state.billing = Arc::new(billing_service(&db, lago.clone(), 1000));
+    let gate = Arc::new(SettlementGate {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
+        fail: false,
+        used: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut billing = billing_service(&db, lago.clone(), 1000);
+    if change.is_some() {
+        billing.before_send_gate = Some(gate.clone());
+    }
+    f.state.billing = Arc::new(billing);
     create_usage_index(&db).await;
     db.collection("billing_rate_cache")
         .insert_one(rate("platform_tokens", chrono::Utc::now()))
@@ -712,13 +750,97 @@ async fn admission_commands_live_platform_model() {
             json!({"model":"gpt-5.6-sol","input":"hello","store":false}).to_string(),
         ))
         .unwrap();
-    let result = ADMISSION.scope((), router.oneshot(request)).await.unwrap();
+    let pending = ADMISSION.scope((), router.oneshot(request));
+    tokio::pin!(pending);
+    let wallets = db.collection::<BillingWallet>("billing_wallet");
+    let meters = db.collection::<Document>("usage_meter");
+    if let Some(change) = change {
+        tokio::select! {
+            response=&mut pending=>panic!("{change:?} ended before billing pause: {:?}",response.unwrap().status()),
+            ()=gate.entered.notified()=>{}
+        }
+        assert!(!commands.lock().unwrap().sent);
+        assert_eq!(
+            meters
+                .count_documents(doc! {"forwarded":true,"released":false})
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            wallets
+                .find_one(doc! {"owner_id":&f.admin})
+                .await
+                .unwrap()
+                .unwrap()
+                .reserved_credits
+                > Credits::ZERO
+        );
+        match change {
+            ModelChange::RevokeKey => {
+                let update = db
+                    .collection::<Document>("api_keys")
+                    .update_one(
+                        doc! {"_id":&row.credential_api_key_id},
+                        doc! {"$set":{"is_active":false}},
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(update.modified_count, 1);
+            }
+            ModelChange::DisableConnection => {
+                let update = db
+                    .collection::<Document>("user_services")
+                    .update_one(
+                        doc! {"user_id":&f.admin,"catalog_service_id":&model.id},
+                        doc! {"$set":{"is_active":false}},
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(update.modified_count, 1);
+            }
+            ModelChange::AttachNode => {
+                db.collection::<Document>("node_service_bindings")
+                    .insert_one(doc! {
+                        "_id":Uuid::new_v4().to_string(),"node_id":Uuid::new_v4().to_string(),
+                        "service_id":&model.id,"user_id":&f.admin,"is_active":true,"priority":1,
+                        "created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+        gate.release.add_permits(1);
+    }
+    let result = pending.await.unwrap();
     let status = result.status();
     axum::body::to_bytes(result.into_body(), 1_000_000)
         .await
         .unwrap();
     let observed = std::mem::take(&mut *commands.lock().unwrap());
     server.abort();
+    if let Some(change) = change {
+        assert!(status.is_client_error(), "{change:?}: {status}");
+        assert!(!observed.sent, "{change:?} reached upstream");
+        assert_eq!(
+            wallets
+                .find_one(doc! {"owner_id":&f.admin})
+                .await
+                .unwrap()
+                .unwrap()
+                .reserved_credits,
+            Credits::ZERO
+        );
+        assert_eq!(
+            meters
+                .count_documents(doc! {"released":true,"forwarded":false,"status":"failed"})
+                .await
+                .unwrap(),
+            1
+        );
+        db.drop().await.unwrap();
+        return;
+    }
     db.drop().await.unwrap();
     assert_eq!(status, StatusCode::OK, "{observed:?}");
     assert!(observed.sent && observed.pending.is_empty());
@@ -745,9 +867,11 @@ async fn admission_commands_live_platform_model() {
     // commands so a return to repeated standalone reads is visible.
     for (name, budget) in [
         ("find assistant_settings", 1),
+        ("find api_keys", 14),
+        ("find user_services", 23),
         ("find assistant_agent_credentials", 2),
-        ("aggregate assistant_agent_credentials", 14),
-        ("aggregate downstream_services", 10),
+        ("aggregate assistant_agent_credentials", 12),
+        ("aggregate downstream_services", 8),
         ("find user_endpoints", 7),
     ] {
         let reads = observed
@@ -757,5 +881,18 @@ async fn admission_commands_live_platform_model() {
             .count();
         assert!(reads <= budget, "{name}: {reads} > {budget}");
     }
+    // The final guard brackets credential resolution with two live reads.
+    let forwarded = observed
+        .started
+        .iter()
+        .position(|(_, cmd)| cmd == "update usage_meter")
+        .unwrap();
+    assert_eq!(
+        observed.started[forwarded + 1..]
+            .iter()
+            .filter(|(_, cmd)| cmd == "aggregate downstream_services")
+            .count(),
+        2
+    );
     eprintln!("{observed:?}");
 }
