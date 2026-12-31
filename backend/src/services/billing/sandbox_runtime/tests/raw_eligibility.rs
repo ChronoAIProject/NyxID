@@ -941,6 +941,24 @@ async fn stale_wallet_settles_an_increase_with_an_unsent_row_but_cannot_restrict
         1
     );
     assert_eq!(wallet(&f).await.pending_lago_debits, pico(2_560_000));
+    let local = rows
+        .find_one(doc! {"lago_acked":true})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        local.expires_at,
+        Some(
+            local.created_at
+                + Duration::days(crate::services::billing::reconcile::ACKED_RETENTION_DAYS,)
+        )
+    );
+    let pending = rows
+        .find_one(doc! {"lago_acked":false})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pending.expires_at.is_none());
 
     let old = bson::DateTime::from_chrono(Utc::now() - Duration::minutes(6));
     wallets

@@ -13,7 +13,7 @@ use crate::{
         },
         usage_meter::{COLLECTION_NAME as METER, UsageFunding, UsageMeterRow, UsageStatus},
     },
-    services::billing::ledger,
+    services::billing::{ledger, reconcile::ACKED_RETENTION_DAYS},
 };
 
 use super::{
@@ -268,6 +268,7 @@ fn new_meter_row(
         .ok_or_else(pricing::invalid_price)?;
     let (base, tax) = (delivery.base, delivery.tax);
     let gift = Credits::checked_sum(delivery.grants.iter().map(|g| g.amount))?;
+    let lago_acked = delivery.wallet_quantity_micros == Some(0);
     let funding = UsageFunding {
         wallet_only: delivery.grants.is_empty(),
         grant_consumptions: delivery.grants.clone(),
@@ -299,7 +300,8 @@ fn new_meter_row(
         operation: Some(delivery::RAW_ORIGIN.into()),
         funding: Some(funding),
         quantity: Some(delivery.quantity),
-        lago_acked: delivery.wallet_quantity_micros == Some(0),
+        lago_acked,
+        expires_at: lago_acked.then(|| now + chrono::Duration::days(ACKED_RETENTION_DAYS)),
         status: UsageStatus::Finalized,
         forwarded: true,
         released: true,

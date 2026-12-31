@@ -746,7 +746,9 @@ wallet-funded quantity goes to Lago. Grants and allowances use existing accounti
 Raw splits use a dedicated carry in `billing_lago_carry` by payer, metric
 code and rate. Each delivery carries the signed change in cumulative wallet
 units rounded down to millionths. The meter and application pin the same
-quantity. Zero is acknowledged locally. Earlier whole-unit deliveries and
+quantity. For a zero wallet quantity, set the local acknowledgment and
+the standard 30-day meter expiry together at insertion. Rows awaiting a
+provider acknowledgment have no expiry. Earlier whole-unit deliveries and
 their signed corrections retain their original format. Verify negative
 fractional quantities and late corrections against Lago before rollout.
 
