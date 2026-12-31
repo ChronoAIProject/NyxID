@@ -1,4 +1,4 @@
-use super::raw_custody::{NAMESPACE, call_raw};
+use super::raw_custody::{ISSUER, NAMESPACE, call_raw, call_raw_bytes, opening_event};
 use super::*;
 use crate::models::sandbox_billing_settings::COLLECTION_NAME as SETTINGS;
 use crate::services::{
@@ -16,10 +16,19 @@ async fn setup(name: &str) -> (Fixture, Router, String) {
     configure(fixture(name).await).await
 }
 
-async fn configure(mut f: Fixture) -> (Fixture, Router, String) {
+async fn configure(f: Fixture) -> (Fixture, Router, String) {
+    configure_producer(f, READ_SCOPE, "https://example.test").await
+}
+
+async fn configure_producer(
+    mut f: Fixture,
+    scopes: &str,
+    frontend: &str,
+) -> (Fixture, Router, String) {
     let cfg = AppConfig {
         sandbox_usage: Config::test_ingest(NAMESPACE),
-        frontend_url: "https://example.test".into(),
+        jwt_issuer: ISSUER.into(),
+        frontend_url: frontend.into(),
         ..(*f.billing.config).clone()
     };
     f.billing.config = Arc::new(cfg.clone());
@@ -29,7 +38,7 @@ async fn configure(mut f: Fixture) -> (Fixture, Router, String) {
         &state.jwt_keys,
         &state.config,
         f.producer.id(),
-        READ_SCOPE,
+        scopes,
         3600,
         0,
     )
@@ -38,11 +47,11 @@ async fn configure(mut f: Fixture) -> (Fixture, Router, String) {
     f.db.collection::<Document>("service_account_tokens")
         .update_one(
             doc! {"jti":&f.producer.token_jti},
-            doc! {"$set":{"jti":&jti,"scope":READ_SCOPE}},
+            doc! {"$set":{"jti":&jti,"scope":scopes}},
         )
         .await
         .unwrap();
-    f.producer = authorize_producer_for_scope(&f.db, f.producer.id(), READ_SCOPE, &jti, READ_SCOPE)
+    f.producer = authorize_producer_for_scope(&f.db, f.producer.id(), scopes, &jti, READ_SCOPE)
         .await
         .unwrap();
     let (_, mounted) = crate::routes::build_router();
@@ -117,6 +126,8 @@ async fn standing_mounted_read_is_private_scoped_and_publishes_only_changes() {
             assert_eq!(
                 body,
                 json!({
+                    "schema_version":1,"service_id":f.service.id,
+                    "owner_ref":{"issuer":ISSUER,"kind":"user","subject":f.owner},
                     "funding_state":if restricted {"restricted"} else {"normal"},
                     "reason_code":if restricted {"credits_exhausted"} else {"ok"},
                     "standing_revision":revision.to_string(),"restricted_since_revision":restricted.then_some("2"),"low":restricted,"allowed_actions":actions,
@@ -138,6 +149,115 @@ async fn standing_mounted_read_is_private_scoped_and_publishes_only_changes() {
 }
 
 #[tokio::test]
+async fn standing_bytes_match_all_six_responses_and_the_usage_identity() {
+    use crate::services::billing::sandbox_usage::{
+        WRITE_SCOPE as USAGE_WRITE, golden_tests::FIXTURES,
+    };
+    use serde_json::Value;
+    use std::{fs, path::Path};
+
+    let scopes = format!("{READ_SCOPE} {USAGE_WRITE}");
+    let (f, router, token) =
+        configure_producer(fixture("standing_wire").await, &scopes, ISSUER).await;
+    enable(&f).await;
+    let event = opening_event(&f.owner, &Uuid::new_v4().to_string());
+    let (status, _) = call_raw(
+        &router,
+        Some(&token),
+        "POST",
+        "/usage-events",
+        serde_json::to_vec(&event).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let path = format!("/standing/{}", f.owner);
+    let root = Path::new(FIXTURES);
+    for (name, billed, balance, suspended) in [
+        ("outside-rollout", false, 10, false),
+        ("normal", true, 10, false),
+        ("normal-low", true, 1, false),
+        ("restricted-credits-exhausted", true, 0, false),
+        ("restricted-wallet-on-hold", true, 10, true),
+        ("left-rollout", false, 10, false),
+    ] {
+        flags::set_platform_override(
+            &f.db,
+            flags::CMA_SANDBOX_BILLING_FLAG_KEY,
+            &FlagTarget::User(f.owner.clone()),
+            billed,
+            &f.owner,
+        )
+        .await
+        .unwrap();
+        let expected = fs::read_to_string(
+            root.with_file_name("sandbox-standing")
+                .join(format!("{name}.json")),
+        )
+        .unwrap();
+        let sample: Value = serde_json::from_str(&expected).unwrap();
+        let ms = sample["observed_at_ms"].as_str().unwrap().parse().unwrap();
+        let at = chrono::DateTime::from_timestamp_millis(ms).unwrap();
+        change(
+            &f,
+            doc! {"balance_credits":Credits::from_whole(balance),"suspended":suspended,
+            "balance_synced_at":bson::DateTime::from_chrono(at)},
+        )
+        .await;
+        let (status, bytes) = standing::CLOCK
+            .scope(
+                at,
+                call_raw_bytes(&router, Some(&token), "GET", &path, vec![]),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{name}");
+        let actual: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(actual["schema_version"], 1);
+        // Raw events bind their service through producer authority.
+        assert_eq!(actual["service_id"], f.producer.service_id());
+        assert_eq!(actual["owner_ref"], event["owner_ref"]);
+        assert!(actual["low"].is_boolean());
+        let normalized = std::str::from_utf8(&bytes)
+            .unwrap()
+            .replace(
+                f.producer.service_id(),
+                sample["service_id"].as_str().unwrap(),
+            )
+            .replace(
+                f.owner.as_str(),
+                sample["owner_ref"]["subject"].as_str().unwrap(),
+            );
+        assert_eq!(normalized, expected, "{name}");
+
+        let golden = match name {
+            "normal" => "c4-standing-normal.json",
+            "restricted-credits-exhausted" => "c4-standing-buffer_exceeded.json",
+            _ => continue,
+        };
+        let reference: Value =
+            serde_json::from_slice(&fs::read(root.join(golden)).unwrap()).unwrap();
+        for pointer in [
+            "/schema_version",
+            "/service_id",
+            "/owner_ref/issuer",
+            "/owner_ref/kind",
+            "/owner_ref/subject",
+            "/funding_state",
+            "/reason_code",
+            "/standing_revision",
+            "/observed_at_ms",
+            "/valid_until_ms",
+        ] {
+            assert_eq!(
+                std::mem::discriminant(actual.pointer(pointer).unwrap()),
+                std::mem::discriminant(reference.pointer(pointer).unwrap()),
+                "{golden} {pointer}"
+            );
+        }
+    }
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn standing_unknown_and_excluded_match_and_rollout_never_resets_revision() {
     let (f, router, token) = setup("standing_excluded").await;
     enable(&f).await;
@@ -152,7 +272,7 @@ async fn standing_unknown_and_excluded_match_and_rollout_never_resets_revision()
     let mut answers = vec![];
     let instant = Utc::now();
     for id in [outside, org, Uuid::new_v4().to_string()] {
-        let (status, body) = standing::CLOCK
+        let (status, mut body) = standing::CLOCK
             .scope(
                 instant,
                 call_raw(
@@ -172,6 +292,11 @@ async fn standing_unknown_and_excluded_match_and_rollout_never_resets_revision()
             body.get("restricted_since_revision"),
             Some(&serde_json::Value::Null)
         );
+        assert_eq!(
+            body["owner_ref"],
+            json!({"issuer":ISSUER,"kind":"user","subject":id})
+        );
+        body["owner_ref"]["subject"] = serde_json::Value::Null;
         answers.push(body);
     }
     assert!(answers.windows(2).all(|a| a[0] == a[1]));
@@ -832,6 +957,7 @@ async fn restriction_start_matches_the_hint_through_races_outage_and_recovery() 
     while let Some(row) = hints.try_next().await.unwrap() {
         let hint: serde_json::Value = serde_json::from_str(row.get_str("body").unwrap()).unwrap();
         let data = &hint["data"];
+        assert_eq!(data["service_id"], f.service.id);
         values.insert(
             data["standing_revision"].as_str().unwrap().to_owned(),
             data.get("restricted_since_revision").unwrap().clone(),

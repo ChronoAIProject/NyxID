@@ -11888,10 +11888,21 @@ exact decimal payloads, validation, audit and activation semantics.
 producer's service-account JWT with issued and live `billing:sandbox-usage:read`.
 Send a canonical UUID v4, no query and no body. Responses are private, no-store.
 Each producer has a separate standing quota of 600 requests per minute.
-A successful read returns exactly these fields (illustrative restricted response).
+Every successful read includes the numeric `schema_version` 1, the CMA
+catalog `service_id` used by the usage producer and signed hint, and
+`owner_ref`. The owner carries the usage issuer, the fixed kind `user` and
+the requested ID as `subject`, including for a `not_billed` answer.
+A restricted response has the following fields.
 
 ```json
 {
+  "schema_version": 1,
+  "service_id": "00000000-0000-4000-8000-000000000001",
+  "owner_ref": {
+    "issuer": "https://identity.example",
+    "kind": "user",
+    "subject": "00000000-0000-4000-8000-000000000002"
+  },
   "funding_state": "restricted",
   "reason_code": "credits_exhausted",
   "allowed_actions": ["read_history", "download_files", "delete_sandbox", "top_up"],

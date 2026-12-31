@@ -228,7 +228,17 @@ async fn statement_receipt(
 }
 
 #[derive(serde::Serialize)]
+struct StandingOwner {
+    issuer: String,
+    kind: sandbox_usage::contract::OwnerKind,
+    subject: String,
+}
+
+#[derive(serde::Serialize)]
 struct StandingResponse {
+    schema_version: u8,
+    service_id: String,
+    owner_ref: StandingOwner,
     funding_state: &'static str,
     reason_code: crate::services::billing::sandbox_standing::Reason,
     allowed_actions: Vec<&'static str>,
@@ -286,6 +296,13 @@ async fn standing(
     }
     allowed_actions.extend(["read_history", "download_files", "delete_sandbox", "top_up"]);
     Ok(private(Json(StandingResponse {
+        schema_version: 1,
+        service_id: answer.service_id,
+        owner_ref: StandingOwner {
+            issuer: state.config.jwt_issuer.clone(),
+            kind: sandbox_usage::contract::OwnerKind::User,
+            subject: owner,
+        },
         funding_state: if restricted { "restricted" } else { "normal" },
         reason_code: answer.reason,
         allowed_actions,

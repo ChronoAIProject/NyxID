@@ -52,6 +52,7 @@ fn unknown() -> AppError {
 }
 
 pub(crate) struct Standing {
+    pub service_id: String,
     pub revision: i64,
     pub restricted_since_revision: Option<i64>,
     pub reason: Reason,
@@ -325,6 +326,7 @@ async fn publish(
         }
     }
     Ok(Standing {
+        service_id: binding.service.clone(),
         revision,
         restricted_since_revision,
         reason: answer.reason,
