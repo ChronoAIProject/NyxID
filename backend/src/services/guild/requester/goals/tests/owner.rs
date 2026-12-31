@@ -908,6 +908,9 @@ async fn owner_costs_separate_the_item_from_its_parts_and_keep_unknown_months_pr
             let cost = &page["items"][0]["cost"];
             if by == "agent" {
                 assert_eq!(*cost, json!({"status":"hidden"}));
+                let note = page["cost_note"].as_str().unwrap();
+                assert!(note.contains("amount_unreported"));
+                assert!(note.contains("Amount not reported yet"));
             } else {
                 assert_eq!(cost["spend_micros"], "0");
                 assert_eq!(cost["runs_of_unknown_cost"], "1");
