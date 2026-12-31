@@ -203,7 +203,10 @@ async fn standing_unknown_never_publishes_and_refresh_precedes_restriction() {
     let read = || call_raw(&router, Some(&token), "GET", &path, vec![]);
     // A partially provisioned record must not deserialize as a zero balance.
     f.db.collection::<Document>(WALLETS)
-        .update_one(doc! {"owner_id":&f.owner}, doc! {"$unset":{"balance_credits":""}})
+        .update_one(
+            doc! {"owner_id":&f.owner},
+            doc! {"$unset":{"balance_credits":""}},
+        )
         .await
         .unwrap();
     assert_eq!(read().await.0, StatusCode::SERVICE_UNAVAILABLE);

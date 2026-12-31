@@ -89,7 +89,8 @@ async fn hourly(
             {"$ifNull": ["$funding.wallet_charge_credits", 0]},
         ]}},
     };
-    let mut rows = db.collection::<Document>(METER)
+    let mut rows = db
+        .collection::<Document>(METER)
         .aggregate([doc! {"$match": filter}, doc! {"$group": group}])
         .session(&mut *tx)
         .await?;

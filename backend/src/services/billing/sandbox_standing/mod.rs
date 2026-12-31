@@ -238,7 +238,8 @@ impl Binding {
             "revision": self.revision,
             "authorized_producer_service_account_id": {"$type": "string"},
         };
-        let settings = db.collection::<SandboxBillingSettings>(SETTINGS)
+        let settings = db
+            .collection::<SandboxBillingSettings>(SETTINGS)
             .find_one(filter)
             .session(&mut *tx)
             .await?
