@@ -155,6 +155,63 @@ for (const operation of ["shareSpecialist", "changeSpecialistTools"]) {
   }
 }
 
+test("a private preview lets the owner switch specialists before approval", async ({ page }) => {
+  const state = await setup(page);
+  const choices = [{ id: "one", name: "editor" }, { id: "two", name: "writer" }];
+  const share = specialistRequest("shareSpecialist");
+  Object.assign(state.request, { digest: undefined, requests: [{
+    operation: share.operation, workspace_id: share.workspace_id, workspace_name: share.workspace_name,
+    body: share.body, choices,
+  }] });
+  await page.route("**/requests/*/decide", route => {
+    const input = route.request().postDataJSON();
+    state.writes.push(input);
+    const chosen = choices.find(c => c.id === input.agent_id);
+    if (chosen) Object.assign(state.request, { digest: chosen.id, requests: [{
+      ...share, agent_id: chosen.id, agent_name: chosen.name, choices,
+    }] });
+    else Object.assign(state.request, { digest: undefined, status: "saved", requests: [{
+      ...share, agent_id: choices[1]!.id, agent_name: choices[1]!.name,
+    }] });
+    return route.fulfill({ json: state.request });
+  });
+  await page.setViewportSize({ width: 360, height: 640 });
+  await page.goto(path("requests") + "?popup=1");
+  const picker = page.getByRole("combobox");
+  const approve = page.getByRole("button", { name: "Approve" });
+  for (const choice of choices) {
+    await picker.selectOption(choice.id);
+    await expect(page.getByRole("heading", { name: choice.name + " · Design" })).toBeVisible();
+    await expect(picker).toHaveValue(choice.id);
+    await expect(approve).toBeDisabled();
+  }
+  await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+  await expect(approve).toBeEnabled();
+  await approve.click();
+  await expect.poll(() => state.closes).toBe(1);
+  expect(state.writes).toEqual([{ decision: "preview", agent_id: "one" },
+    { decision: "preview", agent_id: "two" }, { decision: "approve", digest: "two" }]);
+});
+
+test("declining in a second window shows the saved decision without closing", async ({ page }) => {
+  const state = await setup(page);
+  await page.setViewportSize({ width: 480, height: 640 });
+  Object.assign(state.request, { requests: [specialistRequest("shareSpecialist")] });
+  await page.route("**/requests/*/decide", route => {
+    expect(route.request().postDataJSON()).toEqual({ decision: "decline" });
+    Object.assign(state.request, { status: "saved", digest: undefined });
+    return route.fulfill({ json: state.request });
+  });
+  await page.goto(path("requests") + "?popup=1");
+  const decline = page.getByRole("button", { name: "Decline" });
+  await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+  await expect(decline).toBeEnabled();
+  await decline.click();
+  await expect(page.getByText(/Saved. Waiting for the workspace/)).toBeVisible();
+  await expect(page.getByRole("article")).toBeVisible();
+  expect(state.closes).toBe(0);
+});
+
 test("sign-in resumes only the local review and mode, without deciding", async ({ page }) => {
   const state = await setup(page);
   state.signedIn = false;

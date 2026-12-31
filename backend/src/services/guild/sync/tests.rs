@@ -122,7 +122,7 @@ async fn personal_first_party_only_and_no_implicit_consent() {
 
 #[derive(Default)]
 pub(crate) struct Stub {
-    worker: Arc<guild::worker::tests::Remote>,
+    pub(in crate::services::guild) worker: Arc<guild::worker::tests::Remote>,
     owner: String,
     second: Mutex<Option<String>>,
     principal: String,
@@ -150,7 +150,14 @@ pub(crate) struct Stub {
 }
 
 impl Stub {
+    pub(crate) fn stop_workspace(&self, stopped: bool) {
+        self.worker.stopped.store(stopped, Ordering::SeqCst);
+    }
+
     pub(crate) fn list_specialist(&self, agent: &str, access: Assignment, state: &str) {
+        self.worker
+            .shared
+            .store(access == Assignment::Workspace, Ordering::SeqCst);
         let now = Utc::now().to_rfc3339();
         *self.worker.agent.lock().unwrap() = agent.to_owned();
         self.worker

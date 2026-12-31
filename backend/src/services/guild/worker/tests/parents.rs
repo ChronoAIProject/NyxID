@@ -991,3 +991,40 @@ async fn workspace_stop_fences_a_parked_goal_until_the_heartbeat_confirms_loss()
         )
         .await;
 }
+
+#[tokio::test]
+async fn specialist_request_keeps_the_parent_waiting_for_its_parts() {
+    for confirmed in [true, false] {
+        registration::TEST_READY
+            .scope(
+                (),
+                Box::pin(async {
+                    let s = crate::services::assistant_workspaces::setup::requests::Sharing::live()
+                        .await;
+                    let state = s.state();
+                    let db = &state.db;
+                    let driver = Driver::default();
+                    let (draft, _, mut wait) = park(state, &driver).await;
+                    let step = async || {
+                        let child = requester::acquire(db, &draft.runtime_id)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        Box::pin(requester::drive(state, db, child, &driver)).await;
+                    };
+                    step().await;
+                    let request = s.propose_wider_access().await;
+                    assert!(matches!(wait.check(state, db).await.unwrap(), Step::Sleep));
+                    s.register(&request, confirmed).await;
+                    complete_part(state, &s.service.worker, &draft.workspace_id, 11).await;
+                    step().await;
+                    assert!(matches!(
+                        wait.check(state, db).await.unwrap(),
+                        Step::Start(_)
+                    ));
+                    db.drop().await.unwrap();
+                }),
+            )
+            .await;
+    }
+}

@@ -34,6 +34,8 @@ mod confirmation;
 pub(crate) use confirmation::{Details, PURPOSE, read_details};
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::specialist::Sharing;
 
 pub(crate) const READY: &str = "assistant:workspace-requests-v1";
 const RETENTION: Duration = Duration::days(7);

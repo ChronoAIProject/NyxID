@@ -1,5 +1,5 @@
 mod refusals;
-mod specialist;
+pub(crate) mod specialist;
 
 use super::*;
 use crate::{

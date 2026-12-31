@@ -10,12 +10,12 @@ use std::sync::{Arc, atomic::Ordering::SeqCst};
 
 const WORKSPACE: &str = "wsp_00000000000000000000000001";
 
-struct Sharing {
+pub(crate) struct Sharing {
     c: Case,
     owner: String,
     agent: String,
     token: String,
-    service: Arc<guild::Stub>,
+    pub(crate) service: Arc<guild::Stub>,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -63,9 +63,14 @@ impl Sharing {
     }
 
     async fn manual(&self, generation: i64) {
+        self.publish(generation, Assignment::Workspace, Tools::Off)
+            .await;
+    }
+
+    async fn publish(&self, generation: i64, access: Assignment, tools: Tools) {
         let choice =
             serde_json::from_value(json!({"workspace_id":WORKSPACE,"generation":generation,
-            "access":"workspace","tools":"off","description":"Keep me","show_skills":true}))
+            "access":access,"tools":tools,"description":"Keep me","show_skills":true}))
             .unwrap();
         registration::update(
             &self.c.state,
@@ -76,8 +81,84 @@ impl Sharing {
         .await
         .unwrap();
         self.sync().await;
-        self.service
-            .list_specialist(&self.agent, Assignment::Workspace, "active");
+        self.service.list_specialist(&self.agent, access, "active");
+    }
+
+    pub(crate) fn state(&self) -> &AppState {
+        &self.c.state
+    }
+
+    pub(crate) async fn live() -> Self {
+        let s = Self::new().await;
+        guild::ensure_indexes(&s.c.state.db).await.unwrap();
+        s.c.state
+            .db
+            .collection::<Document>(assistant_agent::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":&s.agent},
+                doc! {"$set":{"access_mode_override":"autopilot"}},
+            )
+            .await
+            .unwrap();
+        s.publish(0, Assignment::Owner, Tools::ReadAndCreate).await;
+        s
+    }
+
+    pub(crate) async fn propose_wider_access(&self) -> String {
+        let mut request = self.share();
+        request[0]["body"]["access"] = json!("workspace");
+        self.save(request).await
+    }
+
+    pub(crate) async fn register(&self, id: &str, confirmed: bool) {
+        self.service.enabled.store(confirmed, SeqCst);
+        self.sync().await;
+        if confirmed {
+            assert_eq!(self.c.result(id).await["status"], "active");
+            self.service
+                .list_specialist(&self.agent, Assignment::Workspace, "active");
+        } else {
+            assert_eq!(
+                self.c.result(id).await["reason_code"],
+                "registration_refused"
+            );
+            self.service.enabled.store(true, SeqCst);
+            self.sync().await;
+        }
+        assert!(self.current().await.status == Status::Active);
+    }
+
+    pub(crate) async fn replace(&self, id: &str) {
+        self.publish(2, Assignment::Owner, Tools::ReadAndCreate)
+            .await;
+        assert_eq!(self.c.result(id).await["reason_code"], "superseded");
+    }
+
+    async fn pick(&self, id: &str, agent: &str) -> Result<Value> {
+        let decision =
+            serde_json::from_value(json!({"decision":"preview","agent_id":agent})).unwrap();
+        page(&self.c.state, self.c.person, id, Some(decision)).await
+    }
+
+    async fn choose(&self) -> String {
+        let mut request = self.share();
+        request[0].as_object_mut().unwrap().remove("agent_id");
+        self.c.start(request).await
+    }
+
+    async fn expire(&self, id: &str) {
+        let past = bson::DateTime::from_chrono(Utc::now() - Duration::seconds(1));
+        self.c.change(id, doc! {"expires_at":past}).await;
+        self.c
+            .state
+            .db
+            .collection::<Share>(crate::models::guild_share::COLLECTION_NAME)
+            .update_one(
+                doc! {"pending_request.id":id},
+                doc! {"$set":{"pending_request.deadline":past}},
+            )
+            .await
+            .unwrap();
     }
 
     async fn sync(&self) {
@@ -297,17 +378,11 @@ async fn only_the_owner_can_pick_and_the_app_gets_no_inventory_or_pick() {
     s.service
         .list_specialist("another-agent", Assignment::Owner, "active");
     assert!(matches!(s.c.submit(s.share()).await, Err(Error::Missing)));
-    let mut request = s.share();
-    request[0].as_object_mut().unwrap().remove("agent_id");
-    let id = s.c.start(request).await;
+    let id = s.choose().await;
     let view = s.c.review(&id).await;
     assert!(view.get("digest").is_none());
     assert_eq!(view["requests"][0]["choices"][0]["id"], s.agent);
-    let decision =
-        serde_json::from_value(json!({"decision":"preview","agent_id":s.agent})).unwrap();
-    let preview = page(&s.c.state, s.c.person, &id, Some(decision))
-        .await
-        .unwrap();
+    let preview = s.pick(&id, &s.agent).await.unwrap();
     assert_eq!(preview["requests"][0]["agent_name"], "editor");
     assert_eq!(s.c.review(&id).await["digest"], preview["digest"]);
     assert_eq!(s.approve(&id, &preview).await.unwrap()["status"], "saved");
@@ -485,4 +560,197 @@ async fn only_an_authorized_app_can_propose_one_exact_change() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn a_stopped_workspace_keeps_the_review_open() {
+    let s = Sharing::new().await;
+    let id = s.c.start(s.share()).await;
+    s.service.stop_workspace(true);
+    let paused = s.c.review(&id).await;
+    assert_eq!(paused["status"], "waiting");
+    assert!(paused.get("digest").is_none());
+    s.service.stop_workspace(false);
+    assert!(s.c.review(&id).await["digest"].is_string());
+}
+
+#[tokio::test]
+async fn missing_assignment_readiness_is_unavailable_on_approval() {
+    let s = Sharing::new().await;
+    let mut request = s.share();
+    request[0]["body"]["access"] = json!("workspace");
+    let id = s.c.start(request).await;
+    let review = s.c.review(&id).await;
+    let old = security_readiness_service::overlapping_test_replica(&s.c.state.db).await;
+    security_readiness_service::remove_test_replica_capability(
+        &s.c.state.db,
+        &old,
+        guild::ASSIGNMENT_READINESS,
+    )
+    .await;
+    assert!(matches!(
+        s.approve(&id, &review).await,
+        Err(Error::Unavailable)
+    ));
+    assert_eq!(s.c.result(&id).await["status"], "waiting");
+}
+
+#[tokio::test]
+async fn fallback_app_name_can_be_approved() {
+    let s = Sharing::new().await;
+    s.c.state
+        .db
+        .collection::<Document>(crate::models::oauth_client::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&s.c.app.oauth_client_id},
+            doc! {"$set":{"client_name":"a".repeat(101)}},
+        )
+        .await
+        .unwrap();
+    let id = s.c.start(s.share()).await;
+    let review = s.c.review(&id).await;
+    assert_eq!(review["requester"]["name"], "A connected app");
+    assert_eq!(s.approve(&id, &review).await.unwrap()["status"], "saved");
+}
+
+#[tokio::test]
+async fn a_private_pick_can_change_until_approval_and_invalidates_the_first_digest() {
+    let s = Sharing::new().await;
+    let agents =
+        s.c.state
+            .db
+            .collection::<assistant_agent::AssistantAgent>(assistant_agent::COLLECTION_NAME);
+    let mut other = agents
+        .find_one(doc! {"_id":&s.agent})
+        .await
+        .unwrap()
+        .unwrap();
+    other.id = Uuid::new_v4().to_string();
+    other.name = "writer".into();
+    agents.insert_one(&other).await.unwrap();
+    let id = s.choose().await;
+    let first = s.pick(&id, &s.agent).await.unwrap();
+    assert_eq!(first["requests"][0]["choices"][1]["id"], other.id);
+    let second = s.pick(&id, &other.id).await.unwrap();
+    assert_ne!(first["digest"], second["digest"]);
+    assert!(matches!(s.approve(&id, &first).await, Err(Error::Changed)));
+    assert_eq!(s.approve(&id, &second).await.unwrap()["status"], "saved");
+    assert!(!s.c.result(&id).await.to_string().contains(&other.id));
+}
+
+#[tokio::test]
+async fn picker_excludes_inactive_shares_and_checks_the_live_listing() {
+    let s = Sharing::new().await;
+    s.manual(0).await;
+    let id = s.choose().await;
+    s.service
+        .list_specialist(&s.agent, Assignment::Workspace, "paused");
+    assert!(matches!(s.pick(&id, &s.agent).await, Err(Error::Changed)));
+    s.service
+        .list_specialist(&s.agent, Assignment::Workspace, "active");
+    for status in ["disabled", "blocked", "pending", "retrying"] {
+        s.c.state
+            .db
+            .collection::<Share>(crate::models::guild_share::COLLECTION_NAME)
+            .update_one(doc! {"agent_id":&s.agent}, doc! {"$set":{"status":status}})
+            .await
+            .unwrap();
+        assert_eq!(s.c.review(&id).await["requests"][0]["choices"], json!([]));
+    }
+}
+
+async fn registration_failure(expired: bool, before: Assignment, after: Assignment, tools: Tools) {
+    let s = Sharing::new().await;
+    s.publish(0, before, Tools::Read).await;
+    let mut request = s.share();
+    request[0]["body"] = json!({"tools":tools,"access":after});
+    let id = s.save(request).await;
+    let rollback = tools == Tools::ReadAndCreate
+        || (before == Assignment::Owner && after == Assignment::Workspace);
+    if expired {
+        s.expire(&id).await;
+        if tools == Tools::ReadAndCreate {
+            assert_eq!(s.c.result(&id).await["reason_code"], "registration_refused");
+        }
+    } else {
+        s.service.enabled.store(false, SeqCst);
+    }
+    s.sync().await;
+    let result = s.c.result(&id).await;
+    if rollback {
+        assert_eq!(result["reason_code"], "registration_refused");
+    } else if expired {
+        assert_eq!(result["reason_code"], "outcome_unknown");
+    } else {
+        assert_eq!(result["status"], "saved");
+    }
+    let pending = s.current().await;
+    assert!(pending.desired && pending.status != Status::Active);
+    assert!(pending.access == Assignment::Owner);
+    assert!(
+        pending.tools
+            == if tools == Tools::Off {
+                Tools::Off
+            } else {
+                Tools::Read
+            }
+    );
+    s.service.enabled.store(true, SeqCst);
+    guild::replay(&s.c.state.db, &pending.runtime_id)
+        .await
+        .unwrap();
+    s.sync().await;
+    assert!(s.current().await.status == Status::Active);
+    let final_result = s.c.result(&id).await;
+    if !expired && !rollback {
+        assert_eq!(final_result["status"], "active");
+    } else {
+        assert_eq!(final_result, result);
+    }
+}
+
+#[tokio::test]
+async fn restrictions_survive_refusal_and_timeout_and_retry() {
+    for expired in [false, true] {
+        registration_failure(
+            expired,
+            Assignment::Workspace,
+            Assignment::Owner,
+            Tools::Off,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn widening_is_retracted_on_refusal_and_timeout() {
+    for expired in [false, true] {
+        registration_failure(
+            expired,
+            Assignment::Owner,
+            Assignment::Workspace,
+            Tools::ReadAndCreate,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn mixed_changes_keep_only_restrictions_on_refusal_and_timeout() {
+    for expired in [false, true] {
+        registration_failure(
+            expired,
+            Assignment::Owner,
+            Assignment::Workspace,
+            Tools::Off,
+        )
+        .await;
+        registration_failure(
+            expired,
+            Assignment::Workspace,
+            Assignment::Owner,
+            Tools::ReadAndCreate,
+        )
+        .await;
+    }
 }
