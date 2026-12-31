@@ -463,3 +463,74 @@ async fn unselected_owner_has_no_confirmation_read_or_new_wallet_fields() {
     assert!(history(&f).await.periods.is_empty());
     f.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn exhaustion_after_hold_requires_a_new_read_in_the_same_episode() {
+    let (f, router, token) = setup_debit("crossing_hold").await;
+    select_payer(&f).await;
+    change(&f, doc! {"suspended":true,"balance_credits":Credits::ZERO}).await;
+    baseline(&f, 10).await;
+    let path = format!("/standing/{}", f.owner);
+    let read = || call_raw(&router, Some(&token), "GET", &path, vec![]);
+    let (_, held) = read().await;
+    assert_eq!(held["reason_code"], "wallet_on_hold");
+    assert_eq!(held["restricted_since_revision"], "1");
+    change(&f, doc! {"suspended":false}).await;
+    f.provider.balance_readback.store(false, Ordering::SeqCst);
+    let at = Utc::now();
+    assert_eq!(
+        standing::CLOCK.scope(at, read()).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(count(&f).await, 1);
+    f.provider.balance_readback.store(true, Ordering::SeqCst);
+    let (_, exhausted) = standing::CLOCK
+        .scope(at + Duration::seconds(5), read())
+        .await;
+    assert_eq!(exhausted["reason_code"], "credits_exhausted");
+    assert_eq!(exhausted["standing_revision"], "2");
+    assert_eq!(
+        exhausted["restricted_since_revision"],
+        held["restricted_since_revision"]
+    );
+    assert_eq!(history(&f).await.periods.len(), 1);
+    assert_eq!(read().await.0, StatusCode::OK);
+    assert_eq!(f.provider.reads.load(Ordering::SeqCst), 3);
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn published_restriction_waits_for_a_full_pair_after_partial_refresh() {
+    for settled in [10, 20] {
+        let (f, router, token) = setup_debit("crossing_renewal").await;
+        select_payer(&f).await;
+        baseline(&f, 10).await;
+        pending(&f, Utc::now().timestamp_millis()).await;
+        let read = || status(&router, &token, &f);
+        assert_eq!(read().await, StatusCode::OK);
+        f.db.collection::<Document>(USAGE)
+            .insert_one(delivery_row(&wallet(&f).await, BillingMetric::Requests))
+            .await
+            .unwrap();
+        provider(&f, settled, 0);
+        refresh(&f, 0).await;
+        assert!(!has_pair(&f).await);
+        assert_eq!(read().await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(count(&f).await, 1);
+        assert!(history(&f).await.periods[0].end_ms.is_none());
+        f.db.collection::<Document>(USAGE)
+            .update_many(doc! {}, doc! {"$set":{"lago_acked":true}})
+            .await
+            .unwrap();
+        refresh(&f, 10).await;
+        assert!(has_pair(&f).await);
+        assert_eq!(
+            standing::CLOCK
+                .scope(Utc::now() + Duration::seconds(6), read())
+                .await,
+            StatusCode::OK
+        );
+        assert_eq!(history(&f).await.periods[0].end_ms.is_some(), settled > 10);
+        f.db.drop().await.unwrap();
+    }
+}

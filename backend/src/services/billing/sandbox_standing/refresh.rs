@@ -121,5 +121,5 @@ async fn recovered(
         .stream(&mut *tx)
         .try_collect()
         .await?;
-    Ok(!rules::plan_cma(at, service, wallet, &active)?.restricted()?)
+    Ok(rules::plan_cma(at, service, wallet, &active)?.current_reason()? == Reason::Ok)
 }

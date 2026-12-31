@@ -116,8 +116,8 @@ pub(crate) fn plan_cma<'a>(
 
 impl Plan<'_> {
     // Local settlement uses the journal even while Lago delivery is pending.
-    pub(super) fn restricted(&self) -> AppResult<bool> {
-        Ok(self.reason(self.total()?).is_restricted())
+    pub(super) fn current_reason(&self) -> AppResult<Reason> {
+        Ok(self.reason(self.total()?))
     }
 
     // An unchanged pair validates this observation only. Never extend the

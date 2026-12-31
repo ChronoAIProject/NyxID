@@ -175,27 +175,34 @@ impl RestrictionHistory {
         baseline: Option<Baseline>,
         proof: Option<&Check>,
     ) -> AppResult<Option<Box<Check>>> {
-        let restricted = plan.restricted()?;
-        let continuing = self.crossing.is_none()
-            && previous.reason.is_restricted()
-            && !self.needs_transition(Reason::CreditsExhausted);
-        if !restricted && (self.crossing.is_none() || !previous.reason.is_restricted()) {
+        let reason = plan.current_reason()?;
+        let baseline = baseline.and_then(|b| b.valid(wallet));
+        if reason == Reason::Ok
+            && (!previous.reason.is_restricted() || (self.crossing.is_none() && baseline.is_some()))
+        {
             return Ok(None);
         }
-        if continuing
+        // The episode can continue across a reason change. The evidence
+        // for a hold cannot confirm exhaustion, even on a recent snapshot.
+        let renewal = self.crossing.is_none()
+            && previous.reason == reason
+            && baseline.is_some()
+            && !self.needs_transition(reason);
+        if renewal
+            && reason == Reason::CreditsExhausted
             && (plan.fresh_until(at).is_some() || wallet.pending_lago_debits == Credits::ZERO)
         {
             return Ok(None);
         }
         let check = Check {
-            baseline: baseline.and_then(|b| b.valid(wallet)),
+            baseline,
             wallet: wallet.clone(),
             crossing: self
                 .crossing
                 .clone()
                 .unwrap_or_else(|| Crossing::new(at.timestamp_millis())),
-            restricted,
-            renewal: continuing.then_some(previous.revision),
+            restricted: reason.is_restricted(),
+            renewal: renewal.then_some(previous.revision),
         };
         if let Some(proof) = proof {
             if !proof.proves(&check, at) {
