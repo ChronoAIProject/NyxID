@@ -822,8 +822,8 @@ async fn platform_model_case(change: Option<ModelChange>) {
         .await
         .unwrap();
     let observed = std::mem::take(&mut *commands.lock().unwrap());
+    let mut repeats = Vec::new();
     if change.is_none() {
-        verify_route_reads(&observed, true);
         for _ in 0..2 {
             let response = ADMISSION
                 .scope((), router.clone().oneshot(request()))
@@ -833,8 +833,7 @@ async fn platform_model_case(change: Option<ModelChange>) {
             axum::body::to_bytes(response.into_body(), 1_000_000)
                 .await
                 .unwrap();
-            let repeat = std::mem::take(&mut *commands.lock().unwrap());
-            verify_route_reads(&repeat, false);
+            repeats.push(std::mem::take(&mut *commands.lock().unwrap()));
         }
     }
     server.abort();
@@ -863,6 +862,10 @@ async fn platform_model_case(change: Option<ModelChange>) {
     db.drop().await.unwrap();
     assert_eq!(status, StatusCode::OK, "{observed:?}");
     assert!(observed.sent && observed.pending.is_empty());
+    verify_route_reads(&observed, true);
+    for repeat in &repeats {
+        verify_route_reads(repeat, false);
+    }
     for required in [
         "aggregate feature_flag_overrides",
         "find approval_grants",
@@ -882,15 +885,24 @@ async fn platform_model_case(change: Option<ModelChange>) {
     // and owner route persistence. Pool scheduling can vary the depth.
     // Two reads look for another connection to the same platform model.
     assert!(observed.started.len() <= 218, "{observed:?}");
-    // Only persisted consent needs a mode. Budget both find and aggregate
-    // commands so a return to repeated standalone reads is visible.
+    // A joined reader can replace a standalone credential read. Count both
+    // forms against the same budget, including any same-turn follow-ups.
+    for request in std::iter::once(&observed).chain(&repeats) {
+        assert!(request.sent && request.pending.is_empty());
+        assert!(
+            request
+                .started
+                .iter()
+                .filter(|(_, cmd)| cmd.ends_with(" assistant_agent_credentials"))
+                .count()
+                <= 14,
+            "{request:?}"
+        );
+    }
     for (name, budget) in [
         ("find assistant_settings", 1),
         ("find api_keys", 14),
         ("find user_services", 23),
-        // One former standalone read now joins the key and thread.
-        ("find assistant_agent_credentials", 1),
-        ("aggregate assistant_agent_credentials", 13),
         // The initial execution binding now uses the same catalog join.
         ("aggregate downstream_services", 9),
         ("find user_endpoints", 6),
@@ -927,6 +939,13 @@ fn verify_route_reads(observed: &Commands, first: bool) {
             .position(|(_, command)| command == name)
             .unwrap_or_else(|| panic!("missing {name}: {observed:?}"))
     };
+    assert!(
+        ops.iter()
+            .filter(|(_, cmd)| cmd == "find assistant_agent_credentials")
+            .count()
+            <= 1,
+        "{observed:?}"
+    );
     let input = index(0, "find assistant_service_execution");
     let candidates = index(input, "find downstream_services");
     assert!(
