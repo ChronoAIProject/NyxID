@@ -498,8 +498,9 @@ approval.
 New web clients send `selection.permission_snapshot` for existing keys or
 `selection.connection_snapshots: [{service_id, permission_snapshot}]` for new keys.
 The server compares the snapshot inside the issuance transaction and fences the
-reviewed resource records against concurrent writes. A changed grant returns a
-refresh/review conflict. Unchanged unavailable extras do not invalidate an otherwise
+reviewed resource records against concurrent writes. The fence uses the counter
+that execution bindings leave out, so an approval never stops running assistant
+turns. A changed grant returns a refresh/review conflict. Unchanged unavailable extras do not invalidate an otherwise
 usable existing key. Fields are optional for installed clients predating this
 extension. Snapshots do not replace ownership, scope or session checks. Ordinary
 OAuth access-token refresh does not change a permission snapshot when stable
