@@ -780,11 +780,13 @@ A partial refresh drops `cma_wallet_pair`. Never set it or clear a crossing
 by hand. See [confirmation and paused disk](CMA_BILLING.md#confirming-a-crossing).
 
 Raw Sandbox settlement attempts one unfinished fact per call, with up to 32
-calls per application pass. A large event or many persistent holds can consume
-this budget. Failed attempts still count and a partial event keeps its rotation
-hint across passes. A failure at the highest unfinished index backs off for
-five seconds. A temporary reservation or settlement lock also delays retry
-by five seconds without an alarm. Requeued events yield to older due events as time advances.
+calls per application pass. First attempts have 16 reserved calls. Either queue
+can use spare capacity, with up to 16 retries each per producer namespace and
+per owner. Failed attempts count and a partial event keeps its rotation hint
+across passes. Retry waits start at five seconds and double up to five minutes.
+Progress or a different reason resets the wait. A temporary reservation or
+settlement lock follows this schedule without an alarm.
+Requeued events yield to older due events in their queue.
 Each attempt rereads the event's application summaries, so larger events
 increase database reads. [Investigating held settlement](CMA_BILLING.md#investigating-held-settlement)
 

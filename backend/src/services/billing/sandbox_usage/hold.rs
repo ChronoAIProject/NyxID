@@ -10,11 +10,15 @@ use mongodb::{
     bson::{DateTime, Document, doc},
 };
 
-use crate::{errors::AppError, models::sandbox_usage::event::EventRecord};
+use crate::{
+    errors::AppError,
+    models::sandbox_usage::{FinancialStatus, event::EventRecord},
+};
 
 use super::{Error, contract::uuid};
 
 const RETRY_MS: i64 = 5_000;
+const MAX_RETRY_MS: i64 = 300_000;
 pub(in crate::services::billing) const WARNING_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 macro_rules! hold_reasons {
@@ -135,20 +139,29 @@ pub(in crate::services::billing) async fn persist(
     reason: Reason,
     retry: Option<Retry>,
 ) -> Result<(), Error> {
-    let delay = if !CONTENTION.try_with(Cell::get).unwrap_or(false)
-        && retry.is_some_and(|fact| fact.more_above)
-    {
-        0
+    let more = retry.is_some_and(|fact| fact.more_above);
+    let same_reason = row.hold_reason.as_deref() == Some(reason.as_str());
+    let prior = row
+        .hold_delay_ms
+        .filter(|_| same_reason)
+        .unwrap_or_default();
+    let immediate = more && !CONTENTION.try_with(Cell::get).unwrap_or(false);
+    let delay = if immediate {
+        prior
     } else {
-        RETRY_MS
+        prior.saturating_mul(2).clamp(RETRY_MS, MAX_RETRY_MS)
     };
+    let untried = more
+        && (row.financial_status == FinancialStatus::Pending || row.untried_siblings == Some(true));
+    let now = DateTime::now().timestamp_millis();
     let updated = events
         .update_one(
             attempt_filter(row),
             doc! {"$set":{
                 "financial_status":"held","hold_reason":reason.as_str(),
+                "hold_delay_ms":delay,"untried_siblings":untried,
                 "next_application_fact":i64::from(retry.map_or(row.next_application_fact, |fact| fact.next_cursor)),
-                "next_attempt_at":DateTime::from_millis(DateTime::now().timestamp_millis()+delay),
+                "next_attempt_at":DateTime::from_millis(if immediate { now } else { now + delay }),
             }},
         )
         .await?;

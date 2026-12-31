@@ -284,8 +284,10 @@ counts. Corrections inherit the original shadow history and policy epoch. Later
 eligible facts continue through the worker. Schema 1 and measured evidence
 retain their existing shadow behavior.
 
-Each settlement call selects the oldest due validated event, breaking ties by
-receipt ID, and attempts one unfinished fact. It starts at the stored rotation
+Each pass reserves half its calls for first attempts, including untried siblings.
+Either queue can use the other's spare calls within the retry limits.
+Each settlement call selects the oldest due validated event in its queue,
+breaking ties by receipt ID, and attempts one unfinished fact. It starts at the stored rotation
 hint and follows the event's `fact_id` order, wrapping once and skipping facts
 with a complete matching application triple. Each fact proves its own minute.
 A missing minute or a held debit can leave its siblings eligible, including a
@@ -293,8 +295,10 @@ refund in the same correction. Success requeues the event immediately while
 facts remain. Except for temporary funding holds and disk waiting for
 confirmation, a failure requeues it immediately if fleet readiness still holds and an unfinished fact follows
 it in stored order. If readiness is lost after
-selection, the worker keeps the hint and backs off for five seconds. Failure at
-the highest unfinished index or before selection also backs off for five seconds.
+selection, the worker keeps the hint and waits. Failure at the highest unfinished
+index or before selection also starts a wait. The first wait is five seconds.
+Subsequent waits for the same reason double up to five minutes. A new reason or
+successful application resets the delay.
 The event finishes only after every fact
 is complete. Its final status is applied if any fact was priced and shadow
 otherwise.
@@ -314,12 +318,12 @@ leaves net exposure unchanged. Gift selection and the crossing timestamp
 use the same MongoDB time in the settlement transaction.
 MongoDB checks gift expiry when selecting grants and again when booking
 each share. If a selected gift expires before booking, the whole fact rolls
-back. After five seconds a new transaction selects the remaining eligible
+back. On retry a new transaction selects the remaining eligible
 gifts before charging any uncovered amount to the wallet.
 
 For a positive wallet adjustment `D`, require `A − D ≥ −B`, where `A` is
 the signed settled wallet less reservations. Ignore ordinary overdraft.
-Reservations and settlement locks cause a quiet five-second retry. They
+Reservations and settlement locks follow the quiet retry schedule. They
 never justify a pause. A gift-only charge can leave an already negative
 wallet unchanged. A fact with positive settled credit and full cost within
 `B` fits because wallet tax only decreases as the gift share increases.
@@ -384,7 +388,7 @@ Leaving selection returns `normal/not_billed` and clears the published
 restriction, but the disk waiver stays open until verified recovery.
 Keep every `cma_restrictions` period. While confirmation is pending, an
 otherwise billable paused-disk interval ending after the crossing retries
-quietly after five seconds. Already waived intervals, running usage and
+quietly on the same schedule. Already waived intervals, running usage and
 intervals ending at or before the crossing proceed immediately.
 
 `is_usage_waived` waives an entire interval of positive disk with zero CPU,
@@ -465,7 +469,7 @@ event, the terminal row can retain its last reason permanently. The
 validated/held query below excludes terminal rows.
 
 Temporary reservations, active settlement, transfer or expiry locks and
-paused disk waiting for confirmation use `internal_retry` with a five-second delay and no warning or failed sweep.
+paused disk waiting for confirmation use `internal_retry` with the same retry schedule and no warning or failed sweep.
 For other failures each process logs the first hold and then at most one
 warning per reason every five minutes. Logs include the reason and any canonical stream and event IDs.
 The worker includes the selected fact index when selection succeeded. A failure

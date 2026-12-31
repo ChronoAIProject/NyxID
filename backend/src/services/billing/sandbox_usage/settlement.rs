@@ -1,9 +1,6 @@
 //! Schedule one fact at a time, then atomically apply its validated metrics.
 use chrono::Utc;
-use mongodb::{
-    ClientSession, Database,
-    bson::{DateTime, doc},
-};
+use mongodb::{ClientSession, Database, bson::doc};
 
 use crate::{
     models::{
@@ -32,6 +29,8 @@ use super::{
 
 mod eligibility;
 mod epoch;
+mod pass;
+pub(in crate::services::billing) use pass::ApplicationPass;
 mod prepaid;
 mod progress;
 mod proof;
@@ -99,21 +98,22 @@ impl BillingService {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(in crate::services::billing) async fn apply_sandbox_usage(&self) -> Result<bool, Error> {
+        self.apply_sandbox_usage_in_pass(&mut ApplicationPass::default())
+            .await
+    }
+
+    pub(in crate::services::billing) async fn apply_sandbox_usage_in_pass(
+        &self,
+        pass: &mut ApplicationPass,
+    ) -> Result<bool, Error> {
         if !self.config.sandbox_usage.debit_enabled() {
             return Ok(false);
         }
         let db = durable_database(&self.db);
         let events = db.collection::<EventRecord>(EVENTS);
-        let Some(row) = events
-            .find_one(doc! {
-                "validation_status":"validated",
-                "financial_status":{"$in":["pending","held"]},
-                "next_attempt_at":{"$lte":DateTime::now()},
-            })
-            .sort(doc! {"next_attempt_at":1,"_id":1})
-            .await?
-        else {
+        let Some(row) = pass.next(&events).await? else {
             return Ok(false);
         };
         hold::CONTENTION

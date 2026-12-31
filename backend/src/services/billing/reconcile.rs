@@ -328,11 +328,12 @@ impl BillingReconciler {
         billing.lago = self.lago.clone();
         let mut deferred = false;
         let mut worked = false;
-        for _ in 0..32 {
+        let mut pass = super::sandbox_usage::ApplicationPass::default();
+        for _ in 0..super::sandbox_usage::ApplicationPass::LIMIT {
             if !continue_reconcile() {
                 break;
             }
-            match billing.apply_sandbox_usage().await {
+            match billing.apply_sandbox_usage_in_pass(&mut pass).await {
                 Ok(true) => worked = true,
                 Ok(false) => break,
                 Err(_) => deferred = true,

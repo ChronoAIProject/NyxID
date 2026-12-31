@@ -87,14 +87,18 @@ impl Progress {
                 "next_application_fact",
                 i64::from(attempt.retry.next_cursor),
             );
-            doc! {"$set":fields}
+            let mut clear = doc! {"hold_delay_ms":""};
+            if !attempt.retry.more_above {
+                clear.insert("untried_siblings", "");
+            }
+            doc! {"$set":fields,"$unset":clear}
         } else {
             fields.insert("next_application_fact", i64::from(self.count));
             fields.insert(
                 "financial_status",
                 if has_applied { "applied" } else { "shadow" },
             );
-            doc! {"$set":fields,"$unset":{"hold_reason":""}}
+            doc! {"$set":fields,"$unset":{"hold_reason":"","hold_delay_ms":"","untried_siblings":""}}
         }
     }
 
