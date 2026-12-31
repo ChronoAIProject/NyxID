@@ -7,6 +7,7 @@ import type { AssistantAgent } from "@/schemas/assistant-nyxagent";
 import { useAuthStore } from "@/stores/auth-store";
 import { DITHER_CELL } from "@/lib/ordered-dither";
 import { AwayList, NyxBotHome } from "./nyxbot-home";
+import { ASSISTANT_CONTACT_SHADOW } from "./ui/surfaces";
 import { ditherInks, ditherWeights } from "./home-dither-field";
 
 // Home reads the automations; without this the tests would call a real server.
@@ -576,6 +577,14 @@ describe("the suggestion row", () => {
         expect(list.parentElement!.classList.contains("flex-wrap"), String(row)).toBe(lines === 2);
         expect(controls(), String(row)).toEqual(names);
       }
+    }
+  });
+
+  it("gives chips the composer's one border and contact shadow, without a second outline", () => {
+    home();
+    for (const chip of within(screen.getByRole("list", { name: "Suggested next steps" })).getAllByRole("button")) {
+      expect(chip).toHaveClass("border", "border-line", ASSISTANT_CONTACT_SHADOW, "dark:shadow-none");
+      expect(chip).not.toHaveClass("shadow-box");
     }
   });
 

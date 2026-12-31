@@ -460,9 +460,10 @@ shapes retain their meaning.
   toolbar keep the inline layout.
 - **Surface.** Every message box of the assistant uses one frame (`composer-surface.tsx`): Home, chats,
   crews, the work message box and the workflow preview. It is frosted glass: `surface` at 82% (night
-  `#15131F` at 78%), 24px backdrop blur, a lit top edge, a light day shadow, a `line` border and
-  `rounded-[22px]`. On focus the border turns violet at 60% and a slight violet glow joins the shadow; in
-  forced colours, which drop both, a `Highlight` outline marks focus.
+  `#15131F` at 78%), 24px backdrop blur, a `line` border and `rounded-[22px]`. By day it is flat: that one
+  fine border and a trace of contact shadow (`ASSISTANT_CONTACT_SHADOW`, `0 1px 2px` at 2.5%), with no halo.
+  Night adds a lit top edge and a deep shadow. On focus the border turns violet at 60% and a slight violet
+  glow joins the shadow; in forced colours, which drop both, a `Highlight` outline marks focus.
 - **In a chat** it floats over the transcript with no opaque band; the transcript fades out underneath it
   (`data-composer-mask`, sized by the measured dock height in `--composer-fade`).
 - **Chats** dock the compact one-line composer at the bottom of the chat column; Attach is a plus.
@@ -1476,7 +1477,8 @@ retains the page header. Reduced motion disables the short fade/slide.
   the caret in an empty composer: it clears Home's text, files and attached connection. Other agents',
   crews' and threads' drafts stay. The logo also puts the caret there but keeps the draft; opened in another
   tab it asks for nothing. Loading Home by itself takes no focus.
-- **Suggestions.** A row of chips under the composer, with a 28px Hide at the end of the line. When Hide does
+- **Suggestions.** A row of chips under the composer, with a 28px Hide at the end of the line. Chips have the
+  composer's day edge: one `line` border and the same contact shadow, none at night. When Hide does
   not fit beside the chips it moves under them. Only when the chips themselves scroll sideways do 28px
   "Previous suggestions" and "More suggestions" arrows join Hide on that second line and the edges that hide
   chips fade; an arrow with nothing further its way dims but keeps keyboard focus. Keyboard focus on a chip
@@ -1610,6 +1612,7 @@ Get Started / Shortcuts = actionable setup steps inside the product. Quick Links
 | 2026-12-31 | One saved content width for every Assistant page, one composer frame, and threads and crew members in chat header menus (see Assistant shell and Composer; supersedes the threads column and the 1000px page edge) | User-requested. Each page had its own width and the threads column took 300px from every chat. |
 | 2026-12-31 | The + menu names all four choices, and it, the header menus and the ownership lists grow out of their trigger (see Assistant sidebar, New crew window and Assistant motion) | User-requested. An organization crew no longer starts as a personal one, and a short growth from the trigger shows where a menu came from. Scoped to these menus; the shared menu components keep their motion. |
 | 2026-12-31 | The content column and the sidebar share one always-visible scrollbar, and the + menu lines up with Hide sidebar (see Assistant shell and Assistant sidebar) | User-requested. The sidebar had a wide bar while Home and crews hid theirs on macOS, so nothing showed that there was more to scroll. |
+| 2026-12-31 | Message boxes and Home's suggestions are flat by day: one fine border and a trace of contact shadow (see Composer and Assistant Home) | User-requested. The wide shadow read as heavy on white, the chips' extra ring doubled their border, and their row cut the shadow off. |
 | 2026-11-28 | Sign-in and sign-up use the assistant's look in one split card with a dithered NyxID mark (see Sign-in pages) | Chloe chose it from the mockup over the public site's painting layout. The pages fit one screen with no scrollbar; a short window scales the form column instead. The approval pages keep their own look. |
 | 2026-11-27 | The assistant has its own scoped theme, fonts and full-size type (see Assistant themes and Assistant type) | Tokens and fonts are scoped to `html.assistant-display`, so Studio keeps its own look. The assistant renders at a 100% root so its type matches the mockup's px. Controls with fixed sizes carry `assistant-ui` and skip the shared icon-row padding. Parts of the mockup with no backing data stay out of the UI rather than showing invented data. |
 | 2026-11-27 | The assistant is designed for non-technical users (see Aesthetic Direction → Assistant workspace) | The audience is non-technical, so the assistant favours plain words, calm surfaces, one type and spacing scale, the system font for text and keyboard reach for every control. The designer picked each choice from side-by-side prototypes on the mockup at `designs/assistant-redesign/assistant-new.html`. |

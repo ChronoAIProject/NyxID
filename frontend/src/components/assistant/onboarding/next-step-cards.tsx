@@ -12,7 +12,7 @@ import { GroupedList, GroupedRow } from "@/components/ui/grouped-list";
 import { OnboardingIcon } from "./onboarding-icons";
 import { cn } from "@/lib/utils";
 import type { NextStep } from "@/schemas/assistant-onboarding";
-import { ASSISTANT_LIST } from "../ui/surfaces";
+import { ASSISTANT_CONTACT_SHADOW, ASSISTANT_LIST } from "../ui/surfaces";
 import { ChipScroller } from "./chip-scroller";
 
 /**
@@ -90,7 +90,7 @@ function Cards({steps, onStart, disabled, className, variant, controls}:Props) {
                   if (step.connect) setConnecting(connecting?.id === step.id ? undefined : step);
                   else onStart({ ...step, prompt: text(step.prompt) });
                 }}
-                className="assistant-ui flex h-11 max-w-[22rem] items-center gap-2.5 rounded-full border border-line bg-box px-4 text-left shadow-box transition-[background-color,transform,translate,scale] duration-150 ease-out-strong hover:bg-linear-to-b hover:from-overlay hover:to-overlay active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep disabled:cursor-not-allowed disabled:opacity-60 motion-reduce:transition-none dark:backdrop-blur-[18px]"
+                className={cn(ASSISTANT_CONTACT_SHADOW, "assistant-ui flex h-11 max-w-[22rem] items-center gap-2.5 rounded-full border border-line bg-box px-4 text-left transition-[background-color,transform,translate,scale] duration-150 ease-out-strong hover:bg-linear-to-b hover:from-overlay hover:to-overlay active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep disabled:cursor-not-allowed disabled:opacity-60 motion-reduce:transition-none dark:shadow-none dark:backdrop-blur-[18px]")}
               >
                 <span aria-hidden="true" className="shrink-0 text-violet-deep">
                   <OnboardingIcon name={step.icon} className="size-4" />

@@ -27,6 +27,12 @@ export const ASSISTANT_QUIET_BOX =
 export const ASSISTANT_ROW_PRESS =
   "transition-[background-color,transform,translate,scale] duration-150 ease-out-strong active:scale-[0.985] active:duration-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep";
 
+/**
+ * The day shadow of message boxes and Home's chips at rest: a trace of contact
+ * under their one fine border. Short enough not to be cut off by the chips' row.
+ */
+export const ASSISTANT_CONTACT_SHADOW = "shadow-[0_1px_2px_rgba(23,23,26,0.025)]";
+
 /** The small quiet controls of a row of chips (arrows, Hide): 28px high, 12px text. */
 export const ASSISTANT_CHIP_CONTROL =
   "h-7 min-w-7 rounded-md text-12 text-faint [&_svg]:size-3.5";
