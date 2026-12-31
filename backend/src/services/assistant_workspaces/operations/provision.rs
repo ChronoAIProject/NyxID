@@ -164,8 +164,15 @@ async fn collect(
         } else {
             answer?
         };
-        let page: Page<Value> = parse(&bytes)?;
-        if page.items.len() > PAGE_SIZE {
+        #[derive(Deserialize)]
+        struct ReadPage {
+            #[serde(default)]
+            partial: bool,
+            #[serde(flatten)]
+            page: Page<Value>,
+        }
+        let ReadPage { partial, page } = parse(&bytes)?;
+        if partial || page.items.len() > PAGE_SIZE {
             return Err(Error::Unavailable);
         }
         rows.extend(page.items);
@@ -601,7 +608,11 @@ fn limits(w: &Work<'_>, place: &Value) -> Result<()> {
     )
 }
 
-fn cma_registration<'a>(rows: &'a [Value], member: &MemberId, share: &str) -> Result<&'a Value> {
+pub(super) fn cma_registration<'a>(
+    rows: &'a [Value],
+    member: &MemberId,
+    share: &str,
+) -> Result<&'a Value> {
     let owner = json!(AgentOwner::Member(member.clone()));
     let mut matches = rows
         .iter()

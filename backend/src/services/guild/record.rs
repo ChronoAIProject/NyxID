@@ -35,7 +35,7 @@ pub(crate) fn material<'a>(collection: &str, row: &'a Document) -> AppResult<Opt
         (workspace_request::COLLECTION_NAME, _) => {
             request_purpose(bson::from_bson(Bson::String(phase.to_owned())).map_err(|_| invalid())?)
         }
-        (crate::models::workspace_proposal::COLLECTION_NAME, "head")
+        (crate::models::workspace_proposal::COLLECTION_NAME, "head" | "cma_create")
             if row.get("sealed").is_none() =>
         {
             return Ok(None);

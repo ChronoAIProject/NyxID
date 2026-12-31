@@ -6,7 +6,15 @@ use guild_client::contract::usage::{Date, UsageBy, UsageQuery};
 
 pub(super) fn note(unit: &str) -> &'static str {
     if unit == "credit" {
-        "spend_micros is reported millionths of a credit. Keep hidden amounts private. For runs_of_unknown_cost use neutral wording: '2 runs used no NyxID credits'. Only on agent rows, credit_source own_plan means 'Own AI plan · 2 runs' (include tokens if given), pending means '2 runs not charged yet'. Explain once: agents on their own AI plan use no credits and pending NyxID charges can appear later. For incomplete without a count say 'Some runs may not be counted'. Never guess a missing amount, split totals or add overlapping groups."
+        "spend_micros is reported millionths of a credit. Keep hidden amounts private. \
+         For runs_of_unknown_cost without credit_source say '2 runs used no NyxID credits'. \
+         On agent rows, own_plan means 'Own AI plan · 2 runs' (include tokens if given). \
+         For pending with amount_unreported=true say 'Amount not reported yet · 2 runs'. \
+         These CMA runs use the agent owner's NyxID credits. \
+         For other pending rows say '2 runs not charged yet'. \
+         Explain once that agents on their own AI plan use no credits and pending NyxID charges can appear later. \
+         For incomplete without a count say 'Some runs may not be counted'. \
+         Never guess a missing amount, split totals or add overlapping groups."
     } else {
         "spend_micros is in millionths of spend_unit. Say when a cost is hidden, unknown, or incomplete (some runs have no reported cost). Never infer zero or add overlapping groups."
     }

@@ -5,7 +5,7 @@ use std::{borrow::Cow, collections::HashSet};
 use super::{Error, Result};
 use crate::{models::assistant_settings::AccessMode, services::assistant_team_service as team};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Plan {
     #[serde(default, skip_serializing_if = "String::is_empty")]

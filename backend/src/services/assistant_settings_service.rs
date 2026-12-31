@@ -93,6 +93,7 @@ pub struct Update {
     /// Internal tool fence; never deserialized from REST or MCP.
     pub snapshot: Option<Option<bson::Document>>,
     pub notification_push: Option<PushPatch>,
+    pub workspace_ask_chat: Option<bool>,
     pub system_skills_for_specialists:
         Option<crate::models::assistant_settings::SystemSkillsForSpecialists>,
     pub voice: Option<Option<crate::models::assistant_voice::VoicePreferences>>,
@@ -286,6 +287,10 @@ pub async fn update(db: &Database, user_id: &str, update: Update) -> AppResult<A
         );
         defaults.remove("specialist_access_requests");
     }
+    if let Some(value) = update.workspace_ask_chat {
+        set.insert("workspace_ask_chat", value);
+        defaults.remove("workspace_ask_chat");
+    }
     if let Some(value) = update.notifications {
         set.insert(
             "notifications",
@@ -390,7 +395,7 @@ pub async fn audit(
         "assistant_settings_updated",
         Some(serde_json::json!({
             "timezone_changed":before.timezone!=after.timezone,
-            "notifications_changed":before.notifications != after.notifications,
+            "notifications_changed":before.notifications != after.notifications || before.workspace_ask_chat != after.workspace_ask_chat,
             "max_auto_continuations":after.max_auto_continuations,
             "schedule_minimum_minutes":after.schedule_minimum_minutes,
             "trigger_runs_per_hour":after.trigger_runs_per_hour,

@@ -18,7 +18,8 @@ import { useTheme } from "../../theme/ThemeContext";
 import {
   DEFAULT_NOTIFICATION_PUSH,
   type NotificationKind,
-  type NotificationPushPreferences,
+  type NotificationPreferences,
+  type PreferenceUpdate,
 } from "../notifications/notificationContracts";
 
 /** One switch per closed notification kind (SPEC D9); all default off. */
@@ -54,7 +55,7 @@ export const NYXBOT_PUSH_ROWS: {
       return translateApp("Decisions needed");
     },
     get detail() {
-      return translateApp("An action card is waiting for you");
+      return translateApp("An action card or workspace request needs your response");
     },
     Icon: CircleHelp,
   },
@@ -103,52 +104,76 @@ export const NYXBOT_PUSH_FOOTER_NO_DEVICE =
  */
 export function NyxBotPushSwitches({
   preferences,
+  workspaceNotices,
   saving,
   pushReady,
   onSave,
 }: {
   /** Saved switches; undefined while they load. */
-  preferences: NotificationPushPreferences | undefined;
+  preferences: NotificationPreferences | undefined;
+  workspaceNotices?: boolean;
   saving: boolean;
   /** This device is registered and push delivery is on. */
   pushReady: boolean;
-  onSave: (next: NotificationPushPreferences) => void;
+  onSave: (next: PreferenceUpdate) => void;
 }) {
   useAppLanguage();
   const { colors } = useTheme();
   const switchTrack = { false: colors.borderSoft, true: colors.success };
   const disabled = !preferences || saving;
   return (
-    <SettingsGroup
-      title={translateApp("NyxBot notifications")}
-      footer={pushReady ? translateApp(NYXBOT_PUSH_FOOTER_READY)
-          : translateApp(NYXBOT_PUSH_FOOTER_NO_DEVICE)
-      }
-    >
-      {NYXBOT_PUSH_ROWS.map((row) => (
-        <SettingsRow
-          key={row.kind}
-          icon={row.Icon}
-          label={row.label}
-          detail={row.detail}
-          accessory={
-            <Switch
-              accessibilityLabel={row.label}
-              value={preferences?.[row.kind] ?? false}
-              onValueChange={(value) => {
-                // Never save from an unknown baseline or over a save in flight.
-                if (disabled) return;
-                onSave({
-                  ...(preferences ?? DEFAULT_NOTIFICATION_PUSH),
-                  [row.kind]: value,
-                });
-              }}
-              disabled={disabled}
-              trackColor={switchTrack}
-            />
-          }
-        />
-      ))}
-    </SettingsGroup>
+    <>
+      <SettingsGroup
+        title={translateApp("NyxBot notifications")}
+        footer={pushReady ? translateApp(NYXBOT_PUSH_FOOTER_READY)
+            : translateApp(NYXBOT_PUSH_FOOTER_NO_DEVICE)
+        }
+      >
+        {NYXBOT_PUSH_ROWS.map((row) => (
+          <SettingsRow
+            key={row.kind}
+            icon={row.Icon}
+            label={row.label}
+            detail={row.detail}
+            accessory={
+              <Switch
+                accessibilityLabel={row.label}
+                value={preferences?.[row.kind] ?? false}
+                onValueChange={(value) => {
+                  // Never save from an unknown baseline or over a save in flight.
+                  if (disabled) return;
+                  onSave({
+                    ...(preferences ?? DEFAULT_NOTIFICATION_PUSH),
+                    [row.kind]: value,
+                  });
+                }}
+                disabled={disabled}
+                trackColor={switchTrack}
+              />
+            }
+          />
+        ))}
+      </SettingsGroup>
+      {workspaceNotices && preferences?.workspace_ask_chat !== undefined && (
+        <SettingsGroup>
+          <SettingsRow
+            icon={MessageSquare}
+            label={translateApp("Workspace requests in chat")}
+            detail={translateApp("Send a private reminder after one minute, at most once every ten minutes per workspace")}
+            accessory={
+              <Switch
+                accessibilityLabel={translateApp("Workspace requests in chat")}
+                value={preferences.workspace_ask_chat}
+                onValueChange={(value) => {
+                  if (!disabled) onSave({ workspace_ask_chat: value });
+                }}
+                disabled={disabled}
+                trackColor={switchTrack}
+              />
+            }
+          />
+        </SettingsGroup>
+      )}
+    </>
   );
 }

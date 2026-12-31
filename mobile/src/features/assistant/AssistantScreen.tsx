@@ -1270,6 +1270,7 @@ export function AssistantScreen({
     if (item.role === "event" || item.role === "orchestrator")
       return (
         <AssistantSystemMessage
+          onOpenLink={openSafeLink}
           message={item}
           nyxbot={nyxbot}
           conversationId={conversationId}

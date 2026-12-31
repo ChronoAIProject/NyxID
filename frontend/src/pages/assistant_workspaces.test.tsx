@@ -6,10 +6,13 @@ import { passReason } from "@/lib/assistant/workspace-question";
 import { RoleDecision } from "@/components/assistant/workspace-roles";
 import { LeaveDecision } from "@/components/assistant/workspace-leave";
 import { appI18n } from "@/i18n";
+import { counter, id, page } from "@/schemas/assistant_workspaces";
+import cmaCost from "@/schemas/fixtures/workspace-cma-cost.json";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import { z } from "zod";
 import type { ReactNode } from "react";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { useAuthStore } from "@/stores/auth-store";
@@ -2509,6 +2512,14 @@ it.each([
   await user.type(dialog.getByLabelText(field),"Ready");
   await user.click(dialog.getByRole("button", {name:button}));
   await waitFor(() => expect(actions).toEqual([action]));
+});
+
+it("identifies a missing linked question on a loaded workspace", async () => {
+  location.ask = "ask_00000000000000000000000000";
+  failing.questions = 404;
+  show();
+  expect(await screen.findByText("This question could not be found.")).toBeVisible();
+  expect(screen.queryByText("This workspace or work item could not be found.")).toBeNull();
 });
 
 it.each(["mine", "other", "answered", "workspace"])("opens the linked answer field only for an open question to me (%s)", async mode => {
@@ -5099,11 +5110,31 @@ it("keeps a mixed goal and all credit totals neutral and labels only the individ
   expect(screen.queryByText(/Incomplete · cost missing/)).toBeNull();
 });
 
+it("keeps reported CMA spend beside the count of runs still missing an amount", async () => {
+  activityPage((view, params) => view === "usage" && params.get("by") === "agent" ? Response.json({
+    counted_since: "2026-11-01T00:00:00Z",
+    items: [{ ...cmaCost, runs: "3", runs_of_unknown_cost: "2", spend_micros: "100000" }],
+  }) : undefined);
+  const note = await screen.findByText("Amount not reported yet · 2 runs");
+  expect(note.parentElement).toHaveTextContent("0.1 credits");
+});
+
+it("lets an already open Costs page read a CMA agent with the old credit source schema", () => {
+  const previous = page(z.object({
+    id: id("agt"), name: z.string(), key: z.string().nullish(),
+    spend_micros: counter.nullish(), runs: counter, runs_of_unknown_cost: counter,
+    credit_source: z.enum(["own_plan", "pending"]).optional(), tokens: counter.optional(),
+  })).extend({ counted_since: z.iso.datetime({ offset: true }) });
+  const result = previous.parse({ counted_since: "2026-11-01T00:00:00Z", items: [cmaCost] });
+  expect(result.items[0]?.credit_source).toBe("pending");
+  expect(result.items[0]).not.toHaveProperty("amount_unreported");
+});
+
 it.each([
-  ["en", "Own AI plan · 1 run", "1 run not charged yet", "2 runs used no NyxID credits"],
-  ["zh-CN", "自有 AI 套餐 · 1 次运行", "1 次运行尚未扣费", "2 次运行未使用 NyxID 额度"],
-  ["zh-TW", "自有 AI 方案 · 1 次執行", "1 次執行尚未扣款", "2 次執行未使用 NyxID 額度"],
-])("shows a neutral credit note with an older reader and exact agent notes in %s", async (language, own, pending, neutral) => {
+  ["en", "Own AI plan · 1 run", "1 run not charged yet", "Amount not reported yet · 1 run", "2 runs used no NyxID credits"],
+  ["zh-CN", "自有 AI 套餐 · 1 次运行", "1 次运行尚未扣费", "金额尚未上报 · 1 次运行", "2 次运行未使用 NyxID 额度"],
+  ["zh-TW", "自有 AI 方案 · 1 次執行", "1 次執行尚未扣款", "金額尚未回報 · 1 次執行", "2 次執行未使用 NyxID 額度"],
+])("shows a neutral credit note with an older reader and exact agent notes in %s", async (language, own, pending, cma, neutral) => {
   await appI18n.changeLanguage(language);
   try {
     const row = { name: "Example", spend_micros: "0", runs: "2", runs_of_unknown_cost: "1" };
@@ -5112,9 +5143,10 @@ it.each([
       const by = params.get("by");
       return Response.json({ counted_since: new Date().toISOString(), items: by === "root"
         ? [{ ...row, id: item, runs_of_unknown_cost: "2" }] : by === "agent"
-        ? [{ ...row, id: agent.id, credit_source: "own_plan" }, { ...row, id: pixel.id, credit_source: "pending" }] : [] });
+        ? [{ ...row, id: agent.id, credit_source: "own_plan" }, { ...row, id: pixel.id, credit_source: "pending" }, cmaCost] : [] });
     });
     expect(await screen.findByText(own!)).toBeVisible();
+    expect(screen.getByText(cma!)).toBeVisible();
     expect(screen.getByText(pending!)).toBeVisible();
     expect(screen.getByText(neutral!)).toHaveClass("text-muted-foreground");
     expect(document.getElementById("cost-heading")!.closest("section")!.querySelector(".text-warning")).toBeNull();

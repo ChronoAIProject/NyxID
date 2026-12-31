@@ -4321,3 +4321,394 @@ async fn nyxbot_discord_renderer_v2_posts_and_automation_preserve_urls_with_loca
         f.state.db.drop().await.unwrap();
     }).await;
 }
+
+async fn workspace_claim(f: &Fixture, occurrence: &str) {
+    f.state.db.collection::<bson::Document>(crate::services::assistant_service_execution::COLLECTION)
+        .insert_one(doc!{"_id":occurrence,"user_id":OWNER,"workspace":"w","kind":"workspace_ask_chat","occurrence":occurrence,
+        "pending_at":bson::DateTime::from_chrono(chrono::Utc::now()+chrono::TimeDelta::seconds(30))}).await.unwrap();
+}
+
+#[tokio::test]
+async fn workspace_notice_rechecks_owner_post_permission_and_never_replays_uncertain_part() {
+    use crate::services::guild::notices::{Post, Transport};
+    let (f, server) = image_fixture("telegram", "direct").await;
+    let posts = crate::handlers::nyxbot::chats::WorkspacePosts;
+    let agent = crate::services::assistant_team_service::ensure_nyxbot(&f.state.db, OWNER)
+        .await
+        .unwrap();
+    let destination = posts
+        .destination(&f.state, OWNER, &agent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let chats = f.state.db.collection::<bson::Document>(THREADS);
+    let filter = doc! {"_id":&f.thread_id};
+    for name in ["allow_posts", "owner_chat"] {
+        chats
+            .update_one(filter.clone(), doc! {"$set":{name:false}})
+            .await
+            .unwrap();
+        assert!(
+            posts
+                .destination(&f.state, OWNER, &agent.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        chats
+            .update_one(filter.clone(), doc! {"$set":{name:true}})
+            .await
+            .unwrap();
+    }
+    // A successful HTTP exchange with no parseable acknowledgement leaves
+    // the part in Sending. The same occurrence is safe on another server.
+    Mock::given(path("/bottoken/sendMessage"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("incomplete"))
+        .mount(&server)
+        .await;
+    let occurrence = Uuid::new_v4().to_string();
+    workspace_claim(&f, &occurrence).await;
+    for text in ["Workspace question", "Workspace question", "Smaller group"] {
+        assert!(
+            posts
+                .send(
+                    &f.state,
+                    Post {
+                        user: OWNER,
+                        agent: &agent.id,
+                        destination: &destination,
+                        text,
+                        occurrence: &occurrence
+                    }
+                )
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    let journal = f
+        .state
+        .db
+        .collection::<bson::Document>(crate::models::channel_text_delivery::COLLECTION_NAME);
+    assert_eq!(
+        journal
+            .count_documents(doc! {"source_id":occurrence,"parts.0.state":"sending"})
+            .await
+            .unwrap(),
+        1
+    );
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn notice_round4_each_refused_payload_has_one_immutable_plan() {
+    use crate::services::guild::notices::{Post, Transport};
+    let (mut f, server) = image_fixture("telegram", "direct").await;
+    f.state.per_conversation_initiate_limiter =
+        std::sync::Arc::new(crate::mw::rate_limit::PerChannelEventLimiter::new(100, 100));
+    let posts = chats::WorkspacePosts;
+    let agent = crate::services::assistant_team_service::ensure_nyxbot(&f.state.db, OWNER)
+        .await
+        .unwrap();
+    let destination = posts
+        .destination(&f.state, OWNER, &agent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    Mock::given(path("/bottoken/sendMessage"))
+        .respond_with(
+            ResponseTemplate::new(429).set_body_json(
+                json!({"ok":false,"error_code":429,"parameters":{"retry_after":31}}),
+            ),
+        )
+        .expect(65)
+        .mount(&server)
+        .await;
+    let journal = f
+        .state
+        .db
+        .collection::<bson::Document>(crate::models::channel_text_delivery::COLLECTION_NAME);
+    for n in 0..65 {
+        let occurrence = Uuid::new_v4().to_string();
+        workspace_claim(&f, &occurrence).await;
+        let send = |text| {
+            posts.send(
+                &f.state,
+                Post {
+                    user: OWNER,
+                    agent: &agent.id,
+                    destination: &destination,
+                    text,
+                    occurrence: &occurrence,
+                },
+            )
+        };
+        let text = if n % 2 == 0 {
+            "Two questions"
+        } else {
+            "One question"
+        };
+        assert_eq!(
+            send(text).await.unwrap_err().retry_after_seconds(),
+            Some(31)
+        );
+        // A live refusal delay also blocked replacement in the old planner.
+        let expired = journal
+            .update_one(
+                doc! {"source_id":&occurrence,"retry_at":{"$gt":bson::DateTime::now()}},
+                doc! {"$set":{"retry_at":bson::DateTime::from_millis(0)}},
+            )
+            .await
+            .unwrap();
+        assert_eq!(expired.modified_count, 1);
+        assert!(
+            matches!(
+                send("Changed").await,
+                Err(crate::errors::AppError::Conflict(_))
+            ),
+            "an expired refusal must not allow a new plan under the old key"
+        );
+    }
+    server.verify().await;
+    assert_eq!(
+        journal
+            .count_documents(
+                doc! {"parts.0.state":"pending","workspace_successor":{"$exists":false}}
+            )
+            .await
+            .unwrap(),
+        65
+    );
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn notice_round3_workspace_rate_refusals_defer_the_exact_journal_part() {
+    use crate::services::guild::notices::{Post, Transport};
+    for (platform, path_name) in [
+        ("slack", "/chat.postMessage"),
+        ("discord", "/channels/123/messages"),
+        ("lark", "/open-apis/im/v1/messages"),
+    ] {
+        let (f, server) = image_fixture(platform, "direct").await;
+        let posts = chats::WorkspacePosts;
+        let agent = crate::services::assistant_team_service::ensure_nyxbot(&f.state.db, OWNER)
+            .await
+            .unwrap();
+        let destination = posts
+            .destination(&f.state, OWNER, &agent.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let refused = Uuid::new_v4().to_string();
+        let uncertain = Uuid::new_v4().to_string();
+        workspace_claim(&f, &refused).await;
+        workspace_claim(&f, &uncertain).await;
+        let send = |occurrence| {
+            posts.send(
+                &f.state,
+                Post {
+                    user: OWNER,
+                    agent: &agent.id,
+                    destination: &destination,
+                    text: "Request",
+                    occurrence,
+                },
+            )
+        };
+        Mock::given(path(path_name))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "46800"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path(path_name))
+            .respond_with(ResponseTemplate::new(503).set_body_json(match platform {
+                "slack" => json!({"ok":false,"error":"is_archived"}),
+                "discord" => json!({"code":50001,"message":"Missing Access"}),
+                _ => json!({"code":230002}),
+            }))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let start = chrono::Utc::now();
+        assert_eq!(
+            send(&refused).await.unwrap_err().retry_after_seconds(),
+            Some(46800),
+            "{platform}"
+        );
+        let journal = f
+            .state
+            .db
+            .collection::<bson::Document>(crate::models::channel_text_delivery::COLLECTION_NAME);
+        let plan = journal
+            .find_one(doc! {"source_id":&refused,"parts.0.state":"pending"})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            plan.get_datetime("retry_at").unwrap().to_chrono()
+                >= start + chrono::TimeDelta::hours(13) - chrono::TimeDelta::seconds(1)
+        );
+        assert!(
+            send(&refused)
+                .await
+                .unwrap_err()
+                .retry_after_seconds()
+                .is_some()
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                send(&uncertain).await.unwrap_err().retry_after_seconds(),
+                None
+            );
+        }
+        assert_eq!(
+            journal
+                .count_documents(doc! {"source_id":&uncertain,"parts.0.state":"sending"})
+                .await
+                .unwrap(),
+            1
+        );
+        server.verify().await;
+        server.reset().await;
+        let (status, body) = match platform {
+            "slack" => (200, json!({"ok":false,"error":"rate_limited"})),
+            "discord" => (429, json!({"retry_after":52.1})),
+            _ => (400, json!({"code":99991400})),
+        };
+        Mock::given(path(path_name))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("Retry-After", "41")
+                    .set_body_json(body),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let id = Uuid::new_v4().to_string();
+        workspace_claim(&f, &id).await;
+        assert_eq!(
+            send(&id).await.unwrap_err().retry_after_seconds(),
+            Some(if platform == "discord" { 53 } else { 41 }),
+            "{platform}"
+        );
+        server.verify().await;
+        f.state.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn notice_round4_lark_token_still_pending_when_pass_has_three_seconds_left() {
+    use crate::services::guild::notices::{Post, Transport};
+    use std::time::Duration;
+    let (f, server) = image_fixture("lark", "direct").await;
+    server.reset().await;
+    let posts = chats::WorkspacePosts;
+    let agent = crate::services::assistant_team_service::ensure_nyxbot(&f.state.db, OWNER)
+        .await
+        .unwrap();
+    let destination = posts
+        .destination(&f.state, OWNER, &agent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let occurrence = Uuid::new_v4().to_string();
+    workspace_claim(&f, &occurrence).await;
+    let failed = Uuid::new_v4().to_string();
+    let recovered = Uuid::new_v4().to_string();
+    let send = |occurrence| {
+        posts.send(
+            &f.state,
+            Post {
+                user: OWNER,
+                agent: &agent.id,
+                destination: &destination,
+                text: "Request",
+                occurrence,
+            },
+        )
+    };
+    Mock::given(path("/open-apis/auth/v3/tenant_access_token/internal"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(5))
+                .set_body_json(json!({"code":0,"tenant_access_token":"tenant","expire":7200})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/open-apis/im/v1/messages"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    // A 25-second pass has spent 22 seconds on earlier groups.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(25 - 22), send(&occurrence))
+            .await
+            .is_err()
+    );
+    server.verify().await;
+    let journal = f
+        .state
+        .db
+        .collection::<bson::Document>(crate::models::channel_text_delivery::COLLECTION_NAME);
+    assert_eq!(
+        journal
+            .count_documents(doc! {"source_id":&occurrence,"parts.0.state":"sending"})
+            .await
+            .unwrap(),
+        0,
+        "an interrupted token request cannot be an uncertain send"
+    );
+    assert_eq!(
+        journal
+            .count_documents(doc! {"source_id":&occurrence,"parts.0.state":"pending"})
+            .await
+            .unwrap(),
+        1
+    );
+    // A failed exchange also leaves the message unattempted. A new key
+    // can use the full five seconds on the next pass.
+    for (status, id) in [(503, &failed), (200, &recovered)] {
+        server.reset().await;
+        workspace_claim(&f, id).await;
+        let response = if status == 503 {
+            ResponseTemplate::new(status)
+        } else {
+            ResponseTemplate::new(status)
+                .set_delay(Duration::from_secs(5))
+                .set_body_json(json!({"code":0,"tenant_access_token":"tenant","expire":7200}))
+        };
+        Mock::given(path("/open-apis/auth/v3/tenant_access_token/internal"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/open-apis/im/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"code":0,"data":{"message_id":"42"}})),
+            )
+            .expect(u64::from(status == 200))
+            .mount(&server)
+            .await;
+        let result = send(id).await;
+        let expected = if status == 503 {
+            assert!(result.is_err());
+            "pending"
+        } else {
+            result.unwrap();
+            "sent"
+        };
+        server.verify().await;
+        assert_eq!(
+            journal
+                .count_documents(doc! {"source_id":id,"parts.0.state":expected})
+                .await
+                .unwrap(),
+            1
+        );
+    }
+    f.state.db.drop().await.unwrap();
+}

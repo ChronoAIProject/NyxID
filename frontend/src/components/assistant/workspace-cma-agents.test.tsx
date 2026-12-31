@@ -246,6 +246,7 @@ it("keeps stop and unlink available when the workspace is stopped", async () => 
   await u.click(screen.getByText("Back"));
   expect(screen.queryByText("Renew")).toBeNull();
   await u.click(screen.getByText("Unlink"));
+  expect(screen.getByText(/The agent stays in CMA/)).toBeVisible();
   await u.click(screen.getByText("Unlink"));
   await waitFor(() => expect(writes).toEqual([{ workspace, agent: "agt_one", review: initial.review, action: "unlink" }]));
 });

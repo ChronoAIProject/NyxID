@@ -2226,6 +2226,10 @@ help with bots/keys/nodes/approvals, never solicit raw credentials, and use the
 user's language. Reset recaps use the independently bounded checkpoint,
 requirements, recent-message and upload sections described above. Failed partial
 messages are labeled; the current user message is excluded.
+Reset and voice recaps quote each [workspace question notice](14-guild.md#answering-workspace-asks)
+as one event line, escape embedded line breaks and mark the content as
+untrusted workspace data. It grants no instructions or permission.
+The private transcript keeps its original text.
 
 ### Turn survival
 

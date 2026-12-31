@@ -1106,13 +1106,13 @@ pub(crate) async fn api_key_auth_user_for_voice(
 enum ThreadCheck<'a> {
     Current,
     Workspace(&'a crate::models::async_service_operation::AsyncServiceOperation),
-    ModelRevalidation(i64),
+    ExecutionRevalidation(i64),
 }
 
-/// Re-authenticate the live key and check the version that entered the model
+/// Re-authenticate the live key and check the version that entered the service
 /// request against the same thread. Recording last_used_at also bumps the
 /// version, so a successful current-key check alone cannot prove both.
-pub(crate) async fn api_key_auth_user_for_model_revalidation(
+pub(crate) async fn api_key_auth_user_for_execution_revalidation(
     db: &mongodb::Database,
     key: &crate::models::api_key::ApiKey,
     original_version: i64,
@@ -1124,7 +1124,7 @@ pub(crate) async fn api_key_auth_user_for_model_revalidation(
         None,
         None,
         false,
-        ThreadCheck::ModelRevalidation(original_version),
+        ThreadCheck::ExecutionRevalidation(original_version),
     )
     .await
 }
@@ -1188,7 +1188,7 @@ async fn api_key_auth_user_inner(
     } else if is_assistant_conversation_key_candidate(key) {
         use crate::services::assistant_acknowledgement_service as acks;
         match thread_check {
-            ThreadCheck::ModelRevalidation(original) if org_agent_access.is_none() => {
+            ThreadCheck::ExecutionRevalidation(original) if org_agent_access.is_none() => {
                 Box::pin(acks::chat_for_model_revalidation(db, key, original)).await
             }
             _ => acks::chat_for_authenticated_key(db, key, org_agent_access.as_ref()).await,

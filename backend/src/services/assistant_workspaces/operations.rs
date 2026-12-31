@@ -2278,6 +2278,13 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
         action,
     } = change;
     let ws = workspace.as_ref();
+    let answered = match &action {
+        Action::Route { ask, .. }
+        | Action::Decide { ask, .. }
+        | Action::Answer { ask, .. }
+        | Action::Review { ask, .. } => Some(ask.clone()),
+        _ => None,
+    };
     let new_workspace = matches!(action, Action::NewWorkspace { .. });
     if !matches!(
         action,
@@ -2912,6 +2919,10 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
     } else {
         answer?
     };
+    if let (Some(ws), Some(ask)) = (ws, answered) {
+        crate::services::guild::notices::answered(&state.db, &person.user.to_string(), ws, &ask)
+            .await;
+    }
     if new_workspace {
         value(parse::<Created<WorkspaceId>>(&bytes)?)
     } else if creating {
