@@ -1,21 +1,6 @@
 import { billingBenefitPreview, billingWallet, billingReadiness, billingUsage, billingGrant, billingAllowance, billingCatalog, billingRow } from "../src/test/billing-fixture";
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { openAccountMenu, openNyxBotSettings, openAssistant, sendMessage, stopButton } from "./helpers";
-
-async function selectAccountSection(page: Page, label: string) {
-  const panel = page.getByRole("dialog", { name: "Account Settings", exact: true });
-  const workspace = panel.locator("[data-section-workspace]");
-  await expect.poll(() => workspace.evaluate(element => element.getAttribute("data-wide") === String(element.getBoundingClientRect().width >= 672))).toBe(true);
-  const navigation = panel.getByRole("navigation", { name: "Account Settings", exact: true });
-  if (await navigation.isVisible()) {
-    await navigation.getByRole("button", { name: label, exact: true }).click();
-  } else {
-    const back = panel.getByRole("button", { name: "Account Settings", exact: true });
-    if (await back.isVisible()) await back.click();
-    await panel.locator(`[data-drawer-page-trigger="${label.toLowerCase()}"]`).click();
-  }
-  await expect(panel.getByRole("heading", { name: label, exact: true }).first()).toBeVisible();
-}
+import { openAccountMenu, openNyxBotSettings, openAssistant, selectAccountSection, sendMessage, stopButton } from "./helpers";
 
 async function setTextScale(scope: Page | Locator, scale: number) {
   const slider = scope.getByRole("slider", { name: "Text size", exact: true });
@@ -334,7 +319,7 @@ for (const width of [320, 390, 768, 1024, 1280]) {
       await expect(
         page.getByRole("heading", { name: "NyxBot settings" }),
       ).toBeVisible();
-      await expect(page).toHaveTitle("nyxid - Home");
+      await expect(page).toHaveTitle("nyxid - New chat");
       await expect(page.getByRole("dialog", { name: "NyxBot settings" })).toBeVisible();
 
       await page.getByRole("button", { name: /^Permissions/ }).click();

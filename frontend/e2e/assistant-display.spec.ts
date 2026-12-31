@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { composerInput, openAccountMenu, openAssistant, sendMessage } from "./helpers";
+import { composerInput, openAccountMenu, openAssistant, selectAccountSection, sendMessage } from "./helpers";
 
 test.beforeEach(async ({ page }) => {
   await page.route("**/api/v1/assistant/nyxagent/machines?**", (route) => route.fulfill({ json: [] }));
@@ -18,7 +18,7 @@ async function openDisplay(page: Page) {
   expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(page.viewportSize()!.height);
   await page.getByRole("menuitem", { name: "Settings", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Account Settings" });
-  await dialog.getByRole("tab", { name: "Display", exact: true }).click();
+  await selectAccountSection(page, "Display");
   return dialog;
 }
 
@@ -90,10 +90,14 @@ for (const width of [320, 1280]) {
         expect(size.height).toBeGreaterThanOrEqual(size.lineHeight);
         await expectPaddedIcon(button, spacing);
       }
-      const displayTab = dialog.getByRole("tab", { name: "Display", exact: true });
-      const tabBounds = await displayTab.boundingBox();
-      const stripBounds = await dialog.getByRole("tablist").boundingBox();
-      expect(tabBounds!.height).toBeLessThanOrEqual(stripBounds!.height + 1);
+      // The list beside the page when wide, the way back to it when narrow.
+      const list = dialog.getByRole("navigation", { name: "Account Settings", exact: true });
+      const wide = await list.isVisible();
+      const way = wide ? list.getByRole("button", { name: "Display", exact: true }) : dialog.getByRole("button", { name: "Account Settings", exact: true });
+      if (wide) await expect(way).toHaveAttribute("aria-current", "page");
+      await way.scrollIntoViewIfNeeded();
+      await expect(way).toBeInViewport({ ratio: 0.99 });
+      await expectContained(way);
       await dialog.getByRole("button", { name: "Reset display settings" }).scrollIntoViewIfNeeded();
       await expectPaddedIcon(dialog.getByRole("button", { name: "Reset display settings" }), spacing);
       await expectPaddedIcon(dialog.getByRole("button", { name: "Close", exact: true }), spacing, true);

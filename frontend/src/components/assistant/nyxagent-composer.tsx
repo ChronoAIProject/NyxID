@@ -15,7 +15,7 @@ import { Button } from "@/components/ui/button";
 import { ApiError } from "@/lib/api-client";
 import { nyxAgentTransport } from "@/lib/assistant/nyxagent-transport";
 import { isAdmittedSendError } from "@/lib/assistant/send-admission";
-import { autoFocusAllowed } from "@/lib/assistant/composer-focus";
+import { autoFocusAllowed, useOnRequest } from "@/lib/assistant/composer-focus";
 import { steeringNotice } from "@/lib/assistant/nyxagent-steering";
 import { useNyxAgentModels } from "@/hooks/use-nyxbot-agents";
 import { modelCannotViewImages } from "@/lib/assistant/nyxbot-labels";
@@ -131,6 +131,7 @@ export function NyxAgentComposer({ emptyChat, conversation, agentModel, agentRea
   useEffect(() => {
     setConnectionId(undefined); closeConnectionPicker();
   }, [props.ownerUserId, props.draftKey, conversation?.id, closeConnectionPicker]);
+  useOnRequest(props.clearRequest, () => { setConnectionId(undefined); closeConnectionPicker(); });
   useEffect(() => {
     if (!connectionsRefreshing) setCheckingSend(false);
   }, [connectionsRefreshing, connections.data, connections.isError]);

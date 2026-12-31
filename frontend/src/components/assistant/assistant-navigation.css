@@ -1,19 +1,18 @@
-/* The assistant's background (DESIGN.md "Assistant themes"): one
-   fixed layer behind the sidebar and the slab so the night glow runs on
-   without a seam. Day leaves every glow transparent, showing the plain page.
-   The swirl holds still: no full-window motion. */
+/* The content slab's background (DESIGN.md "Assistant themes"): the night glow,
+   over the slab's own fill and clipped by its rounded edge. The sidebar and
+   the gaps around the slab stay flat. Day leaves every glow transparent. The
+   swirl holds still. */
 .assistant-sky {
   position: absolute;
   inset: 0;
-  z-index: 0;
+  z-index: -1;
   pointer-events: none;
   overflow: hidden;
   background:
     radial-gradient(ellipse 42% 28% at 44% -2%, var(--sky-light, transparent), transparent 72%),
     radial-gradient(44% 50% at 76% 30%, var(--sky-violet, transparent), transparent 70%),
     radial-gradient(38% 34% at 18% 104%, var(--sky-lilac, transparent), transparent 70%),
-    linear-gradient(to bottom, transparent 55%, var(--sky-floor, transparent) 100%),
-    var(--color-background);
+    linear-gradient(to bottom, transparent 55%, var(--sky-floor, transparent) 100%);
 }
 
 .assistant-sky::after {
@@ -30,25 +29,29 @@
   transform: rotate(-18deg);
 }
 
-.assistant-threads-column {
-  display: none;
-  min-height: 0;
-  flex-shrink: 0;
-  /* 300 px at every width it shows (DESIGN.md "Assistant shell"). */
-  width: 300px;
-  margin-top: 10px;
-  margin-bottom: 8px;
-  border: 1px solid var(--color-line);
-  /* The chat slab owns the shared divider. */
-  border-right: 0;
-  border-radius: 18px 0 0 18px;
-  overflow: hidden;
-  background: var(--color-slab);
+/* Home has the night's main glow to itself and moves it (`HomeDither`). */
+.assistant-sky[data-home] {
+  --sky-violet: transparent;
+}
+.assistant-sky[data-home]::after {
+  content: none;
+}
+.assistant-home-glow {
+  position: absolute;
+  inset: 0;
+  z-index: -10;
+  pointer-events: none;
+  background: radial-gradient(44% 50% at 50% 50%, var(--sky-violet, transparent), transparent 70%);
+  will-change: transform;
+}
+@media (forced-colors: active) {
+  .assistant-home-glow { display: none; }
 }
 
-@media (min-width: 960px) {
-  .assistant-threads-column:not(:empty) { display: block; }
-  .assistant-threads-column:not(:empty) + div > main { border-top-left-radius: 0; border-bottom-left-radius: 0; }
+/* Workspace pages use the chat's side gutters, so the width grips meet their
+   content (`ChatContentLayout`). */
+@media (min-width: 768px) {
+  .shell-page-content[data-content-scroll] { padding-inline: calc(var(--spacing) * 10); }
 }
 
 .assistant-agent-row {

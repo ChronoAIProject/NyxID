@@ -3,7 +3,7 @@ import { BILLING_SECTIONS, BILLING_SECTION_TITLES } from "@/lib/billing-sections
 import { accountSettingsSearchTerms, billingSearchTerms } from "@/lib/settings-search";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
-import { useState, type ComponentType, type ReactNode } from "react";
+import { useRef, useState, type ComponentType, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { Command } from "cmdk";
@@ -15,6 +15,7 @@ import {
   CalendarClock,
   ChartNoAxesCombined,
   House,
+  SquarePen,
   KeyRound,
   LayoutGrid,
   MessageCircle,
@@ -44,6 +45,7 @@ import { useNyxBotGroups } from "@/hooks/use-nyxbot-groups";
 import { assistantJson } from "@/lib/assistant/assistant-http";
 import type { AccountPanel, AccountPanelParams } from "@/lib/assistant/account-panel-search";
 import { agentTitle } from "@/lib/assistant/nyxbot-labels";
+import { requestNewChat } from "@/lib/assistant/composer-focus";
 import { parseAssistantSearch } from "@/lib/assistant/search";
 import { SearchGlyph } from "./sidebar-nav-glyphs";
 import { HeaderTooltipGroup } from "./header-tooltips";
@@ -95,16 +97,24 @@ export function AssistantSearchDialog({
   readonly onOpenChange: (open: boolean) => void;
 }) {
   useUiTranslation();
+  const newChat = useRef(false);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         scrollMode="body"
         className="md:max-w-2xl md:p-0 md:pt-0"
         aria-describedby={undefined}
+        onCloseAutoFocus={(event) => {
+          if (!newChat.current) return;
+          // New chat takes the caret in place of the search button.
+          newChat.current = false;
+          event.preventDefault();
+          requestNewChat();
+        }}
       >
         <DialogTitle className="sr-only">{translateUi("Search")}</DialogTitle>
         <DialogDescription className="sr-only">{translateUi("Search chats, pages, settings and commands.")}</DialogDescription>
-        {open ? <SearchCommand onDone={() => onOpenChange(false)} /> : null}
+        {open ? <SearchCommand onDone={() => onOpenChange(false)} onNewChat={() => { newChat.current = true; }} /> : null}
       </DialogContent>
     </Dialog>
   );
@@ -119,7 +129,7 @@ interface Entry {
   readonly run: () => void;
 }
 
-function SearchCommand({ onDone }: { readonly onDone: () => void }) {
+function SearchCommand({ onDone, onNewChat }: { readonly onDone: () => void; readonly onNewChat: () => void }) {
   useUiTranslation();
   const notificationsEnabled = useNotificationsEnabled();
   const systemSkillsEnabled = useFeature(FEATURE_FLAG.SYSTEM_SKILLS);
@@ -202,7 +212,9 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
       ]
     : [];
   const pages: Entry[] = [
-    { id: "page:home", label: translateUi("Home"), icon: House, run: () => go("/assistant") },
+    nyxagentEnabled
+      ? { id: "page:home", label: translateUi("New chat"), icon: SquarePen, keywords: ["home"], run: () => { onNewChat(); go("/assistant"); } }
+      : { id: "page:home", label: translateUi("Home"), icon: House, run: () => go("/assistant") },
     { id: "page:learn", label: translateUi("Learn"), icon: BookOpen, keywords: ["templates"], run: () => go("/assistant/learn") },
     { id: "page:plugins", label: translateUi("Plugins"), icon: LayoutGrid, run: () => go("/assistant/plugins") },
     { id: "page:approvals", label: translateUi("Approvals"), icon: ShieldCheck, run: () => go("/assistant/approvals") },

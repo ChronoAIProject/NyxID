@@ -209,6 +209,20 @@ it("drops only the model grant when switching back to NyxID", async () => {
   expect(nyxBotApi.changeModel).toHaveBeenCalledWith(home, "nyxagent/chat");
 });
 
+it.each(["personal", "org"] as const)("closes an untouched %s window without asking to discard", async (owner) => {
+  orgEnabled = true;
+  orgLimit = { org_id: "org-team", name: "Team", slug: "team", role: "member", can_edit: false, live_specialists: 1, max_live_subagents: 8 };
+  const { onClose, user } = renderDialog(owner);
+  expect(await screen.findByText(/^Live specialists/)).toBeInTheDocument();
+  // Trying a name and taking it back leaves the window as it opened.
+  const name = screen.getByRole("textbox", { name: "Name" });
+  await user.type(name, "L");
+  await user.clear(name);
+  await user.keyboard("{Escape}");
+  expect(screen.queryByRole("dialog", { name: "Discard unsaved changes?" })).not.toBeInTheDocument();
+  expect(onClose).toHaveBeenCalledOnce();
+});
+
 it("describes a specialist as handling direct work itself, never as handing it to NyxBot", async () => {
   render(
     <QueryClientProvider client={client}>

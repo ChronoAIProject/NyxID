@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import type { AssistantHttpMockHandler } from "../src/lib/assistant/assistant-http";
 import type { NyxAgentHistory } from "../src/schemas/assistant-nyxagent";
-import { openAccountMenu } from "./helpers";
+import { openAccountMenu, selectAccountSection } from "./helpers";
 
 type Stage =
   | "idle"
@@ -236,7 +236,7 @@ async function setup(page: Page) {
   ).toBeVisible();
   const seeded = await page.evaluate(() => {
     const fixture = JSON.parse(
-      sessionStorage.getItem("nyxagent-http-fixture-v4")!,
+      sessionStorage.getItem("nyxagent-http-fixture-v5")!,
     ) as {
       agents: Array<{ id: string; kind: string; name: string }>;
       rows: Array<[string, { agentId: string }]>;
@@ -325,7 +325,7 @@ for (const theme of ["light", "dark"] as const) {
     await page.reload();
     await expect(avatar).toHaveAttribute("data-avatar-state", "idle");
     await page
-      .getByRole("button", { name: "Home", exact: true })
+      .getByRole("button", { name: "New chat", exact: true })
       .first()
       .click();
     await expect(page.locator("header [data-avatar-renderer]")).toBeVisible();
@@ -372,15 +372,11 @@ test("the sidebar and rail aggregate two threads while the header tracks the ope
   await expect(railBot.locator("[data-avatar-activity=working]")).toBeVisible();
   await assertWidth(railBot.locator("svg[data-agent-avatar]"), 24);
   await capture(page, "rail-light-concurrent");
-  await page.getByRole("button", { name: "Home", exact: true }).first().click();
+  await page.getByRole("button", { name: "New chat", exact: true }).first().click();
   await expect(
     page.locator("header [data-avatar-state=idle]"),
   ).toBeVisible();
-  await assertWidth(page.locator("header [data-avatar-renderer]"), 72);
-  const personalCard = page
-    .locator("li")
-    .filter({ has: page.getByText("Your personal agent", { exact: true }) });
-  await assertWidth(personalCard.locator("svg[data-agent-avatar]"), 56);
+  await assertWidth(page.locator("header [data-avatar-renderer]"), 20);
   await capture(page, "home-light-concurrent");
 });
 
@@ -420,7 +416,7 @@ test("quiet motion honors visibility, Display, system motion and saved Still", a
     await openAccountMenu(page);
     await page.getByRole("menuitem", { name: "Settings", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "Account Settings" });
-    await dialog.getByRole("tab", { name: "Display", exact: true }).click();
+    await selectAccountSection(page, "Display");
     return dialog;
   };
   await set({ stage: "working", motion: "quiet" });

@@ -9,7 +9,7 @@ import { useDrawerSearchEntries } from "@/lib/drawer-search";
 import { flushSync } from "react-dom";
 import { useEffect, useId, useRef, useState } from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
-import { useOrgs } from "@/hooks/use-orgs";
+import { useWritableOrgs } from "@/hooks/use-writable-orgs";
 import { Link } from "@tanstack/react-router";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
@@ -68,6 +68,7 @@ import {
   assistantAgentCreateSchema,
   type AssistantAgentCreate,
 } from "@/schemas/assistant-nyxagent";
+import { ASSISTANT_SELECT } from "./ui/menu-motion";
 
 export const PERSONA_HINT = "e.g. warm, concise, uses emoji sparingly";
 
@@ -244,14 +245,6 @@ export function ServiceGrantPicker({
         ) : null}
       </div>
     </GroupedList>
-  );
-}
-
-/** Organizations the person may create agents for. */
-function useWritableOrgs() {
-  const orgs = useOrgs();
-  return (orgs.data ?? []).filter((org) =>
-    ["admin", "member", "owner"].includes(org.your_role),
   );
 }
 
@@ -488,7 +481,7 @@ function AgentOwnerChoice({
             >
               <SelectValue />
             </SelectTrigger>
-            <SelectContent>
+            <SelectContent className={ASSISTANT_SELECT}>
               {writable.map((org) => (
                 <SelectItem key={org.id} value={org.id}>
                   {org.display_name ?? org.slug}
@@ -596,11 +589,15 @@ export function NewAgentDialog({
     mode: "onChange",
     resolver: zodResolver(assistantAgentCreateSchema),
     defaultValues: {
+      org: undefined,
       name: "",
       display_name: "",
       description: "",
       persona: "",
       services: [],
+      // Every field needs a default, or an untouched form counts as changed.
+      machines: [],
+      logins: [],
       account_read: false,
     },
   });
@@ -648,7 +645,8 @@ export function NewAgentDialog({
   // Organizations may still be loading when the dialog opens; preselect once known.
   useEffect(() => {
     if (owner !== "org" || !orgAgentsEnabled || !firstOrg || form.getValues("org")) return;
-    form.setValue("org", firstOrg, { shouldDirty: false, shouldTouch: false });
+    // Where the form starts, not a change to review or discard.
+    form.reset({ ...form.formState.defaultValues, org: firstOrg } as AssistantAgentCreate, { keepDirtyValues: true });
   }, [firstOrg, form, orgAgentsEnabled, owner]);
 
   function setOwner(next: string | undefined) {
@@ -670,6 +668,8 @@ export function NewAgentDialog({
     try {
       const result = unfinished?.agent ?? await create.mutateAsync({
         ...values,
+        machines: values.machines?.length ? values.machines : undefined,
+        logins: values.logins?.length ? values.logins : undefined,
         services: requiredGrant ? [...new Set([
           ...values.services.filter((slug) => slug !== connection?.label),
           requiredGrant.id,

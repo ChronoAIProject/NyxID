@@ -74,7 +74,7 @@ export const ACCOUNT_FIELD_LABELS = {
   resetDisplaySettings: "Reset display settings",
   textSize: "Text size",
   spacing: "Spacing",
-  chatContentWidth: "Chat content width",
+  chatContentWidth: "Assistant content width",
   maximumComposerHeight: "Maximum composer height",
   mainSidebar: "Main sidebar",
   mainSidebarWidth: "Main sidebar width",

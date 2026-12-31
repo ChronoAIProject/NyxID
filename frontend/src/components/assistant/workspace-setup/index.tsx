@@ -14,6 +14,7 @@ import { unlimitedStarts } from "@/hooks/use-workspace-starts";
 import { translateUi as t, useUiTranslation } from "@/i18n/use-ui-translation";
 import type { Proposal, Reference } from "@/schemas/workspace-setup";
 import { AssistantButton as Button } from "../ui/button";
+import { ASSISTANT_PANEL_SCRIM } from "../ui/surfaces";
 import { DecisionButton } from "../workspace-decision-button";
 import { draft, payerName, reviewRetry } from "./labels";
 import { Blocked, Problem } from "./common";
@@ -280,7 +281,7 @@ export function Card({ card, scope, view, refresh }: {
     <Sheet open={!!panel} onOpenChange={open => {
       if (!open && !pending) { show(undefined); change.reset(); }
     }}>
-      <SheetContent ref={sheet} tabIndex={-1} side="panel" className="flex w-[min(496px,calc(100vw-24px))] flex-col gap-0 overflow-y-auto p-4 [overflow-wrap:anywhere] sm:p-6"
+      <SheetContent ref={sheet} tabIndex={-1} side="panel" overlayClassName={ASSISTANT_PANEL_SCRIM} className="flex w-[min(496px,calc(100vw-24px))] flex-col gap-0 overflow-y-auto p-4 [overflow-wrap:anywhere] sm:p-6"
         aria-describedby={undefined} onCloseAutoFocus={e => { e.preventDefault(); opener.current?.focus(); }}>
         <p className="mb-4 flex flex-wrap items-center gap-2 pr-8 type-secondary text-muted-foreground">
           <span className="min-w-0 truncate">{plan.name}</span><ChevronRight className="size-3" />{draft(version)}

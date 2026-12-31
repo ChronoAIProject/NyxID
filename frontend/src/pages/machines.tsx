@@ -1,6 +1,6 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
-import { ASSISTANT_BOX, ASSISTANT_PAGE_WIDTH, ASSISTANT_PANEL_SCRIM } from "@/components/assistant/ui/surfaces";
+import { ASSISTANT_BOX, ASSISTANT_PANEL_SCRIM } from "@/components/assistant/ui/surfaces";
 import {
   GroupedPage,
   GroupedSheet as Sheet,
@@ -206,7 +206,7 @@ function MachinesContent() {
     void navigate({ to: "/assistant/machines", search: search.tab === "logins" ? { tab: "logins" } : {} });
   }
   return (
-    <div className={`${ASSISTANT_PAGE_WIDTH} w-full min-w-0 pt-2.5`}>
+    <div className="min-w-0 pt-2.5">
       <header className="mb-8 flex flex-wrap items-end gap-4">
         <div className="min-w-0 flex-1">
           <div className="mb-3 flex items-center gap-2.5 type-assistant-eyebrow text-faint after:h-px after:w-7 after:bg-line-strong">
@@ -251,16 +251,18 @@ function MachinesContent() {
           !machines.length ? (
             <p className="rounded-xl border border-border/50 p-6 text-14 text-muted-foreground">{translateUi("No machines yet.")}</p>
           ) : null}
-          <div className="grid gap-4 xl:grid-cols-2">
-            {machines.map((node) => (
-              <SelfHostedMachineCard
-                key={node.id}
-                node={node}
-                update={updates.data?.find((row) => row.node_id === node.id)}
-                onSettings={(event) => openMachine(event.currentTarget, node.id)}
-                onActivity={(event) => openMachine(event.currentTarget, node.id, "activity")}
-              />
-            ))}
+          <div className="@container">
+            <div className="grid gap-4 @min-[680px]:grid-cols-2">
+              {machines.map((node) => (
+                <SelfHostedMachineCard
+                  key={node.id}
+                  node={node}
+                  update={updates.data?.find((row) => row.node_id === node.id)}
+                  onSettings={(event) => openMachine(event.currentTarget, node.id)}
+                  onActivity={(event) => openMachine(event.currentTarget, node.id, "activity")}
+                />
+              ))}
+            </div>
           </div>
         </TabsContent>
         <TabsContent value="logins" className="mt-6">

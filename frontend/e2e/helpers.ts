@@ -27,9 +27,7 @@ export async function openAssistant(
   // Remote fonts need not finish loading before the app becomes interactive.
   // The visible-control assertion below waits for the actual React surface.
   await page.goto(`/assistant?${search.toString()}`, { waitUntil: "domcontentloaded" });
-  // The earlier engines' sidebar leads with "New chat"; the NyxAgent sidebar
-  // has none (chats start from the NyxBot home or an agent) and leads with
-  // its agents instead.
+  // Every sidebar leads with "New chat"; on phones it sits in the drawer.
   await expect
     .poll(
       async () =>
@@ -37,7 +35,6 @@ export async function openAssistant(
           .getByRole("button", { name: "New chat", exact: true })
           .first()
           .isVisible()) ||
-        (await page.getByRole("button", { name: "Create new agent", exact: true }).first().isVisible()) ||
         (await page.getByRole("button", { name: "Open chats" }).isVisible()),
       { timeout: 20_000 },
     )
@@ -72,6 +69,55 @@ export async function openAccountMenu(page: Page): Promise<void> {
   await page.getByRole("button", { name: "Account menu" }).click();
 }
 
+/** Opens a page of the Account Settings dialog: beside its list when wide, one page at a time when narrow. */
+export async function selectAccountSection(page: Page, label: string) {
+  const panel = page.getByRole("dialog", { name: "Account Settings", exact: true });
+  const workspace = panel.locator("[data-section-workspace]");
+  await expect.poll(() => workspace.evaluate(element => element.getAttribute("data-wide") === String(element.getBoundingClientRect().width >= 672))).toBe(true);
+  const navigation = panel.getByRole("navigation", { name: "Account Settings", exact: true });
+  if (await navigation.isVisible()) {
+    await navigation.getByRole("button", { name: label, exact: true }).click();
+  } else {
+    const back = panel.getByRole("button", { name: "Account Settings", exact: true });
+    if (await back.isVisible()) await back.click();
+    await panel.locator(`[data-drawer-page-trigger="${label.toLowerCase()}"]`).click();
+  }
+  await expect(panel.getByRole("heading", { name: label, exact: true }).first()).toBeVisible();
+}
+
+/**
+ * The chat header's menu of an agent's threads (DESIGN.md "Assistant shell") while it is open.
+ * A closing menu stays in the page until its animation ends, and its rows must not be used.
+ */
+export function threadsMenu(page: Page, agent = "NyxBot") {
+  return page.getByRole("dialog", { name: `Threads with ${agent}`, exact: true }).and(page.locator('[data-state="open"]'));
+}
+
+/** Opens the chat header's Threads menu for the agent of the open chat. */
+export async function openThreads(page: Page, agent = "NyxBot") {
+  const menu = threadsMenu(page, agent);
+  if (!(await menu.isVisible())) {
+    await page.getByRole("button", { name: new RegExp(`^Threads with ${agent}(, unread)?$`) }).click();
+  }
+  await expect(menu).toBeVisible();
+  return menu;
+}
+
+/** Opens an agent's details from its sidebar row, through the drawer on narrow viewports. */
+export async function openAgentDetails(page: Page, agent: string) {
+  const drawer = page.getByRole("button", { name: "Open chats" });
+  const options = page.getByRole("button", { name: `Options for ${agent}`, exact: true });
+  // The page shows one or the other once it has loaded.
+  await expect(drawer.or(options).filter({ visible: true }).first()).toBeVisible();
+  if (await drawer.isVisible()) await drawer.click();
+  await options.focus();
+  await options.press("Enter");
+  await page.getByRole("menuitem", { name: "Agent details", exact: true }).click();
+  const details = page.getByRole("dialog", { name: "Agent details" });
+  await expect(details).toBeVisible();
+  return details;
+}
+
 export async function openNyxBotSettings(page: Page): Promise<void> {
   const drawer = page.getByRole("button", { name: "Open chats" });
   if (await drawer.isVisible()) await drawer.click();
@@ -96,8 +142,8 @@ export function sendButton(page: Page) {
 }
 
 /**
- * Sidebar row select-button for a conversation. `exact` so the row's
- * "Options for <title>" menu trigger can never match instead.
+ * A conversation's row in the open Threads menu or the phone's drawer. `exact`
+ * so the row's "Options for <title>" menu trigger can never match instead.
  */
 export function conversationRow(page: Page, title: string) {
   return page

@@ -5,8 +5,8 @@ import { useAssistantViewport } from "@/hooks/use-assistant-viewport";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { ThreadTitle } from "@/components/assistant/thread-title";
 import {
-  createContext, useCallback, useContext, useEffect, useId, useLayoutEffect,
-  useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode,
+  createContext, useCallback, useContext, useEffect, useLayoutEffect,
+  useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent, type ReactNode,
 } from "react";
 import { getAssistantIdentityRevision, subscribeAssistantIdentity } from "@/lib/assistant/identity";
 import { OverlayLayer } from "@/components/ui/overlay-layer";
@@ -15,16 +15,18 @@ import { Link, useRouter } from "@tanstack/react-router";
 import { Menu, X } from "lucide-react";
 import { NyxidIcon } from "@/components/brand/nyxid-icon";
 import { SidebarRailContext } from "./sidebar-rail-context";
-import { AssistantThreadsContext, AssistantMobileThreadsContext } from "./assistant-threads-context";
+import { AssistantMobileThreadsContext, AssistantThreadsContext, AssistantThreadsSlotContext } from "./assistant-threads-context";
 import "./assistant-navigation.css";
 import { useAssistantLayoutStore } from "@/stores/assistant-layout-store";
 import { NyxidLogo } from "@/components/brand/nyxid-logo";
+import { requestHomeFocus } from "@/lib/assistant/composer-focus";
 import { AssistantDrawerDismissContext } from "@/components/assistant/assistant-drawer-context";
 import { useApplyTheme } from "@/hooks/use-theme";
 import { useThemeStore } from "@/stores/theme-store";
 import { useDocumentTitle } from "@/hooks/use-document-title";
 import { SidebarResizeHandle } from "@/components/layout/sidebar-resize-handle";
 import { useScrollFades } from "@/hooks/use-scroll-fades";
+import { PageDither } from "./assistant-dither";
 import { ChatContentLayout } from "./chat-content-layout";
 import { OfflineBanner } from "./offline-banner";
 import { ChatGripSlotContext } from "./chat-header-context";
@@ -47,7 +49,6 @@ interface AssistantShellProps {
   readonly titleKey?: string;
   /** The content owns the visible title and rename control at every width. */
   readonly contentTitle?: boolean;
-  readonly resizableContent?: boolean;
   /** Preview cards docked beside chat on wide screens. */
   readonly aside?: ReactNode;
   readonly cmaOperations?: readonly CmaOperation[];
@@ -56,7 +57,15 @@ interface AssistantShellProps {
   readonly asidePercent?: number;
   /** Set by dragging (or keying) the divider between the content and `aside`. */
   readonly onAsidePercentChange?: (percent: number) => void;
+  /** Home draws its own, fuller dither and moving glow, so the slab leaves out its own. */
+  readonly ownDither?: boolean;
   readonly children: ReactNode;
+}
+
+/** The logo asks Home for the caret, unless the click opens Home in another tab or window. */
+function focusHome(event: MouseEvent) {
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  requestHomeFocus();
 }
 
 export function AssistantShell(props: AssistantShellProps) {
@@ -76,10 +85,10 @@ function AssistantShellLayout({
   onRenameTitle,
   titleKey,
   contentTitle = false,
-  resizableContent = false,
   aside,
   asidePercent,
   onAsidePercentChange,
+  ownDither = false,
   children,
   cmaCards,
 }: AssistantShellProps & { readonly cmaCards: ReactNode }) {
@@ -107,18 +116,20 @@ function AssistantShellLayout({
 
   const slab = (
     <div className="relative flex min-h-0 min-w-0 flex-1 md:mt-2.5 md:mb-2">
-      <main className="flex min-w-0 flex-1 overflow-hidden bg-background md:rounded-l-[18px] md:border md:border-r-0 md:border-line md:bg-slab md:backdrop-blur-[2px]">
+      {/* The slab clips the night glow and the page's dither: the sidebar and
+          the gaps around the slab stay flat. */}
+      <main className="relative isolate flex min-w-0 flex-1 overflow-hidden bg-background md:rounded-l-[18px] md:border md:border-r-0 md:border-line md:bg-slab">
+        <div aria-hidden="true" data-home={ownDither ? "" : undefined} className="assistant-sky" />
+        {ownDither ? null : <PageDither />}
         <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden">
           {desktop && shellTitle ? <div className="shrink-0 px-6 pt-3 pb-2">{shellTitle}</div> : null}
           {!wideScreen && cmaCards ? (
             <div className="mx-3 my-3 max-h-[min(40dvh,50%)] min-h-0 shrink-0 overflow-y-auto">{cmaCards}</div>
           ) : null}
           <div className="min-h-0 flex-1">
-            {resizableContent ? (
-              <ChatGripSlotContext value={gripSlot}>
-                <ChatContentLayout>{children}</ChatContentLayout>
-              </ChatGripSlotContext>
-            ) : children}
+            <ChatGripSlotContext value={gripSlot}>
+              <ChatContentLayout>{children}</ChatContentLayout>
+            </ChatGripSlotContext>
           </div>
         </div>
         {hasPreview ? (
@@ -189,10 +200,6 @@ function AssistantFrame({ sidebar, headerActions, shellTitle, children }: Assist
   const desktop = useMediaQuery("(min-width: 768px)");
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [threadsSlot, setThreadsSlot] = useState<HTMLElement | null>(null);
-  const threadsId = useId();
-  // The threads panel stays beside the chat down to 960 px (mockup); below
-  // that an agent's threads fold into the sidebar instead.
-  const threadsScreen = useMediaQuery("(min-width: 960px)");
   const viewportRef = useAssistantViewport();
   useScrollFades(viewportRef);
   const savedSidebarWidth = useThemeStore((s) => s.sidebarWidths.assistant);
@@ -236,7 +243,8 @@ function AssistantFrame({ sidebar, headerActions, shellTitle, children }: Assist
   }, [mobileSidebarOpen]);
 
   return (
-    <AssistantThreadsContext value={threadsScreen ? threadsSlot : null}>
+    <AssistantThreadsContext value={threadsSlot}>
+    <AssistantThreadsSlotContext value={setThreadsSlot}>
     <AssistantDrawerDismissContext value={dismissDrawer}>
       <OverlayLayer layer={ASSISTANT_OVERLAY_BASE}>
         <div
@@ -250,7 +258,6 @@ function AssistantFrame({ sidebar, headerActions, shellTitle, children }: Assist
             paddingRight: "var(--sar)",
           }}
         >
-          <div aria-hidden="true" className="assistant-sky" />
           <OfflineBanner />
           {/* Mobile only: the drawer opener. On desktop the sidebar column
               carries the brand and there is no top row. */}
@@ -282,12 +289,13 @@ function AssistantFrame({ sidebar, headerActions, shellTitle, children }: Assist
             {sidebarHidden ? (
               // Hidden sidebar: a slim rail with home, the sidebar toggle and
               // search, then the sidebar itself drawn as icons and avatars.
-              <aside data-tour="sidebar" className="hidden w-max shrink-0 flex-col items-center bg-sidebar px-2 backdrop-blur-[30px] backdrop-saturate-[1.6] md:flex">
+              <aside data-tour="sidebar" className="hidden w-max shrink-0 isolate flex-col items-center bg-sidebar px-2 md:flex">
                 <div className="flex shrink-0 flex-col items-center gap-1 pt-2.5 pb-1">
                   <Link
                     to="/assistant"
                     search={{}}
                     aria-label={translateUi("Assistant home")}
+                    onClick={focusHome}
                     className="mb-1 flex h-8 w-8 items-center justify-center rounded-lg hover:bg-overlay"
                   >
                     <NyxidIcon className="h-5 w-5" />
@@ -308,14 +316,16 @@ function AssistantFrame({ sidebar, headerActions, shellTitle, children }: Assist
             ) : (
               <aside
                 data-tour="sidebar"
-                className="relative hidden shrink-0 flex-col bg-sidebar backdrop-blur-[30px] backdrop-saturate-[1.6] md:flex"
-                style={{ width: sidebarWidth }}
+                // Above the slab, whose edge the resize handle reaches over.
+                className="relative z-[1] hidden isolate shrink-0 flex-col bg-sidebar md:flex"
+                style={{ width: sidebarWidth, "--assistant-sidebar-width": `${sidebarWidth}px` } as CSSProperties}
               >
                 <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 pt-4 pr-4 pb-2.5 pl-5">
                   <Link
                     to="/assistant"
                     search={{}}
                     aria-label={translateUi("Assistant home")}
+                    onClick={focusHome}
                     className="mr-auto flex items-center gap-1.5 rounded-lg type-assistant-logo text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep"
                   >
                     <NyxidIcon className="h-[22px] w-[22px]" />
@@ -338,7 +348,6 @@ function AssistantFrame({ sidebar, headerActions, shellTitle, children }: Assist
                 />
               </aside>
             )}
-            <aside id={threadsId} ref={setThreadsSlot} aria-label={translateUi("Threads")} className="assistant-threads-column" />
             {children}
           </div>
 
@@ -358,7 +367,8 @@ function AssistantFrame({ sidebar, headerActions, shellTitle, children }: Assist
                   paddingBottom: "var(--sab)",
                   paddingLeft: "var(--sal)",
                   paddingRight: "var(--sar)",
-                }}
+                  "--assistant-sidebar-width": "calc(100vw - var(--sal) - var(--sar))",
+                } as CSSProperties}
               >
                 <div className="flex min-h-[max(3.25rem,calc(1.5rem+var(--spacing)*6))] shrink-0 flex-wrap items-center justify-between gap-1 border-b border-border/60 px-4 py-1">
                   <NyxidLogo className="mr-auto h-5 w-auto" />
@@ -405,6 +415,7 @@ function AssistantFrame({ sidebar, headerActions, shellTitle, children }: Assist
         <AssistantAccountPanel />
       </OverlayLayer>
     </AssistantDrawerDismissContext>
+    </AssistantThreadsSlotContext>
     </AssistantThreadsContext>
   );
 }
@@ -446,7 +457,7 @@ function AsideDivider({
       aria-valuetext={translateUi("Preview column {{percent}}%", { percent })}
       tabIndex={0}
       title={translateUi("Drag to resize · double-click to reset")}
-      className="group absolute -top-3 bottom-0 z-40 hidden w-5 translate-x-1/2 cursor-col-resize touch-none outline-none lg:block"
+      className="group pointer-events-none absolute -top-3 bottom-0 z-40 hidden w-5 translate-x-1/2 touch-none outline-none lg:block"
       style={{ right: `${percent}%` }}
       onPointerDown={(event) => {
         const wrapper = event.currentTarget.parentElement;
@@ -483,6 +494,9 @@ function AsideDivider({
         }
       }}
     >
+      {/* Grabbed by its tab or along the preview's padding, never over the chat's scrollbar. */}
+      <span aria-hidden="true" className="pointer-events-auto absolute inset-x-0 top-0 h-4 cursor-col-resize" />
+      <span aria-hidden="true" className="pointer-events-auto absolute top-4 right-0 bottom-0 left-1/2 cursor-col-resize" />
       <span
         aria-hidden="true"
         data-aside-divider-grip=""

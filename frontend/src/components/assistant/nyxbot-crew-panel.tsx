@@ -1,5 +1,5 @@
 import { useId } from "react";
-import { Plus, SlidersHorizontal, X } from "lucide-react";
+import { Plus, SlidersHorizontal } from "lucide-react";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 import { AgentAvatar } from "@/components/assistant/nyxbot-agent-avatar";
 import { agentTitle, groupAgentUnavailableReason } from "@/lib/assistant/nyxbot-labels";
@@ -35,7 +35,7 @@ export function CrewFaces({
           agent={member}
           size={size}
           className={cn(
-            "rounded-full ring-2 ring-slab [&:not(:first-child)]:-ml-[9px]",
+            "rounded-full ring-2 ring-popover [&:not(:first-child)]:-ml-[9px]",
             size === "md" && "h-7 w-7",
           )}
         />
@@ -59,8 +59,8 @@ function memberLine(member: AssistantGroupMember, agents: readonly AssistantAgen
 }
 
 /**
- * The crew's side panel (DESIGN.md "Crew page"): the
- * crew's name and faces, then its members with the lead marked. A member opens
+ * The crew menu in the chat header (DESIGN.md "Crew page"): the crew's
+ * name and faces, then its members with the lead marked. A member opens
  * its own chat; one that cannot chat opens its details instead. A crew has a
  * single conversation, so there is no list of crew threads.
  */
@@ -69,13 +69,11 @@ export function CrewPanel({
   agents,
   onOpenMember,
   onOpenSettings,
-  onClose,
 }: {
   readonly group: AssistantGroup;
   readonly agents: readonly AssistantAgent[];
   readonly onOpenMember: (member: AssistantGroupMember) => void;
   readonly onOpenSettings: () => void;
-  readonly onClose: () => void;
 }) {
   useUiTranslation();
   const headingId = useId();
@@ -86,18 +84,9 @@ export function CrewPanel({
     peopleCount ? (peopleCount === 1 ? translateUi("1 person") : translateUi("{{count}} people", { count: peopleCount })) : null,
   ].filter(Boolean).join(" · ");
   const iconButton =
-    "assistant-ui flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-[background-color,color,transform,translate,scale] duration-150 ease-out-strong hover:bg-overlay hover:text-foreground active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-violet-deep";
+    "assistant-ui flex size-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-[background-color,color,transform,translate,scale] duration-150 ease-out-strong hover:bg-overlay hover:text-foreground active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-violet-deep";
   return (
-    <div
-      data-crew-panel=""
-      className="assistant-thread-panel flex h-full min-h-0 flex-col"
-      onKeyDown={(event) => {
-        if (event.key === "Escape" && !event.defaultPrevented) {
-          event.preventDefault();
-          onClose();
-        }
-      }}
-    >
+    <div data-crew-panel="" className="assistant-thread-panel flex h-full min-h-0 flex-col">
       <header className="flex shrink-0 items-center gap-2.5 pb-3 pl-4 pr-3.5 pt-4">
         <CrewFaces members={group.members} size="md" />
         <div className="min-w-0 flex-1">
@@ -109,10 +98,6 @@ export function CrewPanel({
           <button type="button" onClick={onOpenSettings} aria-label={translateUi("Group settings")}
             title={translateUi("Group settings")} className={iconButton}>
             <SlidersHorizontal aria-hidden="true" className="h-4 w-4" />
-          </button>
-          <button type="button" onClick={onClose} aria-label={translateUi("Close")}
-            title={translateUi("Close")} className={iconButton}>
-            <X aria-hidden="true" className="h-4 w-4" />
           </button>
         </div>
       </header>

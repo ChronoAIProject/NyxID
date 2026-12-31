@@ -228,6 +228,30 @@ describe("ChatComposer drafts", () => {
     );
   });
 
+  it("cancels the message and its saved draft on request, keeping the caret and other drafts", () => {
+    vi.useFakeTimers();
+    try {
+      const { saveDraft, getDraft } = useAssistantDraftStore.getState();
+      saveDraft("user-1", "conv:other", "Another thread");
+      const { rerender, unmount } = render(<ChatComposer {...baseProps} draftKey="screen:home" writeRequest={0} clearRequest={0} />);
+      for (const request of [1, 2]) {
+        fireEvent.change(screen.getByRole("textbox"), { target: { value: `Typed ${String(request)}` } });
+        screen.getByRole("textbox").blur();
+        rerender(<ChatComposer {...baseProps} draftKey="screen:home" writeRequest={request} clearRequest={request} />);
+        expect(screen.getByRole("textbox")).toHaveValue("");
+        expect(screen.getByRole("textbox")).toHaveFocus();
+        // A save that was still waiting does not bring it back.
+        act(() => vi.runAllTimers());
+        expect(getDraft("screen:home")).toBe("");
+      }
+      unmount();
+      expect(getDraft("screen:home")).toBe("");
+      expect(getDraft("conv:other")).toBe("Another thread");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("does not resurrect a draft when the store is cleared before unmount", () => {
     const { unmount } = render(
       <ChatComposer {...baseProps} draftKey="conv:one" />,

@@ -235,22 +235,16 @@ afterEach(() => {
   useAuthStore.setState({ user: null });
 });
 
-it("keeps the workspace tabs and work details equally wide and the directory narrow", () => {
-  const wide = "max-w-[104rem]";
-  const narrow = "max-w-5xl";
-  for (const [search, width] of [
-    [{ workspace }, wide],
-    [{ workspace, board: 1 }, wide],
-    [{ workspace, activity: 1 }, wide],
-    [{ workspace, map: "team" }, wide],
-    [{ workspace, map: "work", item }, wide],
-    [{ workspace, item }, wide],
-    [{ workspace, board: 1, item }, wide],
-    [{}, narrow],
-  ] as const) {
+it("leaves the width of every workspace screen to the shared setting", () => {
+  for (const search of [
+    {}, { workspace }, { workspace, board: 1 }, { workspace, activity: 1 }, { workspace, map: "team" },
+    { workspace, map: "work", item }, { workspace, item }, { workspace, board: 1, item },
+  ]) {
     Object.assign(location, { workspace: undefined, board: undefined, activity: undefined, map: undefined, item: undefined }, search);
     const { container, unmount } = show();
-    expect.soft(container.querySelector(".mx-auto.w-full"), JSON.stringify(search)).toHaveClass(width);
+    expect(container.firstElementChild, JSON.stringify(search)).not.toBeNull();
+    // The page frame sets the width; a cap or a centred column here would undo it.
+    expect.soft(container.querySelector(".mx-auto.w-full"), JSON.stringify(search)).toBeNull();
     unmount();
   }
 });
@@ -487,7 +481,6 @@ it("says that a review link was already confirmed and shows the recurring work",
   expect(await screen.findByText("You already confirmed this change. It won’t be applied again.")).toBeVisible();
   const recurring = await screen.findByText("Daily triage");
   expect(recurring).toBeVisible();
-  expect(recurring.closest(".mx-auto.w-full")).toHaveClass("max-w-[104rem]");
   expect(screen.queryByText(/This review is unavailable/)).toBeNull();
   expect(actions).toEqual([]);
 });

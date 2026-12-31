@@ -100,7 +100,7 @@ export function CmaConversation({
         aria-label={translateUi("Conversation messages")}
         tabIndex={0}
         data-scroll-fade=""
-        className="assistant-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-1 py-4 focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring"
+        className="assistant-scroller min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-1 py-4 focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring"
         onScroll={(event) => {
           const node = event.currentTarget;
           if (
@@ -110,7 +110,7 @@ export function CmaConversation({
             setSeenActivity(activity);
         }}
       >
-        <div className="mx-auto max-w-3xl space-y-9">
+        <div className="mx-auto max-w-[var(--chat-content-width,48rem)] space-y-9">
           {historyControl}
           {entries.map(({ turn, events: turnEvents, date }, index) => (
             <Fragment key={turn.turn_sequence}>

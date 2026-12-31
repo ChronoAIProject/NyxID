@@ -28,6 +28,8 @@ import { directAssistantTransport } from "@/lib/assistant/direct-transport";
 import { nyxAgentTransport } from "@/lib/assistant/nyxagent-transport";
 import { parseAssistantSearch } from "@/lib/assistant/search";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
+import { ASSISTANT_CONTENT_WIDTH } from "@/components/assistant/ui/surfaces";
+import { cn } from "@/lib/utils";
 import { useAuthStore } from "@/stores/auth-store";
 
 import {
@@ -156,9 +158,11 @@ function WorkspaceContent({ view }: { readonly view: WorkspaceView }) {
   useUiTranslation();
   return (
     <div
-      className={`h-full shell-page-content ${view === "cma-agent" ? "overflow-hidden" : "overflow-y-auto"}`}
+      data-content-scroll=""
+      className={`h-full shell-page-content ${view === "cma-agent" ? "overflow-hidden" : "assistant-scroller overflow-y-auto"}`}
       style={{ paddingBottom: "max(2rem, var(--sab))" }}
     >
+      <div className={cn(ASSISTANT_CONTENT_WIDTH, view === "cma-agent" && "h-full")}>
       <Suspense
         fallback={
           <p role="status" className="text-14 text-text-tertiary">{translateUi("Loading ")}{workspaceTitles[view]}...
@@ -195,6 +199,7 @@ function WorkspaceContent({ view }: { readonly view: WorkspaceView }) {
           <MachinePairPage />
         )}
       </Suspense>
+      </div>
     </div>
   );
 }

@@ -18,7 +18,9 @@ for (const engine of ["NyxAgent", "group"] as const) {
   test(`mobile composer and transcript handle keyboard resize (${engine})`, async ({ page }) => {
     await openAssistant(page, { faults: { nyxagentEnabled: true } });
     if (engine === "group") {
-      await page.getByRole("region", { name: "Crews", exact: true }).getByRole("button", { name: "New crew" }).click();
+      await page.getByRole("button", { name: "Open chats", exact: true }).click();
+      await page.locator('aside[data-tour="sidebar"]:visible').getByRole("button", { name: "Create new agent" }).click();
+      await page.getByRole("menuitem", { name: "Personal crew", exact: true }).click();
       const dialog = page.getByRole("dialog", { name: "New crew", exact: true });
       await dialog.getByRole("textbox", { name: "Name", exact: true }).fill("Mobile group");
       await dialog.getByRole("button", { name: "Create crew", exact: true }).click();

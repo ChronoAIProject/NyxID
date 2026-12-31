@@ -145,7 +145,7 @@ they reach the assistant and its portals while Studio keeps the values above. Th
 | Panel (`panel`, `popover`) | `#FFFFFF` | `#17151F` | Menus, dialogs and side panels stay solid so text over them stays readable |
 | Ink (`foreground`) | `#1D2026` | `#EEEBF5` | Headings and main text |
 | Body (`muted-foreground`) | `#4A505C` | `#BAB5C9` | Second lines and descriptions |
-| Faint (`faint`, `text-tertiary`) | `#6A707C` | `#9690A8` | Labels, times, counts |
+| Faint (`faint`, `text-tertiary`) | `#5F6470` | `#9690A8` | Labels, times, counts |
 | Line (`line`, `border`, `hairline`) | `rgba(20,30,50,.09)` | `rgba(220,205,255,.1)` | Dividers |
 | Violet / deep (`violet`, `violet-deep`, `primary`) | `#9775FA` / `#6541D8` | `#9775FA` / `#A98DFF` | Brand, focus, selected states |
 | Lilac soft (`lilac-soft`) | `#ECE6FE` | `rgba(169,141,255,.16)` | Open sidebar row, Lead tag |
@@ -166,9 +166,11 @@ they reach the assistant and its portals while Studio keeps the values above. Th
 - **Boxes.** Day: white with no border and a soft lift
   (`0 0 0 1px rgba(20,30,50,.03), 0 1px 3px rgba(20,30,50,.06), 0 10px 28px -10px rgba(20,30,50,.16)`).
   Night: violet-tinted glass (`rgba(220,205,255,.075)`, 18px backdrop blur) with no edge and no shadow.
-- **Sky.** One fixed layer (`.assistant-sky`) sits behind the sidebar and the content slab so the night
-  glow runs on without a seam: subdued radial violet and blue glows, a darker floor and a blurred conic swirl
-  that holds still. By day every glow is transparent and the plain page shows.
+- **Sky.** One layer (`.assistant-sky`) fills the content slab and is clipped at its rounded edge: subdued
+  radial violet and blue glows, a darker floor and a blurred conic swirl that holds still; on Home the violet
+  glow [circles the page](#assistant-home) and the swirl is left out. The sidebar, the
+  strips above and below the slab and the footer stay flat. By day every glow is transparent and the plain
+  slab shows.
 - **Fonts.** `html.assistant-display` sets `--font-sans` to the system font and `--font-display` to Host
   Grotesk (see [Assistant type](#assistant-type)).
 
@@ -402,6 +404,7 @@ Mobile Activity cards lead with the service name in `text-15 font-semibold`; the
   tab labels are 400; the selected one is 500.
 - **Line height.** Headlines and dialog titles use `--line-headline` (1); section headings and the chat
   title use `--line-display` (1.2); approval request titles use the metric line box (1.25).
+- **Tracking.** The page headline is tightened by 0.045em; the Home greeting keeps normal letter spacing.
 - **Numbers.** Times, counts and amounts use tabular figures so digits line up.
 - **Counts beside headings** use one style everywhere: 13 px, regular, faint. Counts in sidebar pills use
   `type-assistant-count` (12 / 600, tabular); a count inside a tab label takes the tab's own style.
@@ -456,15 +459,20 @@ shapes retain their meaning.
   input/menu-value role (`text-14 font-normal`) inside the composer border below
   its full-width textarea, with send/stop/mic on the right; composers without a
   toolbar keep the inline layout.
-- **Surface.** The assistant composer is frosted glass: `surface` at 82% (night `#15131F` at 78%), 24px
-  backdrop blur, a lit top edge, a `line` border that turns violet on focus, `rounded-[22px]`. It floats
-  over the transcript with no opaque band; the transcript fades out underneath it
+- **Surface.** Every message box of the assistant uses one frame (`composer-surface.tsx`): Home, chats,
+  crews, the work message box and the workflow preview. It is frosted glass: `surface` at 82% (night
+  `#15131F` at 78%), 24px backdrop blur, a `line` border and `rounded-[22px]`. By day it is flat: that one
+  fine border and a trace of contact shadow (`ASSISTANT_CONTACT_SHADOW`, `0 1px 2px` at 2.5%), with no halo.
+  Night adds a lit top edge and a deep shadow. On focus the border turns violet at 60% and a slight violet
+  glow joins the shadow. At night the glow is a 3px ring at 14% and two blooms over the deep shadow, 16px at
+  25% and 36px at 18%. In forced colours, which drop both, a `Highlight` outline marks focus.
+- **In a chat** it floats over the transcript with no opaque band; the transcript fades out underneath it
   (`data-composer-mask`, sized by the measured dock height in `--composer-fade`).
 - **Chats** dock the compact one-line composer at the bottom of the chat column; Attach is a plus.
-- **Home** shows a tall composer under the greeting, at the top of the main column (`TallComposerContext`):
-  `rounded-[24px]`, text on top, then a paperclip attach button, the model or access pill and the mic, with
-  a 48px round dark send button that is always shown and disabled while empty. Its placeholder is "Ask
-  NyxBot to get something done".
+- **Home** shows a tall composer under the greeting (`TallComposerContext`): the same frame on the solid
+  `panel` colour with `rounded-[24px]`, text on top, then a paperclip attach button, the model or access
+  pill and the mic, with a 48px round dark send button that is always shown and disabled while empty. Its
+  placeholder is "Ask NyxBot to get something done".
 - **Crews.** The crew composer is one row; @ picks which agents to ask, and the chosen agents show as small
   chips inside the row, before the text. The recipient picker sits with the row's controls, before the
   mic.
@@ -594,7 +602,8 @@ these controls keep their fixed sizes. Every one stays at or above the 24px targ
   - `ASSISTANT_LIST`: a box whose rows are separated by `line` hairlines.
   - `ASSISTANT_QUIET_BOX`: a dashed `line-strong` hint box for empty states.
   - `ASSISTANT_ROW_PRESS`: the press and inside focus ring for rows in a box.
-  - `ASSISTANT_PAGE_WIDTH`: the 1000px page edge.
+  - `ASSISTANT_CONTENT_WIDTH`: the saved [content width](#assistant-shell).
+  - `ASSISTANT_CHIP_CONTROL`: a chip row's quiet 28px controls (arrows, Hide).
 - **Cards** use 16px padding (full-width cards 20px) and sit in grids with a 12px gap.
 
 ### Grouped lists (assistant forms)
@@ -830,6 +839,11 @@ decision controls. Layer transitions obey both reduced-motion settings.
 - **Fold on scroll.** Once the chat scrolls past the heading, it folds into a small pill at the column's
   top right with the agent's face, name and header buttons, and unfolds when the reader returns to the
   top.
+- **Empty chat.** A chat with no messages centres the agent's face, "New chat with {agent}", what the agent
+  can do and Write a message. When the agent has active channels, one quiet, centred line under the button
+  reads "Connected channels" with each app's glyph and name once, wrapping on narrow screens. It is text, not
+  a control: it names no bots, since messages written here stay in the app. Agents without channels, shared
+  agents and chats the person cannot write in leave it out (`connectedChannelApps`).
 - **Crews** use the same heading and show one help line under it: who messages go to, or how
   collaboration crews work.
 - **Replies.** In a chat with one agent, each reply starts beside the agent's 24px face in a 30px column
@@ -1078,41 +1092,55 @@ Triggered by the search button or `/` key. Searches all sidebar destinations plu
 ### Assistant shell
 `AssistantShell` (`components/assistant/assistant-shell.tsx`) has no top bar on desktop:
 ```
-+-----------+-----------+------------------------------------+
-| Sidebar   | Threads   |  Content slab                      |
-| (240px)   | (300px,   |  chat column | preview column      |
-|           |  >=960px) |  (758px)     | (machine, CMA)      |
-+-----------+-----------+------------------------------------+
-        sky layer behind everything (night glow)
++-----------+------------------------------------------------+
+| Sidebar   |  Content slab (sky inside: night glow)         |
+| (240px)   |  content column (758px) | preview column       |
+|           |                         | (machine, CMA)       |
++-----------+------------------------------------------------+
 ```
-- **Window.** The page colour fills the viewport, with the [sky](#assistant-themes) behind the sidebar
-  and the slab.
+- **Window.** The flat page colour fills the viewport and shows around the slab.
 - **Content slab.** From 768px the content area is one slab glued to the window's right edge: 10px from
   the top, 8px from the bottom, `rounded-l-[18px]`, a `line` border on the three open sides and the
-  `slab` colour (white by day, a faint frosted veil at night). Chat and the preview column share the
-  slab side by side, flush.
-- **Threads column.** From 960px an agent's threads, or a crew's panel, show in a 300px column between
-  the sidebar and the slab, with the same border and 18px left corners; the slab squares its left
-  corners beside it and owns the single shared divider. Agent headers reserve one channel-summary row
-  even when there are no channels, keeping the actions and search aligned when switching agents.
-  Channel summaries scroll horizontally when needed. Below 960px an agent's threads fold into the sidebar under its row.
-- **Chat column.** 758px by default, resizable from 520 to 1600px with grips at the column edges. The
-  chat header, messages and composer share one column edge. Side gutters are 16px, 24px from 640px and
-  40px from 768px. Reply paragraphs, lists, quotes and headings stop at `35em` (about 73 characters a
-  line) however wide the column is; tables, code, cards and the composer still follow the column.
-- **Home** uses the same column plus a 300px side column (28px gap) from 1180px; below that the side
-  column drops under the main column.
-- **Page width.** Automations, Machines, Saved logins, Plugins and Approvals end at the same 1000px edge
-  (`ASSISTANT_PAGE_WIDTH`) inside `shell-page-content`.
-- **Scrollbars.** Where scrollbars take space (Windows), the composer, chat header and resize grips are
-  padded by the measured scrollbar width so they still line up with the content.
+  `slab` colour (white by day, a faint frosted veil at night). It clips the [sky](#assistant-themes) and
+  the page's dither. Chat and the preview column share the slab side by side, flush.
+- **Page dither.** Every assistant page has one picture of the sign-in [dither](#sign-in-pages) behind its
+  content (`assistant-dither.tsx`): Home has [its own](#assistant-home), and chats, crews, Learn, Plugins,
+  Approvals, Automations, Machines, Workspaces and their subpages share a quieter one. Both follow the
+  window's clock, so the picture carries on from page to page even when a route mounts the shell again. The
+  quieter one has two small glows, at the top right and bottom left edges, in one ink at 7%,
+  and few dots between them, so it can run behind text. It drifts at about 6 frames a second. Both pictures
+  show at every width, are drawn at 60% at night, rest while the tab is hidden, hold one still frame under
+  reduced motion, take no pointer and are hidden in forced colours. Sidebars, sheets, dialogs and the
+  workspace chat panel have none.
+- **Header menus.** An agent chat's "Threads" and a crew's "Members" are text buttons in the chat header
+  (`ChatHeaderMenu`). Each opens a solid `popover` panel up to 360px wide and 560px tall, 14px corners, 12px
+  clear of the window, that scrolls inside. "Threads" holds the agent's name and channel summary, New chat,
+  Agent details, search and the grouped thread rows with their pin, rename and delete menus; it opens with
+  the caret in search, except on touch. The button carries a dot while another thread is unread. Below 768px the
+  sidebar drawer also lists an agent's threads.
+- **Content column.** Home, chats, crews, Learn, Automations, Machines, Saved logins, Plugins, Approvals and
+  Workspaces share one saved width (`chatContentWidth`, `ChatContentLayout`): 758px by default, 520 to
+  1600px, changed with the grips at the column edges on any of them or under Settings → Display →
+  Assistant content width. A narrower window shows less without changing the saved width. Page cards
+  re-flow by the column's own width (container queries), not the window's. Side gutters are 16px, 24px from
+  640px and 40px from 768px. In a chat the header, messages and composer share the column edge, and reply
+  paragraphs, lists, quotes and headings stop at `35em` (about 73 characters a line) however wide it is;
+  tables, code, cards and the composer still follow the column.
+- **Scrollbars.** The content column (Home, chats, crews and workspace pages) and the sidebar share one
+  scrollbar (`assistant-scroller`): an 8px gutter that is always there, so nothing moves when content
+  starts to overflow, no visible track, and a 4px thumb in `muted-foreground` at 48%, 72% while hovered or
+  dragged. The thumb shows for as long as there is more to scroll, also on macOS, and never when the
+  content fits. Fades stop beside it and resize handles stay clear of it. It turns solid when the system asks
+  for more contrast; forced colours and Firefox use their own thin bar, which Firefox on macOS may still hide.
+  The composer, chat header and resize grips are padded by the measured width so they line up with the
+  content. Drawers, menus and dialogs keep the system's thin scrollbar, and the slim rail shows none.
 - **Below 768px** the sidebar opens as a full-width drawer from a top row with the menu button,
   notifications and search.
 
 ### Assistant sidebar
 - **Surface.** Translucent `bg-sidebar` (the page colour at 74% by day, `rgba(11,10,18,.55)` at night) with a
   30px backdrop blur. The adjacent slab owns the outline, leaving its rounded corners clear; the sidebar
-  resize handle highlights only on hover, focus or dragging.
+  resize handle lies just outside the sidebar's edge and highlights only on hover, focus or dragging.
 - **Width.** 240px by default (`ASSISTANT_SIDEBAR_DEFAULT`), drag 180 to 360px; double-clicking the
   handle resets it to 240px.
 - **Header.** The 22px NyxID icon and the "NyxID" wordmark link to Home. The header icons
@@ -1123,21 +1151,34 @@ Triggered by the search button or `/` key. Searches all sidebar destinations plu
   padding). Rows are 14px text, `rounded-[10px]`, and press to 98.5%. At rest they are body text in
   `muted-foreground` with an `overlay` hover; the open page has a `lilac-soft` fill with 14 / 500
   `violet-deep` text and icon.
-- **Order.** A 40px quiet "New chat" button (a new thread with NyxBot), then **Workspace** (Home,
-  Automations, Machines, Plugins, Approvals), then **Agents** with a + menu at the end of its label
-  (Personal agent, Organization agent, crew), then the crew groups ("Personal crews", "{Org} crews").
-  Group labels are 12px uppercase with 1.4px tracking in `faint`.
+- **Order.** "New chat", Learn, Automations, Machines, Plugins and Approvals as one evenly spaced list
+  with no heading, then the agents by owner and the crew groups ("Personal crews", "{Org} crews") with 12px
+  between groups. Group labels are 12px uppercase with 1.4px tracking in `faint`.
+- **New chat** is [Home](#assistant-home): one row with a pencil icon, also the first item of the slim rail.
+  On Home it is the open page, in neutral `overlay-strong` with `foreground` text instead of lilac. An
+  agent's own threads start from New chat in its Threads menu.
+- **Owners.** Agents group into "Personal agents" (NyxBot first), one "{Org} agents" group per
+  organization and "Shared with me"; crews into "Personal crews" and "{Org} crews". Personal comes first,
+  then organizations by name, told apart by id, then shared, so activity reorders rows but never groups.
+  "Personal agents" always shows and holds the + menu, centred under the header's last icon at every
+  sidebar width, and the roster's loading and error states. Deleted
+  agents, once shown, sit under their owner. The slim rail keeps the same groups, separated by a hairline and
+  named for screen readers (`agentOwnerSections`, `crewOwnerSections`).
+- **+ menu.** Personal agent, Personal crew, Organization agent, Organization crew, in that order, the same
+  in the sidebar, the slim rail and the mobile drawer. The organization items show when organization agents
+  are on and the person is an Admin or Member of an organization. Each opens its window with that ownership.
 - **Counts.** Waiting approvals, on the Approvals row and on an agent row, show in a 20px round `quiet`
   pill in `type-assistant-count` and `ask`.
-- **Icons.** Drawn for the assistant, not lucide (`sidebar-nav-glyphs.tsx`): Home (house), Automations
-  (clock with a circular arrow), Machines (screen with a `>_` prompt), Plugins (plug), Approvals (shield
-  with a tick). 18px with a 1.6px line; the open page's icon turns `violet-deep` and its shape fills
+- **Icons.** New chat (pencil in a square) and Learn (book) are lucide; Automations (clock with a circular
+  arrow), Machines (screen with a `>_` prompt), Plugins (plug) and Approvals (shield with a tick) are drawn
+  for the assistant (`sidebar-nav-glyphs.tsx`). All are 18px at every text size, so the labels line up, with
+  a 1.6px line; the open page's icon turns `violet-deep` and its shape fills
   with violet at 22%. Header search and hide/show sidebar are 16px with a 1.75px line; hide and show share
   one plain panel icon. The icons do not animate.
 - **Agent rows.** A specialist's face carries a small status dot on its corner: grey while it waits,
   pulsing green while it works, a hollow ring once it is deleted (animated faces show their mood
   instead).
-- **Thread rows** in the threads column show the time (today) or a short date at the end of the title
+- **Thread rows** show the time (today) or a short date at the end of the title
   line; the second line shows "Working" while a turn runs and the message count.
 - **Account row.** Below a `line` divider: a 32px lilac tile with the person's initials, then name and
   email. It opens the shared account menu.
@@ -1162,8 +1203,8 @@ A small number of routes intentionally render outside `DashboardLayout` and own 
 - **Tooltips:** `rounded-[6px]`
 - **`ButtonIcon` inset:** `rounded-[4px]`
 - **Assistant:** `tint`, `quiet` and `deny` buttons, chips, pills and the tab track are fully rounded;
-  `text` and `icon` buttons 8px; sidebar rows 10px; the New chat button 12px; boxes 14px; plugin cards
-  16px; the content slab, threads column and windows 18px; approval cards 18px in a chat and 22px on the
+  `text` and `icon` buttons 8px; sidebar rows 10px; boxes and header menus 14px; plugin cards
+  16px; the content slab and windows 18px; approval cards 18px in a chat and 22px on the
   Approvals page; side panels 20px; the composer 22px (24px on Home).
 
 ## Navigation Structure
@@ -1224,10 +1265,17 @@ The breadcrumb labels in `lib/studio-breadcrumbs.ts` and the command-palette ent
 - **The tab pill** glides in 240ms (see [Tabs](#tabs)); the Tuned switch thumb slides in 200ms. Both move
   with transforms only.
 - **Menus and popovers** grow from the button that opened them (Radix transform origin).
+- **Trigger menus.** The + menu, the chat header menus and the ownership lists of the creation windows
+  (`ui/menu-motion.ts`) read as their trigger opening up. They grow from 60% out of the middle of the
+  trigger, wherever a collision moved them, in 200ms with `cubic-bezier(.32,.72,0,1)` and are opaque
+  halfway; they fold back into it to 85% with a fade in 120ms. A menu laps 4px over its trigger, less than
+  its own padding, so no item sits under the pointer; an ownership list opens over its field, edge to
+  edge. Position, focus and keys stay Radix's, and the surface is solid `popover`.
 - **Assistant windows.** While the New agent, New crew or Group settings window is open, the page behind
   eases back to 98.6% in 200ms (`html[data-page-push]` via `usePagePushBack`, from 768px) and eases back
   on close.
-- **Still things.** Typing never animates, sidebar icons hold still, and the sky does not move.
+- **Still things.** Typing never animates, sidebar icons hold still, and only Home's violet glow
+  circles the sky.
 - **Reduced motion** (the system setting, or Settings → Display → Motion) makes every transition and
   animation instant, so slides, folds and the tab pill land in place. The system setting also turns the
   page push off. Side panels drop their slide under reduced motion and keep only the fade.
@@ -1325,6 +1373,9 @@ Two flavors, used everywhere docs/credentials/configs appear (`guide`, `ai-setup
 For toggle/select/input rows inside a settings card: `flex items-center justify-between rounded-lg border border-border p-4`, label + `text-14 text-muted-foreground` description column on the left, control on the right. Used in `notification-settings`, the form-row pattern in MFA/email settings, etc.
 
 ### Banners & callouts
+- **Update notice** (`BuildUpdateBanner`): a solid `popover` card with a border, 20px above the bottom of the
+  window. While it shows it sets `--update-notice-space` on `<html>`; the sign-in frame, the public footers
+  and the document's scroll padding keep that much free, so Terms and Privacy stay clickable at every width.
 - **Info / "important context"**: `rounded-xl border border-{color}/15 bg-{color}/[0.04] px-4 py-3` with a 36×36 `bg-{color}/10` icon tile and message text in `text-14 text-{color}` (or muted). Color picks: `success` (org-shared credential), `info`/`primary` (tip), `warning`/amber (pending action), `destructive` (error).
 - **Pending-webhook / blocked state** (large, page-spanning): `rounded-xl border border-amber-500/30 bg-amber-500/10 p-6 text-center` with a centered illustration. Use when the user must take action elsewhere before the page becomes useful.
 - **Empty/info microblock** (inline inside a card): `rounded-lg bg-overlay px-4 py-3 text-14 text-muted-foreground`.
@@ -1367,14 +1418,18 @@ A 2px gradient bar pinned to the very top of the viewport (`fixed top-0 left-0 r
 
 ### Assistant workspace pages
 
-Automations, Machines, Plugins and Approvals share one shape inside the
-[1000px page edge](#assistant-shell):
+Learn, Automations, Machines, Plugins and Approvals share one shape inside the
+[content column](#assistant-shell):
 
 - **Header.** Built inline on each page: a mono eyebrow ("Workspace · Machines") followed by a short
   rule, a Host Grotesk headline whose key words (`<em>`) are bold and violet, and an intro line (up to
   58ch), 32px above the content. Approvals wraps its header in `StickyTitle`.
 - **Tabs** use the [tab switcher](#tabs). Machines keeps its tab in the URL (`?tab=logins`); Plugins and
   Approvals keep it in local state.
+- **Learn.** The featured template, "Getting started" (the workspace tour and usage guides) and "Browse by
+  task": pills that jump to each category, then its templates as two columns of cards. The template
+  catalogue's loading, empty and failed states show under "Browse by task", so the guides stay usable; a
+  failure offers Retry.
 - **Automations.** A card grid, two columns from 1180px. Each card's Tuned switch pauses and resumes the
   automation and the card fades with it; a failed save moves the switch back with an error. Run history
   opens in a [side panel](#side-panels) with Run now, Change and Delete in its footer. The empty page
@@ -1390,11 +1445,19 @@ Automations, Machines, Plugins and Approvals share one shape inside the
   an app" searches the [catalogue](docs/API_DISCOVERY.md#catalog-endpoint-discovery) independently
   of connected apps and model providers. App and skill grids load one page at a time as the last row
   approaches, with a "Show more" button for keyboard access and a short end message. An app's details
-  open in a side panel. On Plugins, in the New agent app picker and in the Approvals list,
-  well-known services (OpenAI, Claude, GitHub, Gmail, Google Calendar,
-  Drive and Sheets, Slack, Discord, Notion, Stripe, n8n, Telegram, Twilio, WhatsApp, X, ElevenLabs) show
-  their full-colour brand mark (`BrandIcon`, files in `public/assistant/brands/`); black-only marks turn
-  white at night. Every other service keeps the shared monochrome catalogue icon.
+  open in a side panel. Every service icon on Plugins (cards, connected pills, model providers and
+  details) is one colour: `ServiceIcon` with the catalogue glyph, or the service's own image drawn in the
+  same grey. A third-party glyph is one product mark, never a brand with a badge or a second logo; bot,
+  token and region variants use the plain mark, WhatsApp Business uses WhatsApp, Google Workspace uses
+  Google and a ChatGPT subscription uses OpenAI. The mobile app draws the same glyphs. Only our own
+  services combine a mark with a badge. In the New agent app picker, the Approvals list and chat's connection dialog, every catalogue
+  service, plus n8n and Zoho Mail, shows its full-colour brand mark (`BrandIcon`, listed in
+  `brand-marks.ts`, files and their sources in `public/assistant/brands/`). A brand whose own mark is
+  black or white stays that way and inverts at night (`mono`); a coloured mark with dark details sits on
+  a small white plate at night (`plate`); any other mark is the same on both themes. Slugs for one
+  service share a mark (GitHub OAuth and token, PostHog US and EU, Lark and Feishu apps and bots). Our
+  own services, other services outside the catalogue and a mark that fails to load use the monochrome
+  icon. A new catalogue service ships with a glyph, a brand mark and its source.
 - **Plugins, Skills tab.** An agent picker pill, then "Attached to {agent}" with the attached skills in one
   list box (up to 16, `n/16` beside the heading), then "Skill library" with the "Find a skill" box at its
   top, a card grid of results and "Show more" under them.
@@ -1418,28 +1481,35 @@ retains the page header. Reduced motion disables the short fade/slide.
 
 - **Header.** An eyebrow with NyxBot's face and today's date, the greeting (`type-assistant-greeting`,
   "Good morning, {name}. Here is what got *done*.") and an intro line.
-- **Main column**, in order: the tall [composer](#composer); "Suggested for you" chips; "Needs a
-  decision" (only while requests wait, with All approvals); "While you were away"; "Your agents".
-- **Suggestions.** A row of chips under the composer, scrolling sideways when they do not fit. Hide folds
-  the chips away and leaves "Suggestions hidden." with Undo in the same place; on a later visit it reads
-  "Suggestions are hidden." with Show suggestions.
-- **Your agents.** NyxBot's card spans both columns, using the shared white box and theme text by day,
-  `#15131F` with a hairline by night, and says how many requests are waiting. Every agent card shows a
-  40px face, a specialist's @handle under the name (NyxBot's card says "Your personal agent"), and the status at the bottom left on the Chat button's line.
-  Cards group by owner. A dashed "Create new agent" card ends the personal group and opens the New agent
-  window.
-- **Side column**, in order: Crews (with New crew), Up next, What NyxBot remembers.
-  - Each crew card shows the crew's faces, its name, then its members' names and how long ago it last
-    talked ("NyxBot, researcher · 5m ago"); the names shorten before the time does. "1 working" sits at
-    the right of the name line while an agent is busy. The card opens the crew page.
-  - Up next shows the next run large and the rest as rows, with a small AM/PM on every time.
+- **Dither.** Home has the full version of the [page dither](#assistant-shell), in place of the shell's
+  quieter one: 3px violet cells in two inks, at 8% and 17%, at about 12 frames a second. Two glows rest at the
+  left and bottom edges. The main one circles the page clockwise from the top right, one turn in 110 seconds,
+  and at night the [sky's](#assistant-themes) violet glow goes with it; the cells and the text never move. The picture
+  stays faint behind the text and the column, rises across the free space to the slab's edges and is clipped there.
+  Text on Home keeps 4.5:1 (large text 3:1) at every point of the turn.
+  Home's boxes are solid so it never shows through them.
+- **One column**, in order: the tall [composer](#composer); "Suggested for you" chips; "While you were
+  away", which starts with the requests waiting for a decision; "What's next", with the next run large and
+  the rest as rows, and a small AM/PM on every time. Agents, crews and what NyxBot remembers live in the
+  sidebar, the agent details and Settings.
+- **New chat** (the sidebar row, the slim rail, the drawer and the search command) opens Home at its top with
+  the caret in an empty composer: it clears Home's text, files and attached connection. Other agents',
+  crews' and threads' drafts stay. The logo also puts the caret there but keeps the draft; opened in another
+  tab it asks for nothing. Loading Home by itself takes no focus.
+- **Suggestions.** A row of chips under the composer, with a 28px Hide at the end of the line. Chips have the
+  composer's day edge: one `line` border and the same contact shadow, none at night. When Hide does
+  not fit beside the chips it moves under them. Only when the chips themselves scroll sideways do 28px
+  "Previous suggestions" and "More suggestions" arrows join Hide on that second line and the edges that hide
+  chips fade; an arrow with nothing further its way dims but keeps keyboard focus. Keyboard focus on a chip
+  brings the whole chip into view. Hide folds the chips away and leaves "Suggestions hidden." with Undo in
+  the same place; on a later visit it reads "Suggestions are hidden." with Show suggestions.
 
 ### Crew page
 
 The crew's group chat fills the chat column, with the [chat heading](#chat-heading) and the crew
-[composer](#composer). From 960px the crew panel sits in the 300px threads column: the crew's faces,
-name and counts ("3 agents · 1 person"), Group settings and Close, then "In this crew" with the members
-(the lead marked with a Lead tag). A member opens its own chat; a member that cannot chat opens its
+[composer](#composer). "Members" in its header opens the crew panel as a [header
+menu](#assistant-shell): the crew's faces, name and counts ("3 agents · 1 person"), Group settings, then
+"In this crew" with the members (the lead marked with a Lead tag). A member opens its own chat; a member that cannot chat opens its
 details. Add agent opens the crew's settings. A crew has one conversation, so the panel lists no
 threads.
 
@@ -1469,7 +1539,10 @@ New crew (`nyxbot-group-forms.tsx`) uses the same window: `ASSISTANT_WINDOW` (54
 dim-to-focus scrim) and `usePagePushBack`, the 24px title with one short line under it, and 15px labels.
 Fields, top to bottom: Name, Ownership (a full-width select), the "Invite other people" switch box when
 collaboration is available, "Agents (n of 8)" as a checklist with the routing note under it, and
-Participants for organization crews. The shared save bar keeps its change review and takes the window's
+Participants for organization crews. Personal crew opens it with NyxBot chosen. Organization crew opens it for
+organizations only: Ownership has no Personal choice, starts on the person's only organization and otherwise
+asks "Choose an organization". Until one is chosen the agents and participants stay out of the form and
+Create crew is disabled, so it never makes a personal crew. The shared save bar keeps its change review and takes the window's
 colour. Group settings (a crew's settings icon) use the same window and push-back: Ownership for
 organization crews, Name, the agent checklist with the routing and removal notes under it, then
 Participants and Lead agent for organization crews, an "Unavailable agents" cleanup when a member is gone,
@@ -1551,6 +1624,16 @@ Get Started / Shortcuts = actionable setup steps inside the product. Quick Links
 ## Decisions Log
 | Date | Decision | Rationale |
 |------|----------|-----------|
+| 2026-12-24 | Third-party service glyphs are single product marks with no badges, on web and mobile (see Assistant workspace pages) | User-requested. Combined icons such as the AWS logo with a calculator for Cost Explorer read as wrong. Gmail, Gemini, Google Cloud and Cost Explorer have marks of their own; bot and token variants are told apart by name. The same review replaced marks that were out of date (Google Docs, Sheets, Slides and Calendar, OpenRouter, Stripe, Reddit, Zoom, IFTTT) or named the wrong product (Claude for the Anthropic API, Windows for Microsoft 365). |
+| 2026-12-24 | Every catalogue service has a full-colour brand mark in the app picker, Approvals and chat's connection dialog; Plugins stays one colour (see Assistant workspace pages) | User-requested. Only 17 brands had colours, so most platforms looked unfinished beside them. |
+| 2026-12-24 | Plugins icons are one colour, the sidebar groups agents and crews by owner, and Home carries a still dither beside its greeting (see Assistant workspace pages, Assistant sidebar and Assistant Home) | User-requested. Mixed colour and grey marks read as inconsistent on Plugins; brand colours stay in the app picker, Approvals and chat. A flat roster hid which organization an agent belongs to. The glow ties Home to the sign-in picture without a second animation. |
+| 2026-12-31 | Home is New chat and shows one column: composer, suggestions, While you were away and What's next (see Assistant Home and Assistant sidebar; supersedes Home's side column and still dither, and the Home focus and known gap of the 2026-07-31 composer-focus decision) | User-requested. Your agents, Crews and memory repeated the sidebar and Settings. The dither drifts slowly over the whole slab, on Home only, and is clipped with the glow at the slab's edge. |
+| 2026-12-31 | One saved content width for every Assistant page, one composer frame, and threads and crew members in chat header menus (see Assistant shell and Composer; supersedes the threads column and the 1000px page edge) | User-requested. Each page had its own width and the threads column took 300px from every chat. |
+| 2026-12-31 | The + menu names all four choices, and it, the header menus and the ownership lists grow out of their trigger (see Assistant sidebar, New crew window and Assistant motion) | User-requested. An organization crew no longer starts as a personal one, and a short growth from the trigger shows where a menu came from. Scoped to these menus; the shared menu components keep their motion. |
+| 2026-12-31 | The content column and the sidebar share one always-visible scrollbar, and the + menu lines up with Hide sidebar (see Assistant shell and Assistant sidebar) | User-requested. The sidebar had a wide bar while Home and crews hid theirs on macOS, so nothing showed that there was more to scroll. |
+| 2026-12-31 | Message boxes and Home's suggestions are flat by day: one fine border and a trace of contact shadow (see Composer and Assistant Home) | User-requested. The wide shadow read as heavy on white, the chips' extra ring doubled their border, and their row cut the shadow off. |
+| 2026-12-31 | A new chat names the agent's connected channels under Write a message (see Chat heading) | User-requested. The agent list already carries them, so nothing is fetched. Only app names show, so the line cannot read as a place to send to. |
+| 2026-12-31 | Every assistant page has the dither, quieter than Home's; both are soft enough to read over, Home's main glow slowly circles the page, and the composer glows wider at night (see Assistant shell, Assistant Home and Composer) | User-requested. The wash and the brightest dots cost faint text its contrast, so both are weaker and faint text is darker by day. Other pages carry text to the edges, so theirs has fewer glows, one ink and half the pace. The deep shadow used to cover the night glow's lower half. |
 | 2026-11-28 | Sign-in and sign-up use the assistant's look in one split card with a dithered NyxID mark (see Sign-in pages) | Chloe chose it from the mockup over the public site's painting layout. The pages fit one screen with no scrollbar; a short window scales the form column instead. The approval pages keep their own look. |
 | 2026-11-27 | The assistant has its own scoped theme, fonts and full-size type (see Assistant themes and Assistant type) | Tokens and fonts are scoped to `html.assistant-display`, so Studio keeps its own look. The assistant renders at a 100% root so its type matches the mockup's px. Controls with fixed sizes carry `assistant-ui` and skip the shared icon-row padding. Parts of the mockup with no backing data stay out of the UI rather than showing invented data. |
 | 2026-11-27 | The assistant is designed for non-technical users (see Aesthetic Direction → Assistant workspace) | The audience is non-technical, so the assistant favours plain words, calm surfaces, one type and spacing scale, the system font for text and keyboard reach for every control. The designer picked each choice from side-by-side prototypes on the mockup at `designs/assistant-redesign/assistant-new.html`. |

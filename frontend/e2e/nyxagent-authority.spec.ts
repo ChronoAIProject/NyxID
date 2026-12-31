@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { openAccountMenu, openNyxBotSettings, openAssistant, sendMessage, composerInput, stopButton } from "./helpers";
+import { openAccountMenu, openNyxBotSettings, openAssistant, openThreads, sendMessage, composerInput, stopButton } from "./helpers";
 import { mockDashboard } from "./managed-onboarding-fixtures";
 
 const unexpectedRequests = new WeakMap<Page, string[]>();
@@ -120,7 +120,7 @@ test("an allowed source settles once across the real crew route and return", asy
   await expect(card).toHaveCount(0);
   const sidebar = page.getByRole("navigation", { name: "Agents and conversations" });
   await sidebar.getByRole("button", { name: "Create new agent", exact: true }).click();
-  await page.getByRole("menuitem", { name: "Crew" }).click();
+  await page.getByRole("menuitem", { name: "Personal crew", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "New crew", exact: true });
   await dialog.getByRole("textbox", { name: "Name", exact: true }).fill("Decision route regression");
   await dialog.getByRole("button", { name: "Create crew", exact: true }).click();
@@ -145,7 +145,7 @@ test("the server-issued c=nyxg Review URL opens the real crew", async ({ page })
   await openAssistant(page, { faults: { nyxagentEnabled: true } });
   const sidebar = page.getByRole("navigation", { name: "Agents and conversations" });
   await sidebar.getByRole("button", { name: "Create new agent", exact: true }).click();
-  await page.getByRole("menuitem", { name: "Crew" }).click();
+  await page.getByRole("menuitem", { name: "Personal crew", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "New crew", exact: true });
   await dialog.getByRole("textbox", { name: "Name", exact: true }).fill("Server review destination");
   await dialog.getByRole("button", { name: "Create crew", exact: true }).click();
@@ -358,7 +358,7 @@ function agentsNav(page: import("@playwright/test").Page) {
 function homeHeading(page: import("@playwright/test").Page) {
   return page.getByRole("heading", {
     level: 1,
-    name: /^Good (morning|afternoon|evening), Dannick$/,
+    name: /^Good (morning|afternoon|evening), Dannick\. Here is what got done\.$/,
   });
 }
 
@@ -375,7 +375,6 @@ test("the Agents list pins NyxBot, opens a specialist's thread, and forgets a me
   await expect(homeHeading(page)).toBeVisible();
 
   await researcher.click();
-  await expect(page.getByRole("navigation", { name: "Threads with researcher" })).toBeVisible();
   // Selecting an agent lands on its latest thread.
   await expect(page).toHaveURL(/c=nyxa-[a-f0-9]{32}/);
   await expect(page.getByLabel("Conversation controls", { exact: true }).getByRole("heading", { name: "researcher", exact: true })).toBeVisible();
@@ -384,12 +383,10 @@ test("the Agents list pins NyxBot, opens a specialist's thread, and forgets a me
     "Find the three most urgent open GitHub issues.",
   );
   await expect(page.getByText("Found 3 urgent issues: #12, #15 and #18.")).toBeVisible();
-  await expect(
-    page.getByRole("navigation", { name: "Threads with researcher" }).getByRole("button", {
-      name: "researcher",
-      exact: true,
-    }),
-  ).toBeVisible();
+  const researcherThreads = await openThreads(page, "researcher");
+  await expect(researcherThreads.getByRole("button", { name: "researcher", exact: true })).toHaveAttribute("aria-current", "page");
+  await page.keyboard.press("Escape");
+  await expect(researcherThreads).toHaveCount(0);
 
   await page.getByLabel("Conversation controls", { exact: true }).getByRole("button", { name: "Agent details", exact: true }).click();
   const details = page.getByRole("dialog", { name: "Agent details" });
@@ -434,21 +431,20 @@ test("creating an agent opens its home thread, and each agent keeps its own thre
   await expect(page.getByText("GitHub lookup succeeded.")).toBeVisible();
   await settled(page);
   // A second thread with the same agent.
-  await page.getByRole("button", { name: "New chat with writer" }).click();
+  await (await openThreads(page, "writer")).getByRole("button", { name: "New chat with writer" }).click();
   await expect(page.getByLabel("Conversation controls", { exact: true }).getByRole("heading", { name: "writer", exact: true })).toBeVisible();
   await sendMessage(page, "Summarize the changelog");
   await expect(page.getByText("Working on it: Summarize the changelog")).toBeVisible();
   await settled(page);
-  const threads = page.getByRole("navigation", { name: "Threads with writer" });
+  const threads = await openThreads(page, "writer");
   await expect(threads.getByRole("button", { name: "Summarize the changelog", exact: true })).toBeVisible();
   await expect(threads.getByRole("button", { name: "writer", exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
 
   // NyxBot's threads are separate.
   await nav.getByRole("button", { name: "NyxBot — your personal agent" }).click();
   await expect(page.getByLabel("Conversation controls", { exact: true }).getByRole("heading", { name: "NyxBot", exact: true })).toBeVisible();
-  await expect(page.getByRole("navigation", { name: "Threads with NyxBot" })).not.toContainText(
-    "Summarize the changelog",
-  );
+  await expect(await openThreads(page)).not.toContainText("Summarize the changelog");
 });
 
 test("a specialist's permission request is routed to NyxBot and the user can still decide it", async ({
@@ -722,7 +718,7 @@ test("assistant chat keys are hidden until requested and detail links back to th
 });
 
 test("chat width resizes the transcript and composer together, persists, and fits smaller screens", async ({ page }) => {
-  // Leave room for a 200px expansion alongside both desktop navigation columns.
+  // Leave room for a 200px expansion beside the sidebar.
   await page.setViewportSize({ width: 1920, height: 900 });
   await openAssistant(page, { faults: { nyxagentEnabled: true } });
   await sendMessage(page, "Use GitHub");
@@ -731,7 +727,7 @@ test("chat width resizes the transcript and composer together, persists, and fit
   // The message row and input follow the same column, including at its limits.
   const message = page.locator("[id^=message-]").last();
   const composer = page.locator("[data-composer-input]");
-  const handle = page.getByRole("separator", { name: "Resize chat content from right" });
+  const handle = page.getByRole("separator", { name: "Resize content from right" });
   const original = await composer.boundingBox();
   const grip = await handle.boundingBox();
   expect(original).not.toBeNull();
@@ -769,8 +765,8 @@ test("chat width resizes the transcript and composer together, persists, and fit
   await page.getByRole("menuitem", { name: "Settings", exact: true }).click();
   await page.getByRole("button", { name: "Display", exact: true }).click();
   await page.getByRole("tab", { name: "Layout", exact: true }).click();
-  await expect(page.getByRole("slider", { name: "Chat content width" })).toHaveValue(String(Math.round(expanded!.width - 16)));
-  await page.getByRole("button", { name: "Reset chat content width" }).click();
+  await expect(page.getByRole("slider", { name: "Assistant content width" })).toHaveValue(String(Math.round(expanded!.width - 16)));
+  await page.getByRole("button", { name: "Reset assistant content width" }).click();
   expect((await composer.boundingBox())!.width).toBeCloseTo(original!.width, 0);
   await page.keyboard.press("Escape");
   await handle.focus();
@@ -803,7 +799,7 @@ test("display settings share chat width and composer height across chats and rel
   }
   const settings = page.getByRole("dialog", { name: "Account Settings" });
   await openDisplay();
-  await page.getByRole("slider", { name: "Chat content width" }).press("Home");
+  await page.getByRole("slider", { name: "Assistant content width" }).press("Home");
   const heightSetting = page.getByRole("slider", { name: "Maximum composer height" });
   await heightSetting.press("Home");
   await heightSetting.press("PageUp");
@@ -823,14 +819,14 @@ test("display settings share chat width and composer height across chats and rel
   await expectLayout(520, savedHeight);
   await agentsNav(page).getByRole("button", { name: /^researcher, specialist/ }).click();
   await expectLayout(520, savedHeight);
-  await page.getByRole("separator", { name: "Resize chat content from right" }).press("ArrowRight");
+  await page.getByRole("separator", { name: "Resize content from right" }).press("ArrowRight");
   await page.getByRole("separator", { name: "Resize composer" }).press("ArrowDown");
   await expectLayout(536, savedHeight - 24);
 
-  await page.getByRole("button", { name: "New chat with researcher" }).click();
+  await (await openThreads(page, "researcher")).getByRole("button", { name: "New chat with researcher" }).click();
   await expectLayout(536, savedHeight - 24);
   await agentsNav(page).getByRole("button", { name: "Create new agent", exact: true }).click();
-  await page.getByRole("menuitem", { name: "Crew" }).click();
+  await page.getByRole("menuitem", { name: "Personal crew", exact: true }).click();
   const group = page.getByRole("dialog", { name: "New crew", exact: true });
   await group.getByRole("textbox", { name: "Name", exact: true }).fill("Shared layout");
   await group.getByRole("button", { name: "Create crew", exact: true }).click();
@@ -846,12 +842,12 @@ test("display settings share chat width and composer height across chats and rel
   await input.fill("Short draft");
   await expect.poll(async () => (await input.boundingBox())!.height).toBeLessThan(60);
   await openDisplay();
-  await expect(page.getByRole("slider", { name: "Chat content width" })).toHaveValue("536");
+  await expect(page.getByRole("slider", { name: "Assistant content width" })).toHaveValue("536");
   await expect(page.getByRole("slider", { name: "Maximum composer height" })).toHaveValue(String(savedHeight - 24));
   await page.getByRole("tab", { name: "Appearance", exact: true }).click();
   await page.getByRole("button", { name: "Reset display settings" }).click();
   await page.getByRole("tab", { name: "Layout", exact: true }).click();
-  await expect(page.getByRole("slider", { name: "Chat content width" })).toHaveValue("758");
+  await expect(page.getByRole("slider", { name: "Assistant content width" })).toHaveValue("758");
   await expect(page.getByRole("slider", { name: "Maximum composer height" })).toHaveValue("92");
 });
 
@@ -984,7 +980,7 @@ test("conversation controls float after scrolling without moving the reading pos
   await settled(page);
   await expect.poll(() => transcript.evaluate((element) => element.scrollHeight - element.clientHeight - element.scrollTop)).toBeLessThanOrEqual(1);
   await expect(controls).toHaveAttribute("data-compact", "true");
-  await page.getByRole("complementary", { name: "Threads", exact: true })
+  await (await openThreads(page, "researcher"))
     .getByRole("button", { name: "New chat with researcher", exact: true }).click();
   await expect(controls).toHaveAttribute("data-compact", "false");
   await expect.poll(() => transcript.evaluate((element) => element.scrollTop)).toBe(0);

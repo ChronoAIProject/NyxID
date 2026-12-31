@@ -84,13 +84,16 @@ export function SidebarResizeHandle({
       onDoubleClick={() => setSidebarWidth(sidebar, sidebar === "assistant" ? ASSISTANT_SIDEBAR_DEFAULT : SIDEBAR_WIDTH.default)}
       onKeyDown={handleKeyDown}
       className={cn(
-        "group absolute inset-y-0 -right-1 z-20 w-2 cursor-col-resize touch-none outline-none",
+        "group absolute inset-y-0 z-20 w-2 cursor-col-resize touch-none outline-none",
+        // The Assistant's sidebar scrolls up to its edge: stay beside the scrollbar, not over it.
+        sidebar === "assistant" ? "-right-2" : "-right-1",
         dragging && "select-none",
       )}
     >
       <span
         className={cn(
-          "absolute inset-y-0 left-1/2 w-0.5 -translate-x-1/2 transition-colors",
+          "pointer-events-none absolute inset-y-0 w-0.5 -translate-x-1/2 transition-colors",
+          sidebar === "assistant" ? "left-0" : "left-1/2",
           dragging
             ? "bg-input-focus"
             : "bg-transparent group-hover:bg-hairline-strong group-focus-visible:bg-input-focus",

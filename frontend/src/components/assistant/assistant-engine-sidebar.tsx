@@ -11,6 +11,7 @@ import {
   type SidebarGroups,
 } from "@/components/assistant/assistant-sidebar";
 import { useFeature } from "@/hooks/use-feature-flag";
+import { useWritableOrgs } from "@/hooks/use-writable-orgs";
 import {
   unreadSources,
   useNotificationSourceRead,
@@ -29,6 +30,8 @@ import { groupWithDisplayNames } from "@/lib/assistant/nyxbot-labels";
 import { parseAssistantSearch } from "@/lib/assistant/search";
 import { useAuthStore } from "@/stores/auth-store";
 import { orgGuestConversationId } from "@/schemas/org-guest-conversation";
+import { requestNewChat } from "@/lib/assistant/composer-focus";
+import { useAssistantDrawerDismiss } from "./assistant-drawer-context";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
 import type { Conversation } from "@/types/assistant";
@@ -46,6 +49,7 @@ export function AssistantEngineSidebar({
   const { t } = useUiTranslation();
   const userId = useAuthStore((state) => state.user?.id);
   const mobileDrawer = useContext(AssistantMobileThreadsContext);
+  const dismissDrawer = useAssistantDrawerDismiss();
   const [mobileBrowse, setMobileBrowse] = useState<{ owner?: string; agent?: string; workspace: boolean }>();
   const browse = mobileBrowse?.owner === userId ? mobileBrowse : undefined;
   const navigate = useNavigate();
@@ -61,7 +65,8 @@ export function AssistantEngineSidebar({
   const [creationOpener, setCreationOpener] = useState<HTMLElement | null>(null);
   const [creatingAgent, setCreatingAgent] = useState<"personal" | "org">();
   const orgAgentsEnabled = useFeature(FEATURE_FLAG.ORG_AGENTS);
-  const [creatingGroup, setCreatingGroup] = useState(false);
+  const writableOrgs = useWritableOrgs();
+  const [creatingGroup, setCreatingGroup] = useState<"personal" | "org">();
   const [inviteToken, setInviteToken] = useState(readGroupInvite);
   useEffect(() => {
     const change = () => setInviteToken(readGroupInvite());
@@ -167,9 +172,14 @@ export function AssistantEngineSidebar({
         onNewThread: (agentId) => goTo({ draft: true, agent: agentId }),
         onAgentDetails: setDetailsAgentId,
         onNewAgent: (owner, opener) => { setCreationOpener(opener ?? null); setCreatingAgent(owner); },
-        canCreateOrgAgent: orgAgentsEnabled,
+        canCreateForOrg: orgAgentsEnabled && writableOrgs.length > 0,
         homeActive: home && !search.skill,
-        onHome: () => goTo({}),
+        onHome: () => {
+          requestNewChat();
+          // Already on Home, no navigation follows to close the drawer.
+          dismissDrawer();
+          goTo({});
+        },
         unreadThreadIds: unread.conversationIds,
       }
     : undefined;
@@ -182,7 +192,7 @@ export function AssistantEngineSidebar({
         selectedGroupId: openGroup,
         loading: groups.isPending,
         onSelectGroup: (groupId) => goTo({ g: groupId }),
-        onNewGroup: (opener) => { setCreationOpener(opener ?? null); setCreatingGroup(true); },
+        onNewGroup: (owner, opener) => { setCreationOpener(opener ?? null); setCreatingGroup(owner); },
         unreadGroupIds: unread.groupIds,
       }
     : undefined;
@@ -229,10 +239,11 @@ export function AssistantEngineSidebar({
       {creatingGroup && <Suspense fallback={null}>
         <NewGroupDialog
           returnFocus={creationOpener}
+          owner={creatingGroup}
           agents={agents.data?.agents ?? []}
-          onClose={() => setCreatingGroup(false)}
+          onClose={() => setCreatingGroup(undefined)}
           onCreated={(group) => {
-            setCreatingGroup(false);
+            setCreatingGroup(undefined);
             goTo({ g: group.id });
           }}
         />

@@ -19,12 +19,10 @@ import {
   useLayoutEffect,
   useRef,
   useState,
-  type ReactNode,
   type UIEvent,
 } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { ListChecks, PanelRightOpen, X } from "lucide-react";
-import { createPortal } from "react-dom";
+import { ListChecks, PanelRightOpen, Users, X } from "lucide-react";
 import { toast } from "sonner";
 import { AssistantShell } from "@/components/assistant/assistant-shell";
 import { AssistantLinkModalHost } from "@/components/assistant/assistant-link-modals";
@@ -37,7 +35,7 @@ import { HeaderBar, HeaderItem, ThreadPanels } from "@/components/assistant/nyxb
 import { JumpToLatestButton } from "@/components/assistant/jump-to-latest-button";
 import { JUMP_TO_LATEST_DISTANCE, glideToEnd, prefersReducedMotion } from "@/lib/assistant/jump-to-latest";
 import { ChatHeaderCompactContext } from "./chat-header-context";
-import { AssistantThreadsContext } from "./assistant-threads-context";
+import { ChatHeaderMenu } from "./assistant-thread-menu";
 import { CrewPanel, LeadTag } from "./nyxbot-crew-panel";
 import { AssistantButton } from "./ui/button";
 import { MessageCopyAction } from "./message-copy-action";
@@ -84,6 +82,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
 import type {
+  AssistantAgent,
   AssistantGroup,
   AssistantGroupMember,
   AssistantGroupMessage,
@@ -400,7 +399,7 @@ function GroupTranscript({
         data-chat-transcript=""
         data-scroll-fade=""
         data-composer-mask={bottomInset > 0 ? "" : undefined}
-        className="assistant-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-4 sm:px-6 md:px-10"
+        className="assistant-scroller min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-4 sm:px-6 md:px-10"
         style={{ "--composer-fade": `${bottomInset}px` } as React.CSSProperties}
       >
         <div
@@ -511,18 +510,24 @@ function memberNames(members: readonly AssistantGroupMember[]): string {
  * "Crew page"): the crew's name as the heading, and one quiet line
  * under it with the members' faces and names. A crew has one conversation and
  * no thread title, so the crew's name is the title and the line names the
- * agents instead of repeating it. The faces open each agent's details.
+ * agents instead of repeating it. The faces open each agent's details, and
+ * the Members menu holds the whole crew.
  */
 function GroupHeader({
   group,
+  agents,
   recipients,
   onOpenAgent,
+  onOpenMember,
   onOpenSettings,
   onOpenTasks,
 }: {
   readonly group?: AssistantGroup;
+  readonly agents: readonly AssistantAgent[];
   readonly recipients: readonly AssistantGroupMember[];
   readonly onOpenAgent: (agentId: string) => void;
+  /** Opens a member's own chat, or its details when it cannot chat. */
+  readonly onOpenMember: (member: AssistantGroupMember) => void;
   readonly onOpenSettings: () => void;
   readonly onOpenTasks?: () => void;
 }) {
@@ -595,7 +600,21 @@ function GroupHeader({
           )}
           {compact && group ? <div aria-hidden="true" className="min-w-0 flex-1 basis-0" /> : null}
           {group ? (
-            <HeaderItem className={cn("flex items-center gap-1.5", !compact && "min-h-8")}>
+            <HeaderItem className={cn("flex flex-wrap items-center gap-1.5", !compact && "min-h-8")}>
+              <ChatHeaderMenu
+                label={translateUi("Members")}
+                title={translateUi("Members of {{value1}}", { value1: group.name })}
+                icon={<Users aria-hidden="true" />}
+              >
+                {(close) => (
+                  <CrewPanel
+                    group={group}
+                    agents={agents}
+                    onOpenMember={(member) => { close(); onOpenMember(member); }}
+                    onOpenSettings={() => { close(); onOpenSettings(); }}
+                  />
+                )}
+              </ChatHeaderMenu>
               {onOpenTasks ? <Button size={compact ? "icon" : "sm"} variant="ghost" aria-label={translateUi("Group tasks")} title={translateUi("Group tasks")} onClick={onOpenTasks}>
                 <ListChecks aria-hidden="true" />
                 <span className={compact ? "sr-only" : undefined}>{translateUi("Group tasks")}</span>
@@ -832,16 +851,6 @@ export function GroupRecipientPicker({
   );
 }
 
-/**
- * Wide screens show the crew's panel in the shell's threads column; narrow
- * screens have no column, and the heading's faces keep the members in reach.
- * Rendered inside the shell, which provides the column.
- */
-function CrewColumn({ children }: { readonly children: ReactNode }) {
-  const column = useContext(AssistantThreadsContext);
-  return column ? createPortal(children, column) : null;
-}
-
 export function NyxAgentGroupPage({
   groupId,
   mock,
@@ -952,7 +961,6 @@ export function NyxAgentGroupPage({
 
   return (
     <AssistantShell
-      resizableContent
       title={group?.name ?? translateUi("Group")}
       contentTitle
       sidebar={
@@ -966,24 +974,17 @@ export function NyxAgentGroupPage({
       }
     >
       <div className="relative flex h-full min-h-0 flex-col">
-        {group ? <CrewColumn>
-          <CrewPanel
-            group={group}
-            agents={agents.data?.agents ?? []}
-            onOpenMember={(member) => {
-              if (member.destroyed || member.unavailable) setDetailsAgentId(member.id);
-              else goTo({ agent: member.id });
-            }}
-            onOpenSettings={() => setSettingsOpen(true)}
-            onClose={() => goTo()}
-          />
-        </CrewColumn> : null}
         <AssistantErrorNotice message={transcript.error ? translateUi("Could not open this group. {{value1}}", { value1: transcript.error.message }) : requestError?.owner === user?.id ? requestError?.message : undefined} />
         {group || !transcript.error ? (
           <GroupHeader
             group={group}
+            agents={agents.data?.agents ?? []}
             recipients={recipientMembers}
             onOpenAgent={setDetailsAgentId}
+            onOpenMember={(member) => {
+              if (member.destroyed || member.unavailable) setDetailsAgentId(member.id);
+              else goTo({ agent: member.id });
+            }}
             onOpenSettings={() => setSettingsOpen(true)}
             onOpenTasks={group && !mock && !group.collaboration && group.owner?.type !== "org" ? () => setTasksOpen(true) : undefined}
           />

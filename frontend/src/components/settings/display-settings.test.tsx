@@ -46,7 +46,7 @@ describe("DisplaySettings", () => {
     expect(useThemeStore.getState().motion).toBe("reduce");
   });
 
-  it.each(["Text size", "Spacing", "Chat content width", "Maximum composer height", "Main sidebar width", "Assistant sidebar width"])("gives %s the shared labelled range with one helper and an accessible reset", async (label) => {
+  it.each(["Text size", "Spacing", "Assistant content width", "Maximum composer height", "Main sidebar width", "Assistant sidebar width"])("gives %s the shared labelled range with one helper and an accessible reset", async (label) => {
     render(<><DisplaySettings /><DisplaySettings section="display/layout" /><DisplaySettings section="display/colors" /></>);
     const slider = screen.getByRole("slider", { name: label });
     const range = slider.closest("[data-range-control]")!;

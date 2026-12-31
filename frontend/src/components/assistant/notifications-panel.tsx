@@ -44,6 +44,7 @@ import {
 import { AgentAvatar, AgentAvatarStack } from "./nyxbot-agent-avatar";
 import { ChannelPlatformGlyph } from "@/components/shared/channel-platform-glyph";
 import { restorePanelFocus } from "@/lib/assistant/panel-focus";
+import { ASSISTANT_PANEL_SCRIM } from "./ui/surfaces";
 import { cn, formatRelativeTime } from "@/lib/utils";
 import {
   NOTIFICATION_FILTERS,
@@ -334,9 +335,10 @@ export function NotificationsPanel({
       }}
     >
       <SheetContent
-        side="right"
+        side="panel"
+        overlayClassName={ASSISTANT_PANEL_SCRIM}
         aria-label={translateUi("Notifications")}
-        className="flex w-full flex-col gap-0 p-0 sm:max-w-lg"
+        className="flex w-[min(480px,calc(100vw-24px))] flex-col gap-0 overflow-hidden p-0"
         onCloseAutoFocus={(event) => {
           event.preventDefault();
           restorePanelFocus(opener());

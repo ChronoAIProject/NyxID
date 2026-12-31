@@ -15,7 +15,7 @@ import { StickyTitle } from "@/components/ui/compact-title";
 import { cn } from "@/lib/utils";
 import { AssistantButton } from "./ui/button";
 import { AssistantTab, AssistantTabList, AssistantTabPanel, AssistantTabs } from "./ui/tab-switcher";
-import { ASSISTANT_BOX, ASSISTANT_LIST, ASSISTANT_PAGE_WIDTH, ASSISTANT_QUIET_BOX, ASSISTANT_ROW_PRESS } from "./ui/surfaces";
+import { ASSISTANT_BOX, ASSISTANT_LIST, ASSISTANT_QUIET_BOX, ASSISTANT_ROW_PRESS } from "./ui/surfaces";
 import { useDecideApproval, useServiceApprovalConfigs } from "@/hooks/use-approvals";
 import { ApprovalRules } from "./approval-rules";
 import { useAssistantApprovals, type ApprovalEntry } from "@/hooks/use-assistant-workspace";
@@ -259,7 +259,7 @@ function WaitingList({
       role="listbox"
       aria-label={translateUi("Waiting for you")}
       onKeyDown={onKeyDown}
-      className={cn(ASSISTANT_LIST, "rounded-2xl min-[1180px]:sticky min-[1180px]:top-5 min-[1180px]:max-h-[calc(100vh-140px)] min-[1180px]:overflow-y-auto")}
+      className={cn(ASSISTANT_LIST, "rounded-2xl @min-[700px]:sticky @min-[700px]:top-5 @min-[700px]:max-h-[calc(100vh-140px)] @min-[700px]:overflow-y-auto")}
     >
       {entries.map((entry) => {
         const selected = entry.requestId === selectedId;
@@ -342,7 +342,7 @@ export function ApprovalsView() {
 
   function choose(requestId: string) {
     setChosenId(requestId);
-    // Below 1180 px the card sits above the list; bring it into view.
+    // In a narrow column the card sits above the list; bring it into view.
     const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
     cardRef.current?.scrollIntoView?.({ block: "nearest", behavior: reduced ? "auto" : "smooth" });
   }
@@ -364,7 +364,7 @@ export function ApprovalsView() {
   }
 
   return (
-    <div className={cn("w-full sm:pt-2.5", ASSISTANT_PAGE_WIDTH)}>
+    <div className="w-full sm:pt-2.5">
       <StickyTitle title={translateUi("Approvals")}>
         <header className="mb-8">
           <div className="mb-3 flex items-center gap-2.5 type-assistant-eyebrow text-faint after:h-px after:w-7 after:bg-line-strong">
@@ -411,32 +411,34 @@ export function ApprovalsView() {
           <>
             <AssistantTabPanel value="pending">
               {chosen ? (
-                <div className="grid grid-cols-[minmax(0,1fr)] items-start gap-5 min-[1180px]:grid-cols-[340px_minmax(0,1fr)]">
-                  <WaitingList entries={pending} selectedId={chosen.requestId} onSelect={choose} />
-                  <div ref={cardRef} className="-order-1 min-w-0 scroll-mt-5 min-[1180px]:order-none">
-                    {"reviewPath" in chosen ? (
-                      <article key={chosen.requestId} className={cn(ASSISTANT_BOX, "rounded-[22px] p-5")}>
-                        <p className="break-words type-secondary text-faint">
-                          {chosen.requesterLabel} · <time dateTime={chosen.requestedAt}>{new Date(chosen.requestedAt).toLocaleString(getFormattingLocale())}</time>
-                        </p>
-                        <h3 className="mt-4 whitespace-pre-wrap break-words type-assistant-request-title text-foreground">{titleOf(chosen)}</h3>
-                        <AssistantButton asChild className="mt-5">
-                          <a href={chosen.reviewPath}><MessageSquare aria-hidden />{translateUi("Open in chat")}</a>
-                        </AssistantButton>
-                      </article>
-                    ) : <article
-                      key={chosen.requestId}
-                      aria-label={translateUi("{{value1}} request", { value1: chosen.serviceName })}
-                    >
-                      <ApprovalCard
-                        variant="page"
-                        block={chosen.block}
-                        serviceName={chosen.serviceName}
-                        requester={chosen.requesterLabel}
-                        kind={chosen.kind}
-                        onDecide={(approved) => handleDecide(chosen, approved)}
-                      />
-                    </article>}
+                <div className="@container">
+                  <div className="grid grid-cols-[minmax(0,1fr)] items-start gap-5 @min-[700px]:grid-cols-[min(340px,38%)_minmax(0,1fr)]">
+                    <WaitingList entries={pending} selectedId={chosen.requestId} onSelect={choose} />
+                    <div ref={cardRef} className="-order-1 min-w-0 scroll-mt-5 @min-[700px]:order-none">
+                      {"reviewPath" in chosen ? (
+                        <article key={chosen.requestId} className={cn(ASSISTANT_BOX, "rounded-[22px] p-5")}>
+                          <p className="break-words type-secondary text-faint">
+                            {chosen.requesterLabel} · <time dateTime={chosen.requestedAt}>{new Date(chosen.requestedAt).toLocaleString(getFormattingLocale())}</time>
+                          </p>
+                          <h3 className="mt-4 whitespace-pre-wrap break-words type-assistant-request-title text-foreground">{titleOf(chosen)}</h3>
+                          <AssistantButton asChild className="mt-5">
+                            <a href={chosen.reviewPath}><MessageSquare aria-hidden />{translateUi("Open in chat")}</a>
+                          </AssistantButton>
+                        </article>
+                      ) : <article
+                        key={chosen.requestId}
+                        aria-label={translateUi("{{value1}} request", { value1: chosen.serviceName })}
+                      >
+                        <ApprovalCard
+                          variant="page"
+                          block={chosen.block}
+                          serviceName={chosen.serviceName}
+                          requester={chosen.requesterLabel}
+                          kind={chosen.kind}
+                          onDecide={(approved) => handleDecide(chosen, approved)}
+                        />
+                      </article>}
+                    </div>
                   </div>
                 </div>
               ) : approvals.isError || approvals.waitingCards.more ? null : (

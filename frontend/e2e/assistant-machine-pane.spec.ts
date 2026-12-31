@@ -29,7 +29,7 @@ test("an open desktop docks beside the chat behind a draggable divider", async (
   const main = (await page.getByRole("main").boundingBox())!;
   expect((await column.boundingBox())!.width).toBeCloseTo(main.width * 0.5, -1);
   // Two resizers stand at the top: the chat width grips and the split divider.
-  await expect(page.getByRole("separator", { name: "Resize chat content from right" })).toBeAttached();
+  await expect(page.getByRole("separator", { name: "Resize content from right" })).toBeAttached();
   const divider = page.getByRole("separator", { name: "Resize preview column" });
   await expect(divider).toHaveAttribute("aria-valuenow", "50");
   const grip = (await divider.boundingBox())!;
@@ -38,7 +38,9 @@ test("an open desktop docks beside the chat behind a draggable divider", async (
   await page.mouse.move(grip.x + grip.width / 2 - main.width * 0.15, grip.y + 10, { steps: 8 });
   await page.mouse.up();
   await expect(divider).toHaveAttribute("aria-valuenow", "65");
-  await expect.poll(async () => Math.round((await column.boundingBox())!.width)).toBe(Math.round(main.width * 0.65));
+  // The column is a share of the slab's content, inside its border.
+  const content = await page.getByRole("main").evaluate((element) => element.clientWidth);
+  await expect.poll(async () => Math.round((await column.boundingBox())!.width)).toBe(Math.round(content * 0.65));
   // Keys move it too, within bounds; double-click resets.
   await divider.focus();
   await page.keyboard.press("End");
@@ -67,7 +69,7 @@ test("an open desktop docks beside the chat behind a draggable divider", async (
   await page.getByRole("button", { name: "Show machine" }).click();
   await expect(page.getByRole("complementary", { name: "Preview" })).toBeVisible();
   // The width choice persisted too.
-  await expect.poll(async () => Math.round((await page.getByRole("complementary", { name: "Preview" }).boundingBox())!.width)).toBe(Math.round(main.width * 0.65));
+  await expect.poll(async () => Math.round((await page.getByRole("complementary", { name: "Preview" }).boundingBox())!.width)).toBe(Math.round(content * 0.65));
 });
 
 test("narrow screens keep the desktop inline above the transcript", async ({ page }) => {

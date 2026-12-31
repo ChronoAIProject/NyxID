@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, MessageSquare, Plus, Search, Settings2, X } from "lucide-react";
+import { cn } from "@/lib/utils";
 import { useUiTranslation, translateUi } from "@/i18n/use-ui-translation";
 import { AgentAvatar } from "./nyxbot-agent-avatar";
 import { ChannelPlatformGlyph } from "@/components/shared/channel-platform-glyph";
@@ -55,13 +56,11 @@ export function AssistantThreadList({
   renderThread,
   activeThreadId,
   notice,
-  onClose,
 }: {
   readonly model: SidebarAgents;
   readonly renderThread: (thread: Conversation) => ReactNode;
   readonly activeThreadId?: string;
   readonly notice?: ReactNode;
-  readonly onClose?: () => void;
 }) {
   useUiTranslation();
   const [query, setQuery] = useState("");
@@ -93,12 +92,7 @@ export function AssistantThreadList({
   const canChat = agent.status !== "destroyed" && agent.can_use !== false;
 
   return (
-    <div className="assistant-thread-panel flex h-full min-h-0 flex-col" onKeyDown={(event) => {
-      if (event.key === "Escape" && !event.defaultPrevented && onClose) {
-        event.preventDefault();
-        onClose();
-      }
-    }}>
+    <div className="assistant-thread-panel flex h-full min-h-0 flex-col">
       <header className="shrink-0 px-4 pb-3 pt-4">
         {model.onBackToWorkspace ? <button ref={backButton} type="button" data-keep-drawer-open="" onClick={model.onBackToWorkspace}
           className="mb-4 flex items-center gap-1.5 rounded-md py-1 type-secondary text-text-tertiary hover:text-foreground">
@@ -120,11 +114,6 @@ export function AssistantThreadList({
                 <Settings2 aria-hidden="true" className="h-4 w-4" />
               </button>
             ) : null}
-            {onClose ? <button type="button" onClick={onClose} aria-label={translateUi("Close")}
-              title={translateUi("Close")} data-icon-button=""
-              className="flex shrink-0 items-center justify-center rounded-lg text-text-tertiary transition-colors hover:bg-overlay hover:text-foreground">
-              <X aria-hidden="true" className="h-4 w-4" />
-            </button> : null}
           </div>
         </div>
         <ThreadChannelSummary threads={availableThreads} reserveSpace />
@@ -154,7 +143,8 @@ export function AssistantThreadList({
         </div>
       </header>
       <nav aria-label={translateUi("Threads with {{value1}}", { value1: name })}
-        data-scroll-fade="" className="assistant-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain px-1.5 pb-4">
+        // On phones this list is the sidebar's scroller; in the header it is a menu's.
+        data-scroll-fade="" className={cn("min-h-0 flex-1 overflow-y-auto overscroll-contain px-1.5 pb-4", mobile ? "assistant-scroller" : "assistant-scrollbar")}>
         {notice}
         {model.guestThreadsError ? <p role="alert" className="px-2 py-1 type-secondary text-destructive">
           {translateUi("Could not load guest conversations.")}

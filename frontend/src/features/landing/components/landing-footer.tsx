@@ -2,7 +2,7 @@ import { GitHubButton } from "@/components/shared/github-button";
 
 export function LandingFooter() {
   return (
-    <footer className="border-t border-border/60 px-6 py-6">
+    <footer className="mb-[var(--update-notice-space,0px)] border-t border-border/60 px-6 py-6">
       <div className="mx-auto flex max-w-6xl flex-col items-center gap-3 sm:flex-row sm:justify-between">
         <p className="text-xs text-text-tertiary">
           &copy; {new Date().getFullYear()} Chrono AI. All rights reserved.

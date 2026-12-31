@@ -1,7 +1,7 @@
 import { onboardingText } from "../../../../../shared/onboardingCopy";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { useNyxAgentModels } from "@/hooks/use-nyxbot-agents";
@@ -12,7 +12,8 @@ import { GroupedList, GroupedRow } from "@/components/ui/grouped-list";
 import { OnboardingIcon } from "./onboarding-icons";
 import { cn } from "@/lib/utils";
 import type { NextStep } from "@/schemas/assistant-onboarding";
-import { ASSISTANT_LIST } from "../ui/surfaces";
+import { ASSISTANT_CONTACT_SHADOW, ASSISTANT_LIST } from "../ui/surfaces";
+import { ChipScroller } from "./chip-scroller";
 
 /**
  * Connection suggestions open hosted setup first; other next steps send
@@ -24,6 +25,7 @@ export function NextStepCards({
   disabled,
   className,
   variant = "cards",
+  controls,
 }: {
   readonly steps: readonly NextStep[];
   readonly onStart: (step: NextStep) => void;
@@ -34,10 +36,12 @@ export function NextStepCards({
    * step in one list box; `chips` is Home's row of chips (DESIGN.md "Assistant Home").
    */
   readonly variant?: "cards" | "list" | "chips";
+  /** `chips` only: small controls that end the row, or go under it when it is full. */
+  readonly controls?: ReactNode;
 }) {
   const enabled = useFeature(FEATURE_FLAG.OWN_MODEL_KEYS);
-  if (enabled) return <PersonalSteps steps={steps} onStart={onStart} disabled={disabled} className={className} variant={variant} />;
-  return <Cards steps={steps} onStart={onStart} disabled={disabled} className={className} variant={variant} />;
+  if (enabled) return <PersonalSteps steps={steps} onStart={onStart} disabled={disabled} className={className} variant={variant} controls={controls} />;
+  return <Cards steps={steps} onStart={onStart} disabled={disabled} className={className} variant={variant} controls={controls} />;
 }
 
 type Props = Parameters<typeof NextStepCards>[0];
@@ -63,19 +67,18 @@ function PersonalSteps(props: Props) {
   </>;
 }
 
-function Cards({steps, onStart, disabled, className, variant}:Props) {
+function Cards({steps, onStart, disabled, className, variant, controls}:Props) {
   const { i18n } = useUiTranslation();
   const text = (source: string) => onboardingText(i18n.resolvedLanguage, source);
   const [connecting, setConnecting] = useState<NextStep>();
   const displayed = connecting && !steps.some((step) => step.id === connecting.id)
     ? [connecting, ...steps] : steps;
   if (variant === "chips") {
-    // Home: one row of chips under the composer. The row scrolls sideways
-    // when the chips do not fit; Tab still reaches every chip.
+    // Home: one row of chips under the composer.
     const open = displayed.find((step) => step.id === connecting?.id);
     return (
       <div className={className}>
-        <ul aria-label={translateUi("Suggested next steps")} className="flex gap-2.5 overflow-x-auto px-0.5 py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        <ChipScroller label={translateUi("Suggested next steps")} controls={controls}>
           {displayed.map((step) => (
             <li key={step.id} className="shrink-0">
               <button
@@ -87,7 +90,7 @@ function Cards({steps, onStart, disabled, className, variant}:Props) {
                   if (step.connect) setConnecting(connecting?.id === step.id ? undefined : step);
                   else onStart({ ...step, prompt: text(step.prompt) });
                 }}
-                className="assistant-ui flex h-11 max-w-[22rem] items-center gap-2.5 rounded-full border border-line bg-box px-4 text-left shadow-box transition-[background-color,transform,translate,scale] duration-150 ease-out-strong hover:bg-overlay active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep disabled:cursor-not-allowed disabled:opacity-60 motion-reduce:transition-none dark:backdrop-blur-[18px]"
+                className={cn(ASSISTANT_CONTACT_SHADOW, "assistant-ui flex h-11 max-w-[22rem] items-center gap-2.5 rounded-full border border-line bg-box px-4 text-left transition-[background-color,transform,translate,scale] duration-150 ease-out-strong hover:bg-linear-to-b hover:from-overlay hover:to-overlay active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep disabled:cursor-not-allowed disabled:opacity-60 motion-reduce:transition-none dark:shadow-none dark:backdrop-blur-[18px]")}
               >
                 <span aria-hidden="true" className="shrink-0 text-violet-deep">
                   <OnboardingIcon name={step.icon} className="size-4" />
@@ -96,7 +99,7 @@ function Cards({steps, onStart, disabled, className, variant}:Props) {
               </button>
             </li>
           ))}
-        </ul>
+        </ChipScroller>
         {open ? <NextStepConnect key={open.id} step={open} onStart={onStart} onClose={() => setConnecting(undefined)} /> : null}
       </div>
     );

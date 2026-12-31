@@ -2,8 +2,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { appI18n } from "@/i18n";
 import {
   agentHandle,
+  agentOwnerSections,
+  agentSectionTitle,
   agentTitle,
   channelChatTitle,
+  crewOwnerSections,
+  crewSectionTitle,
   splitChannelThreads,
   describeChannelBot,
   describeEventNotice,
@@ -15,6 +19,59 @@ import {
 } from "./nyxbot-labels";
 
 afterEach(async () => { await appI18n.changeLanguage("en"); });
+
+describe("owner sections", () => {
+  type Agents = Parameters<typeof agentOwnerSections>[0];
+  type Crews = Parameters<typeof crewOwnerSections>[0];
+  // Two organizations share a name; the server returns rows by activity, not by owner.
+  const agents = [
+    { id: "zeta-1", kind: "specialist", owner_kind: "org", owner_id: "org-z", owner_name: "Zeta" },
+    { id: "mine", kind: "specialist", owner_kind: "person", owner_id: "me" },
+    { id: "lent", kind: "specialist", owner_kind: "org", owner_id: "org-x", owner_name: "Elsewhere", share_role: "user" },
+    { id: "acme-b", kind: "specialist", owner_kind: "org", owner_id: "org-b", owner_name: "Acme" },
+    { id: "acme-a", kind: "specialist", owner_kind: "org", owner_id: "org-a", owner_name: "Acme" },
+    { id: "nyxbot", kind: "nyxbot" },
+    { id: "zeta-2", kind: "specialist", owner_kind: "org", owner_id: "org-z", owner_name: "Zeta" },
+  ] as unknown as Agents;
+  const crews = [
+    { id: "crew-z", owner: { type: "org", id: "org-z", name: "Zeta" } },
+    { id: "crew-me", owner: { type: "personal", id: "me", name: "Me" } },
+    { id: "crew-a", owner: { type: "org", id: "org-a", name: "Acme" } },
+    { id: "crew-old" },
+    { id: "crew-b", owner: { type: "org", id: "org-b", name: "Acme" } },
+  ] as unknown as Crews;
+
+  it("groups interleaved agents by owner id: personal, organizations by name, then shared", () => {
+    expect(agentOwnerSections(agents).map((section) => [section.id, agentSectionTitle(section), section.agents.map((agent) => agent.id)])).toEqual([
+      ["personal", "Personal agents", ["nyxbot", "mine"]],
+      ["org-a", "Acme agents", ["acme-a"]],
+      ["org-b", "Acme agents", ["acme-b"]],
+      ["org-z", "Zeta agents", ["zeta-1", "zeta-2"]],
+      ["shared", "Shared with me", ["lent"]],
+    ]);
+  });
+
+  it("orders crews by the same owners, counting a crew without an owner as personal", () => {
+    expect(crewOwnerSections(crews).map((section) => [section.id, crewSectionTitle(section), section.crews.map((crew) => crew.id)])).toEqual([
+      ["personal", "Personal crews", ["crew-me", "crew-old"]],
+      ["org-a", "Acme crews", ["crew-a"]],
+      ["org-b", "Acme crews", ["crew-b"]],
+      ["org-z", "Zeta crews", ["crew-z"]],
+    ]);
+  });
+
+  it("keeps the sections in place when activity reorders the rows", () => {
+    const ids = (rows: Agents) => agentOwnerSections(rows).map((section) => section.id);
+    expect(ids([...agents].reverse())).toEqual(ids(agents));
+  });
+
+  it("names an organization the server left unnamed, and translates every title", async () => {
+    const [unnamed] = agentOwnerSections([{ id: "a", kind: "specialist", owner_kind: "org", owner_id: "org", owner_name: null }] as unknown as Agents);
+    expect(agentSectionTitle(unnamed!)).toBe("Organization agents");
+    await appI18n.changeLanguage("zh-CN");
+    expect(agentOwnerSections(agents).map(agentSectionTitle)).toEqual(["个人智能体", "Acme 的智能体", "Acme 的智能体", "Zeta 的智能体", "与我分享"]);
+  });
+});
 
 it.each([
   ['Specialist researcher replied. Reply excerpt: "Original English detail"', "researcher replied", "researcher 已回复"],

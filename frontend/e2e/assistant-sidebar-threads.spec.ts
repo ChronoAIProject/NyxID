@@ -4,7 +4,7 @@ import { openAssistant, waitForAssistantNavigation } from "./helpers";
 async function seedThreads(page: Page) {
   await openAssistant(page, { faults: { nyxagentEnabled: true } });
   return page.evaluate(() => {
-    const key = "nyxagent-http-fixture-v4";
+    const key = "nyxagent-http-fixture-v5";
     const fixture = JSON.parse(sessionStorage.getItem(key)!);
     const nyxbot = fixture.agents.find((agent: { kind: string }) => agent.kind === "nyxbot");
     const template = fixture.rows.find(([, row]: [string, { agentId: string }]) => row.agentId === nyxbot.id)[1];
@@ -51,24 +51,31 @@ for (const width of [1440, 390]) {
           await page.getByRole("button", { name: language === "en" ? "Open chats" : language === "zh-CN" ? "打开聊天" : "開啟聊天" }).click();
         }
         if (width >= 1024) {
-          const column = page.getByRole("complementary", { name: language === "en" ? "Threads" : language === "zh-CN" ? "对话" : "對話", exact: true });
-          const list = column.getByRole("navigation");
-          await expect(column).toBeVisible();
+          const title = language === "en" ? "Threads with NyxBot" : language === "zh-CN" ? "与 NyxBot 的对话" : "與 NyxBot 的對話";
+          const trigger = page.getByRole("button", { name: title, exact: true });
+          const menu = page.getByRole("dialog", { name: title, exact: true });
+          const list = menu.getByRole("navigation", { name: title, exact: true });
+          await expect(menu).toHaveCount(0);
+          await trigger.click();
           const sidebar = page.locator('aside[data-tour="sidebar"]:visible');
           await expect(sidebar.getByRole("button", { name: /^Regular chat \d+$/ })).toHaveCount(0);
           await expect(list.getByRole("button", { name: /^Regular chat \d+$/ })).toHaveCount(12);
-          const search = column.getByRole("searchbox");
+          await expect(list.getByRole("button", { name: "Regular chat 10", exact: true })).toHaveAttribute("aria-current", "page");
+          await expect(list.getByRole("button", { name: "Regular chat 11", exact: true })).toHaveAccessibleDescription(
+            language === "en" ? "Draft: Draft to finish later" : "草稿： Draft to finish later",
+          );
+          const search = menu.getByRole("searchbox");
+          await expect(search).toBeFocused();
           await search.fill("Regular chat 12");
           await expect(list.getByRole("button", { name: /^Regular chat \d+$/ })).toHaveCount(1);
           await expect(list.getByRole("button", { name: "Regular chat 12", exact: true })).toBeVisible();
           await search.fill("");
           await expect(list.getByRole("button", { name: /^Regular chat \d+$/ })).toHaveCount(12);
-          await page.screenshot({ path: testInfo.outputPath(`thread-column-${mode}-${language}.png`) });
+          await page.screenshot({ path: testInfo.outputPath(`threads-menu-${mode}-${language}.png`) });
           await page.keyboard.press("Escape");
-          await expect(column).not.toBeVisible();
-          await expect(sidebar.getByRole("button", { name: /^Regular chat \d+$/ })).toHaveCount(0);
-          await page.reload();
-          await expect(column).not.toBeVisible();
+          await expect(menu).toHaveCount(0);
+          await expect(trigger).toBeFocused();
+          await expect(page).toHaveURL(new RegExp(`c=${ids[9]}`));
           return;
         }
         const drawer = page.locator('aside[data-tour="sidebar"]:visible');

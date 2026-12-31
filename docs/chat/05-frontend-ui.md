@@ -64,7 +64,7 @@ permission to use every listed specialist. The conversation header identifies
 the agent being addressed and offers Working context and Details controls.
 Delegation and specialist replies appear in the conversation's activity cards.
 
-The desktop thread column groups channel conversations by their source chat,
+The Threads menu groups channel conversations by their source chat,
 with the platform and bot connection on the group's secondary line. Each source
 has one level of conversation rows; it does not add another bot tree. Sources
 open by default, and searching by thread title, chat name, bot label
@@ -97,23 +97,33 @@ and reply routing are unchanged. An open
 child conversation identifies the platform and source chat in its header. These
 labels describe the conversation's origin, not its current follow status.
 
-At desktop widths of 1024px and above, the navigation lists agents only.
-Selecting an agent opens its threads in a separate, independently scrollable
-column within the content area. Selecting a conversation keeps that list open;
-selecting another agent replaces it with that agent's threads. Home, the close
-button, or Escape inside that column returns to the landing page. The desktop
-roster has no nested thread preview, Show more, or Show fewer controls.
-Its header identifies the individual agent, offers New chat
+From 768px the navigation lists agents only. Selecting an agent opens its latest
+thread, and **Threads** in the chat header opens its threads in a menu with its
+own scrolling. The menu stays closed until asked for: choosing a thread, New chat
+or Agent details closes it, and so do Escape and a click outside, which return
+focus to the button. Pin, rename and delete keep it open. The button shows a dot
+while another thread of the agent is unread. The desktop roster has no nested
+thread preview, Show more, or Show fewer controls.
+The menu identifies the individual agent, offers New chat
 and agent details, and searches thread titles and channel chat names locally.
 Pinned threads precede Today, Yesterday, Previous 7 days, and Earlier sections;
 channel conversations retain their bot and parent-chat grouping. Rows retain
-unread, running, draft, pin, rename, and confirmed-delete behavior. Agents appear
-in one flat roster. Navigation uses the existing sidebar surface, while the
-thread list and conversation share the existing content surface, with
-neutral selection highlights. Smaller screens keep threads
+unread, running, draft, pin, rename, and confirmed-delete behavior. Agents and
+crews group by owner: personal first, then each organization by name, then agents
+shared with the user. Organizations are matched by id, so two with one name stay
+apart. Navigation uses the existing sidebar surface; the menu is a solid panel with
+neutral selection highlights. Smaller screens also list threads
 inside the agent drawer; collapsed desktop navigation retains its chat popovers.
 
-The thread panel header shows Channels followed by compact platform-logo and
+The + menu beside **Personal agents** creates, in this order, a Personal agent, a
+Personal crew, an Organization agent or an Organization crew. It is the same menu
+in the sidebar, the collapsed rail and the drawer. The organization items need the
+`assistant:org-agents` feature and an organization where the person is an Admin or
+Member. An organization crew starts on the only such organization, or asks which
+one; it cannot be submitted before that, and its agents and participants come from
+that organization alone.
+
+The thread list header shows Channels followed by compact platform-logo and
 count capsules below the agent identity and thread total. Only external channels
 appear; a list of app-only conversations has no channel summary. Logos have
 channel-name/count hover labels and accessible names. Compact conversation rows
@@ -150,8 +160,8 @@ read-only warnings remain visible, and open panels keep their state.
 
 Completed assistant replies have no generic sparkle avatar or reserved avatar
 gutter. The header identifies the current agent; group messages retain their
-author labels. Headers, transcripts, and composers share a content width,
-defaulting to 758px. On desktop, two small downward-pointing triangles sit
+author labels. Home, chats, crews and the workspace pages share one saved content
+width, defaulting to 758px. On desktop, two small downward-pointing triangles sit
 flush beneath the app toolbar, before the chat padding, one at each actual
 column edge.
 Hover or keyboard focus reveals a vertical guide that stays visible while
@@ -280,6 +290,10 @@ here** without requesting a transcript. The sidebar and account menu stay
 available. The page offers **New chat** when an engine is enabled. With
 both engines disabled, **Open Studio** leads to `/dashboard`.
 
+With NyxAgent, New chat and Home are one page: the **New chat** row, also in the
+collapsed rail, the drawer and search, opens Home with an empty composer. The
+thread is created by its first message.
+
 ## 会话置顶 / Conversation pins
 
 浏览器侧栏的会话菜单提供「置顶会话」和「取消置顶」。同一列表支持多个置顶项，
@@ -314,6 +328,7 @@ are unchanged. Pinning neither navigates nor marks a conversation read.
 
 Pin and unpin actions restore focus to the row after the menu closes. If an
 unpinned row leaves the Show more preview, focus returns to its bot header.
+A pin that cannot be loaded or saved is reported once, beside the threads.
 Opening Rename keeps focus in the title input. Inline Rename actions keep the
 mobile drawer open so Save can submit before the form unmounts.
 
@@ -791,13 +806,15 @@ screen:{entryScreen}
 conv:{conversationId}
 ```
 
+Home and NyxBot's new chat share `screen:nyxagent:assistant` and one composer, which stays mounted while the agent list loads. New chat clears that draft with Home's files and attached connection; drafts of other agents, crews and threads stay. The logo opens Home with its draft.
+
 Writes are debounced by 300 milliseconds and flushed on unload and unmount. Switching conversations saves the outgoing live draft and loads the incoming one. The first durable conversation adoption migrates an otherwise empty screen draft into the conversation key. A draft from another authenticated user is never shown.
 
 Sidebar rows show an inactive conversation's normalized draft preview, limited to 80 characters, with screen-reader prefix `Draft:`. The active row does not repeat the composer draft below its title.
 
 ### Focus
 
-Desktop/fine-pointer entry focuses the composer. Coarse-pointer devices avoid autofocus so opening a chat to read does not raise the software keyboard.
+Desktop/fine-pointer entry focuses a chat's composer. Loading Home takes no focus; New chat and the logo ask for it, from any page, and Home answers once it is on screen. A click that opens the logo's link in another tab or window asks for nothing. Coarse-pointer devices avoid autofocus so opening a chat to read does not raise the software keyboard.
 
 Explicit sidebar and New chat selections request focus. Canonical-ID repair and browser navigation can restore focus only when focus is parked. At turn end, focus returns only if the composer held it before disabling and the reader has not interacted elsewhere by pointer, keyboard, wheel, or touch. A request that occurs while disabled is held until the field is enabled, unless the reader moves on.
 
@@ -851,7 +868,7 @@ when the [personal feature](14-guild.md#assistant-workspaces) is available.
 `/assistant/workspaces` lists memberships with role and ownership. The
 `workspace` search parameter opens the List. It groups work by status
 and shows agents and connection health. List, Board, Map, Activity
-and an individual work page share the same page width. A work page puts
+and an individual work page share the Assistant's saved content width. A work page puts
 goal, result, questions and messages beside plan parts, costs and runs.
 The switch between them has a row of its own under the workspace name and
 keeps its place in every view. On narrow screens the switch hides its icons
@@ -1944,7 +1961,7 @@ body keep Reconnect accessible at short keyboard heights, even when minimised.
 See [CMA session status cards](12-cma-sessions.md)
 for attribution boundaries, scoped polling, preferences, and recovery.
 
-The sidebar has a primary New chat command, workspace destinations, and a Chats navigation list. The chat list is a semantic `nav`. Each conversation title is a button whose accessible name is the title.
+The sidebar has a New chat row, workspace destinations, and a navigation list of agents and chats. The list is a semantic `nav`. Each conversation title is a button whose accessible name is the title.
 
 Conversation metadata comes from the fully drained NyxID index. The row displays the server title and preserves newest-first ordering from the backend. The active row remains selected across placeholder alias adoption by using the canonical history ID when available.
 

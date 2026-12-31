@@ -82,7 +82,7 @@ function MachinePairContent() {
     await decision.mutateAsync({ code, approve, automatic_updates: automatic });
   }
   return (
-    <div className="max-w-xl space-y-6">
+    <div className="space-y-6">
       <GroupedDecisionDraft
         dirty={confirmed && !decision.data}
         pending={decision.isPending}

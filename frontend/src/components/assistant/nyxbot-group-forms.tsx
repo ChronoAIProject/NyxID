@@ -44,6 +44,7 @@ import { ASSISTANT_WINDOW, usePagePushBack } from "./nyxbot-agent-forms";
 import { ASSISTANT_FIELD } from "./grant-pills";
 import { SelectTrigger as FieldSelectTrigger } from "@/components/ui/select";
 import { AssistantButton } from "./ui/button";
+import { ASSISTANT_SELECT } from "./ui/menu-motion";
 import { TunedSwitch } from "./ui/tuned-switch";
 import { ChangeReview } from "@/components/ui/change-review";
 import {
@@ -53,6 +54,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useOrgs } from "@/hooks/use-orgs";
+import { useWritableOrgs } from "@/hooks/use-writable-orgs";
 import { useOrgMembers } from "@/hooks/use-org-members";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
@@ -238,33 +240,41 @@ function AgentPicker({
 function GroupOwnerPicker({
   value,
   onChange,
+  orgOnly = false,
   window: inWindow = false,
 }: {
   readonly value?: string;
   readonly onChange: (id: string | undefined) => void;
+  /** An organization's crew: no "Personal" choice, and nothing chosen until the person picks. */
+  readonly orgOnly?: boolean;
   /** In an assistant window: a 15 px label above the select (New crew). */
   readonly window?: boolean;
 }) {
   useUiTranslation();
   const orgs = useOrgs();
+  const writable = useWritableOrgs();
   const enabled = useFeature(FEATURE_FLAG.ORG_AGENTS);
   const note = !enabled && (orgs.data?.length ?? 0) > 0 ? translateUi("Organization groups are not enabled yet.") : undefined;
   if (inWindow) return (
     <div>
       <Label htmlFor="group-owner" data-label-size="assistant" className="mb-2 block text-foreground">{translateUi("Ownership")}</Label>
-      <Select value={value ?? "personal"} onValueChange={(id) => onChange(id === "personal" ? undefined : id)}>
+      <Select value={value ?? (orgOnly ? "" : "personal")} onValueChange={(id) => onChange(id === "personal" ? undefined : id)}>
         <FieldSelectTrigger
           id="group-owner"
+          aria-describedby={orgOnly && !value ? "group-owner-help" : undefined}
           className="h-11 rounded-[12px] border-line-strong bg-field px-3 py-0 text-foreground focus-visible:border-violet focus-visible:shadow-[0_0_0_3px_color-mix(in_srgb,var(--color-violet)_22%,transparent)]"
         >
-          <SelectValue />
+          <SelectValue placeholder={translateUi("Choose an organization")} />
         </FieldSelectTrigger>
-        <SelectContent>
-          <SelectItem value="personal">{translateUi("Personal")}</SelectItem>
-          {(orgs.data ?? []).filter((org) => ["admin", "member"].includes(org.your_role)).map((org) =>
+        <SelectContent className={ASSISTANT_SELECT}>
+          {orgOnly ? null : <SelectItem value="personal">{translateUi("Personal")}</SelectItem>}
+          {writable.map((org) =>
             <SelectItem key={org.id} value={org.id} disabled={!enabled}>{org.display_name ?? org.slug}</SelectItem>)}
         </SelectContent>
       </Select>
+      {orgOnly && !value ? (
+        <p id="group-owner-help" className="mt-2 type-secondary text-faint">{translateUi("Choose the organization that owns this crew. Its agents and people show next.")}</p>
+      ) : null}
       {note ? <p className="mt-2 type-secondary text-faint">{note}</p> : null}
     </div>
   );
@@ -282,7 +292,7 @@ function GroupOwnerPicker({
           <SelectTrigger id="group-owner"><SelectValue /></SelectTrigger>
           <SelectContent>
             <SelectItem value="personal">{translateUi("Personal")}</SelectItem>
-            {(orgs.data ?? []).filter((org) => ["admin", "member"].includes(org.your_role)).map((org) =>
+            {writable.map((org) =>
               <SelectItem key={org.id} value={org.id} disabled={!enabled}>{org.display_name ?? org.slug}</SelectItem>)}
           </SelectContent>
         </Select>
@@ -408,13 +418,16 @@ function GroupFields({
   );
 }
 
-/** Start a group chat: a name and its agents, NyxBot preselected. */
+/** Start a group chat: a name and its agents, NyxBot preselected in a personal one. */
 export function NewGroupDialog({
+  owner = "personal",
   agents,
   onClose,
   returnFocus,
   onCreated,
 }: {
+  /** "org" makes an organization's crew only: the sole eligible organization, or the one the person picks. */
+  readonly owner?: "personal" | "org";
   readonly agents: readonly AssistantAgent[];
   readonly onClose: () => void;
   readonly returnFocus?: HTMLElement | null;
@@ -425,27 +438,35 @@ export function NewGroupDialog({
   const created = useRef(false);
   const collaborationAvailable = useCollaborationAvailable();
   const userId = useAuthStore((state) => state.user?.id);
-  const nyxbotId = nyxBotOf(agents)?.id;
+  const orgOnly = owner === "org";
+  const orgEnabled = useFeature(FEATURE_FLAG.ORG_AGENTS);
+  const writable = useWritableOrgs();
+  const soleOrg = orgOnly && orgEnabled && writable.length === 1 ? writable[0]!.id : undefined;
+  const nyxbotId = orgOnly ? undefined : nyxBotOf(agents)?.id;
   const form = useAppForm<AssistantGroupForm>({
     mode: "onChange",
     resolver: zodResolver(assistantGroupFormSchema),
     defaultValues: { name: "", member_agent_ids: nyxbotId ? [nyxbotId] : [] },
   });
   const [error, setError] = useState<string>();
-  const org = form.watch("org");
+  const org = form.watch("org") ?? soleOrg;
+  const ownerMissing = orgOnly && !org;
   const collaboration = form.watch("collaboration");
-  const people = form.watch("participant_user_ids") ?? [];
+  const people = form.watch("participant_user_ids") ?? (org && userId ? [userId] : []);
   usePagePushBack();
   // Agents may still be loading when the dialog opens; preselect NyxBot once known.
   useEffect(() => {
     if (org || collaboration || !nyxbotId || form.getValues("member_agent_ids").length) return;
-    form.setValue("member_agent_ids", [nyxbotId], { shouldDirty: false, shouldTouch: false });
+    // The field's new starting value: not a change to discard, and the form is checked again.
+    form.resetField("member_agent_ids", { defaultValue: [nyxbotId] });
   }, [form, nyxbotId, org, collaboration]);
 
   async function submit(values: AssistantGroupForm) {
+    // An organization's crew never falls back to a personal one.
+    if (ownerMissing) return;
     setError(undefined);
     try {
-      const group = await create.mutateAsync(values);
+      const group = await create.mutateAsync(org ? { ...values, org, participant_user_ids: people } : values);
       flushSync(() => form.reset(values));
       created.current = true;
       onCreated(group);
@@ -504,13 +525,13 @@ export function NewGroupDialog({
                   </FormItem>
                 )}
               />
-              <GroupOwnerPicker window value={org} onChange={(id) => {
+              <GroupOwnerPicker window orgOnly={orgOnly} value={org} onChange={(id) => {
                 form.setValue("org", id);
                 form.setValue("collaboration", undefined);
                 form.setValue("member_agent_ids", id ? [] : nyxbotId ? [nyxbotId] : []);
                 form.setValue("participant_user_ids", id && userId ? [userId] : undefined);
               }} />
-              {!org && collaborationAvailable.data ? (
+              {!orgOnly && !org && collaborationAvailable.data ? (
                 <div className="flex items-center gap-3.5 rounded-[14px] bg-overlay px-3.5 py-3">
                   <div className="min-w-0 flex-1">
                     <p id="new-crew-people" className="type-assistant-row-title text-foreground">{translateUi("Invite other people")}</p>
@@ -531,7 +552,7 @@ export function NewGroupDialog({
                   />
                 </div>
               ) : null}
-              <FormField
+              {ownerMissing ? null : <FormField
                 control={form.control}
                 name="member_agent_ids"
                 render={({ field }) => (
@@ -552,7 +573,7 @@ export function NewGroupDialog({
                     />
                   </FormItem>
                 )}
-              />
+              />}
               {org ? (
                 <GroupParticipantPicker org={org} value={people} onChange={(ids) => form.setValue("participant_user_ids", ids)} />
               ) : null}
@@ -568,7 +589,7 @@ export function NewGroupDialog({
               label={translateUi("new crew")}
               dirty={form.formState.isDirty}
               pending={create.isPending}
-              disabled={!form.formState.isValid}
+              disabled={!form.formState.isValid || ownerMissing}
               save={() => form.handleSubmit(submit)()}
               discard={() => {
                 form.reset();

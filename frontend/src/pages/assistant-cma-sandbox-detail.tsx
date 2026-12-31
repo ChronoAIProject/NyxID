@@ -16,7 +16,7 @@ export function AssistantCmaSandboxDetailPage() {
   if (!enabled)
     return <p role="status">{translateUi("Sandboxes are not enabled for this account.")}</p>;
   return (
-    <div className="mx-auto w-full max-w-4xl">
+    <div>
       <div className="mb-6 flex items-center justify-between gap-3">
         <h1 className="type-compact-page-title sm:type-page-title">
           {query.data?.label ?? translateUi("Sandbox")}

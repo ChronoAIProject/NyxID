@@ -1,12 +1,27 @@
 import { translateUi } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { channelChatTitle, channelPlatformName, type ChannelThreadGroup } from "./nyxbot-labels";
+import type { AssistantAgent } from "@/schemas/assistant-nyxagent";
 import type { Conversation } from "@/types/assistant";
+
+/** One id per chat app: Telegram bots connect under two. */
+function channelAppId(platform: string | undefined): string | null {
+  return platform === "telegram-new" ? "telegram" : platform || null;
+}
+
+/**
+ * The chat apps an agent answers in now, each named once. Like the Channels tab of its details, none
+ * for an agent shared with the person or deleted, nor for one they may not chat with.
+ */
+export function connectedChannelApps(agent: AssistantAgent | undefined): readonly { platform: string; name: string }[] {
+  if (!agent || agent.share_role || agent.status === "destroyed" || agent.can_use === false) return [];
+  const apps = new Set(agent.channels.flatMap(({ platform, status }) => status === "active" ? channelAppId(platform) ?? [] : []));
+  return [...apps].map((platform) => ({ platform, name: channelPlatformName(platform) }));
+}
 
 /** App threads can be used from both web and mobile; external origins are saved. */
 export function conversationChannelPlatform(conversation: Pick<Conversation, "platform_thread" | "channel">): string | null {
-  const platform = conversation.platform_thread?.platform ?? conversation.channel?.platform;
-  return platform === "telegram-new" ? "telegram" : platform || null;
+  return channelAppId(conversation.platform_thread?.platform ?? conversation.channel?.platform);
 }
 
 export function conversationChannelName(conversation: Pick<Conversation, "platform_thread" | "channel">): string | null {

@@ -139,25 +139,27 @@ export function AutomationPreferences({
     const zone = settings.data?.timezone ?? browserTimezone();
     return (
       <div className="space-y-6">
-        <div className="grid grid-cols-[minmax(0,1fr)] gap-3 min-[1180px]:grid-cols-2">
-          <SettingsBox
-            icon={Clock}
-            title={translateUi("Time zone")}
-            text={translateUi("Times are in {{value1}}", { value1: zone.replaceAll("_", " ") })}
-            action={translateUi("Change time zone")}
-            open={open}
-            controls={formId}
-            onToggle={() => void toggle()}
-          />
-          <SettingsBox
-            icon={Gauge}
-            title={translateUi("Run limits")}
-            text={translateUi("Up to {{value1}} runs an hour and {{value2}} a day", { value1: hourly, value2: daily })}
-            action={translateUi("Change run limits")}
-            open={open}
-            controls={formId}
-            onToggle={() => void toggle()}
-          />
+        <div className="@container">
+          <div className="grid grid-cols-[minmax(0,1fr)] gap-3 @min-[680px]:grid-cols-2">
+            <SettingsBox
+              icon={Clock}
+              title={translateUi("Time zone")}
+              text={translateUi("Times are in {{value1}}", { value1: zone.replaceAll("_", " ") })}
+              action={translateUi("Change time zone")}
+              open={open}
+              controls={formId}
+              onToggle={() => void toggle()}
+            />
+            <SettingsBox
+              icon={Gauge}
+              title={translateUi("Run limits")}
+              text={translateUi("Up to {{value1}} runs an hour and {{value2}} a day", { value1: hourly, value2: daily })}
+              action={translateUi("Change run limits")}
+              open={open}
+              controls={formId}
+              onToggle={() => void toggle()}
+            />
+          </div>
         </div>
         {open && settings.isPending && <p role="status">{translateUi("Loading settings...")}</p>}
         {open && settings.error && !settings.data && loadError}

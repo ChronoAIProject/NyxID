@@ -377,7 +377,8 @@ html.assistant-display.theme-light {
   --color-success: #0B7A55;
   --color-warning: #9A4508;
   --color-error: #C23B3B;
-  --color-text-tertiary: #6A707C;
+  --color-text-tertiary: #5F6470;
+  --color-faint: #5F6470;
   --color-hairline: rgba(20, 30, 50, 0.09);
   --color-hairline-strong: rgba(20, 30, 50, 0.17);
   --color-overlay: rgba(20, 30, 50, 0.045);
@@ -449,12 +450,12 @@ html.assistant-display.theme-dark {
   --shadow-lift: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 20px 40px -24px rgba(0, 0, 0, 0.9);
   --shadow-tint: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 6px 16px -10px rgba(151, 117, 250, 0.35);
   --shadow-quiet: inset 0 1px 0 rgba(255, 255, 255, 0.07);
-  /* The night sky behind the sidebar and the slab (see .assistant-sky). */
-  --sky-light: rgba(169, 141, 255, 0.08);
-  --sky-violet: rgba(151, 117, 250, 0.24);
-  --sky-lilac: rgba(96, 165, 250, 0.11);
-  --sky-swirl-a: rgba(169, 141, 255, 0.13);
-  --sky-swirl-b: rgba(101, 65, 216, 0.16);
+  /* The night glow inside the content slab (see .assistant-sky). */
+  --sky-light: rgba(169, 141, 255, 0.05);
+  --sky-violet: rgba(151, 117, 250, 0.15);
+  --sky-lilac: rgba(96, 165, 250, 0.08);
+  --sky-swirl-a: rgba(169, 141, 255, 0.06);
+  --sky-swirl-b: rgba(101, 65, 216, 0.1);
   --sky-floor: #0A0910;
 }
 
@@ -498,6 +499,9 @@ html:is(.theme-light, .theme-dark) svg[data-ui-icon] {
   height: max(0.75rem, 1.125em);
   flex-shrink: 0;
 }
+
+/* Scrolling to a link stops above the update notice (BuildUpdateBanner). */
+html { scroll-padding-bottom: var(--update-notice-space, 0px); }
 
 /* Page geometry is shared by both shells; transcript/composer layout is separate. */
 .shell-page-content {
@@ -858,6 +862,56 @@ label + div {
 .assistant-scrollbar::-webkit-scrollbar-thumb:hover {
   background: color-mix(in srgb, var(--color-muted-foreground) 48%, transparent);
   background-clip: content-box;
+}
+
+/* The Assistant's own scrollers: its content column (Home, chats, crews, workspace pages) and its
+   sidebar (DESIGN.md "Assistant shell"). One gutter, always there so nothing moves when the content
+   starts to overflow (`scroll`, as Safari keeps no `scrollbar-gutter` for a styled bar), and one
+   thumb that stays for as long as it does, also where the system would hide it. The track is
+   transparent and content that fits has no thumb. Standard scrollbar properties switch the
+   ::-webkit-scrollbar rules off, so only browsers without those rules get them. "html" outranks
+   the light theme's thumb above. */
+.assistant-scroller {
+  --assistant-scroller-size: 8px;
+  --assistant-scroller-thumb: color-mix(in srgb, var(--color-muted-foreground) 48%, transparent);
+  --assistant-scroller-thumb-active: color-mix(in srgb, var(--color-muted-foreground) 72%, transparent);
+  overflow-y: scroll;
+  scrollbar-color: auto;
+}
+
+.assistant-scroller::-webkit-scrollbar {
+  width: var(--assistant-scroller-size);
+  height: var(--assistant-scroller-size);
+}
+
+html .assistant-scroller::-webkit-scrollbar-thumb {
+  min-height: 32px;
+  border: 2px solid transparent;
+  border-radius: 4px;
+  background: var(--assistant-scroller-thumb) content-box;
+}
+
+html .assistant-scroller::-webkit-scrollbar-thumb:is(:hover, :active) {
+  background: var(--assistant-scroller-thumb-active) content-box;
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  .assistant-scroller {
+    scrollbar-color: var(--assistant-scroller-thumb) transparent;
+    scrollbar-width: thin;
+  }
+}
+
+@media (prefers-contrast: more) {
+  .assistant-scroller {
+    --assistant-scroller-thumb: var(--color-muted-foreground);
+    --assistant-scroller-thumb-active: var(--color-foreground);
+  }
+}
+
+/* The system's own bar, in the person's high-contrast colours. */
+@media (forced-colors: active) {
+  .assistant-scroller { scrollbar-width: thin; }
 }
 
 /* The composer draws a persistent, draggable thumb because native overlay
@@ -1624,9 +1678,12 @@ html.assistant-display [data-chat-index-target] {
 /* The index sits in the transcript's 40px right gutter (it shows from 768px,
    where that gutter applies), so the reading column keeps its centre. */
 
-/* A chat transcript fades only its text: the scrollbar strip on its right
-   (mid-slab beside the machine column) stays fully drawn. */
-[data-chat-transcript][data-scroll-fade] {
+/* A chat transcript and the sidebar fade only their content: the scrollbar
+   strip on the right (mid-slab beside the machine column) stays fully drawn. */
+.assistant-scroller[data-scroll-fade]:not([data-chat-transcript]) {
+  --assistant-scrollbar-width: var(--assistant-scroller-size);
+}
+:is([data-chat-transcript], .assistant-scroller)[data-scroll-fade] {
   mask-image:
     linear-gradient(to bottom,
       transparent, rgb(0 0 0 / 65%) calc(var(--scroll-fade-top) * .4),
@@ -1662,13 +1719,6 @@ html.assistant-display [data-chat-index-target] {
   mask-position: right top, left top, left top;
   mask-repeat: no-repeat;
   mask-composite: add, intersect, add;
-}
-
-/* While the open agent's row is pinned to the top of the list, rows slide
-   under it and a top fade would only dim it. Any other time the fade stays,
-   so rows never end in a hard cut. */
-[data-scroll-fade]:has([data-sticky-agent][data-stuck]) {
-  --scroll-fade-top: 0px;
 }
 
 /* On hover a muted icon takes its label's colour: when the text turns from

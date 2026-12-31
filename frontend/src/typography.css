@@ -383,7 +383,7 @@
   font-family: var(--font-display);
   font-size: clamp(var(--text-38), 4vw, var(--text-54));
   font-weight: 500;
-  letter-spacing: -0.045em;
+  letter-spacing: normal;
   line-height: var(--line-headline);
   @variant unthemed { line-height: inherit; }
   & em { font-style: normal; font-weight: 800; font-stretch: 125%; color: var(--color-violet-deep); }

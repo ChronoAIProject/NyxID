@@ -211,7 +211,9 @@ from another member's transcript. Viewers receive profile metadata without memor
 or private thread data. The policy-change audit records identifiers, revisions and bounded change facts.
 Prompts, memory, skill bodies and credentials stay out of that record.
 
-The Assistant agent list separates Personal and organization ownership. Detail
+The Assistant agent list separates Personal and organization ownership. Its + menu
+offers Organization agent and Organization crew beside the personal choices to an
+Admin or Member of an organization while `assistant:org-agents` is on. Detail
 shows ownership, the maintaining roles, and the caller's read-only/use state.
 
 ## Rollout

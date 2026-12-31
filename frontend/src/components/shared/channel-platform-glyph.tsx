@@ -8,7 +8,7 @@ import {
   WhatsappGlyph,
 } from "@/components/service-icons/_shared";
 
-/** A bare platform mark for a channel badge, without catalog sub-badges. */
+/** A bare platform mark for a channel badge. */
 export function ChannelPlatformGlyph({
   platform,
   className,

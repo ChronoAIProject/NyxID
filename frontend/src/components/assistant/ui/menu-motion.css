@@ -1,0 +1,21 @@
+/* A menu grows out of the control that opened it and folds back into it (DESIGN.md "Assistant
+   motion"). Unlayered, so it replaces the zoom and slide every shared menu has. `--menu-origin` is
+   the middle of that control (menu-motion.ts); until it is known, Radix's own corner. Reduced
+   motion, from the system or from Display settings, makes it instant (app.css). */
+@keyframes assistant-menu-open {
+  from { opacity: 0; scale: 0.6; }
+  50% { opacity: 1; }
+}
+@keyframes assistant-menu-close {
+  to { opacity: 0; scale: 0.85; }
+}
+.assistant-menu {
+  transform-origin: var(--menu-origin, var(--radix-dropdown-menu-content-transform-origin, var(--radix-popover-content-transform-origin, center)));
+}
+.assistant-menu[data-state="open"] { animation: assistant-menu-open 200ms cubic-bezier(0.32, 0.72, 0, 1); }
+.assistant-menu[data-state="closed"] { animation: assistant-menu-close 120ms ease-in forwards; }
+
+/* A select's list opens over its field, edge to edge, instead of below or above it. */
+.assistant-menu-over { --field: var(--radix-select-trigger-height); }
+.assistant-menu-over[data-side="bottom"] { --menu-origin: 50% calc(var(--field) / 2); translate: 0 calc(var(--field) * -1); }
+.assistant-menu-over[data-side="top"] { --menu-origin: 50% calc(100% - var(--field) / 2); translate: 0 var(--field); }

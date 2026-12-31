@@ -295,7 +295,7 @@ function IssueForm({ board, member, agents, departments, action, row, link, clos
         <Button type="submit" disabled={pending || !valid || link?.checking}>{title}</Button>
       </div>
     </form>;
-  if (link) return <section className="mx-auto w-full max-w-xl space-y-4 [overflow-wrap:anywhere]">
+  if (link) return <section className="space-y-4 [overflow-wrap:anywhere]">
     <h1 className="type-section-heading">{title} · <bdi>{link.row.workspace_name}</bdi></h1>
     {!saved && <p>{intro}</p>}
     {content}

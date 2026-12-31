@@ -55,11 +55,12 @@ async function expectPendingFocus(page: Page, control: Locator, writes: string[]
   await expect.poll(() => writes.length).toBe(count);
 }
 
-async function stubHome(page: Page, { initiallyHidden = false, failShowOnce = false, holdWrite, firstRun = false }: {
+async function stubHome(page: Page, { initiallyHidden = false, failShowOnce = false, holdWrite, firstRun = false, titles = ["Research a topic"] }: {
   initiallyHidden?: boolean;
   failShowOnce?: boolean;
   holdWrite?: Promise<void>;
   firstRun?: boolean;
+  titles?: readonly string[];
 } = {}) {
   // Test mode installs an in-memory assistant transport even without ?mock=1.
   // Keep these checks on the real HTTP client and page.route boundary instead.
@@ -75,9 +76,9 @@ async function stubHome(page: Page, { initiallyHidden = false, failShowOnce = fa
     id: "sample_meeting_notes", title: "Turn sample notes into a to-do list", icon: "file-text", connect: false,
     description: "Try it with a sample meeting note. No apps to connect.",
     prompt: "Turn this sample meeting note into a to-do list here in chat. Include who is responsible and when each task is due. Maya will send the draft by Thursday. Leo will review it by Friday. We still need someone to book a room.",
-  }] : [
-    { id: "research", title: "Research a topic", description: "Learn about something new", prompt: "Research a topic", icon: "search" },
-  ];
+  }] : titles.map((title, index) => (
+    { id: index ? `suggestion-${index}` : "research", title, description: "Learn about something new", prompt: title, icon: "search" }
+  ));
   let hidden = initiallyHidden;
   await page.route("**/api/**", route => {
     const path = new URL(route.request().url()).pathname.replace("/api/v1", "");
@@ -89,6 +90,7 @@ async function stubHome(page: Page, { initiallyHidden = false, failShowOnce = fa
       },
       "/public/config": {}, "/orgs": { orgs: [], organizations: [] },
       "/assistant/nyxagent/agents": { agents: [], limits },
+      "/assistant/nyxagent/credit-notice": null,
       "/assistant/nyxagent/settings": limits,
       "/assistant/nyxagent/groups": { groups: [] },
       "/assistant/nyxagent/conversations": { conversations: [], total: 0 },
@@ -97,6 +99,7 @@ async function stubHome(page: Page, { initiallyHidden = false, failShowOnce = fa
       "/assistant/nyxagent/platform-models": { models: [], has_more: false, next_after: null },
       "/assistant/nyxagent/machines": [],
       "/assistant/nyxagent/cma-sessions": { sessions: [] },
+      "/assistant/nyxagent/action-cards": { cards: [], next_cursor: null },
       "/approvals/requests": { requests: [], total: 0 },
       "/triggers": { triggers: [] },
       "/platform-personal-bindings": { bindings: [], next_before_id: null },
@@ -237,6 +240,118 @@ for (const width of [1440, 390])
         expect(errors).toEqual([]);
       });
     }
+
+test("suggestions that do not fit page with arrows on a line under the row, never over Hide", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 900 });
+  await page.addInitScript(() => {
+    localStorage.setItem("nyxid.language", "en");
+    localStorage.setItem("nyxid.theme", JSON.stringify({ version: 2, state: { mode: "light", motion: "reduce" } }));
+  });
+  const titles = ["Research a topic", "Plan my week", "Draft an email"];
+  const fixture = await stubHome(page, { titles });
+  await page.goto("/assistant", { waitUntil: "domcontentloaded" });
+  const row = page.getByRole("list", { name: "Suggested next steps" });
+  const chip = (title: string) => row.getByRole("button", { name: title, exact: true });
+  const previous = page.getByRole("button", { name: "Previous suggestions", exact: true });
+  const more = page.getByRole("button", { name: "More suggestions", exact: true });
+  const hide = page.getByRole("button", { name: "Hide", exact: true });
+
+  // Only the edge that hides chips fades, and the arrow toward it works.
+  await expect(row).toHaveAttribute("data-scroll-edges", "right");
+  await expect(previous).toHaveAttribute("aria-disabled", "true");
+  await expect(more).toHaveAttribute("aria-disabled", "false");
+  const [list, ...controls] = await Promise.all([row, previous, more, hide].map(control => control.boundingBox()));
+  for (const [index, box] of controls.entries()) {
+    expect(box!.y).toBeGreaterThanOrEqual(list!.y + list!.height);
+    expect(box!.y).toBeCloseTo(controls[0]!.y, 0);
+    expect(box!.height).toBeCloseTo(28, 0);
+    if (index) expect(controls[index - 1]!.x + controls[index - 1]!.width).toBeLessThanOrEqual(box!.x + 0.5);
+  }
+  expect(controls[2]!.x + controls[2]!.width).toBeCloseTo(list!.x + list!.width - 4, 0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+
+  // The end of the row is reachable, and the arrow there keeps focus.
+  await more.focus();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => row.evaluate(element => element.scrollLeft)).toBeGreaterThan(0);
+  await expect(previous).toHaveAttribute("aria-disabled", "false");
+  // One press may already reach the end; there, more presses do nothing.
+  for (let press = 0; press < titles.length; press++) await page.keyboard.press("Enter");
+  await expect(more).toHaveAttribute("aria-disabled", "true");
+  await expect(more).toBeFocused();
+  await expect(row).toHaveAttribute("data-scroll-edges", "left");
+  await expect(chip("Draft an email")).toBeInViewport({ ratio: 0.99 });
+
+  // Tab alone brings a hidden chip back into view.
+  await previous.focus();
+  for (const title of [...titles].reverse()) {
+    await page.keyboard.press("Shift+Tab");
+    await expect(chip(title)).toBeFocused();
+    await expect(chip(title)).toBeInViewport({ ratio: 0.99 });
+  }
+
+  // With room for every chip there is nothing to page through or fade.
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect(more).toHaveCount(0);
+  await expect(previous).toHaveCount(0);
+  await expect(row).toHaveAttribute("data-scroll-edges", "");
+  await expect(hide).toBeVisible();
+  expect(fixture.unexpected).toEqual([]);
+});
+
+test("Hide moves under the row when it alone does not fit, without arrows or jitter", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.addInitScript(() => {
+    localStorage.setItem("nyxid.language", "en");
+    localStorage.setItem("nyxid.theme", JSON.stringify({ version: 2, state: { mode: "light", motion: "reduce" } }));
+  });
+  const fixture = await stubHome(page, { titles: ["Research a topic", "Plan my week", "Draft an email"] });
+  await page.goto("/assistant", { waitUntil: "domcontentloaded" });
+  const row = page.getByRole("list", { name: "Suggested next steps" });
+  const hide = page.getByRole("button", { name: "Hide", exact: true });
+  const arrows = page.getByRole("button", { name: /^(Previous|More) suggestions$/ });
+  await expect(hide).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
+  // Reduced motion passes the page's text size down one element a frame, and the chips' icons are sized in em.
+  await expect.poll(() => row.locator("svg").evaluateAll(icons =>
+    icons.length > 0 && icons.every(icon => getComputedStyle(icon).fontSize === getComputedStyle(document.body).fontSize))).toBe(true);
+  const chips = await row.evaluate(list =>
+    list.lastElementChild!.getBoundingClientRect().right - list.firstElementChild!.getBoundingClientRect().left);
+  const button = (await hide.boundingBox())!.width;
+
+  // Narrows the column around the exact widths at which each line stops fitting.
+  const setLine = (width: number) => row.evaluate((list, width) => { list.parentElement!.style.width = `${width}px`; }, width);
+  const layout = async () => {
+    const [list, control] = [(await row.boundingBox())!, (await hide.boundingBox())!];
+    return { under: control.y >= list.y + list.height, right: list.x + list.width, end: control.x + control.width, arrows: await arrows.count() };
+  };
+  // Chips, 8px around them, then a 6px gap, Hide and its 4px end.
+  const together = Math.ceil(chips + 8 + button + 10);
+  const alone = Math.ceil(chips + 8);
+  for (const [line, under, count] of [
+    [together + 1, false, 0], [together - 2, true, 0], [alone + 1, true, 0], [alone - 4, true, 2],
+    [alone + 1, true, 0], [together + 1, false, 0],
+  ] as const) {
+    await setLine(line);
+    await expect.poll(async () => { const { under, arrows } = await layout(); return { under, arrows }; }, { message: `${line}px` }).toEqual({ under, arrows: count });
+    // The answer is final: the next frames keep it.
+    const changes = await row.evaluate(async list => {
+      let changes = 0;
+      const observer = new MutationObserver(records => { changes += records.length; });
+      observer.observe(list.parentElement!, { attributes: true, childList: true, subtree: true });
+      for (let frame = 0; frame < 20; frame++) await new Promise(requestAnimationFrame);
+      observer.disconnect();
+      return changes;
+    });
+    expect(changes, `${line}px`).toBe(0);
+    if (!count) expect(await row.evaluate(list => list.scrollWidth <= list.clientWidth)).toBe(true);
+  }
+  // On one line Hide ends it, level with the chips.
+  const box = (await hide.boundingBox())!, list = (await row.boundingBox())!;
+  expect(box.x).toBeGreaterThanOrEqual(list.x + list.width);
+  expect(box.y + box.height / 2).toBeCloseTo(list.y + list.height / 2, 0);
+  expect(fixture.unexpected).toEqual([]);
+});
 
 test("failed Show keeps focus and retries once (390, dark, en)", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 900 });

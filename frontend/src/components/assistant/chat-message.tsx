@@ -1610,7 +1610,7 @@ export function ChatMessageList({
         data-chat-transcript=""
         data-scroll-fade=""
         data-composer-mask={bottomInset > 0 ? "" : undefined}
-        className="relative min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-4 sm:pl-6 sm:pr-[calc(var(--spacing)*6+var(--chat-index-width,0px))] md:pl-10 md:pr-[calc(var(--spacing)*10+var(--chat-index-width,0px))]"
+        className="assistant-scroller relative min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-4 sm:pl-6 sm:pr-[calc(var(--spacing)*6+var(--chat-index-width,0px))] md:pl-10 md:pr-[calc(var(--spacing)*10+var(--chat-index-width,0px))]"
         // The windowed list anchors rows itself; the browser's anchoring would double it.
         style={{ ...(windowed ? { overflowAnchor: "none" } : {}), "--composer-fade": `${bottomInset}px` } as CSSProperties}
       >

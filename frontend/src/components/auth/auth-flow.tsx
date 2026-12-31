@@ -348,8 +348,8 @@ export function AuthFlow({
   }
 
   return (
+    // Never clips: a focused link's outline reaches past the form's edge.
     <div
-      className="overflow-hidden"
       style={{
         opacity: fadeOpacity,
         transition: `opacity ${FADE_MS}ms ease-in-out`,
@@ -484,14 +484,16 @@ export function AuthFlow({
         /* ================================================================
            Register View (2-panel slider: methods → email form)
            ================================================================ */
-        <div className="overflow-hidden">
+        // The slider has to clip, so its box is 12px larger than the form on
+        // every side (the panels and this padding take it back): focus outlines fit.
+        <div className="-m-3 overflow-hidden py-3">
         <div
           className="flex w-[200%] items-start transition-transform duration-300 ease-in-out"
           style={{ transform: showEmailForm ? "translateX(-50%)" : "translateX(0)" }}
         >
         {/* Register Panel 1 — Method Selection */}
         <div
-          className={`w-1/2 shrink-0 transition-[visibility] duration-300 ${showEmailForm ? "invisible" : "visible"}`}
+          className={`w-1/2 shrink-0 px-3 transition-[visibility] duration-300 ${showEmailForm ? "invisible" : "visible"}`}
         >
           <div className="mb-[var(--signin-head,28px)]">
             <h1 className="type-assistant-dialog-title">{translateUi("Create your account")}</h1>
@@ -600,7 +602,7 @@ export function AuthFlow({
 
         {/* Register Panel 2 — Email Registration */}
         <div
-          className={`w-1/2 shrink-0 transition-[visibility] duration-300 ${showEmailForm ? "visible" : "invisible"}`}
+          className={`w-1/2 shrink-0 px-3 transition-[visibility] duration-300 ${showEmailForm ? "visible" : "invisible"}`}
           onKeyDown={(e) => {
             if (e.key === "Escape") slideToPanel(1);
           }}

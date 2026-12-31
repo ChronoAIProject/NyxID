@@ -1,47 +1,7 @@
+import { useState } from "react";
 import { ServiceIcon, type ServiceIconSize } from "@/components/service-icon";
 import { cn } from "@/lib/utils";
-
-/**
- * Full-colour brand marks for the assistant (DESIGN.md "Assistant workspace
- * pages"). The shared catalogue glyphs stay monochrome everywhere else;
- * inside the assistant the best-known services show their own colours, as in
- * the mockup. Files live in `public/assistant/brands/`.
- *
- * `mono` marks are drawn in black only, so night mode turns them white.
- */
-const BRANDS: Readonly<Record<string, { readonly file: string; readonly mono?: true }>> = {
-  "llm-anthropic": { file: "claude" },
-  "api-discord": { file: "discord" },
-  "api-discord-bot": { file: "discord" },
-  "api-elevenlabs": { file: "elevenlabs", mono: true },
-  "api-github": { file: "github", mono: true },
-  "api-github-pat": { file: "github", mono: true },
-  "api-google-gmail": { file: "gmail" },
-  "api-google-calendar": { file: "google-calendar" },
-  "api-google-drive": { file: "google-drive" },
-  "api-google-sheets": { file: "google-sheets" },
-  "api-notion": { file: "notion", mono: true },
-  "llm-openai": { file: "openai", mono: true },
-  "llm-openai-codex": { file: "openai", mono: true },
-  "api-n8n": { file: "n8n" },
-  "api-slack": { file: "slack" },
-  "api-slack-bot": { file: "slack" },
-  "api-stripe": { file: "stripe" },
-  "api-telegram-bot": { file: "telegram" },
-  "api-twilio": { file: "twilio" },
-  "api-whatsapp-business": { file: "whatsapp" },
-  "api-twitter": { file: "x", mono: true },
-  "tools-elevenlabs": { file: "elevenlabs", mono: true },
-};
-
-/**
- * Catalogue slugs come with or without their `api-` / `llm-` prefix ("openai"), as in
- * `SERVICE_ICONS`; Approvals adds `api-` to whatever the request names ("api-llm-openai").
- */
-function brandFor(slug: string) {
-  const bare = slug.replace(/^(?:api|llm|tools)-/, "");
-  return BRANDS[slug] ?? BRANDS[`api-${bare}`] ?? BRANDS[`llm-${bare}`] ?? BRANDS[bare];
-}
+import { bareSlug, brandFor } from "./brand-marks";
 
 /** Same scale as `ServiceIcon`, so a brand mark and a catalogue glyph swap in place. */
 const SIZE_CLASS: Readonly<Record<ServiceIconSize, string>> = {
@@ -53,9 +13,14 @@ const SIZE_CLASS: Readonly<Record<ServiceIconSize, string>> = {
   xl: "h-9 w-9",
 };
 
+/** Keeps the box size: the mark shrinks inside the plate. */
+const PLATE = "dark:rounded-[18%] dark:bg-white dark:p-0.5";
+
 /**
- * A service's icon in the assistant: its colour brand mark when the service is
- * one of the brands above, otherwise the shared catalogue icon (or its image).
+ * A service's icon in the assistant, in its own colours (DESIGN.md "Assistant
+ * workspace pages"). Plugins and the rest of the app use the one-colour
+ * `ServiceIcon`, which also stands in here for a service without a brand mark
+ * and for a mark that does not load.
  * The brand mark wins over an icon URL, because that URL is usually the
  * catalogue's own logo, which the shared icon greys out.
  */
@@ -70,8 +35,12 @@ export function BrandIcon({
   readonly size?: ServiceIconSize;
   readonly className?: string;
 }) {
+  const [failedFile, setFailedFile] = useState<string | null>(null);
   const brand = slug ? brandFor(slug) : undefined;
-  if (!brand) return <ServiceIcon slug={slug} iconUrl={iconUrl} size={size} className={className} />;
+  if (!brand || brand.file === failedFile) {
+    // The glyph registry knows a branded service by its bare slug, but not by stacked prefixes.
+    return <ServiceIcon slug={brand && slug ? bareSlug(slug) : slug} iconUrl={iconUrl} size={size} className={className} />;
+  }
   return (
     <img
       loading="lazy"
@@ -81,7 +50,8 @@ export function BrandIcon({
       aria-hidden="true"
       draggable={false}
       data-brand-icon={brand.file}
-      className={cn(SIZE_CLASS[size], "shrink-0 object-contain", brand.mono && "dark:invert", className)}
+      onError={() => setFailedFile(brand.file)}
+      className={cn(SIZE_CLASS[size], "shrink-0 object-contain", brand.mono && "dark:invert", brand.plate && PLATE, className)}
     />
   );
 }

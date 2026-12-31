@@ -91,6 +91,22 @@ function renderModal(overrides: Partial<KeyInfo> = {}, keyIds = ["key-1"]) {
   );
 }
 
+it("shows a one-colour icon in the Plugins panel and the brand mark in chat's dialog", async () => {
+  mocks.useKey.mockReturnValue({ data: failedOAuthKey, isLoading: false, error: null, refetch: vi.fn() });
+  for (const hook of [mocks.useUpdateKey, mocks.useDeleteKey, mocks.useUpdateExternalApiKey]) hook.mockReturnValue({ mutate: vi.fn(), isPending: false });
+  mocks.useCatalogEntry.mockReturnValue({ data: undefined });
+  const modal = (presentation: "panel" | "dialog") => (
+    <ManageConnectionModal keyIds={["key-1"]} serviceName="GitHub" iconSlug="api-github" presentation={presentation} onClose={vi.fn()} />
+  );
+  const view = render(modal("panel"));
+  await screen.findByRole("dialog");
+  expect(document.querySelector("[data-brand-icon]")).toBeNull();
+  view.unmount();
+  render(modal("dialog"));
+  await screen.findByRole("dialog");
+  expect(document.querySelector("[data-brand-icon]")).toHaveAttribute("data-brand-icon", "github");
+});
+
 describe("ManageConnectionModal", () => {
   beforeEach(() => {
     vi.clearAllMocks();

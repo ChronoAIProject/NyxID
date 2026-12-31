@@ -28,7 +28,7 @@ import { AutomationPreferences } from "@/components/assistant/automation-prefere
 import { AgentAvatar } from "@/components/assistant/nyxbot-agent-avatar";
 import { AssistantButton } from "@/components/assistant/ui/button";
 import { TunedSwitch } from "@/components/assistant/ui/tuned-switch";
-import { ASSISTANT_BOX, ASSISTANT_PAGE_WIDTH } from "@/components/assistant/ui/surfaces";
+import { ASSISTANT_BOX } from "@/components/assistant/ui/surfaces";
 import { OverlayLayer } from "@/components/ui/overlay-layer";
 import { DialogFocusReturnContext } from "@/components/ui/dialog-focus-return";
 import { useOverlayLayer } from "@/lib/overlay-layer";
@@ -363,7 +363,7 @@ function AutomationsContent() {
   }
   const panelRow = history ? (all?.find((row) => row.id === history.id) ?? history) : null;
   return (
-    <div className={cn("pt-2.5", ASSISTANT_PAGE_WIDTH)}>
+    <div className="pt-2.5">
       <header className="mb-8 flex flex-wrap items-end gap-4">
         <div className="min-w-0 flex-1">
           <p className="mb-3 flex items-center gap-2.5 type-assistant-eyebrow text-faint after:h-px after:w-7 after:bg-line-strong">
@@ -433,26 +433,28 @@ function AutomationsContent() {
             )}
           </div>
         ) : (
-          <ul className="grid grid-cols-[minmax(0,1fr)] gap-3 min-[1180px]:grid-cols-2">
-            {rows.map((row) => (
-              <li key={row.id} className="flex min-w-0">
-                <AutomationCard
-                  row={row}
-                  status={statusOf(row)}
-                  agent={agentOf(row)}
-                  target={target(row)}
-                  zone={zone}
-                  toggleDisabled={restricted(row) && statusOf(row) !== "active"}
-                  onToggle={(active) => setActive(row, active)}
-                  onOpen={(element) => {
-                    opener.current = element;
-                    setHistory(row);
-                    setHistoryOpen(true);
-                  }}
-                />
-              </li>
-            ))}
-          </ul>
+          <div className="@container">
+            <ul className="grid grid-cols-[minmax(0,1fr)] gap-3 @min-[680px]:grid-cols-2">
+              {rows.map((row) => (
+                <li key={row.id} className="flex min-w-0">
+                  <AutomationCard
+                    row={row}
+                    status={statusOf(row)}
+                    agent={agentOf(row)}
+                    target={target(row)}
+                    zone={zone}
+                    toggleDisabled={restricted(row) && statusOf(row) !== "active"}
+                    onToggle={(active) => setActive(row, active)}
+                    onOpen={(element) => {
+                      opener.current = element;
+                      setHistory(row);
+                      setHistoryOpen(true);
+                    }}
+                  />
+                </li>
+              ))}
+            </ul>
+          </div>
         )}
         <Link
           className={cn("mt-[22px] inline-block rounded-sm type-body text-muted-foreground underline decoration-line-strong underline-offset-3", FOCUS)}

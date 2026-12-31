@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { openAssistant } from "./helpers";
+import { openAgentDetails, openAssistant } from "./helpers";
 
 for (const width of [1280, 320]) {
   test(`Agent Details groups saved accounts by service at ${width}px`, async ({ page }, testInfo) => {
@@ -8,8 +8,7 @@ for (const width of [1280, 320]) {
       json: { groups: [], version: 0, updated_at: null },
     }));
     await openAssistant(page, { faults: { nyxagentEnabled: true } });
-    await page.getByRole("region", { name: "What NyxBot remembers" }).getByRole("button", { name: "Manage" }).click();
-    const sheet = page.getByRole("dialog", { name: "Agent details" });
+    const sheet = await openAgentDetails(page, "NyxBot");
     await sheet.getByRole("tab", { name: "Access", exact: true }).click();
     const connections = sheet.getByRole("region", { name: "Connections", exact: true })
       .filter({ has: page.getByRole("list", { name: "OpenAI connections", exact: true }) });

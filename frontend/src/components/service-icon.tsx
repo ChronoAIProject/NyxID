@@ -52,7 +52,7 @@ function safeIconUrl(value: string): string | null {
  *
  * - `iconUrl` → a user-selected image, with the slug glyph as fallback.
  * - Known slug (`api-reddit`, `llm-openai`, …) → its brand glyph, sized to
- *   the token (badged composites included).
+ *   the token (our own services' badged marks included).
  * - Unknown slug → the generic globe fallback.
  * - Null / absent slug and icon URL → nothing.
  */

@@ -11,6 +11,8 @@ import { catalogTemplates } from "@/test/skill-template-catalog";
 import { AssistantLearnPage } from "./assistant-learn";
 const { useFeature } = vi.hoisted(() => ({ useFeature: vi.fn<(flag: string) => boolean>() }));
 let catalogReady = true;
+let catalogState: { data?: typeof catalogTemplates; isError?: boolean } | undefined;
+const refetch = vi.fn();
 const catalogEvents = new EventTarget();
 function subscribe(listener: () => void) {
   catalogEvents.addEventListener("change", listener);
@@ -19,7 +21,7 @@ function subscribe(listener: () => void) {
 vi.mock("@/hooks/use-skill-templates", () => ({
   useSkillTemplates: () => {
     const ready = useSyncExternalStore(subscribe, () => catalogReady);
-    return { data: ready ? catalogTemplates : undefined, isPending: !ready, isError: false };
+    return { data: ready ? catalogTemplates : undefined, isPending: !ready, isError: false, refetch, ...catalogState };
   },
 }));
 vi.mock("@/lib/assistant/assistant-http", () => ({
@@ -43,7 +45,7 @@ vi.mock("@/hooks/use-feature-flag", () => ({ useFeature }));
 afterEach(() => useAuthStore.setState({ user: null }));
 beforeEach(() => {
   useAuthStore.setState({ user: { id: "owner" } as NonNullable<ReturnType<typeof useAuthStore.getState>["user"]> });
-  catalogReady = true; useFeature.mockImplementation((flag) => flag === FEATURE_FLAG.NYXAGENT_ENGINE); });
+  catalogReady = true; catalogState = undefined; refetch.mockClear(); useFeature.mockImplementation((flag) => flag === FEATURE_FLAG.NYXAGENT_ENGINE); });
 it("shows only the current database catalog tasks and categories", async () => {
   await open();
   const browse = within(screen.getByRole("region", { name: "Browse by task" }));
@@ -60,6 +62,26 @@ it("links every task directly to the common workspace overview with no modal or 
   }
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(screen.queryByRole("textbox")).toBeNull();
+});
+it("opens with the workspace page header", async () => {
+  await open();
+  expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("See what NyxBot can do.");
+  expect(screen.getByText("Workspace · Learn")).toBeVisible();
+});
+it("offers Retry under Browse by task when the catalog fails, and keeps the guides", async () => {
+  catalogState = { data: undefined, isError: true };
+  await open();
+  const alert = within(screen.getByRole("region", { name: "Browse by task" })).getByRole("alert");
+  expect(alert).toHaveTextContent("Templates are unavailable right now");
+  await userEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+  expect(refetch).toHaveBeenCalledOnce();
+  expect(screen.getByRole("link", { name: /Usage guides/ })).toBeVisible();
+});
+it("says so when the catalog is empty", async () => {
+  catalogState = { data: [] };
+  await open();
+  expect(screen.getByRole("status")).toHaveTextContent("No templates are available yet");
+  expect(screen.queryByRole("navigation", { name: "Browse by task" })).toBeNull();
 });
 it("retains the workspace tour and setup guides", async () => {
   await open();

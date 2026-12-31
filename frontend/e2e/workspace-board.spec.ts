@@ -154,7 +154,10 @@ for (const language of ["en", "zh-CN"]) {
         }
       };
       const filters = page.locator("select[data-slot=native-select]");
-      await expect(filters).toHaveCount(3);
+      // Three filters for the whole board, then "Goals only", then the time the Done column covers.
+      const names = zh ? ["部门", "智能体", "目标", "完成时间"] : ["Department", "Agent", "Goal", "Finished in"];
+      await expect(filters).toHaveCount(names.length);
+      for (const [n, name] of names.entries()) await expect(filters.nth(n)).toHaveAccessibleName(name);
       await expect(filters.nth(1).locator("option")).toHaveCount(29);
       const columns = page.getByRole("navigation", { name: zh ? "列" : "Columns", exact: true });
       const board = page.getByRole("group", { name: zh ? "看板" : "Board", exact: true });
@@ -162,7 +165,9 @@ for (const language of ["en", "zh-CN"]) {
       await checkFit();
       await screenshot();
       const goals = page.getByRole("button", { name: zh ? "仅目标" : "Goals only" });
-      await goals.focus();
+      await filters.nth(3).focus();
+      await page.keyboard.press("Shift+Tab");
+      await expect(goals).toBeFocused();
       for (const n of [2, 1, 0]) {
         await page.keyboard.press("Shift+Tab");
         await expect(filters.nth(n)).toBeFocused();

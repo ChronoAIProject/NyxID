@@ -96,7 +96,8 @@
 .nyx-public .public-header.is-dark :is(.public-more-menu,.public-language-menu){background:var(--site-bg);color:var(--site-ink)}
 
 /* A quiet, complete directory beneath the closing painting. */
-.nyx-public .public-footer{position:relative;padding:0 0 28px;margin:0;border:0;background:var(--site-footer);color:var(--site-ink)}
+/* The legal links end above the update notice (`--update-notice-space`, set by BuildUpdateBanner). */
+.nyx-public .public-footer{position:relative;padding:0 0 calc(28px + var(--update-notice-space,0px));margin:0;border:0;background:var(--site-footer);color:var(--site-ink)}
 .nyx-public .public-footer-grid{display:grid;grid-template-columns:minmax(220px,1.5fr) repeat(5,minmax(0,1fr));gap:28px;padding:56px 0 40px;border-top:1px solid var(--site-rule)}
 .nyx-public .public-footer-brand p{max-width:27ch;margin:18px 0 0;font-size:14px;line-height:1.65;color:var(--site-body);text-wrap:pretty}
 .nyx-public .public-footer nav{display:flex;flex-direction:column;align-items:flex-start;min-width:0}
