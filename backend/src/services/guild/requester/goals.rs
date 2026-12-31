@@ -213,12 +213,13 @@ pub(crate) fn description(name: &str) -> &'static str {
         COORDINATOR => {
             "Ask the workspace coordinator a question about the whole workspace. Requires workspace-wide read access. The answer returns here automatically."
         }
-        LIST => {
-            "Look up workspaces first. Default to active workspaces. In private use include_archived only on request. Follow next_cursor with the same options. Ask if ambiguous. Offer setup only on a complete empty lookup. Only start a goal if can_start_goal."
-        }
+        LIST => concat!(
+            "Choose a workspace first.\n",
+            "Default to active workspaces. In private use include_archived only on request. Follow next_cursor with the same options. Ask if ambiguous. Offer setup only on a complete empty lookup. Only start a goal if can_start_goal."
+        ),
         CREATE => concat!(
-            "Hand work to a workspace agent. Start a new goal to assign or delegate a task, issue or ticket.\n",
-            "In chat omit agent_id to give work to the appointed coordinator or NyxBot. Only workers may ask an eligible agent_id to do part of their assignment. One goal per call, up to 10 independent goals per message. Keep related parts together. Use copy_input, not_before, due_at, max_attempts, max_returns or up to five predecessors. For review set reviewer on the same item. Changes return to its writer. Never create separate review or repair work. Report each title with its key and Map link or pending receipt. Never poll or repeat a pending create."
+            "Ask an agent to do a new task. Hand off work, assign an issue or delegate a ticket.\n",
+            "Start one workspace goal per call, up to 10 independent goals per message. In chat omit agent_id to give work to the appointed coordinator or NyxBot. Only workers may assign parts to an eligible agent_id. Keep related parts together. Use copy_input, not_before, due_at, max_attempts, max_returns or up to five predecessors. For review set reviewer on the same item. Changes return to its writer. Never create separate review or repair work. Report each title with its key and Map link or pending receipt. Never poll or repeat a pending create."
         ),
         "guild_list_agents" => {
             "List agents, capabilities, expected_values support and load. In private owner chat, eligible is for the person. Use view=departments for leads, members and rules before creating a goal or explaining a department. During assigned work, eligible is for this agent and departments are included. Read them first. Join continued rows by ID. Use belongs_to to distinguish agents with the same name. Only say a computer is offline when the waiting note says so. Last seen is for display only. Use include_unavailable to explain exclusions. Follow next_cursor with the same options."
