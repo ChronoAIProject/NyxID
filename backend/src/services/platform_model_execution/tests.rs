@@ -1,8 +1,10 @@
+mod claude_tests;
 mod contract_tests;
 pub(crate) mod images_tests;
 mod resolution;
 mod review;
 mod signed_calls;
+mod stream_usage;
 use super::adapters::Native;
 use super::*;
 use crate::{
@@ -906,7 +908,11 @@ async fn paid_family_contract_uses_existing_exact_funding_ledger_lago_and_recove
 async fn usage_checkpoint_model_executor_death_recovers_exact_vector_and_accounts() {
     paid_provider_evidence(false, false, true).await;
 }
-async fn paid_provider_evidence(images: bool, family: bool, checkpoint_crash: bool) {
+async fn fund_plan(
+    state: &crate::AppState,
+    plan: &mut Plan,
+    server: &MockServer,
+) -> crate::config::AppConfig {
     use crate::models::{
         billing_rate_cache::BillingRateCache,
         billing_target::BillingTargetKind,
@@ -914,46 +920,12 @@ async fn paid_provider_evidence(images: bool, family: bool, checkpoint_crash: bo
         credits::Credits,
         usage_allowance::{AllowanceRecurrence, UsageAllowance},
     };
-    let (state, mut plan, mut request) = fixture(Native::Responses, false).await;
-    if images {
-        request = images_tests::image_plan(&mut plan, false);
-        crate::services::security_readiness_service::ready_test_replica(&state.db).await;
-    }
-    if family {
-        contract_tests::upgrade(&mut plan, "gpt-6-astra");
-        request.body["model"] = json!(plan.model.public_id);
-        crate::services::security_readiness_service::ready_test_replica(&state.db).await;
-    }
-    let mut response: Value = serde_json::from_str(Native::Responses.fixture()).unwrap();
-    if family {
-        response["usage"]["input_tokens_details"]["cache_write_tokens"] = json!(0);
-    }
-    let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/v1/subscriptions/subscription/entitlements"))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(json!({"entitlements":[{"code":"*"}]})),
         )
-        .mount(&server)
-        .await;
-    let response = if checkpoint_crash {
-        request.streaming = true;
-        request.body["stream"] = json!(true);
-        ResponseTemplate::new(200).set_body_raw(
-            format!(
-                "event: response.completed\ndata: {}\n\n",
-                json!({"type":"response.completed","response":response}),
-            ),
-            "text/event-stream",
-        )
-    } else {
-        ResponseTemplate::new(200).set_body_json(response)
-    };
-    Mock::given(method("POST"))
-        .and(path("/v1/responses"))
-        .respond_with(response)
-        .expect(1)
-        .mount(&server)
+        .mount(server)
         .await;
     let db = &state.db;
     billing::usage_delivery::ensure_indexes(db).await.unwrap();
@@ -1092,10 +1064,52 @@ async fn paid_provider_evidence(images: bool, family: bool, checkpoint_crash: bo
     config.billing_enabled = true;
     config.lago_api_url = Some(server.uri());
     config.lago_api_key = Some("fixture-lago".into());
+    config
+}
+
+async fn paid_provider_evidence(images: bool, family: bool, checkpoint_crash: bool) {
+    use crate::models::credits::Credits;
+    let (state, mut plan, mut request) = fixture(Native::Responses, false).await;
+    if images {
+        request = images_tests::image_plan(&mut plan, false);
+        crate::services::security_readiness_service::ready_test_replica(&state.db).await;
+    }
+    if family {
+        contract_tests::upgrade(&mut plan, "gpt-6-astra");
+        request.body["model"] = json!(plan.model.public_id);
+        crate::services::security_readiness_service::ready_test_replica(&state.db).await;
+    }
+    let mut response: Value = serde_json::from_str(Native::Responses.fixture()).unwrap();
+    if family {
+        response["usage"]["input_tokens_details"]["cache_write_tokens"] = json!(0);
+    }
+    let server = MockServer::start().await;
+    let response = if checkpoint_crash {
+        request.streaming = true;
+        request.body["stream"] = json!(true);
+        ResponseTemplate::new(200).set_body_raw(
+            format!(
+                "event: response.completed\ndata: {}\n\n",
+                json!({"type":"response.completed","response":response}),
+            ),
+            "text/event-stream",
+        )
+    } else {
+        ResponseTemplate::new(200).set_body_json(response)
+    };
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(response)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let db = &state.db;
+    let config = fund_plan(&state, &mut plan, &server).await;
     let billing = BillingService::new(db.clone(), Arc::new(config.clone()));
     let runtime = Runtime::mocked(&server.uri());
     let mut context = context(&state, &runtime, &Allowed);
     context.billing = &billing;
+    let actor = context.actor;
     let accepted = dispatch(&context, &plan, &request).await.unwrap();
     let metered = accepted.metered.clone();
     if checkpoint_crash {

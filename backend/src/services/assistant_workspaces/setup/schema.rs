@@ -71,6 +71,12 @@ pub(in crate::services::assistant_workspaces) struct Agent {
     pub mode: Option<AccessMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<crate::models::guild_share::Assignment>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tools: Option<crate::models::guild_share::Tools>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default)]
@@ -81,23 +87,30 @@ pub(in crate::services::assistant_workspaces) struct Agent {
     pub machine_ids: Vec<String>,
 }
 
+impl Agent {
+    pub(super) fn matches_hire_access(&self, row: &Value) -> bool {
+        self.department_id.is_none()
+            || (row["access"] == json!(self.access) && row["sharing"]["tools"] == json!(self.tools))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::services::assistant_workspaces) struct Service {
     pub id: String,
     #[serde(
         default,
-        deserialize_with = "selected_operations",
+        deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
     pub endpoint_ids: Option<Vec<String>>,
 }
 
-// Only omission selects the whole connection. An explicit null is malformed.
-fn selected_operations<'de, D: serde::Deserializer<'de>>(
+// Omission is distinct from an explicit null in a permission choice.
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     from: D,
-) -> std::result::Result<Option<Vec<String>>, D::Error> {
-    Vec::deserialize(from).map(Some)
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(from).map(Some)
 }
 
 /// Guild's highest number. A workspace can never use it up, so it means no limit.
@@ -149,6 +162,8 @@ pub(crate) struct Edit {
     pub plan: Plan,
     #[serde(default)]
     pub daily_starts: Option<u32>,
+    #[serde(default)]
+    pub refresh_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -478,6 +493,7 @@ impl Edit {
             let fields = &mut spec["properties"];
             fields.as_object_mut().unwrap().remove("proposal_id");
             fields["daily_starts"] = starts_spec();
+            fields["refresh_only"] = json!({"type":"boolean"});
             fields["plan"]["properties"]["agents"]["items"]["properties"]["mode"]["enum"] =
                 json!(["nyxmode", "ask_every_time", "autopilot"]);
             spec["required"] = json!(["version", "digest", "plan"]);
@@ -576,17 +592,23 @@ impl Plan {
         self.workspace_id.is_some() && !self.coordinator.is_empty()
     }
 
-    // The public shape contains no access choice. Propose team assignment
-    // for department hires and owner assignment for a new coordinator share.
+    pub(super) fn has_hire_access(&self) -> bool {
+        self.agents.iter().any(|a| a.tools.is_some())
+    }
+
     pub(super) fn default_hire(&mut self) {
         if self.workspace_id.is_some() {
             for a in &mut self.agents {
                 use crate::models::guild_share::Assignment;
-                a.access = Some(if a.reference == self.coordinator {
-                    Assignment::Owner
+                if a.reference == self.coordinator {
+                    a.access = Some(Assignment::Owner);
                 } else {
-                    Assignment::Workspace
-                });
+                    // Keep the legacy plan shape unless the app proposes a choice.
+                    if a.access.is_some() {
+                        a.tools.get_or_insert_default();
+                    }
+                    a.access.get_or_insert(Assignment::Workspace);
+                }
             }
         }
     }
@@ -658,6 +680,10 @@ impl Plan {
             {
                 return Err(bad("job", "invalid_job"));
             }
+            if a.tools.is_some() && (self.workspace_id.is_none() || a.reference == self.coordinator)
+            {
+                return Err(bad("tools", "unexpected_field"));
+            }
             if self.appoints() && a.reference == self.coordinator {
                 if !matches!(a.kind, Kind::NewSpecialist | Kind::Specialist) || a.open {
                     return Err(bad("kind", "existing_workspace_agent"));
@@ -691,14 +717,13 @@ impl Plan {
                 {
                     return Err(bad("department_id", "invalid_selection"));
                 }
-                if !matches!(
-                    a.access,
-                    Some(
-                        crate::models::guild_share::Assignment::Department
-                            | crate::models::guild_share::Assignment::Workspace
-                    )
-                ) {
+                if a.access.is_none() {
                     return Err(bad("access", "invalid_selection"));
+                }
+                if a.access == Some(crate::models::guild_share::Assignment::Owner)
+                    && a.tools.is_none()
+                {
+                    return Err(bad("tools", "missing_field"));
                 }
             } else if a.department_id.is_some() {
                 return Err(bad("department_id", "unexpected_field"));
@@ -1061,6 +1086,8 @@ pub(crate) struct Create {
     pub confirm_coordinator: bool,
     #[serde(default)]
     pub confirm_team: bool,
+    #[serde(default)]
+    pub confirm_hire_access: bool,
     pub start_goal: bool,
 }
 
@@ -1069,6 +1096,8 @@ pub(crate) struct Create {
 pub(crate) struct JobRequest {
     pub version: i64,
     pub digest: String,
+    #[serde(default)]
+    pub draft_only: bool,
     pub key_prefix: Option<String>,
     pub removal_review: Option<String>,
 }

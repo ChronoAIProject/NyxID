@@ -43,6 +43,7 @@ type Props = {
   toolbar?: ReactNode;
   actions?: ReactNode;
   owners?: Map<string, string>;
+  stats?: (id: string) => ReactNode;
   compactAgent?: (agent: TeamAgent, badge?: string, also?: string) => ReactNode;
   incomplete?: boolean;
   empty?: ReactNode;
@@ -59,7 +60,7 @@ export function Avatar({ agent, small }: { agent: Pick<TeamAgent, "name" | "id" 
 
 // The diagram also accepts local plan references. It knows nothing about
 // workspace requests, account identity, or which destinations can be opened.
-export function TeamDiagram({ data, owners, outline, actions, toolbar, showControls, incomplete, empty, action, open, task, requestLink, compactAgent }: Props) {
+export function TeamDiagram({ data, owners, stats, outline, actions, toolbar, showControls, incomplete, empty, action, open, task, requestLink, compactAgent }: Props) {
   const { departments, coordinator } = data;
   const agents = new Map(data.agents.map(a => [a.id, a]));
   const { roots, memberships } = departmentTree(departments, new Set(agents.keys()));
@@ -120,6 +121,7 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, showContr
         {agent.request && <Status activity={{ text: agent.request, tone: "waiting" }} />}
         <ServiceWait job={agent.job} />
         <Capacity wait={agent.wait} />
+        {stats?.(id)}
         {also && <div className="flex items-center gap-1.5 type-secondary text-text-tertiary">
           <Link2 className="size-3.5 shrink-0" /><span>{t("Also in {{name}}", { name: also })}</span>
         </div>}
@@ -191,6 +193,7 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, showContr
         <span className="type-secondary tabular-nums text-text-tertiary">{count}</span>
         {closed ? <ChevronRight className="ml-auto size-4 shrink-0" /> : <ChevronDown className="ml-auto size-4 shrink-0" />}
       </button>
+      {stats && <div className="-mt-1 px-3 pb-2 pl-9 empty:hidden">{stats(d.id)}</div>}
       {computer && !inherited && <div className="-mt-1 px-3 pb-2 pl-9"><Computer name={computer} /></div>}
       {!closed && <>
         <div className={outline ? "space-y-1" : "grid grid-cols-[repeat(auto-fit,minmax(min(100%,260px),1fr))]"}>

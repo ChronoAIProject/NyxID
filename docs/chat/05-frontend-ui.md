@@ -854,8 +854,9 @@ and shows agents and connection health. List, Board, Map, Activity
 and an individual work page share the same page width. A work page puts
 goal, result, questions and messages beside plan parts, costs and runs.
 The switch between them has a row of its own under the workspace name and
-keeps its place in every view. From 1280 px the buttons of a view sit beside
-the name, below that they follow the switch.
+keeps its place in every view. On narrow screens the switch hides its icons
+to keep labels readable. From 1280 px the buttons of a view sit beside the
+name, below that they follow the switch.
 The directory uses a narrower layout.
 The optional `item` opens the goal, result, runs, messages, comments,
 child work (plan parts) and questions. **Facts to report** lists the
@@ -884,10 +885,17 @@ each run separate.
 
 **Chat** opens a right-hand panel over the current workspace. The workspace
 keeps its selection, filters, scroll, map position and live updates. The map
-remains interactive beside the panel on desktop. On phones the panel fills
-the available height and traps focus. Close, Escape and Back dismiss it and
-restore focus to the last opener when it still exists. **Open in full page**
-opens the same chat in the assistant.
+remains interactive beside the panel on desktop. Links between the directory,
+workspaces, tasks and views keep the same chat open. On phones the panel fills
+the available height and traps focus. Close, Escape and Back dismiss the panel
+without leaving the current view and restore focus to the last opener when it
+still exists. **Open in full page** opens the same chat in the assistant.
+
+Each panel send or retry uses the current route's `workspace` and, when
+open, `item` for the [private turn](14-guild.md#assistant-workspaces).
+If you switch workspaces while a reply is running, guidance sent to that
+reply omits the new selection. The next message in the same chat uses
+the new workspace. The directory and full-page chat send neither identifier.
 
 The optional `chat` parameter addresses `agent:<local agent ID>`, an exact
 `nyxa-…` conversation or the private `setup` draft. Opening adds one
@@ -1047,17 +1055,19 @@ If the contact made the request, the line says when it ends without an answer.
 The line updates at both deadlines without a reload.
 
 On closed work, **Time taken** measures the interval from the first
-agent’s start to `closed_at`, even after a handoff or restart. The page
-uses the run history it already loads, oldest first. It shows no durations
-on open work or when either endpoint is missing, invalid or out of order.
+agent’s start to `closed_at`, even after a handoff or restart. The List,
+Board and task page use the optional `first_agent_started_at` on the
+work item without fetching runs. When it is absent, the task page uses
+the run history it already loads, oldest first. It shows no durations on
+open work or when either endpoint is missing, invalid or out of order.
 
 Once all pages are loaded, **Working time** adds up the runs held by
 agents and people within that interval. The page rounds down elapsed
 time and the sum of run durations to whole seconds. **Waiting** is the
 difference between those displayed values, including gaps between runs
-and review after submission. Omit both parts of the breakdown if any run
-lacks a valid start or end, ends before it starts, overlaps the next run
-or ends after closure.
+and review after submission. Omit both parts of the breakdown if the first
+agent run does not match the start, or any run lacks a valid start or end,
+ends before it starts, overlaps the next run or ends after closure.
 
 On open work, show **Edit** to a planner in a writable workspace when the
 item has a revision and the server reports `edit_work`. The dialog keeps
@@ -1225,6 +1235,32 @@ is distinct from an outstanding permission. Retry only checks registration.
 
 ### Workspace setup requests
 
+The [connected app review window](../API.md#connected-app-review-window)
+opens one private card at `/assistant/review/requests/{id}` or
+`/assistant/review/plans/{id}`. Wait for the signed-in account and preserve
+only that path and optional `?popup=1` across sign-in and MFA. Replace
+the sign-in entry in browser history so Back returns to the app. The owner sees
+their account, the requesting app, the deadline, the destination, all
+changes, who pays and what the app can read. Other accounts see the usual
+missing page. Keep all agent confirmations, version and digest checks.
+
+When access changes on a new workspace plan, **Refresh review** requests
+a new version of the same plan. Show the updated access and require fresh
+confirmations. If an older server rejects the refresh or decline option,
+keep the card open and let the owner try again.
+
+Require a fresh key or pointer press with the final detail and controls
+visible in a focused, stable window. Losing focus, resizing, moving the
+controls or changing the review cancels the press. A saved approval or
+decline closes a popup. If it stays open, show **Done. You can close this
+window.** A failed save stays on the page. Only a normal tab offers the
+checked return address after a decision or browser Back. An expired
+review or a decision made elsewhere leaves the popup open without either
+control.
+
+See a [setup request at 480 × 640](img/workspace-review-window.webp) and
+a [workspace plan at 360 px wide](img/workspace-review-phone.webp).
+
 A signed-in person with `assistant:workspace-requests` opens
 `/assistant/workspace-requests/{id}` to [review a set of requests](../API.md#workspace-setup-requests).
 The page shows the same missing page for an unknown ID, another person’s
@@ -1346,6 +1382,14 @@ The card shows the destination and each new specialist's name, duty,
 department, access, assignment rules, payer and model. It shows **Default
 model** when no model was chosen. **Edit access** opens the person's
 choices. **Create and share** authorizes the displayed team in one click.
+For each department specialist, show the proposed assignment and workspace
+tools and start the editor with those choices. Offer **Only me** and
+**Everyone in this workspace** even when department assignment is unavailable.
+Let the owner choose whether the specialist can only receive work, look up
+work and agents, or also create work. Show the revised choices before confirmation.
+When the plan omits `tools`, leave the field out of the edit unless the owner
+changes the workspace tools.
+
 For a coordinator show the specialist, who they replace, visibility of all
 work and permission to create and assign work. **Share and appoint** confirms
 the team and replacement together. When the incumbent's name is unavailable,
@@ -1459,8 +1503,8 @@ paths and known reason codes determine these messages.
 
 ### Activity
 
-**Activity** (`activity=1`) shows [costs and events](14-guild.md#activity-and-costs)
-for the open workspace. The board stream refreshes both. The page keeps
+**Activity** (`activity=1`) shows [costs, finished tasks and events](14-guild.md#activity-and-costs)
+for the open workspace. The board stream refreshes all three. The page keeps
 List and Map available if a reader lacks these views. Filters by agent,
 goal and event category apply to history. Load older continues even after
 a page with no matching entries. Work links open the ordinary detail page.
@@ -1474,6 +1518,22 @@ Costs page, selected work on the Map and item detail. Show the current
 payment rule by agent ownership. Group rows describe the rule
 without inferring a payer split. Goal ceilings and shared limits do not
 imply an individual balance or a reset date.
+
+**Finished tasks** groups completed tasks by agent or department. The
+period defaults to the last seven UTC days. The last 30 days, inclusive
+custom dates and all time affect only this report. Request custom dates
+only when both years have four digits and the start is on or before the
+end. Keep the group and dates on each page. Show failed, canceled and
+rejected counts separately. If the report omits a name, look it up
+in the directory. Fall back to **Agent** or **Department**. Reserve
+**Unattributed** for the row without an agent or department ID.
+
+Show the completed count beside the average and median. If only some
+tasks have times, show how many. For one timed task, show **Time taken**
+once. Without a recorded time, keep the count and omit the durations.
+Distinguish an empty report from one that is unavailable or too large.
+If a later page reports either problem, clear the earlier figures. Keep
+the other sections usable in all three cases.
 
 ### Board
 
@@ -1559,7 +1619,9 @@ board stream. Item links open the usual details. **Review** opens the
 same request as on the [Board](#board).
 
 If a required read is refused, the Map stays hidden until every refused
-read for the current view succeeds.
+read for the current view succeeds. Team retries failed weekly reports
+with the other failed reads. If a server lacks the reports, Team stays
+usable and explains that the reports are unavailable.
 A refusal for one goal’s tree or item details applies only to that goal.
 When another goal loads or is temporarily unavailable, the Map header,
 view switcher and goal selector stay available.
@@ -1580,6 +1642,10 @@ parent on the child box and its fold button. Keyboard order follows
 the parent, its agents and each child branch before the next sibling.
 Folding a department hides its entire branch. Counts cover distinct agents
 shown in the branch, including folded descendants.
+
+Team also shows each agent’s and department’s [finished tasks](#activity)
+and time over the last seven UTC days. A department keeps its own figures
+when folded.
 
 Show the first sentence of the agent description below its name, omitting
 a leading name and comma. A clipped role is readable on hover and focus.

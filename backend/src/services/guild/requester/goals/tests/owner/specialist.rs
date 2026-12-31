@@ -346,6 +346,8 @@ async fn ordinary_specialist_has_no_coordinator_discovery_or_extra_remote_calls(
         assert!(!tools.endpoints.iter().any(|e| e.name == ANSWER));
         assert_eq!(before, c.remote.member_reads.load(SeqCst));
         assert!(c.call(ANSWER, &json!({})).await.1);
+        let args = json!({"workspace":c.goal().await["workspace"],"timing":"agent"});
+        assert!(c.call(OPEN, &args).await.1);
         assert_eq!(remote.lock().unwrap().calls, 0);
     })
     .await;
@@ -384,24 +386,49 @@ async fn coordinator_channel_draft_is_bound_to_the_original_private_destination(
 
 #[tokio::test]
 async fn changing_the_coordinator_during_a_personal_read_withholds_the_result() {
-    scenario_with("Report", async |c| {
-        let (_server, remote) = appoint(c).await;
-        let args = json!({"workspace":c.goal().await["workspace"],"item":"T-1"});
-        let (start, started) = tokio::sync::oneshot::channel();
-        let (release, wait) = std::sync::mpsc::channel();
-        remote.lock().unwrap().hold = Some((start, wait));
-        let swap = async {
-            tokio::time::timeout(Duration::from_secs(10), started)
-                .await
-                .unwrap()
-                .unwrap();
-            *c.remote.coordinator.lock().unwrap() = Some(other());
-            release.send(()).unwrap();
-        };
-        let ((data, failed), ()) = tokio::join!(Box::pin(c.call(GET, &args)), swap);
-        assert!(failed && !data.to_string().contains("Untrusted test input"));
-    })
-    .await;
+    for (tool, extra) in [
+        (GET, json!({"item":"T-1"})),
+        (OPEN, json!({"timing":"agent"})),
+    ] {
+        scenario_with("Report", async |c| {
+            let (_server, remote) = appoint(c).await;
+            let mut args = extra;
+            args["workspace"] = c.goal().await["workspace"].clone();
+            if tool == OPEN {
+                let page = c.ok(OPEN, &args).await;
+                assert_eq!(page["items"][0]["id"], other());
+                assert_eq!(page["items"][0]["mean_ms"], 2.5);
+                let date = |field: &str| {
+                    page[field]
+                        .as_str()
+                        .unwrap()
+                        .parse::<chrono::NaiveDate>()
+                        .unwrap()
+                };
+                assert_eq!((date("to") - date("from")).num_days(), 6);
+                assert_eq!(page["utc"], true);
+                assert_eq!(page["partial"], false);
+            }
+            let (start, started) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            remote.lock().unwrap().hold = Some((start, wait));
+            let swap = async {
+                tokio::time::timeout(Duration::from_secs(10), started)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                *c.remote.coordinator.lock().unwrap() = Some(other());
+                release.send(()).unwrap();
+            };
+            let ((data, failed), ()) = tokio::join!(Box::pin(c.call(tool, &args)), swap);
+            assert!(
+                failed
+                    && data.get("items").is_none()
+                    && !data.to_string().contains("Untrusted test input")
+            );
+        })
+        .await;
+    }
 }
 
 fn names(list: &Value) -> Vec<&str> {

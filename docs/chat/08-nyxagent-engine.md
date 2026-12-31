@@ -91,8 +91,10 @@ upstream named one, its sanitized `upstream_error_code`. NyxID's own classes
 Their `error_detail` is metadata only: stage, HTTP status, upstream request id,
 response id (from `response.created` once the stream started), continuation
 count, turn id, and timestamp. The original upstream response, prompts,
-credentials, and tool arguments are never stored. Stages name where the turn
-failed: `prepare` (before any egress), `connect` (proxy or billing refusal),
+credentials, and tool arguments are never stored. When the model itself reports
+an error in its answer, the server log gets one warning with the turn id, the
+event and the provider's error code. Only codes from a fixed list are logged;
+any other value appears as `unrecognized`. Stages name where the turn failed: `prepare` (before any egress), `connect` (proxy or billing refusal),
 `first_byte` (no headers or no body bytes within the bounded startup wait), `upstream_response`
 (non-2xx or non-SSE), `stream` (malformed stream or `response.failed`),
 `idle` (no transport bytes for 120 s), `no_progress` (keepalives only, no data
@@ -2358,6 +2360,7 @@ separate stable session instructions from volatile turn facts:
 | Published voice results since the previous user message | Input context; omitted for guests |
 | `turn.note`, sender identity, chat-app/asked-from/reply-channel location | Input context |
 | Current setup-handoff client capability | Input context |
+| [Open workspace and task](14-guild.md#assistant-workspaces) | One line of quoted data for the current private owner message |
 | Everyday account tools and Sandbox lookup guidance | Input context for a live private owner message to personal NyxBot |
 | Current upload listing, expired uploads and image fallback notices | Input context |
 | Event-turn payload and automatic continuation request | Input, as before |
@@ -2386,6 +2389,17 @@ a first-party human's admitted personal turn can initialize their own
 empty timezone preference. A malformed or missing hint leaves chat usable.
 Earlier replicas ignore this extra token. The raw header stays on NyxID.
 See [same-chat reminders](../NYXBOT_SCHEDULES.md#one-time-reminders-in-the-current-chat).
+
+The workspace panel may append `workspace_id=<id>` and `work_item_id=<id>`
+to the same header. Older servers ignore unknown entries. The strict
+turn body stays unchanged. Missing or invalid IDs carry no context of
+their own. Only a first-party human in a private chat with their own
+agent can supply these hints. Guest, shared, group, channel, invocation,
+automation and workspace execution turns receive none. The server quotes
+the verified workspace name and ID and optional task key and title as
+untrusted data. Limit the name, key and title to 80, 32 and 200 characters
+respectively, with an ellipsis for truncated text. Keep these hints out
+of history and stable instructions.
 
 The handler records the capability in the admitted turn. An eligible direct
 user turn supplies the exact fact `NyxID client capability: nyxbot-handoff-v1.`
@@ -2848,9 +2862,10 @@ control characters. Settings audit contains actor/change metadata only.
 configured platform route. Each admitted private turn makes at most one
 generation request, without personal fallback, tools or chat state. Its
 persisted ID identifies the answering owner's metered generation and
-associated model discovery. Apply the workspace input bound for the ask
-kind before dispatch. Missing access or an unavailable model passes
-the question on.
+associated model discovery. A review correction requires a second admission
+and its own turn ID under the same revision and payer. Apply the workspace
+input bound for the ask kind before dispatch. Missing access or an unavailable
+model passes the question on.
 
 Titles and learning use the configured service's catalog platform route, with
 live platform-key grants checked before decryption on every call. A personal

@@ -4,6 +4,13 @@ use serde::{Deserialize, Serialize};
 
 pub const COLLECTION_NAME: &str = "guild_answers";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalIssue {
+    MissingReason,
+    TooLong,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Job {
     #[serde(rename = "_id")]
@@ -39,6 +46,8 @@ pub struct Job {
     pub credit_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unfunded_turns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_issue: Option<ApprovalIssue>,
     pub epoch: i64,
     /// The last signed stop or resume notice that requires a live check.
     #[serde(default, skip_serializing_if = "Option::is_none")]

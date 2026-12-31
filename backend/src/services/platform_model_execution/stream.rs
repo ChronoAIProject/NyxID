@@ -1,5 +1,8 @@
 use super::adapters::{self, Native, Output, invalid_response};
-use crate::errors::AppResult;
+use crate::{
+    errors::AppResult, models::usage_checkpoint::UsageCheckpointProtocol as Protocol,
+    services::billing::model_usage::Evidence,
+};
 use serde_json::{Value, json};
 
 /// Bounded cumulative usage; no addition of repeated provider usage snapshots.
@@ -14,9 +17,10 @@ pub(super) struct Decoder {
     usage: Option<Value>,
     pub terminal: bool,
     sequence: Option<(i64, Value)>,
-    claude_final_usage: bool,
+    claude_final_usage: Option<Box<Evidence>>,
     gemini_final_usage: bool,
     chat_final_usage: bool,
+    chat_observations: Vec<Option<adapters::GptOssUsage>>,
 }
 impl Decoder {
     pub fn new(native: Native) -> Self {
@@ -38,9 +42,10 @@ impl Decoder {
             usage: None,
             terminal: false,
             sequence: None,
-            claude_final_usage: false,
+            claude_final_usage: None,
             gemini_final_usage: false,
             chat_final_usage: false,
+            chat_observations: Vec::new(),
         }
     }
     pub fn with_contract(
@@ -52,21 +57,19 @@ impl Decoder {
         }
         self
     }
-    fn evidence(
-        &self,
-        usage: &Value,
-    ) -> AppResult<crate::services::billing::model_usage::Evidence> {
+    fn evidence(&self) -> AppResult<Evidence> {
         if self.invalid_usage {
             return Err(invalid_response());
         }
+        let usage = self.usage.as_ref().ok_or_else(invalid_response)?;
         match &self.contract {
             Some(c) => super::contract_usage::evidence(self.native, usage, c),
             None => adapters::evidence(self.native, usage),
         }
     }
-    pub fn partial_evidence(&self) -> Option<crate::services::billing::model_usage::Evidence> {
-        let usage = self.usage.as_ref()?;
+    pub fn partial_evidence(&self) -> Option<Evidence> {
         if self.native == Native::Gemini {
+            let usage = self.usage.as_ref()?;
             if self.invalid_usage || !usage.is_object() {
                 return None;
             }
@@ -75,49 +78,40 @@ impl Decoder {
             return crate::services::billing::model_usage::parse_usage(self.native.family(), usage)
                 .ok();
         }
-        self.evidence(usage).ok()
+        self.evidence().ok()
     }
-    pub fn checkpoint(
-        &self,
-    ) -> Option<(
-        crate::models::usage_checkpoint::UsageCheckpointProtocol,
-        crate::services::billing::model_usage::Evidence,
-        bool,
-    )> {
-        use crate::models::usage_checkpoint::UsageCheckpointProtocol as Protocol;
-        let (protocol, final_report) = match self.native {
-            Native::Responses => (Protocol::Responses, self.terminal),
-            Native::Claude => (
+    // GPT-OSS can replace a report in the same read. A rejected report
+    // is an explicit withdrawal, distinct from no report at all.
+    pub fn take_chat_observations(&mut self) -> Vec<Option<adapters::GptOssUsage>> {
+        std::mem::take(&mut self.chat_observations)
+    }
+
+    // These protocols have at most one terminal report.
+    pub fn checkpoint(&self) -> Option<(Protocol, AppResult<Evidence>)> {
+        match self.native {
+            Native::Responses if self.terminal => Some((Protocol::Responses, self.evidence())),
+            // A later frame cannot replace the validated message_delta.
+            Native::Claude => Some((
                 Protocol::Messages,
-                self.claude_final_usage && self.body["stop_reason"].is_string(),
-            ),
-            Native::GptOss => (Protocol::ChatCompletions, self.chat_final_usage),
+                Ok(self.claude_final_usage.as_deref()?.clone()),
+            )),
             // Gemini may send its final counters after finishReason. Without
             // EOF, a received snapshot has no established finality contract.
-            Native::Gemini => (Protocol::Gemini, false),
-        };
-        if !final_report {
-            return None;
+            _ => None,
         }
-        let evidence = self.partial_evidence().or_else(|| {
-            crate::services::billing::usage_checkpoint::partial_evidence(
-                self.usage.as_ref()?,
-                protocol,
-            )
-        })?;
-        Some((protocol, evidence, final_report))
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> AppResult<Vec<String>> {
         let mut texts = vec![];
-        let events = match self.decoder.push(bytes) {
-            Ok(events) => events,
-            Err(error) => {
-                self.invalid_usage |= self.contract.is_some();
-                return Err(error);
-            }
-        };
-        for event in events {
+        self.chat_observations.clear();
+        if self.native == Native::Claude && self.terminal {
+            return Ok(texts);
+        }
+        for &byte in bytes {
+            let Some(event) = self.decoder.push_byte(byte) else {
+                continue;
+            };
+            let event = event.inspect_err(|_| self.invalid_usage |= self.contract.is_some())?;
             if event.data == "[DONE]" {
                 if self.terminal
                     || self.native != Native::GptOss
@@ -129,7 +123,7 @@ impl Decoder {
                 self.terminal = true;
                 continue;
             }
-            let data: Value = if self.contract.is_some() {
+            let mut data: Value = if self.contract.is_some() {
                 match super::contract_usage::parse(event.data.as_bytes()) {
                     Ok(value) => value,
                     Err(error) => {
@@ -141,6 +135,9 @@ impl Decoder {
                 serde_json::from_str(&event.data).map_err(|_| invalid_response())?
             };
             if self.contract.is_some() {
+                if self.native == Native::Claude {
+                    super::contract_usage::claude_stream_update(&mut data);
+                }
                 // Inspect every snapshot, including fields on ignored lifecycle
                 // events; a later valid snapshot cannot erase an unknown charge.
                 let checked = (|| {
@@ -228,9 +225,23 @@ impl Decoder {
                         }
                         let block = &data["content_block"];
                         match block["type"].as_str() {
-                            Some("text") => { let t = block["text"].as_str().ok_or_else(invalid_response)?; texts.push(t.into()); parts.push(json!({"type":"text","text":t})); }
-                            Some("thinking" | "redacted_thinking") if self.contract.is_some() => parts.push(json!({"type":"thinking"})),
-                            Some("tool_use") => parts.push(json!({"type":"tool_use","name":block["name"],"input":block["input"],"partial":""})),
+                            Some("text") => {
+                                let t = block["text"].as_str().ok_or_else(invalid_response)?;
+                                texts.push(t.into());
+                                parts.push(json!({"type":"text","text":t}));
+                            }
+                            Some("thinking" | "redacted_thinking") if self.contract.is_some() => {
+                                parts.push(block.clone());
+                            }
+                            Some(kind)
+                                if self.contract.is_some() && super::claude::server_block(kind) =>
+                            {
+                                parts.push(json!({"type":kind}));
+                            }
+                            Some("tool_use") => parts.push(json!({
+                                "type":"tool_use","id":block["id"],"name":block["name"],
+                                "initial_input":block["input"],"partial":""
+                            })),
                             _ => return Err(invalid_response()),
                         }
                     }
@@ -254,7 +265,26 @@ impl Decoder {
                                 texts.push(t.into());
                             }
                             Some("thinking_delta" | "signature_delta")
-                                if self.contract.is_some() && part["type"] == "thinking" => {}
+                                if self.contract.is_some() && part["type"] == "thinking" =>
+                            {
+                                let key = if data["delta"]["type"] == "thinking_delta" {
+                                    "thinking"
+                                } else {
+                                    "signature"
+                                };
+                                let delta =
+                                    data["delta"][key].as_str().ok_or_else(invalid_response)?;
+                                let value = part
+                                    .as_object_mut()
+                                    .ok_or_else(invalid_response)?
+                                    .entry(key)
+                                    .or_insert_with(|| json!(""));
+                                let Value::String(value) = value else {
+                                    return Err(invalid_response());
+                                };
+                                value.push_str(delta);
+                            }
+                            Some("input_json_delta") if part["type"] == "server_tool_use" => {}
                             Some("input_json_delta") if part["type"] == "tool_use" => {
                                 let mut s = part["partial"]
                                     .as_str()
@@ -276,22 +306,29 @@ impl Decoder {
                             .as_array_mut()
                             .and_then(|p| p.get_mut(index))
                             .ok_or_else(invalid_response)?;
-                        if part["type"] == "tool_use"
-                            && part["partial"].as_str().is_some_and(|s| !s.is_empty())
-                        {
-                            part["input"] = serde_json::from_str(part["partial"].as_str().unwrap())
-                                .map_err(|_| invalid_response())?;
+                        if part["type"] == "tool_use" {
+                            // Only this block's stop makes its input available for delivery.
+                            // Missing input fails output validation independently of usage.
+                            let partial = part["partial"].take();
+                            let raw = partial.as_str().ok_or_else(invalid_response)?;
+                            part["input"] = if raw.is_empty() {
+                                part["initial_input"].take()
+                            } else if self.contract.is_some() {
+                                super::contract_usage::parse(raw.as_bytes()).unwrap_or(Value::Null)
+                            } else {
+                                serde_json::from_str(raw).map_err(|_| invalid_response())?
+                            };
                         }
                     }
                     Some("message_delta") => {
-                        if self.claude_final_usage
+                        if self.claude_final_usage.is_some()
                             || data["usage"]["output_tokens"]
                                 .as_i64()
                                 .is_none_or(|n| n < 0)
                         {
                             return Err(invalid_response());
                         }
-                        self.claude_final_usage = true;
+                        super::claude::finish(&data["delta"]["stop_reason"])?;
                         self.body["stop_reason"] = data["delta"]["stop_reason"].clone();
                         let usage = self
                             .usage
@@ -299,14 +336,19 @@ impl Decoder {
                             .and_then(Value::as_object_mut)
                             .ok_or_else(invalid_response)?;
                         for (k, v) in data["usage"].as_object().ok_or_else(invalid_response)? {
-                            usage.insert(k.clone(), v.clone());
+                            // A nullable field means no update to the earlier snapshot.
+                            if !v.is_null() {
+                                usage.insert(k.clone(), v.clone());
+                            }
                         }
+                        self.claude_final_usage = Some(Box::new(self.evidence()?));
                     }
                     Some("message_stop") => {
-                        if !self.claude_final_usage {
+                        if self.claude_final_usage.is_none() {
                             return Err(invalid_response());
                         }
                         self.terminal = true;
+                        break;
                     }
                     Some("ping") => {}
                     _ => return Err(invalid_response()),
@@ -359,16 +401,7 @@ impl Decoder {
                     // Gemini's final usage may follow finishReason. EOF is its terminal marker.
                 }
                 Native::GptOss => {
-                    if let Some(u) = data.get("usage").filter(|u| !u.is_null()) {
-                        self.usage = Some(u.clone());
-                    }
                     let choices = data["choices"].as_array().ok_or_else(invalid_response)?;
-                    if choices.is_empty()
-                        && data.get("usage").is_some_and(Value::is_object)
-                        && !self.body["choices"][0]["finish_reason"].is_null()
-                    {
-                        self.chat_final_usage = true;
-                    }
                     if choices.len() > 1 {
                         return Err(invalid_response());
                     }
@@ -413,9 +446,16 @@ impl Decoder {
                                 }
                             }
                         }
-                        if let Some(reason) = c.get("finish_reason").filter(|r| !r.is_null()) {
-                            self.body["choices"][0]["finish_reason"] = reason.clone();
-                            self.chat_final_usage = data.get("usage").is_some_and(Value::is_object);
+                        if super::contract_usage::gpt_oss_finished(c) {
+                            self.body["choices"][0]["finish_reason"] = c["finish_reason"].clone();
+                        }
+                    }
+                    if let Some(usage) = data.get("usage").filter(|u| !u.is_null()) {
+                        self.usage = Some(usage.clone());
+                        if !self.body["choices"][0]["finish_reason"].is_null() {
+                            self.chat_final_usage = true;
+                            self.chat_observations
+                                .push(adapters::GptOssUsage::parse(usage).ok());
                         }
                     }
                 }
@@ -427,10 +467,7 @@ impl Decoder {
         &mut self,
         clean_eof: bool,
         id: &str,
-    ) -> AppResult<(
-        AppResult<Output>,
-        crate::services::billing::model_usage::Evidence,
-    )> {
+    ) -> AppResult<(AppResult<Output>, Evidence)> {
         if (self.contract.is_some() || self.native == Native::Gemini)
             && self.decoder.has_incomplete_event()
         {
@@ -444,16 +481,22 @@ impl Decoder {
                 self.contract.is_some(),
             )?;
         }
-        if !self.terminal || self.invalid_usage {
+        if !self.terminal
+            || self.invalid_usage
+            || (self.native == Native::GptOss && !self.chat_final_usage)
+        {
             return Err(invalid_response());
         }
-        let usage = self.usage.as_ref().ok_or_else(invalid_response)?;
+        let evidence = match &self.claude_final_usage {
+            Some(evidence) => evidence.as_ref().clone(),
+            None => self.evidence()?,
+        };
         Ok((
             match &self.contract {
                 Some(c) => adapters::output_contract(self.native, &self.body, id, c),
                 None => adapters::output(self.native, &self.body, id, false),
             },
-            self.evidence(usage)?,
+            evidence,
         ))
     }
 }

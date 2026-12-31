@@ -44,7 +44,7 @@ async fn review(f: &fixtures::Fixture, person: Person, input: &Value) -> Value {
 
 // Keep control of the lease so tests can change the fleet or workspace
 // between two steps without racing the background worker.
-async fn advance_to(
+pub(super) async fn advance_to(
     f: &fixtures::Fixture,
     person: Person,
     card: &Value,
@@ -676,6 +676,7 @@ fn a_single_personal_coordinator_has_no_department_or_account_edits() {
     assert!(check(valid.clone()).is_ok());
     for (field, value) in [
         ("department_id", json!(DESIGN)),
+        ("tools", json!("off")),
         ("kind", json!("nyxbot")),
         ("kind", json!("connected")),
         ("job", json!("a".repeat(2001))),

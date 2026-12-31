@@ -272,7 +272,9 @@ pub(super) async fn response(state: &AppState, row: Document, body: Option<&str>
             problem = Some(failure(run, head.generation));
         }
     }
-    let mut reply = json!({"id":id,"url":url,"status":status,"expires_at":expires});
+    let window_url = AssistantPage::WorkspacePlanReview { id }.url(&state.config.frontend_url);
+    let mut reply =
+        json!({"id":id,"url":url,"window_url":window_url,"status":status,"expires_at":expires});
     if status == "expired" {
         problem = Some(("The review deadline passed.", false));
     }

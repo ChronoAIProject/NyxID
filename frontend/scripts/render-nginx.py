@@ -79,6 +79,7 @@ def render(env: dict[str, str], template: str, output: Path, root: Path,
         'add_header Strict-Transport-Security "' + ("max-age=31536000" if public.startswith("https:") else "") + '" always;',
     ]
     static = common + [
+        'add_header Cross-Origin-Opener-Policy $nyxid_opener_policy always;',
         # All SPA delivery is conservative, including normalized/encoded and
         # trailing-slash routes before JavaScript strips sensitive parameters.
         'add_header Referrer-Policy "no-referrer" always;',

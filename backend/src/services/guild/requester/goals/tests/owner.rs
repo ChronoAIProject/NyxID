@@ -148,7 +148,43 @@ impl Directory {
             }
         }
         job["usage"] = json!({"spend_micros":9000000,"runs_of_unknown_cost":0});
+        if matches!(suffix, "/work-items/T-1" | "/work-stats") {
+            self.left = self.leave_on_read;
+            if let Some((start, wait)) = self.hold.take() {
+                start.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+        }
         match suffix {
+            "/work-stats" => {
+                if self.failed {
+                    return ResponseTemplate::new(503);
+                }
+                let department = params["by"] == "department";
+                if department {
+                    assert_eq!(params["from"], "2026-04-01");
+                    assert_eq!(params["to"], "2026-04-30");
+                    assert!(!params.contains_key("all"));
+                }
+                let second = params.contains_key("cursor");
+                if second {
+                    assert_eq!(params["cursor"], "next");
+                }
+                let mut page = json!({"items":[{"id":if department { id("dep") } else { other() },
+                    "name":if second { "x".repeat(100) } else { "Report name".into() },
+                    "completed":3,"timed":2,"failed":1,"canceled":0,"rejected":0,"mean_ms":2.5,"median_ms":2.5}]});
+                if self.paged && !second {
+                    page["next_cursor"] = json!("next");
+                }
+                if second {
+                    page["items"][0]["id"] = json!(if department {
+                        format!("dep_{:026}", 2)
+                    } else {
+                        format!("agt_{:026}", 3)
+                    });
+                }
+                ok(page)
+            }
             "/usage" => {
                 assert_eq!(params["from"], "2024-02-01");
                 assert_eq!(params["to"], "2024-02-29");
@@ -245,14 +281,7 @@ impl Directory {
                 "to":{"type":"member","id":id("mem")},"body":{"kind":"question","text":"Which option?","choices":[]},"created_at":now}]}),
             ),
             path if self.decision && path == format!("/work-items/{}", id("wrk")) => ok(job),
-            "/work-items/T-1" => {
-                self.left = self.leave_on_read;
-                if let Some((start, wait)) = self.hold.take() {
-                    start.send(()).unwrap();
-                    wait.recv_timeout(Duration::from_secs(10)).unwrap();
-                }
-                ok(job)
-            }
+            "/work-items/T-1" => ok(job),
             "/work-items" if self.crowded && self.decision => ok(json!({"items":[]})),
             "/work-items" => {
                 let status = r.url.query_pairs().find(|(k, _)| k == "status").unwrap().1;
@@ -739,6 +768,110 @@ async fn owner_search_includes_canceled_and_binds_the_cursor_to_the_query() {
         assert!(c.call(OPEN, &args).await.1);
     })
     .await
+}
+
+#[tokio::test]
+async fn timing_report_keeps_the_period_and_checks_membership_after_each_page() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        remote.lock().unwrap().paged = true;
+        let mut args = json!({"workspace":c.goal().await["workspace"],"timing":"department",
+            "from":"2026-04-01","to":"2026-04-30","limit":1});
+        let first = c.ok(OPEN, &args).await;
+        let row = &first["items"][0];
+        assert_eq!(row["id"], id("dep"));
+        assert_eq!(row["name"], "Report name");
+        assert_eq!(row["completed"], 3);
+        assert_eq!(row["timed"], 2);
+        assert_eq!(row["mean_ms"], 2.5);
+        assert_eq!(row["median_ms"], 2.5);
+        assert_eq!(first["from"], args["from"]);
+        assert_eq!(first["to"], args["to"]);
+        assert_eq!(first["all"], false);
+        assert_eq!(first["partial"], true);
+        assert!(first["timing_note"].as_str().unwrap().contains("timed"));
+        assert!(!first.to_string().contains(r#""next""#));
+        for field in ["from", "to", "all"] {
+            args[field] = first[field].clone();
+        }
+        args["cursor"] = first["next_cursor"].clone();
+        let second = c.ok(OPEN, &args).await;
+        assert_eq!(second["items"][0]["name"], format!("{}…", "x".repeat(80)));
+        assert_eq!(second["partial"], true);
+        for (key, value) in [
+            ("timing", json!("agent")),
+            ("to", json!("2026-04-29")),
+            ("finished", json!(true)),
+            ("q", json!("search")),
+            ("month", json!("2026-04")),
+        ] {
+            let mut changed = args.clone();
+            changed[key] = value;
+            assert!(c.call(OPEN, &changed).await.1);
+        }
+        // The caller may follow a default or an all-time report with the same
+        // words, or with every filter that the first page returned.
+        for all in [false, true] {
+            let mut same = json!({"workspace":args["workspace"],"timing":"agent","limit":1});
+            if all {
+                same["all"] = json!(true);
+            }
+            let page = c.ok(OPEN, &same).await;
+            assert_eq!(page["all"], all);
+            assert_eq!(page.get("from").is_some(), !all);
+            assert_eq!(page.get("to").is_some(), !all);
+            same["cursor"] = page["next_cursor"].clone();
+            let mut copied = same.clone();
+            for field in ["from", "to", "all"] {
+                if let Some(value) = page.get(field) {
+                    copied[field] = value.clone();
+                }
+            }
+            for next in [same, copied] {
+                let next = c.ok(OPEN, &next).await;
+                assert_eq!(next["items"][0]["id"], format!("agt_{:026}", 3));
+                assert_eq!(next.get("from"), page.get("from"));
+                assert_eq!(next.get("to"), page.get("to"));
+            }
+        }
+        remote.lock().unwrap().failed = true;
+        let unavailable = c.ok(OPEN, &args).await;
+        assert_eq!(unavailable["status"], "unavailable");
+        assert_eq!(unavailable["partial"], true);
+        assert!(unavailable.get("items").is_none());
+        remote.lock().unwrap().failed = false;
+        remote.lock().unwrap().leave_on_read = true;
+        let (data, failed) = c.call(OPEN, &args).await;
+        assert!(failed && data.get("items").is_none());
+        assert!(remote.lock().unwrap().left);
+    })
+    .await;
+}
+
+#[test]
+fn a_timing_report_keeps_its_default_period_across_midnight() {
+    use crate::services::guild::requester::goals::facts::timing_query;
+    let day = |day: &str| day.parse().unwrap();
+    let mut args = json!({"timing":"agent"});
+    let first = timing_query(&args, None, day("2026-12-30")).unwrap();
+    assert_eq!(json!(first)["from"], "2026-12-24");
+    assert_eq!(json!(first)["to"], "2026-12-30");
+    let after_midnight = day("2026-12-31");
+    let next = timing_query(&args, first.clone(), after_midnight).unwrap();
+    assert_eq!(json!(next), json!(first));
+    args["from"] = json!("2026-12-24");
+    args["to"] = json!("2026-12-30");
+    args["all"] = json!(false);
+    let next = timing_query(&args, first.clone(), after_midnight).unwrap();
+    assert_eq!(json!(next), json!(first));
+    args["to"] = json!("2026-12-31");
+    assert!(timing_query(&args, first, after_midnight).is_err());
+    // An all-time report stays one until its last page.
+    let mut args = json!({"timing":"agent","all":true});
+    let all_time = timing_query(&args, None, after_midnight).unwrap();
+    assert!(timing_query(&args, all_time.clone(), after_midnight).is_ok());
+    args["all"] = json!(false);
+    assert!(timing_query(&args, all_time, after_midnight).is_err());
 }
 
 #[tokio::test]

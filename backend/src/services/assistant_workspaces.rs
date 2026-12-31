@@ -263,8 +263,14 @@ impl Person {
             flags,
         }) = tokio::time::timeout(AUTHORITY_READ_BUDGET + Duration::from_millis(250), read)
             .await
-            .map_err(|_| AppError::OAuthAuthorityUnavailable)?
-            .map_err(|_| AppError::OAuthAuthorityUnavailable)?
+            .map_err(|_| {
+                tracing::warn!(reason = "timeout", "Workspaces sign-in check failed");
+                AppError::OAuthAuthorityUnavailable
+            })?
+            .map_err(|_| {
+                tracing::warn!(reason = "read_failed", "Workspaces sign-in check failed");
+                AppError::OAuthAuthorityUnavailable
+            })?
         else {
             return Ok(None);
         };

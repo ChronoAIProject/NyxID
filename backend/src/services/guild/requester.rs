@@ -39,6 +39,7 @@ pub(crate) mod create;
 mod delivery;
 pub(crate) mod goals;
 mod outgoing;
+mod part;
 mod render;
 mod store;
 #[cfg(test)]

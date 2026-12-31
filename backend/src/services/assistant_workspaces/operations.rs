@@ -52,6 +52,7 @@ mod leadership;
 mod leave;
 mod map;
 pub(crate) mod needs;
+pub(crate) mod panel;
 pub(super) mod provision;
 pub(crate) mod recurring;
 pub(super) mod roles;
@@ -97,14 +98,15 @@ impl From<AppError> for Error {
 }
 
 #[derive(Clone, Copy)]
-enum ReviewSource {
+enum ResponseContext {
+    WorkStats,
     SetReview,
     Copy,
 }
 
 impl Error {
     // The remote detail is developer text. Only public problem codes may reach the UI.
-    fn problem(status: StatusCode, bytes: &[u8], review: Option<ReviewSource>) -> Self {
+    fn problem(status: StatusCode, bytes: &[u8], context: Option<ResponseContext>) -> Self {
         #[derive(Deserialize)]
         struct Problem {
             code: String,
@@ -138,15 +140,16 @@ impl Error {
             return Self::SpendCeiling(maximum);
         }
         if matches!(status.as_u16(), 400 | 422)
-            && let Some(source) = review
+            && let Some(source) = context
             && problem
                 .errors
                 .iter()
                 .any(|e| e.field == "/review" || e.field.starts_with("/review/"))
         {
             return match source {
-                ReviewSource::SetReview => Self::Reason(status, "reviewer_unavailable"),
-                ReviewSource::Copy => {
+                ResponseContext::WorkStats => fallback,
+                ResponseContext::SetReview => Self::Reason(status, "reviewer_unavailable"),
+                ResponseContext::Copy => {
                     Self::Reason(StatusCode::BAD_REQUEST, "copy_reviewer_unavailable")
                 }
             };
@@ -162,6 +165,9 @@ impl Error {
                     .any(|e| e.field == "/source/time_zone") =>
             {
                 "schedule_zone"
+            }
+            (422, "range_too_large") if matches!(context, Some(ResponseContext::WorkStats)) => {
+                "range_too_large"
             }
             (409, "already_answered") => "already_answered",
             (409, "open_children") => "open_children",
@@ -225,6 +231,7 @@ enum View {
     Leave,
     Activity,
     Usage,
+    WorkStats,
     PeriodUse,
     Mine,
     Workspace,
@@ -265,6 +272,8 @@ pub(crate) struct Read {
     by: Option<guild_client::contract::usage::UsageBy>,
     from: Option<guild_client::contract::usage::Date>,
     to: Option<guild_client::contract::usage::Date>,
+    all: Option<bool>,
+    limit: Option<u32>,
     department: Option<DepartmentId>,
 }
 
@@ -736,6 +745,8 @@ struct Item {
     #[serde(skip_serializing_if = "Option::is_none")]
     updated_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    first_agent_started_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     closed_at: Option<Timestamp>,
     #[serde(default, skip_serializing)]
     extensions: std::collections::BTreeMap<String, Value>,
@@ -1091,8 +1102,32 @@ impl EditWork {
 }
 
 pub(super) struct Call {
+    pub name: &'static str,
     pub request: RequestBuilder,
     pub success: u16,
+}
+
+enum Reply {
+    Whole(Vec<u8>),
+    TooLarge,
+    /// The connection ended before the whole reply arrived.
+    Broken {
+        reason: &'static str,
+        refused: bool,
+    },
+}
+
+// Fixed words only. A transport error may name an address or an ID.
+fn transport_reason(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect"
+    } else if error.is_body() || error.is_decode() {
+        "incomplete_reply"
+    } else {
+        "connection_lost"
+    }
 }
 
 pub(super) enum Resource<'a> {
@@ -1215,6 +1250,7 @@ pub(super) fn call(
         _ => return Err(Error::Unavailable),
     };
     Ok(Call {
+        name,
         request,
         success: op.success(),
     })
@@ -1271,7 +1307,7 @@ impl Call {
         self,
         bearer: header::HeaderValue,
         invalid: Option<&std::sync::atomic::AtomicBool>,
-        review: Option<ReviewSource>,
+        context: Option<ResponseContext>,
     ) -> Result<Vec<u8>> {
         let (client, request) = self
             .request
@@ -1282,40 +1318,85 @@ impl Call {
         // valid page may exceed our response bound, even with a cursor.
         // Only a list GET can shrink. Keep its position, filters, authority
         // and the original time budget over all attempts.
+        // A read changes nothing, so a broken connection gets one more try.
+        let name = self.name;
+        let mut reconnect = true;
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let retry = (request.method() == reqwest::Method::GET)
                     .then(|| request.try_clone())
                     .flatten();
-                let response = client
-                    .execute(request)
-                    .await
-                    .map_err(|_| Error::Unavailable)?;
-                if let Some(bytes) =
-                    Self::bounded(response, self.success, &bearer, invalid, review).await?
+                let reason = match client.execute(request).await {
+                    Err(error) => transport_reason(&error),
+                    Ok(response) => {
+                        let status = response.status();
+                        // An older or disabled report answers 503.
+                        let expected = status == StatusCode::SERVICE_UNAVAILABLE
+                            && matches!(context, Some(ResponseContext::WorkStats));
+                        if status.is_server_error() && !expected {
+                            tracing::warn!(
+                                operation = name,
+                                status = status.as_u16(),
+                                "Workspaces answered with a server error"
+                            );
+                        }
+                        match Self::bounded(response, self.success, &bearer, invalid, context)
+                            .await?
+                        {
+                            Reply::Whole(bytes) => return Ok(bytes),
+                            Reply::Broken { reason, refused } => {
+                                // Without its text a refusal says too little to act on.
+                                reconnect &= !refused;
+                                reason
+                            }
+                            Reply::TooLarge => {
+                                request = retry.ok_or(Error::Unavailable)?;
+                                let mut query: Vec<_> =
+                                    request.url().query_pairs().into_owned().collect();
+                                let (_, value) = query
+                                    .iter_mut()
+                                    .find(|(name, _)| name == "limit")
+                                    .ok_or(Error::Unavailable)?;
+                                let n = value.parse::<u32>().map_err(|_| Error::Unavailable)?;
+                                if n < 2 {
+                                    return Err(Error::Unavailable);
+                                }
+                                *value = (n / 2).to_string();
+                                request
+                                    .url_mut()
+                                    .query_pairs_mut()
+                                    .clear()
+                                    .extend_pairs(query);
+                                continue;
+                            }
+                        }
+                    }
+                };
+                // Another request may have found out that this credential is refused.
+                let usable =
+                    invalid.is_none_or(|flag| !flag.load(std::sync::atomic::Ordering::Acquire));
+                if reason != "timeout"
+                    && usable
+                    && std::mem::take(&mut reconnect)
+                    && let Some(again) = retry
                 {
-                    return Ok(bytes);
+                    tracing::info!(operation = name, reason, "Workspaces read is repeated");
+                    request = again;
+                    continue;
                 }
-                request = retry.ok_or(Error::Unavailable)?;
-                let mut query: Vec<_> = request.url().query_pairs().into_owned().collect();
-                let (_, value) = query
-                    .iter_mut()
-                    .find(|(name, _)| name == "limit")
-                    .ok_or(Error::Unavailable)?;
-                let n = value.parse::<u32>().map_err(|_| Error::Unavailable)?;
-                if n < 2 {
-                    return Err(Error::Unavailable);
-                }
-                *value = (n / 2).to_string();
-                request
-                    .url_mut()
-                    .query_pairs_mut()
-                    .clear()
-                    .extend_pairs(query);
+                tracing::warn!(operation = name, reason, "Workspaces did not answer");
+                return Err(Error::Unavailable);
             }
         })
         .await
-        .map_err(|_| Error::Unavailable)?
+        .map_err(|_| {
+            tracing::warn!(
+                operation = name,
+                reason = "timeout",
+                "Workspaces did not answer"
+            );
+            Error::Unavailable
+        })?
     }
 
     async fn bounded(
@@ -1323,9 +1404,14 @@ impl Call {
         success: u16,
         bearer: &header::HeaderValue,
         invalid: Option<&std::sync::atomic::AtomicBool>,
-        review: Option<ReviewSource>,
-    ) -> Result<Option<Vec<u8>>> {
+        context: Option<ResponseContext>,
+    ) -> Result<Reply> {
         let status = response.status();
+        if matches!(context, Some(ResponseContext::WorkStats))
+            && matches!(status.as_u16(), 404 | 503)
+        {
+            return Err(Error::Reason(status, "unavailable"));
+        }
         if status == StatusCode::UNAUTHORIZED
             && let Some(invalid) = invalid
         {
@@ -1337,21 +1423,31 @@ impl Call {
             if failure {
                 Err(Error::Unavailable)
             } else {
-                Ok(None)
+                Ok(Reply::TooLarge)
             }
         };
         if response.content_length().is_some_and(|n| n > limit as u64) {
             return oversized();
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Unavailable)? {
+        loop {
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(error) => {
+                    return Ok(Reply::Broken {
+                        reason: transport_reason(&error),
+                        refused: failure,
+                    });
+                }
+            };
             if bytes.len() + chunk.len() > limit {
                 return oversized();
             }
             bytes.extend_from_slice(&chunk);
         }
         if failure {
-            let error = Error::problem(status, &bytes, review);
+            let error = Error::problem(status, &bytes, context);
             if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
                 let delay = crate::services::pool_failover::parse_retry_after(
                     response.headers(),
@@ -1380,7 +1476,7 @@ impl Call {
         if bytes.windows(token.len()).any(|part| part == token) {
             return Err(Error::Unavailable);
         }
-        Ok(Some(bytes))
+        Ok(Reply::Whole(bytes))
     }
 }
 
@@ -1652,7 +1748,10 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     if query.may_start_for.is_some() && !matches!(query.view, View::Agents) {
         return Err(Error::Invalid);
     }
-    if matches!(query.view, View::Activity | View::Usage | View::PeriodUse) {
+    if matches!(
+        query.view,
+        View::Activity | View::Usage | View::WorkStats | View::PeriodUse
+    ) {
         return Box::pin(activity::read(state, person, query)).await;
     }
     let Read {
@@ -1672,6 +1771,8 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         by: None,
         from: None,
         to: None,
+        all: None,
+        limit: None,
         kind: None,
     } = query
     else {
@@ -1785,7 +1886,12 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             }
             return Box::pin(leave::review(state, person, workspace, proposal, None)).await;
         }
-        View::Computer | View::AgentKeys | View::Activity | View::Usage | View::PeriodUse => {
+        View::Computer
+        | View::AgentKeys
+        | View::Activity
+        | View::Usage
+        | View::WorkStats
+        | View::PeriodUse => {
             return Err(Error::Invalid);
         }
         View::Invitations => {
@@ -1875,6 +1981,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         | View::AgentKeys
         | View::Activity
         | View::Usage
+        | View::WorkStats
         | View::PeriodUse
         | View::Mine
         | View::Invitations
@@ -2200,7 +2307,7 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
     let directed =
         matches!(&action,Action::Comment{mentioned_agents,..} if !mentioned_agents.is_empty());
     let creating = matches!(action, Action::Create { .. });
-    let review = matches!(action, Action::SetReview { .. }).then_some(ReviewSource::SetReview);
+    let review = matches!(action, Action::SetReview { .. }).then_some(ResponseContext::SetReview);
     let restore = matches!(action, Action::RestoreAgent { .. });
     let coordinator = matches!(
         action,
@@ -2817,6 +2924,107 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
 #[cfg(test)]
 mod contract_tests {
     use super::*;
+
+    /// Hangs up on the first `lost` requests, before or in the middle of the
+    /// reply, and answers the later ones.
+    async fn unsteady(
+        lost: usize,
+        half: bool,
+        status: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                while !head.windows(4).any(|part| part == b"\r\n\r\n") {
+                    if stream.read_buf(&mut head).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                }
+                let head = |status| {
+                    format!("HTTP/1.1 {status}\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{")
+                };
+                let reply = if count.fetch_add(1, Ordering::SeqCst) >= lost {
+                    head("200 OK") + "}"
+                } else if half {
+                    head(status)
+                } else {
+                    continue;
+                };
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn only_a_read_is_repeated_once_after_a_lost_connection() {
+        use std::sync::atomic::Ordering;
+        for (method, lost, half, refused, answered, requests) in [
+            (reqwest::Method::GET, 1, false, false, true, 2),
+            (reqwest::Method::GET, 1, true, false, true, 2),
+            (reqwest::Method::GET, 9, false, false, false, 2),
+            (reqwest::Method::GET, 9, true, false, false, 2),
+            // Another request learned meanwhile that the credential is refused.
+            (reqwest::Method::GET, 1, false, true, false, 1),
+            (reqwest::Method::POST, 1, false, false, false, 1),
+            (reqwest::Method::POST, 1, true, false, false, 1),
+        ] {
+            let (url, seen) = unsteady(lost, half, "200 OK").await;
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let invalid = std::sync::atomic::AtomicBool::new(refused);
+            let reply = Call {
+                name: "test",
+                request: http.request(method, url),
+                success: 200,
+            }
+            .send_checked(
+                header::HeaderValue::from_static("Bearer private-test-value"),
+                Some(&invalid),
+                None,
+            )
+            .await;
+            if answered {
+                assert_eq!(reply.unwrap(), b"{}");
+            } else {
+                assert_eq!(reply.unwrap_err(), Error::Unavailable);
+            }
+            assert_eq!(seen.load(Ordering::SeqCst), requests);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_breaks_off_is_unknown_and_never_repeated() {
+        use std::sync::atomic::Ordering;
+        for method in [reqwest::Method::GET, reqwest::Method::POST] {
+            for status in [
+                "401 Unauthorized",
+                "409 Conflict",
+                "429 Too Many Requests\r\nretry-after: 60",
+                "500 Internal Server Error",
+                "503 Service Unavailable\r\nretry-after: 60",
+            ] {
+                let (url, seen) = unsteady(1, true, status).await;
+                let http = reqwest::Client::builder().no_proxy().build().unwrap();
+                let reply = Call {
+                    name: "test",
+                    request: http.request(method.clone(), url),
+                    success: 200,
+                }
+                .send_with(header::HeaderValue::from_static(
+                    "Bearer private-test-value",
+                ))
+                .await;
+                assert_eq!(reply.unwrap_err(), Error::Unavailable, "{method} {status}");
+                assert_eq!(seen.load(Ordering::SeqCst), 1, "{method} {status}");
+            }
+        }
+    }
 
     #[test]
     fn workspace_conflicts_and_named_limits_use_only_known_fields() {

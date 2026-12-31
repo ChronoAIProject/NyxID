@@ -24,6 +24,7 @@ pub(crate) const READY: &str = "assistant:workspace-plans-v1";
 pub(crate) const AGENT_NAMES_READY: &str = "assistant:workspace-plan-agent-names-v1";
 pub(crate) const COORDINATOR_READY: &str = "assistant:workspace-plan-coordinator-v1";
 pub(crate) const HIRE_READY: &str = "assistant:workspace-plan-hire-v1";
+pub(crate) const HIRE_ACCESS_READY: &str = "assistant:workspace-plan-hire-access-v1";
 
 pub(in crate::services::assistant_workspaces) async fn hire_ready(
     state: &AppState,
@@ -117,6 +118,10 @@ struct Submission {
     daily_starts: Option<u32>,
 }
 
+fn hire_tools() -> Value {
+    json!({"type":"string","enum":["off","read","read_and_create"]})
+}
+
 fn parse(raw: &RawValue, value: &Value) -> Result<Submission> {
     let hire = value["plan"].get("workspace_id").is_some();
     let mut spec = schema::plan_spec("draft_workspace", hire);
@@ -128,6 +133,9 @@ fn parse(raw: &RawValue, value: &Value) -> Result<Submission> {
         let item = &mut fields["agents"]["items"];
         item["properties"].as_object_mut().unwrap().remove("id");
         item["properties"]["kind"]["enum"] = json!(["new_specialist"]);
+        item["properties"]["access"] =
+            json!({"type":"string","enum":["owner","department","workspace"]});
+        item["properties"]["tools"] = hire_tools();
         item["required"] = json!(["ref", "kind", "name", "job", "department_id"]);
         spec["properties"]["return_to"] = json!({"type":"string","minLength":1,"maxLength":2048});
     }
@@ -152,6 +160,14 @@ pub(crate) fn diagnostic(path: &str, reason: &str) -> Value {
     }
     if path == "idempotency_key" {
         problem["fix"] = json!("Send one Idempotency-Key header with a nonempty visible value.");
+    }
+    if path.ends_with(".access") {
+        problem["expected"]["description"] = json!(
+            "Who can assign work. Defaults to workspace for new department specialists in an existing workspace. In a new workspace the default is owner for personal agents and workspace for organization agents."
+        );
+    }
+    if path.ends_with(".tools") {
+        problem["expected"] = hire_tools();
     }
     json!({"error":"invalid","problems":[problem]})
 }
@@ -390,6 +406,25 @@ pub(super) async fn chat(
     Ok(())
 }
 
+pub(super) async fn resolve(
+    state: &AppState,
+    actor: Actor<'_>,
+    plan: &Plan,
+    previous: Option<&Value>,
+) -> Result<Value> {
+    let source = match previous {
+        Some(review) => inventory::Resolution::Draft(Some(review)),
+        None => inventory::Resolution::App,
+    };
+    let live = Box::pin(inventory::resolve(state, actor, plan, source)).await?;
+    for (i, agent) in plan.agents.iter().enumerate() {
+        if agent.kind == Kind::Connected && live["revisions"][i]["agent_key"] != true {
+            return Err(schema::issue(format!("agents[{i}].id"), "unknown_agent"));
+        }
+    }
+    Ok(live)
+}
+
 // Only a signed-in read converts the sealed intent into an immutable review.
 pub(super) async fn review(state: &AppState, person: Person, mut filter: Document) -> Result<()> {
     let actor = Actor::Human(person);
@@ -411,21 +446,7 @@ pub(super) async fn review(state: &AppState, person: Person, mut filter: Documen
     }
     let plan: Plan =
         serde_json::from_value(request["plan"].clone()).map_err(|_| Error::Unavailable)?;
-    let selected = Box::pin(inventory::resolve(
-        state,
-        actor,
-        &plan,
-        inventory::Resolution::App,
-    ))
-    .await
-    .and_then(|live| {
-        for (i, agent) in plan.agents.iter().enumerate() {
-            if agent.kind == Kind::Connected && live["revisions"][i]["agent_key"] != true {
-                return Err(schema::issue(format!("agents[{i}].id"), "unknown_agent"));
-            }
-        }
-        Ok(live)
-    });
+    let selected = Box::pin(resolve(state, actor, &plan, None)).await;
     let resolved = match selected {
         Ok(resolved) => resolved,
         Err(e @ (Error::Invalid | Error::Plan { .. } | Error::Missing | Error::Conflict)) => {
@@ -484,11 +505,12 @@ pub(super) fn one_click(head: &Proposal, plan: &Plan, agents: &[Value]) -> bool 
         return !agents.is_empty()
             && agents.len() == plan.agents.len()
             && (!plan.appoints() || head.app_plan.is_none())
-            && plan.agents.iter().all(|a| {
-                a.kind == Kind::NewSpecialist
-                    || (a.kind == Kind::Specialist && a.reference == plan.coordinator)
-            })
-            && agents.iter().all(|a| a["ready"] == true);
+            && plan.agents.iter().zip(agents).all(|(a, row)| {
+                row["ready"] == true
+                    && a.matches_hire_access(row)
+                    && (a.kind == Kind::NewSpecialist
+                        || (a.kind == Kind::Specialist && a.reference == plan.coordinator))
+            });
     }
     head.app_plan.is_some()
         && plan.agents.len() == agents.len()

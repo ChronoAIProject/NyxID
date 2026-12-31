@@ -35,6 +35,7 @@ use crate::{
     models::{
         assistant_conversation::{self, AssistantConversation, TurnOrigin},
         execution_permission::{Audience, TaskAdmission, TaskRootKind},
+        guild_share::{Assignment, Tools},
         user,
     },
     services::{
@@ -282,8 +283,11 @@ pub(crate) async fn live_owner(db: &Database, chat: &ChatAuthority) -> AppResult
 }
 
 pub(crate) fn owner_message(row: &AssistantConversation) -> bool {
-    !row.is_subagent()
-        && !row.guest_turn
+    !row.is_subagent() && private_message(row)
+}
+
+pub(super) fn private_message(row: &AssistantConversation) -> bool {
+    !row.guest_turn
         && !row.shared_agent_thread
         && !row.guest_model_setup
         && row.group_id.is_none()
@@ -556,14 +560,35 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
     let ready = security_readiness_service::require_serving(&state.db, CREATE_READY)
         .await
         .is_ok();
-    if let Request::Edit(edit) = request {
+    if let Request::Edit(mut edit) = request {
         if edit.plan.workspace_id != plan.workspace_id
             || plan.workspace_id.is_some() && edit.daily_starts.is_some()
+            || edit.refresh_only
+                && (head.app_plan.is_none()
+                    || plan.workspace_id.is_some()
+                    || edit.daily_starts.is_some()
+                    || json!(edit.plan) != json!(plan))
         {
             return Err(Error::Invalid);
         }
-        // Only the person may set permissions. Keep the app receipt solely
-        // when every requested identity, destination and duty is unchanged.
+        for agent in &mut edit.plan.agents {
+            if agent.department_id.is_none() || agent.tools.is_some() {
+                continue;
+            }
+            if plan
+                .agents
+                .iter()
+                .any(|old| old.reference == agent.reference && old.tools.is_some())
+            {
+                return Err(Error::Conflict);
+            }
+            // An assignment-only edit of a legacy plan omits tools. Only me
+            // needs a review that older pages cannot confirm.
+            if agent.access == Some(Assignment::Owner) {
+                agent.tools = Some(Tools::Off);
+            }
+        }
+        // Keep the app receipt only for unchanged identities, destinations and duties.
         let settings_only = plan.workspace_id.is_some()
             && head.app_plan.is_some()
             && plan.coordinator == edit.plan.coordinator
@@ -576,17 +601,16 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
                     && a.kind == b.kind
                     && a.department_id == b.department_id
             });
-        plan = edit.plan;
-        templates::restore(state, &mut plan, &payload, &head.user_id).await?;
-        let next = Box::pin(inventory::author(
-            state,
-            actor,
-            &mut plan,
-            Some(&payload["resolved"]),
-        ))
-        .await?;
+        let previous = Some(&payload["resolved"]);
+        let next = if edit.refresh_only {
+            Box::pin(plans::resolve(state, actor, &plan, previous)).await?
+        } else {
+            plan = edit.plan;
+            templates::restore(state, &mut plan, &payload, &head.user_id).await?;
+            Box::pin(inventory::author(state, actor, &mut plan, previous)).await?
+        };
         let mut revised = revision(&plan, next, Some(&payload), actor, ready, edit.daily_starts)?;
-        if settings_only {
+        if edit.refresh_only || settings_only {
             for field in ["receipt", "prepared_by", "return_link"] {
                 if let Some(value) = payload.get(field) {
                     revised[field] = value.clone();
@@ -637,6 +661,9 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
                 };
                 if !ready || payload["create_ready"] != true {
                     return Err(Error::Changed);
+                }
+                if plan.has_hire_access() && !c.confirm_hire_access {
+                    return Err(Error::Conflict);
                 }
                 if c.start_goal && (plan.goal.is_empty() || plan.vacant(&plan.coordinator)) {
                     return Err(Error::Invalid);
@@ -1120,6 +1147,21 @@ async fn propose(
         (head, Some(previous))
     };
     if let Some(previous) = &prior {
+        if plan.workspace_id.is_some() {
+            let before: Plan =
+                serde_json::from_value(previous["plan"].clone()).map_err(|_| Error::Unavailable)?;
+            for agent in &mut plan.agents {
+                if agent.department_id.is_some()
+                    && let Some(old) = before
+                        .agents
+                        .iter()
+                        .find(|old| old.department_id.is_some() && old.reference == agent.reference)
+                {
+                    agent.access = old.access;
+                    agent.tools = old.tools;
+                }
+            }
+        }
         templates::restore(state, &mut plan, previous, &head.user_id).await?;
     }
     plan.validate(false)?;

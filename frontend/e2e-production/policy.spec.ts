@@ -12,6 +12,8 @@ test("production response/header matrix and backend .js routing", async ({ reque
   const asset = fs.readdirSync(path.join(dist, "assets")).find((name) => name.endsWith(".js"))!;
   for (const [url, status] of [["/", 200], ["/login", 200], ["/docs", 200], ["/privacy", 200], ["/terms", 200], ["/data-deletion", 200],
     ["/assistant", 200], ["/assistant/machines", 200], ["/assistant/automations", 200],
+    ["/assistant/review/plans/66973522-e335-4028-98a3-ebeb9f9ee537?popup=1", 200],
+    ["/assistant/review/requests/66973522-e335-4028-98a3-ebeb9f9ee537", 200],
     ["/login/device", 200], ["/login/agent-key", 200], ["/login/code", 200], ["/settings", 200],
     ["/admin/usage", 200], ["/nyxbot-inter-latin.woff2", 200], ["/nyxbot-inter-LICENSE.txt", 200],
     ["/build-version.json", 200], [`/assets/${asset}`, 200], ["/assets/missing-policy-fixture.js", 404],
@@ -20,6 +22,7 @@ test("production response/header matrix and backend .js routing", async ({ reque
     const response = await request.get(url, { headers: { "x-forwarded-proto": "https", host: "attacker.example" } });
     expect(response.status(), url).toBe(status);
     const headers = response.headers();
+    expect(headers["cross-origin-opener-policy"], url).toBe(url.startsWith("/assistant/review/") ? "same-origin" : undefined);
     expect(headers["x-frame-options"], url).toBe("DENY");
     expect(headers["x-content-type-options"], url).toBe("nosniff");
     expect(headers["content-security-policy"], url).toContain("frame-ancestors 'none'");

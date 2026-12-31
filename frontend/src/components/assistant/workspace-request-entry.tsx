@@ -139,7 +139,7 @@ function BodyField({ name, value }: { name: string; value: unknown }) {
   }
 }
 
-export function RequestEntry({ entry, number, warning }: { entry: Entry; number: number; warning?: string }) {
+export function RequestEntry({ entry, number, warning, compact }: { entry: Entry; number: number; warning?: string; compact?: boolean }) {
   const { runtime, runtime_id, workspace_id, department_id, department_name, revision, current_revision } = entry;
   const status = {
     not_sent: t("Not sent"), in_progress: t("In progress"), sent: t("Sent"),
@@ -151,9 +151,9 @@ export function RequestEntry({ entry, number, warning }: { entry: Entry; number:
       <span className={entry.status === "sent" ? "text-done" : entry.status === "refused" ? "text-stop" :
         entry.status === "outcome_unknown" ? "text-ask" : undefined}>{status[entry.status]}</span>
     </div>
-    <h2 className="mt-2 type-assistant-request-title">{operation(entry)}</h2>
+    <h2 className={compact ? "mt-2 type-assistant-request-title-compact" : "mt-2 type-assistant-request-title"}>{operation(entry)}</h2>
     {warning && <p role="alert" className="mt-3 whitespace-pre-wrap type-body text-ask">{warning}</p>}
-    <dl className="mt-3 divide-y divide-line">
+    <dl className={compact ? "mt-2 divide-y divide-line [&>div]:grid-cols-[minmax(0,1fr)_minmax(0,2fr)] [&>div]:gap-3" : "mt-3 divide-y divide-line"}>
       {workspace_id && <Field label={entry.workspace_name ? t("Workspace") : t("Workspace ID")}>
         {target(entry.workspace_name, workspace_id)}
       </Field>}

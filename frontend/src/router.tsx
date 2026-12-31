@@ -31,7 +31,10 @@ import {
   createRouter,
   createRoute,
   createRootRoute,
+  Navigate,
+  useLocation,
   redirect,
+  retainSearchParams,
   Outlet,
 } from "@tanstack/react-router";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -62,7 +65,7 @@ import { workspaceChatSearch } from "@/lib/assistant/workspace-chat";
 import { ASSISTANT_LAYOUT_ID } from "@/lib/assistant/shell-routes";
 import { parseSkillGallerySearch } from "@/lib/assistant/skill-templates";
 import { discardUnrelatedSkillSetup } from "@/lib/assistant/skill-template-handoff";
-import { resolveTrustedAuthReturnTo } from "@/lib/return-url";
+import { resumeAuthReturnTo, workspaceReviewPath } from "@/lib/return-url";
 import { parseAuthDeviceSearch } from "@/schemas/auth-device";
 import { nyxbotSearchSchema } from "@/schemas/nyxbot-onboarding";
 import {
@@ -99,6 +102,7 @@ import {
   VerifyEmailPage,
   DashboardPage,
   AssistantPage,
+  WorkspaceReview,
   ApiKeyDetailPage,
   ServicesPage,
   ServiceListPage,
@@ -182,18 +186,18 @@ import {
 // ── Route tree ──
 
 const rootRoute = createRootRoute({
-  component: () => (
-    <TooltipProvider delayDuration={200}>
-      <CmaSessionProvider>
-        <Suspense>
-          <Outlet />
-        </Suspense>
+  component: function Root() {
+    const review = useLocation({ select: location => !!workspaceReviewPath(location.pathname, "") });
+    const page = <Suspense><Outlet /></Suspense>;
+    return <TooltipProvider delayDuration={200}>
+      {review ? page : <CmaSessionProvider>
+        {page}
         <Toaster />
         <CreditsDeniedHost />
         <FloatingCmaSessions />
-      </CmaSessionProvider>
-    </TooltipProvider>
-  ),
+      </CmaSessionProvider>}
+    </TooltipProvider>;
+  },
 });
 
 const authLayout = createRoute({
@@ -211,12 +215,7 @@ const authLayout = createRoute({
         location.pathname === "/register" && user?.social_provider &&
         (confirmation === "provider" || confirmation === "empty")
       ) return;
-      const returnTo = params.get("return_to");
-      const trusted = resolveTrustedAuthReturnTo(returnTo ?? undefined);
-      if (trusted) {
-        window.location.assign(trusted);
-        return;
-      }
+      if (resumeAuthReturnTo(params.get("return_to") ?? undefined)) return;
       throw redirect({ to: "/assistant" });
     }
   },
@@ -618,6 +617,21 @@ const assistantApprovalsRoute = createRoute({
   component: () => <AssistantPage view="approvals" />,
 });
 
+const workspaceReviewRoute = createRoute({
+  path: "/assistant/review/$kind/$id",
+  getParentRoute: () => rootRoute,
+  component: function ReviewRoute() {
+    const { kind, id } = workspaceReviewRoute.useParams();
+    const { pathname, searchStr } = useLocation();
+    const path = workspaceReviewPath(pathname, searchStr);
+    const { user, isLoading, isAuthenticated } = useAuthStore();
+    if (!path || (kind !== "requests" && kind !== "plans") || window.top !== window.self) return <AppNotFound />;
+    if (isLoading) return null;
+    if (!isAuthenticated || !user) return <Navigate to="/login" replace search={{ return_to: window.location.origin + path }} />;
+    return <WorkspaceReview key={user.id + path} kind={kind} id={id} popup={path.endsWith("?popup=1")} user={user} />;
+  },
+});
+
 const assistantWorkspaceRequestRoute = createRoute({
   path: "/assistant/workspace-requests/$id",
   getParentRoute: () => assistantLayout,
@@ -928,6 +942,7 @@ const assistantWorkspacesRoute = createRoute({
     ...(typeof search.workspace === "string" ? { workspace: search.workspace } : {}),
     ...(typeof search.item === "string" ? { item: search.item } : {}),
   })),
+  search: { middlewares: [retainSearchParams<{ chat?: string }>(["chat"])] },
   component: () => <AssistantPage view="workspaces" />,
 });
 
@@ -1542,6 +1557,7 @@ const adminFeatureFlagsRoute = createRoute({
 });
 
 const routeTree = rootRoute.addChildren([
+  workspaceReviewRoute,
   platformOnboardingRoute,
   platformBindingReviewRoute,
   platformPersonalLinkRoute,

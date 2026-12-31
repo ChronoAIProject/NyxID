@@ -87,6 +87,7 @@ async fn directory_page_and_private_chat_agree_on_old_and_passed_requests() {
             } else {
                 a["work_item_id"] = json!(ITEM);
                 a["created_at"] = json!("2026-02-01T00:00:00Z");
+                a["body"]["text"] = json!("Which season? ".repeat(20));
                 a["escalated_from"] = json!({"type":"agent","id":LEAD});
                 a["pass_note"] = json!("private pass note");
             }
@@ -138,6 +139,7 @@ async fn directory_page_and_private_chat_agree_on_old_and_passed_requests() {
     assert_eq!(rows[0]["sentence"], "Permission to use GitHub");
     assert_eq!(rows[1]["ask_id"], WIDE);
     assert_eq!(rows[2]["key"], "APP-10");
+    assert!(rows[2]["sentence"].as_str().unwrap().ends_with('…'));
     assert_eq!(rows[2]["department"], "Editorial");
     assert_eq!(rows[2]["passed_by"], "Ada");
     assert_eq!(rows[2]["passed_role"], "lead");

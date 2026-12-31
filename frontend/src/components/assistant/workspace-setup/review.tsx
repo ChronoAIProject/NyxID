@@ -3,13 +3,15 @@ import { FieldHelp, Label } from "@/components/ui/label";
 import { useId, type ReactNode } from "react";
 import { Brain, Coins, FileText, Monitor, Pencil, ShieldCheck, Users, Zap, type LucideIcon } from "lucide-react";
 import { useAppForm } from "@/components/ui/form";
+import { NativeSelect } from "@/components/ui/native-select";
 import { SheetTitle } from "@/components/ui/sheet";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { ACCESS_MODE_DESCRIPTION, ACCESS_MODE_LABEL } from "@/lib/assistant/nyxbot-labels";
 import { nyxAgentAccessModeSchema, type NyxAgentAccessMode } from "@/schemas/assistant-nyxagent";
-import type { Change } from "@/hooks/use-workspace-setup";
-import type { Proposal, ResolvedAgent } from "@/schemas/workspace-setup";
+import type { Change, Scope } from "@/hooks/use-workspace-setup";
+import { tools, type PlanAgent, type Proposal, type ResolvedAgent } from "@/schemas/workspace-setup";
 import { AssistantButton as Button } from "../ui/button";
+import { DecisionButton } from "../workspace-decision-button";
 import { Avatar } from "../workspace-map/team";
 import { kindName, payerName } from "./labels";
 import { WorkspaceAssignment } from "../workspace-assignment";
@@ -120,6 +122,29 @@ function assignerNames(card: Proposal, agent: ResolvedAgent) {
   });
 }
 
+type HireToolChoice = NonNullable<PlanAgent["tools"]>;
+
+export function HireTools({ value, choose }: { value: HireToolChoice; choose?: (value: HireToolChoice) => void }) {
+  const labels = { off: t("Receive work only"), read: t("Read work and agents"), read_and_create: t("Read and create work") };
+  const help = {
+    off: t("This specialist can receive assignments but cannot look up or create work."),
+    read: t("This specialist can look up agents and read work, but cannot create work."),
+    read_and_create: t("This specialist can look up agents, read work and create work for others."),
+  };
+  return <div className="min-w-0 space-y-1">
+    {choose ? <Label className="block space-y-1 text-foreground">
+      <span>{t("Workspace tools")}</span>
+      <NativeSelect value={value} onChange={event => choose(tools.parse(event.target.value))}>
+        {tools.options.map(option => <option key={option} value={option}>{labels[option]}</option>)}
+      </NativeSelect>
+    </Label> : <>
+      <p className="text-foreground">{t("Workspace tools")}</p>
+      <p className="type-body">{labels[value]}</p>
+    </>}
+    <p className="type-secondary text-text-secondary">{help[value]}</p>
+  </div>;
+}
+
 export function TeamAccess({ card, owner }: { card: Proposal; owner: string }) {
   const agents = new Map(card.agents.map(agent => [agent.ref, agent]));
   return <ol aria-label={t("Access by agent")} className="divide-y divide-line border-y border-line [overflow-wrap:anywhere]">
@@ -146,7 +171,8 @@ export function TeamAccess({ card, owner }: { card: Proposal; owner: string }) {
         {kind === "cma" ? agent.cma_preset && <CmaTerms preset={agent.cma_preset} /> : <>
           <WorkspaceAssignment organization={!!agent.organization} nyxbot={kind === "nyxbot"} value={agent.access ?? "owner"} />
           {assigners.length > 0 && <p>{t("Agents who can assign work")} · {assigners.join(" · ")}</p>}
-          {!agent.appointment && (kind === "new_specialist" || kind === "specialist") && <p className="type-body text-foreground">
+          {agent.department ? <HireTools value={agent.sharing?.tools ?? "off"} />
+            : !agent.appointment && (kind === "new_specialist" || kind === "specialist") && <p className="type-body text-foreground">
             {agent.sharing?.tools === "read_and_create" ? t("This agent will be able to create work for others in this workspace.")
               : t("This agent cannot create work for others in this workspace.")}
           </p>}
@@ -170,9 +196,9 @@ export function TeamAccess({ card, owner }: { card: Proposal; owner: string }) {
   </ol>;
 }
 
-export function Review({ owner, card, agent, submit, edit, pending, error }: {
-  owner: string; card: Proposal; agent: ResolvedAgent; pending: boolean; error?: ReactNode;
-  submit?: (change: Change) => void; edit: () => void;
+export function Review({ scope, card, agent, submit, edit, pending, error }: {
+  scope: Scope; card: Proposal; agent: ResolvedAgent; pending: boolean; error?: ReactNode;
+  submit?: (change: Change) => void; edit?: () => void;
 }) {
   const form = useAppForm({ defaultValues: { mode: agent.mode, access: agent.access ?? "owner" } });
   const mode = form.watch("mode");
@@ -184,7 +210,7 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
     <SheetTitle>{t("Open role")} · <bdi>{role.title}</bdi></SheetTitle>
     <p className="my-3 type-body">{role.job}</p>
     <p className="type-secondary">{role.needs.join(" · ")}</p>
-    {submit && <Button variant="quiet" onClick={edit} disabled={pending}>{t("Replace agent")}</Button>}
+    {submit && edit && <Button variant="quiet" onClick={edit} disabled={pending}>{t("Replace agent")}</Button>}
   </>;
   return <>
     <SheetTitle className="flex items-center gap-2.5 type-body-strong">
@@ -204,7 +230,7 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
     </>}
     <div className="mt-5 flex items-center justify-between">
       <h3 className="type-section-heading">{t("Requested access")}</h3>
-      {submit && <Button variant="text" onClick={edit} disabled={pending || changed}><Pencil />{t("Edit")}</Button>}
+      {submit && edit && <Button variant="text" onClick={edit} disabled={pending || changed}><Pencil />{t("Edit")}</Button>}
     </div>
     <Grants access={agent.added} selectedSkillIds={card.plan.agents.find(a => a.ref === agent.ref)?.skill_ids} />
     {agent.sharing?.tools === "read_and_create" && <Fact icon={Users} label={t("Work in this workspace")}>
@@ -212,13 +238,13 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
     </Fact>}
     {agent.model && <Fact icon={Brain} label={t("Model")}>{agent.model}</Fact>}
     {(card.can_choose_access || agent.access)
-      ? <WorkspaceAssignment department={card.can_choose_department} organization={!!agent.organization} nyxbot={agent.kind === "nyxbot"} value={access} choose={submit && !pending && card.can_choose_access ? value => form.setValue("access", value) : undefined} />
+      ? <WorkspaceAssignment department={card.can_choose_department} organization={!!agent.organization} nyxbot={agent.kind === "nyxbot"} value={access} choose={submit && edit && !pending && card.can_choose_access ? value => form.setValue("access", value) : undefined} />
       : <Fact icon={Users} label={t("Who can assign work")}>{[t("You"), ...assignerNames(card, agent)].join(" · ")}</Fact>}
     </>}
-    <Fact icon={Coins} label={t("Who pays")}>{payerName(card, owner, agent)}</Fact>
-    {mode && <Modes value={mode} choose={submit && !pending ? value => form.setValue("mode", value) : undefined} />}
+    <Fact icon={Coins} label={t("Who pays")}>{payerName(card, scope.owner, agent)}</Fact>
+    {mode && <Modes value={mode} choose={submit && edit && !pending ? value => form.setValue("mode", value) : undefined} />}
     {error}
-    {submit && <div className="mt-auto space-y-3 pt-6">
+    {submit && <div data-review-actions className="mt-auto space-y-3 pt-6">
       {(changed || confirmed || agent.ready) && <p className="type-secondary text-muted-foreground">
         {changed ? t("Saving creates a new draft and clears every confirmation.") :
           agent.kind === "cma" ? (confirmed ? t("Team choice confirmed") : t("Confirm this agent’s place on the team. You’ll approve permission to take work separately.")) :
@@ -226,13 +252,13 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
           t("Confirm these permissions, who can assign work and who pays for {{name}} in draft {{version}}.", { name: agent.name, version: card.version })}
       </p>}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <Button variant="quiet" onClick={edit} disabled={pending || changed}>{t("Replace agent")}</Button>
+        {edit && <Button variant="quiet" onClick={edit} disabled={pending || changed}>{t("Replace agent")}</Button>}
         {changed ? <Button disabled={pending} onClick={() => submit({ plan: { ...card.plan,
           agents: card.plan.agents.map(a => a.ref === agent.ref ? { ...a, ...(mode && { mode }), ...(card.can_choose_access && { access }) } : a),
         } })}>{t("Save new draft")}</Button>
-          : !confirmed && agent.ready && <Button disabled={pending} onClick={() => submit({ agent_ref: agent.ref, ...(agent.organization && { publication_version: agent.organization.version }), ...(agent.access && { access: agent.access }) })}>
+          : !confirmed && agent.ready && <DecisionButton review={scope.review} disabled={pending} onClick={() => submit({ agent_ref: agent.ref, ...(agent.organization && { publication_version: agent.organization.version }), ...(agent.access && { access: agent.access }) })}>
             <ShieldCheck />{agent.kind === "cma" ? t("Confirm team choice") : agent.organization ? t("Approve publication") : t("Confirm access")}
-          </Button>}
+          </DecisionButton>}
       </div>
     </div>}
   </>;

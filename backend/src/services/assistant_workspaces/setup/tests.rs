@@ -136,6 +136,7 @@ pub(super) fn approve(card: &Value, coordinator: bool) -> Request {
 }
 pub(super) fn edit(card: &Value, plan: Value) -> Request {
     Request::Edit(Edit {
+        refresh_only: false,
         daily_starts: None,
         version: card["version"].as_i64().unwrap(),
         digest: card["digest"].as_str().unwrap().into(),
@@ -249,6 +250,9 @@ fn workspace_setup_closed_shape_tree_modes_and_bounds() {
         bad["agents"][0][key] = json!(true);
         assert!(!check(bad, true));
     }
+    let mut tools = valid.clone();
+    tools["agents"][1]["tools"] = json!("read");
+    assert!(!check(tools, true));
     let mut full = valid;
     full["agents"][1]["mode"] = json!("autopilot");
     assert!(check(full.clone(), true));
