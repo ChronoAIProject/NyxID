@@ -131,7 +131,10 @@ fn valid_values(entries: &[ExpectedValue]) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
                 && seen.insert(&v.name)
-                && v.kind != ValueType::Unknown
+                && matches!(
+                    v.kind,
+                    ValueType::Text | ValueType::Number | ValueType::Boolean | ValueType::Choice
+                )
                 && (v.kind == ValueType::Choice) != v.choices.is_empty()
                 && v.choices.len() <= 50
                 && v.choices
@@ -166,6 +169,7 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
     }
     let part = request.part.as_ref();
     Ok(CreateWorkItem {
+        checks_id: None,
         participants: vec![],
         title,
         goal: request.goal.clone(),
