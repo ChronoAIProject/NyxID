@@ -275,9 +275,11 @@ async fn returns_to_closed_allocations_balance_the_writeoff() {
             );
             gifts.find_one(doc! {"_id":"gift"}).await.unwrap().unwrap()
         } else {
-            grants::request_revoke_grant(&f.db, "gift", Some("admin"))
+            let (closed, changed) = grants::request_revoke_grant(&f.db, "gift", Some("admin"))
                 .await
-                .unwrap()
+                .unwrap();
+            assert!(changed);
+            closed
         };
         assert_eq!(closed.status, status);
         assert_eq!(closed.remaining, Credits::ZERO);

@@ -263,6 +263,13 @@ Ordinary and durable public/pool/managed admission commit total/rule holds, allo
 
 `revoke_requested_at` immediately fences new holds and unreserved extra usage. Existing holds and acquired durable locks finish. Finalization requires zero reservations and no resource lock, atomically captures exact remaining value as `terminal_amount`, and confirms the existing balanced `grant-revoked:{id}` journal movement once. Release, settlement and reconciliation retry it. Reclaim never debits another allocation or wallet. Expiry uses its own terminal movement and remains distinct from reclaim. Effective `held` includes unapplied extra lock commitments; raw `reserved` fields remain unchanged, including per-rule responses.
 
+The reclaim audit covers the allocation and all its transferred children.
+The first request for a consumed grant records a reclaim request when it sets
+the reclaim revision. A retry that finalizes a child also counts as a change.
+Only a successful call with no changes anywhere in the tree records
+`billing.credit_grant.reclaim_unchanged`. Immediate reclaim requires at least
+one active allocation in the tree and rejects a repeat once none remain.
+
 Sandbox corrections reverse the original consumption. A return that the original allocation can no longer accept goes to the corresponding write-off account. Its wallet share is calculated separately.
 
 The grant response reports exact net consumption in `used`. A return to an

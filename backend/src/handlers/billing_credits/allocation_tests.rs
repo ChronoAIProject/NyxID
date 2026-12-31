@@ -366,6 +366,81 @@ async fn missing_nonpositive_and_malformed_create_amounts_never_write_money_or_s
     state.db.drop().await.unwrap();
 }
 #[tokio::test]
+async fn reclaim_audits_the_first_change_and_replay_in_each_mode() {
+    let (mut state, admin, _, owner) = super::tests::setup("allocation_reclaim_audit")
+        .await
+        .expect("real Mongo required");
+    let grants = state.db.collection::<CreditGrant>(GRANTS);
+    for consumed in [true, false] {
+        let Json(issued) = issue_grant(
+            State(state.clone()),
+            test_auth_user(&admin),
+            Json(body(&owner)),
+        )
+        .await
+        .unwrap();
+        let grant = grants
+            .find_one(doc! {"batch_id":&issued.batch_id})
+            .await
+            .unwrap()
+            .unwrap();
+        if consumed {
+            grants
+                .update_one(
+                    doc! {"_id":&grant.id},
+                    doc! {"$set":{
+                        "status":"consumed", "remaining":Credits::ZERO,
+                    }},
+                )
+                .await
+                .unwrap();
+        }
+        state.config.billing_allocations_enabled = false;
+        let revoke = |state: AppState| {
+            revoke_grant(State(state), test_auth_user(&admin), Path(grant.id.clone()))
+        };
+        if consumed {
+            for _ in 0..2 {
+                assert!(matches!(
+                    revoke(state.clone()).await,
+                    Err(AppError::BadRequest(_))
+                ));
+            }
+            state.config.billing_allocations_enabled = true;
+            for event in [
+                "billing.credit_grant.reclaim_requested",
+                "billing.credit_grant.reclaim_unchanged",
+            ] {
+                let written = audit_service::notify_on_audit_write_for_user(event, &admin);
+                let Json(response) = revoke(state.clone()).await.unwrap();
+                assert_eq!(response.status, CreditGrantStatus::Consumed);
+                assert!(response.revoke_requested_at.is_none());
+                tokio::time::timeout(std::time::Duration::from_secs(10), written)
+                    .await
+                    .expect(event)
+                    .unwrap();
+            }
+        } else {
+            let written = audit_service::notify_on_audit_write_for_user(
+                "billing.credit_grant.revoked",
+                &admin,
+            );
+            let Json(response) = revoke(state.clone()).await.unwrap();
+            assert_eq!(response.status, CreditGrantStatus::Revoked);
+            tokio::time::timeout(std::time::Duration::from_secs(10), written)
+                .await
+                .expect("immediate reclaim audit")
+                .unwrap();
+            assert!(matches!(
+                revoke(state.clone()).await,
+                Err(AppError::BadRequest(_))
+            ));
+        }
+    }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn disabled_legacy_revoke_never_marks_pending_and_enabled_reclaim_waits_for_holds() {
     let (mut state, admin, _, owner) = super::tests::setup("allocation_rollout_reclaim")
         .await
