@@ -10,6 +10,7 @@ import { channelSourceTitle } from "@/lib/assistant/channel-thread-presentation"
 import type { Conversation } from "@/types/assistant";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { AssistantThreadsSlot } from "./assistant-thread-menu";
 import { AssistantButton } from "./ui/button";
 import type { AvatarConfig, AvatarMood } from "@/lib/assistant/agent-avatar-model";
 import { AgentAvatar } from "@/components/assistant/nyxbot-agent-avatar";
@@ -138,6 +139,7 @@ export function ThreadHeader({
   channelPlatform,
   sourceChannel,
   onOpenDetails,
+  threads = false,
   controls,
   title,
   displayTitle,
@@ -168,6 +170,8 @@ export function ThreadHeader({
   readonly channelPlatform?: string | null;
   readonly sourceChannel?: Conversation["channel"];
   readonly onOpenDetails?: () => void;
+  /** Holds the agent's Threads menu; off where the sidebar shows another agent. */
+  readonly threads?: boolean;
   /** Additional thread controls. */
   readonly controls?: ReactNode;
 }) {
@@ -254,9 +258,10 @@ export function ThreadHeader({
         )}
         {/* Pushes the controls right while they fit beside the title; when
             they wrap to their own line they start at the left. */}
-        {compact && (controls || onOpenDetails) ? <div aria-hidden="true" className="min-w-0 flex-1 basis-0" /> : null}
-        {controls || onOpenDetails ? (
+        {compact && (threads || controls || onOpenDetails) ? <div aria-hidden="true" className="min-w-0 flex-1 basis-0" /> : null}
+        {threads || controls || onOpenDetails ? (
           <HeaderItem className={cn("flex flex-wrap items-center gap-1.5", !compact && "min-h-8")}>
+            {threads ? <AssistantThreadsSlot /> : null}
             {controls}
             {detailsButton}
           </HeaderItem>

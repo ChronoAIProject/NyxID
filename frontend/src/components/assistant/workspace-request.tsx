@@ -10,7 +10,6 @@ import { formatDateTime } from "@/lib/utils";
 import type { WorkspaceRequest } from "@/schemas/workspace-request";
 import { remainingLabel, URGENT_THRESHOLD_MS } from "./blocks/approval-card";
 import { AssistantButton as Button } from "./ui/button";
-import { ASSISTANT_PAGE_WIDTH } from "./ui/surfaces";
 import { RequestEntry } from "./workspace-request-entry";
 import { DecisionButton, PopupDone } from "./workspace-decision-button";
 
@@ -98,7 +97,7 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
     declined: t("Declined"), expired: t("Expired"), failed: t("Failed"),
   };
 
-  return <div className={`w-full [overflow-wrap:anywhere] sm:pt-2.5 ${ASSISTANT_PAGE_WIDTH}`}>
+  return <div className="w-full [overflow-wrap:anywhere] sm:pt-2.5">
     <header className={compact ? "mb-4" : "mb-8"}>
       {!compact && <div className="mb-3 flex items-center gap-2.5 type-assistant-eyebrow text-faint after:h-px after:w-7 after:bg-line-strong">
         {t("Workspace · Approvals")}

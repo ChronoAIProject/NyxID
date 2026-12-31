@@ -16,7 +16,6 @@ import { appointment, workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { Capacity, CapacityVisible, ServiceWait } from "@/components/assistant/workspace-capacity";
 import { WorkspaceCmaAgents } from "@/components/assistant/workspace-cma-agents";
 import { WorkCost, WorkSearch, WorkTime } from "@/components/assistant/workspace-work";
-import { WORKSPACE_TAB_WIDTH } from "@/components/assistant/ui/surfaces";
 import { WorkspaceStop } from "@/components/assistant/workspace-stop";
 import { WorkspaceReply } from "@/components/assistant/workspace-guidance";
 import { WorkReview } from "@/components/assistant/workspace-reviews";
@@ -244,8 +243,7 @@ export function WorkspacesPage() {
       <Workspace board={{ ...session, workspace }} recurring />
     </RecurringReview></WorkspaceChats>;
   }
-  const width = workspace ? WORKSPACE_TAB_WIDTH : "max-w-5xl";
-  return <WorkspaceChats><div className={`mx-auto w-full space-y-6 [overflow-wrap:anywhere] ${width}`}>
+  return <WorkspaceChats><div className="space-y-6 [overflow-wrap:anywhere]">
     {setup && <PendingSetups key={JSON.stringify([user,session.revision,workspace])} owner={user} revision={session.revision} workspace={workspace} />}
     {workspace ? <Workspace key={JSON.stringify([user,session.revision,workspace])} board={{ ...session, workspace }} item={item} /> : <Directory key={JSON.stringify(session)} session={session} />}
   </div></WorkspaceChats>;
@@ -275,7 +273,7 @@ export function WorkspaceAgentPage() {
   const revision = getAssistantIdentityRevision();
   const returnLink = useReturnLink(user, revision, client_id, return_to);
   if (!user) return null;
-  return <div className="mx-auto w-full max-w-xl space-y-5 [overflow-wrap:anywhere]">
+  return <div className="space-y-5 [overflow-wrap:anywhere]">
     <h1 className={heading}>{translateUi("Agent details")}</h1>
     {engine && agent && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(agent) && (tab === "overview" || tab === "skills")
       ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
@@ -302,7 +300,7 @@ export function WorkspaceSharePage() {
     : !enabled || (!cma && (!sharing || !engine))
       ? translateUi("Agent sharing isn’t enabled for your account. Ask a NyxID administrator to enable it.")
       : null;
-  return <div className="mx-auto w-full max-w-xl space-y-5 [overflow-wrap:anywhere]">
+  return <div className="space-y-5 [overflow-wrap:anywhere]">
     {enabled && <Back>{translateUi("Workspaces")}</Back>}
     <h1 className={heading}>{translateUi("Workspace sharing")}</h1>
     {message || !workspace ? <><p role="alert">{message}</p>{returnLink}</>
@@ -611,7 +609,7 @@ function BoardView({ board, refused, work, item, recurring, initial, workspace, 
           board={board} work={work} agents={agents} departments={departments} who={who} label={label} problem={problem}
           reason={(entry) => [waitFor(entry, picker), offlineAssignee(entry, picker)].filter(Boolean).join(" · ")}
           approves={(entry) => !!picker.member && approver(entry, picker)?.id === picker.member} />
-      </Suspense> : <div className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_16rem]">
+      </Suspense> : <div className="@container"><div className="grid items-start gap-8 @min-[680px]:grid-cols-[minmax(0,1fr)_16rem]">
         <div className="min-w-0 space-y-6">
           <RecurringWork board={board} initialOpen={recurring} agents={agents} departments={departments} who={who} label={label}
             coordinator={workspace.coordinator} member={picker.member} manage={manage} participant={participant} writable={writable} />
@@ -645,7 +643,7 @@ function BoardView({ board, refused, work, item, recurring, initial, workspace, 
               <Feedback query={waits} /><More query={waits} />
             </section>}
         </div>
-        <aside className="min-w-0 lg:border-l lg:border-hairline lg:pl-6">
+        <aside className="min-w-0 @min-[680px]:border-l @min-[680px]:border-hairline @min-[680px]:pl-6">
           <Departments board={board} editable={writable && manage} departments={departments}
             agents={agents} who={who} owners={labels.lines} />
           <h2 className="mb-2 type-section-heading">{translateUi("Agents")}</h2>
@@ -701,7 +699,7 @@ function BoardView({ board, refused, work, item, recurring, initial, workspace, 
           </details>}
           <More query={agents} /><More query={connections} />
         </aside>
-      </div>}
+      </div></div>}
     </>}
     </WorkspaceChatDirectory>
   </>;
@@ -1148,59 +1146,61 @@ function Detail({ board, id, picker, writable, identity }: { board: Board; id: s
       {writable && item.status === "waiting" && item.waiting_for?.type === "authorization" && item.resume_run &&
         <ResumeWork key={item.resume_run} board={board} picker={picker} item={item} run={item.resume_run} />}
     </header>
-    <div className="grid gap-8 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
-      <div className="min-w-0 space-y-6">
-        <section className="space-y-2">
-          <h2 className="type-section-heading">{translateUi("Goal")}</h2>
-          <WorkspaceText text={item.goal} />
-          {item.acceptance_criteria.length > 0 && <ul className="list-disc space-y-1 pl-5 text-14">
-            {item.acceptance_criteria.map((line, i) => <li key={i}><WorkspaceText text={line} className="text-14" /></li>)}
-          </ul>}
-        </section>
-        {(item.result || item.failure) && <section className="space-y-2 rounded-lg bg-overlay p-4">
-          <h2 className="type-section-heading">{item.failure?.code === "cannot_complete"
-            ? translateUi("The agent couldn’t complete this work") : translateUi("Result")}</h2>
-          <WorkspaceText text={item.failure ? failureMessage(item.failure) : item.result!.summary} />
-        </section>}
-        <ReportedFacts item={item} />
-        {ask && <Feedback question query={selected} />}
-        <Section title={translateUi("Questions and reviews")} query={questions} empty={translateUi("No questions yet.")}>
-          {rows.map((q) => <Ask key={q.id} itemKey={item.key} now={now} linked={q.id === ask} board={board} question={q} picker={picker} unknownReview={item.unknown_review}
-            dialog={{ open: activeAsk === q.id, onOpen: value => setActiveAsk(value ? q.id : undefined) }}
-            answerable={picker.canRespond() && open && !!member && q.state === "open" && q.to.type === "member" && q.to.id === member} />)}
-        </Section>
-        <Discussion key={comment} board={board} item={item} start={comment} picker={picker} open={open}
-          writable={writable} canRestart={!!(canPlan && canStart && item.status === "failed")} />
-        {writable && <WorkspaceReply board={board} item={item} agent={worker} problem={problem} closed={!open} hasAgent={!!workerId} runningHere={runningHere}
-          recipients={picker.agents.rows.filter(a => a.state === "active" || a.state === "paused")
-            .map(a => ({ id: a.id, name: who({ type: "agent", id: a.id }) }))} more={<More query={picker.agents} />}
-          onGuidance={row => setSent(current => [row, ...current.filter(m => m.id !== row.id)])} />}
-        <Section title={translateUi("Messages")} query={messages} empty={translateUi("No messages yet.")}
-          recent={sent.map(m => messageRow(listed.get(m.id) ?? m))}>
-          {messages.rows.filter(m => !recent.has(m.id)).map(messageRow)}
-        </Section>
-      </div>
-      <div className="min-w-0 space-y-6">
-        <Section title={translateUi("Plan parts")} query={parts} empty={translateUi("No plan parts yet.")}>
-          {parts.rows.map((part) => <ItemLink key={part.id} item={part} writable={writable} board={board} picker={picker} />)}
-        </Section>
-        {item.cost && <section className="space-y-3 border-t border-hairline pt-5">
-          <h2 className="type-section-heading">{translateUi("Costs")}</h2>
-          <WorkCost cost={item.cost} unit={picker.workspace.spend_unit} />
-        </section>}
-        <Section title={translateUi("Runs")} query={runs} empty={translateUi("No runs yet.")}>
-          {runs.rows.map((run) => <div key={run.id} className="space-y-1">
-            <p className="type-secondary-emphasis">{who(run.holder)} · {label(run.state)}</p>
-            {run.started_at && <p className={secondary}>{date(run.started_at)}</p>}
-            <ModelLabel model={run.model} />
-            {run.progress && <p className={prose}>{run.progress.percent != null && `${run.progress.percent}% · `}{run.progress.message}</p>}
-            {run.note && <WorkspaceText text={run.note} />}
-            {run.result && <WorkspaceText text={run.result.summary} />}
-            {run.failure?.code === "cannot_complete" && <p className="type-secondary-emphasis">{translateUi("The agent couldn’t complete this work")}</p>}
-            {run.failure && <WorkspaceText text={failureMessage(run.failure)} />}
-          </div>)}
-        </Section>
-        {writable && open && <Change board={board} kind="cancel" item={item} picker={picker} target={id} />}
+    <div className="@container">
+      <div className="grid gap-8 @min-[680px]:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+        <div className="min-w-0 space-y-6">
+          <section className="space-y-2">
+            <h2 className="type-section-heading">{translateUi("Goal")}</h2>
+            <WorkspaceText text={item.goal} />
+            {item.acceptance_criteria.length > 0 && <ul className="list-disc space-y-1 pl-5 text-14">
+              {item.acceptance_criteria.map((line, i) => <li key={i}><WorkspaceText text={line} className="text-14" /></li>)}
+            </ul>}
+          </section>
+          {(item.result || item.failure) && <section className="space-y-2 rounded-lg bg-overlay p-4">
+            <h2 className="type-section-heading">{item.failure?.code === "cannot_complete"
+              ? translateUi("The agent couldn’t complete this work") : translateUi("Result")}</h2>
+            <WorkspaceText text={item.failure ? failureMessage(item.failure) : item.result!.summary} />
+          </section>}
+          <ReportedFacts item={item} />
+          {ask && <Feedback question query={selected} />}
+          <Section title={translateUi("Questions and reviews")} query={questions} empty={translateUi("No questions yet.")}>
+            {rows.map((q) => <Ask key={q.id} itemKey={item.key} now={now} linked={q.id === ask} board={board} question={q} picker={picker} unknownReview={item.unknown_review}
+              dialog={{ open: activeAsk === q.id, onOpen: value => setActiveAsk(value ? q.id : undefined) }}
+              answerable={picker.canRespond() && open && !!member && q.state === "open" && q.to.type === "member" && q.to.id === member} />)}
+          </Section>
+          <Discussion key={comment} board={board} item={item} start={comment} picker={picker} open={open}
+            writable={writable} canRestart={!!(canPlan && canStart && item.status === "failed")} />
+          {writable && <WorkspaceReply board={board} item={item} agent={worker} problem={problem} closed={!open} hasAgent={!!workerId} runningHere={runningHere}
+            recipients={picker.agents.rows.filter(a => a.state === "active" || a.state === "paused")
+              .map(a => ({ id: a.id, name: who({ type: "agent", id: a.id }) }))} more={<More query={picker.agents} />}
+            onGuidance={row => setSent(current => [row, ...current.filter(m => m.id !== row.id)])} />}
+          <Section title={translateUi("Messages")} query={messages} empty={translateUi("No messages yet.")}
+            recent={sent.map(m => messageRow(listed.get(m.id) ?? m))}>
+            {messages.rows.filter(m => !recent.has(m.id)).map(messageRow)}
+          </Section>
+        </div>
+        <div className="min-w-0 space-y-6">
+          <Section title={translateUi("Plan parts")} query={parts} empty={translateUi("No plan parts yet.")}>
+            {parts.rows.map((part) => <ItemLink key={part.id} item={part} writable={writable} board={board} picker={picker} />)}
+          </Section>
+          {item.cost && <section className="space-y-3 border-t border-hairline pt-5">
+            <h2 className="type-section-heading">{translateUi("Costs")}</h2>
+            <WorkCost cost={item.cost} unit={picker.workspace.spend_unit} />
+          </section>}
+          <Section title={translateUi("Runs")} query={runs} empty={translateUi("No runs yet.")}>
+            {runs.rows.map((run) => <div key={run.id} className="space-y-1">
+              <p className="type-secondary-emphasis">{who(run.holder)} · {label(run.state)}</p>
+              {run.started_at && <p className={secondary}>{date(run.started_at)}</p>}
+              <ModelLabel model={run.model} />
+              {run.progress && <p className={prose}>{run.progress.percent != null && `${run.progress.percent}% · `}{run.progress.message}</p>}
+              {run.note && <WorkspaceText text={run.note} />}
+              {run.result && <WorkspaceText text={run.result.summary} />}
+              {run.failure?.code === "cannot_complete" && <p className="type-secondary-emphasis">{translateUi("The agent couldn’t complete this work")}</p>}
+              {run.failure && <WorkspaceText text={failureMessage(run.failure)} />}
+            </div>)}
+          </Section>
+          {writable && open && <Change board={board} kind="cancel" item={item} picker={picker} target={id} />}
+        </div>
       </div>
     </div>
   </>;

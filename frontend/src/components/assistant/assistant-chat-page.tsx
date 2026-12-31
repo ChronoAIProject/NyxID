@@ -1,7 +1,7 @@
 import { TextBlock } from "./blocks/text-block";
 import { sanitizeAssistantMessageContent } from "@/lib/assistant/chat-content";
 import { moodInputFor, settledReplyOf, useAgentMood } from "@/lib/assistant/use-agent-mood";
-import { usePublishAgentActivity, useRosterActivity } from "@/hooks/use-agent-activity";
+import { usePublishAgentActivity } from "@/hooks/use-agent-activity";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { conversationDisplayTitle } from "@/lib/assistant/channel-thread-presentation";
 import { translateUi } from "@/i18n/use-ui-translation";
@@ -18,6 +18,8 @@ import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import type { PreparedMicrophone } from "@/lib/microphone-capture";
 import { navigateWithBuildUpdate } from "@/lib/build-update-navigation";
 import { AssistantErrorNotice } from "./assistant-error-notice";
+import { AssistantThreadsSlot } from "./assistant-thread-menu";
+import { NewChatEmptyState } from "./new-chat-empty-state";
 import { assistantErrorSummary, withAssistantTrace } from "@/lib/assistant/request-error";
 import { isAdmittedSendError } from "@/lib/assistant/send-admission";
 import { parseAccountPanelSearch } from "@/lib/assistant/account-panel-search";
@@ -36,8 +38,6 @@ import {
   WaitingNote,
 } from "./nyxbot-agent-panels";
 import { AgentDetailsSheet } from "./nyxbot-agent-details";
-import { NewAgentDialog } from "./nyxbot-agent-forms";
-import { NewGroupDialog } from "./nyxbot-group-forms";
 import { NyxAgentGroupPage } from "./nyxbot-group-view";
 import { OrgGuestConversationPage } from "./org-guest-conversation-page";
 import { orgGuestConversationId } from "@/schemas/org-guest-conversation";
@@ -55,12 +55,10 @@ import { useNyxBotSettings } from "@/hooks/use-nyxbot-agents";
 import { NyxBotHome } from "./nyxbot-home";
 import { AgentAvatar } from "./nyxbot-agent-avatar";
 import { nyxBotOf, selectedAgentOf, useNyxBotAgents } from "@/hooks/use-nyxbot-agents";
-import { useNyxBotGroups } from "@/hooks/use-nyxbot-groups";
 import {
   agentHandle,
   agentTitle,
   effectiveAccessMode,
-  groupWithDisplayNames,
   withDisplayName,
 } from "@/lib/assistant/nyxbot-labels";
 import { nyxAgentTransport } from "@/lib/assistant/nyxagent-transport";
@@ -329,7 +327,6 @@ export function DirectAssistantChatPage() {
 
   return (
     <AssistantShell
-      resizableContent
       title={chat.session.title}
       sidebar={sidebar}
     >
@@ -574,11 +571,8 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
     });
   }, [navigate, search.mock, selectedId, user?.id, selectThread]);
   const agents = useNyxBotAgents();
-  const rosterActivityMood = useRosterActivity(agents.dataUpdatedAt);
-  const groups = useNyxBotGroups(!panel);
   // The agent whose details sheet was opened from the thread.
   const [detailsAgentId, setDetailsAgentId] = useState<string>();
-  const [creating, setCreating] = useState<"agent" | "group">();
   // The open thread's agent, else the agent in the URL, else NyxBot.
   const threadAgent = nyxAgentTransport.getConversation(selectedId)?.agent ?? undefined;
   const selectedAgent = selectedAgentOf(agents.data?.agents, threadAgent?.id, search.agent);
@@ -1097,6 +1091,7 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
   const threadPanels = !showHome ? (
     <ThreadPanels>
       <ThreadHeader
+        threads={!panel}
         name={headerAgent ? agentName : reviewHeaderName}
         handle={headerNamed ? agentHandle(headerNamed) : undefined}
         kind={headerAgent?.kind ?? "nyxbot"}
@@ -1145,6 +1140,8 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
   if (restricted) return (
     <ThreadFrame embedded={!!panel} title={agentName} sidebar={sidebar}>
       <div className="space-y-3 p-4">
+        {/* Someone who governs the agent can still read its guests' chats. */}
+        {panel ? null : <AssistantThreadsSlot />}
         <p role="status">{translateUi("Chat access is restricted.")}</p>
         {restrictedAgentId && <Button variant="outline" onClick={() => setDetailsAgentId(restrictedAgentId)}>{translateUi("Agent details")}</Button>}
       </div>
@@ -1163,7 +1160,6 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
   }
   return (
     <ThreadFrame embedded={!!panel}
-      resizableContent
       aside={machineOpen && wideScreen ? (
         <MachinePane
           conversationId={machineConversation}
@@ -1175,7 +1171,7 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
       cmaConversationId={reviewOnly ? undefined : chat.session.conversationId}
       asidePercent={machinePercent}
       onAsidePercentChange={setMachinePercent}
-      title={showHome ? translateUi("Home") : chat.session.title}
+      title={showHome ? translateUi("New chat") : chat.session.title}
       displayTitle={showHome ? undefined : displayTitle}
       contentTitle={desktop}
       titleKey={selectedId}
@@ -1242,25 +1238,6 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
             navigateTo({});
           }}
         />
-        {creating === "agent" ? (
-          <NewAgentDialog
-            onClose={() => setCreating(undefined)}
-            onCreated={(created) => {
-              setCreating(undefined);
-              navigateTo({ c: created.home_conversation_id });
-            }}
-          />
-        ) : null}
-        {creating === "group" ? (
-          <NewGroupDialog
-            agents={agents.data?.agents ?? []}
-            onClose={() => setCreating(undefined)}
-            onCreated={(group) => {
-              setCreating(undefined);
-              navigateTo({ g: group.id });
-            }}
-          />
-        ) : null}
         {introOpen && onboarding.data ? (
           <FirstRunIntro
             open
@@ -1280,19 +1257,11 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
           <NyxBotHome
             userName={user?.display_name ?? undefined}
             agents={agents.data?.agents ?? []}
-            activityMood={rosterActivityMood}
             agentsLoading={agents.isPending}
-            groups={(groups.data ?? []).map((group) =>
-              groupWithDisplayNames(group, agents.data?.agents),
-            )}
             bottomInset={homeComposerSlot ? 0 : composerHeight}
             composerSlot={setHomeComposerSlot}
             onChat={(agent) => navigateTo({ agent: agent.id })}
             onOpenConversation={(id) => go(id)}
-            onOpenGroup={(id) => navigateTo({ g: id })}
-            onNewGroup={() => setCreating("group")}
-            onNewAgent={() => setCreating("agent")}
-            onManageMemory={() => navigateTo({ details: "memory" })}
             nextSteps={onboarding.data?.recommendations}
             suggestionsHidden={onboarding.data?.suggestions_hidden}
             suggestionsPending={hideSuggestions.isPending || showSuggestions.isPending}
@@ -1459,10 +1428,11 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
                   : chat.runMessageId
               }
               emptyDescription={
-                headerAgent?.kind === "specialist"
-                  ? translateUi("Talk to {{value1}} directly. It handles your request itself, remembers across its threads, and tells you if it needs access you have not granted.", { value1: agentName })
-                  : "See your connected services, connect a new one, " +
-                    "set up a channel bot, or check approvals."
+                <NewChatEmptyState
+                  agent={headerAgent}
+                  name={agentName}
+                  onWrite={reviewOnly || destroyed || channelPlatform ? undefined : () => setFocusRequest((value) => value + 1)}
+                />
               }
             />
             </ReplyAvatarContext>

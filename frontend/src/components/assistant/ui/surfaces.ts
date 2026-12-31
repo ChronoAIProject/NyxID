@@ -27,9 +27,15 @@ export const ASSISTANT_QUIET_BOX =
 export const ASSISTANT_ROW_PRESS =
   "transition-[background-color,transform,translate,scale] duration-150 ease-out-strong active:scale-[0.985] active:duration-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep";
 
+/** The small quiet controls under a row of chips (arrows, Hide): 28px high, 12px text. */
+export const ASSISTANT_CHIP_CONTROL =
+  "h-7 min-h-7 min-w-7 rounded-md text-12 text-faint [&_svg]:size-3.5";
+
 /** The light scrim behind an assistant side panel (no blur), shared by every right-hand panel. */
 export const ASSISTANT_PANEL_SCRIM = "backdrop-blur-none bg-[rgba(23,23,26,0.16)]";
 
-/** Page width for list pages (Learn, Automations, Machines, Plugins, Approvals). */
-export const ASSISTANT_PAGE_WIDTH = "max-w-[1000px]";
-export const WORKSPACE_TAB_WIDTH = "max-w-[104rem]";
+/**
+ * The one content column of the Assistant: Home, chats, crews and every
+ * workspace page share the person's saved width (`ChatContentLayout`).
+ */
+export const ASSISTANT_CONTENT_WIDTH = "mx-auto w-full max-w-[var(--chat-content-width,758px)]";

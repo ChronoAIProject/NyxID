@@ -30,25 +30,10 @@
   transform: rotate(-18deg);
 }
 
-.assistant-threads-column {
-  display: none;
-  min-height: 0;
-  flex-shrink: 0;
-  /* 300 px at every width it shows (DESIGN.md "Assistant shell"). */
-  width: 300px;
-  margin-top: 10px;
-  margin-bottom: 8px;
-  border: 1px solid var(--color-line);
-  /* The chat slab owns the shared divider. */
-  border-right: 0;
-  border-radius: 18px 0 0 18px;
-  overflow: hidden;
-  background: var(--color-slab);
-}
-
-@media (min-width: 960px) {
-  .assistant-threads-column:not(:empty) { display: block; }
-  .assistant-threads-column:not(:empty) + div > main { border-top-left-radius: 0; border-bottom-left-radius: 0; }
+/* Workspace pages use the chat's side gutters, so the width grips meet their
+   content (`ChatContentLayout`). */
+@media (min-width: 768px) {
+  .shell-page-content[data-content-scroll] { padding-inline: calc(var(--spacing) * 10); }
 }
 
 .assistant-agent-row {

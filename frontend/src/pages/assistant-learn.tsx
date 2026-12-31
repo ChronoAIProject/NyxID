@@ -4,7 +4,7 @@ import { ArrowDown, ArrowRight, BookOpen, Compass, RefreshCw } from "lucide-reac
 import { EmptyNote, Section } from "@/components/assistant/plugin-grid";
 import { PLUGIN_ICON_TILE } from "@/components/assistant/plugin-side-panel";
 import { AssistantButton } from "@/components/assistant/ui/button";
-import { ASSISTANT_BOX, ASSISTANT_PAGE_WIDTH, ASSISTANT_ROW_PRESS, ASSISTANT_SOLID_BOX } from "@/components/assistant/ui/surfaces";
+import { ASSISTANT_BOX, ASSISTANT_ROW_PRESS, ASSISTANT_SOLID_BOX } from "@/components/assistant/ui/surfaces";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { type SkillTemplate } from "@/lib/assistant/skill-templates";
@@ -84,7 +84,7 @@ export function AssistantLearnPage() {
   };
 
   return (
-    <div key={owner} ref={root} className={cn(ASSISTANT_PAGE_WIDTH, "pt-2.5 pb-4 text-foreground")}>
+    <div key={owner} ref={root} className="pt-2.5 pb-4 text-foreground">
       <header className="mb-8">
         <p className="mb-3 flex items-center gap-2.5 type-assistant-eyebrow text-faint after:h-px after:w-7 after:bg-line-strong">
           {t("Workspace · Learn")}

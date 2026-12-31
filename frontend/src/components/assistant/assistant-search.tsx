@@ -15,6 +15,7 @@ import {
   CalendarClock,
   ChartNoAxesCombined,
   House,
+  SquarePen,
   KeyRound,
   LayoutGrid,
   MessageCircle,
@@ -202,7 +203,9 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
       ]
     : [];
   const pages: Entry[] = [
-    { id: "page:home", label: translateUi("Home"), icon: House, run: () => go("/assistant") },
+    nyxagentEnabled
+      ? { id: "page:home", label: translateUi("New chat"), icon: SquarePen, keywords: ["home"], run: () => go("/assistant") }
+      : { id: "page:home", label: translateUi("Home"), icon: House, run: () => go("/assistant") },
     { id: "page:learn", label: translateUi("Learn"), icon: BookOpen, keywords: ["templates"], run: () => go("/assistant/learn") },
     { id: "page:plugins", label: translateUi("Plugins"), icon: LayoutGrid, run: () => go("/assistant/plugins") },
     { id: "page:approvals", label: translateUi("Approvals"), icon: ShieldCheck, run: () => go("/assistant/approvals") },

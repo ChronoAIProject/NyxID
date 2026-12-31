@@ -5,7 +5,7 @@ import { useAssistantViewport } from "@/hooks/use-assistant-viewport";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { ThreadTitle } from "@/components/assistant/thread-title";
 import {
-  createContext, useCallback, useContext, useEffect, useId, useLayoutEffect,
+  createContext, useCallback, useContext, useEffect, useLayoutEffect,
   useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode,
 } from "react";
 import { getAssistantIdentityRevision, subscribeAssistantIdentity } from "@/lib/assistant/identity";
@@ -15,7 +15,7 @@ import { Link, useRouter } from "@tanstack/react-router";
 import { Menu, X } from "lucide-react";
 import { NyxidIcon } from "@/components/brand/nyxid-icon";
 import { SidebarRailContext } from "./sidebar-rail-context";
-import { AssistantThreadsContext, AssistantMobileThreadsContext } from "./assistant-threads-context";
+import { AssistantMobileThreadsContext, AssistantThreadsContext, AssistantThreadsSlotContext } from "./assistant-threads-context";
 import "./assistant-navigation.css";
 import { useAssistantLayoutStore } from "@/stores/assistant-layout-store";
 import { NyxidLogo } from "@/components/brand/nyxid-logo";
@@ -47,7 +47,6 @@ interface AssistantShellProps {
   readonly titleKey?: string;
   /** The content owns the visible title and rename control at every width. */
   readonly contentTitle?: boolean;
-  readonly resizableContent?: boolean;
   /** Preview cards docked beside chat on wide screens. */
   readonly aside?: ReactNode;
   readonly cmaOperations?: readonly CmaOperation[];
@@ -76,7 +75,6 @@ function AssistantShellLayout({
   onRenameTitle,
   titleKey,
   contentTitle = false,
-  resizableContent = false,
   aside,
   asidePercent,
   onAsidePercentChange,
@@ -114,11 +112,9 @@ function AssistantShellLayout({
             <div className="mx-3 my-3 max-h-[min(40dvh,50%)] min-h-0 shrink-0 overflow-y-auto">{cmaCards}</div>
           ) : null}
           <div className="min-h-0 flex-1">
-            {resizableContent ? (
-              <ChatGripSlotContext value={gripSlot}>
-                <ChatContentLayout>{children}</ChatContentLayout>
-              </ChatGripSlotContext>
-            ) : children}
+            <ChatGripSlotContext value={gripSlot}>
+              <ChatContentLayout>{children}</ChatContentLayout>
+            </ChatGripSlotContext>
           </div>
         </div>
         {hasPreview ? (
@@ -189,10 +185,6 @@ function AssistantFrame({ sidebar, headerActions, shellTitle, children }: Assist
   const desktop = useMediaQuery("(min-width: 768px)");
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [threadsSlot, setThreadsSlot] = useState<HTMLElement | null>(null);
-  const threadsId = useId();
-  // The threads panel stays beside the chat down to 960 px (mockup); below
-  // that an agent's threads fold into the sidebar instead.
-  const threadsScreen = useMediaQuery("(min-width: 960px)");
   const viewportRef = useAssistantViewport();
   useScrollFades(viewportRef);
   const savedSidebarWidth = useThemeStore((s) => s.sidebarWidths.assistant);
@@ -236,7 +228,8 @@ function AssistantFrame({ sidebar, headerActions, shellTitle, children }: Assist
   }, [mobileSidebarOpen]);
 
   return (
-    <AssistantThreadsContext value={threadsScreen ? threadsSlot : null}>
+    <AssistantThreadsContext value={threadsSlot}>
+    <AssistantThreadsSlotContext value={setThreadsSlot}>
     <AssistantDrawerDismissContext value={dismissDrawer}>
       <OverlayLayer layer={ASSISTANT_OVERLAY_BASE}>
         <div
@@ -338,7 +331,6 @@ function AssistantFrame({ sidebar, headerActions, shellTitle, children }: Assist
                 />
               </aside>
             )}
-            <aside id={threadsId} ref={setThreadsSlot} aria-label={translateUi("Threads")} className="assistant-threads-column" />
             {children}
           </div>
 
@@ -405,6 +397,7 @@ function AssistantFrame({ sidebar, headerActions, shellTitle, children }: Assist
         <AssistantAccountPanel />
       </OverlayLayer>
     </AssistantDrawerDismissContext>
+    </AssistantThreadsSlotContext>
     </AssistantThreadsContext>
   );
 }

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { Pause, Play } from "lucide-react";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
+import { prefersStill, usePrefersStill } from "@/hooks/use-prefers-still";
 import { BAYER, DITHER_CELL } from "@/lib/ordered-dither";
 
 /*
@@ -14,13 +15,6 @@ import { BAYER, DITHER_CELL } from "@/lib/ordered-dither";
 const MARK_SRC = "/nyxid-icon-white.svg";
 
 type Rgb = readonly [number, number, number];
-
-function prefersStill(): boolean {
-  return (
-    (typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) ||
-    document.documentElement.classList.contains("motion-reduce")
-  );
-}
 
 function hexToRgb(value: string): Rgb {
   const hex = value.trim().replace("#", "");
@@ -42,7 +36,7 @@ export function SigninArt({
   useUiTranslation();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [paused, setPaused] = useState(false);
-  const [still, setStill] = useState(prefersStill);
+  const still = usePrefersStill();
   const pausedRef = useRef(paused);
   const resumeRef = useRef<() => void>(() => {});
 
@@ -50,19 +44,6 @@ export function SigninArt({
     pausedRef.current = paused;
     if (!paused) resumeRef.current();
   }, [paused]);
-
-  useEffect(() => {
-    if (typeof window.matchMedia !== "function") return;
-    const media = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const update = () => setStill(prefersStill());
-    media.addEventListener("change", update);
-    const classes = new MutationObserver(update);
-    classes.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
-    return () => {
-      media.removeEventListener("change", update);
-      classes.disconnect();
-    };
-  }, []);
 
   useEffect(() => {
     const canvas = canvasRef.current;

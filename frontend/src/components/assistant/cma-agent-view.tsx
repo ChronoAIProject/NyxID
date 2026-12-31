@@ -112,7 +112,7 @@ export function CmaAgentView({
   if (!enabled)
     return <p role="status">{translateUi("CMA execution is not enabled for this account.")}</p>;
   return (
-    <div className="mx-auto flex h-full min-h-0 w-full max-w-5xl flex-col gap-4">
+    <div className="flex h-full min-h-0 w-full flex-col gap-4">
       <header className="flex shrink-0 items-start gap-3">
         <span className="mt-1 flex size-10 shrink-0 items-center justify-center rounded-xl border border-hairline bg-card text-nyx-secondary-400">
           <Bot aria-hidden className="size-5" />

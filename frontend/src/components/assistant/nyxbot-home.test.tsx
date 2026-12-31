@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useState, type ComponentProps } from "react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AssistantAgent, AssistantGroup } from "@/schemas/assistant-nyxagent";
+import type { AssistantAgent } from "@/schemas/assistant-nyxagent";
 import { useAuthStore } from "@/stores/auth-store";
 import { AwayList, NyxBotHome } from "./nyxbot-home";
 
@@ -69,9 +69,8 @@ const suggestion = { id: "research", title: "Research a topic", description: "Ch
 function home(props: Partial<HomeProps> = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const base: HomeProps = {
-    userName: "Reader", agents: [], agentsLoading: false, groups: [], bottomInset: 0,
-    onChat: vi.fn(), onOpenConversation: vi.fn(), onOpenGroup: vi.fn(), onNewGroup: vi.fn(),
-    onNewAgent: vi.fn(), onManageMemory: vi.fn(), nextSteps: [suggestion], onStartNextStep: vi.fn(),
+    userName: "Reader", agents: [], agentsLoading: false, bottomInset: 0,
+    onChat: vi.fn(), onOpenConversation: vi.fn(), nextSteps: [suggestion], onStartNextStep: vi.fn(),
     onHideNextSteps: vi.fn(), onShowNextSteps: vi.fn(), ...props,
   };
   function Harness() {
@@ -158,7 +157,7 @@ it("leaves focus elsewhere and forgets a visibility control after focus moves aw
   const { base, rerender } = home();
   rerender(<NyxBotHome {...base} suggestionsHidden />);
   screen.getByRole("button", { name: "Show suggestions" }).focus();
-  const elsewhere = screen.getByRole("button", { name: "New agent" });
+  const elsewhere = screen.getByRole("link", { name: "All" });
   elsewhere.focus();
   rerender(<NyxBotHome {...base} suggestionsHidden={false} />);
   expect(elsewhere).toHaveFocus();
@@ -242,7 +241,7 @@ it.each([false, true])("preserves focus moved elsewhere while a suggestion reque
   const { settle } = pendingHome(false);
   await userEvent.click(screen.getByRole("button", { name: "Hide" }));
   expect(screen.getByRole("button", { name: "Undo" })).toHaveFocus();
-  const elsewhere = screen.getByRole("button", { name: "New agent" });
+  const elsewhere = screen.getByRole("link", { name: "All" });
   elsewhere.focus();
   settle(failed);
   expect(elsewhere).toHaveFocus();
@@ -311,7 +310,7 @@ it("has no restore row without recommendations", () => {
   expect(screen.queryByText("Suggestions are hidden.")).not.toBeInTheDocument();
 });
 
-it("keeps the greeting at rest and presents aggregate activity on static roster avatars", () => {
+it("keeps the greeting's face at rest while agents work", () => {
   useAuthStore.setState({ user: { capabilities: { enabled_features: ["assistant:avatars"] } } as never });
   const personal = { ...specialist(1), kind: "nyxbot" as const, name: "NyxBot", activity: [
     { conversation_id: "a", state: "waiting" as const },
@@ -322,15 +321,11 @@ it("keeps the greeting at rest and presents aggregate activity on static roster 
   const { container } = render(
     <QueryClientProvider client={new QueryClient()}>
       <NyxBotHome userName="Reader" agents={[personal, working]} agentsLoading={false}
-        groups={[]} bottomInset={0} onChat={vi.fn()} onOpenConversation={vi.fn()}
-        onOpenGroup={vi.fn()} onNewGroup={vi.fn()} onNewAgent={vi.fn()} onManageMemory={vi.fn()} />
+        bottomInset={0} onChat={vi.fn()} onOpenConversation={vi.fn()} />
     </QueryClientProvider>,
   );
   expect(container.querySelector('header [data-avatar-activity]')).not.toBeInTheDocument();
   expect(container.querySelector('header [data-avatar-state="idle"]')).toBeInTheDocument();
-  expect(container.querySelector('li [data-avatar-activity="working"]')).toBeInTheDocument();
-  expect(screen.getByText("Working")).toBeVisible();
-  expect(container.querySelector('li [data-avatar-renderer]')).not.toBeInTheDocument();
 });
 
 it.each([
@@ -350,32 +345,26 @@ it.each([
   }
 });
 
-it("groups interleaved agents and crews by owner, with creation under Personal", async () => {
-  const org = (index: number, id: string, name: string) => ({ ...specialist(index), owner_kind: "org" as const, owner_id: id, owner_name: name });
-  const crew = (name: string, owner?: AssistantGroup["owner"]) => ({
-    id: name, name, owner, members: [], lead_agent_id: "nyxbot", working_agent_ids: [], last_message_at: null, created_at: at(0), updated_at: at(0),
-  }) as unknown as AssistantGroup;
-  const { base } = home({
-    agents: [org(1, "org-z", "Zeta"), specialist(2), org(3, "org-a", "Acme"), org(4, "org-b", "Acme"), { ...specialist(5), kind: "nyxbot", name: "NyxBot" }],
-    groups: [
-      crew("Zeta crew", { type: "org", id: "org-z", name: "Zeta" }),
-      crew("My crew", { type: "personal", id: "me", name: "Me" }),
-      crew("Acme B crew", { type: "org", id: "org-b", name: "Acme" }),
-      crew("Acme A crew", { type: "org", id: "org-a", name: "Acme" }),
-    ],
-  });
-  const names = (suffix: string) => screen.getAllByRole("region", { name: new RegExp(`(Personal|Acme|Zeta) ${suffix}$`) }).map((region) => region.getAttribute("aria-label"));
-  expect(names("agents")).toEqual(["Personal agents", "Acme agents", "Acme agents", "Zeta agents"]);
-  expect(names("crews")).toEqual(["Personal crews", "Acme crews", "Acme crews", "Zeta crews"]);
-  const personal = within(screen.getByRole("region", { name: "Personal agents" }));
-  expect(personal.getByText("NyxBot").compareDocumentPosition(personal.getByText("agent-2"))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-  expect(screen.getAllByRole("button", { name: "Create new agent" })).toHaveLength(1);
-  expect(personal.getByRole("button", { name: "Create new agent" })).toBeVisible();
-  await userEvent.click(within(screen.getByRole("region", { name: "Zeta crews" })).getByRole("button", { name: "Open crew Zeta crew" }));
-  expect(base.onOpenGroup).toHaveBeenCalledWith("Zeta crew");
+it("keeps to the chat: no roster, crews, memory or approvals section", () => {
+  const { container } = home({ agents: [{ ...specialist(5), kind: "nyxbot", name: "NyxBot" }, specialist(2)] });
+  expect(screen.getAllByRole("heading", { level: 2 }).map((heading) => heading.textContent)).toEqual(["While you were away", "What's next"]);
+  expect(container.querySelector("aside")).toBeNull();
+  for (const name of [/crew/i, /create new agent/i, /manage/i]) expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
 });
 
-it("puts one still, inert dither behind the greeting", () => {
+it("keeps a waiting request in reach, before the replies", async () => {
+  const asking = { ...specialist(1), pending_requests: [{ id: "ask-1", kind: "confirmation", summary: "Send the invoice",
+    conversation_id: "nyxa-ask", created_at: at(1), expires_at: null }] } as unknown as AssistantAgent;
+  const { base } = home({ agents: [specialist(9), asking] });
+  const away = within(screen.getByRole("region", { name: "While you were away" }));
+  const rows = away.getAllByRole("listitem");
+  expect(rows[0]).toHaveTextContent("Send the invoice");
+  expect(rows[0]).toHaveTextContent("Needs a decision");
+  await userEvent.click(within(rows[0]!).getByRole("button"));
+  expect(base.onOpenConversation).toHaveBeenCalledWith("nyxa-ask");
+});
+
+it("puts one inert dither behind the greeting", () => {
   const { container } = home();
   const art = container.querySelector("header canvas[data-home-dither]")!;
   expect(art).toHaveAttribute("aria-hidden", "true");
@@ -385,16 +374,24 @@ it("puts one still, inert dither behind the greeting", () => {
 
 it.each([
   // Room beside the greeting: the picture ends 24px before the widest line.
-  { layout: "wide", header: 1086, greeting: 668, date: 230, right: 1086 - 668 - 24, bottom: 150 },
+  { layout: "wide", header: 1086, greeting: 668, date: 230, margin: 0, right: 1086 - 668 - 24, bottom: 150, outside: 0 },
+  // The default column leaves too little, so the page's empty margin helps.
+  { layout: "margin", header: 758, greeting: 600, date: 230, margin: 160, right: 758 - 600 - 24 + 160, bottom: 150, outside: 160 },
   // None: it moves up beside the date, above the greeting.
-  { layout: "narrow", header: 358, greeting: 358, date: 235, right: 358 - 235 - 24, bottom: 20 },
-])("fits the dither in the space the text leaves free, faded at every edge ($layout)", ({ header, greeting, date, right, bottom }) => {
+  { layout: "narrow", header: 358, greeting: 358, date: 235, margin: 0, right: 358 - 235 - 24, bottom: 20, outside: 0 },
+])("fits the dither in the space the text leaves free, faded at every edge ($layout)", ({ header, greeting, date, margin, right, bottom, outside }) => {
   const cells: [number, number][] = [];
   const measure = (name: "clientWidth" | "clientHeight" | "offsetWidth" | "offsetHeight" | "offsetTop", value: (tag: string) => number) =>
     vi.spyOn(HTMLElement.prototype, name, "get").mockImplementation(function (this: HTMLElement) { return value(this.tagName); });
   const spies = [
-    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ fillRect: (x: number, y: number) => cells.push([x, y]) } as never),
-    measure("clientWidth", () => header),
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ clearRect: vi.fn(), fillRect: (x: number, y: number) => cells.push([x, y]) } as never),
+    // The scroller is wider than the column by a margin on each side.
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (this: HTMLElement) {
+      return this.matches("[data-chat-transcript]") ? header + 2 * margin : header;
+    }),
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return this.matches("[data-chat-transcript]") ? new DOMRect(0, 0, header + 2 * margin, 600) : new DOMRect(margin, 0, header, 150);
+    }),
     measure("clientHeight", () => 150),
     measure("offsetWidth", (tag) => (tag === "H1" ? greeting : tag === "P" ? 300 : date)),
     measure("offsetHeight", () => 20),
@@ -402,7 +399,8 @@ it.each([
   ];
   try {
     const { container } = home();
-    const { width, height } = container.querySelector<HTMLCanvasElement>("canvas[data-home-dither]")!;
+    const { width, height, style } = container.querySelector<HTMLCanvasElement>("canvas[data-home-dither]")!;
+    expect(parseFloat(style.right)).toBe(outside ? -outside : 0);
     expect(width * 3).toBeLessThanOrEqual(right);
     expect(height * 3).toBeLessThanOrEqual(bottom + 34);
     expect(cells.length).toBeGreaterThan(20);
@@ -412,21 +410,83 @@ it.each([
   }
 });
 
+describe("the dither's motion", () => {
+  /** Runs `frames` animation frames, 100ms apart, and counts how often the picture is redrawn. */
+  function redraws(frames: number) {
+    let pending: FrameRequestCallback | undefined;
+    let now = performance.now();
+    const clearRect = vi.fn();
+    const spies = [
+      vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ clearRect, fillRect: vi.fn() } as never),
+      vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => { pending = callback; return 1; }),
+    ];
+    try {
+      home();
+      clearRect.mockClear();
+      for (let frame = 0; frame < frames; frame++) {
+        const run = pending;
+        pending = undefined;
+        now += 100;
+        run?.(now);
+      }
+      return clearRect.mock.calls.length;
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+  }
+
+  it("drifts while the page shows", () => {
+    expect(redraws(3)).toBe(3);
+  });
+
+  it("holds still with Settings' reduced motion", () => {
+    document.documentElement.classList.add("motion-reduce");
+    try {
+      expect(redraws(3)).toBe(0);
+    } finally {
+      document.documentElement.classList.remove("motion-reduce");
+    }
+  });
+
+  it("holds still with the system's reduced motion", () => {
+    const media = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      matches: query === "(prefers-reduced-motion: reduce)", media: query, addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    }) as never);
+    try {
+      expect(redraws(3)).toBe(0);
+    } finally {
+      media.mockRestore();
+    }
+  });
+});
+
 describe("the suggestion row", () => {
   /** Lays the row out: how wide the chips are, how wide the row and how far it is scrolled. */
   function layout(list: HTMLElement, { content, row, scrolled = 0 }: { content: number; row: number; scrolled?: number }) {
     const size = (element: Element, name: string, value: number) => Object.defineProperty(element, name, { configurable: true, value });
-    size(list.parentElement!, "clientWidth", row);
     size(list, "clientWidth", row);
     size(list, "scrollWidth", Math.max(content, row));
     list.scrollLeft = scrolled;
     fireEvent.scroll(list);
   }
 
-  it("has no arrows while every chip fits", () => {
+  /** The buttons on the line under the chips, in order. */
+  const controls = () => within(document.querySelector<HTMLElement>("[data-chip-controls]")!).getAllByRole("button")
+    .map((button) => button.getAttribute("aria-label") ?? button.textContent);
+
+  it("has no arrows while every chip fits, only Hide on the line below", () => {
     home();
-    layout(screen.getByRole("list", { name: "Suggested next steps" }), { content: 300, row: 300 });
-    expect(screen.queryByRole("button", { name: "More suggestions" })).not.toBeInTheDocument();
+    const list = screen.getByRole("list", { name: "Suggested next steps" });
+    layout(list, { content: 300, row: 300 });
+    expect(controls()).toEqual(["Hide"]);
+    expect(list.compareDocumentPosition(screen.getByRole("button", { name: "Hide" }))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  });
+
+  it("draws Hide like the arrows it follows", () => {
+    home();
+    layout(screen.getByRole("list", { name: "Suggested next steps" }), { content: 1000, row: 400 });
+    expect(controls()).toEqual(["Previous suggestions", "More suggestions", "Hide"]);
+    for (const name of controls()) expect(screen.getByRole("button", { name: name! })).toHaveClass("h-7", "min-h-7", "rounded-md", "text-12", "text-faint");
   });
 
   it("pages through chips that do not fit and keeps focus at each end", async () => {
@@ -450,11 +510,9 @@ describe("the suggestion row", () => {
     expect(previous).toHaveAttribute("aria-disabled", "false");
     await userEvent.click(previous);
     expect(scrollBy).toHaveBeenLastCalledWith({ left: -320 });
-    // Neither the arrows nor the row contain Hide: it keeps its own place.
-    expect(list.parentElement).not.toContainElement(screen.getByRole("button", { name: "Hide" }));
 
     layout(list, { content: 1000, row: 1000 });
-    expect(screen.queryByRole("button", { name: "More suggestions" })).not.toBeInTheDocument();
+    expect(controls()).toEqual(["Hide"]);
   });
 
   it("brings the whole chip into view on keyboard focus only", () => {

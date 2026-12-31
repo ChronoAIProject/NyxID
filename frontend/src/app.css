@@ -1664,13 +1664,6 @@ html.assistant-display [data-chat-index-target] {
   mask-composite: add, intersect, add;
 }
 
-/* While the open agent's row is pinned to the top of the list, rows slide
-   under it and a top fade would only dim it. Any other time the fade stays,
-   so rows never end in a hard cut. */
-[data-scroll-fade]:has([data-sticky-agent][data-stuck]) {
-  --scroll-fade-top: 0px;
-}
-
 /* On hover a muted icon takes its label's colour: when the text turns from
    grey to white, so does the icon. Coloured icons (active, status) keep
    theirs. Unlayered so it wins over the utility that greyed the icon. */

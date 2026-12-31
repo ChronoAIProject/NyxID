@@ -10,7 +10,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { PLUGIN_ICON_TILE, PluginSidePanel } from "./plugin-side-panel";
 import { AssistantButton } from "./ui/button";
 import { AssistantTab, AssistantTabList, AssistantTabPanel, AssistantTabs } from "./ui/tab-switcher";
-import { ASSISTANT_BOX, ASSISTANT_PAGE_WIDTH, ASSISTANT_ROW_PRESS, PLUGIN_CARD, PLUGIN_GRID } from "./ui/surfaces";
+import { ASSISTANT_BOX, ASSISTANT_ROW_PRESS, PLUGIN_CARD, PLUGIN_GRID } from "./ui/surfaces";
 import { ServiceIcon } from "@/components/service-icon";
 import { useCreateAssistantConnectLink } from "@/hooks/use-connect-links";
 import { useKeys } from "@/hooks/use-keys";
@@ -471,7 +471,7 @@ export function PluginsView({ agentId }: { readonly agentId?: string } = {}) {
   useUiTranslation();
   const [tab, setTab] = useState("connector");
   return (
-    <div className={cn(ASSISTANT_PAGE_WIDTH, "pt-2.5 pb-4")}>
+    <div className="pt-2.5 pb-4">
       <header className="mb-8">
         <p className="mb-3 flex items-center gap-2.5 type-assistant-eyebrow text-faint after:h-px after:w-7 after:bg-line-strong">
           {translateUi("Workspace · Plugins")}

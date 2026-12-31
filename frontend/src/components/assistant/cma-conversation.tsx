@@ -110,7 +110,7 @@ export function CmaConversation({
             setSeenActivity(activity);
         }}
       >
-        <div className="mx-auto max-w-3xl space-y-9">
+        <div className="mx-auto max-w-[var(--chat-content-width,48rem)] space-y-9">
           {historyControl}
           {entries.map(({ turn, events: turnEvents, date }, index) => (
             <Fragment key={turn.turn_sequence}>

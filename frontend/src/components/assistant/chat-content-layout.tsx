@@ -6,6 +6,11 @@ import { CHAT_CONTENT_WIDTH, clampChatContentWidth, useThemeStore } from "@/stor
 import { cn } from "@/lib/utils";
 import { ChatGripSlotContext, ChatHeaderAnimateContext, ChatHeaderCompactContext } from "./chat-header-context";
 
+/**
+ * The Assistant's content column (DESIGN.md "Assistant shell"). Home, chats,
+ * crews and workspace pages read one saved width here, and two grips change
+ * it. A narrow window shows less than the saved width without replacing it.
+ */
 export function ChatContentLayout({ children, resizable = true }: { readonly children: ReactNode; readonly resizable?: boolean }) {
   useUiTranslation();
   const savedWidth = useThemeStore((state) => state.chatContentWidth);
@@ -69,7 +74,7 @@ export function ChatContentLayout({ children, resizable = true }: { readonly chi
         if (composer) observer.observe(composer);
         else setComposerInset(null);
       }
-      const next = element!.querySelector<HTMLElement>("[data-chat-transcript]");
+      const next = element!.querySelector<HTMLElement>("[data-chat-transcript], [data-content-scroll]");
       if (next === transcript) return;
       if (transcript) observer.unobserve(transcript);
       transcript = next;
@@ -111,6 +116,10 @@ export function ChatContentLayout({ children, resizable = true }: { readonly chi
   function bound(value: number) {
     return Math.min(maximum, clampChatContentWidth(value));
   }
+  /** Saves a width the person chose; one that changes nothing on screen keeps a wider saved width. */
+  function save(value: number) {
+    if (value !== visibleWidth) setWidth(value);
+  }
 
   const layoutVars = {
     "--chat-content-width": `${width}px`,
@@ -139,14 +148,14 @@ export function ChatContentLayout({ children, resizable = true }: { readonly chi
             >
               <div
                 role="separator"
-                aria-label={side === "left" ? translateUi("Resize chat content from left") : translateUi("Resize chat content from right")}
+                aria-label={side === "left" ? translateUi("Resize content from left") : translateUi("Resize content from right")}
                 aria-orientation="vertical"
                 aria-valuemin={CHAT_CONTENT_WIDTH.min}
                 aria-valuemax={maximum}
                 aria-valuenow={visibleWidth}
                 aria-valuetext={`${visibleWidth} pixels`}
                 tabIndex={0}
-                title={translateUi("Drag to resize chat · double-click to reset")}
+                title={translateUi("Drag to resize content · double-click to reset")}
                 className="pointer-events-auto relative h-8 w-full touch-none cursor-col-resize outline-none"
                 onPointerDown={(event) => {
                   if (event.button !== 0 || drag.current) return;
@@ -163,8 +172,9 @@ export function ChatContentLayout({ children, resizable = true }: { readonly chi
                   setPreview(next);
                 }}
                 onPointerUp={(event) => {
-                  if (drag.current?.pointer !== event.pointerId) return;
-                  setWidth(drag.current.current);
+                  const end = drag.current;
+                  if (end?.pointer !== event.pointerId) return;
+                  if (end.current !== end.width) setWidth(end.current);
                   cancel();
                 }}
                 onPointerCancel={cancel}
@@ -175,10 +185,10 @@ export function ChatContentLayout({ children, resizable = true }: { readonly chi
                   const delta = { ArrowLeft: -16, ArrowRight: 16 }[event.key];
                   if (delta !== undefined) {
                     event.preventDefault();
-                    setWidth(bound(visibleWidth + delta * (side === "right" ? 1 : -1)));
+                    save(bound(visibleWidth + delta * (side === "right" ? 1 : -1)));
                   } else if (event.key === "Home" || event.key === "End") {
                     event.preventDefault();
-                    setWidth(event.key === "Home" ? CHAT_CONTENT_WIDTH.min : maximum);
+                    save(event.key === "Home" ? CHAT_CONTENT_WIDTH.min : maximum);
                   }
                 }}
               >

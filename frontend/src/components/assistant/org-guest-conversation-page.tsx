@@ -6,6 +6,8 @@ import { channelPlatformName } from "@/lib/assistant/nyxbot-labels";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { AssistantEngineSidebar } from "./assistant-engine-sidebar";
 import { AssistantShell } from "./assistant-shell";
+import { AssistantThreadsSlot } from "./assistant-thread-menu";
+import { ASSISTANT_CONTENT_WIDTH } from "./ui/surfaces";
 
 export function OrgGuestConversationPage({ id }: { readonly id: string }) {
   const { t } = useUiTranslation();
@@ -23,10 +25,13 @@ export function OrgGuestConversationPage({ id }: { readonly id: string }) {
         guestAgentId={pages?.[0]?.conversation.agent_id}
         onNewChat={() => go()} onSelect={go} onDelete={() => undefined} />
     }>
-      <div className="assistant-scrollbar h-full overflow-y-auto">
-        <div className="mx-auto max-w-3xl space-y-5 px-4 py-6">
+      <div data-content-scroll="" className="assistant-scrollbar h-full overflow-y-auto px-4 sm:px-6 md:px-10">
+        <div className={`${ASSISTANT_CONTENT_WIDTH} space-y-5 py-6`}>
           <header className="border-b border-hairline pb-4">
-            <h1 className="type-card-title">{t("Read-only guest conversation")}</h1>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h1 className="type-card-title">{t("Read-only guest conversation")}</h1>
+              <AssistantThreadsSlot />
+            </div>
             {source ? (
               <p className="mt-1 type-secondary text-text-tertiary">
                 {[source.parent_title ?? source.chat_title, channelPlatformName(source.platform), source.bot_label].filter(Boolean).join(" · ")}

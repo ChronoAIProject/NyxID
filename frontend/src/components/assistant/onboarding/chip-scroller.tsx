@@ -1,31 +1,35 @@
-import { useEffect, useId, useRef, useState, type FocusEvent, type ReactNode } from "react";
+import { useId, useLayoutEffect, useRef, useState, type FocusEvent, type ReactNode } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 import { cn } from "@/lib/utils";
 import { AssistantButton } from "../ui/button";
+import { ASSISTANT_CHIP_CONTROL } from "../ui/surfaces";
 
 /**
- * A row of chips that scrolls sideways (DESIGN.md "Assistant Home"). When the
- * chips do not fit, arrows after the row page through them; the edge that hides
+ * A row of chips that scrolls sideways (DESIGN.md "Assistant Home"), with a
+ * line of small controls under it. Only when the chips do not fit, two arrows
+ * there page through them; `controls` follow the arrows. The edge that hides
  * more fades through the shell's `data-scroll-fade`. Swipe, wheel and Tab work
- * as in any scroller, and the arrows sit beside the row, never over a chip.
+ * as in any scroller.
  */
-export function ChipScroller({ label, children }: { readonly label: string; readonly children: ReactNode }) {
+export function ChipScroller({ label, controls, children }: {
+  readonly label: string;
+  /** Always shown at the end of the control line, styled `ASSISTANT_CHIP_CONTROL`. */
+  readonly controls?: ReactNode;
+  readonly children: ReactNode;
+}) {
   useUiTranslation();
   const listId = useId();
-  const frameRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
   const [hidden, setHidden] = useState({ overflows: false, before: false, after: false });
 
-  useEffect(() => {
-    const frame = frameRef.current;
+  // Before paint, so the arrows' line never pushes the page down after it shows.
+  useLayoutEffect(() => {
     const list = listRef.current;
-    if (!frame || !list) return;
+    if (!list) return;
     function measure() {
       const next = {
-        // Against the frame, not the list: the arrows narrow the list, and
-        // must not be what makes the chips overflow.
-        overflows: list!.scrollWidth > frame!.clientWidth + 1,
+        overflows: list!.scrollWidth > list!.clientWidth + 1,
         before: list!.scrollLeft > 1,
         after: list!.scrollWidth - list!.clientWidth - list!.scrollLeft > 1,
       };
@@ -35,7 +39,6 @@ export function ChipScroller({ label, children }: { readonly label: string; read
     measure();
     list.addEventListener("scroll", measure, { passive: true });
     const resize = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
-    resize?.observe(frame);
     resize?.observe(list);
     for (const chip of list.children) resize?.observe(chip);
     return () => {
@@ -65,7 +68,7 @@ export function ChipScroller({ label, children }: { readonly label: string; read
       aria-controls={listId}
       // Stays focusable at the end of the row, so keyboard focus is not lost there.
       aria-disabled={!more}
-      className="aria-disabled:cursor-default aria-disabled:opacity-35 aria-disabled:hover:bg-transparent aria-disabled:hover:text-muted-foreground"
+      className={cn(ASSISTANT_CHIP_CONTROL, "aria-disabled:cursor-default aria-disabled:opacity-35 aria-disabled:hover:bg-transparent aria-disabled:hover:text-faint")}
       onClick={() => { if (more) page(direction); }}
     >
       {icon}
@@ -73,7 +76,7 @@ export function ChipScroller({ label, children }: { readonly label: string; read
   );
 
   return (
-    <div ref={frameRef} className="-ml-1 flex min-w-0 items-center gap-1">
+    <div className="-ml-1 min-w-0">
       <ul
         ref={listRef}
         id={listId}
@@ -84,16 +87,21 @@ export function ChipScroller({ label, children }: { readonly label: string; read
           // The padding leaves room for focus outlines; the scroll padding keeps
           // a revealed chip clear of the fade. `scroll-smooth` turns off with
           // reduced motion (app.css).
-          "flex min-w-0 flex-1 scroll-px-7 gap-2.5 overflow-x-auto scroll-smooth p-1",
+          "flex min-w-0 scroll-px-7 gap-2.5 overflow-x-auto scroll-smooth p-1",
           "[scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
         )}
       >
         {children}
       </ul>
-      {hidden.overflows ? (
-        <div className="flex shrink-0">
-          {arrow(-1, hidden.before, translateUi("Previous suggestions"), <ChevronLeft aria-hidden="true" />)}
-          {arrow(1, hidden.after, translateUi("More suggestions"), <ChevronRight aria-hidden="true" />)}
+      {hidden.overflows || controls ? (
+        <div data-chip-controls="" className="mt-0.5 flex items-center justify-end gap-1 pr-1">
+          {hidden.overflows ? (
+            <>
+              {arrow(-1, hidden.before, translateUi("Previous suggestions"), <ChevronLeft aria-hidden="true" />)}
+              {arrow(1, hidden.after, translateUi("More suggestions"), <ChevronRight aria-hidden="true" />)}
+            </>
+          ) : null}
+          {controls}
         </div>
       ) : null}
     </div>

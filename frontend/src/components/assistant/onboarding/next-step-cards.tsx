@@ -1,7 +1,7 @@
 import { onboardingText } from "../../../../../shared/onboardingCopy";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { useNyxAgentModels } from "@/hooks/use-nyxbot-agents";
@@ -25,6 +25,7 @@ export function NextStepCards({
   disabled,
   className,
   variant = "cards",
+  controls,
 }: {
   readonly steps: readonly NextStep[];
   readonly onStart: (step: NextStep) => void;
@@ -35,10 +36,12 @@ export function NextStepCards({
    * step in one list box; `chips` is Home's row of chips (DESIGN.md "Assistant Home").
    */
   readonly variant?: "cards" | "list" | "chips";
+  /** `chips` only: small controls on the line under the row, after its arrows. */
+  readonly controls?: ReactNode;
 }) {
   const enabled = useFeature(FEATURE_FLAG.OWN_MODEL_KEYS);
-  if (enabled) return <PersonalSteps steps={steps} onStart={onStart} disabled={disabled} className={className} variant={variant} />;
-  return <Cards steps={steps} onStart={onStart} disabled={disabled} className={className} variant={variant} />;
+  if (enabled) return <PersonalSteps steps={steps} onStart={onStart} disabled={disabled} className={className} variant={variant} controls={controls} />;
+  return <Cards steps={steps} onStart={onStart} disabled={disabled} className={className} variant={variant} controls={controls} />;
 }
 
 type Props = Parameters<typeof NextStepCards>[0];
@@ -64,7 +67,7 @@ function PersonalSteps(props: Props) {
   </>;
 }
 
-function Cards({steps, onStart, disabled, className, variant}:Props) {
+function Cards({steps, onStart, disabled, className, variant, controls}:Props) {
   const { i18n } = useUiTranslation();
   const text = (source: string) => onboardingText(i18n.resolvedLanguage, source);
   const [connecting, setConnecting] = useState<NextStep>();
@@ -75,7 +78,7 @@ function Cards({steps, onStart, disabled, className, variant}:Props) {
     const open = displayed.find((step) => step.id === connecting?.id);
     return (
       <div className={className}>
-        <ChipScroller label={translateUi("Suggested next steps")}>
+        <ChipScroller label={translateUi("Suggested next steps")} controls={controls}>
           {displayed.map((step) => (
             <li key={step.id} className="shrink-0">
               <button

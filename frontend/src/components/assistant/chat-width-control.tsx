@@ -15,7 +15,7 @@ export function ChatWidthControl() {
   return (
     <RangeControl
       label={translateUi(ACCOUNT_FIELD_LABELS.chatContentWidth)}
-      description={translateUi("Maximum width for messages and the composer. Smaller screens fit automatically.")}
+      description={translateUi("One width for New chat, chats, crews and every workspace page. Smaller screens fit automatically.")}
       saved={width}
       onChange={setWidth}
       {...CHAT_CONTENT_WIDTH}

@@ -5,8 +5,8 @@ import { ErrorBanner } from "@/components/shared/error-banner";
 import { useAccountPanel } from "@/hooks/use-account-panel";
 import { AssistantAccountMenu } from "@/components/assistant/assistant-account-menu";
 import { useContext, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { useShallow } from "zustand/react/shallow";
 import { createPortal } from "react-dom";
+import { ChatHeaderMenu } from "./assistant-thread-menu";
 import { AssistantThreadsContext } from "./assistant-threads-context";
 import { AssistantThreadList, ThreadChannelSummary } from "./assistant-thread-list";
 import { conversationChannelName, conversationChannelPlatform, conversationDisplayTitle } from "@/lib/assistant/channel-thread-presentation";
@@ -39,8 +39,6 @@ import {
   channelPlatformName,
   crewOwnerSections,
   crewSectionTitle,
-  splitChannelThreads,
-  type ChannelThreadGroup,
 } from "@/lib/assistant/nyxbot-labels";
 import { ChatKindIcon } from "@/components/assistant/nyxbot-channel-chats";
 import type { AssistantAgent, AssistantGroup } from "@/schemas/assistant-nyxagent";
@@ -48,7 +46,6 @@ import {
   Activity,
   BookOpen,
   Building2,
-  ChevronRight,
   ChevronsUpDown,
   FileText,
   Loader2,
@@ -56,6 +53,7 @@ import {
   MessageSquare,
   MessagesSquare,
   PencilLine,
+  SquarePen,
   Pin,
   PinOff,
   Plus,
@@ -132,16 +130,17 @@ const NAV_ROW =
   "assistant-ui flex w-full min-w-0 items-center gap-2.5 rounded-[10px] px-2.5 py-[7px] text-left transition-[background-color,color,transform,translate,scale] duration-150 ease-out-strong active:scale-[0.985] active:duration-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep motion-reduce:active:scale-100";
 const NAV_ROW_ON = "bg-lilac-soft type-row-title text-violet-deep";
 const NAV_ROW_OFF = "type-body text-muted-foreground hover:bg-overlay hover:text-foreground";
+/** "New chat" is an action as well as a page, so its open state stays neutral. */
+const NEW_CHAT_ON = "bg-overlay-strong type-row-title text-foreground";
 // Mockup icons: 18 px; the open page's icon turns violet with a soft tinted fill.
 const NAV_ICON = (on: boolean) =>
   cn("size-[18px] shrink-0", on ? "text-violet-deep [--nav-glyph-fill:color-mix(in_srgb,var(--color-violet)_22%,transparent)]" : "text-current");
-const LABEL_ROW = "flex min-h-0 items-center px-2.5 pt-3 pb-1.5 type-group-label uppercase tracking-[1.4px] text-faint";
+const LABEL_ROW = "flex min-h-0 items-center px-2.5 pt-2.5 pb-1 type-group-label uppercase tracking-[1.4px] text-faint";
 
 function GroupLabel({ children, action }: { readonly children: string; readonly action?: ReactNode }) {
   useUiTranslation();
   return (
-    // A label holding an action (PERSONAL AGENTS +) is 40 px, as in the mockup.
-    <div className={cn(LABEL_ROW, action && "pb-2.5")}>
+    <div className={LABEL_ROW}>
       <span className="min-w-0 flex-1 truncate">{children}</span>
       {action}
     </div>
@@ -441,8 +440,10 @@ export interface SidebarAgents {
   /** Offer organization ownership in "Create agent". */
   readonly canCreateOrgAgent?: boolean;
   /** The NyxBot home is open. */
+  /** The NyxBot home is the open page. */
   readonly homeActive?: boolean;
-  readonly onHome?: () => void;
+  /** Opens the NyxBot home, whose composer starts a new chat ("New chat"). */
+  readonly onHome: () => void;
   readonly mobileThreadList?: boolean;
   readonly onBackToWorkspace?: () => void;
   /** Threads (including channel chats) with unread notifications. */
@@ -489,112 +490,6 @@ function agentAccessibleName(agent: AssistantAgent, activity?: AgentRosterMood):
   });
 }
 
-/**
- * One agent. Selecting it expands its threads beneath it with a
- * per-agent "New chat"; destroyed specialists are dimmed.
- */
-/** Chats of one channel bot shown before "Show more". */
-const CHANNEL_THREADS_SHOWN = 5;
-const AGENT_THREADS_SHOWN = 5;
-
-/**
- * One channel bot's chats under its agent: collapsed to a single row (open
- * while it holds the open thread) so busy bots do not flood the sidebar.
- */
-function ChannelThreadsGroup({
-  group,
-  activeThreadId,
-  renderThread,
-  unreadThreadIds,
-  forceOpen = false,
-}: {
-  readonly group: ChannelThreadGroup;
-  readonly activeThreadId: string | undefined;
-  readonly renderThread: (conversation: Conversation) => ReactNode;
-  readonly unreadThreadIds?: ReadonlySet<string>;
-  readonly forceOpen?: boolean;
-}) {
-  useUiTranslation();
-  const holdsActive = group.threads.some((thread) => thread.id === activeThreadId);
-  // A click opens or closes the section for the thread open at that moment;
-  // opening another of its chats opens it again.
-  const [pinned, setPinned] = useState<{ open: boolean; active: string | undefined }>();
-  const [shown, setShown] = useState(CHANNEL_THREADS_SHOWN);
-  const open = forceOpen || (
-    pinned && (pinned.active === activeThreadId || !holdsActive) ? pinned.open : holdsActive
-  );
-  const running = group.threads.some((thread) => thread.active_turn);
-  const unread = group.threads.some((thread) => unreadThreadIds?.has(thread.id));
-  const pinnedIds = usePinnedConversationIds();
-  const visible = pinnedConversationsFirst(group.threads, pinnedIds).filter(
-    (thread, index) => index < shown || thread.id === activeThreadId,
-  );
-  const parentGroups = new Map<string, Conversation[]>();
-  for (const thread of visible) {
-    const parentChatId = thread.channel?.parent_chat_id ?? thread.channel?.chat_id ?? thread.id;
-    const key = JSON.stringify([pinnedIds.has(thread.id), parentChatId]);
-    const siblings = parentGroups.get(key);
-    if (siblings) siblings.push(thread);
-    else parentGroups.set(key, [thread]);
-  }
-  const hidden = group.threads.length - visible.length;
-  const platform = channelPlatformName(group.platform);
-  const count = group.threads.length;
-  return (
-    <div>
-      <button
-        type="button"
-        aria-expanded={open}
-        data-channel-group={group.key}
-        aria-label={translateUi("{{label}} on {{platform}}, {{count}} chats{{status}}", {
-          label: group.label,
-          platform,
-          count,
-          status: `${running ? translateUi(", working") : ""}${unread ? translateUi(", unread") : ""}`,
-        })}
-        onClick={() => setPinned({ open: !open, active: activeThreadId })}
-        data-keep-drawer-open=""
-        className="flex w-full items-center gap-1.5 rounded-lg py-1 pl-2 pr-2 text-left text-14 text-text-tertiary transition-colors hover:bg-overlay hover:text-foreground"
-      >
-        <ChevronRight
-          aria-hidden="true"
-          className={cn("h-3 w-3 shrink-0 transition-transform", open && "rotate-90")}
-        />
-        <span className="min-w-0 flex-1 truncate">{group.label}</span>
-        <span className="hidden shrink-0 rounded-md border border-hairline bg-overlay px-1 type-group-label text-text-tertiary @min-[15rem]:inline">
-          {platform}
-        </span>
-        {running ? (
-          <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" />
-        ) : unread && !open ? (
-          <span aria-hidden="true" data-unread-marker="" className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" />
-        ) : null}
-        <span className="shrink-0 tabular-nums text-13">{count}</span>
-      </button>
-      {open ? (
-        // The guide line runs down from the chevron's centre.
-        <div className="ml-3.5 space-y-px border-l border-border/60 pl-1">
-          {Array.from(parentGroups, ([key, children]) => {
-            const followed = children.some((thread) => thread.channel?.thread_id);
-            return <div key={key}>
-              {followed ? <p className="px-3 pt-1 text-13 text-text-tertiary">{children.find((thread) => thread.channel?.parent_title)?.channel?.parent_title ?? translateUi("Channel chat")}</p> : null}
-              <div className={followed ? "ml-2 border-l border-hairline pl-1" : undefined}>{children.map((thread) => renderThread(thread))}</div>
-            </div>;
-          })}
-          {hidden > 0 ? (
-            <button
-              type="button"
-              onClick={() => setShown((value) => value + CHANNEL_THREADS_SHOWN * 4)}
-              data-keep-drawer-open=""
-              className="w-full rounded-lg px-3 py-1 text-left text-13 text-text-tertiary transition-colors hover:bg-overlay hover:text-muted-foreground"
-            >{translateUi("Show {{count}} more", { count: Math.min(hidden, CHANNEL_THREADS_SHOWN * 4) })}</button>
-          ) : null}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
 /** The @handle a display name hides, a hover away (agents keep one line). */
 function HandleTooltip({ handle, children }: { readonly handle?: string; readonly children: ReactNode }) {
   useUiTranslation();
@@ -609,186 +504,80 @@ function HandleTooltip({ handle, children }: { readonly handle?: string; readonl
   );
 }
 
+/**
+ * One agent. Selecting it opens its latest chat, whose header lists the rest
+ * of its threads; destroyed specialists are dimmed.
+ */
 function AgentRow({
   agent,
   selected,
   model,
-  activeThreadId,
-  renderThread,
-  threadColumnEnabled = true,
-  resetVersion,
 }: {
   readonly agent: AssistantAgent;
+  /** Its chat is the open page. */
   readonly selected: boolean;
   readonly model: SidebarAgents;
-  readonly activeThreadId: string | undefined;
-  readonly renderThread: (conversation: Conversation, showDetails?: boolean) => ReactNode;
-  readonly threadColumnEnabled?: boolean;
-  readonly resetVersion: number;
 }) {
   useUiTranslation();
   const activity = useAgentAvatarsEnabled()
     ? (model.activityMood ?? rosterMoodFor)(agent)
     : undefined;
   const nyxbot = agent.kind === "nyxbot";
-  const threadsColumn = useContext(AssistantThreadsContext);
-  // Clicking the selected agent folds its threads away for the thread open at
-  // that moment; opening another of its threads unfolds them again.
-  const [folded, setFolded] = useState<{ active: string | undefined }>();
-  const expanded = !threadsColumn && !model.onBackToWorkspace && selected && !(folded && folded.active === activeThreadId);
-  const separateThreads = Boolean(threadsColumn && threadColumnEnabled && selected && !model.homeActive);
-  const highlighted = selected && (!threadsColumn || separateThreads);
   const platforms = [...new Set(agent.channels.map((channel) => channel.platform))];
-  const pinnedIds = usePinnedConversationIds();
   const canReadGuestHistory = agent.owner_kind === "org" && agent.can_govern === true;
-  const threads = expanded
-    ? splitChannelThreads(agent.can_use === false ? model.threads.filter((thread) => thread.read_only) : model.threads)
-    : { own: [], bots: [] };
-  const ordered = pinnedConversationsFirst(threads.own, pinnedIds);
-  const [showAllThreads, setShowAllThreads] = useState(false);
-  const [wasSelected, setWasSelected] = useState(selected);
-  const [lastResetVersion, setLastResetVersion] = useState(resetVersion);
-  // Reset disclosure before rendering a new selection, keeping the row mounted.
-  if (wasSelected !== selected || lastResetVersion !== resetVersion) {
-    setWasSelected(selected);
-    setLastResetVersion(resetVersion);
-    setFolded(undefined);
-    setShowAllThreads(false);
-  }
-  const threadListId = useId();
-  const ownerUserId = useAuthStore((state) => state.user?.id ?? null);
-  const draftedConversationIds = useAssistantDraftStore(
-    useShallow((state) =>
-      ownerUserId && state.ownerUserId === ownerUserId
-        ? Object.entries(state.drafts)
-            .filter(([key, draft]) => key.startsWith("conv:") && draft.text.trim())
-            .map(([key]) => key.slice("conv:".length))
-            .sort()
-        : [],
-    ),
-  );
-  const recentThreads = ordered.filter(
-    (conversation, index) =>
-      index < AGENT_THREADS_SHOWN ||
-      pinnedIds.has(conversation.id) ||
-      conversation.id === activeThreadId ||
-      conversation.active_turn ||
-      draftedConversationIds.includes(conversation.id) ||
-      model.unreadThreadIds?.has(conversation.id),
-  );
-  const hiddenThreads = ordered.length - recentThreads.length;
   const pending = agent.pending_acknowledgements;
   const name = agentTitle(agent);
-  const handle = agentHandle(agent);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuTrigger = useRef<HTMLButtonElement>(null);
-  const sticky = useRef<HTMLDivElement>(null);
-  // `data-stuck` marks the row while it is pinned (its threads scroll beneath
-  // it). Only then does the list drop its top fade (app.css); otherwise rows
-  // would end in a hard cut.
-  useLayoutEffect(() => {
-    const element = sticky.current;
-    const scroller = element?.closest<HTMLElement>("[data-scroll-fade]");
-    const block = element?.parentElement;
-    if (!expanded || !element || !scroller || !block) return;
-    const update = () => {
-      const top = scroller.getBoundingClientRect().top;
-      const box = block.getBoundingClientRect();
-      element.toggleAttribute("data-stuck", box.top < top - 0.5 && box.bottom > top + element.offsetHeight);
-    };
-    update();
-    scroller.addEventListener("scroll", update, { passive: true });
-    return () => {
-      scroller.removeEventListener("scroll", update);
-      element.removeAttribute("data-stuck");
-    };
-  }, [expanded]);
   const { open: openPanel } = useAccountPanel();
   const canChat = agent.status !== "destroyed" && agent.can_use !== false;
   const hasMenu = canChat || nyxbot || Boolean(model.onAgentDetails);
   return (
-    <div>
-      {separateThreads && threadsColumn ? createPortal(
-        <AssistantThreadList model={model} onClose={model.onHome} activeThreadId={activeThreadId}
-          renderThread={(thread) => renderThread(thread, true)} />,
-        threadsColumn,
-      ) : null}
-      {/* The open agent stays pinned to the top of the list while its threads
-          scroll beneath it (app.css drops the list's top fade meanwhile). */}
-      <div
-        ref={sticky}
-        data-sticky-agent={expanded ? "" : undefined}
-        className={cn(
-          "group relative",
-          // Pinned, it fades the rows sliding under it instead of slicing them.
-          expanded && "sticky top-0 z-10 bg-background after:pointer-events-none after:absolute after:inset-x-0 after:top-full after:hidden after:h-4 after:bg-gradient-to-b after:from-background after:to-transparent data-[stuck]:after:block",
-        )}
-      >
-        <HandleTooltip handle={handle}>
-          <button
-            type="button"
-            onClick={() => {
-              if (agent.can_use === false && !canReadGuestHistory) {
-                model.onAgentDetails?.(agent.id);
-              } else if (model.onBackToWorkspace) {
-                model.onSelectAgent(agent.id);
-              } else if (threadsColumn) {
-                if (!separateThreads) model.onSelectAgent(agent.id);
-              } else if (selected) {
-                if (expanded) setShowAllThreads(false);
-                setFolded(expanded ? { active: activeThreadId } : undefined);
-              } else {
-                setFolded(undefined);
-                model.onSelectAgent(agent.id);
-              }
-            }}
-            aria-label={agentAccessibleName(agent, activity)}
-            data-agent-id={agent.id}
-            aria-expanded={threadsColumn || model.onBackToWorkspace ? undefined : expanded}
-            aria-controls={separateThreads ? threadsColumn?.id : undefined}
-            aria-current={highlighted ? "page" : undefined}
-            // Folding is in place; keep the mobile drawer open for it.
-            data-keep-drawer-open={selected || model.onBackToWorkspace ? "" : undefined}
-            className={cn(
-              // The whole row highlights (also while its options button is
-              // hovered); only its content fades under that button.
-              "assistant-ui assistant-agent-row flex w-full items-center rounded-[10px] py-[7px] pl-2.5 pr-2.5 text-left transition-[background-color,color,transform,translate,scale] duration-150 ease-out-strong group-hover:bg-overlay active:scale-[0.985] active:duration-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep",
-              highlighted
-                ? "bg-lilac-soft type-row-title text-violet-deep group-hover:bg-lilac-soft"
-                : "type-body text-muted-foreground group-hover:text-foreground",
-              agent.status === "destroyed" && "opacity-50",
-            )}
-          >
-            <span className="-my-1 flex min-w-0 flex-1 items-center gap-2.5 py-1">
-              <span className="relative flex shrink-0">
-                <AgentAvatar agent={agent} size="sm" mood={activity} />
-                {nyxbot || (activity && activity !== "idle") ? null : (
-                  <AgentStatusDot
-                    status={
-                      activity === "idle" && agent.status !== "destroyed"
-                        ? "idle"
-                        : agent.status
-                    }
-                    className="absolute -bottom-0.5 -right-0.5 ring-2 ring-sidebar transition-colors group-hover:ring-sidebar-hover"
-                  />
-                )}
-              </span>
-              {/* Keep the avatar outside the text fade's compositing layer. */}
-              <span className={cn(
-                "flex min-w-0 flex-1 items-center gap-2.5",
-                hasMenu && "[@media(hover:none)]:[mask-image:linear-gradient(to_right,#000_calc(100%_-_3rem),transparent_calc(100%_-_1.75rem))] group-hover:[mask-image:linear-gradient(to_right,#000_calc(100%_-_3rem),transparent_calc(100%_-_1.75rem))]",
-                menuOpen && TITLE_FADE,
-              )}>
-              <span className="flex min-w-0 flex-1 items-center gap-1">
-                <span className="min-w-0 truncate">{name}</span>
-                {!threadsColumn ? <ChevronRight
-                  aria-hidden="true"
-                  className={cn(
-                    "h-3.5 w-3.5 shrink-0 text-text-tertiary transition-transform",
-                    expanded && "rotate-90",
-                  )}
-                /> : null}
-              </span>
+    <div className="group relative">
+      <HandleTooltip handle={agentHandle(agent)}>
+        <button
+          type="button"
+          onClick={() => {
+            if (agent.can_use === false && !canReadGuestHistory) model.onAgentDetails?.(agent.id);
+            // The open chat stays put; the drawer still lists its threads.
+            else if (model.onBackToWorkspace || !selected) model.onSelectAgent(agent.id);
+          }}
+          aria-label={agentAccessibleName(agent, activity)}
+          data-agent-id={agent.id}
+          aria-current={selected ? "page" : undefined}
+          // In the mobile drawer an agent lists its threads in place.
+          data-keep-drawer-open={model.onBackToWorkspace ? "" : undefined}
+          className={cn(
+            // The whole row highlights (also while its options button is
+            // hovered); only its content fades under that button.
+            "assistant-ui assistant-agent-row flex w-full items-center rounded-[10px] py-[7px] pl-2.5 pr-2.5 text-left transition-[background-color,color,transform,translate,scale] duration-150 ease-out-strong group-hover:bg-overlay active:scale-[0.985] active:duration-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep",
+            selected
+              ? "bg-lilac-soft type-row-title text-violet-deep group-hover:bg-lilac-soft"
+              : "type-body text-muted-foreground group-hover:text-foreground",
+            agent.status === "destroyed" && "opacity-50",
+          )}
+        >
+          <span className="-my-1 flex min-w-0 flex-1 items-center gap-2.5 py-1">
+            <span className="relative flex shrink-0">
+              <AgentAvatar agent={agent} size="sm" mood={activity} />
+              {nyxbot || (activity && activity !== "idle") ? null : (
+                <AgentStatusDot
+                  status={
+                    activity === "idle" && agent.status !== "destroyed"
+                      ? "idle"
+                      : agent.status
+                  }
+                  className="absolute -bottom-0.5 -right-0.5 ring-2 ring-sidebar transition-colors group-hover:ring-sidebar-hover"
+                />
+              )}
+            </span>
+            {/* Keep the avatar outside the text fade's compositing layer. */}
+            <span className={cn(
+              "flex min-w-0 flex-1 items-center gap-2.5",
+              hasMenu && "[@media(hover:none)]:[mask-image:linear-gradient(to_right,#000_calc(100%_-_3rem),transparent_calc(100%_-_1.75rem))] group-hover:[mask-image:linear-gradient(to_right,#000_calc(100%_-_3rem),transparent_calc(100%_-_1.75rem))]",
+              menuOpen && TITLE_FADE,
+            )}>
+              <span className="min-w-0 flex-1 truncate">{name}</span>
               {/* Only once the sidebar is wide enough; the bot's chats name it anyway. */}
               {platforms.slice(0, 1).map((platform) => (
                 <span
@@ -804,100 +593,47 @@ function AgentRow({
                   {pending}
                 </span>
               ) : null}
-              </span>
             </span>
-          </button>
-        </HandleTooltip>
-        {hasMenu ? (
-          <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
-            <DropdownMenuTrigger asChild>
-              <button data-icon-button=""
-                ref={menuTrigger}
-                type="button"
-                aria-label={translateUi("Options for {{value1}}", { value1: name })}
-                data-keep-drawer-open=""
-                className={cn(
-                  "absolute right-1 top-1/2 flex size-[1.5em] -translate-y-1/2 items-center justify-center rounded-md bg-card text-15 text-muted-foreground shadow-sm outline-none transition-opacity hover:bg-overlay-strong hover:text-foreground",
-                  "pointer-events-none opacity-0",
-                  "[@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100",
-                  "group-hover:pointer-events-auto group-hover:opacity-100",
-                  "focus-visible:pointer-events-auto focus-visible:opacity-100",
-                  "data-[state=open]:pointer-events-auto data-[state=open]:opacity-100",
-                )}
-              >
-                <MoreHorizontal className="size-[1.1em]" />
-              </button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="min-w-[160px]">
-              {canChat ? (
-                <DropdownMenuItem onSelect={() => model.onNewThread(agent.id)}>
-                  <Plus aria-hidden="true" />{translateUi("New chat")}</DropdownMenuItem>
-              ) : null}
-              {model.onAgentDetails ? (
-                <DropdownMenuItem onSelect={() => model.onAgentDetails?.(agent.id)}>
-                  <Settings2 aria-hidden="true" />{translateUi("Agent details")}</DropdownMenuItem>
-              ) : null}
-              {nyxbot ? (
-                <DropdownMenuItem
-                  onSelect={() => void openPanel("nyxbot", {}, menuTrigger.current ?? undefined)}
-                >
-                  <SlidersHorizontal aria-hidden="true" />{translateUi("NyxBot settings")}</DropdownMenuItem>
-              ) : null}
-            </DropdownMenuContent>
-          </DropdownMenu>
-        ) : null}
-      </div>
-      {expanded && (agent.can_use !== false || canReadGuestHistory) ? (
-        // The guide line runs down from the avatar's centre.
-        <div
-          key={resetVersion}
-          role="group"
-          aria-label={translateUi("Threads with {{value1}}", { value1: name })}
-          className="mb-1 ml-[22px] mt-0.5 space-y-px border-l border-border/60 pl-1"
-        >
-          <div id={threadListId} className="space-y-px">
-            {(showAllThreads ? ordered : recentThreads).map((thread) => renderThread(thread))}
-          </div>
-          {hiddenThreads > 0 ? (
-            <button
+          </span>
+        </button>
+      </HandleTooltip>
+      {hasMenu ? (
+        <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
+          <DropdownMenuTrigger asChild>
+            <button data-icon-button=""
+              ref={menuTrigger}
               type="button"
-              aria-expanded={showAllThreads}
-              aria-controls={threadListId}
+              aria-label={translateUi("Options for {{value1}}", { value1: name })}
               data-keep-drawer-open=""
-              onClick={() => setShowAllThreads((value) => !value)}
-              className="w-full rounded-lg px-3 py-1 text-left text-13 text-text-tertiary transition-colors hover:bg-overlay hover:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-input-focus"
+              className={cn(
+                "absolute right-1 top-1/2 flex size-[1.5em] -translate-y-1/2 items-center justify-center rounded-md bg-card text-15 text-muted-foreground shadow-sm outline-none transition-opacity hover:bg-overlay-strong hover:text-foreground",
+                "pointer-events-none opacity-0",
+                "[@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100",
+                "group-hover:pointer-events-auto group-hover:opacity-100",
+                "focus-visible:pointer-events-auto focus-visible:opacity-100",
+                "data-[state=open]:pointer-events-auto data-[state=open]:opacity-100",
+              )}
             >
-              {showAllThreads ? translateUi("Show fewer") : translateUi("Show {{count}} more", { count: hiddenThreads })}
+              <MoreHorizontal className="size-[1.1em]" />
             </button>
-          ) : null}
-          {model.threadsLoading && !model.threads.length ? (
-            <p className="px-3 py-1.5 text-13 text-text-tertiary">{translateUi("Loading threads...")}</p>
-          ) : null}
-          {threads.bots.map((group) => (
-            <ChannelThreadsGroup
-              key={group.key}
-              group={group}
-              activeThreadId={activeThreadId}
-              renderThread={renderThread}
-              unreadThreadIds={model.unreadThreadIds}
-            />
-          ))}
-          {model.onMoreGuestThreads ? (
-            <button type="button" disabled={model.loadingGuestThreads} onClick={model.onMoreGuestThreads}
-              className="w-full rounded-lg px-3 py-2 text-left type-secondary text-text-tertiary hover:bg-overlay">
-              {translateUi("Load more guest conversations")}
-            </button>
-          ) : null}
-          {canChat ? (
-            <button
-              type="button"
-              onClick={() => model.onNewThread(agent.id)}
-              aria-label={translateUi("New chat with {{value1}}", { value1: name })}
-              className="flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-14 text-text-tertiary transition-colors hover:bg-overlay hover:text-foreground"
-            >
-              <Plus aria-hidden="true" className="h-3 w-3" />{translateUi("New chat")}</button>
-          ) : null}
-        </div>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="min-w-[160px]">
+            {canChat ? (
+              <DropdownMenuItem onSelect={() => model.onNewThread(agent.id)}>
+                <Plus aria-hidden="true" />{translateUi("New chat")}</DropdownMenuItem>
+            ) : null}
+            {model.onAgentDetails ? (
+              <DropdownMenuItem onSelect={() => model.onAgentDetails?.(agent.id)}>
+                <Settings2 aria-hidden="true" />{translateUi("Agent details")}</DropdownMenuItem>
+            ) : null}
+            {nyxbot ? (
+              <DropdownMenuItem
+                onSelect={() => void openPanel("nyxbot", {}, menuTrigger.current ?? undefined)}
+              >
+                <SlidersHorizontal aria-hidden="true" />{translateUi("NyxBot settings")}</DropdownMenuItem>
+            ) : null}
+          </DropdownMenuContent>
+        </DropdownMenu>
       ) : null}
     </div>
   );
@@ -905,18 +641,15 @@ function AgentRow({
 
 function AgentsSection({
   model,
-  activeThreadId,
-  renderThread,
-  threadColumnEnabled = true,
+  chatOpen,
   createMenu,
   resetVersion,
 }: {
   readonly model: SidebarAgents;
   /** The + beside the first label (personal agent, organization agent, crew). */
   readonly createMenu?: ReactNode;
-  readonly activeThreadId: string | undefined;
-  readonly renderThread: (conversation: Conversation, showDetails?: boolean) => ReactNode;
-  readonly threadColumnEnabled?: boolean;
+  /** A chat is the open page, so its agent is the current row. */
+  readonly chatOpen: boolean;
   readonly resetVersion: number;
 }) {
   useUiTranslation();
@@ -937,12 +670,8 @@ function AgentsSection({
     <AgentRow
       key={agent.id}
       agent={agent}
-      selected={agent.id === model.selectedAgentId}
+      selected={chatOpen && !model.homeActive && agent.id === model.selectedAgentId}
       model={model}
-      activeThreadId={activeThreadId}
-      renderThread={renderThread}
-      threadColumnEnabled={threadColumnEnabled}
-      resetVersion={resetVersion}
     />
   );
   return (
@@ -1182,10 +911,11 @@ export function AssistantSidebar({
   const workspaces = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACES);
   const pluginsActive = activeView === "plugins";
   const approvalsActive = activeView === "approvals";
-  const nyxbotAgent = agents?.agents.find((agent) => agent.kind === "nyxbot");
   const [deleteTarget, setDeleteTarget] = useState<Conversation | undefined>();
   const [renameTarget, setRenameTarget] = useState<Conversation | undefined>();
-  const [threadPreviewVersion, setThreadPreviewVersion] = useState(0);
+  /** Going Home folds the destroyed agents away again. */
+  const [homeVisits, setHomeVisits] = useState(0);
+  const threadsSlot = useContext(AssistantThreadsContext);
   const sidebarRoot = useRef<HTMLDivElement>(null);
   const mobileThreads = Boolean(agents?.mobileThreadList);
   const mobileWorkspace = Boolean(agents?.onBackToWorkspace);
@@ -1233,7 +963,7 @@ export function AssistantSidebar({
     }
   }
 
-  function renderRow(conversation: Conversation, showDetails = false) {
+  function renderRow(conversation: Conversation, showDetails = false, onOpen?: () => void) {
     if (renameTarget?.id === conversation.id && onRename) {
       return <RenameChatInline key={conversation.id} conversation={conversation}
         onClose={() => setRenameTarget(undefined)} onRename={onRename} />;
@@ -1247,7 +977,7 @@ export function AssistantSidebar({
         showDetails={showDetails}
         pinned={pinnedIds.has(conversation.id)}
         onTogglePin={user ? () => useAssistantPinsStore.getState().toggle(user.id, conversation.id) : undefined}
-        onSelect={() => onSelect(conversation.id)}
+        onSelect={() => { onOpen?.(); onSelect(conversation.id); }}
         onRequestDelete={() => setDeleteTarget(conversation)}
         onRequestRename={onRename && isNyxAgentConversationId(conversation.id)
           ? () => setRenameTarget(conversation)
@@ -1257,8 +987,86 @@ export function AssistantSidebar({
     );
   }
 
+  const threadNotice = pinError ? (
+    <p role="alert" className="px-2 py-1 type-secondary text-destructive">
+      {pinError === "load"
+        ? translateUi("Could not load pinned chats in this browser. Try reloading the page.")
+        : translateUi("Could not save pinned chats in this browser. Please try again.")}
+    </p>
+  ) : null;
+  const threadAgent = agents?.agents.find((agent) => agent.id === agents.selectedAgentId);
+  // The desktop sidebar stays mounted behind the mobile drawer, so only it
+  // fills the header's menu; the drawer lists threads itself.
+  const threadMenu = threadsSlot && agents && threadAgent && !mobileWorkspace ? createPortal(
+    <ChatHeaderMenu
+      key={threadAgent.id}
+      label={translateUi("Threads")}
+      name={translateUi("Threads with {{value1}}", { value1: agentTitle(threadAgent) })}
+      unread={agents.threads.some((thread) => thread.id !== activeConversationId && agents.unreadThreadIds?.has(thread.id))}
+    >
+      {(close) => (
+        <AssistantThreadList
+          model={{
+            ...agents,
+            onNewThread: (id) => { close(); agents.onNewThread(id); },
+            onAgentDetails: agents.onAgentDetails ? (id) => { close(); agents.onAgentDetails?.(id); } : undefined,
+          }}
+          activeThreadId={activeConversationId}
+          renderThread={(thread) => renderRow(thread, true, close)}
+          notice={threadNotice}
+        />
+      )}
+    </ChatHeaderMenu>,
+    threadsSlot,
+  ) : null;
+  const deleteDialog = (
+    <Dialog
+      open={deleteTarget !== undefined}
+      onOpenChange={(open) => {
+        if (!open) setDeleteTarget(undefined);
+      }}
+    >
+      <DialogContent
+        className="md:max-w-md"
+        onCloseAutoFocus={(event) => {
+          // The menu whose row opened this has closed; go back to its button.
+          const menu = threadMenu && threadsSlot?.querySelector<HTMLElement>("button");
+          if (!menu) return;
+          event.preventDefault();
+          menu.focus();
+        }}
+      >
+        <DialogHeader>
+          <DialogTitle>{translateUi("Delete chat?")}</DialogTitle>
+          <DialogDescription>
+            {deleteTarget?.active_turn
+              ? translateUi("The running reply will stop. “{{value1}}” and its history are removed permanently.", { value1: deleteTarget.title })
+              : translateUi("“{{value1}}” and its history are removed permanently.", { value1: deleteTarget?.title })}
+          </DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button
+            type="button"
+            variant="ghost"
+            onClick={() => setDeleteTarget(undefined)}
+          >{translateUi("Cancel")}</Button>
+          <Button
+            type="button"
+            variant="destructive"
+            isLoading={
+              deleteTarget !== undefined &&
+              (deletePendingIds.has(deleteTarget.id) ||
+                deleteTarget.id === deletingId)
+            }
+            onClick={() => void confirmDelete()}
+          >{translateUi("Delete")}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+
   if (rail) {
-    return (
+    return (<>
       <SidebarRail
         conversations={conversations}
         onNewChat={onNewChat}
@@ -1270,31 +1078,19 @@ export function AssistantSidebar({
         accountOpen={Boolean(accountPanel.panel)}
         onSelect={onSelect}
       />
-    );
+      {threadMenu}
+      {deleteDialog}
+    </>);
   }
 
   return (
     <div ref={sidebarRoot} className="flex h-full min-h-0 flex-col bg-sidebar">
       {agents?.mobileThreadList ? <AssistantThreadList model={agents} activeThreadId={activeConversationId}
-        renderThread={(thread) => renderRow(thread, true)} notice={pinError ? <p role="alert" className="px-2 py-1 type-secondary text-destructive">
-          {pinError === "load" ? translateUi("Could not load pinned chats in this browser. Try reloading the page.")
-            : translateUi("Could not save pinned chats in this browser. Please try again.")}
-        </p> : notice ? <p role="status" className="px-2 py-1 type-secondary text-text-tertiary">{notice}</p> : undefined} /> : <>
+        renderThread={(thread) => renderRow(thread, true)} notice={threadNotice ?? (notice ? <p role="status" className="px-2 py-1 type-secondary text-text-tertiary">{notice}</p> : undefined)} /> : <>
       {/* One scroll area for the whole column; the account button stays put. */}
       {/* Always a visible scrollbar, so the column reads as scrollable. */}
       <div data-scroll-fade="" className="min-h-0 flex-1 overflow-y-scroll overscroll-contain px-2.5">
-      {/* NyxAgent mode: "New chat" starts a thread with NyxBot. */}
-      {agents ? (
-        nyxbotAgent && nyxbotAgent.status !== "destroyed" && nyxbotAgent.can_use !== false ? (
-          <button
-            type="button"
-            onClick={() => agents.onNewThread(nyxbotAgent.id)}
-            className="assistant-ui mb-2.5 flex h-10 w-full items-center gap-2.5 rounded-[12px] border border-quiet-edge bg-quiet px-[9px] text-left type-row-title text-foreground shadow-quiet transition-[background-color,transform,translate,scale] duration-150 ease-out-strong hover:bg-quiet-hover active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep dark:backdrop-blur-[12px] dark:backdrop-saturate-[1.4]"
-          >
-            {translateUi("New chat")}
-          </button>
-        ) : <div className="pt-1" />
-      ) : onNewChat ? (
+      {!agents && onNewChat ? (
         <div className="pb-2.5">
           {/* No loading state: "New chat" is navigation only — it issues no
               requests. The conversation is allocated lazily by the first send. */}
@@ -1308,20 +1104,20 @@ export function AssistantSidebar({
         </div>
       ) : null}
 
-      <GroupLabel>{translateUi("Workspace")}</GroupLabel>
-      <div className="flex flex-col">
-        {agents?.onHome ? (
+      <div className={cn("flex flex-col", agents && "pt-1")}>
+        {agents ? (
+          // One row for the NyxBot home, whose composer starts a new chat.
           <button
             type="button"
             onClick={() => {
-              setThreadPreviewVersion((value) => value + 1);
-              agents.onHome?.();
+              setHomeVisits((value) => value + 1);
+              agents.onHome();
             }}
             aria-current={agents.homeActive ? "page" : undefined}
-            className={cn(NAV_ROW, agents.homeActive ? NAV_ROW_ON : NAV_ROW_OFF)}
+            className={cn(NAV_ROW, agents.homeActive ? NEW_CHAT_ON : NAV_ROW_OFF)}
           >
-            <HomeGlyph className={NAV_ICON(Boolean(agents.homeActive))} />
-            <span className="truncate">{translateUi("Home")}</span>
+            <SquarePen aria-hidden="true" className="size-[18px] shrink-0" strokeWidth={1.6} />
+            <span className="truncate">{translateUi("New chat")}</span>
           </button>
         ) : (
           <Link
@@ -1409,23 +1205,15 @@ export function AssistantSidebar({
         </p>
       ) : null}
       <nav aria-label={translateUi("Agents and conversations")} className="@container pb-3">
-        {pinError ? (
-          <p role="alert" className="px-2 py-1 type-secondary text-destructive">
-            {pinError === "load"
-              ? translateUi("Could not load pinned chats in this browser. Try reloading the page.")
-              : translateUi("Could not save pinned chats in this browser. Please try again.")}
-          </p>
-        ) : null}
+        {threadNotice}
         {agents ? (
           <>
             <AgentsSection
               createMenu={<CreateAgentMenu agents={agents} onNewCrew={groups?.onNewGroup} />}
               key={user?.id}
-              resetVersion={threadPreviewVersion}
+              resetVersion={homeVisits}
               model={agents}
-              activeThreadId={activeConversationId}
-              renderThread={renderRow}
-              threadColumnEnabled={activeView === "chat"}
+              chatOpen={activeView === "chat"}
             />
           </>
         ) : null}
@@ -1469,40 +1257,8 @@ export function AssistantSidebar({
       </div>
 
       </>}
-      <Dialog
-        open={deleteTarget !== undefined}
-        onOpenChange={(open) => {
-          if (!open) setDeleteTarget(undefined);
-        }}
-      >
-        <DialogContent className="md:max-w-md">
-          <DialogHeader>
-            <DialogTitle>{translateUi("Delete chat?")}</DialogTitle>
-            <DialogDescription>
-              {deleteTarget?.active_turn
-                ? translateUi("The running reply will stop. “{{value1}}” and its history are removed permanently.", { value1: deleteTarget.title })
-                : translateUi("“{{value1}}” and its history are removed permanently.", { value1: deleteTarget?.title })}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="ghost"
-              onClick={() => setDeleteTarget(undefined)}
-            >{translateUi("Cancel")}</Button>
-            <Button
-              type="button"
-              variant="destructive"
-              isLoading={
-                deleteTarget !== undefined &&
-                (deletePendingIds.has(deleteTarget.id) ||
-                  deleteTarget.id === deletingId)
-              }
-              onClick={() => void confirmDelete()}
-            >{translateUi("Delete")}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {threadMenu}
+      {deleteDialog}
     </div>
   );
 }
@@ -1615,10 +1371,10 @@ function SidebarRail({
           aria-label={translateUi("Workspace and agents")}
           className="shell-nav-stack min-h-0 w-full flex-1 items-center overflow-y-auto overscroll-contain py-1 [scrollbar-width:none]"
         >
-          <RailItem label={translateUi("Home")}>
-            {agents?.onHome ? (
-              <button type="button" aria-label={translateUi("Home")} aria-current={homeActive ? "page" : undefined} onClick={agents.onHome} className={linkClass(homeActive)}>
-                <HomeGlyph className={iconClass(homeActive)} />
+          <RailItem label={agents ? translateUi("New chat") : translateUi("Home")}>
+            {agents ? (
+              <button type="button" aria-label={translateUi("New chat")} aria-current={homeActive ? "page" : undefined} onClick={agents.onHome} className={linkClass(homeActive)}>
+                <SquarePen aria-hidden="true" className="h-4 w-4" />
               </button>
             ) : (
               <Link to="/assistant" aria-label={translateUi("Home")} className={linkClass(false)}>
@@ -1890,6 +1646,7 @@ function RailAgentChats({
         <button
           type="button"
           onClick={onNewChat}
+          aria-label={translateUi("New chat with {{value1}}", { value1: agentTitle(agent) })}
           className="flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 type-row-title text-text-tertiary transition-colors hover:bg-overlay hover:text-foreground"
         >
           <Plus aria-hidden="true" className="h-3 w-3" />{translateUi("New chat")}</button>
