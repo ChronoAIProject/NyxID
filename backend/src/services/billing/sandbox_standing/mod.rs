@@ -1,6 +1,6 @@
 //! An observation and its targeted hint are one durable operation. This path
 //! never reserves or consumes funds.
-mod rules;
+pub(super) mod rules;
 mod snapshot;
 mod worker;
 #[cfg(test)]

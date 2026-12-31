@@ -67,14 +67,14 @@ impl Answer {
     }
 }
 
-pub(super) struct Plan<'a> {
-    grants: Vec<(&'a CreditGrant, Credits)>,
-    wallet: Credits,
+pub(crate) struct Plan<'a> {
+    pub grants: Vec<(&'a CreditGrant, Credits)>,
+    pub wallet: Credits,
     on_hold: bool,
     fresh_until: DateTime<Utc>,
 }
 
-pub(super) fn plan_cma<'a>(
+pub(crate) fn plan_cma<'a>(
     now: DateTime<Utc>,
     service: &str,
     wallet: &BillingWallet,
@@ -115,21 +115,21 @@ pub(super) fn plan_cma<'a>(
         .checked_sub(wallet.pending_transfer_out_credits)?;
     Ok(Plan {
         grants: eligible,
-        wallet: settled.max(Credits::ZERO),
+        wallet: settled,
         on_hold: super::super::sandbox_runtime::eligibility::wallet_on_hold(wallet),
         fresh_until,
     })
 }
 
 impl Plan<'_> {
-    fn total(&self) -> AppResult<Credits> {
+    pub fn total(&self) -> AppResult<Credits> {
         Ok(
             Credits::checked_sum(self.grants.iter().map(|(_, amount)| *amount))?
                 .checked_add(self.wallet)?,
         )
     }
 
-    pub fn answer(
+    pub(super) fn answer(
         &self,
         now: DateTime<Utc>,
         spent: Credits,
@@ -175,4 +175,36 @@ impl Plan<'_> {
             until,
         })
     }
+}
+
+/// Check the entire revised fact at wallet tax, before allocating any gifts.
+/// Zero-cost facts can also remove an earlier charge.
+pub(crate) fn buffer_covers_fact(full_taxed: Credits, buffer: Credits) -> bool {
+    full_taxed >= Credits::ZERO && full_taxed <= buffer
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Restriction {
+    pub start_ms: i64,
+    pub end_ms: Option<i64>,
+}
+
+/// Paused-disk policy. A single millisecond of overlap waives the whole
+/// interval. Missing recovery time leaves the period open.
+pub(crate) fn is_usage_waived(
+    [cpu, memory, disk]: [u64; 3],
+    uptime_ms: u64,
+    start_ms: i64,
+    end_ms: i64,
+    periods: &[Restriction],
+    previously_waived: bool,
+) -> bool {
+    disk > 0
+        && cpu == 0
+        && memory == 0
+        && uptime_ms == 0
+        && (previously_waived
+            || periods
+                .iter()
+                .any(|p| p.start_ms < end_ms && p.end_ms.is_none_or(|end| start_ms < end)))
 }
