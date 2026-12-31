@@ -72,6 +72,7 @@ impl std::fmt::Debug for ServiceToolResult {
 
 #[derive(Default)]
 pub(crate) struct ProgramCall {
+    pub timer: Option<nyxid_programs::ActiveTime>,
     pub result: ServiceToolResult,
     pub pending: Option<PendingDecision>,
 }
@@ -140,6 +141,16 @@ pub(crate) fn workspace_response_settled(ok: bool, status: u16) -> bool {
         200..=299 => ok,
         400..=407 | 409..=499 => true,
         _ => false,
+    }
+}
+
+/// A completed proposal can also hold an HTTP error. Older writers only
+/// recorded a successful activity for a complete 2xx response. Never parse
+/// the human sentence or infer success from the proposal state alone.
+pub(crate) fn program_response_settled(status: Option<u16>, activity: Option<&str>) -> bool {
+    match status {
+        Some(status) => workspace_response_settled(true, status),
+        None => activity == Some("completed"),
     }
 }
 

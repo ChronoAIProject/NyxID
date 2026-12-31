@@ -1288,9 +1288,18 @@ translating AI-chat pools, source-bearer forwarding and submissions needing auto
 before a proposal write, with a metadata-only reason code. Results/payloads have
 24-hour retention, and partial or unavailable results are reported explicitly.
 For [programs](NYX_PROGRAMS.md#4-schedule-calls-and-wait-for-decisions), the
-encrypted v2 result can also retain a complete, verified raster image within
-the existing size cap. The program adapter renders it as ordinary tool
-content. External text readback keeps its partial indicator for binary data.
+proposal records the HTTP status with completion. The encrypted v2
+result retains verified images when the encoded receipt fits within
+256 KiB minus 2,048 bytes. A larger image leaves the status and the line
+“The image was too large to keep.” For large text or JSON responses an
+encrypted program answer in the same record supports bodies up to 1 MiB.
+An assistant proposal keeps this answer beside its existing human receipt
+for private program calls. The program uses normal tool content conversion
+after the original audience and authority checks. External text readback
+keeps its partial indicator for binary data. Neither a status of
+`completed` nor the text of a human receipt establishes a change's outcome.
+Older successful activities establish completion but cannot supply missing
+business values. The optional program field expires with the result.
 Permissions outlive credentials only according to their reviewed validity;
 permission does not prolong an expired key, admission deadline or stopped task.
 

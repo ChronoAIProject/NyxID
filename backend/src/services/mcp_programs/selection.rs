@@ -83,23 +83,82 @@ impl Store<'_> {
             let mut cursor = self
                 .db
                 .collection::<Document>(RUNS)
-                .find(doc! {"_id":{"$in":ids},
-                "expires_at":{"$gt":slots.updated_at},"$or":[
-                    {"state":"running","lease_expires_at":{"$gt":slots.updated_at}},
-                    {"state":"waiting","wait_expires_at":{"$gt":slots.updated_at}}
-                ]})
-                .projection(doc! {"_id":1})
+                .find(
+                    doc! {"_id":{"$in":ids}, "expires_at":{"$gt":slots.updated_at},
+                    "$or":[{"state":"waiting"},
+                        {"state":"running","lease_expires_at":{"$gt":slots.updated_at}}]},
+                )
+                .projection(doc! {"_id":1,"state":1})
                 .session(&mut *tx)
                 .await?;
             let live: Vec<Document> = cursor.stream(tx).try_collect().await?;
-            let occupied = |id: &String| {
-                live.iter()
-                    .any(|r| r.get_str("_id").ok() == Some(id.as_str()))
+            let occupied = |id: &String, state: &str| {
+                live.iter().any(|row| {
+                    row.get_str("_id").ok() == Some(id.as_str())
+                        && row.get_str("state").ok() == Some(state)
+                })
             };
-            slots.running.retain(occupied);
-            slots.waiting.retain(occupied);
+            // A question can expire long before the background operation
+            // settles. Only a closed run gives up its waiting place.
+            slots.running.retain(|id| occupied(id, "running"));
+            slots
+                .waiting
+                .retain(|id| occupied(id, "waiting") || slots.running.contains(id));
         }
         Ok(slots)
+    }
+
+    /// Only expose live waits for this exact caller on a caller-limit
+    /// response. An active reservation cannot yet be polled. Project IDs
+    /// after authority refresh so a repeat never carries stale guidance.
+    pub async fn waiting_details(
+        &self,
+        caller: &Caller,
+        mut out: nyxid_programs::answer::Output,
+    ) -> Result<nyxid_programs::answer::Output> {
+        if !out.error {
+            return Ok(out);
+        }
+        let mut body: Value =
+            serde_json::from_str(&out.text).map_err(|_| Error::StorageUnavailable)?;
+        if body["error"] != "waiting_limit" || !body["waiting_runs"].is_array() {
+            return Ok(out);
+        }
+        let mut rows = self
+            .db
+            .collection::<Document>(RUNS)
+            .find(
+                doc! {"caller":&caller.key,"owner_id":&caller.owner_id,"state":"waiting",
+                "$expr":{"$gt":["$expires_at","$$NOW"]}},
+            )
+            .sort(doc! {"sequence":1})
+            .projection(doc! {"_id":1, "journal.access_digest":1})
+            .limit(MAX_WAITING as i64)
+            .await?;
+        let mut ids = Vec::new();
+        while let Some(row) = rows.try_next().await? {
+            if let Some(allowed) = &self.visible
+                && !row.get_array("journal").is_ok_and(|entries| {
+                    entries.iter().all(|entry| {
+                        entry
+                            .as_document()
+                            .and_then(|p| p.get_str("access_digest").ok())
+                            .is_some_and(|d| allowed.contains(d))
+                    })
+                })
+            {
+                continue;
+            }
+            let id = row.get_str("_id").map_err(|_| Error::StorageUnavailable)?;
+            ids.push(
+                Uuid::parse_str(id)
+                    .map_err(|_| Error::StorageUnavailable)?
+                    .to_string(),
+            );
+        }
+        body["waiting_runs"] = json!(ids);
+        out.text = body.to_string();
+        Ok(out)
     }
 
     pub(super) async fn assign(

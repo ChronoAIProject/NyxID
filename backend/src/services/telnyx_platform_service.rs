@@ -465,8 +465,6 @@ pub(crate) fn execute<'a>(
                 None,
             );
         }
-        // The detached worker can send even if its caller disconnects.
-        super::mcp_programs::dispatching();
         let worker =
             crate::services::shutdown::process().spawn_cleanup(worker::run(worker::Exchange {
                 db: db.clone(),

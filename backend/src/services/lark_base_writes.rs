@@ -349,7 +349,10 @@ pub(crate) mod transport;
 use super::assistant_service_execution::LarkManagedGuard;
 use transport::{Reply, Transport};
 
-enum RunError {
+pub(crate) enum RunError {
+    // Only the schema read has run. NotSent below applies to the final
+    // create and does not exclude earlier uploads.
+    Schema(AppError),
     NotSent(AppError),
     Other(AppError),
 }
@@ -366,7 +369,7 @@ pub(crate) fn execute<'a>(
     prepared: &'a Prepared,
     guard: &'a LarkManagedGuard<'a>,
     transport: Transport<'a>,
-) -> futures::future::BoxFuture<'a, AppResult<Value>> {
+) -> futures::future::BoxFuture<'a, Result<Value, RunError>> {
     // Construct the managed future away from the shared MCP poll frame.
     Box::pin(execute_inner(db, keys, prepared, guard, transport))
 }
@@ -377,7 +380,7 @@ async fn execute_inner(
     prepared: &Prepared,
     guard: &LarkManagedGuard<'_>,
     transport: Transport<'_>,
-) -> AppResult<Value> {
+) -> Result<Value, RunError> {
     guard.revalidate().await?;
     let principal: WritePrincipal = guard.principal().await?;
     let hashes: Vec<_> = prepared
@@ -448,7 +451,8 @@ async fn execute_inner(
             diagnostic::outcome(diagnostic::Outcome::Uncertain);
             return Err(AppError::Conflict(
                 "Base write outcome unknown; check the Base; NyxID will not create it again".into(),
-            ));
+            )
+            .into());
         }
     };
     let work = tokio::time::timeout(
@@ -487,10 +491,11 @@ async fn execute_inner(
                 .await
                 .inspect_err(|e| diagnostic::fallback(Failure::LedgerChanged, e))?;
             match outcome {
-                Ok(Err(RunError::NotSent(error) | RunError::Other(error))) => Err(error),
+                Ok(Err(error)) => Err(error),
                 _ => Err(AppError::Conflict(
                     "Base write timed out; check its recorded outcome before retrying".into(),
-                )),
+                )
+                .into()),
             }
         }
     }
@@ -648,7 +653,9 @@ async fn run(
     row: &mut LarkBaseWrite,
     reservations: &ledger::Reservations,
 ) -> Result<Value, RunError> {
-    field_schema(db, prepared, guard, transport, row).await?;
+    field_schema(db, prepared, guard, transport, row)
+        .await
+        .map_err(RunError::Schema)?;
     for input in &prepared.uploads {
         if row
             .files

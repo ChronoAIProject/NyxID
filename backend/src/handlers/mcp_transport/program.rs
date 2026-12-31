@@ -22,9 +22,7 @@ impl ServiceToolResult {
         let disposition = if policy_refusal {
             Disposition::NotSent
         } else if body_failed
-            || !status.is_some_and(|status| {
-                crate::services::service_tool_outcome::workspace_response_settled(true, status)
-            })
+            || !crate::services::service_tool_outcome::program_response_settled(status, None)
         {
             Disposition::Failed
         } else if is_error {
@@ -126,6 +124,38 @@ pub(super) fn capture(mut result: ServiceToolResult) {
     });
 }
 
+/// Only the sender's typed pre-dispatch outcome can release a forwarded
+/// change. A plain AppError may also come from settlement after a send.
+pub(super) async fn execution_result(
+    state: &AppState,
+    execution: &crate::errors::AppResult<mcp_service::McpToolExecutionOutcome>,
+) {
+    if !active() {
+        return;
+    }
+    match execution {
+        Ok(mcp_service::McpToolExecutionOutcome::ProviderUnreachable(_)) => {
+            finish(Disposition::NotSent)
+        }
+        Err(error)
+            if CALL
+                .with(|slot| matches!(slot.borrow().result.disposition, Disposition::NotSent)) =>
+        {
+            admission_failure(state, error).await;
+        }
+        _ => {}
+    }
+}
+
+/// A metadata lookup has neither the outer operation's timer nor its receipt.
+pub(super) async fn helper_read<F: std::future::Future>(read: F) -> F::Output {
+    if active() {
+        CALL.scope(RefCell::default(), read).await
+    } else {
+        read.await
+    }
+}
+
 pub(super) async fn admission_failure(state: &AppState, error: &crate::errors::AppError) {
     use crate::errors::AppError;
     if !active() {
@@ -161,19 +191,6 @@ pub(super) async fn admission_failure(state: &AppState, error: &crate::errors::A
             }
         }
         AppError::ApprovalFailed { .. } | AppError::ClientDisconnected => connected_stop(error),
-        AppError::ServiceConcurrencyLimited
-        | AppError::RequiredServiceNotConnected { .. }
-        | AppError::InsufficientCredits
-        | AppError::WalletSuspended
-        | AppError::WalletPaymentReview
-        | AppError::PlanEntitlementRequired(_)
-        | AppError::CredentialUnavailable(_)
-        | AppError::ProviderConnection {
-            reason:
-                crate::errors::ProviderConnectionFailure::Missing
-                | crate::errors::ProviderConnectionFailure::Ended,
-            ..
-        } => finish(Disposition::NotSent),
         _ => (),
     }
 }
@@ -214,6 +231,7 @@ pub(super) fn call<'a>(
         };
 
         let call = ProgramCall {
+            timer: crate::services::mcp_programs::call_timer(),
             result: refused,
             pending: None,
         };
@@ -225,6 +243,7 @@ pub(super) fn call<'a>(
             let ProgramCall {
                 mut result,
                 pending,
+                ..
             } = CALL.with(RefCell::take);
             if matches!(result.disposition, Disposition::NotSent)
                 && let Some(mut wait) = pending
@@ -266,6 +285,40 @@ pub(super) fn call<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_typed_unsent_node_failure_releases_a_forwarded_claim() {
+        use crate::errors::AppError;
+        use mcp_service::McpToolExecutionOutcome::*;
+        let state = crate::test_utils::test_app_state(
+            crate::test_utils::connect_transaction_test_database("node_disposition").await,
+        );
+        CALL.scope(Default::default(), async {
+            for failure in [
+                Err(AppError::NodeOffline("offline".into())),
+                Err(AppError::InsufficientCredits),
+                Ok(ProviderOutcomeUnknown(AppError::NodeOffline(
+                    "offline".into(),
+                ))),
+            ] {
+                execution_result(&state, &failure).await;
+                assert!(matches!(
+                    CALL.with(RefCell::take).result.disposition,
+                    Disposition::Failed
+                ));
+            }
+            execution_result(
+                &state,
+                &Ok(ProviderUnreachable(AppError::NodeOffline("offline".into()))),
+            )
+            .await;
+            assert!(matches!(
+                CALL.with(RefCell::take).result.disposition,
+                Disposition::NotSent
+            ));
+        })
+        .await;
+    }
 
     #[test]
     fn connected_deadline_and_disconnect_have_typed_unsent_reasons() {

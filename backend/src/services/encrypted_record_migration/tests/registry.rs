@@ -99,10 +99,11 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
     let live = registry_digest();
     assert_eq!(
         live,
-        "e524936d30ab4c1be414f55c0982647f4947f67938b0da7445b1cd7e1bffce25"
+        "8478039597b2961e74cc257b4f31dcc829df9dc68fd810fc898383e23b752ed4"
     );
     // Checkpoints read from earlier draft registries. Keep these input bytes
     // independent of the production lookup so a mistyped digest fails here.
+    let before_result = "e524936d30ab4c1be414f55c0982647f4947f67938b0da7445b1cd7e1bffce25";
     let before_programs = "7bd787901a75413c9e977b24de985a910c4ccc48c65768bf33c9f25b980b5b4f";
     let before_requests = "5439cda004eda8391af25d41e83f7c8245c8a3e0b31e913e522d3c9f241baa3c";
     let before_arguments = "354c526c20c231aef4c64c2047ad3e6ba8a53f4b4e01039b135e63c261e050d2";
@@ -141,6 +142,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
     let before_client_signing = "1df363937ded7ca109215e65e91c148cec0bafc8778f65b4b5c0d2f82821f1bd";
     for digest in [
         Some(before_arguments),
+        Some(before_result),
         Some(before_programs),
         Some(before_requests),
         Some(before_templates),
@@ -211,10 +213,12 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
             digest != Some(live.as_str())
         );
         let includes_templates = digest == Some(live.as_str())
+            || digest == Some(before_result)
             || digest == Some(before_programs)
             || digest == Some(before_requests);
         let includes_meta = digest.is_some_and(|v| {
             v == live
+                || v == before_result
                 || v == before_programs
                 || v == before_requests
                 || v == before_templates
@@ -393,7 +397,9 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
                 .field_outcomes
                 .iter()
                 .any(|f| f.collection == "workspace_requests" && f.field == "sealed"),
-            digest == Some(live.as_str()) || digest == Some(before_programs)
+            digest == Some(live.as_str())
+                || digest == Some(before_result)
+                || digest == Some(before_programs)
         );
         assert_eq!(
             report
@@ -401,7 +407,18 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
                 .iter()
                 .filter(|f| f.collection == "mcp_program_runs")
                 .count(),
-            if digest == Some(live.as_str()) { 6 } else { 0 }
+            if digest == Some(live.as_str()) || digest == Some(before_result) {
+                6
+            } else {
+                0
+            }
+        );
+        assert_eq!(
+            report
+                .field_outcomes
+                .iter()
+                .any(|f| f.field == "execution_proposal.program_result"),
+            digest == Some(live.as_str())
         );
         let expected = match digest {
             Some(previous_labels::DIGEST) => Some((

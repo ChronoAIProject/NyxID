@@ -126,6 +126,19 @@ pub fn failed(message: Option<&str>) -> Data {
     data(&v)
 }
 
+/// A complete receipt settles the operation even if an older writer
+/// retained only the card text. Never give a partial value to JavaScript.
+pub fn unavailable(success: bool) -> Reply {
+    let message = if success {
+        "The operation completed. Any requested change was made. Its full answer is unavailable. Do not repeat the change."
+    } else {
+        "The operation failed. Its full answer is unavailable."
+    };
+    Reply::Known(Err(data(&json!({
+        "code":"answer_too_large", "max_bytes":crate::limits::ANSWER, "message":message
+    }))))
+}
+
 pub fn business(blocks: &[Value], error: bool, message: Option<&str>) -> Reply {
     let text = match blocks {
         [one] if one["type"] == "text" => one["text"].as_str(),
@@ -143,7 +156,11 @@ pub fn business(blocks: &[Value], error: bool, message: Option<&str>) -> Reply {
     }
     .unwrap_or_else(|_| data(&raw()));
     if !error {
-        return Reply::Known(Ok(value));
+        return if value.len() > limits::ANSWER {
+            unavailable(true)
+        } else {
+            Reply::Known(Ok(value))
+        };
     }
     let mut envelope = json!({"code":"tool_error"});
     if let Some(s) = message {
@@ -154,7 +171,11 @@ pub fn business(blocks: &[Value], error: bool, message: Option<&str>) -> Reply {
         envelope["value"] = raw();
         data(&envelope)
     });
-    Reply::Known(Err(rejection))
+    if rejection.len() > limits::ANSWER {
+        unavailable(false)
+    } else {
+        Reply::Known(Err(rejection))
+    }
 }
 
 pub fn waiting(wait: &crate::Wait) -> Result<Output, Failure> {
@@ -226,10 +247,15 @@ fn set_failure(body: &mut Value, code: &str) {
             "waiting_limit",
             "This owner has reached the limit of waiting programs.",
         ),
-        "waiting_limit" => (
-            "waiting_limit",
-            "This caller has reached the limit of waiting programs.",
-        ),
+        "waiting_limit" => {
+            // The host fills this caller-only list at delivery, including
+            // on repeat. An owner's aggregate limit never carries IDs.
+            body["waiting_runs"] = json!([]);
+            (
+                "waiting_limit",
+                "This caller has reached the limit of waiting programs.",
+            )
+        }
         "running_limit" => (
             "running_limit",
             "This caller has reached the limit of running programs.",
@@ -319,6 +345,9 @@ fn fault(id: &str, c: Counts, f: &Fault, history: &[Entry], audience: Audience) 
                 let reason = reason.to_json();
                 m["call"] = json!(n);
                 m["error"] = reason["code"].clone();
+                if reason["code"] == "answer_too_large" {
+                    m["max_bytes"] = json!(limits::ANSWER);
+                }
                 m.as_object_mut().unwrap().remove("message");
                 if let Some(msg) = reason["message"].as_str() {
                     m["message"] = json!(msg);

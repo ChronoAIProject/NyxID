@@ -252,6 +252,11 @@ async fn five_sessions_share_running_and_waiting_slots_across_servers() {
         .unwrap();
     assert_eq!((slots.running.len(), slots.waiting.len()), (4, 10));
     set(first, &slots.waiting[0], doc! {"wait_expires_at":"$$NOW"}).await;
+    assert_eq!(
+        first.record_waiting(&extra, 1, &decision(), end).await,
+        Err(Error::WaitingLimit)
+    );
+    assert_eq!(first.sweep().await.unwrap(), 1);
     first
         .record_waiting(&extra, 1, &decision(), end)
         .await
@@ -1332,18 +1337,24 @@ async fn run_deadline_preserves_the_entire_change_repeat_window() {
 }
 
 async fn overdue_proposal(store: &Store<'_>, state: Option<&str>) -> (Invocation, Lease) {
+    overdue_for(store, &caller(store), request(Effect::Change), state).await
+}
+
+async fn overdue_for(
+    store: &Store<'_>,
+    who: &Caller,
+    change: Request,
+    state: Option<&str>,
+) -> (Invocation, Lease) {
     let mut input = invocation();
     input.authority["key"] = json!("bound-key");
     let lease = acquired(
         store
-            .admit_or_select(&caller(store), &input, Selector::New)
+            .admit_or_select(who, &input, Selector::New)
             .await
             .unwrap(),
     );
-    store
-        .record_prepared(&lease, 1, &request(Effect::Change))
-        .await
-        .unwrap();
+    store.record_prepared(&lease, 1, &change).await.unwrap();
     store.mark_dispatching(&lease, 1, 1).await.unwrap();
     let pending = nyxid_programs::Pending {
         background: true,
@@ -1374,7 +1385,7 @@ async fn proposal_row(store: &Store<'_>, id: &str, state: &str) {
         .collection::<Document>("approval_requests")
         .insert_one(doc! {
             "_id":id,"user_id":"owner","status":"approved",
-            "execution_proposal":{"version":2,"v2":{"key_id":"bound-key","state":state}}
+            "execution_proposal":{"version":2,"v2":{"key_id":"bound-key","state":state,"http_status":200}}
         })
         .await
         .unwrap();
@@ -1868,4 +1879,185 @@ async fn parallel_read_cards_retry_the_same_run_and_audit_connected_waits() {
     }
     assert_eq!(one.db.collection::<Document>(crate::models::audit_log::COLLECTION_NAME)
         .count_documents(doc!{"event_type":"mcp_program_waiting","user_agent":"program-test","api_key_name":"two reads"}).await.unwrap(),1);
+}
+
+#[tokio::test]
+async fn uncertain_completed_proposals_stay_claimed_on_poll_sweep_and_conflict() {
+    for status in [408, 504] {
+        for arm in ["v1", "v2", "v3", "v4"] {
+            let (one, _) = servers().await;
+            let a = Store::new(&one);
+            let c = caller(&a);
+            let digest = a.change_digest(&c, &request(Effect::Change));
+            let (input, lease) = overdue_proposal(&a, None).await;
+            let mut envelope = doc! {"version": arm[1..].parse::<i32>().unwrap()};
+            envelope.insert(
+                arm,
+                doc! {"key_id":"bound-key","state":"completed","http_status":status},
+            );
+            a.db.collection::<Document>("approval_requests").insert_one(doc! {
+                "_id":&lease.id,"user_id":"owner","status":"approved","execution_proposal":envelope
+            }).await.unwrap();
+            assert_eq!(a.sweep().await.unwrap(), 1, "{arm} {status}");
+            assert_eq!(row(&a, &lease.id).await.state, RunState::Unknown);
+            a.admit_or_select(&c, &input, selected(&lease.id))
+                .await
+                .unwrap();
+            a.sweep().await.unwrap();
+            assert!(a.unresolved_change(&c, &digest).await.unwrap());
+            let other = prepare_change(&a).await;
+            assert_eq!(
+                a.mark_dispatching(&other, 1, 1).await,
+                Err(Error::OutcomeUnknown)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn sweep_skips_unreadable_receipt_and_repairs_next_lease() {
+    let (one, _) = servers().await;
+    let a = Store::new(&one);
+    let (_, bad) = overdue_proposal(&a, None).await;
+    let good = new_run(&a).await;
+    a.db.collection::<Document>(RUNS).update_one(doc!{"_id":&bad.id},
+        doc!{"$inc":{"journal.0.payload.revision":1},"$set":{"updated_at":DateTime::from_millis(0)}})
+        .await.unwrap();
+    set(&a, &good.id, doc! {"lease_expires_at":"$$NOW"}).await;
+    assert_eq!(a.sweep().await.unwrap(), 1);
+    assert!(row(&a, &bad.id).await.operation_digest.is_some());
+    assert_eq!(row(&a, &good.id).await.state, RunState::Interrupted);
+}
+
+#[test]
+fn second_approval_uses_remaining_header_and_its_own_timeout() {
+    use super::super::approval_service::{
+        CONNECTED_WAIT_BUDGET, WaitBudget, connected_budget_deadline,
+    };
+    let received_at = chrono::Utc::now();
+    let after = |seconds| received_at + chrono::Duration::seconds(seconds);
+    CONNECTED_WAIT_BUDGET.sync_scope(
+        WaitBudget {
+            received_at,
+            seconds: 300,
+        },
+        || {
+            let allowance =
+                nyxid_programs::limits::ACTIVE_MS - nyxid_programs::limits::WAIT_RESERVE_MS;
+            let second = adapter::call_wait_budget(after(80), allowance);
+            CONNECTED_WAIT_BUDGET.sync_scope(second, || {
+                assert_eq!(connected_budget_deadline(60), Some(after(140)));
+                assert_eq!(connected_budget_deadline(300), Some(after(165)));
+            });
+            let last = adapter::call_wait_budget(after(264), allowance);
+            CONNECTED_WAIT_BUDGET.sync_scope(last, || {
+                assert_eq!(connected_budget_deadline(80), Some(after(300)));
+            });
+        },
+    );
+}
+
+pub(crate) async fn shared_quota_access(
+    f: &crate::services::org_agent_tests::Fixture,
+) -> std::sync::Arc<crate::services::org_agent_service::RequestAccess> {
+    use crate::services::shared_agent_tests::{publish, shared_service_chat};
+    let agent = publish(f, false).await;
+    shared_service_chat(f, &agent)
+        .await
+        .0
+        .org_agent_access
+        .unwrap()
+}
+
+#[tokio::test]
+async fn overdue_background_waits_keep_caller_and_owner_slots_until_delivery() {
+    use nyxid_programs::{Failure, answer::Output};
+    let (one, two) = servers().await;
+    let a = Store::new(&one);
+    let b = Store::new(&two);
+    let keys = ["a", "b", "c"].map(|key| a.caller("owner", "tenant", "actor", "principal", key));
+    let mut held = Vec::new();
+    for who in &keys[..2] {
+        let mut ids = Vec::new();
+        for i in 0..10 {
+            let mut change = request(Effect::Change);
+            change.arguments = data(json!({"n":i}));
+            let (input, lease) = overdue_for(&a, who, change, Some("completed")).await;
+            ids.push(lease.id.clone());
+            held.push((input, lease));
+        }
+        assert_eq!(b.sweep().await.unwrap(), 0);
+        let extra = acquired(
+            b.admit_or_select(who, &invocation(), Selector::New)
+                .await
+                .unwrap(),
+        );
+        b.record_prepared(&extra, 1, &request(Effect::Change))
+            .await
+            .unwrap();
+        let err = b.mark_dispatching(&extra, 1, 1).await.unwrap_err();
+        assert_eq!(err, Error::WaitingLimit);
+        let out = b
+            .waiting_details(who, Output::error(Failure::from(err).0))
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_str(&out.text).unwrap();
+        assert_eq!(body["waiting_runs"], json!(ids));
+        b.finish(&extra, RunState::Error, &json!({})).await.unwrap();
+    }
+    let other = acquired(
+        b.admit_or_select(&keys[2], &invocation(), Selector::New)
+            .await
+            .unwrap(),
+    );
+    b.record_prepared(&other, 1, &request(Effect::Change))
+        .await
+        .unwrap();
+    let err = b.mark_dispatching(&other, 1, 1).await.unwrap_err();
+    assert_eq!(err, Error::OwnerWaitingLimit);
+    let out = b
+        .waiting_details(&keys[2], Output::error(Failure::from(err).0))
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_str(&out.text).unwrap();
+    assert_eq!(body["error"], "waiting_limit");
+    assert!(body.get("waiting_runs").is_none());
+
+    for (n, who) in keys[..2].iter().enumerate() {
+        let (input, lease) = &held[n * 10];
+        let Selection::Waiting(wait) = a
+            .admit_or_select(who, input, selected(&lease.id))
+            .await
+            .unwrap()
+        else {
+            panic!("lost receipt")
+        };
+        let live = b.resume(who, input, &wait).await.unwrap();
+        b.settle_answered(&live, 1, &Ok(data(json!(7))))
+            .await
+            .unwrap();
+        b.finish(&live, RunState::Done, &json!({"status":"done","value":7}))
+            .await
+            .unwrap();
+        let out = b
+            .waiting_details(who, Output::error("waiting_limit"))
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_str(&out.text).unwrap();
+        assert_eq!(body["waiting_runs"].as_array().unwrap().len(), 9);
+        if n == 0 {
+            // A new caller can now use the owner's freed place.
+            a.mark_dispatching(&other, 1, 1).await.unwrap();
+        } else {
+            let next = acquired(
+                a.admit_or_select(who, &invocation(), Selector::New)
+                    .await
+                    .unwrap(),
+            );
+            a.record_prepared(&next, 1, &request(Effect::Change))
+                .await
+                .unwrap();
+            a.mark_dispatching(&next, 1, 1).await.unwrap();
+        }
+    }
 }

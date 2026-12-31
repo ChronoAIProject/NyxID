@@ -157,6 +157,14 @@ impl Store<'_> {
                 .await;
             match result {
                 Ok(changed) => repaired += usize::from(changed),
+                Err(Error::UnreadableRecord) => {
+                    tracing::warn!(run_id = id, "Skipping unreadable program run");
+                    // Rotate this candidate without changing its claim, lease or deadline.
+                    let mut filter = expired();
+                    filter.insert("_id", id);
+                    runs.update_one(filter, doc! {"$currentDate":{"updated_at":true}})
+                        .await?;
+                }
                 Err(_)
                     if erasure_admission::is_erasure_accepted(self.db, &caller.owner_id)
                         .await? => {}

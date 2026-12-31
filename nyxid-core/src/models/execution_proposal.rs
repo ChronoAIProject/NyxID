@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ExecutionProposal {
     pub version: u32,
+    /// Context-encrypted private answer. The older, human-readable result
+    /// and its readers keep their original format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_result: Option<bson::Binary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v1: Option<Proposal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -25,6 +29,8 @@ impl std::fmt::Debug for ExecutionProposal {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Proposal {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub program: bool,
     /// Durable success-to-model handoff. Absent historical receipts never launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_continuation: Option<OwnerContinuation>,
@@ -73,6 +79,9 @@ pub struct Proposal {
     pub resume_turn_id: Option<String>,
     #[serde(default, with = "super::bson_datetime::optional")]
     pub claimed_at: Option<DateTime<Utc>>,
+    /// Wire status recorded with completion, independent of result retention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
     pub result: Option<bson::Binary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_context_version: Option<u8>,
@@ -228,6 +237,9 @@ pub struct ProposalV2 {
     pub resume_turn_id: Option<String>,
     #[serde(default, with = "super::bson_datetime::optional")]
     pub claimed_at: Option<DateTime<Utc>>,
+    /// Wire status recorded with completion, independent of result retention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
     pub result: Option<bson::Binary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_context_version: Option<u8>,

@@ -52,7 +52,9 @@ impl Store<'_> {
         use crate::models::approval_request::COLLECTION_NAME;
         let Some(row) = self.db.collection::<Document>(COLLECTION_NAME)
             .find_one(doc!{"_id":&link.id,"user_id":owner})
-            .projection(doc!{"status":1,"execution_proposal.version":1,
+            .projection(doc!{"status":1,"activity_outcome":1,"execution_proposal.version":1,
+                "execution_proposal.v1.http_status":1,"execution_proposal.v2.http_status":1,
+                "execution_proposal.v3.http_status":1,"execution_proposal.v4.http_status":1,
                 "execution_proposal.v1.state":1,"execution_proposal.v2.state":1,
                 "execution_proposal.v3.state":1,"execution_proposal.v4.state":1,
                 "execution_proposal.v1.key_id":1,"execution_proposal.v2.key_id":1,
@@ -92,7 +94,29 @@ impl Store<'_> {
                 p.get_str("state").unwrap_or_default(),
                 row.get_str("status").unwrap_or_default(),
             ) {
-                ("completed", _) => Verdict::Completed,
+                ("completed", _) => {
+                    let status = match p.get("http_status") {
+                        None | Some(bson::Bson::Null) => None,
+                        Some(v) => {
+                            let Some(s) = v
+                                .as_i64()
+                                .or_else(|| v.as_i32().map(i64::from))
+                                .and_then(|n| u16::try_from(n).ok())
+                            else {
+                                return Ok(Verdict::Unknown);
+                            };
+                            Some(s)
+                        }
+                    };
+                    if super::super::service_tool_outcome::program_response_settled(
+                        status,
+                        row.get_str("activity_outcome").ok(),
+                    ) {
+                        Verdict::Completed
+                    } else {
+                        Verdict::Unknown
+                    }
+                }
                 ("unknown", _) => Verdict::Unknown,
                 ("dispatched", _) => Verdict::Pending,
                 ("denied" | "rejected", _) | (_, "denied" | "rejected") => Verdict::Denied,

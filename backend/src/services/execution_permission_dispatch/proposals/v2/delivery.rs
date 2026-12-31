@@ -222,13 +222,18 @@ pub(super) async fn complete_response(
                 .filter(|(k, _)| matches!(k.as_str(), "content-type" | "retry-after"))
                 .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.to_string(), v.to_owned())))
                 .collect::<Vec<_>>();
+            let limit = if program_media {
+                nyxid_programs::limits::ANSWER
+            } else {
+                MAX_PAYLOAD - 4096
+            };
             // Tee the actual stream; never call a provider to reconstruct output.
             let stream = async_stream::stream! {
                 use futures::StreamExt;
                 let mut stream=body.into_data_stream();let mut bytes=Vec::new();let mut partial=false;
                 while let Some(next)=stream.next().await {
                     match next {
-                        Ok(chunk)=>{if !partial && bytes.len()+chunk.len()+4096<=MAX_PAYLOAD{bytes.extend_from_slice(&chunk);}else{partial=true;}yield Ok::<_,axum::Error>(chunk);}
+                        Ok(chunk)=>{if !partial && bytes.len()+chunk.len()<=limit{bytes.extend_from_slice(&chunk);}else{partial=true;}yield Ok::<_,axum::Error>(chunk);}
                         Err(error)=>{let _=finish(&state,&row,&resume,"unknown",Some("response_unavailable"),None,None).await;yield Err(error);return;}
                     }
                 }
@@ -312,7 +317,7 @@ pub(super) async fn complete_response(
     }
 }
 
-fn retained_response(
+pub(in crate::services::execution_permission_dispatch::proposals) fn retained_response(
     status: u16,
     headers: Vec<(String, String)>,
     bytes: Vec<u8>,
@@ -320,35 +325,51 @@ fn retained_response(
     program_media: bool,
 ) -> ExecutionResult {
     use base64::Engine as _;
-    let mut program_image = None;
-    let body = match String::from_utf8(bytes) {
-        Ok(body) => body,
-        Err(e) => {
-            let content_type = headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-                .map(|(_, v)| v.as_str());
-            if program_media
-                && !partial
-                && let Some(media) =
-                    crate::services::mcp_service::tool_media(status, content_type, e.as_bytes())
-            {
-                program_image = Some(base64::engine::general_purpose::STANDARD.encode(media.bytes));
-            }
-            partial = true;
-            String::new()
+    let content_type = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.as_str());
+    if program_media
+        && !partial
+        && let Some(media) = crate::services::mcp_service::tool_media(status, content_type, &bytes)
+    {
+        // Base64 never needs JSON escapes. Measure the exact envelope with
+        // the empty field first, including escaped headers and delimiters.
+        let mut result = ExecutionResult {
+            status,
+            headers,
+            body: String::new(),
+            partial: true,
+            program_image: Some(String::new()),
+        };
+        if let Some(size) = base64::encoded_len(media.bytes.len(), true)
+            && encode_result(&result).is_ok_and(|raw| raw.len() + size <= MAX_PAYLOAD - 2048)
+        {
+            result.program_image =
+                Some(base64::engine::general_purpose::STANDARD.encode(media.bytes));
+        } else {
+            result.program_image = None;
+            result.body = "The image was too large to keep.".into();
+            result.partial = false;
         }
-    };
+        return result;
+    }
+    let body = String::from_utf8(bytes).unwrap_or_else(|_| {
+        partial = true;
+        String::new()
+    });
     ExecutionResult {
         status,
         headers,
         body,
         partial,
-        program_image,
+        program_image: None,
     }
 }
 
-fn encode_result(result: &ExecutionResult) -> AppResult<Zeroizing<Vec<u8>>> {
+pub(in crate::services::execution_permission_dispatch::proposals) fn encode_result(
+    result: &ExecutionResult,
+) -> AppResult<Zeroizing<Vec<u8>>> {
     #[derive(Serialize)]
     struct Stored<'a> {
         #[serde(flatten)]
@@ -374,6 +395,7 @@ pub(super) async fn finish(
     result: Option<ExecutionResult>,
     tool_error: Option<bool>,
 ) -> AppResult<()> {
+    let http_status = result.as_ref().map(|r| i32::from(r.status));
     let activity_outcome = result.as_ref().map(|r| {
         if (200..300).contains(&r.status) && tool_error != Some(true) {
             "completed"
@@ -382,9 +404,14 @@ pub(super) async fn finish(
         }
     });
     let mut code = code;
+    let mut program_result = None;
     let (encrypted, marker) = if let Some(result) = result {
         let raw = encode_result(&result)?;
         if raw.len() + 2048 > MAX_PAYLOAD {
+            if proposal(row)?.program_media && !result.partial {
+                program_result =
+                    Some(record::seal_program(&state.encryption_keys, row, &raw).await?);
+            }
             code = Some("response_unavailable");
             (None, None)
         } else {
@@ -414,9 +441,13 @@ pub(super) async fn finish(
     let mut set = doc! {
         "activity_outcome": activity_outcome,
         "execution_proposal.v2.state": state_name,
+        "execution_proposal.v2.http_status": http_status,
         "execution_proposal.v2.failure_code": code,
         "execution_proposal.v2.result": bson::to_bson(&encrypted).map_err(encoding)?,
     };
+    if let Some(value) = program_result {
+        set.insert("execution_proposal.program_result", value);
+    }
     if let Some(version) = marker {
         set.insert(
             "execution_proposal.v2.result_context_version",
@@ -856,4 +887,46 @@ fn program_image_is_complete_verified_and_private_to_the_envelope() {
             .program_image
             .is_none()
     );
+}
+
+#[cfg(test)]
+fn boundary_image(extra_byte: usize) -> ExecutionResult {
+    let headers = vec![
+        ("content-type".to_owned(), "image/png".to_owned()),
+        ("retry-after".to_owned(), "\"10\"".to_owned()),
+    ];
+    let empty = ExecutionResult {
+        status: 201,
+        headers: headers.clone(),
+        body: String::new(),
+        partial: true,
+        program_image: Some(String::new()),
+    };
+    let overhead = encode_result(&empty).unwrap().len();
+    let max = (MAX_PAYLOAD - 2048 - overhead) / 4 * 3;
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.resize(max + extra_byte, 0);
+    let result = retained_response(201, headers, bytes, false, true);
+    let raw = encode_result(&result).unwrap();
+    assert!(raw.len() <= MAX_PAYLOAD - 2048);
+    serde_json::from_slice(&raw).unwrap()
+}
+
+#[cfg(test)]
+#[test]
+fn last_fitting_program_image_keeps_the_complete_block() {
+    let result = boundary_image(0);
+    assert!(result.program_image.is_some());
+    assert!(result.body.is_empty());
+    assert!(encode_result(&result).unwrap().len() > MAX_PAYLOAD - 2048 - 4);
+}
+
+#[cfg(test)]
+#[test]
+fn first_oversize_program_image_keeps_the_success_and_note() {
+    let result = boundary_image(1);
+    assert_eq!(result.status, 201);
+    assert!(result.program_image.is_none());
+    assert!(!result.partial);
+    assert_eq!(result.body, "The image was too large to keep.");
 }

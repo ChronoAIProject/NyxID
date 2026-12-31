@@ -568,6 +568,7 @@ pub(super) async fn create(
         choices.push(v3::choice(&contract)?);
     }
     let p = Proposal {
+        program: crate::services::service_tool_outcome::program_active(),
         owner_continuation: None,
         revision: 1,
         gap_key: gap_key.clone(),
@@ -610,6 +611,7 @@ pub(super) async fn create(
         resume_turn_id: None,
         claimed_at: None,
         result: None,
+        http_status: None,
         result_context_version: None,
         failure_code: None,
     };
@@ -1404,6 +1406,49 @@ fn existing_permissions(grants: &[ApprovalGrant], gaps: &[contract::Gap]) -> Str
     format!("{} Missing coverage: {reasons}. Saved permissions are not enlarged; this decision adds the exact displayed scope.",if grants.is_empty(){"No saved execution permission for this agent and account.".into()}else{format!("Saved permissions ({} total): {scopes}.",grants.len())}).chars().take(4096).collect()
 }
 
+/// A local deadline is not proof that another server did not just win
+/// approval. Read back the winner if either pending fence has changed.
+pub(crate) async fn expire_program_pending(
+    db: &Database,
+    row: ApprovalRequest,
+) -> AppResult<ApprovalRequest> {
+    if row.status != "pending" || row.expires_at > Utc::now() {
+        return Ok(row);
+    }
+    let (slot, version) = match Arm::of(&row) {
+        Ok(Arm::Assistant(version, p)) if p.state == "pending" => {
+            (Slot::Assistant(version), version.number())
+        }
+        Ok(Arm::V2(p)) if p.state == "pending" => (Slot::V2, 2),
+        _ => return Ok(row),
+    };
+    let filter = v3::rebase(
+        doc! {
+            "_id": &row.id, "user_id": &row.user_id, "status":"pending",
+            "execution_proposal.version": version as i32, "execution_proposal.v1.state":"pending",
+            "expires_at":bson::DateTime::from_chrono(row.expires_at), "$expr":{"$lte":["$expires_at","$$NOW"]}
+        },
+        version,
+    );
+    let update = v3::rebase(
+        doc! {
+            "$set":{"status":"expired","execution_proposal.v1.state":"expired",
+                "execution_proposal.v1.failure_code":"source_expired"},
+            "$unset":slot.unset(&[Field::Payload])
+        },
+        version,
+    );
+    if let Some(expired) = db
+        .collection::<ApprovalRequest>(REQUESTS)
+        .find_one_and_update(filter, update)
+        .return_document(mongodb::options::ReturnDocument::After)
+        .await?
+    {
+        return Ok(expired);
+    }
+    crate::services::approval_service::get_request(db, &row.id).await
+}
+
 async fn expire_pending(
     db: &Database,
     version: AssistantVersion,
@@ -1444,13 +1489,19 @@ pub(crate) async fn fence_verified_actor(
     local::fence_actor(db, session, row, &hash).await
 }
 
+pub(crate) enum ProgramReceipt {
+    Private(crate::models::execution_proposal::ExecutionResult),
+    Restricted,
+    Unavailable,
+}
+
 /// Read the receipt for the bound assistant audience. The private encrypted
 /// result is never projected into a group, channel or shared conversation.
 pub(crate) async fn program_receipt(
     state: &crate::AppState,
     row: &ApprovalRequest,
     chat: &crate::services::assistant_acknowledgement_service::ChatAuthority,
-) -> AppResult<Option<String>> {
+) -> AppResult<Option<ProgramReceipt>> {
     let p = proposal(row)?;
     if row.user_id != chat.user_id
         || p.key_id != chat.api_key_id
@@ -1473,15 +1524,17 @@ pub(crate) async fn program_receipt(
             .is_some_and(|a| a.shared().is_some())
         || !matches!(&p.task.audience, crate::models::execution_permission::Audience::Private { user_id } if user_id == &chat.user_id)
     {
-        return Ok(Some("Operation finished. The private result is available on the requester's permission card.".into()));
+        return Ok(Some(ProgramReceipt::Restricted));
     }
-    let Some(raw) = Field::Result.open(&state.encryption_keys, row).await? else {
-        return Ok(None);
+    let result = if p.program && row.created_at >= Utc::now() - Duration::days(1) {
+        record::open_program(&state.encryption_keys, row).await?
+    } else {
+        None
     };
-    if raw.len() > MAX_PAYLOAD {
-        return Err(conflict());
-    }
-    Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
+    Ok(Some(result.map_or(
+        ProgramReceipt::Unavailable,
+        ProgramReceipt::Private,
+    )))
 }
 
 #[cfg(test)]

@@ -220,7 +220,10 @@ outcome is indeterminate. Never infer the disposition from status 200,
 a string, or the presence of a public error. Use the existing
 [service outcome rules](../backend/src/services/service_tool_outcome.rs)
 for changes. A complete business refusal can settle a change. A lost body,
-HTTP 408 or a server error alone cannot. Apply section 5 before replay.
+HTTP 408 or a server error alone cannot. Direct execution, receipt polling,
+cleanup and conflict checks use the same rule. A completed proposal can
+record an uncertain HTTP status. Preserve the claim in that case. Apply
+section 5 before replay.
 A new acknowledgement or shared consent records its private decision
 reference and checks the reserved waiting slot in the card transaction. For
 a change this also parks the run and writes the wait event. For a read,
@@ -236,7 +239,10 @@ response was lost. A failed commit cannot publish a wait.
   program. Inside a program, `JSON.parse` throws a `SyntaxError` for such
   duplicate keys and numbers.
 * For any other content shape return the ordered array of public blocks.
-  A caller receiving only an image note gets the same note.
+  A caller receiving only an image note gets the same note. When the
+  encoded image and receipt metadata together exceed 256 KiB minus
+  2,048 bytes, the approval receipt keeps the status and returns the
+  text “The image was too large to keep.”
 * A known `isError: true` result rejects with
   `{code:"tool_error", message, value}` using that same conversion.
   Preserve the ordinary caller-visible message on rejection and when
@@ -248,7 +254,11 @@ response was lost. A failed commit cannot publish a wait.
   JavaScript.
 * Count the compact JSON that the program receives, with its quotes and
   escapes, and for a rejection the whole envelope. Count each answer once.
-  A complete answer above 1 MiB gives `answer_too_large` with `max_bytes: 1048576`.
+  A complete answer above 1 MiB rejects the call with a catchable
+  `answer_too_large` and `max_bytes: 1048576`. A settled change with only a
+  truncated or missing answer gives the same rejection. Its message tells
+  the program when the change was made. Count the rejection delivered to
+  the program.
   Crossing 4 MiB total gives `answers_too_large` with `max_bytes: 4194304`.
   Supply no partial input to the program. Keep each disposition, charge
   and completed effect. Neither error authorizes another send.
@@ -264,7 +274,18 @@ The [limits](../crates/nyxid-programs/src/limits.rs) allow 4 running and
 keys and servers. A transaction updates both sets of slots. The caller's
 running limit returns `running_limit`, the owner's returns `capacity_limit`
 and either waiting limit returns `waiting_limit` before a card or send.
-The message identifies which limit applies.
+The message identifies which limit applies. At the caller limit,
+`waiting_runs` lists up to ten visible waiting run IDs for this caller.
+Use `run` to collect a result and make room. The owner limit carries no
+IDs. A running call can reserve a waiting place before it enters the
+handler. A waiting run keeps its place until closure or the run deadline,
+even after its approval prompt expires. Selection and the sweep close
+expired ordinary waits. A background receipt can arrive later.
+
+Slots, per-owner call rates and interpreter queues use the same owner.
+An organization pays for its specialists, channels and workspaces. A
+person using a shared personal specialist uses their own allowance.
+Service accounts use their billing principal's allowance.
 
 Before preparing or recording a call, NyxID takes one unit from the key's
 ordinary `/mcp` rate and burst allowance when configured. Every call also
@@ -302,9 +323,10 @@ approval.
 
 * A connected wait follows the existing [approval contract](EXECUTION_PERMISSIONS.md#external-requests-and-readback).
   The optional header accepts 10 through 300 seconds. Each call gets the
-  least of the remaining header budget, the recipient's configured timeout
-  and the remaining 120-second active allowance minus 35 seconds. Below
-  10 seconds the handler returns `time_limit` before creating a request.
+  least of the remaining header budget measured from request ingress,
+  the recipient's timeout for this wait and the remaining 120-second
+  active allowance minus 35 seconds. An earlier human wait uses only
+  the header budget. Below 10 seconds the handler returns `time_limit` before creating a request.
   The call has 30 seconds of service time plus the connected wait. Overlapping
   human waits pause the active clock once and hold no interpreter permit.
   Only the original connection can send. A disconnect ends its pending
@@ -318,13 +340,17 @@ approval.
   invoke an operation or claim an approval.
 * For a v2 background proposal the handler reads the original credential's
   receipt and projects the ordinary tool content, including verified media.
-  Assistant proposals (v1, v3, v4 and v5) use the bound chat receipt. Private
-  results stay on the requester's card in shared contexts. An unsupported
-  receipt keeps the run waiting. Neither kind permits another send.
+  Assistant proposals (v1, v3, v4 and v5) use the bound chat receipt.
+  Private programs consume the complete business body through the same
+  content conversion as a direct call. The separate human sentence remains
+  on the card. Private results stay on the requester's card in shared
+  contexts. An unsupported receipt keeps the run waiting. Neither kind permits another send.
   Even after the prompt deadline, the receipt takes precedence. Completed
   work stays available for the poll within the run lifetime. Denied, expired
-  and unsent decisions release the claim. A missing row or an explicitly
-  unknown change keeps it blocked.
+  and unsent decisions release the claim. Before declaring a pending proposal
+  expired, compare and update the pending request and proposal together.
+  If another writer wins, read its decision again. A missing row or an
+  explicitly unknown change keeps the claim blocked.
 * A [workspace job](chat/14-guild.md#permission-modes-and-waiting-for-a-person)
   needs the worker checkpoint, fresh claim, higher job fence, live heartbeat
   and unchanged source binding. The program cannot choose the card, worker,
@@ -366,7 +392,13 @@ from `prepared` to `dispatching`. Only the winner enters the handler.
 A failed or ambiguous commit permits no invocation. Resolve the commit
 from the journal. Treat a surviving marker without a recorded disposition
 as `unknown` on recovery, even if the process died before handler entry.
-Leave the existing HTTP and node senders and permission checks unchanged.
+Inside the handler, the common forwarding boundary marks the call as
+possibly sent before any service adapter runs. Only typed evidence of
+non-dispatch, including exhaustion of offline nodes with no fallback,
+permits release on transport failure. Metadata reads used to prepare a
+decision have separate call state and cannot mark the outer change.
+A sweep skips an unreadable encrypted run, logs only its ID and continues
+without releasing its claim.
 
 Atomically claim the unresolved operation with that transition. Compare
 the bound caller, actual destination, operation and canonical arguments

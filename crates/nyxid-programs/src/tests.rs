@@ -479,6 +479,31 @@ fn compact_limits_include_the_entire_rejection() {
 }
 
 #[tokio::test]
+async fn missing_and_oversized_change_answers_are_catchable() {
+    for response in [
+        answer::unavailable(true),
+        answer::business(
+            &[json!({"type":"text","text":"x".repeat(limits::ANSWER - 1)})],
+            false,
+            None,
+        ),
+    ] {
+        let s = Script::default();
+        s.row.lock().unwrap().replies.push(response);
+        let out = s.execute("try { await nyx.task_board.edit({}) } catch(e) { return [e.code,e.max_bytes,e.message] }").await;
+        assert_eq!(out["value"][0], "answer_too_large", "{out}");
+        assert_eq!(out["value"][1], limits::ANSWER);
+        assert!(
+            out["value"][2]
+                .as_str()
+                .unwrap()
+                .contains("change was made")
+        );
+        assert_eq!(out["changes"], 1);
+    }
+}
+
+#[tokio::test]
 async fn oversized_answer_fails_before_replay() {
     let s = Script::default();
     s.row
@@ -814,6 +839,13 @@ async fn connected_refusals_stop_even_when_javascript_catches_errors() {
             )
             .await;
         assert_eq!(out["error"], error, "{out}");
+        if error == "waiting_limit" {
+            assert_eq!(out["waiting_runs"], json!([]));
+            let aggregate = answer::Output::error("owner_waiting_limit");
+            let body: Value = serde_json::from_str(&aggregate.text).unwrap();
+            assert_eq!(body["error"], error);
+            assert!(body.get("waiting_runs").is_none());
+        }
         assert_eq!(out["changes"], 0);
         assert_eq!(s.row.lock().unwrap().sent, [1]);
     }

@@ -2925,7 +2925,7 @@ mod programs_tests {
 
     #[tokio::test]
     async fn changed_answer_repeats_and_lost_change_stays_blocked() {
-        for status in [200, 503] {
+        for status in [200, 408, 503, 504] {
             let fx = setup_cma_fixture("programs_change", false).await;
             let f = &fx.f;
             connect_generic_proxy(&f.state, &f.owner, "orders", &fx.server.uri()).await;

@@ -23,7 +23,9 @@ use crate::services::{
 
 mod adapter;
 pub use adapter::RunJournal;
-pub(crate) use adapter::{bind_card, connected_wait, dispatch, dispatching, require_wait_budget};
+pub(crate) use adapter::{
+    bind_card, call_timer, connected_wait, dispatch, dispatching, require_wait_budget,
+};
 mod journal;
 mod receipt;
 use receipt::Verdict;
@@ -35,7 +37,7 @@ pub use sweep::spawn_sweep;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::assert_access_change;
+pub(crate) use tests::{assert_access_change, shared_quota_access};
 
 const ENGINE_REVISION: &str = "728e75fcd54bf0cd296639cbe7c2337bccb6e870";
 const MAX_BSON: usize = 12_582_912;
@@ -47,6 +49,7 @@ const DAY_MS: i64 = nyxid_programs::limits::RUN_MS as i64;
 #[derive(Debug)]
 pub enum Error {
     StorageUnavailable,
+    UnreadableRecord,
     AccessChanged,
     RunNotFound,
     RunClosed,
@@ -324,7 +327,8 @@ impl<'a> Store<'a> {
         let context = RecordContext::new(RUNS, &run.id, &run.owner_id, &path)?;
         let bytes =
             record_field::decrypt_context(self.keys, &context, Some(3), &sealed.ciphertext.bytes)
-                .await?;
+                .await
+                .map_err(|_| Error::UnreadableRecord)?;
         serde_json::from_slice(&bytes).map_err(|_| Error::StorageUnavailable)
     }
 

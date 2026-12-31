@@ -6,6 +6,7 @@ use crate::models::execution_proposal::{
 pub(crate) mod blocking;
 mod decision;
 mod delivery;
+pub(super) use delivery::{encode_result, retained_response};
 mod readback;
 mod source;
 pub(crate) mod watch;
@@ -13,7 +14,9 @@ pub(crate) use decision::decide;
 pub(crate) use delivery::{
     attach_resume, cancel_in_session, fence_resume, not_sent_before_handoff, resume_voice, sweep,
 };
-pub(crate) use readback::{ExecutionView, decrypt_result, machine_readback, readback, view};
+pub(crate) use readback::{
+    ExecutionView, decrypt_result, machine_readback, program_readback, readback, view,
+};
 pub(in crate::services::execution_permission_dispatch) use source::existing;
 use source::*;
 pub(crate) use source::{eligible, pin_pool};
@@ -370,6 +373,7 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
         resume_turn_id: None,
         claimed_at: None,
         result: None,
+        http_status: None,
         result_context_version: None,
         failure_code: None,
     };
@@ -394,6 +398,7 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
         activity_outcome: None,
         activity_execution: None,
         execution_proposal: Some(ExecutionProposal {
+            program_result: None,
             v3: None,
             v4: None,
             version: 2,

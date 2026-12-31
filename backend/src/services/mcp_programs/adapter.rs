@@ -26,6 +26,7 @@ impl From<Error> for runner::Failure {
             Error::OutcomeUnknown => "outcome_unknown",
             Error::InvalidTransition => "replay_mismatch",
             Error::StorageUnavailable
+            | Error::UnreadableRecord
             | Error::LeaseLost
             | Error::NotMarked
             | Error::Retry
@@ -645,6 +646,24 @@ tokio::task_local! {
     static OCCURRENCE: Occurrence;
 }
 
+// The outer header starts at ingress. Each inner wait starts now and
+// gets its own owner timeout and the remaining active-time allowance.
+pub(super) fn call_wait_budget(
+    now: chrono::DateTime<chrono::Utc>,
+    available_ms: u64,
+) -> super::super::approval_service::WaitBudget {
+    use super::super::approval_service::{WaitBudget, connected_budget_deadline};
+    let available = available_ms as i64;
+    let remaining = connected_budget_deadline(300)
+        .map_or(available, |d| (d - now).num_milliseconds().min(available))
+        .max(0);
+    let seconds = ((remaining + 999) / 1000) as u32;
+    WaitBudget {
+        received_at: now - chrono::Duration::milliseconds(i64::from(seconds) * 1000 - remaining),
+        seconds,
+    }
+}
+
 pub(crate) async fn dispatch<F: std::future::Future>(
     state: &crate::AppState,
     lease: &Lease,
@@ -663,19 +682,12 @@ pub(crate) async fn dispatch<F: std::future::Future>(
         limit: Default::default(),
         actor,
     };
-    use super::super::approval_service::{
-        CONNECTED_WAIT_BUDGET, WaitBudget, connected_budget_deadline,
-    };
+    use super::super::approval_service::CONNECTED_WAIT_BUDGET;
     let now = chrono::Utc::now();
-    let available = context.active.wait_budget_ms(now.timestamp_millis() as u64) as i64;
-    let remaining = connected_budget_deadline((runner::limits::ACTIVE_MS / 1000) as u32)
-        .map_or(available, |d| (d - now).num_milliseconds().min(available))
-        .max(0);
-    let seconds = ((remaining + 999) / 1000) as u32;
-    let budget = WaitBudget {
-        received_at: now - chrono::Duration::milliseconds(i64::from(seconds) * 1000 - remaining),
-        seconds,
-    };
+    let budget = call_wait_budget(
+        now,
+        context.active.wait_budget_ms(now.timestamp_millis() as u64),
+    );
     OCCURRENCE
         .scope(context, async {
             let reply = CONNECTED_WAIT_BUDGET.scope(budget, f).await;
@@ -798,11 +810,19 @@ impl Store<'_> {
     }
 }
 
+pub(crate) fn call_timer() -> Option<runner::ActiveTime> {
+    OCCURRENCE.try_with(|c| c.active.clone()).ok()
+}
+
+/// The independent approval worker takes ownership at transaction commit.
+/// Synchronous sends take ownership at the common forwarding boundary.
 pub(crate) fn dispatching() {
-    let _ = OCCURRENCE.try_with(|c| c.active.dispatching());
     let _ = super::super::service_tool_outcome::PROGRAM_CALL.try_with(|slot| {
-        slot.borrow_mut().result.disposition =
-            super::super::service_tool_outcome::Disposition::Failed;
+        let mut call = slot.borrow_mut();
+        if let Some(timer) = &call.timer {
+            timer.dispatching();
+        }
+        call.result.disposition = super::super::service_tool_outcome::Disposition::Failed;
     });
 }
 

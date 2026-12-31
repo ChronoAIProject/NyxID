@@ -266,7 +266,14 @@ fn same_principal(a: &McpAuthContext, b: &McpAuthContext) -> bool {
 fn quota_owner(auth: &McpAuthContext) -> &str {
     auth.org_agent_access
         .as_ref()
-        .map_or(&auth.user_id, |a| a.owner())
+        .filter(|a| a.shared().is_none())
+        .map_or_else(|| auth.billing_principal_user_id(), |a| a.owner())
+}
+
+fn quota_store<'a>(state: &'a AppState, auth: &McpAuthContext) -> mcp_programs::Store<'a> {
+    let mut store = mcp_programs::Store::new(state);
+    store.quota_owner = Some(quota_owner(auth).to_owned());
+    store
 }
 
 // The lookup identity remains stable on a downgrade. A separate access
@@ -513,6 +520,13 @@ impl Tools<mcp_programs::Lease> for Handler<'_> {
                     }
                     Err(_) => return Err(Failure("storage_unavailable")),
                 };
+                let row = if pending.receipt_only() && row.user_id == auth.user_id {
+                    Box::pin(proposals::expire_program_pending(db, row))
+                        .await
+                        .map_err(|_| Failure("storage_unavailable"))?
+                } else {
+                    row
+                };
                 if row.user_id != auth.user_id
                     || row
                         .caller_api_key_id
@@ -524,85 +538,99 @@ impl Tools<mcp_programs::Lease> for Handler<'_> {
                 if !pending.receipt_only() && row.execution_proposal.is_none() {
                     status(&row.status)
                 } else {
-                    let (state, assistant) = if let Ok(p) = proposals::v2::proposal(&row) {
-                        if Some(&p.key_id) != auth.api_key_id.as_ref()
-                            || p.source_credential_id != auth.api_key_credential_id
-                            || p.conversation_id.as_ref()
-                                != auth.chat.as_ref().map(|c| &c.conversation_id)
-                        {
-                            return Err(CHANGED);
-                        }
-                        (p.state.as_str(), false)
-                    } else if let Ok(p) = proposals::proposal(&row) {
-                        let chat = auth.chat.as_ref().ok_or(CHANGED)?;
-                        if p.key_id != chat.api_key_id
-                            || p.conversation_id != chat.conversation_id
-                            || p.source_credential_id != auth.api_key_credential_id
-                            || p.invocation_id != chat.invocation_id
-                            || !chat.execution_task.as_ref().is_some_and(|task| {
-                                crate::services::supervisor_write::same_task(task, &p.task)
-                            })
-                        {
-                            return Err(CHANGED);
-                        }
-                        (p.state.as_str(), true)
-                    } else {
-                        return Ok(Resolution {
-                            decision: Pending,
-                            receipt: None,
-                        });
-                    };
+                    let (state, assistant, http_status) =
+                        if let Ok(p) = proposals::v2::proposal(&row) {
+                            if Some(&p.key_id) != auth.api_key_id.as_ref()
+                                || p.source_credential_id != auth.api_key_credential_id
+                                || p.conversation_id.as_ref()
+                                    != auth.chat.as_ref().map(|c| &c.conversation_id)
+                            {
+                                return Err(CHANGED);
+                            }
+                            (p.state.as_str(), false, p.http_status)
+                        } else if let Ok(p) = proposals::proposal(&row) {
+                            let chat = auth.chat.as_ref().ok_or(CHANGED)?;
+                            if p.key_id != chat.api_key_id
+                                || p.conversation_id != chat.conversation_id
+                                || p.source_credential_id != auth.api_key_credential_id
+                                || p.invocation_id != chat.invocation_id
+                                || !chat.execution_task.as_ref().is_some_and(|task| {
+                                    crate::services::supervisor_write::same_task(task, &p.task)
+                                })
+                            {
+                                return Err(CHANGED);
+                            }
+                            (p.state.as_str(), true, p.http_status)
+                        } else {
+                            return Ok(Resolution {
+                                decision: Pending,
+                                receipt: None,
+                            });
+                        };
                     match state {
                         "unknown" => Approved,
                         "dispatched" => Pending,
-                        "completed" if assistant => {
-                            let Some(text) = proposals::program_receipt(
-                                self.state,
-                                &row,
-                                auth.chat.as_ref().ok_or(CHANGED)?,
-                            )
-                            .await
-                            .map_err(|_| Failure("storage_unavailable"))?
-                            else {
-                                return Ok(Resolution {
-                                    decision: Pending,
-                                    receipt: None,
-                                });
-                            };
-                            let failed = row.activity_outcome.as_deref() == Some("failed");
-                            receipt = Some(answer::business(
-                                &[json!({"type":"text","text":text})],
-                                failed,
-                                failed.then_some(text.as_str()),
-                            ));
+                        "completed"
+                            if !crate::services::service_tool_outcome::program_response_settled(
+                                http_status,
+                                row.activity_outcome.as_deref(),
+                            ) =>
+                        {
                             Approved
                         }
                         "completed" => {
-                            let user = build_permission_dispatch_auth(
-                                auth,
-                                auth.api_key_credential_id.clone(),
-                            )
-                            .map_err(|_| CHANGED)?;
-                            let view = proposals::v2::readback(self.state, &user, &row)
+                            use proposals::ProgramReceipt;
+                            let result = if assistant {
+                                let Some(value) = proposals::program_receipt(
+                                    self.state,
+                                    &row,
+                                    auth.chat.as_ref().ok_or(CHANGED)?,
+                                )
                                 .await
+                                .map_err(|_| Failure("storage_unavailable"))?
+                                else {
+                                    return Ok(Resolution {
+                                        decision: Pending,
+                                        receipt: None,
+                                    });
+                                };
+                                value
+                            } else {
+                                let user = build_permission_dispatch_auth(
+                                    auth,
+                                    auth.api_key_credential_id.clone(),
+                                )
                                 .map_err(|_| CHANGED)?;
-                            if let Some(result) = view
-                                .result
-                                .filter(|r| !r.partial || r.program_image.is_some())
-                            {
-                                receipt = Some(background_answer(self.state, auth, result).await);
-                            }
+                                proposals::v2::program_readback(self.state, &user, &row)
+                                    .await
+                                    .map_err(|_| CHANGED)?
+                                    .map_or(ProgramReceipt::Unavailable, ProgramReceipt::Private)
+                            };
+                            receipt = Some(match result {
+                                ProgramReceipt::Private(result)
+                                    if !result.partial || result.program_image.is_some() =>
+                                {
+                                    background_answer(self.state, auth, result).await
+                                }
+                                ProgramReceipt::Restricted => {
+                                    let text = "Operation finished. The private result is available on the requester's permission card.";
+                                    let failed = row.activity_outcome.as_deref() == Some("failed");
+                                    answer::business(
+                                        &[json!({"type":"text","text":text})],
+                                        failed,
+                                        failed.then_some(text),
+                                    )
+                                }
+                                _ => answer::unavailable(
+                                    row.activity_outcome.as_deref() != Some("failed"),
+                                ),
+                            });
                             Approved
                         }
                         "denied" | "rejected" => Denied,
                         _ if matches!(row.status.as_str(), "rejected" | "denied") => Denied,
                         "not_sent" | "expired" | "cancelled" => Expired,
                         _ if row.status == "expired" => Expired,
-                        "pending"
-                            if row.status == "pending" && row.expires_at <= chrono::Utc::now() =>
-                        {
-                            Expired
-                        }
                         _ => Pending,
                     }
                 }
@@ -803,6 +831,9 @@ async fn background_answer(
     auth: &McpAuthContext,
     result: crate::models::execution_proposal::ExecutionResult,
 ) -> Reply {
+    if !crate::services::service_tool_outcome::program_response_settled(Some(result.status), None) {
+        return Reply::Failed(answer::failed(None));
+    }
     let content_type = result
         .headers
         .iter()
@@ -892,10 +923,9 @@ pub(super) fn execute<'a>(
             permit,
             services,
         };
-        let mut store = mcp_programs::Store::new(state);
+        let mut store = quota_store(state, auth);
         store.actor = Some(audit_actor(auth));
         store.access = tools.access.clone();
-        store.quota_owner = Some(quota_owner(auth).to_owned());
         let tenant = auth
             .org_agent_access
             .as_ref()
@@ -1003,7 +1033,11 @@ pub(super) fn execute<'a>(
                 return Output::error(CHANGED.0);
             }
         }
-        output
+        journal
+            .store
+            .waiting_details(&journal.caller, output)
+            .await
+            .unwrap_or_else(|_| Output::error("storage_unavailable"))
     })
 }
 
@@ -1125,4 +1159,99 @@ async fn role_downgrade_and_enrollment_invalidate_live_and_parked_calls() {
         role: crate::models::org_membership::OrgRole::Member,
     });
     mcp_programs::assert_access_change(before, authority(&state, &auth).await.unwrap()).await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn program_slots_rate_and_engine_use_the_same_billing_owner() {
+    use crate::services::{
+        org_agent_service::test_request_access, org_agent_tests::Fixture, org_service::OwnerAccess,
+    };
+    let f = Fixture::new("program_quota").await;
+    let shared = Box::pin(mcp_programs::shared_quota_access(&f)).await;
+    assert_ne!(shared.owner(), f.outsider);
+    // These three organization lanes expose the same non-shared
+    // RequestAccess owner, including a workspace acting as the org.
+    let org = |actor: &str| {
+        Some(std::sync::Arc::new(test_request_access(
+            actor,
+            &f.org,
+            OwnerAccess::Forbidden,
+        )))
+    };
+    for (name, user, method, access, billing, expected) in [
+        (
+            "person",
+            &f.admin,
+            AuthMethod::Session,
+            None,
+            None,
+            &f.admin,
+        ),
+        ("key", &f.member, AuthMethod::ApiKey, None, None, &f.member),
+        (
+            "specialist",
+            &f.member,
+            AuthMethod::ApiKey,
+            org(&f.member),
+            None,
+            &f.org,
+        ),
+        (
+            "channel",
+            &f.admin,
+            AuthMethod::ApiKey,
+            org(&f.admin),
+            None,
+            &f.org,
+        ),
+        (
+            "workspace",
+            &f.org,
+            AuthMethod::ApiKey,
+            org(&f.org),
+            None,
+            &f.org,
+        ),
+        (
+            "shared",
+            &f.outsider,
+            AuthMethod::ApiKey,
+            Some(shared),
+            None,
+            &f.outsider,
+        ),
+        (
+            "personal account",
+            &f.viewer,
+            AuthMethod::ServiceAccount,
+            None,
+            Some(f.admin.clone()),
+            &f.admin,
+        ),
+        (
+            "org account",
+            &f.viewer,
+            AuthMethod::ServiceAccount,
+            None,
+            Some(f.org.clone()),
+            &f.org,
+        ),
+    ] {
+        let mut auth = McpAuthContext::user(user.clone(), method);
+        auth.org_agent_access = access;
+        auth.approval_owner_user_id = billing;
+        let store = quota_store(&f.state, &auth);
+        assert_eq!(store.quota_owner.as_ref(), Some(expected), "{name}");
+        let journal = mcp_programs::RunJournal {
+            caller: store.caller(user, user, user, user, "key"),
+            store,
+            authority: Value::Null,
+            audience: Audience::External,
+        };
+        assert_eq!(runner::Journal::caller(&journal), expected, "{name}");
+        let mut rates = OwnerRates::default();
+        rates.take(quota_owner(&auth), tokio::time::Instant::now());
+        assert!(rates.next.contains_key(expected), "{name}");
+    }
 }

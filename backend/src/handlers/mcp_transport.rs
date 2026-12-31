@@ -7736,9 +7736,7 @@ async fn handle_meta_call_tool(
     {
         tracing::warn!(watch_id = %watch.id, code = error.error_code(), "Async submission tracking deferred");
     }
-    if let Err(error) = &execution {
-        box_tool_future(|| program::admission_failure(state, error)).await;
-    }
+    box_tool_future(|| program::execution_result(state, &execution)).await;
     let failure_outcome =
         execution_error_service_outcome(&execution, &endpoint.name, visible_connection_id.clone());
     let execution = execution.and_then(mcp_service::McpToolExecutionOutcome::into_response);

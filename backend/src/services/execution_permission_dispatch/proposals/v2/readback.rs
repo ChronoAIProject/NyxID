@@ -64,6 +64,21 @@ impl std::fmt::Debug for ExecutionView {
 
 /// Opaque handles locate a receipt; only the original authenticated credential
 /// may read it. This function never claims work, enqueues it or sends anything.
+pub(crate) async fn program_readback(
+    state: &crate::AppState,
+    auth: &crate::mw::auth::AuthUser,
+    row: &ApprovalRequest,
+) -> AppResult<Option<ExecutionResult>> {
+    let view = readback(state, auth, row).await?;
+    if view.result.is_none()
+        && proposal(row)?.program_media
+        && row.created_at >= Utc::now() - Duration::days(1)
+    {
+        return record::open_program(&state.encryption_keys, row).await;
+    }
+    Ok(view.result)
+}
+
 pub(crate) async fn readback(
     state: &crate::AppState,
     auth: &crate::mw::auth::AuthUser,
