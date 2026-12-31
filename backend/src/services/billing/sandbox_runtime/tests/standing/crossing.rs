@@ -719,3 +719,57 @@ async fn standing_and_first_pair_wait_for_the_activated_fleet() {
     assert_eq!(history(&f).await.periods.len(), 1);
     f.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn ordinary_topup_after_receiver_removal_credits_the_wallet_and_clears_the_pair() {
+    use crate::services::{
+        audit_service::AuditActor,
+        billing::{ledger, sandbox_settings, sandbox_usage::fleet},
+    };
+
+    let (mut f, router, token) = setup_debit("ordinary_topup_after_disable").await;
+    select_payer(&f).await;
+    assert_eq!(status(&router, &token, &f).await, StatusCode::OK);
+    provider(&f, 10, 0);
+    refresh(&f, 0).await;
+    sandbox_settings::update(
+        &f.db,
+        &f.service.id,
+        Some(f.producer.id()),
+        1,
+        sandbox_settings::StandingUpdate {
+            receiver: Some(None),
+            limit: Some(None),
+        },
+        &AuditActor::from_auth_user(&crate::test_utils::test_auth_user(&f.owner)),
+        ledger::TEST_BILLING_LEDGER_HMAC_KEY.as_slice(),
+    )
+    .await
+    .unwrap();
+    Arc::make_mut(&mut f.billing.config).sandbox_usage = Config::default();
+    assert!(has_pair(&f).await);
+    assert_eq!(
+        f.db.collection::<Document>("security_rollouts")
+            .delete_one(doc! {"capability":fleet::CAPABILITY})
+            .await
+            .unwrap()
+            .deleted_count,
+        1
+    );
+
+    provider(&f, 20, 0);
+    let lago = f.billing.lago_client();
+    let outcome = webhook::handle_lago_webhook_event(
+        &f.db,
+        lago.as_deref(),
+        "invoice.paid_credit_added",
+        &json!({"external_customer_id":&f.owner,"invoice":{"lago_id":"topup"}}),
+        f.billing.config.billing_rate_cache_ttl_secs,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.action, webhook::LagoWebhookAction::WalletRefreshed);
+    assert_eq!(wallet(&f).await.balance_credits, Credits::from_whole(20));
+    assert!(!has_pair(&f).await);
+    f.db.drop().await.unwrap();
+}

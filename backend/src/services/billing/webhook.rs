@@ -610,7 +610,7 @@ async fn apply_provider_snapshot(
     };
     let has_sandbox_application =
         wallet_document.contains_key(super::sandbox_financial_revision::REVISION_FIELD);
-    let mut cma = super::sandbox_standing::Refresh::read(&wallet_document, has_sandbox_application);
+    let cma = super::sandbox_standing::Refresh::read(&wallet_document, has_sandbox_application);
     let wallet: BillingWallet = bson::from_document(wallet_document)
         .map_err(|_| AppError::Internal("Unable to decode wallet for refresh".into()))?;
     // Reservation/settlement counters may advance while Lago is read. Use the
@@ -662,18 +662,14 @@ async fn apply_provider_snapshot(
     {
         return Ok(None);
     }
-    // The delivery gate above already checked marked wallets. An ordinary
-    // wallet can still refresh during rollout without installing a first pair.
-    if !has_sandbox_application && cma.is_some() {
+    let mut pair = reading.pair.as_ref().filter(|_| clear && expiry.is_none());
+    // Delivery already checked marked wallets. Ordinary refreshes can
+    // discard old evidence even when the fleet cannot install a new pair.
+    if !has_sandbox_application && cma.is_some() && pair.is_some() {
         match super::sandbox_usage::fleet::require_raw_financial_fleet_in_session(db, session).await
         {
             Ok(()) => {}
-            Err(AppError::SecurityReadinessUnavailable) => {
-                if cma.as_ref().is_some_and(|state| state.has_evidence()) {
-                    return Ok(None);
-                }
-                cma = None;
-            }
+            Err(AppError::SecurityReadinessUnavailable) => pair = None,
             Err(error) => return Err(error),
         }
     }
@@ -746,7 +742,6 @@ async fn apply_provider_snapshot(
     }
     let mut update = doc! { "$set": set, "$inc": { "snapshot_generation": 1_i64 } };
     if let Some(cma) = cma {
-        let pair = reading.pair.as_ref().filter(|_| clear && expiry.is_none());
         let mut refreshed = wallet.clone();
         refreshed.balance_credits = balance;
         refreshed.balance_synced_at = now.to_chrono();
