@@ -147,9 +147,12 @@ settings, only when asked) and `channel_setup_guide` (the built-in channel setup
 procedure).
 
 `nyx__search_tools` ranks tools by how many query words match their names
-or descriptions. For ties, it counts matches in the tool name and whole
-words in a native tool's summary line above its instructions. It uses the
-higher of the two counts.
+or descriptions. For ties, it prefers a native tool whose summary line
+matches every non-filler query word as a whole word. Otherwise it takes
+the higher count of name matches and whole words in that summary.
+This keeps “create a new agent” first for personal agent creation and
+“issue” discoverable for workspace work even with GitHub connected.
+“Create issue” still prioritizes the GitHub operation.
 
 [Workspace goals and live facts](14-guild.md#work-and-return-routing) use
 the actor-specific workspace tools. In a private chat, personal NyxBot can

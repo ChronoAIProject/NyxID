@@ -272,11 +272,15 @@ pub(super) async fn ready(db: &Database) -> AppResult<bool> {
 }
 
 pub(crate) async fn capability_ready(db: &Database, capability: &str) -> AppResult<bool> {
+    capabilities_ready(db, &[capability]).await
+}
+
+async fn capabilities_ready(db: &Database, capabilities: &[&str]) -> AppResult<bool> {
     #[cfg(test)]
     if TEST_READY.try_with(|_| ()).is_ok() {
         return Ok(true);
     }
-    match security_readiness_service::require_serving(db, capability).await {
+    match security_readiness_service::require_serving_all(db, capabilities).await {
         Ok(()) => Ok(true),
         Err(AppError::SecurityReadinessUnavailable) => Ok(false),
         Err(error) => Err(error),
@@ -285,6 +289,14 @@ pub(crate) async fn capability_ready(db: &Database, capability: &str) -> AppResu
 
 pub(crate) async fn assignment_ready(db: &Database) -> AppResult<bool> {
     capability_ready(db, super::ASSIGNMENT_READINESS).await
+}
+
+pub(crate) async fn assignment_ready_for(db: &Database, choice: Assignment) -> AppResult<bool> {
+    if choice == Assignment::Department {
+        capabilities_ready(db, &[super::LIVE_READINESS, super::ASSIGNMENT_READINESS]).await
+    } else {
+        assignment_ready(db).await
+    }
 }
 
 pub(crate) async fn multiple(db: &Database) -> AppResult<bool> {

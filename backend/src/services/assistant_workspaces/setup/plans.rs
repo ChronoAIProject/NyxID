@@ -30,7 +30,16 @@ pub(in crate::services::assistant_workspaces) async fn hire_ready(
     state: &AppState,
     owner: &str,
 ) -> Result<()> {
-    security_readiness_service::require_serving(&state.db, HIRE_READY).await?;
+    hire_ready_with(state, owner, Vec::new()).await
+}
+
+pub(super) async fn hire_ready_with(
+    state: &AppState,
+    owner: &str,
+    mut required: Vec<&'static str>,
+) -> Result<()> {
+    required.push(HIRE_READY);
+    security_readiness_service::require_serving_all(&state.db, &required).await?;
     if !flags::personal_flag_enabled(&state.db, owner, flags::ASSISTANT_GUILD_FLAG_KEY).await? {
         return Err(Error::Missing);
     }

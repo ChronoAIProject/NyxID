@@ -543,12 +543,10 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
     let (mut row, mut payload) = store::open(state, &head, version).await?;
     let mut plan: Plan =
         serde_json::from_value(payload["plan"].clone()).map_err(|_| Error::Unavailable)?;
-    templates::restore(state, &mut plan, &payload, &head.user_id).await?;
+    templates::review_ready(state, &plan, &head.user_id).await?;
+    templates::restore_template(state, &mut plan, &payload, &head.user_id).await?;
     if version == head.generation && json!(head.app_plan) != payload["receipt"] {
         return Err(Error::Changed);
-    }
-    if plan.workspace_id.is_some() {
-        plans::hire_ready(state, &head.user_id).await?;
     }
     if matches!(request, Request::Return) {
         return plans::return_link(state, &payload).await;
@@ -597,7 +595,7 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
                     && a.department_id == b.department_id
             });
         plan = edit.plan;
-        templates::restore(state, &mut plan, &payload, &head.user_id).await?;
+        templates::restore_template(state, &mut plan, &payload, &head.user_id).await?;
         let next = Box::pin(inventory::author(
             state,
             actor,
@@ -1169,7 +1167,7 @@ async fn propose(
                 }
             }
         }
-        templates::restore(state, &mut plan, previous, &head.user_id).await?;
+        templates::restore_template(state, &mut plan, previous, &head.user_id).await?;
     }
     plan.validate(false)?;
     let previous = prior.as_ref().map(|p| &p["resolved"]);

@@ -9120,7 +9120,11 @@ impl ToolSearch {
                 in_summary += 1;
             }
         }
-        (self.tokens.is_empty() || matched > 0).then_some((matched, in_name.max(in_summary)))
+        // Complete summaries must survive the chat size limit even when
+        // many connected operations contain the same word in their names.
+        let full_summary = in_summary > 0 && in_summary == self.tokens.len();
+        let direct = in_name.max(in_summary) + usize::from(full_summary);
+        (self.tokens.is_empty() || matched > 0).then_some((matched, direct))
     }
 }
 

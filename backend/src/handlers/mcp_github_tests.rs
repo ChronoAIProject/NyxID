@@ -85,14 +85,29 @@ async fn private_workspace_search_with_github_fits_the_chat_budget() {
         })
         .await.unwrap();
     let create = "nyxid__guild_create_work";
+    let draft = "nyxid__draft_workspace";
     let mut misses = Vec::new();
     for (query, expected, limit) in [
+        ("create an agent", "nyxid__spawn_subagent", 1),
         ("create a new agent", "nyxid__spawn_subagent", 1),
-        ("add an agent", "nyxid__draft_workspace", 3),
-        ("issue", create, 3),
         ("create_issue", "personal__create_issue", 1),
+        ("start a new goal", create, 3),
+        ("hand work to", create, 3),
         ("give work to", create, 3),
+        ("assign", create, 3),
+        ("delegate", create, 3),
         ("ask an agent to do", create, 3),
+        ("new task", create, 3),
+        ("new goal", create, 3),
+        ("new work", create, 3),
+        ("issue", create, 3),
+        ("ticket", create, 3),
+        ("who is working on what", "nyxid__guild_list_open_work", 3),
+        ("what is waiting for me", "nyxid__workspace_answer", 3),
+        ("add an agent", draft, 3),
+        ("add a department", draft, 3),
+        ("change the coordinator", draft, 3),
+        ("make a schedule", "nyxid__workspace_recurring", 3),
         (
             "Which tools can you use to hand work to an agent in a workspace?",
             create,

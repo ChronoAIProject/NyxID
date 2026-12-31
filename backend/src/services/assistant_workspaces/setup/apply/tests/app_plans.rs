@@ -1570,15 +1570,17 @@ async fn private_nyxbot_hire_access_keeps_the_draft_read_budget() {
     use mongodb::event::{EventHandler, command::CommandEvent};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let (mut f, _) = fixture().await;
+    let (mut f, person) = fixture().await;
     let (_server, records) = serve(&mut f).await;
     studio(&f, &records);
     let reads = Arc::new(AtomicUsize::new(0));
     let count = reads.clone();
+    let database = f.state.db.name().to_owned();
     let observed = crate::test_utils::connect_transaction_test_database_with_command_handler(
         "hire_reads",
         EventHandler::callback(move |event| {
             if let CommandEvent::Started(e) = event
+                && e.db == database
                 && matches!(
                     e.command_name.as_str(),
                     "find" | "aggregate" | "getMore" | "count" | "distinct"
@@ -1591,6 +1593,7 @@ async fn private_nyxbot_hire_access_keeps_the_draft_read_budget() {
     .await;
     f.state.db = observed.client().database(f.state.db.name());
     let mut totals = Vec::new();
+    let mut card_reads = Vec::new();
     for choices in [
         json!({}),
         json!({"access":"owner"}),
@@ -1611,10 +1614,16 @@ async fn private_nyxbot_hire_access_keeps_the_draft_read_budget() {
         ))
         .await;
         assert!(!error, "{reply}");
-        totals.push(reads.load(Ordering::Relaxed));
+        totals.push(reads.swap(0, Ordering::Relaxed));
+        signed(&f, person, proposal_id(&reply), Request::Read(None))
+            .await
+            .unwrap();
+        card_reads.push(reads.load(Ordering::Relaxed));
     }
     println!("Draft reads for defaults, owner, read and department: {totals:?}");
+    println!("Card reads for defaults, owner, read and department: {card_reads:?}");
     assert!(totals[0] > 0 && totals[1..].iter().all(|count| *count <= totals[0]));
+    assert!(card_reads[0] > 0 && card_reads[1..].iter().all(|count| *count <= card_reads[0]));
 }
 
 #[tokio::test]

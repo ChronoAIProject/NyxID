@@ -1178,6 +1178,9 @@ The other choices are `department` and `workspace` (default). Set `tools` to
 The person can change either choice with **Edit access** before confirming
 the team in one click. The owner pays for the work. Seal the reviewed
 assignment and tools with the plan.
+When preparing and saving a hire, check support for the requested choices
+alongside hire support. Each step reads fresh replica and activation records
+once for these checks, including when only the assignment scope was proposed.
 Require [explicit confirmation](../API.md#workspace-setup-proposals) of
 that version before sharing. A private chat revision preserves both choices
 for each department specialist with the same `ref`, even after a rename or

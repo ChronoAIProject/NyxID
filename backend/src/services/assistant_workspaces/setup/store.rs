@@ -347,17 +347,14 @@ pub(super) async fn save(
                     .await?;
             }
             if payload["plan"]["workspace_id"].is_string() {
-                plans::hire_ready(state, &old.user_id).await?;
+                let mut required = Vec::new();
                 if payload["plan"]["agents"]
                     .as_array()
                     .is_some_and(|rows| rows.iter().any(|a| a.get("tools").is_some()))
                 {
-                    security_readiness_service::require_serving(
-                        &state.db,
-                        plans::HIRE_ACCESS_READY,
-                    )
-                    .await?;
+                    required.push(plans::HIRE_ACCESS_READY);
                 }
+                plans::hire_ready_with(state, &old.user_id, required).await?;
             }
             if old.generation > 0 && payload["receipt"].is_null() {
                 // A private edit is a new plan. Never send its results to the app.
