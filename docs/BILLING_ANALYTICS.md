@@ -38,10 +38,11 @@ breakdown, not the report's filter or overall granted amount.
 
 One bounded snapshot aggregation reads the immutable billing ledger. Legacy
 `grant_issued` and `grant_consumed` events use integer micros when present,
-otherwise whole-credit amounts. Exact v2 movements count only the credit source
-leg: `platform:promotions` for `grant_issued`, and
-`grant:{reference_id}` for `grant_consumed`. The corresponding debit leg must
-never be added again. Wallet usage, allowance units, expiry, revocation, top-ups,
+otherwise whole-credit amounts. Exact v2 issuance counts the credit to
+`platform:promotions`. Consumption counts the credit to `grant:{reference_id}`
+and subtracts returns debited to that account on their posting day. Net
+usage can be negative in the total or any breakdown.
+Wallet usage, allowance units, expiry, revocation, top-ups,
 pending/unledgered grants and future schedules are excluded. Scheduled issuance
 counts once through its existing journal deduplication identity. Financial
 ownership comes from ledger `owner_id`; no membership expansion participates.

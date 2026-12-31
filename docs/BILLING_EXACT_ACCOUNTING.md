@@ -387,8 +387,10 @@ Dedupe keys, charge IDs and v1 canonical bytes remain unchanged.
 
 The admin Grant credits report reads immutable issuance and consumption in the
 same bounded UTC window. Exact v2 `grant_issued` takes the credit posting to
-`platform:promotions`; `grant_consumed` takes the credit posting to
-`grant:{reference_id}`. Summing both balanced legs doubles the movement. Legacy
+`platform:promotions`. For `grant_consumed`, count credits to
+`grant:{reference_id}` as usage and subtract debits to that account as returns.
+Totals and account, service and UTC day breakdowns include each return on
+its posting date and can be negative. Count only the grant leg. Legacy
 events use micros when present, otherwise whole credits. Period consumption can
 exceed period issuance because older grants remain spendable. Financial owner
 IDs separate person and organization accounts; service slugs exist on consumption
