@@ -1,6 +1,70 @@
 use super::*;
 
 #[test]
+fn x_photo_readback_requires_a_complete_match() {
+    let expected = nyxid_service_adapters::image_publication::ExpectedXPhotoPost {
+        post_id: "42",
+        author_id: "7",
+        text: "圖 📷",
+        media_key: "3_9",
+    };
+    let mut body = json!({
+        "data":{"id":"42","author_id":"7","text":"圖 📷","attachments":{"media_keys":["3_9"]}},
+        "includes":{"media":[{"media_key":"3_9","type":"photo"}]}
+    });
+    assert!(expected.matches(200, &body));
+    assert!(!expected.matches(403, &body));
+    assert!(!expected.matches(200, &json!({})));
+    let mut partial = body.clone();
+    partial["errors"] = json!([{"title":"Unavailable"}]);
+    assert!(!expected.matches(200, &partial));
+    partial = body.clone();
+    partial["error"] = json!("Unavailable");
+    assert!(!expected.matches(200, &partial));
+    for (path, value) in [
+        ("/data/id", json!("43")),
+        ("/data/author_id", json!("8")),
+        ("/data/text", json!("圖 📷 ")),
+        ("/data/attachments", Value::Null),
+        ("/data/attachments/media_keys", json!(["3_8"])),
+        ("/data/attachments/media_keys", json!(["3_9", "3_8"])),
+        ("/includes/media/0/type", json!("video")),
+        ("/includes/media/0/media_key", json!("3_8")),
+        ("/includes/media", json!([])),
+        ("/includes/media", json!([body["includes"]["media"][0], {}])),
+    ] {
+        let mut changed = body.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert!(!expected.matches(200, &changed), "{path}");
+    }
+
+    body["data"]["text"] = json!("圖 📷 https://t.co/abc");
+    assert!(!expected.matches(200, &body));
+    body["data"]["entities"] = json!({"urls":[{
+        "start":4,"end":20,"url":"https://t.co/abc","media_key":"3_9"
+    }]});
+    assert!(expected.matches(200, &body));
+    for (field, value) in [
+        ("start", json!(3)),
+        ("end", json!(19)),
+        ("url", json!("https://t.co/xyz")),
+        ("media_key", json!("3_8")),
+    ] {
+        let mut changed = body.clone();
+        changed["data"]["entities"]["urls"][0][field] = value;
+        assert!(!expected.matches(200, &changed), "{field}");
+    }
+    body["data"]["text"] = json!("https://t.co/abc");
+    body["data"]["entities"]["urls"][0]["start"] = json!(0);
+    body["data"]["entities"]["urls"][0]["end"] = json!(16);
+    let image_only = nyxid_service_adapters::image_publication::ExpectedXPhotoPost {
+        text: "",
+        ..expected
+    };
+    assert!(image_only.matches(200, &body));
+}
+
+#[test]
 fn image_publication_customer_operation_names_and_paths_do_not_grant_or_intercept_capabilities() {
     let spec = super::super::catalog_spec_registry::spec_for_slug("api-linkedin").unwrap();
     let mut catalog = crate::models::downstream_service::test_helpers::dummy_service();
