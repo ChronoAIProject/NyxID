@@ -476,6 +476,13 @@ const WORKSPACE_TEMPLATES_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
+pub const WORKSPACE_CONTRACTS_FLAG_KEY: &str = "assistant:workspace-contracts";
+const WORKSPACE_CONTRACTS_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: WORKSPACE_CONTRACTS_FLAG_KEY,
+    description: "Show workspace contracts as programs with a graph, approvals and runs.",
+    default_enabled: false,
+};
+
 // Independent rollout. CMA must accept signed personal principals first.
 pub const WORKSPACE_CMA_FLAG_KEY: &str = "assistant:workspace-cma-agents";
 const WORKSPACE_CMA_FLAG: FeatureFlagDef = FeatureFlagDef {
@@ -722,6 +729,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     WORKSPACE_SETUP_FLAG,
     WORKSPACE_REQUESTS_FLAG,
     WORKSPACE_TEMPLATES_FLAG,
+    WORKSPACE_CONTRACTS_FLAG,
     WORKSPACE_CMA_FLAG,
     WORKSPACE_ORG_AGENTS_FLAG,
     ORG_AGENTS_FLAG,
@@ -824,6 +832,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     WORKSPACE_SETUP_FLAG,
     WORKSPACE_REQUESTS_FLAG,
     WORKSPACE_TEMPLATES_FLAG,
+    WORKSPACE_CONTRACTS_FLAG,
     WORKSPACE_CMA_FLAG,
     WORKSPACE_ORG_AGENTS_FLAG,
     ORG_AGENTS_FLAG,
@@ -875,9 +884,7 @@ pub fn find_flag(key: &str) -> Option<&'static FeatureFlagDef> {
 }
 
 /// Flags that take their default from another flag. Whoever has the second one
-/// also has the first, until an override of the first says otherwise. Every
-/// workspace feature belongs here, so people who try workspaces get new parts
-/// without another switch.
+/// also has the first, until an override of the first says otherwise.
 const FOLLOWED_FLAGS: &[(&str, &str)] = &[
     (WORKSPACES_FLAG_KEY, ASSISTANT_GUILD_FLAG_KEY),
     (WORKSPACE_SETUP_FLAG_KEY, ASSISTANT_GUILD_FLAG_KEY),
@@ -3651,11 +3658,11 @@ mod tests {
             followed_flag("assistant:workspace-requests"),
             Some(ASSISTANT_GUILD_FLAG_KEY)
         );
-        // Chat previews and the separate CMA principal rollout are independent.
         let others = [
             ASSISTANT_GUILD_FLAG_KEY,
             ASSISTANT_WORKSPACE_PREVIEW_FLAG_KEY,
             WORKSPACE_TEMPLATES_FLAG_KEY,
+            WORKSPACE_CONTRACTS_FLAG_KEY,
             WORKSPACE_CMA_FLAG_KEY,
         ];
         assert!(!find_flag(WORKSPACE_CMA_FLAG_KEY).unwrap().default_enabled);
@@ -3688,6 +3695,7 @@ mod tests {
     fn a_following_flag_takes_the_value_of_the_other_until_it_has_its_own() {
         use FlagTargetKind::{Global, Org, User};
         let (guild, pages) = (ASSISTANT_GUILD_FLAG_KEY, WORKSPACES_FLAG_KEY);
+        let contracts = WORKSPACE_CONTRACTS_FLAG_KEY;
         let me = Some("user-1");
         let row = |org, flag, kind, key, on| override_row(org, flag, kind, key, on);
         // The rows, and whether the page is on.
@@ -3739,6 +3747,7 @@ mod tests {
             let in_org = resolve_from_overrides(&platform, &org, "user-1", OrgRole::Member);
             for enabled in [personal, in_org] {
                 assert_eq!(enabled.iter().any(|key| key == pages), on, "case {case}");
+                assert!(!enabled.iter().any(|key| key == contracts), "case {case}");
             }
         }
         // A runtime definition of the same name follows nothing.
@@ -4513,6 +4522,7 @@ mod tests {
                 "assistant:workspace-setup",
                 "assistant:workspace-requests",
                 "assistant:workspace-templates",
+                "assistant:workspace-contracts",
                 "assistant:workspace-cma-agents",
                 "assistant:workspace-org-agents",
                 "assistant:org-agents",
