@@ -11495,9 +11495,9 @@ accounting cutover. On the public detail and claim routes, both 503
 
 A public view has `id`, `version`, `title`, `amount`, `starts_at`, `ends_at`,
 `expiry`, `restricted`, `state` and `receipt`. Service selection or a service
-limit makes the grant restricted. A claimed view uses the issued grant's
-restrictions even after an administrator edits the offer. The first matching
-state wins in this order:
+limit makes the grant restricted. A claimed view shows the issued amount and
+the grant's restrictions even after an administrator edits the offer.
+The first matching state wins in this order:
 `claimed`, `ended`, `paused`, `not_started`, `all_claimed`, `signed_out`,
 `verify_email`, `not_eligible`, `claimable`. A signed-in browser account
 that fails the personal account checks gets `not_eligible` if the offer
@@ -11536,7 +11536,6 @@ these terms.
   must fit the exact credit range.
   `service_refs` is empty exactly when `all_services` is true.
   `service_limits` follows [allocation rules](#credit-allocations).
-  Each trimmed offer limit `label` can contain up to 120 UTF-16 code units.
 
 A draft or paused offer can become active before its deadline. An activation
 at or after the deadline returns 409 with reason `ended`. An administrator
@@ -11545,7 +11544,9 @@ Active and paused offers end permanently by hand or at the end time.
 Edits advance the version. A claim advances only the count and locks
 the amount and expiry. Once an active or paused offer reaches its deadline,
 edits return `ended` even if the version is stale or the terms are locked.
-This applies before the expiry sweep runs. Invalid input returns 400.
+This applies before the expiry sweep runs. Otherwise, a proposed `ends_at`
+at or before database time returns 400 `validation_error` and leaves the
+offer and its version unchanged. Other invalid input also returns 400.
 A missing session returns 401. A 403 may require MFA or include
 `details.reason` of `verify_email` or `not_eligible`. A 409 identifies
 `paused`, `ended`, `not_started`,
@@ -11581,8 +11582,9 @@ creating an allocation or schedule. Sparse recurring updates preserve an
 omitted amount, and apply the same exact-field precedence when supplied.
 
 `service_limits` entries contain `service_refs` (one or more concrete catalog IDs
-or compatible slugs), exact decimal `amount`, and optional `label`. Canonical
-services must be disjoint across rules and within selected eligibility. Limits
+or compatible slugs), exact decimal `amount`, and optional `label`. A label
+has at most 120 Unicode code points after trimming. Canonical services
+must be disjoint across rules and within selected eligibility. Limits
 are ceilings inside a shared total, not earmarked pots; unspecified eligible
 services remain unrestricted. Returned rules include exact limit/consumed/raw
 reserved/additive held values and canonical members. Grant responses preserve

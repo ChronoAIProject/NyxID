@@ -42,6 +42,9 @@ an invalid metric cannot fall back to a free default.
 
 ## D2. Funding conservation and recovery
 
+The Billing page and charges use the application clock to select the current
+allowance period. Grant balances and expiry use database time.
+
 Reservation applies allowance quantities, computes the remaining exact cost,
 reserves grants in expiry order, then derives the wallet hold by subtraction.
 A fully grant-funded reservation passes with a prepaid wallet at zero.
@@ -286,15 +289,16 @@ time window and available places still match. A conflict retries the whole
 transaction with fresh time. Receipt lookups and the accompanying offer reads
 use majority read concern on the primary, including after an uncertain commit.
 If the first receipt lookup misses, the signed-in detail route checks again
-after it reads the offer. If the viewer claimed the last place during the
-read, the response includes the receipt.
+after it reads the offer. If the second lookup finds a receipt, the route
+reads the published offer again so the response shows the amount granted
+even if an edit preceded the claim.
 
 The database clock governs offer views, activation, edits, claims and
 automatic closure. Claims open at `starts_at` and close at `ends_at`.
 The transaction uses the database time from the offer read for `claimed_at`,
 grant creation and any expiry measured in days. The counter update checks
-the window again at write time. Grant balances, new reservations and
-unreserved charges at settlement use MongoDB time. Each expiry sweep reads
+the window again at write time. Grant balances, new grant reservations and
+unreserved grant charges at settlement use MongoDB time. Each expiry sweep reads
 the database clock once for all its batches. Existing holds can settle
 after expiry. Expiry and revocation never return places.
 Amount and expiry edits require a zero count at write time. Reducing

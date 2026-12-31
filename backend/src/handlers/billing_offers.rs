@@ -270,7 +270,11 @@ pub(crate) async fn get_credit_offer(
     if let Some(user) = &user_id
         && let Some(grant) = offers::receipt(&state.db, &id, user).await?
     {
-        return Ok(Json(view(offer, ClaimState::Claimed, Some(grant))?));
+        return Ok(Json(view(
+            offers::published(&state.db, &id).await?,
+            ClaimState::Claimed,
+            Some(grant),
+        )?));
     }
     Ok(Json(view(offer, status, None)?))
 }

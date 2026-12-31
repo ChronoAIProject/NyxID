@@ -59,8 +59,12 @@ pub async fn get(
             u64::from(page - 1) * 50,
         )
         .await?;
-        let allowances =
-            billing::allowances::list_current_for_user(&state.db, &owner.owner_id, now).await?;
+        let allowances = billing::allowances::list_current_for_user(
+            &state.db,
+            &owner.owner_id,
+            billing::app_now(),
+        )
+        .await?;
         Ok::<_, AppError>(BenefitsResponse {
             summary,
             grants: grants

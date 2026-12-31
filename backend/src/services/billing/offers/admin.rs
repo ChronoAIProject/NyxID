@@ -164,12 +164,6 @@ async fn validate(
     let inputs = limits
         .into_iter()
         .map(|l| {
-            if l.label
-                .as_deref()
-                .is_some_and(|v| v.trim().encode_utf16().count() > 120)
-            {
-                return Err(invalid());
-            }
             Ok(CreditServiceLimitInput {
                 amount: amount(&l.amount)?,
                 label: l.label,
@@ -290,12 +284,13 @@ pub async fn edit(
     if offer.version != body.version {
         return Err(AppError::CreditOfferConflict("stale"));
     }
+    let proposed_end = body.ends_at.as_deref().map(parse_time).transpose()?;
     let mut filter = doc! {"_id":id,"version":body.version};
     let mut deadline = doc! {"$gt": ["$ends_at", "$$NOW"]};
     let changes = body.title.is_some()
         || body.amount.is_some()
         || body.starts_at.is_some()
-        || body.ends_at.is_some()
+        || proposed_end.is_some()
         || body.expiry.is_some()
         || body.audience.is_some()
         || body.join_at.is_some()
@@ -329,9 +324,9 @@ pub async fn edit(
         if let Some(v) = body.starts_at {
             offer.starts_at = parse_time(&v)?;
         }
-        if let Some(v) = body.ends_at {
-            offer.ends_at = parse_time(&v)?;
-            let future = doc! {"$gt": [bson::DateTime::from_chrono(offer.ends_at), "$$NOW"]};
+        if let Some(end) = proposed_end {
+            offer.ends_at = end;
+            let future = doc! {"$gt": [bson::DateTime::from_chrono(end), "$$NOW"]};
             deadline = if offer.state == OfferState::Draft {
                 future
             } else {
@@ -373,8 +368,8 @@ pub async fn edit(
     let update = doc! {"$set":changes,"$inc":{"version":1_i64}};
     transaction_service::run_db_only(
         db,
-        &(db, actor, filter, update),
-        |tx, (db, actor, filter, update)| {
+        &(db, actor, filter, update, proposed_end),
+        |tx, (db, actor, filter, update, proposed_end)| {
             Box::pin(async move {
                 let rows = db.collection::<CreditOffer>(OFFERS);
                 let saved = rows
@@ -384,17 +379,21 @@ pub async fn edit(
                     .await?;
                 let Some(saved) = saved else {
                     let current = rows
-                        .clone_with_type::<Document>()
+                        .clone_with_type::<OfferSnapshot>()
                         .find_one(doc! {"_id":filter.get("_id").cloned()})
-                        .projection(doc! {"version":1, "state":1, "in_time":filter.get("$expr")})
+                        .projection(OfferSnapshot::projection())
                         .session(tx)
                         .await?
                         .ok_or_else(missing)?;
-                    let reason = if current.get_str("state") == Ok("ended")
-                        || current.get_bool("in_time") == Ok(false)
+                    let now = current.now.to_chrono();
+                    let stored = effective_offer(current);
+                    let reason = if stored.state == OfferState::Ended
+                        || (proposed_end.is_none() && stored.ends_at <= now)
                     {
                         "ended"
-                    } else if filter.get("version") != current.get("version") {
+                    } else if proposed_end.is_some_and(|end| end <= now) {
+                        return Err(invalid());
+                    } else if filter.get_i64("version") != Ok(stored.version) {
                         "stale"
                     } else if filter.get_i64("count").ok() == Some(0) {
                         "locked"

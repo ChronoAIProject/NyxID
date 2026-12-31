@@ -1251,21 +1251,12 @@ async fn managed_cap_funding_commits_authority_and_preserves_duplicate_boundarie
 #[tokio::test]
 async fn billing_benefits_and_charge_share_the_daily_allowance_before_midnight() {
     use crate::handlers::billing_benefits;
-    use crate::services::{billing, feature_flag_service as flags};
+    use crate::services::billing;
     use crate::test_utils::{test_app_state, test_auth_user};
     use axum::extract::{Query, State};
 
     let (db, mut ctx, wallet, layers) = super::pool_tests::fixture("benefits_midnight").await;
     ctx.pool_attempt = None;
-    flags::set_platform_override(
-        &db,
-        flags::BILLING_FLAG_KEY,
-        &flags::FlagTarget::Global,
-        true,
-        "admin",
-    )
-    .await
-    .unwrap();
     let now = billing::database_now(&db).await.unwrap();
     let midnight = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc();
     db.collection::<Document>("usage_allowances")
