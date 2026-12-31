@@ -35,7 +35,9 @@ pub(in crate::services::billing::sandbox_runtime::tests) async fn setup_authorit
     (producer, billing)
 }
 
-pub(super) async fn isolate_wallet_readback(db: &Database) {
+pub(in crate::services::billing::sandbox_runtime::tests) async fn isolate_wallet_readback(
+    db: &Database,
+) {
     // The fleet fixture activates comparison too. Leave it inactive in this case
     // so the wallet outage cannot also fail the diagnostic provider read.
     let removed = db

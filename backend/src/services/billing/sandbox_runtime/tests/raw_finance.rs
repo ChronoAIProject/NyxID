@@ -21,7 +21,7 @@ pub(super) mod hold_trace;
 mod scheduling;
 pub(super) mod settlement_assertions;
 mod source_revisions;
-pub(super) use fixtures::setup_authority;
+pub(super) use fixtures::{isolate_wallet_readback, setup_authority};
 
 pub(super) fn allocated_v2(owner: &str, stream: &str, predecessor: String) -> Value {
     let mut event = header(owner, stream, 2, Some(predecessor));
@@ -150,7 +150,7 @@ async fn raw_finance_needs_coverage_and_charges_only_the_prospective_slice() {
     assert_eq!(settled.pending_lago_debits.pico(), 12_560_000);
 
     let rows = f.db.collection::<Document>(USAGE);
-    fixtures::isolate_wallet_readback(&f.db).await;
+    isolate_wallet_readback(&f.db).await;
     let age = doc! {"$set":{
         "updated_at":bson::DateTime::from_chrono(Utc::now() - Duration::minutes(1)),
     }};

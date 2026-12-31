@@ -17,6 +17,7 @@ struct Provider {
     rates: Mutex<Vec<PlanRate>>,
     available: AtomicBool,
     tax_available: AtomicBool,
+    tax_percent: Mutex<Credits>,
     lost_ack: AtomicBool,
     balance_readback: AtomicBool,
     pair: Mutex<Option<WalletPair>>,
@@ -85,26 +86,33 @@ impl LagoApi for Provider {
         let events = self.events.lock().unwrap();
         let rates = self.rates.lock().unwrap();
         let mut accrued = Credits::ZERO;
-        let mut charges = std::collections::BTreeMap::<String, i64>::new();
+        let mut charges = std::collections::BTreeMap::<String, Credits>::new();
         for event in events.values() {
-            let quantity = event
-                .properties
-                .quantity
-                .as_i64()
-                .expect("whole sandbox units");
-            *charges.entry(event.code.clone()).or_default() += quantity;
+            let quantity = &event.properties.quantity;
+            let units = match quantity.as_str() {
+                Some(decimal) => decimal.parse::<Credits>().unwrap(),
+                None => Credits::from_whole(quantity.as_i64().unwrap()),
+            };
+            let total = charges.entry(event.code.clone()).or_default();
+            *total = total.checked_add(units)?;
+        }
+        let percent = *self.tax_percent.lock().unwrap();
+        for (code, units) in &charges {
             let rate = rates
                 .iter()
-                .find(|rate| rate.lago_metric_code == event.code)
+                .find(|rate| &rate.lago_metric_code == code)
                 .unwrap();
-            accrued = accrued
-                .checked_add(
-                    Credits::from_pico(i128::from(rate.credits_per_unit_pico.unwrap()))
-                        .unwrap()
-                        .checked_mul(quantity)
-                        .unwrap(),
-                )
+            let product = units
+                .pico()
+                .checked_mul(i128::from(rate.credits_per_unit_pico.unwrap()))
                 .unwrap();
+            let scale = crate::models::credits::SCALE;
+            assert_eq!(product % scale, 0);
+            let base = Credits::from_pico(product / scale)?;
+            accrued = accrued.checked_add(base)?;
+            if percent != Credits::ZERO {
+                accrued = accrued.checked_add(super::super::taxes::tax_half_up(base, percent)?)?;
+            }
         }
         if let Some(amount) = *self.accrued.lock().unwrap() {
             accrued = amount;
@@ -114,7 +122,14 @@ impl LagoApi for Provider {
             subscription_id: subscription.into(),
             raw: serde_json::json!({
                 "amount_cents": accrued.checked_mul(100).unwrap().to_string(),
-                "charges": charges.into_iter().map(|(code, units)| serde_json::json!({"code": code, "units": units})).collect::<Vec<_>>()
+                "charges": charges.into_iter().map(|(code, units)| {
+                    let units = if units.pico() % crate::models::credits::SCALE == 0 {
+                        serde_json::json!(units.legacy_whole().unwrap())
+                    } else {
+                        serde_json::json!(units.to_string())
+                    };
+                    serde_json::json!({"code": code, "units": units})
+                }).collect::<Vec<_>>()
             }),
         })
     }
@@ -144,7 +159,13 @@ impl LagoApi for Provider {
         if !self.tax_available.load(Ordering::SeqCst) {
             return Err(unavailable("Tax read unavailable in this fixture"));
         }
-        Ok(super::super::taxes::zero_config())
+        let mut config = super::super::taxes::zero_config();
+        let percent = *self.tax_percent.lock().unwrap();
+        if percent != Credits::ZERO {
+            config.plan["taxes"] =
+                serde_json::json!([{"code":"sales","name":"Sales tax","rate":percent.to_string()}]);
+        }
+        Ok(config)
     }
     async fn verify_sandbox_wallet(&self, customer_id: &str, wallet_id: &str) -> AppResult<()> {
         self.wallet_checks.fetch_add(1, Ordering::SeqCst);
@@ -302,6 +323,7 @@ async fn fixture_with_database(db: Database) -> Fixture {
         rates: Mutex::new(rates),
         available: AtomicBool::new(true),
         tax_available: AtomicBool::new(true),
+        tax_percent: Mutex::new(Credits::ZERO),
         lost_ack: AtomicBool::new(false),
         balance_readback: AtomicBool::new(false),
         pair: Mutex::new(None),
