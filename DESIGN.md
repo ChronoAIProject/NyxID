@@ -1122,7 +1122,7 @@ Triggered by the search button or `/` key. Searches all sidebar destinations plu
   content fits. Fades stop beside it and resize handles stay clear of it. It turns solid when the system asks
   for more contrast; forced colours and Firefox use their own thin bar, which Firefox on macOS may still hide.
   The composer, chat header and resize grips are padded by the measured width so they line up with the
-  content. Drawers, menus and dialogs keep the system's thin scrollbar.
+  content. Drawers, menus and dialogs keep the system's thin scrollbar, and the slim rail shows none.
 - **Below 768px** the sidebar opens as a full-width drawer from a top row with the menu button,
   notifications and search.
 

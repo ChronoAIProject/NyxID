@@ -312,6 +312,9 @@ test("Hide moves under the row when it alone does not fit, without arrows or jit
   const arrows = page.getByRole("button", { name: /^(Previous|More) suggestions$/ });
   await expect(hide).toBeVisible();
   await page.evaluate(() => document.fonts.ready);
+  // Reduced motion passes the page's text size down one element a frame, and the chips' icons are sized in em.
+  await expect.poll(() => row.locator("svg").evaluateAll(icons =>
+    icons.length > 0 && icons.every(icon => getComputedStyle(icon).fontSize === getComputedStyle(document.body).fontSize))).toBe(true);
   const chips = await row.evaluate(list =>
     list.lastElementChild!.getBoundingClientRect().right - list.firstElementChild!.getBoundingClientRect().left);
   const button = (await hide.boundingBox())!.width;

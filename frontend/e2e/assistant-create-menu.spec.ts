@@ -20,17 +20,27 @@ const ITEMS = ["Personal agent", "Personal crew", "Organization agent", "Organiz
 
 /** Adds an agent that belongs to Quartz to the person's agents. */
 async function addQuartzAgent(page: Page) {
+  // The page's own code installs the fixtures a moment after the sidebar shows.
+  await page.waitForFunction(() => Boolean(globalThis.__nyxidAssistantHttpFixtureWorld));
   await page.evaluate(async (owner) => {
-    const previous = globalThis.__nyxidAssistantHttpMock;
-    globalThis.__nyxidAssistantHttpMock = async (request) => {
-      const response = await previous?.(request);
+    // Changed on the fixtures themselves: every later install hands out their handler again.
+    const world = globalThis.__nyxidAssistantHttpFixtureWorld!;
+    const previous = world.handler;
+    const handler: typeof previous = async (request) => {
+      const response = await previous(request);
       if (!/\/agents(\?|$)/.test(request.endpoint) || (request.init.method ?? "GET") !== "GET" || !response?.ok) return response;
       const data = await response.clone().json();
       const researcher = data.agents.find((agent: { name: string }) => agent.name === "researcher");
       return Response.json({ ...data, agents: [...data.agents, { ...researcher, id: "00000000-0000-4000-8000-0000000000a1", name: "quartz-scout",
         owner_id: owner, owner_kind: "org", owner_name: "Quartz", org_role: "admin", can_use: true, can_maintain: true }] });
     };
-    await window.__nyxQueryClient!.invalidateQueries({ predicate: (query) => query.queryKey.includes("agents") });
+    Object.assign(world, { handler });
+    globalThis.__nyxidAssistantHttpMock = handler;
+    const client = window.__nyxQueryClient!;
+    const roster = { predicate: (query: { queryKey: readonly unknown[] }) => query.queryKey.includes("agents") };
+    // Invalidating joins a first read that is under way instead of repeating it.
+    await client.cancelQueries(roster);
+    await client.invalidateQueries(roster);
   }, QUARTZ.id);
 }
 
