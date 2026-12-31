@@ -25,6 +25,8 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+mod returns;
+
 #[tokio::test]
 async fn rollout_only_holds_net_debits_and_preserves_mixed_component_refunds() {
     let f = fixture("sandbox_raw_refund_eligibility").await;

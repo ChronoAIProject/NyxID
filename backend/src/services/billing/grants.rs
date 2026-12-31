@@ -437,7 +437,7 @@ pub(crate) fn active_for_user_filter(user_id: &str, as_of: Option<DateTime<Utc>>
 }
 
 /// Reclaim a root allocation and every unspent one-hop contribution under
-/// the same transaction. Updating the root first serializes with a concurrent
+/// the same transaction. Updating the root serializes with a concurrent
 /// contribution, even when the root became consumed by a full transfer.
 async fn request_reclaim_tree(
     db: &mongodb::Database,
@@ -452,7 +452,7 @@ async fn request_reclaim_tree(
         Box::pin(async move {
             let now = bson::DateTime::now();
             let grants = db.collection::<CreditGrant>(CREDIT_GRANTS);
-            let root = grants
+            grants
                 .find_one(doc! {"_id": &context.0})
                 .session(&mut *session)
                 .await?
@@ -475,25 +475,20 @@ async fn request_reclaim_tree(
                 }
                 affected.push(grant);
             }
-            if affected.is_empty() {
-                return if immediate {
-                    Err(AppError::BadRequest(
-                        "credit grant is not active or has an in-flight settlement".into(),
-                    ))
-                } else {
-                    Ok(Vec::new())
-                };
+            if immediate && affected.is_empty() {
+                return Err(AppError::BadRequest(
+                    "credit grant is not active or has an in-flight settlement".into(),
+                ));
             }
-            // The explicit write on a consumed root is essential. A transfer
-            // always writes the root and cannot create a child after reclaim.
-            if root.status == CreditGrantStatus::Consumed {
-                grants
-                    .update_one(
-                        doc! {"_id": &context.0},
-                        doc! {"$inc":{"reclaim_revision":1_i64}},
-                    )
-                    .session(&mut *session)
-                    .await?;
+            let mut consumed = filter.clone();
+            consumed.insert("status", "consumed");
+            consumed.insert("reclaim_revision", doc! {"$in":[null,0_i64]});
+            grants
+                .update_many(consumed, doc! {"$set":{"reclaim_revision":1_i64}})
+                .session(&mut *session)
+                .await?;
+            if affected.is_empty() {
+                return Ok(affected);
             }
             if immediate {
                 grants.update_many(filter, vec![doc! {"$set":{

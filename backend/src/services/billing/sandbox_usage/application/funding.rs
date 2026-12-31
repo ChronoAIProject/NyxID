@@ -296,9 +296,19 @@ async fn change_grant(
 ) -> Result<(), Error> {
     let owner = ctx.owner_id;
     let id = &share.grant_id;
-    let grant = db
-        .collection::<CreditGrant>(GRANTS)
+    #[derive(serde::Deserialize)]
+    struct GrantSnapshot {
+        grant: CreditGrant,
+        #[serde(default)]
+        reclaim_revision: i64,
+    }
+    let GrantSnapshot {
+        grant,
+        reclaim_revision,
+    } = db
+        .collection::<GrantSnapshot>(GRANTS)
         .find_one(doc! {"_id":id,"recipient_user_id":owner})
+        .projection(doc! {"_id":0,"grant":"$$ROOT","reclaim_revision":1})
         .session(&mut *tx)
         .await?
         .ok_or(Error::Unavailable)?;
@@ -338,7 +348,8 @@ async fn change_grant(
         }
         fields.insert(format!("service_limits.{index}.consumed"), consumed);
     }
-    let revoked = grant.revoke_requested_at.is_some()
+    let revoked = reclaim_revision > 0
+        || grant.revoke_requested_at.is_some()
         || grant.revoked_at.is_some()
         || grant.status == CreditGrantStatus::Revoked;
     let expired = (!spend && grant.expires_at.is_some_and(|end| end <= now.to_chrono()))
