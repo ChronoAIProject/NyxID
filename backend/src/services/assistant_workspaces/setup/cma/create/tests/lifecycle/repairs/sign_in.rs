@@ -1,7 +1,7 @@
 use super::*;
 
 impl Case {
-    async fn refuse_credentials(&self, status: u16, existing: bool, times: u64) {
+    pub(super) async fn refuse_credentials(&self, status: u16, existing: bool, times: u64) {
         let body = match status {
             409 => json!({"error":SIGN_IN}),
             422 => connection_required(existing),
@@ -23,7 +23,7 @@ impl Case {
         }
     }
 
-    async fn agent_posts(&self) -> Vec<Request> {
+    pub(super) async fn agent_posts(&self) -> Vec<Request> {
         self.server
             .received_requests()
             .await

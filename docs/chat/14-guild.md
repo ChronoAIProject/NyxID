@@ -668,6 +668,11 @@ preserve the original deadlines and cancellation.
 For a new Sandbox without outcome lookup, an exact first
 [`connection_required` refusal](12-cma-sessions.md#sandbox-creation-refusals)
 releases the place during sign-in. Each retry must acquire the place again.
+Reserving or reacquiring the place writes its generation to the live leased
+job in the same transaction as the Sandbox and creation journal. A stop
+that commits first blocks reservation. A stop that follows reservation can
+withdraw the undispatched journal. Only dispatch records a send and consumes
+the credential retry flag.
 If another creation occupies it, retry with backoff until the place is free
 or the original 24 hours end. For a covered key, keep the place until CMA
 confirms the outcome, even after cancellation. A pending creation with no

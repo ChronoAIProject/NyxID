@@ -458,6 +458,74 @@ async fn fence_parent(
     Ok(parent)
 }
 
+// The caller holds the owner fence and has written the exact parent in this transaction.
+async fn store_creation_in_session(
+    db: &Database,
+    candidate: &AssistantCmaCreation,
+    tx: &mut mongodb::ClientSession,
+) -> AppResult<AssistantCmaCreation> {
+    let collection = db.collection::<AssistantCmaCreation>(COLLECTION_NAME);
+    let key = doc! {"user_id":&candidate.user_id,"idempotency_key":&candidate.idempotency_key};
+    let Some(previous) = collection.find_one(key).session(&mut *tx).await? else {
+        collection.insert_one(candidate).session(tx).await?;
+        return Ok(candidate.clone());
+    };
+    same_request(&previous, candidate)?;
+    if previous.submission_state != "confirmed_not_created" {
+        return Ok(previous);
+    }
+    // Only publish the candidate envelope under the ID used to seal it.
+    if candidate.id != previous.id || previous.covered_key.is_some() {
+        return Err(drift());
+    }
+    let mut next = previous.clone();
+    next.sandbox_generation = candidate.sandbox_generation;
+    next.submission_generation = previous
+        .submission_generation
+        .checked_add(1)
+        .ok_or_else(drift)?;
+    next.submission_state = "pending".into();
+    next.released_by_inventory = false;
+    next.request_ciphertext = candidate.request_ciphertext.clone();
+    next.request_context_version = candidate.request_context_version;
+    next.recovery_checked_at = None;
+    next.first_dispatched_at = None;
+    next.updated_at = Utc::now();
+    next.revision = next.revision.checked_add(1).ok_or_else(drift)?;
+    collection
+        .find_one_and_replace(revision_filter(&previous), next)
+        .return_document(ReturnDocument::After)
+        .session(tx)
+        .await?
+        .ok_or_else(drift)
+}
+
+pub(super) struct ReservationJournal<'a> {
+    build: &'a (dyn Fn(&AssistantCmaSandbox) -> AssistantCmaCreation + Send + Sync),
+    pub(super) setup: Option<&'a SetupTicket>,
+}
+
+impl ReservationJournal<'_> {
+    pub(super) async fn reserve(
+        &self,
+        db: &Database,
+        tx: &mut mongodb::ClientSession,
+        parent: &AssistantCmaSandbox,
+    ) -> AppResult<()> {
+        let candidate = (self.build)(parent);
+        if let Some(ticket) = self.setup {
+            ticket.reserve_creation(db, tx, parent.generation).await?;
+            store_creation_in_session(db, &candidate, tx).await?;
+        } else {
+            db.collection::<AssistantCmaCreation>(COLLECTION_NAME)
+                .insert_one(candidate)
+                .session(tx)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
 /// Insert/reacquire one immutable creation identity under the account erasure
 /// fence. An exact replay returns the winner of the owner/key race.
 async fn store_creation(
@@ -470,34 +538,10 @@ async fn store_creation(
             super::erasure_admission::fence_in_session(db, &candidate.user_id, tx).await?;
             let parent = fence_parent(db, candidate, tx).await?;
             require_available_parent(&parent)?;
-            let collection = db.collection::<AssistantCmaCreation>(COLLECTION_NAME);
-            if let Some(previous) = collection.find_one(doc! {"user_id":&candidate.user_id,"idempotency_key":&candidate.idempotency_key}).session(&mut *tx).await? {
-                same_request(&previous, candidate)?;
-                if previous.submission_state == "confirmed_not_created" {
-                    // Only publish the candidate envelope under the ID used to seal it.
-                    if candidate.id != previous.id || previous.covered_key.is_some() {
-                        return Err(drift());
-                    }
-                    let mut next = previous.clone();
-                    next.sandbox_generation = candidate.sandbox_generation;
-                    next.submission_generation = previous.submission_generation.checked_add(1).ok_or_else(drift)?;
-                    next.submission_state = "pending".into();
-                    next.released_by_inventory = false;
-                    next.request_ciphertext = candidate.request_ciphertext.clone();
-                    next.request_context_version = candidate.request_context_version;
-                    next.recovery_checked_at = None;
-                    next.first_dispatched_at = None;
-                    next.updated_at = Utc::now();
-                    next.revision = next.revision.checked_add(1).ok_or_else(drift)?;
-                    return collection.find_one_and_replace(revision_filter(&previous), next)
-                        .return_document(ReturnDocument::After).session(tx).await?.ok_or_else(drift);
-                }
-                return Ok(previous);
-            }
-            collection.insert_one(candidate).session(tx).await?;
-            Ok(candidate.clone())
+            store_creation_in_session(db, candidate, tx).await
         })
-    }).await;
+    })
+    .await;
     match result {
         Err(error) if duplicate(&error) => {
             let previous = db.collection::<AssistantCmaCreation>(COLLECTION_NAME)
@@ -1116,9 +1160,10 @@ pub(crate) async fn admit<'a>(
         db.collection::<AssistantCmaCreation>(COLLECTION_NAME)
             .create_indexes(indexes())
             .await?;
+        let joint_reservation = new_covered_intent || (creates_sandbox && permit.setup.is_some());
         let sandbox = match existing_parent {
             Some(parent) => parent,
-            None if new_covered_intent => {
+            None if joint_reservation => {
                 sandboxes::begin_creation_with_journal(
                     &db,
                     keys,
@@ -1126,7 +1171,10 @@ pub(crate) async fn admit<'a>(
                     owner,
                     idempotency_key,
                     body,
-                    Some(&journal_for),
+                    Some(&ReservationJournal {
+                        build: &journal_for,
+                        setup: permit.setup.as_ref(),
+                    }),
                 )
                 .await?
             }
@@ -1142,8 +1190,18 @@ pub(crate) async fn admit<'a>(
             }
         }
         let mut candidate = journal_for(&sandbox);
-        let creation = if new_covered_intent {
+        let creation = if joint_reservation {
             if let Some(saved) = reservation_admin::creation_for_sandbox(&db, &sandbox).await? {
+                // A form retry reopened the journal in the reservation transaction.
+                if let Some(previous) = &pending_creation
+                    && previous.submission_state == "confirmed_not_created"
+                    && previous.sandbox_generation != sandbox.generation
+                {
+                    candidate.submission_generation = previous
+                        .submission_generation
+                        .checked_add(1)
+                        .ok_or_else(drift)?;
+                }
                 same_request(&saved, &candidate)?;
                 saved
             } else {
