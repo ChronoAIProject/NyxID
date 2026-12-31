@@ -297,9 +297,11 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
         });
         authorityGuard();
         if (editing) {
-          const { agent, reason } = z.object({
+          const { agent, reason, effect } = z.object({
             ok: z.literal(true), agent: z.enum(["none", "told", "not_told"]), reason: z.string().optional(),
+            effect: z.enum(["woken", "told", "restarted", "next_start"]).optional().catch(undefined),
           }).parse(response);
+          if (agent === "told" && effect) return "effect:" + effect;
           return agent === "not_told" && reason === "cannot_hear" ? reason : agent;
         }
         if (action.kind === "guidance") {
@@ -392,7 +394,7 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
     onError: (error, action) => {
       if (action.kind === "leave") return;
       if (onWorkChanged && error instanceof ApiError && error.status === 412 &&
-        (action.kind === "start" || action.kind === "assign" || action.kind === "cancel" || action.kind === "resume")) {
+        (action.kind === "start" || action.kind === "assign" || action.kind === "cancel" || action.kind === "resume" || action.kind === "continue_now")) {
         const request = { ...board, item: action.item, view: "item" as const };
         // Live updates can unmount the dialog. Keep the result on the board.
         return read(request, workItem).then(item => {

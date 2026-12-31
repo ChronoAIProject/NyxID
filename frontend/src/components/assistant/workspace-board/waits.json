@@ -23,6 +23,15 @@
     "expected": {"group":"stuck","reason":"children","stuck":"no_open_parts","action":"assign","basis":"minimum","since":"2020-01-01T00:00:00Z"}
   },
   {
+    "name": "the parent reports the stuck part without inheriting its mark",
+    "items": [
+      {"status":"waiting","waiting_for":{"type":"children"}},
+      {"status":"waiting","parent_id":"wrk_00000000000000000000000001","waiting_for":{"type":"children"}}
+    ],
+    "expected": {"group":"work","reason":"children","waiting_on":"T-2","waiting_on_stuck":"no_open_parts","stuck":null,"action":null},
+    "stuck_keys": ["T-2"]
+  },
+  {
     "name": "an unfinished list cannot prove absence",
     "partial": true,
     "items": [{"status":"waiting","waiting_for":{"type":"children"}},{"status":"queued"}],

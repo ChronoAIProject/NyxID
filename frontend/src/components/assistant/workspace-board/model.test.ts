@@ -48,3 +48,16 @@ it("counts a person and unknown memberships before declaring a department unavai
   expect(evidence(false, 2)).toBeNull();
   expect(evidence(false, 1)).toBe("department_unavailable");
 });
+
+it("does not rank a partial queue and excludes a short wait or an outstanding question", () => {
+  const queued = item({ status: "queued", holds: ["capacity"] });
+  const partial = waitFacts([queued], [], [], [], { ...complete, queued: false }, now);
+  expect(partial.get(queued.id)?.position).toBeUndefined();
+  const waiting = item({ status: "waiting", waiting_for: { type: "children" } });
+  const recent = { ...waiting, updated_at: new Date(now - 300_000).toISOString() };
+  expect(waitFacts([recent], [], [], [], complete, now).get(recent.id)?.stuck).toBeNull();
+  const question = { item: waiting.id, kind: "question", to: assignee, created_at: "2026-01-01T11:49:00Z" };
+  const withAsk = waitFacts([waiting], [question], [], [], complete, now);
+  expect(withAsk.get(waiting.id)).toMatchObject({ stuck: null, reason: "answer", since: question.created_at });
+  expect(waitFacts([waiting], [], [], [], { ...complete, asks: false }, now).get(waiting.id)?.stuck).toBeNull();
+});

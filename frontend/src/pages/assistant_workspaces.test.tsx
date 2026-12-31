@@ -8503,6 +8503,7 @@ it("explains the deepest wait, groups waiting work and offers only guarded repai
     boardWork(6, { status: "waiting", waiting_for: { type: "children" }, assignee: editor }),
     boardWork(7, { status: "waiting", waiting_for: { type: "asks" } }),
     boardWork(8, { status: "working", ...ownJob, service_wait: { ...ownJob.service_wait, since: daysAgo(1), item: boardWork(8).id } }),
+    boardWork(9, { holds: ["blocked"], blocked_by: [boardWork(6).id] }),
   ];
   boardResponses(() => rows);
   await showBoard(true);
@@ -8510,10 +8511,16 @@ it("explains the deepest wait, groups waiting work and offers only guarded repai
   expect(await waiting.findByText(/Waits for PR-3 .*Editor.*starts .*2099/)).toBeVisible();
   expect(waiting.getByText(/at least 6 min/)).toBeVisible();
   expect(waiting.getByText("Stuck")).toBeVisible();
+  expect(lane("To do").getByText(/Waits for PR-6 .*No open parts remain/)).toBeVisible();
+  expect(lane("To do").queryByText("Stuck")).toBeNull();
   expect(lane("In progress").getByText("Stuck")).toBeVisible();
   expect(lane("To do").getAllByRole("button", { name: "Continue now" })).toHaveLength(1);
   expect(views().filter(view => view === "team" || view === "waits")).toEqual(["team", "waits"]);
   expect(views()).not.toContain("item");
+  for (const status of ["backlog", "queued", "working", "waiting", "in_review", "completed", "failed", "canceled", "rejected"]) {
+    expect(views().filter(view => view === status)).toHaveLength(1);
+  }
+  expect(seen.filter(url => new URL(url, "http://localhost").searchParams.get("may_start_for")?.startsWith("wrk_"))).toHaveLength(0);
   await userEvent.click(waiting.getByRole("button", { name: "Group by reason" }));
   expect(waiting.getAllByRole("heading", { level: 3 }).map(x => x.textContent))
     .toEqual(["Needs somebody", "Stuck", "Waits for other work", "Waits for a time"]);
@@ -8528,10 +8535,21 @@ it("keeps a partial list from proving no parts and uses an ask’s actual age", 
   boardResponses(() => [boardWork(9, { status: "waiting", waiting_for: { type: "children" } }),
     boardWork(10, { status: "waiting", waiting_for: { type: "asks" } })], (name, params) => {
     if (params.get("status") === "backlog") return { items: [], next_cursor: "again" };
-    if (name === "waits") return { items: [{ item: boardWork(10).id, kind: "question", to: person, created_at: daysAgo(1) }] };
+    if (name === "waits") return { items: [{ item: boardWork(10).id, kind: "question", to: person, created_at: new Date(Date.now() - 86_410_000).toISOString() }] };
   });
   await showBoard(true);
   expect(await lane("Needs you").findByText(/Waiting for you.*1 d/)).toBeVisible();
   expect(lane("Waiting").queryByText("Stuck")).toBeNull();
   expect(screen.queryByRole("button", { name: "Give it to somebody else" })).toBeNull();
+});
+
+it("uses the full queue before filtering and names the team’s current work", async () => {
+  const queued = { assignee: editor, holds: ["capacity"] };
+  boardResponses(() => [boardWork(4, queued), boardWork(1, queued),
+    boardWork(3, { ...queued, holds: ["blocked", "capacity"] })]);
+  await showBoard(true);
+  expect(await lane("To do").findByText(/Number 2 in line at Editor .*working on PR-2/)).toBeVisible();
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Goal" }), boardWork(4).id);
+  expect(lane("To do").queryByText("Task 1")).toBeNull();
+  expect(lane("To do").getByText(/Number 2 in line at Editor .*working on PR-2/)).toBeVisible();
 });

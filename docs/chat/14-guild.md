@@ -269,6 +269,15 @@ offers to restart with the saved text. The proposal has already been
 consumed. The person's click sends `edit_work` with `restart: true` and
 the original workspace, text fields, revision and request key.
 
+For **Continue now**, the originator, lead or administrator sends the item
+and displayed revision. Read the current item and reject a mismatch, closed
+work or any other wait with 412 `changed`. For a time pause, send the
+current `paused_run_id` as `run_id` to `resumeWorkItem` without `If-Match`.
+For queued work with a future `not_before`, send only `{"not_before":null}`
+to `updateWorkItem` with the revision in `If-Match`. A hold by itself
+can be a short service delay. Read and return the item after success.
+It may still be queued behind another hold.
+
 Assignment, start, resume and cancellation take the revision shown when
 the person opens the action. On a compatible build send that revision
 in `If-Match`. Earlier clients can omit it. A private repeat can supply
@@ -3353,6 +3362,11 @@ field reports what happened after the save.
 
 - `none` means no agent holds the run.
 - `told` means the service accepted the message. Only `taken` confirms pickup.
+  A receipt may add `effect`. The service woke the paused agent (`woken`),
+  sent the message to a running agent (`told`), started it again
+  (`restarted`) or stored the message for the next start (`next_start`).
+  Omit other values. A new claim supplies the latest goal and pending
+  messages even when it continues a previous conversation.
 - `not_told` means delivery is unconfirmed. Without a reason, a retry
   repeats the exact edit with the same key, revision and restart choice.
   When the active agent takes no messages and the person chose to continue,
@@ -3661,7 +3675,7 @@ overrides. Do not publish different agent names to the workspace.
 | --- | --- |
 | `nyxid__guild_list_workspaces` | Show up to 25 desired shares with audience, coordinator and a selection tied to the chat, agent, generation and destination. For personal reads include other active memberships with a read-only selection. Include archived memberships after active ones only with `include_archived: true`. Report state and exclude archived memberships from reconnection suggestions. Follow `next_cursor` for more. Mark unresolved or omitted choices incomplete. A stopped workspace stays readable and cannot start goals. List recoverable sharing issues separately in private owner chat. |
 | `nyxid__guild_list_agents` | Read eligible public agent labels, capabilities and availability. Set `include_unavailable` to explain exclusions. In private owner chat, use `view: "departments"` before creating a goal or explaining a department. Follow `next_cursor` with the same view and limit. Private agent and department cursors are separate. Held work always returns the combined list with the same cursor, even with `view: "departments"`. Follow `next_cursor` for public descriptions, active departments, their guidance and eligible agents. Page held agents by ID after the last ID shown, independently of live availability. Fill each page with up to 8 KiB of rows, counted as the quoted text that NyxAgent passes to its model, which cuts a result at 10,000 bytes. Shorten a department part or an agent description that alone exceeds a page, and set `details_incomplete` for the description. Join continued text in order by department ID. Restart the read if its revision changes between fragments. Never return private resources or key references. |
-| `nyxid__guild_list_open_work` | Read waiting, queued, in-review, working and backlog items with assignments, holds, dependencies and visible open decisions. Show who must act when known. With `finished`, read completed, failed, canceled and rejected items instead, latest first, with the time and up to 300 characters of the result or failure. This list reads the newest 1,000 items per state at most and reports `older_work_left_out` beyond that. With `q`, search all states by title words or exact key and state what was searched. Normalize keys to uppercase. Both board and chat fill a page across up to five service reads, keeping the cursor even on empty pages. Use `month` for costs or `timing` for [finished task counts and times](#activity-and-costs). Keep the same filters for every cursor. |
+| `nyxid__guild_list_open_work` | Read waiting, queued, in-review, working and backlog items with assignments, holds, dependencies and visible open decisions. Each open row includes [wait facts](#wait-facts). With `finished`, read completed, failed, canceled and rejected items instead, latest first, with the time and up to 300 characters of the result or failure. This list reads the newest 1,000 items per state at most and reports `older_work_left_out` beyond that. With `q`, search all states by title words or exact key and state what was searched. Normalize keys to uppercase. Both board and chat fill a page across up to five service reads, keeping the cursor even on empty pages. Use `month` for costs or `timing` for [finished task counts and times](#activity-and-costs). Keep the same filters for every cursor. |
 | `nyxid__guild_get_work` | Read one authorized ID or key, including the goal, result or failure, and separate item and parts costs in private. Missing and inaccessible work look alike. During a held run use `assignment_offset` starting at zero on your own item to read its current title, goal and criteria. Join `assignment_json` pages using `next_assignment_offset` until null. Start over if the revision changes. Use `result_offset` starting at zero for the full result of a direct blocker or child. Follow `next_result_offset` in characters until null. Concatenate `result_json` as data. |
 | `nyxid__guild_create_work` | Change. Supply the workspace selection, title up to 200 characters, sent as one line, goal up to 8,000 and up to ten criteria of 1,000 characters each. Only a worker supplies a child agent ID, optional `department_id` and the input, scheduling, run limit and predecessor options described above. Show the department on the approval. Verify active membership including the lead before first dispatch. Keep both IDs on the exact request through replay. For a root or a part, optional `reviewer` names another eligible workspace agent. Optional `max_revisions` (0–10, default 3) sets the change-request limit, subject to tighter inherited limits. Ordinary mode and one-use confirmation rules apply. |
 | `nyxid__guild_list_contacts` | Read opaque contacts for current delegated work, the requester and neighbouring parts from the briefing. |
@@ -4056,3 +4070,21 @@ workspace tools above for the exact originating share. The agent's usual
 mode decides confirmations. No other tool, service or grant is available. Use only
 the saved private transport and binding, never a newer reply preference.
 Deleting the conversation removes its links without canceling external work.
+
+### Wait facts
+
+`stuck_keys` covers the full workspace scan, including work beyond the
+displayed rows. A workspace-wide read scans up to five pages of 200 items
+and pages the displayed rows within that scan. A partial scan, search or
+restricted view cannot prove absence. Follow `next_cursor` for more. Each open
+row's `wait` reports the group, reason and any oldest dependency at the
+bottom of the chain (`waiting_on`). If the dependency is stuck,
+`waiting_on_stuck` gives its evidence without marking the parent.
+The row can include an agent, the current
+work key (`busy`), queue position and start time (`until`). The [Board](05-frontend-ui.md#board)
+uses the same rules for evidence and incomplete lists.
+`since` uses the ask or service start, or the last edit as a lower bound
+(`basis` is `ask`, `service`, `minimum` or `queue`).
+`stuck` names the evidence or is null. `action` and `by` describe what
+a planner can do on this item. The coordinator gains no right to wake
+or reassign work from this read.

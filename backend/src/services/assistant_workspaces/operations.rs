@@ -498,6 +498,10 @@ enum Action {
         invitation: invitations::Id,
         token: zeroize::Zeroizing<String>,
     },
+    ContinueNow {
+        item: WorkItemId,
+        revision: Revision,
+    },
     Resume {
         #[serde(default)]
         revision: Option<Revision>,
@@ -790,6 +794,10 @@ struct Item {
     revision: Option<Revision>,
     #[serde(skip_serializing_if = "Option::is_none")]
     due_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_before: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     updated_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1134,7 +1142,13 @@ impl EditWork {
                 )
                 .await
                 {
-                    Ok(_) => "told",
+                    Ok(sent) => {
+                        let mut result = json!({"ok":true,"agent":"told"});
+                        if let Some(effect) = sent.get("effect") {
+                            result["effect"] = effect.clone();
+                        }
+                        return Ok(result);
+                    }
                     Err(Error::Reason(_, "cannot_hear")) => {
                         return Ok(json!({"ok":true,"agent":"not_told","reason":"cannot_hear"}));
                     }
@@ -2909,6 +2923,67 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                     mentioned_agents,
                 })?,
             )
+        }
+        Action::ContinueNow { item, revision } => {
+            let ws = ws.ok_or(Error::Invalid)?;
+            let read_item = async || {
+                let bytes = call(state, "getWorkItem", Some(ws), Some(Resource::Item(&item)))?
+                    .send(state, person)
+                    .await?;
+                let current: Item = parse(&bytes)?;
+                if current.id != item {
+                    return Err(Error::Unavailable);
+                }
+                Ok(current)
+            };
+            let current = read_item().await?;
+            if current.revision != Some(revision) || current.closed_at.is_some() {
+                return Err(Error::Changed);
+            }
+            let (mut request, body) = match current.status {
+                Status::Waiting
+                    if current
+                        .waiting_for
+                        .as_ref()
+                        .is_some_and(|w| w.kind == "time") =>
+                {
+                    (
+                        call(
+                            state,
+                            "resumeWorkItem",
+                            Some(ws),
+                            Some(Resource::Item(&item)),
+                        )?,
+                        value(Resume {
+                            run_id: Some(current.paused_run_id.ok_or(Error::Changed)?),
+                            note: String::new(),
+                        })?,
+                    )
+                }
+                Status::Queued
+                    if current.not_before.is_some_and(|at| {
+                        at.0.as_millisecond() > chrono::Utc::now().timestamp_millis()
+                    }) =>
+                {
+                    (
+                        call(
+                            state,
+                            "updateWorkItem",
+                            Some(ws),
+                            Some(Resource::Item(&item)),
+                        )?
+                        .at_revision(revision)?,
+                        json!({"not_before":null}),
+                    )
+                }
+                _ => return Err(Error::Changed),
+            };
+            request.request = request
+                .request
+                .header("Idempotency-Key", key.to_string())
+                .json(&body);
+            request.send(state, person).await?;
+            return Ok(json!({"ok":true,"item":read_item().await?}));
         }
         Action::Resume {
             item,

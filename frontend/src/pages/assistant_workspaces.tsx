@@ -630,6 +630,11 @@ function BoardView({ board, refused, work, item, recurring, initial, workspace, 
         <WorkspaceBoard refused={boardRefused} viewer={{ member, people: labels.people, canRespond }}
           board={board} work={work} agents={agents} departments={departments} who={who} label={label} problem={problem}
           reason={(entry) => [waitFor(entry, picker), offlineAssignee(entry, picker)].filter(Boolean).join(" · ")}
+          repair={(entry, action) => writable && canAssign(entry) && planner(entry, picker) && entry.revision
+            ? action === "assign" ? <Change board={board} kind="assign" item={entry} target={entry.id} current={entry.assignee}
+                picker={picker} working={entry.status === "working"} trigger={translateUi("Give it to somebody else")} />
+              : <ContinueNow board={board} item={entry.id} revision={entry.revision} picker={picker} />
+            : null}
           approves={(entry) => !!picker.member && approver(entry, picker)?.id === picker.member} />
       </Suspense> : <div className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_16rem]">
         <div className="min-w-0 space-y-6">
@@ -837,7 +842,10 @@ function waitFor(item: Item, picker: Picker) {
       : translateUi("Waiting for {{value1}}", { value1: picker.who(owner) });
   }
   const parts = workStatus(item) === "waiting" && item.waits_for_parts && !wait && label("children");
-  return [parts, wait && label(wait.type), wait?.reason && stopReason(wait.reason), wait?.until && date(wait.until), ...item.holds.map(label)].filter(Boolean).join(" · ");
+  const scheduled = item.status === "queued" && item.not_before && Date.parse(item.not_before) > Date.now() ? item.not_before : null;
+  return [parts, wait && label(wait.type), wait?.reason && stopReason(wait.reason), wait?.until && date(wait.until),
+    scheduled && translateUi("Starts {{time}}", { time: date(scheduled) }),
+    ...item.holds.filter(h => h !== "not_before" || !scheduled).map(label)].filter(Boolean).join(" · ");
 }
 
 function Unassigned() {
@@ -905,6 +913,16 @@ function Section({ title, query, empty, children, recent }: {
     {!query.isPending && !query.isError && (children.length ? children : !recent?.length && !query.hasNextPage && <p className={secondary}>{empty}</p>)}
     <More query={query} />
   </section>;
+}
+
+function ContinueNow({ board, item, revision, picker }: { board: Board; item: string; revision: number; picker: Picker }) {
+  const submit = useWorkspaceChange(board, { onWorkChanged: picker.onWorkChanged });
+  return <>
+    <Button disabled={submit.isPending} onClick={() => submit.mutate({ kind: "continue_now", item, revision })}>
+      {translateUi("Continue now")}
+    </Button>
+    {submit.isError && <p role="alert" className={secondary}>{problem(submit.error)}</p>}
+  </>;
 }
 
 function ResumeWork({ board, item, run, picker }: { board: Board; item: Item; run: string; picker: Picker }) {
@@ -1344,8 +1362,8 @@ function decisionLabel(choice: Decision) {
   return label(choice);
 }
 
-function Change({ board, kind, item, target = "", picker: directory, choices = [], closed, release, template, options = [], restart, current, working, initialOpen, question, dialog }: {
-  dialog?: AskDialog;
+function Change({ board, kind, trigger, item, target = "", picker: directory, choices = [], closed, release, template, options = [], restart, current, working, initialOpen, question, dialog }: {
+  dialog?: AskDialog; trigger?: string;
   initialOpen?: boolean; question?: string; item?: Item;
   board: Board; kind: Command; target?: string; picker?: Picker; choices?: string[]; closed?: boolean; release?: string; template?: boolean;
   options?: Decision[]; restart?: boolean; current?: Actor | null; working?: boolean;
@@ -1427,7 +1445,7 @@ function Change({ board, kind, item, target = "", picker: directory, choices = [
   });
   const variant = kind === "cancel" ? "destructive" : kind === "create" || kind === "accept" ? "primary" : "default";
   return <>
-    <Button variant={variant} onClick={() => setOpen(true)}>{kind === "create" && <Plus />}{title}</Button>
+    <Button variant={variant} onClick={() => setOpen(true)}>{kind === "create" && <Plus />}{trigger ?? title}</Button>
     <Dialog open={open} onOpenChange={(next) => { if (!submit.isPending) setOpen(next); }}>
       <DialogContent>
         <DialogHeader>

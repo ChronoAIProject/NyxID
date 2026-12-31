@@ -1142,7 +1142,10 @@ impl Engine for Driver {
             &state.encryption_keys,
         ))
         .await?;
-        self.reports.lock().unwrap().push(engine::turn_input(&thread, &start));
+        self.reports
+            .lock()
+            .unwrap()
+            .push(engine::turn_input(&thread, &start));
         if let Some((modern, comment)) = &self.check_discussion {
             let directory = Directory::connect(state).await.ok().unwrap();
             let data = Box::pin(comments::older(

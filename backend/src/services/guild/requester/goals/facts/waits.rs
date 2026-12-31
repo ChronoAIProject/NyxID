@@ -1,0 +1,333 @@
+use super::*;
+use crate::services::guild::work_over;
+use guild_client::contract::runtime::StartObstacle;
+
+#[derive(Default)]
+pub(super) struct Sources {
+    pub team: Option<Team>,
+    pub agents: Option<Page<Agent>>,
+    pub asks: Vec<Ask>,
+    pub asks_complete: bool,
+}
+
+fn assigned(item: &WorkItem) -> Option<&AgentId> {
+    match &item.assignee {
+        Some(Assignee::Agent(id)) => Some(id),
+        _ => None,
+    }
+}
+
+fn children(item: &WorkItem, row: &Value) -> bool {
+    matches!(item.waiting_for, Some(WaitFor::Children { .. })) || row["waits_for_parts"] == true
+}
+
+fn bottom(start: usize, items: &[WorkItem], rows: &[Value]) -> usize {
+    let mut i = start;
+    let mut seen = HashSet::new();
+    while seen.insert(i) {
+        let parent = &items[i];
+        let parts = children(parent, &rows[i]);
+        let blocked = parent.holds.contains(&Hold::Blocked);
+        let Some((next, _)) = items
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| {
+                !work_over(w)
+                    && ((parts && w.parent_id.as_ref() == Some(&parent.id))
+                        || (blocked && parent.blocked_by.contains(&w.id)))
+            })
+            .min_by_key(|(_, w)| (w.created_at, w.id.as_str()))
+        else {
+            return i;
+        };
+        i = next;
+    }
+    start
+}
+
+fn scheduled(item: &WorkItem, now: i64) -> bool {
+    item.status == Status::Queued && item.not_before.is_some_and(|t| t.0.as_millisecond() > now)
+}
+
+impl Sources {
+    fn ask(&self, item: &WorkItem) -> Option<&Ask> {
+        self.asks
+            .iter()
+            .filter(|a| a.state == AskState::Open && a.work_item_id.as_ref() == Some(&item.id))
+            .min_by_key(|a| a.created_at)
+    }
+
+    fn holder(&self, item: &WorkItem) -> Option<&AgentId> {
+        self.team
+            .as_ref()?
+            .agents
+            .iter()
+            .find(|agent| {
+                agent
+                    .works_on
+                    .iter()
+                    .flatten()
+                    .any(|w| w.work_item_id == item.id)
+            })
+            .map(|agent| &agent.id)
+    }
+
+    fn availability(&self, id: &AgentId) -> (bool, Option<i64>) {
+        let member = self
+            .team
+            .as_ref()
+            .filter(|t| !t.partial && t.next_cursor.is_none())
+            .and_then(|t| t.agents.iter().find(|a| &a.id == id));
+        let agent = self
+            .agents
+            .as_ref()
+            .filter(|p| p.next_cursor.is_none())
+            .and_then(|p| p.items.iter().find(|a| &a.id == id));
+        let offline = [
+            member.and_then(|a| a.may_start.as_ref()),
+            agent.and_then(|a| a.may_start.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|s| s.obstacles.contains(&StartObstacle::Offline));
+        let disabled = member.is_some_and(|a| !a.enabled)
+            || agent.is_some_and(|a| !a.enabled || a.removed.is_some());
+        let seen = member
+            .and_then(|a| a.last_seen_at)
+            .max(agent.and_then(|a| a.last_seen_at));
+        (
+            disabled || offline,
+            seen.filter(|_| offline).map(|t| t.0.as_millisecond()),
+        )
+    }
+
+    fn stuck(
+        &self,
+        item: &WorkItem,
+        row: &Value,
+        items: &[WorkItem],
+        complete: bool,
+        now: i64,
+    ) -> Option<&'static str> {
+        let running = (item.status == Status::Working && !children(item, row))
+            || row["local_working"] == true;
+        if running
+            && row["service_wait"]["since"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .is_some_and(|t| now - t.timestamp_millis() > 3_600_000)
+        {
+            return Some("service_wait");
+        }
+        let full_team = self
+            .team
+            .as_ref()
+            .filter(|t| !t.partial && t.next_cursor.is_none());
+        if running {
+            full_team?;
+            let holder = self.holder(item)?;
+            return self
+                .availability(holder)
+                .1
+                .filter(|t| now - t >= 3_600_000)
+                .map(|_| "holder_offline");
+        }
+        if children(item, row)
+            && complete
+            && self.asks_complete
+            && self.ask(item).is_none()
+            && row["local_wait"].is_null()
+            && row["service_wait"].is_null()
+            && item.holds.is_empty()
+            && item.not_before.is_none()
+            && matches!(item.waiting_for, None | Some(WaitFor::Children { .. }))
+            && now - item.updated_at.0.as_millisecond() > 300_000
+            && !items
+                .iter()
+                .any(|w| w.parent_id.as_ref() == Some(&item.id) && !work_over(w))
+        {
+            return Some("no_open_parts");
+        }
+        match &item.assignee {
+            Some(Assignee::Agent(id)) if self.availability(id).0 => Some("agent_unavailable"),
+            Some(Assignee::Department { id, .. }) => {
+                let team = full_team?;
+                let department = team.departments.iter().find(|d| d.id == *id)?;
+                (!department.person
+                    && team.agents.iter().all(|a| {
+                        usize::try_from(a.department_count).ok() == Some(a.department_ids.len())
+                            && (!a.department_ids.contains(id) || self.availability(&a.id).0)
+                    }))
+                .then_some("department_unavailable")
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn annotate(
+        &self,
+        page: &mut Value,
+        items: &[WorkItem],
+        complete: bool,
+        queued: bool,
+        visible: std::ops::Range<usize>,
+    ) {
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut stuck_keys = vec![];
+        let rows = page["items"].as_array_mut().unwrap();
+        for (i, item) in items.iter().enumerate() {
+            if work_over(item) {
+                continue;
+            }
+            let stuck = self.stuck(item, &rows[i], items, complete, now);
+            if stuck.is_some() {
+                stuck_keys.push(&item.key);
+            }
+            if !visible.contains(&i) {
+                continue;
+            }
+            let j = if complete { bottom(i, items, rows) } else { i };
+            let source = &items[j];
+            let row = &rows[j];
+            let ask = self.ask(source);
+            let service = row["service_wait"]["since"].as_str();
+            let reason = if ask.is_some() && stuck != Some("service_wait") {
+                "answer"
+            } else if service.is_some() {
+                "service"
+            } else if scheduled(source, now) {
+                "scheduled"
+            } else if children(source, row) {
+                "children"
+            } else if let Some(wait) = &source.waiting_for {
+                match wait {
+                    WaitFor::Asks { .. } => "asks",
+                    WaitFor::Authorization { .. } => "authorization",
+                    WaitFor::Decision { .. } => "decision",
+                    WaitFor::Time { .. } => "time",
+                    _ => "unknown",
+                }
+            } else if source.holds.contains(&Hold::Blocked) {
+                "blocked"
+            } else if source.holds.contains(&Hold::NotBefore) {
+                "scheduled"
+            } else {
+                row["holds"][0]
+                    .as_str()
+                    .or_else(|| row["status"].as_str())
+                    .unwrap_or("unknown")
+            };
+            let group = if stuck.is_some() {
+                "stuck"
+            } else if i != j {
+                "work"
+            } else if matches!(reason, "time" | "scheduled") {
+                "time"
+            } else if matches!(
+                reason,
+                "answer" | "asks" | "authorization" | "decision" | "in_review" | "unrouted"
+            ) {
+                "people"
+            } else {
+                "work"
+            };
+            let mut wait = json!({"group":group,"reason":reason,"stuck":stuck});
+            if stuck == Some("holder_offline")
+                && let Some(holder) = self.holder(item)
+            {
+                wait["last_seen_at"] = json!(
+                    self.availability(holder)
+                        .1
+                        .and_then(chrono::DateTime::from_timestamp_millis)
+                );
+            }
+            if let Some(ask) = ask.filter(|_| stuck != Some("service_wait")) {
+                if j != i {
+                    wait["needs"] = json!(if matches!(ask.to, Party::Agent(_)) {
+                        "agent"
+                    } else {
+                        "person"
+                    });
+                }
+                wait["since"] = json!(ask.created_at);
+                wait["basis"] = json!("ask");
+            } else if let Some(since) = service {
+                wait["since"] = json!(since);
+                wait["basis"] = json!("service");
+            } else if matches!(item.status, Status::Queued | Status::Waiting)
+                || children(item, &rows[i])
+            {
+                wait["since"] = json!(item.updated_at);
+                wait["basis"] = json!(if item.status == Status::Queued {
+                    "queue"
+                } else {
+                    "minimum"
+                });
+            }
+            if j != i {
+                wait["waiting_on"] = json!(source.key);
+                if let Some(cause) = self.stuck(source, row, items, complete, now) {
+                    wait["waiting_on_stuck"] = json!(cause);
+                }
+            }
+            if scheduled(source, now) {
+                wait["until"] = json!(source.not_before);
+            } else if let Some(WaitFor::Time { until }) = &source.waiting_for {
+                wait["until"] = json!(until);
+            }
+            if let Some(agent) = self.holder(source).or_else(|| assigned(source))
+                && let Some(member) = self
+                    .team
+                    .as_ref()
+                    .and_then(|t| t.agents.iter().find(|a| &a.id == agent))
+            {
+                if j != i || reason == "capacity" {
+                    wait["agent"] = json!(text(&member.name, 80));
+                }
+                if reason == "capacity"
+                    && let Some(work) = member
+                        .works_on
+                        .iter()
+                        .flatten()
+                        .find(|w| w.work_item_id != source.id)
+                {
+                    wait["busy"] = json!(work.key);
+                }
+            }
+            if queued
+                && source.status == Status::Queued
+                && source.holds == [Hold::Capacity]
+                && assigned(source).is_some()
+            {
+                let ahead = items
+                    .iter()
+                    .filter(|w| {
+                        w.status == Status::Queued
+                            && w.holds == [Hold::Capacity]
+                            && assigned(w) == assigned(source)
+                            && !work_over(w)
+                            && (w.created_at, w.id.as_str())
+                                < (source.created_at, source.id.as_str())
+                    })
+                    .count();
+                wait["position"] = json!(ahead + 1);
+            }
+            if stuck.is_some()
+                || scheduled(item, now)
+                || (item.status == Status::Waiting
+                    && matches!(item.waiting_for, Some(WaitFor::Time { .. })))
+            {
+                wait["action"] = json!(if stuck.is_some() {
+                    "assign"
+                } else {
+                    "continue_now"
+                });
+                wait["by"] = json!(["originator", "leader", "admin"]);
+            }
+            rows[i]["wait"] = wait;
+        }
+        rows.truncate(visible.end);
+        rows.drain(..visible.start);
+        page["stuck_keys"] = json!(stuck_keys);
+    }
+}

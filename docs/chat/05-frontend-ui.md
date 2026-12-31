@@ -1229,7 +1229,9 @@ choice. Without a restart, the page saves the text and asks the service
 to tell the agent. When the page cannot confirm that the agent accepts
 messages, it explains that the next run gets the text if the agent cannot
 receive it now. Offer no new start when a person holds the run.
-For a paused run the agent gets the change on its next run.
+The item and chat card show whether the service woke, notified or restarted
+the agent, or saved the message for its next start. An absent or unfamiliar
+`effect` keeps the usual save result.
 A live update with unchanged text advances the revision without a review.
 A 412 always shows the latest text beside the draft and ends any retry.
 
@@ -1820,10 +1822,32 @@ use `approval_agent` first, then the job's agent and then the assignee.
 
 A goal is in **Waiting** while its agent has handed out the parts and no turn
 of it is running, also when Guild still reports it as working (see
-`waits_for_parts` in [Guild](14-guild.md)). The card names up to three open
-parts with their agents and counts the rest. When no part is loaded, it says
-**Waiting for plan parts**. List, work page and Map use the same status.
-**Waiting** therefore also reads the pages of working items.
+`waits_for_parts` in [Guild](14-guild.md)). List, work page and Map use the same status.
+**Waiting** therefore also reads the pages of working items. **Group by reason**
+separates work that needs somebody, is stuck, waits for other work or
+waits for a time.
+
+Before filtering, follow the oldest open part or blocker to its own reason.
+Stop at a cycle or incomplete list. Backlog counts as open. Use the existing
+work, question, agent and team reads. Count only the agent’s queued items
+held solely for capacity, in creation order, once that list is complete.
+Name the work the team says the agent holds. Use the question or service
+start for elapsed time. The last edit gives only a minimum time paused or
+in the queue. A future start or time pause offers **Continue now** to a
+planner. A scheduled hold without a start time keeps the short label.
+
+Mark **Stuck** in any open column only with the evidence below. A partial
+list cannot prove absence. Offer **Give it to somebody else** through the
+assignment dialog and tell other readers who can act.
+
+- A wait for parts has no open parts, hold, scheduled time or question
+  and the last edit was over five minutes ago.
+- A service has waited over an hour, or a running agent has an explicit
+  offline obstacle and was last seen at least an hour ago. Last seen alone
+  never establishes absence.
+- The assigned agent was removed, switched off or explicitly offline,
+  or every agent in the department is unavailable for those reasons
+  and no person belongs to the department.
 
 A work change refreshes the current status list and the working list.
 A move also refreshes the previous status list. When the last part closes,

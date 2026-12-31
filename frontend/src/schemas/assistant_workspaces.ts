@@ -146,6 +146,8 @@ export const workItem = z.object({
   used_up_limit: heldLimit.nullish(), can_mention_agents: z.boolean().optional(),
   revision: z.number().int().positive().optional(),
   due_at: z.string().nullish(),
+  not_before: z.string().nullish(),
+  created_at: z.string().nullish(),
   updated_at: z.string().nullish(),
   first_agent_started_at: z.string().nullish(),
   closed_at: z.string().nullish(),
@@ -302,6 +304,7 @@ export type Action =
   | { kind: "assign"; item: string; assignee: string; revision?: number }
   | { kind: "route"; ask: string; assignee: string }
   | { kind: "decide"; ask: string; choice: Decision; assignee?: string }
+  | { kind: "continue_now"; item: string; revision: number }
   | { kind: "resume"; item: string; run: string; revision?: number }
   | { kind: "cancel"; item: string; reason: string; revision?: number }
   | { kind: "answer"; ask: string; text: string }

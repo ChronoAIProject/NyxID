@@ -3,6 +3,7 @@ use super::*;
 use crate::services::assistant_workspaces::operations;
 pub(crate) mod inbox;
 mod monthly;
+mod waits;
 use crate::crypto::aes::RecordContext;
 use crate::services::guild::owners::Names;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -177,6 +178,8 @@ const HISTORY_PAGES: usize = 5;
 struct Position {
     state: usize,
     cursor: Option<String>,
+    #[serde(default)]
+    open_offset: usize,
     // An older cursor belongs to the open list.
     #[serde(default)]
     finished: bool,
@@ -934,6 +937,8 @@ pub(super) async fn read(
         data
     } else {
         let detail = name == "guild_get_work";
+        let whole_workspace = !detail && !closed && search.is_none() && view.involves().is_none();
+        let start = (pos.state, pos.cursor.clone());
         let mut held = None;
         let items = if detail {
             let normalized =
@@ -1024,24 +1029,31 @@ pub(super) async fn read(
             items
         } else {
             let mut items = Vec::new();
-            // Short or empty service pages can have a continuation. Keep
-            // the same upper bound of five reads and return any remainder.
+            // A workspace-wide answer needs evidence beyond the displayed rows.
+            // Keep the five-read bound even across short or empty service pages.
             for _ in 0..OPEN.len() {
                 let Some(status) = OPEN.get(pos.state) else {
                     break;
                 };
                 let query = WorkItemQuery {
                     status: Some(*status),
-                    limit: Some(limit - items.len() as u32),
+                    limit: Some(if whole_workspace {
+                        200
+                    } else {
+                        limit - items.len() as u32
+                    }),
                     cursor: pos.cursor.take(),
                     involves_id: view.involves(),
                     ..Default::default()
                 };
                 let page = view.work(&query).await?;
+                if page.items.len() > 200 {
+                    return Err(unavailable());
+                }
                 for w in page.items {
                     if w.workspace_id != view.info().id
                         || &w.status != status
-                        || items.len() >= limit as usize
+                        || (!whole_workspace && items.len() >= limit as usize)
                     {
                         return Err(unavailable());
                     }
@@ -1053,14 +1065,14 @@ pub(super) async fn read(
                 if pos.cursor.is_none() {
                     pos.state += 1;
                 }
-                if items.len() >= limit as usize {
+                if !whole_workspace && items.len() >= limit as usize {
                     break;
                 }
             }
             more = pos.state < OPEN.len();
             items
         };
-        let mut page = Box::pin(describe(
+        let (mut page, sources) = Box::pin(describe(
             &view,
             &items,
             held.as_ref(),
@@ -1097,6 +1109,27 @@ pub(super) async fn read(
             &mut page,
         ))
         .await?;
+        if !detail && !closed {
+            let visible = whole_workspace && start == (0, None);
+            let offset = pos.open_offset.min(items.len());
+            let end = (offset + limit as usize).min(items.len());
+            sources.annotate(
+                &mut page,
+                &items,
+                visible && !more,
+                visible && pos.state > 1,
+                offset..end,
+            );
+            if whole_workspace {
+                if end < items.len() {
+                    (pos.state, pos.cursor) = start;
+                    pos.open_offset = end;
+                    more = true;
+                } else {
+                    pos.open_offset = 0;
+                }
+            }
+        }
         page
     };
     if more {
@@ -1151,6 +1184,11 @@ fn fit(data: &mut Value) -> AppResult<()> {
                 }
             }
         }
+    }
+    if data.to_string().len() > BUDGET
+        && let Some(keys) = data.get_mut("stuck_keys").and_then(Value::as_array_mut)
+    {
+        keys.truncate(25);
     }
     // Keep at least the most urgent action even when its work is on another page.
     while data.to_string().len() > BUDGET {
@@ -1335,10 +1373,13 @@ async fn describe(
     detail: bool,
     closed: bool,
     frontend: &str,
-) -> AppResult<Value> {
+) -> AppResult<(Value, waits::Sources)> {
     let inbox = matches!(view, View::Member(..)) && !detail && !closed;
     if items.is_empty() && !inbox {
-        return Ok(json!({"items":[],"visibility":view.visibility()}));
+        return Ok((
+            json!({"items":[],"visibility":view.visibility()}),
+            waits::Sources::default(),
+        ));
     }
     let query = AskQuery {
         state: Some(AskState::Open),
@@ -1347,7 +1388,9 @@ async fn describe(
         ..Default::default()
     };
     let page = AgentQuery {
-        may_start_for: matches!(view, View::Member(..)).then_some(StartFor::New),
+        may_start_for: (matches!(view, View::Member(..))
+            || (!detail && !closed && view.involves().is_none()))
+        .then_some(StartFor::New),
         limit: Some(200),
         ..Default::default()
     };
@@ -1446,9 +1489,12 @@ async fn describe(
     }
     // Team snapshots identify participants but do not necessarily include
     // their owners. Join just the visible IDs against one bounded roster.
-    if !items.is_empty()
-        && let Ok(page) = view.agents(&page).await
-    {
+    let agents = if items.is_empty() {
+        None
+    } else {
+        view.agents(&page).await.ok()
+    };
+    if let Some(page) = &agents {
         if matches!(view, View::Member(..)) {
             incomplete |= page.next_cursor.is_some();
         }
@@ -1540,7 +1586,15 @@ async fn describe(
         data["waiting_for_you"] = json!(pending);
     }
     data["details_incomplete"] = json!(incomplete);
-    Ok(data)
+    Ok((
+        data,
+        waits::Sources {
+            team,
+            agents,
+            asks: asks.items,
+            asks_complete: asks.next_cursor.is_none(),
+        },
+    ))
 }
 
 // A hold can also be due to a parent or a root budget. Only name exhausted

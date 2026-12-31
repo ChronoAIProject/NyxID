@@ -2863,11 +2863,16 @@ async fn open_work_wait_facts_match_the_board() {
                 let rows: Vec<_> = items.iter().filter(|w| w["status"] == status).collect();
                 c.set(&format!("work-items/{status}"), json!({"items":rows}));
             }
-            let limit = if case["partial"] == true { 1 } else { 10 };
+            if case["partial"] == true {
+                c.set(
+                    "work-items/backlog",
+                    json!({"items":[], "next_cursor":"more"}),
+                );
+            }
             let page = c
                 .ok(
                     "guild_list_open_work",
-                    &json!({"workspace":args["workspace"],"limit":limit}),
+                    &json!({"workspace":args["workspace"],"limit":1}),
                 )
                 .await;
             let facts = &page["items"][0]["wait"];
@@ -2877,13 +2882,37 @@ async fn open_work_wait_facts_match_the_board() {
             if case["expected"]["action"].is_string() {
                 assert_eq!(facts["by"], json!(["originator", "leader", "admin"]));
             }
-            let stuck = if case["expected"]["stuck"].is_string() {
+            let stuck = if case["stuck_keys"].is_array() {
+                case["stuck_keys"].clone()
+            } else if case["expected"]["stuck"].is_string() {
                 json!(["T-1"])
             } else {
                 json!([])
             };
             assert_eq!(page["stuck_keys"], stuck);
         }
+
+        let mut waiting = work();
+        waiting["status"] = json!("waiting");
+        waiting["waiting_for"] = json!({"type":"children"});
+        waiting["updated_at"] = json!("2020-01-01T00:00:00Z");
+        let mut queued = work();
+        queued["status"] = json!("queued");
+        queued["id"] = json!(format!("wrk_{:026}", 2));
+        queued["key"] = json!("T-2");
+        queued["assignee"] = json!({"type":"agent","id":other()});
+        c.remote.offline_target.store(true, SeqCst);
+        c.set("work-items/waiting", json!({"items":[waiting]}));
+        c.set("work-items/queued", json!({"items":[queued]}));
+        let mut query = json!({"workspace":args["workspace"], "limit":1});
+        let page = c.ok("guild_list_open_work", &query).await;
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        assert_eq!(page["stuck_keys"], json!(["T-1", "T-2"]));
+        query["cursor"] = page["next_cursor"].clone();
+        let next = c.ok("guild_list_open_work", &query).await;
+        assert_eq!(next["items"][0]["key"], "T-2");
+        assert_eq!(next["items"][0]["wait"]["stuck"], "agent_unavailable");
+        assert!(next["next_cursor"].is_null());
     })
     .await;
 }

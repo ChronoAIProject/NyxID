@@ -525,7 +525,7 @@ async fn parts(
     surface: Surface,
     rows: &mut [Value],
 ) -> AppResult<()> {
-    if !matches!(surface, Surface::Item | Surface::Items) {
+    if !matches!(surface, Surface::Item | Surface::Items | Surface::Facts) {
         return Ok(());
     }
     let ids: Vec<_> = rows
@@ -550,6 +550,10 @@ async fn parts(
             continue;
         };
         if let Some(row) = rows.iter_mut().find(|row| surface.id(row) == Some(item))
+            && row["assigned_to"] != "a person"
+            && row["assigned_to"]["agent"]
+                .as_str()
+                .is_none_or(|id| id == agent)
             && ![&row["holder"], &row["assignee"]]
                 .into_iter()
                 .any(|a| a["type"] == "member" || (a["type"] == "agent" && a["id"] != agent))
