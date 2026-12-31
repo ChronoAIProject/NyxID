@@ -1,3 +1,4 @@
+import { workspaceRead } from "@/hooks/workspace-read";
 import { organizationAgentLabel } from "@/lib/assistant/workspace-labels";
 import { useEffect, useState, type ReactNode } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -44,8 +45,8 @@ function Waiting({ session }: { session: Session }) {
   const [notice, announce] = useState("");
   const list = useInfiniteQuery({
     queryKey: ["workspace-reviews", session], initialPageParam: "",
-    queryFn: async ({ pageParam, signal }) => page.parse(await assistantJson(base +
-      (pageParam ? "?after=" + encodeURIComponent(pageParam) : ""), { signal, authorityGuard: guard(session), reportErrors: false })),
+    queryFn: async ({ pageParam, signal }) => page.parse(await workspaceRead(() => assistantJson(base +
+      (pageParam ? "?after=" + encodeURIComponent(pageParam) : ""), { signal, authorityGuard: guard(session), reportErrors: false }), signal)),
     getNextPageParam: p => p.next, retry: false, gcTime: 0,
   });
   const items = list.data?.pages.flatMap(p => p.items) ?? [];
@@ -84,7 +85,7 @@ function Request({ item, session, done }: { item: Target; session: Session; done
   const detail = useQuery({
     queryKey: ["workspace-review", session, item.id], gcTime: 0, retry: false,
     refetchOnWindowFocus: false, refetchOnReconnect: false,
-    queryFn: async ({ signal }) => details.parse(await assistantJson(path, { signal, authorityGuard: guard(session), reportErrors: false })),
+    queryFn: async ({ signal }) => details.parse(await workspaceRead(() => assistantJson(path, { signal, authorityGuard: guard(session), reportErrors: false }), signal)),
   });
   const decision = useMutation({
     retry: false, gcTime: 0, networkMode: "always",

@@ -1177,10 +1177,21 @@ The organization pays for its own agents, and an
 agent's personal owner pays for theirs. The page never displays platform
 administrator controls. Text is plain, including results and comments. Each
 account and login has its own queries. A single stream invalidates views
-without polling. Work events coalesce for 200 ms. The [Board](#board) also
-limits repeated refreshes while work keeps changing. A directory refresh triggered
-by those events waits until the last directory snapshot is ten seconds old.
-A gap requests both immediately. Each connection has 15 seconds to receive
+without polling. Use the [change hints](14-guild.md#assistant-workspaces)
+to refresh only the lists an event concerns. Start the first refresh after
+200 ms and subsequent ones at least two seconds apart per query. Include
+the last change even if a read is still in flight. A missing, invalid or
+unknown hint refreshes the whole workspace and directory. A gap does this
+immediately. A hidden tab starts no reads and catches up once on return.
+
+Views share a query for identical reads, keeping different filters and the
+[Team history bound](14-guild.md#map-reads) separate. Start up to six reads
+at a time in arrival order. Retry a GET once on 502, 503 or 504, after
+`Retry-After` of up to five seconds or a random 400–900 ms otherwise.
+Keep visible data during the retry and retain access checks on every read.
+Writes bypass the queue and never retry automatically.
+
+Each connection has 15 seconds to receive
 its first live notice. A silent stream closes and shows Reconnecting while
 the browser retries from the last position. A live stream can stay idle.
 After it ends, reopen at once, at most once a second. Only failed
@@ -1680,9 +1691,10 @@ parts with their agents and counts the rest. When no part is loaded, it says
 **Waiting for plan parts**. List, work page and Map use the same status.
 **Waiting** therefore also reads the pages of working items.
 
-The stream refreshes the Board after the first 200 ms. During continuous
-changes, start at most one refresh every three seconds and include the
-last change. A stream gap bypasses this delay.
+A work change refreshes the old and new status lists and the affected
+open item. A comment refreshes the open item's discussion and comment
+count. Agent changes refresh the directory of agents and team details.
+The [workspace stream](#workspaces) combines changes across views.
 
 Filters by department, agent and goal apply to every column. **Goals only**
 hides the parts of a goal. On a narrow screen one column shows at a time and

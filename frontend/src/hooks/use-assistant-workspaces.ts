@@ -11,9 +11,11 @@ import { parseRedirectUris } from "@/lib/oauth";
 import { useAuthStore } from "@/stores/auth-store";
 import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
 import { workItem, type Item, agent, id, memberId, message, page, position, itemId, workspaceId, type Action, type Agent, type WorkspaceMessage } from "@/schemas/assistant_workspaces";
+import { changes, workspaceRefresh } from "./workspace-refresh";
+import { workspaceRead } from "./workspace-read";
 
 const path = "/assistant/nyxagent/workspaces";
-type View = "roles" | "workspace_action" | "agent_keys" | "github_issues" | "github_connections" | "start_limit" | "recurring" | "computer" | "leave" | "activity" | "usage" | "work_stats" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
+export type View = "roles" | "workspace_action" | "agent_keys" | "github_issues" | "github_connections" | "start_limit" | "recurring" | "computer" | "leave" | "activity" | "usage" | "work_stats" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
 export type Session = { user: string; revision: number };
 export type Board = Session & { workspace: string };
 type Request = Session & { workspace?: string; item?: string; view: View; cacheScope?: "team"; filters?: Partial<
@@ -41,7 +43,9 @@ export function guard(session: Session) {
 }
 
 function key(request: Request) {
-  return [...accountKey(request), request.workspace, request.view, request.item, request.filters];
+  const filters = Object.entries(request.filters ?? {}).filter(([, value]) => value);
+  return [...accountKey(request), request.workspace, request.view, request.item,
+    filters.length ? Object.fromEntries(filters) : undefined];
 }
 
 async function read<T>(request: Request, schema: z.ZodType<T>, signal?: AbortSignal, cursor?: string) {
@@ -53,12 +57,17 @@ async function read<T>(request: Request, schema: z.ZodType<T>, signal?: AbortSig
   }
   if (cursor) params.set("cursor", cursor);
   const authorityGuard = guard(request);
-  const data = await assistantJson(`${path}?${params}`, { signal, authorityGuard, reportErrors: false });
+  const data = await workspaceRead(() => assistantJson(`${path}?${params}`, { signal, authorityGuard, reportErrors: false }), signal);
   authorityGuard();
   return schema.parse(data);
 }
 
-const options = { gcTime: 0, retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
+const options = {
+  gcTime: 0, retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false,
+  // A second observer (such as a dialog) shares the active snapshot.
+  refetchOnMount: (query: { getObserversCount(): number; state: { isInvalidated: boolean } }) =>
+    query.state.isInvalidated || query.getObserversCount() <= 1,
+} as const;
 
 // The way back is a session read, independent of workspace access and sharing flags.
 export function useShareReturn(session: Session, client_id?: string, return_to?: string) {
@@ -384,84 +393,53 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
 }
 
 type LiveState = "connecting" | "live" | "reconnecting" | "limited" | "refused";
-export function useWorkspaceStream({ user, revision, workspace }: Board, initial?: string | null, columns = false) {
-  // Navigating to details changes the read budget without reopening the stream.
-  const refreshInterval = useEffectEvent(() => columns ? 3000 : 0);
+export function useWorkspaceStream({ user, revision, workspace }: Board, initial?: string | null, snapshotOnly = false) {
+  const onlySnapshot = useEffectEvent(() => snapshotOnly);
   const client = useQueryClient();
   const [state, setState] = useState<LiveState>("connecting");
   const [start] = useState(initial);
+  useEffect(() => {
+    if (snapshotOnly) return;
+    const queryKey = key({ user, revision, workspace, view: "work" });
+    if (client.getQueryState(queryKey)?.isInvalidated) {
+      void client.refetchQueries({ queryKey, exact: true }, { cancelRefetch: false });
+    }
+  }, [client, user, revision, workspace, snapshotOnly]);
   useEffect(() => {
     const session = { user, revision };
     const authorityGuard = guard(session);
     const controller = new AbortController();
     const { signal } = controller;
     let retry: number | undefined;
-    let refresh: number | undefined;
-    let progress: number | undefined;
+    const refresh = workspaceRefresh(client, accountKey(session), workspace, onlySnapshot);
     let after = start;
     let missedCapacity = false;
-    let limited = false;
+    let reconnectPending = false;
+    let catchUp = false;
     let limitDelay = 0;
     let delay = 1000;
-    // A work event can also signal a membership change. Coalesce those
-    // directory checks separately, since each uses a service credential.
-    const directoryKey = key({ ...session, view: "mine" });
-    let directoryTimer: number | undefined;
-    const refreshDirectory = (immediate: boolean) => {
-      if (immediate) window.clearTimeout(directoryTimer);
-      else if (directoryTimer !== undefined) return;
-      const age = Date.now() - (client.getQueryState(directoryKey)?.dataUpdatedAt ?? 0);
-      directoryTimer = window.setTimeout(() => {
-        directoryTimer = undefined;
-        void client.invalidateQueries({ queryKey: directoryKey, exact: true }, { cancelRefetch: false });
-      }, immediate ? 0 : Math.max(0, 10000 - age));
-    };
-    // Coalesce bursts and finish the in-flight read before invalidating again.
-    let running = false;
-    let dirty = false;
-    // The columns replay every loaded page of nine status lists. Keep the
-    // first refresh prompt and coalesce further events without losing the last.
-    let lastRefresh = -Infinity;
-    let gapPending = false;
-    const refreshBoard = (gap = false) => {
-      if (running) { dirty = true; gapPending ||= gap; return; }
-      if (gap) {
-        window.clearTimeout(refresh);
-        refresh = undefined;
-      }
-      refresh ??= window.setTimeout(() => {
-        refresh = undefined;
-        lastRefresh = performance.now();
-        running = true;
-        void client.invalidateQueries({ queryKey: [...accountKey(session), workspace] }).finally(() => {
-          running = false;
-          if (!signal.aborted && dirty) {
-            dirty = false;
-            refreshBoard(gapPending);
-            gapPending = false;
-          }
-        });
-      }, gap ? 0 : Math.max(200, lastRefresh + refreshInterval() - performance.now()));
-    };
-    // Every working agent reports progress, and only the runs of an open item
-    // show it. Reading all lists again for each report would never stop.
-    const refreshProgress = () => {
-      progress ??= window.setTimeout(() => {
-        progress = undefined;
-        void client.invalidateQueries({
-          queryKey: [...accountKey(session), workspace, "runs"],
-        }, { cancelRefetch: false });
-      }, 1000);
-    };
     function visibilityChanged() {
-      if (!limited || signal.aborted) return;
-      window.clearTimeout(retry);
-      if (!document.hidden) void connect();
+      if (signal.aborted) return;
+      if (document.hidden) {
+        refresh.clear();
+        window.clearTimeout(retry);
+      } else if (reconnectPending) {
+        catchUp = true;
+        void connect();
+      } else {
+        refresh.request(undefined, true);
+      }
     }
     document.addEventListener("visibilitychange", visibilityChanged);
+    function refused() {
+      refresh.clear();
+      document.removeEventListener("visibilitychange", visibilityChanged);
+      setState("refused");
+    }
     async function connect() {
-      if (signal.aborted || (limited && document.hidden)) return;
-      limited = false;
+      if (signal.aborted) return;
+      reconnectPending = document.hidden;
+      if (reconnectPending) return;
       const requested = performance.now();
       let live = false;
       let retryAfter = 0;
@@ -488,7 +466,7 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
             if (chunk.done || stream.aborted) break;
             authorityGuard();
             for (const frame of frames.push(decoder.decode(chunk.value, { stream: true }))) {
-              if (frame.event === "refused") { setState("refused"); return; }
+              if (frame.event === "refused") return refused();
               if (frame.event === "retry") {
                 renewalFailed = true;
                 retryAfter = Number(frame.data) || 0;
@@ -500,21 +478,23 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
                 delay = 1000;
                 // In-place renewals keep both the cursor and the capacity
                 // subscription. A browser disconnect loses local hints.
-                if (!after || missedCapacity || limitDelay > 0) refreshBoard();
-                if (!after || limitDelay > 0) refreshDirectory(true);
+                if (catchUp || !after || missedCapacity || limitDelay > 0) {
+                  refresh.request(undefined, catchUp, catchUp || !after || limitDelay > 0);
+                  catchUp = false;
+                }
                 missedCapacity = false;
                 limitDelay = 0;
                 live = true;
               } else if (frame.event === "capacity") {
                 // Local waits have no position in the workspace history.
-                refreshBoard();
+                refresh.request(undefined, false, false);
               } else if (frame.event === "changed" || frame.event === "gap") {
                 after = frame.data === "none" ? undefined : position.parse(frame.data);
-                refreshDirectory(frame.event === "gap");
-                refreshBoard(frame.event === "gap");
+                if (frame.event === "gap") refresh.request(undefined, true);
+                else refresh.request(changes(frame.id));
               } else if (frame.event === "progress") {
                 after = position.parse(frame.data);
-                refreshProgress();
+                refresh.request([{ kind: "run.progressed" }]);
               }
             }
           }
@@ -525,12 +505,11 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
       } catch (error) {
         if (signal.aborted) return;
         if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
-          setState("refused");
-          return;
+          return refused();
         }
         if (error instanceof ApiError && error.status === 429 && error.errorResponse.error === "stream_limit") {
           setState("limited");
-          limited = true;
+          reconnectPending = true;
           limitDelay = Math.min(300_000, limitDelay ? limitDelay * 2 : 30_000);
           const wait = Math.max((error.retryAfter ?? 0) * 1000, limitDelay * (1 + Math.random() / 4));
           if (!document.hidden) retry = window.setTimeout(() => void connect(), wait);
@@ -548,7 +527,8 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
         const ended = live && !renewalFailed;
         const wait = ended ? Math.max(0, 1000 - (performance.now() - requested)) : Math.max(delay, retryAfter);
         if (!ended) delay = Math.min(30000, delay * 2);
-        retry = window.setTimeout(() => void connect(), wait);
+        reconnectPending = true;
+        if (!document.hidden) retry = window.setTimeout(() => void connect(), wait);
       }
     }
     void connect();
@@ -556,9 +536,7 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
       document.removeEventListener("visibilitychange", visibilityChanged);
       controller.abort();
       window.clearTimeout(retry);
-      window.clearTimeout(refresh);
-      window.clearTimeout(progress);
-      window.clearTimeout(directoryTimer);
+      refresh.clear();
     };
   }, [client, user, revision, workspace, start]);
   return state;

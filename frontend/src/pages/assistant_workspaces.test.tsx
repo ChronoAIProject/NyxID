@@ -6,7 +6,7 @@ import { passReason } from "@/lib/assistant/workspace-question";
 import { RoleDecision } from "@/components/assistant/workspace-roles";
 import { LeaveDecision } from "@/components/assistant/workspace-leave";
 import { appI18n } from "@/i18n";
-import { counter, id, page } from "@/schemas/assistant_workspaces";
+import { counter, id, page, position as streamPosition } from "@/schemas/assistant_workspaces";
 import cmaCost from "@/schemas/fixtures/workspace-cma-cost.json";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -14,6 +14,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
 import type { ReactNode } from "react";
+import { CmaSseDecoder } from "@/lib/assistant/cma-session-events";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { useAuthStore } from "@/stores/auth-store";
 import { captureTemplateLink, clearTemplateLink, templateLink } from "@/lib/workspace-template-link";
@@ -679,7 +680,7 @@ it("lets a planner retry an identity read without losing the edit", async () => 
   await userEvent.type(dialog.getByLabelText("Goal"), " more");
   failing = { identity: 503 };
   event("changed", next);
-  expect(await dialog.findByRole("alert")).toHaveTextContent("Workspaces cannot be reached right now");
+  expect(await dialog.findByRole("alert", {}, { timeout: 2000 })).toHaveTextContent("Workspaces cannot be reached right now");
   expect(dialog.queryByText(/unavailable at the current stage/)).toBeNull();
   expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled();
   failing = {};
@@ -712,7 +713,7 @@ it("reads again from the dialog without saving the draft", async () => {
   await userEvent.type(dialog.getByLabelText("Goal"), " half a sen");
   failing = { item: 503 };
   event("changed", next);
-  const retry = await dialog.findByRole("button", { name: "Retry" });
+  const retry = await dialog.findByRole("button", { name: "Retry" }, { timeout: 2000 });
   expect(dialog.getByRole("button", { name: "Save" })).toBeEnabled();
   failing = {};
   await userEvent.click(retry);
@@ -1629,7 +1630,7 @@ it("renews a positioned board without rereading it and still handles changes and
     event("live");
     await tick();
     expect(seen.filter(url => url.includes("view=work&"))).toHaveLength(3);
-    expect(seen.filter(url => url.includes("view=mine"))).toHaveLength(2);
+    expect(seen.filter(url => url.includes("view=mine"))).toHaveLength(3);
     view.unmount();
   } finally {
     vi.useRealTimers();
@@ -1819,15 +1820,15 @@ it("starts at the snapshot, refreshes on gaps and resumes a single stream until 
   event("changed", next);
   event("changed", next);
   await waitFor(() => expect(reads()).toBe(2));
-  expect(directories()).toBe(1);
+  expect(directories()).toBe(2);
   event("gap", next);
   await waitFor(() => expect(reads()).toBe(3));
-  expect(directories()).toBe(2);
+  expect(directories()).toBe(3);
   expect(streams()).toHaveLength(1);
   stream.close();
   await waitFor(() => expect(streams()).toHaveLength(2), { timeout: 3000 });
-  await waitFor(() => expect(reads()).toBe(4));
-  expect(directories()).toBe(2);
+  await waitFor(() => expect(reads()).toBe(4), { timeout: 3000 });
+  expect(directories()).toBe(3);
   expect(streams()[1]).toContain(`after=${next}`);
   event("refused");
   expect(await screen.findByRole("alert")).toBeVisible();
@@ -3823,7 +3824,7 @@ it("marks sparse and failed department pages and retries without submitting the 
   globalThis.__nyxidAssistantHttpMock = (args) => {
     if (!args.endpoint.includes("view=departments")) return request(args);
     if (!args.endpoint.includes("cursor=more")) return Response.json({ items: [], next_cursor: "more" });
-    if (!pages++) return Response.json({ error: "unavailable" }, { status: 503 });
+    if (pages++ < 2) return Response.json({ error: "unavailable" }, { status: 503 });
     return Response.json({ items: [second] });
   };
   const user = userEvent.setup();
@@ -3835,7 +3836,7 @@ it("marks sparse and failed department pages and retries without submitting the 
   await user.click(dialog.getByRole("button", { name: "Retry" }));
   expect(await dialog.findByRole("option", { name: second.name })).toBeInTheDocument();
   expect(actions).toHaveLength(0);
-  expect(pages).toBe(2);
+  expect(pages).toBe(3);
 });
 
 it.each(["create", "assign", "decide", "route"])("offers departments only for a supported %s target", async (kind) => {
@@ -4727,7 +4728,7 @@ it("retries the missing board page in place and drops the whole map on a refused
   error = 403;
   await userEvent.click(screen.getByRole("button", { name: "Retry" }));
   await waitFor(() => expect(screen.queryByText("Atlas")).toBeNull());
-  expect(seen.filter(u => u.includes("cursor=again"))).toHaveLength(2);
+  expect(seen.filter(u => u.includes("cursor=again"))).toHaveLength(3);
   expect(seen.filter(u => u.includes("/events?"))).toHaveLength(1);
   error = 503;
   await userEvent.click(screen.getByRole("button", { name: "Retry" }));
@@ -5004,12 +5005,13 @@ it.each([false, true])("retries failed weekly reports with Team when the map als
   });
   show();
   if (!together) expect(await screen.findByText(chief.name)).toBeVisible();
+  await waitFor(() => expect(client.isFetching()).toBe(0), { timeout: 2000 });
   const retry = await screen.findByRole("button", { name: "Retry" });
   failing = {};
   await userEvent.click(retry);
   expect((await screen.findAllByText(/Average time · 2 h 15 min/))[0]).toBeVisible();
   expect(screen.getByRole("region", { name: department.name })).toHaveTextContent("1 finished");
-  expect(seen.filter(url => url.includes("view=work_stats"))).toHaveLength(4);
+  expect(seen.filter(url => url.includes("view=work_stats"))).toHaveLength(together ? 6 : 4);
 });
 
 it.each([400, 404])("keeps Team visible when an older server rejects weekly reports with %i", async status => {
@@ -5567,7 +5569,7 @@ it("honors a live stop and resume without losing work or enabling refused contro
   expect(screen.queryByRole("button", { name: /Create work|Create department|Edit department|Turn on agents|Share my agent/ })).toBeNull();
   paused = false;
   act(() => event("changed", "0000000000000000003"));
-  expect(await screen.findByRole("button", { name: "Create work" })).toBeVisible();
+  expect(await screen.findByRole("button", { name: "Create work" }, { timeout: 3000 })).toBeVisible();
   expect(screen.queryByText(stopMessage)).toBeNull();
 });
 
@@ -6198,6 +6200,210 @@ async function showBoard(desktop: boolean) {
   await screen.findByRole("region", { name: desktop ? /^To do/ : /./ });
 }
 
+const moved = { kind: "work_item.moved", item: boardWork(1).id, from: "queued", status: "working" };
+const agentUpdate = { kind: "agent.updated" };
+const newComment = { kind: "comment.created", item: moved.item };
+const changeFrame = (changes: object[], sequence = next) =>
+  `event: changed\nid: ${JSON.stringify(changes)}\ndata: ${sequence}\n\n`;
+function changed(changes: object[], sequence = next) {
+  stream.enqueue(new TextEncoder().encode(changeFrame(changes, sequence)));
+}
+const tickWorkspace = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+function views() {
+  return seen.map(url => {
+    const params = new URL(url, "http://localhost").searchParams;
+    return params.get("status") ?? params.get("view");
+  }).sort();
+}
+
+async function liveBoard() {
+  boardResponses(() => [boardWork(1)]);
+  await showBoard(true);
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(screen.getByText("Live")).toBeVisible();
+  vi.useFakeTimers();
+  onTestFinished(() => { vi.useRealTimers(); });
+  const initial = views().filter(Boolean);
+  seen.length = 0;
+  return initial;
+}
+
+it("keeps the changed position readable by a page that ignores hints", () => {
+  const [frame] = new CmaSseDecoder().push(changeFrame([moved]));
+  expect(frame?.event).toBe("changed");
+  expect(streamPosition.parse(frame?.data)).toBe(next);
+});
+
+it.each([
+  ["a status change", moved, 1, ["queued", "working"]],
+  ["an agent change", agentUpdate, 1, ["agents", "team", "workspace"]],
+  ["a new comment", newComment, 1, []],
+  ["successive changes", moved, 20, ["queued", "working", "queued", "working"]],
+] as const)("refreshes only the board lists concerned by %s", async (_, hint, count, expected) => {
+  await liveBoard();
+  for (let i = 0; i < count; i++) {
+    changed([hint], String(i + 2).padStart(19, "0"));
+    await tickWorkspace(50);
+  }
+  await tickWorkspace(11_000);
+  expect(views()).toEqual([...expected].sort());
+});
+
+it.each(["unrecognized", "missing", "incomplete"])("refreshes the whole board for %s hints", async mode => {
+  const initial = await liveBoard();
+  if (mode === "missing") event("changed", next);
+  else changed([agentUpdate, mode === "unrecognized" ? { kind: "future" } : { ...moved, from: undefined }]);
+  await tickWorkspace(300);
+  expect(views()).toEqual(initial);
+});
+
+it("joins changes by view and lets a gap supersede pending work immediately", async () => {
+  const initial = await liveBoard();
+  changed([moved]);
+  await tickWorkspace(300);
+  expect(views()).toEqual(["queued", "working"]);
+  seen.length = 0;
+  changed([moved, agentUpdate]);
+  await tickWorkspace(300);
+  expect(views()).toEqual(["agents", "team", "workspace"]);
+  seen.length = 0;
+  event("gap", next);
+  await tickWorkspace(5);
+  expect(views()).toEqual(initial);
+  await tickWorkspace(3000);
+  expect(views()).toEqual(initial);
+});
+
+it("pauses pending board refreshes while hidden and catches up once on return", async () => {
+  const initial = await liveBoard();
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  onTestFinished(() => hidden.mockRestore());
+  changed([moved]);
+  await tickWorkspace(50);
+  hidden.mockReturnValue(true);
+  document.dispatchEvent(new Event("visibilitychange"));
+  event("gap", next);
+  changed([agentUpdate]);
+  await tickWorkspace(12_000);
+  expect(seen).toEqual([]);
+  hidden.mockReturnValue(false);
+  document.dispatchEvent(new Event("visibilitychange"));
+  await tickWorkspace(3000);
+  expect(views()).toEqual(initial);
+});
+
+it("refreshes the open discussion only for its own item", async () => {
+  location.item = item;
+  show();
+  await screen.findByText("No comments yet.");
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  vi.useFakeTimers();
+  onTestFinished(() => { vi.useRealTimers(); });
+  seen.length = 0;
+  changed([newComment]);
+  await tickWorkspace(300);
+  expect(seen).toEqual([]);
+  changed([{ ...newComment, item }]);
+  await tickWorkspace(300);
+  expect(views()).toEqual(["comments", "item"]);
+});
+
+it("shows a moved task in its new column and reads List on return", async () => {
+  let row = boardWork(1);
+  boardResponses(() => [row], (view, params) => {
+    if (view === "work" && !params.has("status")) return { items: [row], as_of: position };
+  });
+  const page = show();
+  await screen.findByRole("link", { name: "Task 1" });
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  row = boardWork(1, { revision: 2, status: "working", title: "In editing" });
+  changed([moved]);
+  await screen.findByRole("link", { name: "In editing" });
+  expect(screen.queryByText("Task 1")).toBeNull();
+  delete location.board;
+  page.rerender(<QueryClientProvider client={client}><WorkspacesPage /></QueryClientProvider>);
+  await screen.findByText("In editing");
+  expect(views().filter(v => v === "work")).toHaveLength(2);
+});
+
+it("keeps a task visible through a retry at the requested time", async () => {
+  await liveBoard();
+  let tries = 0;
+  mapResponses((view, params) => {
+    if (view !== "work" || params.get("status") !== "queued") return;
+    if (++tries === 1) return Response.json({}, { status: 503, headers: { "Retry-After": "2" } });
+    return { as_of: next, items: [boardWork(1, { title: "Ready" })] };
+  });
+  changed([{ kind: "work_item.updated", item: moved.item, status: "queued" }]);
+  await tickWorkspace(2100);
+  expect(tries).toBe(1);
+  expect(screen.getByText("Task 1")).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+  await tickWorkspace(200);
+  expect(tries).toBe(2);
+  expect(screen.getByText("Ready")).toBeVisible();
+});
+
+it("includes the final change while a previous refresh is still running", async () => {
+  await liveBoard();
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  let calls = 0;
+  globalThis.__nyxidAssistantHttpMock = async args => {
+    if (args.endpoint.includes("status=working") && ++calls === 1) await hold;
+    return request(args);
+  };
+  changed([moved]);
+  await tickWorkspace(300);
+  changed([moved]);
+  await tickWorkspace(2200);
+  expect(calls).toBe(1);
+  expect(views()).toEqual(["queued", "queued"]);
+  release();
+  await tickWorkspace(50);
+  expect(calls).toBe(2);
+  expect(views()).toEqual(["queued", "queued", "working", "working"]);
+});
+
+it("shares the team read between the board and chat links", async () => {
+  login("first", true, true);
+  await liveBoard();
+  expect(client.getQueryCache().findAll({ predicate: q => q.queryKey[4] === "team" })).toHaveLength(1);
+  changed([agentUpdate]);
+  await tickWorkspace(300);
+  expect(views().filter(view => view === "team")).toHaveLength(1);
+});
+
+it("sends a write immediately and only once while reads are waiting", async () => {
+  const dialog = await openEdit();
+  fireEvent.change(dialog.getByLabelText("Goal"), { target: { value: "Publish" } });
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  const pending: (() => void)[] = [];
+  response = 503;
+  globalThis.__nyxidAssistantHttpMock = async args => {
+    if (args.init.method === "GET") await new Promise<void>(resolve => pending.push(resolve));
+    return request(args);
+  };
+  vi.useFakeTimers();
+  onTestFinished(() => { vi.useRealTimers(); });
+  try {
+    event("gap", next);
+    await tickWorkspace(10);
+    expect(pending).toHaveLength(6);
+    fireEvent.click(dialog.getByRole("button", { name: "Save" }));
+    await tickWorkspace(10);
+    expect(actions).toHaveLength(1);
+    await tickWorkspace(6000);
+    expect(actions).toHaveLength(1);
+  } finally {
+    globalThis.__nyxidAssistantHttpMock = request;
+    for (const release of pending) release();
+    await tickWorkspace(10);
+  }
+});
+
 for (const code of [403, 404]) {
   it.each(["board column", "search", "map item"])("hides a refused %s through a later outage after " + code, async source => {
     const title = "Pending draft";
@@ -6376,8 +6582,8 @@ it.each(["waits", "team"])("keeps refused %s data off the board until that read 
   await userEvent.click(within(denied).getByRole("button", { name: "Retry" }));
   await waitFor(() => expect(screen.queryByText(/don’t have access to this workspace/)).toBeNull());
   expect(result()).toBeNull();
+  const outage = await screen.findByText(/Workspaces cannot be reached right now/);
   failure = 0;
-  const outage = screen.getByText(/Workspaces cannot be reached right now/);
   await userEvent.click(within(outage).getByRole("button", { name: "Retry" }));
   await waitFor(() => expect(result()).toBeVisible());
 });
@@ -6565,8 +6771,8 @@ it("reads every page of open work, and says when a column is not complete", asyn
   await showBoard(true);
   expect(await lane("To do").findByRole("link", { name: "Task 41" })).toBeVisible();
   expect(lane("To do").getByRole("heading")).toHaveTextContent("To do2");
+  expect(await screen.findByRole("alert")).toHaveTextContent("Some work couldn’t be loaded.");
   expect(lane("In progress").getByRole("heading")).toHaveTextContent("In progress0+");
-  expect(screen.getByRole("alert")).toHaveTextContent("Some work couldn’t be loaded.");
   broken = false;
   await user.click(within(screen.getByRole("alert")).getByRole("button", { name: "Retry" }));
   expect(await lane("In progress").findByRole("link", { name: "Task 42" })).toBeVisible();

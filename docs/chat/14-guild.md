@@ -261,8 +261,27 @@ Reads start with the board snapshot position. The browser reconnects after
 503 or disconnection and resumes after the last sequence. A jump,
 undecodable frame or expired cursor triggers a fresh read.
 Each chunk advances to its last position in one notice, preserving any gap.
-The page receives no upstream event bodies. At the per-person or replica
-limit the stream returns 429 `stream_limit`. The page explains the limit and
+The page receives no upstream event bodies. A `changed` notice keeps its
+sequence in `data`. Its optional SSE `id` carries a JSON array of change
+hints for the chunk. Project only known kinds, work item IDs from the
+subscribed workspace and recognized work states. Match the event source
+and workspace and check item IDs against the event subject. Never forward
+names, text, actor details or unknown values. If any change cannot be
+projected or the chunk exceeds 64 distinct changes, omit the hints for
+the whole notice. A gap takes precedence over every hint. The browser
+uses only the sequence for resume.
+
+Work hints use `work_item.created`, `work_item.updated` or `work_item.moved`
+with `item` and `status`. A move also includes `from`. A run change on the
+same item adds `run.changed` for the holder and run views. Progress alone
+keeps its own notice. Mixed chunks include `run.progressed` once.
+`comment.created`, `guidance.sent` and `guidance.taken` identify their item.
+`ask.updated` includes it when the ask has one. The other hints are
+`agent.updated`, `member.updated`, `department.updated`, `workspace.updated`,
+`connection.updated`, `trigger.updated` and `limit.reached`.
+
+At the per-person or replica limit the stream returns 429 `stream_limit`.
+The page explains the limit and
 backs off with jitter. Suspend retries in hidden tabs and reconnect when visible.
 Refresh the board and directory when the stream recovers. A live page does no
 periodic list reads.

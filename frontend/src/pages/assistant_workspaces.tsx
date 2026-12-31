@@ -481,7 +481,7 @@ function BoardView({ board, refused, work, item, recurring, initial, workspace, 
   const writable = participant && !workspace.stopped;
   const setupEnabled = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP) && writable;
   const computers = setupEnabled ? workspace.computer_runtimes : undefined;
-  const live = useWorkspaceStream(board, initial, tasks && !item);
+  const live = useWorkspaceStream(board, initial, tasks || !!item);
   // Keep the full directory for names and sharing. Only assignment options
   // use the service's decision for this person and the exact work item.
   const agents = useWorkspacePages({ ...board, view: "agents",
