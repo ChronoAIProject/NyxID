@@ -9846,7 +9846,6 @@ pub async fn unpublished_tool(
 
 #[cfg(test)]
 mod tests {
-
     #[test]
     fn catalog_argument_signatures_are_bounded() {
         use crate::services::mcp_signatures::signature;

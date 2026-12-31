@@ -1,15 +1,16 @@
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 
 const MAX_BYTES: usize = 512;
-const MAX_ENUM: usize = 8;
 const RECORD: &str = "Record<string, unknown>";
 
 pub(crate) fn signature(schema: &Value) -> String {
-    if schema.is_null() {
+    if matches!(schema, Value::Null | Value::Bool(true))
+        || schema.as_object().is_some_and(|m| m.is_empty())
+    {
         return RECORD.into();
     }
-    render(schema, 0, 0).unwrap_or_else(|| "unknown".into())
+    render(schema, 0, 0).unwrap_or_else(|| RECORD.into())
 }
 
 fn quote(s: &str) -> Option<String> {
@@ -40,126 +41,138 @@ fn property_name(name: &str) -> Option<String> {
     }
 }
 
-fn literals(values: &[Value], kind: Option<&str>) -> Option<String> {
-    if values.is_empty() || (values.len() > MAX_ENUM && !values.iter().all(Value::is_string)) {
-        return Some("unknown".into());
-    }
-    let mut parts = Vec::new();
-    for value in values.iter().take(MAX_ENUM) {
-        let valid = match kind {
-            None => !value.is_array() && !value.is_object(),
-            Some("integer") => value.is_i64() || value.is_u64(),
-            Some("number") => value.is_number(),
-            Some("string") => value.is_string(),
-            Some("boolean") => value.is_boolean(),
-            Some("null") => value.is_null(),
-            _ => false,
-        };
-        if !valid {
-            return Some("unknown".into());
+fn union(parts: impl Iterator<Item = Option<String>>) -> Option<String> {
+    let mut output = String::new();
+    for part in parts {
+        let part = part?;
+        if part == "unknown" {
+            return Some(part);
         }
-        parts.push(match value.as_str() {
-            Some(s) => quote(s)?,
-            None => value.to_string(),
-        });
+        if !output.is_empty() {
+            output.push_str(" | ");
+        }
+        output.push_str(&part);
+        if output.len() > MAX_BYTES {
+            return None;
+        }
     }
-    if values.len() > MAX_ENUM {
-        parts.push("string".into());
+    if output.is_empty() {
+        output.push_str("unknown");
     }
-    Some(parts.join(" | "))
+    Some(output)
 }
 
-fn object(schema: &Value, depth: usize, objects: usize) -> String {
-    const REST: &str = "[key: string]: unknown";
-    if objects == 3 {
-        return RECORD.into();
+fn literal(value: &Value, kind: Option<&str>) -> Option<String> {
+    let valid = match kind {
+        None => !value.is_array() && !value.is_object(),
+        Some("integer") => value.is_i64() || value.is_u64(),
+        Some("number") => value.is_number(),
+        Some("string") => value.is_string(),
+        Some("boolean") => value.is_boolean(),
+        Some("null") => value.is_null(),
+        _ => false,
+    };
+    if !valid {
+        return Some("unknown".into());
     }
-    let mut required = HashSet::new();
-    if let Some(names) = schema.get("required") {
-        let Some(names) = names.as_array() else {
-            return "unknown".into();
+    match value.as_str() {
+        Some(s) => quote(s),
+        None => Some(value.to_string()),
+    }
+}
+
+fn object(schema: &Value, depth: usize) -> Option<String> {
+    let mut fields = BTreeMap::new();
+    if let Some(properties) = schema.get("properties") {
+        let Some(properties) = properties.as_object() else {
+            return Some("unknown".into());
+        };
+        for name in properties.keys() {
+            fields.insert(name.as_str(), false);
+        }
+    }
+    if let Some(required) = schema.get("required") {
+        let Some(names) = required.as_array() else {
+            return Some("unknown".into());
         };
         for name in names {
             let Some(name) = name.as_str() else {
-                return "unknown".into();
+                return Some("unknown".into());
             };
-            required.insert(name);
+            fields.insert(name, true);
         }
     }
-    let Some(properties) = schema.get("properties") else {
-        return RECORD.into();
-    };
-    let Some(properties) = properties.as_object() else {
-        return "unknown".into();
-    };
-    if properties.is_empty() {
-        return RECORD.into();
+    if fields.is_empty() {
+        return Some(RECORD.into());
     }
-    let mut fields: Vec<_> = properties
-        .iter()
-        .map(|(key, value)| (!required.contains(key.as_str()), key, value))
-        .collect();
-    fields.sort_unstable_by_key(|&(optional, key, _)| (optional, key));
     let mut output = String::from("{ ");
-    for (i, (optional, key, value)) in fields.into_iter().enumerate() {
+    for (i, (name, required)) in fields.into_iter().enumerate() {
         if i != 0 {
             output.push_str("; ");
         }
-        let field = property_name(key).and_then(|name| {
-            let ty = render(value, depth + 1, objects + 1)?;
-            let mark = if optional { "?" } else { "" };
-            Some(format!("{name}{mark}: {ty}"))
-        });
-        let reserve = if i + 1 < properties.len() {
-            2 + REST.len()
-        } else {
-            0
-        };
-        let Some(field) = field.filter(|s| output.len() + s.len() + reserve + 2 <= MAX_BYTES)
-        else {
-            output.push_str(REST);
-            break;
-        };
-        output.push_str(&field);
+        output.push_str(&property_name(name)?);
+        if !required {
+            output.push('?');
+        }
+        output.push_str(": ");
+        output.push_str(&render(&schema["properties"][name], depth + 1, 0)?);
+        if output.len() + 2 > MAX_BYTES {
+            return None;
+        }
     }
     output.push_str(" }");
-    output
+    Some(output)
 }
 
-// None means the enclosing object must stop at the last complete field.
-fn render(schema: &Value, depth: usize, objects: usize) -> Option<String> {
+// None propagates a size or depth limit to the entire argument. Unknown is local.
+fn render(schema: &Value, depth: usize, union_depth: usize) -> Option<String> {
+    if depth >= 4 || union_depth >= 4 {
+        return None;
+    }
     let unknown = || Some("unknown".into());
     let Some(map) = schema.as_object() else {
         return unknown();
     };
-    if map.is_empty() {
-        return Some(RECORD.into());
-    }
-    if depth >= 8
-        || map.keys().any(|key| {
-            !matches!(
-                key.as_str(),
-                "type"
-                    | "properties"
-                    | "required"
-                    | "additionalProperties"
-                    | "items"
-                    | "enum"
-                    | "const"
-                    | "oneOf"
-                    | "anyOf"
-                    | "description"
-                    | "title"
-                    | "default"
-                    | "examples"
-                    | "example"
-                    | "format"
-                    | "deprecated"
-                    | "$schema"
-                    | "$id"
-            )
-        })
-    {
+    if map.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "type"
+                | "properties"
+                | "required"
+                | "additionalProperties"
+                | "items"
+                | "enum"
+                | "const"
+                | "oneOf"
+                | "anyOf"
+                | "minimum"
+                | "maximum"
+                | "exclusiveMinimum"
+                | "exclusiveMaximum"
+                | "multipleOf"
+                | "minLength"
+                | "maxLength"
+                | "pattern"
+                | "format"
+                | "minItems"
+                | "maxItems"
+                | "uniqueItems"
+                | "minProperties"
+                | "maxProperties"
+                | "contentEncoding"
+                | "contentMediaType"
+                | "default"
+                | "examples"
+                | "example"
+                | "title"
+                | "description"
+                | "deprecated"
+                | "readOnly"
+                | "writeOnly"
+                | "$schema"
+                | "$id"
+        )
+    }) {
         return unknown();
     }
     let kind = schema["type"].as_str();
@@ -174,12 +187,7 @@ fn render(schema: &Value, depth: usize, objects: usize) -> Option<String> {
         .into_iter()
         .filter(|key| map.contains_key(*key));
     let form = forms.next();
-    if forms.next().is_some()
-        || (form.is_some()
-            && ["items", "properties", "required", "additionalProperties"]
-                .iter()
-                .any(|key| map.contains_key(*key)))
-    {
+    if forms.next().is_some() {
         return unknown();
     }
     let result = match form {
@@ -187,25 +195,37 @@ fn render(schema: &Value, depth: usize, objects: usize) -> Option<String> {
             let Some(values) = schema["enum"].as_array() else {
                 return unknown();
             };
-            literals(values, kind)?
+            union(values.iter().map(|value| literal(value, kind)))?
         }
-        Some("const") => literals(std::slice::from_ref(&schema["const"]), kind)?,
+        Some("const") => literal(&schema["const"], kind)?,
         Some(key) => {
-            let Some(members) = schema[key].as_array() else {
+            let Some(members) = schema[key].as_array().filter(|members| !members.is_empty()) else {
                 return unknown();
             };
-            if kind.is_some() || !(1..=5).contains(&members.len()) {
-                return unknown();
-            }
-            let mut types = Vec::new();
-            for member in members {
-                let ty = render(member, depth + 1, objects)?;
-                if ty == "unknown" {
+            if kind.is_some() || map.contains_key("properties") {
+                if kind.is_some_and(|kind| kind != "object")
+                    || !members.iter().all(|member| {
+                        member.as_object().is_some_and(|m| m.len() == 1)
+                            && member["required"]
+                                .as_array()
+                                .is_some_and(|names| names.iter().all(Value::is_string))
+                    })
+                {
                     return unknown();
                 }
-                types.push(ty);
+                object(schema, depth)?
+            } else if ["items", "required", "additionalProperties"]
+                .iter()
+                .any(|key| map.contains_key(*key))
+            {
+                return unknown();
+            } else {
+                union(
+                    members
+                        .iter()
+                        .map(|member| render(member, depth, union_depth + 1)),
+                )?
             }
-            types.join(" | ")
         }
         None => match kind {
             Some("string") => "string".into(),
@@ -213,15 +233,19 @@ fn render(schema: &Value, depth: usize, objects: usize) -> Option<String> {
             Some("integer" | "number") => "number".into(),
             Some("null") => "null".into(),
             Some("array") => {
-                let item = render(&schema["items"], depth + 1, objects)?;
-                if item.contains(" | ") || item.starts_with('-') {
+                let item = render(&schema["items"], depth + 1, 0)?;
+                if item.starts_with('-')
+                    || (item.contains(" | ") && schema["items"]["type"] != "array")
+                {
                     format!("({item})[]")
                 } else {
                     format!("{item}[]")
                 }
             }
-            Some("object") => object(schema, depth, objects),
-            None if map.contains_key("properties") => object(schema, depth, objects),
+            Some("object") => object(schema, depth)?,
+            None if map.contains_key("properties") || map.contains_key("required") => {
+                object(schema, depth)?
+            }
             _ => return unknown(),
         },
     };

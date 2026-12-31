@@ -329,14 +329,18 @@ charges, duplicate log lines or repeated effects.
 [Tool discovery](../backend/src/handlers/mcp_transport.rs) uses the caller's
 complete scoped catalog before query filtering, ranking, activation or
 pagination. Compute aliases there before selecting the names used in
-source. `nyx__search_tools` adds `signature` to matching callable service
-rows. The appendix defines program rows and their precedence. Preserve
+source. When code mode is available, `nyx__search_tools` accepts an optional
+`detail` argument. `names` lists tool names. `signatures` adds the argument
+type in `signature` and one line of description. `full` is the default and
+returns the existing schemas and connection details without a signature.
+The appendix defines program rows and their precedence. Preserve
 existing service names, `inputSchema`, [ranking](API_DISCOVERY.md), exact
 connection lookups and `nyx__call_tool`. Keep the full catalog out of
 the model prompt. Search returns at most 25 rows. Its serialized chat
-result fits 10,000 UTF-8 bytes including escaping. Drop trailing rows first,
-mark `truncated` and use the existing schema-omission rule for a single
-oversized match. Never cut a signature into invalid syntax.
+result fits 10,000 UTF-8 bytes including escaping. Drop trailing rows first
+and mark `truncated` when the byte limit cuts the result. The 25-row cap
+alone sets no mark. A single oversized full match can omit its schema.
+Never cut a signature into invalid syntax.
 
 Split the exact name at the first `__`. In each component retain JavaScript
 IdentifierStart characters in position 1 and IdentifierPart characters
@@ -346,7 +350,7 @@ or punctuation escape. Properties use dot syntax, so keywords are legal.
 For example, `task-board__list_items` has this signature.
 
 ```text
-nyx.task_board.list_items(args: { state: "open" | "closed"; limit?: number }): Promise<unknown>
+nyx.task_board.list_items(args: { limit?: number; state: "open" | "closed" }): Promise<unknown>
 ```
 
 Group service identities by their normalized segment, then operations within
@@ -358,8 +362,8 @@ The immutable namespace has no inherited properties. Exact dispatch always
 works for an otherwise callable target, including both sides of a collision.
 
 ```text
-nyx.call("task-board__list_items", { state: "open" | "closed"; limit?: number }): Promise<unknown>
-nyx.call("task_board__list_items", { state: "open" | "closed"; limit?: number }): Promise<unknown>
+nyx.call("task-board__list_items", { limit?: number; state: "open" | "closed" }): Promise<unknown>
+nyx.call("task_board__list_items", { limit?: number; state: "open" | "closed" }): Promise<unknown>
 ```
 
 The model supplies concrete values in JavaScript or TypeScript, for example
@@ -370,6 +374,24 @@ use literal unions, integers and numbers map to `number`, arrays to `T[]`
 and nested objects to object types. Sort keys by UTF-8 bytes. Unsupported
 or recursive fragments and unverified results use `unknown`. At depth 4
 or above 512 bytes use `Record<string, unknown>` for the argument object.
+The limit applies to the whole argument. Never drop individual fields to fit.
+
+- An empty schema (`{}` or `true`) means `Record<string, unknown>` for the
+  whole argument and `unknown` inside it. For example, an array with
+  `items: {}` has type `unknown[]`.
+- Limits on numbers, lengths, item counts and property counts leave the
+  type intact. Patterns, formats, uniqueness, content encoding, media
+  type, defaults, examples, titles, descriptions and read, write or
+  deprecation annotations also leave it intact. A reference, `allOf`,
+  `not`, a condition, `patternProperties`, a schema for `additionalProperties`
+  or an array of types makes that part `unknown`.
+- Beside `type` or `properties`, ignore `oneOf` or `anyOf` only when each
+  choice lists just `required` keys. Otherwise that part is `unknown`.
+  A required key with no property definition has type `unknown` and stays required.
+- Keep every literal in an enum and the exact value of `const`. A standalone
+  `oneOf` or `anyOf` joins all its choices with `|`. One unknown choice makes
+  the union `unknown`. The byte limit also applies to unions.
+
 The original schema remains authoritative. Emit the exact name as a JSON
 string literal. Descriptions, schema text and returned strings are data.
 
@@ -675,6 +697,8 @@ provider details or exception messages in audit, telemetry or server logs.
 One default-off personal flag `mcp:code-mode` and one serving capability
 `mcp:code-mode-v1` cover source execution, saving, search, the library,
 built-ins, prompt guidance, replay, limits, recovery and delivery.
+This build includes search detail but does not advertise `mcp:code-mode-v1`,
+so the switch cannot be enabled.
 Register the flag and capability in [feature flags](../backend/src/services/feature_flag_service.rs)
 and [serving readiness](../backend/src/services/security_readiness_service.rs).
 Use `require_flag_enable` at enablement. Require current `require_serving`

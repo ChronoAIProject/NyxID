@@ -157,7 +157,7 @@ use crate::{
 };
 
 pub const PLATFORM_POLICY: &str = "platform:operation-policy";
-const MCP_CODE_MODE: &str = "mcp:code-mode-v1";
+pub(crate) const MCP_CODE_MODE: &str = "mcp:code-mode-v1";
 pub const CAPABILITIES: &[&str] = &[
     super::catalog_spec_sync::GITHUB_FILE_WRITE,
     super::catalog_spec_sync::GITHUB_PR_WRITE,
@@ -168,7 +168,6 @@ pub const CAPABILITIES: &[&str] = &[
     super::saved_login_service::receipt_create::READINESS,
     super::agent_skillset_service::READINESS,
     super::skill_template_catalog_service::READINESS,
-    MCP_CODE_MODE,
     super::execution_permission_dispatch::proposals::continuation::READINESS,
     super::approval_service::RULES_READINESS,
     super::device_code_service::USER_CODE_READINESS,
@@ -1064,6 +1063,7 @@ async fn serving_report_for(
 
 fn known_capability(capability: &str) -> bool {
     CAPABILITIES.contains(&capability)
+        || (cfg!(test) && capability == MCP_CODE_MODE)
         || matches!(
             capability,
             AUTOMATION_COMPLETION | super::key_lifecycle::retirement::CAPABILITY
@@ -1165,6 +1165,18 @@ mod diagnostics;
 #[cfg(test)]
 pub(crate) async fn ready_test_replica(db: &Database) {
     drop(ready_test_replica_inner(db, false, None).await);
+}
+
+#[cfg(test)]
+pub(crate) async fn ready_code_mode_test_replica(db: &Database) {
+    db.collection::<SecurityReplica>(COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":"test-process"},
+            doc! {"$addToSet":{"capabilities": MCP_CODE_MODE}},
+        )
+        .await
+        .unwrap();
+    insert_activation(db, MCP_CODE_MODE).await.unwrap();
 }
 
 #[cfg(test)]

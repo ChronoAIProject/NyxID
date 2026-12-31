@@ -1518,7 +1518,9 @@ empty query using the same slot rule; the transport requires a nonempty query.
 Search applies the [requested level of detail](API.md#tool-search-detail) after it
 selects and ranks the tools. Both compact levels omit connection details, ranks
 and input schemas. They keep `executable` only when false and `chat_access`
-only when access still needs approval.
+only when access still needs approval. Organization connections retain
+`owner_kind: organization`. Shared connections retain their credential
+source and consent requirement.
 
 Every full service match and listing row carries `preference_rank` (dense within the
 caller's discovered catalog group, or null) and `executable`. Enabled rows with

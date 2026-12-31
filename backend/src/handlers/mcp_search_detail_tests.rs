@@ -12,6 +12,7 @@ async fn scoped_key(f: &Fixture, service: &str) -> McpAuthContext {
 }
 
 async fn enable(f: &Fixture) {
+    readiness::ready_code_mode_test_replica(&f.state.db).await;
     flags::set_platform_override(
         &f.state.db,
         "mcp:code-mode",
@@ -237,6 +238,7 @@ async fn organization(f: &Fixture) -> String {
 }
 
 async fn global_on(f: &Fixture) {
+    readiness::ready_code_mode_test_replica(&f.state.db).await;
     flags::set_platform_override(
         &f.state.db,
         flags::MCP_CODE_MODE_FLAG_KEY,
@@ -273,6 +275,7 @@ async fn personal_search_rechecks_serving_support() {
 async fn specialist_uses_only_the_bound_organization() {
     use crate::services::{org_agent_service, org_service::OwnerAccess};
     let f = boxed_chat_fixture("detail_specialist").await;
+    readiness::ready_code_mode_test_replica(&f.state.db).await;
     let bound = organization(&f).await;
     let other = organization(&f).await;
     let mut auth = authenticate(&f).await;
@@ -604,6 +607,42 @@ fn search_detail_keeps_call_instructions_and_contains_catalog_text() {
         assert_eq!(search_description(text), expected);
     }
     assert_eq!(search_description(&"長".repeat(200)).chars().count(), 160);
+}
+
+#[test]
+fn chat_cut_stops_with_oversized_metadata_and_no_remaining_rows() {
+    for detail in [
+        SearchDetail::Full,
+        SearchDetail::Names,
+        SearchDetail::Signatures,
+    ] {
+        for rows in [json!([]), json!([{"name":"demo"}])] {
+            let result = json!({"matches":rows, "count":rows.as_array().unwrap().len(), "lark_setup":"x".repeat(11000)});
+            let text = bounded_chat_search_result(result, detail);
+            let answer: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(answer["matches"], json!([]));
+            assert_eq!(answer["count"], 0);
+            assert_eq!(answer["truncated"] == true, rows != json!([]));
+            assert!(text.len() < 10000);
+        }
+    }
+}
+
+#[test]
+fn compact_access_hint_follows_only_the_rows_that_fit() {
+    for marker in [
+        json!({"chat_access":"acknowledgement_required"}),
+        json!({"owner_kind":"organization"}),
+        json!({"shared_connection":{"consent_required":true}}),
+    ] {
+        let mut result =
+            json!({"matches":[{"name":"demo"},marker],"count":2,"chat_access_hint":"Approval"});
+        let text = bounded_chat_search_result(result.clone(), SearchDetail::Names);
+        assert!(text.contains("chat_access_hint"));
+        result["matches"][1]["name"] = json!("x".repeat(11000));
+        let text = bounded_chat_search_result(result, SearchDetail::Names);
+        assert!(!text.contains("chat_access_hint"));
+    }
 }
 
 #[test]

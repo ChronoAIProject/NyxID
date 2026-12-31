@@ -2749,15 +2749,17 @@ curl http://localhost:3001/api/v1/mcp/config \
 
 #### Tool search detail
 
-`nyx__search_tools` takes a nonempty `query`. When `mcp:code-mode` is on for the caller, `tools/list` also offers an optional `detail` argument.
+`nyx__search_tools` takes a nonempty `query`. When [code mode](MCP_CODE_MODE.md#11-switch-readiness-and-rollback) is ready and enabled for the caller, `tools/list` offers an optional `detail` argument.
 
 - `names` lists the matching tool names as objects with a `name` field.
-- `signatures` adds a TypeScript type for the arguments in `signature` and the first sentence or line of `description` (up to 160 characters). Use it to prepare a call. A signature can shorten a long list of choices or fields. It uses `unknown` for types it cannot express.
-- `full` is the default. It includes the input schema and connection details. For a tool whose signature leaves a question open, search for its exact name with `detail: "full"`.
+- `signatures` adds a [TypeScript argument type](MCP_CODE_MODE.md#6-discovery-and-signatures) in `signature` and the first sentence or line of `description` (up to 160 characters).
+- `full` is the default. It includes the input schema and connection details without a signature.
 
-Other values give an error that lists the three choices. The flag defaults off. With the flag off, `tools/list` omits `detail` and search ignores it. Older servers also ignore it and return full results. No migration is needed.
+Other values give an error that lists the three choices. The `mcp:code-mode` flag defaults off. This build does not advertise the capability. When unavailable, `tools/list` omits `detail` and search ignores it. Channel guests keep the existing full results within their grants.
 
-All levels use the same [matches and order](API_DISCOVERY.md#tool-search-semantics). Compact results keep call instructions and access limits, including `executable: false` and `chat_access: acknowledgement_required`. Search returns at most 25 matches. Chat keeps the encoded tool result within 10,000 bytes, so shorter entries can fit more matches. When the result is cut short, `truncated` is true and `count` reports the number returned.
+Both short levels explain how to pass `tool_name` and `arguments_json` to `nyx__call_tool` and how to get one tool's schema by searching its exact name with `detail: "full"`. They retain calling restrictions, including `executable: false`, `chat_access: acknowledgement_required`, `owner_kind: organization` and shared connection consent. Chat includes `chat_access_hint` when a returned row has restricted chat access, belongs to an organization or uses a shared connection.
+
+All levels use the same [matches and order](API_DISCOVERY.md#tool-search-semantics). The limit of 25 matches alone sets no `truncated` mark. Chat sets `truncated` when the 10,000-byte limit cuts the encoded result. Shorter rows can fit more matches. `count` reports the number returned.
 
 ---
 

@@ -7788,14 +7788,64 @@ async fn machine_discovery_definitions(
 }
 
 async fn code_mode_enabled(state: &AppState, auth: &McpAuthContext) -> bool {
-    use crate::services::feature_flag_service::{MCP_CODE_MODE_FLAG_KEY, personal_flag_enabled};
-    Box::pin(personal_flag_enabled(
-        &state.db,
-        &auth.user_id,
-        MCP_CODE_MODE_FLAG_KEY,
-    ))
-    .await
-    .unwrap_or(false)
+    use crate::errors::AppError;
+    use crate::models::org_membership::OrgRole;
+    use crate::services::{
+        assistant_guest_model_setup, feature_flag_service as flags,
+        security_readiness_service as readiness,
+    };
+
+    if is_guest_chat(auth)
+        || auth.chat.as_ref().is_some_and(|chat| {
+            chat.workspace_report() || chat.turn_fence().require_live().is_err()
+        })
+    {
+        return false;
+    }
+    let db = &state.db;
+    let available = Box::pin(async {
+        readiness::require_serving(db, readiness::MCP_CODE_MODE).await?;
+        if let Some(chat) = &auth.chat
+            && assistant_guest_model_setup::is_setup(db, &chat.conversation_id).await?
+        {
+            return Ok(false);
+        }
+        let org = if let Some(access) = auth
+            .org_agent_access
+            .as_ref()
+            .filter(|a| a.shared().is_none())
+        {
+            access.owner()
+        } else {
+            let owner = if auth.auth_method == AuthMethod::ServiceAccount {
+                auth.approval_owner_user_id
+                    .as_deref()
+                    .ok_or(AppError::SecurityReadinessUnavailable)?
+            } else {
+                &auth.user_id
+            };
+            let user = db
+                .collection::<User>(USERS)
+                .find_one(doc! {"_id":owner, "is_active":true})
+                .await?
+                .ok_or(AppError::SecurityReadinessUnavailable)?;
+            if user.user_type.is_person() {
+                return flags::personal_flag_enabled(db, owner, flags::MCP_CODE_MODE_FLAG_KEY)
+                    .await;
+            }
+            owner
+        };
+        let enabled = flags::resolve_enabled_features(db, org, "", OrgRole::Member).await?;
+        Ok(enabled
+            .iter()
+            .any(|key| key == flags::MCP_CODE_MODE_FLAG_KEY))
+    })
+    .await;
+    available.unwrap_or_else(|_| {
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| tracing::warn!("MCP code mode unavailable"));
+        false
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -7822,6 +7872,9 @@ impl SearchDetail {
         }
         if tool["executable"] == false {
             row["executable"] = json!(false);
+        }
+        if tool["connection"]["owner_type"] == "organization" {
+            row["owner_kind"] = json!("organization");
         }
         if let Some(access) = tool
             .get("chat_access")
@@ -7874,11 +7927,28 @@ fn search_description(description: &str) -> String {
 /// complete schemas for the best matches, and explicitly report omitted rows.
 fn bounded_chat_search_result(mut result: serde_json::Value, detail: SearchDetail) -> String {
     loop {
+        if detail != SearchDetail::Full
+            && let Some(rows) = result["matches"].as_array()
+            && !rows.iter().any(|row| {
+                row.get("chat_access").is_some()
+                    || row.get("owner_kind").is_some()
+                    || row.get("shared_connection").is_some()
+            })
+        {
+            result.as_object_mut().unwrap().remove("chat_access_hint");
+        }
         let text = result.to_string();
         let wire =
             serde_json::json!({"content": [{"type": "text", "text": &text}], "isError": false});
         if wire.to_string().len() <= 10_000 {
             return text;
+        }
+        if result["matches"].as_array().is_some_and(Vec::is_empty) {
+            let mut empty = serde_json::json!({"matches": [], "count": 0});
+            if result["truncated"] == true {
+                empty["truncated"] = true.into();
+            }
+            return empty.to_string();
         }
         result["truncated"] = serde_json::json!(true);
         if detail == SearchDetail::Full {
@@ -8044,7 +8114,6 @@ async fn handle_meta_search(
     let mut returned_ids = std::collections::HashSet::new();
     let returned: Vec<&mcp_service::McpToolService> = ranked_candidates
         .iter()
-        .filter(|_| full)
         .filter_map(|tool| mcp_service::resolve_tool_call(&tool.name, &services))
         .map(|(service, _)| service)
         .filter(|service| returned_ids.insert(service.service_id.clone()))
@@ -8127,16 +8196,10 @@ async fn handle_meta_search(
     });
     if !full {
         response_json["hint"] = serde_json::json!(
-            r#"For one tool's full schema, search its exact name with detail: "full"."#
+            r#"Call a service tool via nyx__call_tool with tool_name and arguments_json. For its full schema, search its exact name with detail: "full"."#
         );
     }
-    if auth.chat.is_some()
-        && (full
-            || guest_turn(auth)
-            || results.iter().any(|row| {
-                row.get("chat_access").is_some() || row.get("shared_connection").is_some()
-            }))
-    {
+    if auth.chat.is_some() {
         response_json["chat_access_hint"] = serde_json::json!(chat_access_hint(auth));
     }
 
