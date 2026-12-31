@@ -127,6 +127,15 @@ or country policy in NyxID configuration.
 
 Reconciliation sweeps tax profiles before recovery and again after price
 synchronization. Each sweep selects up to 100 due wallets, oldest first.
+The second sweep uses spare capacity to refresh profiles up to one reconcile
+interval before expiry, capped at one third of the TTL. Failed early reads
+leave the verified value and inline retry policy intact. Admission still
+refreshes missing or expired data on demand and enforces the original TTL.
+Customer and subscription reads run concurrently and must agree on ownership.
+Within each sweep, verified billing entities are reused by code for at most
+20 seconds or one third of the TTL, whichever is shorter. A new plan epoch
+clears the batch. The client checks age again after both parallel reads and
+refetches expired entities within the existing deadline. Reuse preserves the original entity read time.
 After selection, it starts refreshes for up to 20 seconds and lets the current
 refresh finish. Allow for selection, the 20-second budget, and one final
 refresh with up to five seconds of Lago time plus its MongoDB work. The sweep

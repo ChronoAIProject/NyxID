@@ -906,7 +906,22 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
             "updated_at",
         ],
         "assistant_resources" => &["user_id", "conversation_id", "created_at", "expires_at"],
-        "assistant_service_execution" => &["user_id", "conversation_id"],
+        "assistant_service_execution" => &[
+            "user_id",
+            "conversation_id",
+            "kind",
+            "source.type",
+            "source.id",
+            "source.workspace_ask.ask",
+            "source.workspace_ask.item",
+            "source.workspace_ask.revision",
+            "unread",
+            "created_at",
+            "updated_at",
+            "read_at",
+            "resolved_at",
+            "expires_at",
+        ],
         "assistant_settings" => &[
             "access_mode",
             "skip_destructive_confirmation",
@@ -921,6 +936,7 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
             "notifications.push.agent_update",
             "notifications.push.chat_update",
             "notifications.push.group_mention",
+            "workspace_ask_chat",
             "updated_at",
         ],
         "assistant_skill_draft_attempts" => &["user_id", "conversation_id", "created_at"],
@@ -1709,6 +1725,20 @@ fn source_pipeline(collection: &str, filter: Document) -> Vec<Document> {
 }
 
 fn restrict_row(collection: &str, filter: &Document, row: &mut Document) {
+    // Execution bindings, discovery cursors and delivery gates share
+    // this collection. Only actual feed rows expose notice metadata.
+    if collection == "assistant_service_execution"
+        && row
+            .get_document("source")
+            .and_then(|s| s.get_str("type"))
+            .ok()
+            != Some("workspace_ask")
+    {
+        *row = std::mem::take(row)
+            .into_iter()
+            .filter(|(key, _)| matches!(key.as_str(), "user_id" | "conversation_id"))
+            .collect();
+    }
     if collection == "invite_codes"
         && let (Ok(person), Some(Bson::Array(usages))) =
             (filter.get_str("usages.user_id"), row.get_mut("usages"))
@@ -3043,6 +3073,36 @@ mod tests {
         assert_eq!(export.truncated_sections, vec!["assistant.messages"]);
         assert!(serde_json::to_vec(&export).unwrap().len() <= 500);
     }
+
+    #[test]
+    fn notice_review_export_includes_the_choice_and_only_public_ask_metadata() {
+        let settings = safe_item(
+            &doc! {"workspace_ask_chat":false},
+            fields_for("assistant_settings").unwrap(),
+        );
+        let name = "assistant_service_execution";
+        let fields = fields_for(name).unwrap();
+        let mut row = doc! {"user_id":"owner","kind":"needs_decision","source":{"type":"workspace_ask","id":"wsp",
+        "workspace_ask":{"ask":"ask","item":"work","revision":3_i64,"member":"private","runtime":"private"}},
+        "unread":true,"created_at":bson::DateTime::now(),"destination":{"binding":"private"}};
+        restrict_row(name, &doc! {}, &mut row);
+        let exported = safe_item(&row, fields);
+        assert_eq!(settings["workspace_ask_chat"], false);
+        assert_eq!(exported["source"]["id"], "wsp");
+        assert_eq!(exported["source"]["workspace_ask"]["ask"], "ask");
+        assert_eq!(exported["source"]["workspace_ask"]["item"], "work");
+        assert_eq!(exported["source"]["workspace_ask"]["revision"], 3);
+        assert_eq!(exported["unread"], true);
+        assert_eq!(exported["kind"], "needs_decision");
+        assert!(!exported.to_string().contains("private"));
+        let mut gate = doc! {"user_id":"owner","kind":"workspace_ask_chat","created_at":bson::DateTime::now(),"destination":{"binding":"private"}};
+        restrict_row(name, &doc! {}, &mut gate);
+        assert_eq!(
+            safe_item(&gate, fields),
+            serde_json::json!({"user_id":"owner"})
+        );
+    }
+
     #[test]
     fn registry_export_mapping_is_one_to_one() {
         let mut seen = BTreeSet::new();

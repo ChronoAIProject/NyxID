@@ -74,6 +74,70 @@ pub trait ImagePublisher: Send + Sync {
     }
 }
 
+pub struct ExpectedXPhotoPost<'a> {
+    pub post_id: &'a str,
+    pub author_id: &'a str,
+    pub text: &'a str,
+    pub media_key: &'a str,
+}
+
+impl ExpectedXPhotoPost<'_> {
+    pub fn matches(&self, status: u16, body: &Value) -> bool {
+        let data = &body["data"];
+        if status != 200
+            || body.get("error").is_some()
+            || body
+                .get("errors")
+                .is_some_and(|errors| errors.as_array().is_none_or(|list| !list.is_empty()))
+            || self.post_id.trim().is_empty()
+            || self.author_id.trim().is_empty()
+            || self.media_key.trim().is_empty()
+            || data["id"] != self.post_id
+            || data["author_id"] != self.author_id
+        {
+            return false;
+        }
+        let (Some([key]), Some([media]), Some(text)) = (
+            data["attachments"]["media_keys"]
+                .as_array()
+                .map(Vec::as_slice),
+            body["includes"]["media"].as_array().map(Vec::as_slice),
+            data["text"].as_str(),
+        ) else {
+            return false;
+        };
+        key == self.media_key
+            && media["media_key"] == self.media_key
+            && media["type"] == "photo"
+            && (text == self.text || self.has_media_link(text, &data["entities"]["urls"]))
+    }
+
+    fn has_media_link(&self, text: &str, urls: &Value) -> bool {
+        let separator = if self.text.is_empty() { "" } else { " " };
+        let Some(link) = text
+            .strip_prefix(self.text)
+            .and_then(|tail| tail.strip_prefix(separator))
+        else {
+            return false;
+        };
+        if !link
+            .strip_prefix("https://t.co/")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        {
+            return false;
+        }
+        let start = self.text.chars().count() + separator.len();
+        urls.as_array().is_some_and(|urls| {
+            urls.iter().any(|entity| {
+                entity["media_key"] == self.media_key
+                    && entity["url"] == link
+                    && entity["start"] == start
+                    && entity["end"] == start + link.len()
+            })
+        })
+    }
+}
+
 pub struct LinkedIn;
 pub const LINKEDIN_VERSION: &str = "202611";
 

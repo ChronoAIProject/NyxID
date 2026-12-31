@@ -1,4 +1,4 @@
-import { PlanIssue } from "@/hooks/use-workspace-setup";
+import { PlanIssue, type Change } from "@/hooks/use-workspace-setup";
 import { dailyStarts, startsRange } from "@/hooks/use-workspace-starts";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import type { Proposal, PlanAgent, ResolvedAgent } from "@/schemas/workspace-setup";
@@ -40,6 +40,15 @@ export function payerName(card: Proposal, owner: string, agent: Pick<ResolvedAge
 
 export function draft(version: number) {
   return t("Draft {{version}}", { version });
+}
+
+export function reviewRetry(error: Error | null, change?: Change) {
+  if (error?.message !== "400" || !change) return;
+  if ("stop" in change) return t("We couldn’t decline this plan. Try again in a moment.");
+  if ("refresh_only" in change && (!(error instanceof PlanIssue) ||
+      error.reason === "unknown_field" || (error.path === "goal" && error.reason === "invalid_value"))) {
+    return t("We couldn’t refresh this plan. Try again in a moment.");
+  }
 }
 
 export function failure(error: Error) {

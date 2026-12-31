@@ -321,6 +321,18 @@ impl ModelRequest {
         self.completion.finish().await
     }
 
+    /// Records a failure that the model itself reported in its stream.
+    pub(crate) async fn provider_fault(&self, observer: &StreamObserver) {
+        let (event, code) = observer.failure().unwrap_or(("other", "missing"));
+        tracing::warn!(
+            turn_id = %self.turn,
+            event,
+            code,
+            "The model reported an error in its answer"
+        );
+        let _ = self.fault("provider_error", true).await;
+    }
+
     pub(crate) fn egress_admitted(&self) -> bool {
         self.completion.egress_admitted.load(Ordering::SeqCst)
     }
@@ -959,6 +971,93 @@ pub fn protocol(path: &str) -> Protocol {
     }
 }
 
+/// Codes and reasons that the supported model protocols document. Everything
+/// else could quote the request, so the log never repeats it.
+const REPORTED_CODES: &[&str] = &[
+    // OpenAI Responses and Chat Completions
+    "server_error",
+    "rate_limit_exceeded",
+    "insufficient_quota",
+    "invalid_prompt",
+    "context_length_exceeded",
+    "content_filter",
+    "content_policy_violation",
+    "max_output_tokens",
+    "model_not_found",
+    "server_is_overloaded",
+    "slow_down",
+    "vector_store_timeout",
+    "invalid_image",
+    "invalid_image_format",
+    "invalid_image_url",
+    "invalid_image_mode",
+    "invalid_base64_image",
+    "image_too_large",
+    "image_too_small",
+    "image_file_too_large",
+    "image_file_not_found",
+    "image_parse_error",
+    "image_content_policy_violation",
+    "unsupported_image_media_type",
+    "empty_image_file",
+    "failed_to_download_image",
+    // Error types of OpenAI and Anthropic
+    "invalid_request_error",
+    "authentication_error",
+    "permission_error",
+    "not_found_error",
+    "request_too_large",
+    "rate_limit_error",
+    "billing_error",
+    "timeout_error",
+    "api_error",
+    "overloaded_error",
+    // Gateways in front of a model
+    "internal_error",
+    "internal_server_error",
+    "service_unavailable",
+    "service_unavailable_error",
+    "bad_gateway",
+    "gateway_timeout",
+    "upstream_error",
+    "stream_error",
+    "timeout",
+];
+
+/// The kind of event and a known code, both constants. A code outside the list
+/// is `unrecognized`, an absent one `missing`.
+fn reported_failure(kind: &str, value: &serde_json::Value) -> (&'static str, &'static str) {
+    let event = match kind {
+        "response.failed" => "response.failed",
+        "response.incomplete" => "response.incomplete",
+        "error" => "error",
+        _ => "other",
+    };
+    let mut code = "missing";
+    for path in [
+        "/response/error/code",
+        "/error/code",
+        "/code",
+        "/response/incomplete_details/reason",
+        "/response/error/type",
+        "/error/type",
+    ] {
+        match value.pointer(path) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(found) => {
+                let known = found
+                    .as_str()
+                    .and_then(|found| REPORTED_CODES.iter().find(|known| **known == found));
+                if let Some(known) = known {
+                    return (event, known);
+                }
+                code = "unrecognized";
+            }
+        }
+    }
+    (event, code)
+}
+
 pub struct StreamObserver {
     output: bool,
     output_taken: bool,
@@ -966,6 +1065,7 @@ pub struct StreamObserver {
     protocol: Protocol,
     terminal: bool,
     failed: bool,
+    failure: Option<(&'static str, &'static str)>,
     decoder: super::sse_parser::BoundedEventDecoder,
     invalid_framing: bool,
 }
@@ -978,6 +1078,7 @@ impl StreamObserver {
             text: false,
             terminal: false,
             failed: false,
+            failure: None,
             decoder: super::sse_parser::BoundedEventDecoder::with_max_bytes(
                 super::assistant_engine_policy::MODEL_STREAM_OBSERVER_MAX_BUFFER_BYTES,
             ),
@@ -1018,6 +1119,9 @@ impl StreamObserver {
             || matches!(kind, "response.failed" | "response.incomplete")
         {
             self.failed = true;
+            if self.failure.is_none() {
+                self.failure = Some(reported_failure(kind, &value));
+            }
         }
         // The existing semantic milestone includes tool calls and reasoning.
         // Track actual text separately without parsing a second SSE stream.
@@ -1088,6 +1192,10 @@ impl StreamObserver {
     }
     pub fn provider_failed(&self) -> bool {
         self.failed && !self.invalid_framing
+    }
+    /// The first failure the model reported: its event and cleaned code.
+    pub(crate) fn failure(&self) -> Option<(&'static str, &'static str)> {
+        self.failure
     }
     pub fn invalidate(&mut self) {
         self.invalid_framing = true;

@@ -13,7 +13,8 @@ export type Entry = z.infer<typeof event>;
 const row = z.object({
   id: z.string(), name: z.string(), key: z.string().nullish(),
   spend_micros: counter.nullish(), runs: counter, runs_of_unknown_cost: counter,
-  credit_source: z.enum(["own_plan", "pending"]).optional(), tokens: counter.optional(),
+  credit_source: z.enum(["own_plan", "pending"]).optional(),
+  amount_unreported: z.boolean().optional(), tokens: counter.optional(),
 });
 export type Usage = z.infer<typeof row>;
 export const breakdowns = { workspace: "wsp", root: "wrk", department: "dep", agent: "agt" } as const;

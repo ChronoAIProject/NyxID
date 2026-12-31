@@ -206,6 +206,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::guild::MODES_READINESS,
     super::guild::ARGUMENTS_READINESS,
     super::guild::ANSWERS_READINESS,
+    super::guild::notices::READINESS,
     super::guild::GOALS_READINESS,
     super::guild::LIVE_READINESS,
     super::guild::ASSIGNMENT_READINESS,

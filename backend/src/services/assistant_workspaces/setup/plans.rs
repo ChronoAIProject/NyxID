@@ -406,6 +406,25 @@ pub(super) async fn chat(
     Ok(())
 }
 
+pub(super) async fn resolve(
+    state: &AppState,
+    actor: Actor<'_>,
+    plan: &Plan,
+    previous: Option<&Value>,
+) -> Result<Value> {
+    let source = match previous {
+        Some(review) => inventory::Resolution::Draft(Some(review)),
+        None => inventory::Resolution::App,
+    };
+    let live = Box::pin(inventory::resolve(state, actor, plan, source)).await?;
+    for (i, agent) in plan.agents.iter().enumerate() {
+        if agent.kind == Kind::Connected && live["revisions"][i]["agent_key"] != true {
+            return Err(schema::issue(format!("agents[{i}].id"), "unknown_agent"));
+        }
+    }
+    Ok(live)
+}
+
 // Only a signed-in read converts the sealed intent into an immutable review.
 pub(super) async fn review(state: &AppState, person: Person, mut filter: Document) -> Result<()> {
     let actor = Actor::Human(person);
@@ -427,21 +446,7 @@ pub(super) async fn review(state: &AppState, person: Person, mut filter: Documen
     }
     let plan: Plan =
         serde_json::from_value(request["plan"].clone()).map_err(|_| Error::Unavailable)?;
-    let selected = Box::pin(inventory::resolve(
-        state,
-        actor,
-        &plan,
-        inventory::Resolution::App,
-    ))
-    .await
-    .and_then(|live| {
-        for (i, agent) in plan.agents.iter().enumerate() {
-            if agent.kind == Kind::Connected && live["revisions"][i]["agent_key"] != true {
-                return Err(schema::issue(format!("agents[{i}].id"), "unknown_agent"));
-            }
-        }
-        Ok(live)
-    });
+    let selected = Box::pin(resolve(state, actor, &plan, None)).await;
     let resolved = match selected {
         Ok(resolved) => resolved,
         Err(e @ (Error::Invalid | Error::Plan { .. } | Error::Missing | Error::Conflict)) => {

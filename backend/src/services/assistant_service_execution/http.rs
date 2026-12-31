@@ -161,13 +161,14 @@ pub(super) async fn verify_resolved_projected_inner(
         !actual.credential_deferred,
         model,
         continuation,
+        None,
     ))
     .await
     .map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn resolve_projected(
+pub(super) async fn resolve_projected(
     db: &Database,
     keys: &crate::crypto::aes::EncryptionKeys,
     chat: &acks::ChatAuthority,
@@ -179,6 +180,7 @@ async fn resolve_projected(
     materialize: bool,
     model: bool,
     continuation: Option<&AsyncContinuation>,
+    final_admission: Option<&Admission>,
 ) -> AppResult<crate::services::proxy_service::ProxyTarget> {
     if let Some(binding) = &projection.skill_read {
         binding
@@ -206,7 +208,7 @@ async fn resolve_projected(
             }
             watch_binding(db, w).await
         } else if compare_model {
-            super::authority::model_resolution_digest(db, id, &chat.api_key_id).await
+            super::authority::model_resolution_digest(db, id, chat).await
         } else {
             connection_binding(db, id, &chat.api_key_id).await
         }
@@ -280,8 +282,16 @@ async fn resolve_projected(
         )
         .await?;
     }
-    let binding_matches = if model && !compare_model {
-        super::authority::model_bindings_match(db, id, &chat.api_key_id, &[&before]).await?
+    let binding_matches = if let Some(admission) = final_admission {
+        // The final admission already rebuilds every binding field after
+        // materialization. Compare both snapshots there, across no dispatch.
+        if !compare_model || admission.chat.api_key_id != chat.api_key_id {
+            return Err(AppError::AssistantModelAuthorityChanged);
+        }
+        Box::pin(admission.revalidate_inner(db, id, Some(actual), Some(&before))).await?;
+        true
+    } else if model && !compare_model {
+        super::authority::model_bindings_match(db, id, chat, &[&before]).await?
     } else {
         before == binding().await?
     };
@@ -757,8 +767,7 @@ async fn check_http_projected_inner(
         {
             let binding = grant.get_str("binding").unwrap_or_default();
             let matches = if !is_shared_chat(chat) {
-                super::authority::model_bindings_match(&state.db, id, &chat.api_key_id, &[binding])
-                    .await?
+                super::authority::model_bindings_match(&state.db, id, chat, &[binding]).await?
             } else {
                 binding == connection_binding(&state.db, id, &chat.api_key_id).await?
             };
@@ -896,7 +905,7 @@ pub(super) async fn validate_model_consent_snapshot(
             && super::authority::model_bindings_match(
                 db,
                 &admission.connection,
-                &admission.api_key_id,
+                &admission.chat,
                 &[&admission.binding, binding],
             )
             .await?
@@ -934,6 +943,7 @@ impl Admission {
             true,
             self.operation_identity["kind"] == "raw_inference" && !is_shared_chat(&self.chat),
             self.async_continuation.as_ref(),
+            None,
         ))
         .await?;
         self.revalidate(db, &self.connection, Some(target)).await?;

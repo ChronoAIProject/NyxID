@@ -574,22 +574,22 @@ impl EventDecoder {
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> AppResult<Vec<super::sse_parser::SseEvent>> {
-        let mut events = Vec::new();
-        for &byte in bytes {
-            if let Some(event) = self.decoder.push_byte(byte) {
-                events.push(event.map_err(|error| {
-                    invalid(match error {
-                        super::sse_parser::EventDecodeError::TooLarge => {
-                            "Upstream SSE event exceeds the buffer limit"
-                        }
-                        super::sse_parser::EventDecodeError::InvalidUtf8 => {
-                            "Upstream SSE contains invalid UTF-8"
-                        }
-                    })
-                })?);
-            }
-        }
-        Ok(events)
+        bytes
+            .iter()
+            .filter_map(|&byte| self.push_byte(byte))
+            .collect()
+    }
+
+    pub(super) fn push_byte(&mut self, byte: u8) -> Option<AppResult<super::sse_parser::SseEvent>> {
+        use super::sse_parser::EventDecodeError;
+        self.decoder.push_byte(byte).map(|event| {
+            event.map_err(|error| {
+                invalid(match error {
+                    EventDecodeError::TooLarge => "Upstream SSE event exceeds the buffer limit",
+                    EventDecodeError::InvalidUtf8 => "Upstream SSE contains invalid UTF-8",
+                })
+            })
+        })
     }
 }
 

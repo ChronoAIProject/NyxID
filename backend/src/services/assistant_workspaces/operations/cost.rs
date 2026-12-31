@@ -38,8 +38,10 @@ pub(crate) fn monthly(row: &Value, unit: &str) -> Value {
         && let Some(source) = row.get("credit_source")
     {
         cost["credit_source"] = source.clone();
-        if let Some(tokens) = row.get("tokens") {
-            cost["tokens"] = tokens.clone();
+        for key in ["tokens", "amount_unreported"] {
+            if let Some(value) = row.get(key) {
+                cost[key] = value.clone();
+            }
         }
     }
     cost

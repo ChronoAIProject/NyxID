@@ -50,6 +50,7 @@ test("list queries are bounded GETs with the closed kind subset", async () => {
   assert.equal(page.items[0]!.source.label, "Support");
   assert.equal(page.next_cursor, "next");
   assert.equal(x.calls[0]!.options.method, "GET");
+  assert.equal(x.calls[0]!.options.headers["X-NyxID-Chat-Capabilities"], "workspace-asks-v1");
   assert.equal(x.calls[0]!.path, `${NOTIFICATIONS_PATH}?limit=30&kind=chat_update`);
 });
 
@@ -71,6 +72,20 @@ test("summary and read requests use their exact routes and bodies", async () => 
   );
   await assert.rejects(() => x.api.markRead({ ids: [] }));
   assert.equal(x.calls.length, 4, "an invalid scope never reaches the server");
+});
+
+test("chat changes preserve push consent and push changes leave private reminders alone", async () => {
+  const calls: unknown[] = [];
+  const api = createNotificationsApi(async (_, options) => {
+    if (options?.body) calls.push(options.body);
+    return { workspace_ask_chat: true, notifications: { push: { needs_decision: true } } };
+  });
+  const before = await api.pushPreferences();
+  assert.equal(before.workspace_ask_chat, true);
+  await api.updatePushPreferences({ workspace_ask_chat: false });
+  await api.updatePushPreferences({ ...before, needs_decision: false });
+  assert.deepEqual(calls[0], { workspace_ask_chat: false });
+  assert.ok(!JSON.stringify(calls[1]).includes("workspace_ask_chat"));
 });
 
 test("push preferences read the additive settings slice and write all six switches", async () => {

@@ -84,3 +84,11 @@ describe("NyxBotPushSwitches", () => {
     expect(LABELS.every((label) => screen.getByRole("switch", { name: label }).props.disabled)).toBe(true);
   });
 });
+
+it("keeps the independent chat switch below the push-only explanation", async () => {
+  await render(<NyxBotPushSwitches preferences={{ ...DEFAULT_NOTIFICATION_PUSH, workspace_ask_chat: true }}
+    workspaceNotices saving={false} pushReady={false} onSave={jest.fn()} />);
+  const tree = JSON.stringify(screen.toJSON());
+  expect(tree.indexOf(NYXBOT_PUSH_FOOTER_NO_DEVICE)).toBeGreaterThan(0);
+  expect(tree.indexOf("Workspace requests in chat")).toBeGreaterThan(tree.indexOf(NYXBOT_PUSH_FOOTER_NO_DEVICE));
+});

@@ -26,6 +26,7 @@ export const NOTIFICATION_SOURCE_TYPES = [
   "conversation",
   "group",
   "channel_chat",
+  "workspace_ask",
   "collaboration_group",
   "trigger",
 ] as const;
@@ -41,6 +42,10 @@ export const notificationSourceSchema = z.object({
   type: notificationSourceTypeSchema,
   id: z.string().min(1),
   label: z.string().nullable().default(null),
+  ask_id: z.string().optional(),
+  sender_fallback: z.boolean().optional(),
+  title_fallback: z.boolean().optional(),
+  work_item_id: z.string().optional(),
   conversation_id: optionalIdSchema,
   group_id: optionalIdSchema,
   channel_id: optionalIdSchema,
@@ -141,7 +146,10 @@ export const DEFAULT_NOTIFICATION_PUSH: NotificationPushPreferences = {
 };
 /** The additive `notifications` slice of `GET /assistant/nyxagent/settings`.
  * Older servers omit it entirely; every push switch then reads as off. */
+export type NotificationPreferences = NotificationPushPreferences & { workspace_ask_chat?: boolean };
+export type PreferenceUpdate = NotificationPushPreferences | { workspace_ask_chat: boolean };
 export const notificationSettingsSliceSchema = z.object({
+  workspace_ask_chat: z.boolean().optional(),
   notifications: z
     .object({ push: notificationPushPreferencesSchema.optional() })
     .nullable()
@@ -149,9 +157,12 @@ export const notificationSettingsSliceSchema = z.object({
 });
 export function notificationPushPreferences(
   settings: unknown,
-): NotificationPushPreferences {
+): NotificationPreferences {
   const slice = notificationSettingsSliceSchema.parse(settings);
-  return { ...DEFAULT_NOTIFICATION_PUSH, ...(slice.notifications?.push ?? {}) };
+  return {
+    ...DEFAULT_NOTIFICATION_PUSH, ...(slice.notifications?.push ?? {}),
+    ...(slice.workspace_ask_chat === undefined ? {} : { workspace_ask_chat: slice.workspace_ask_chat }),
+  };
 }
 
 export const MAX_NOTIFICATION_READ_IDS = 100;

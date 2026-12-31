@@ -22,13 +22,6 @@ use crate::{
 const VERSION: i32 = 1;
 const MAX_COMPONENTS: usize = 128;
 
-pub(crate) fn partial_evidence(
-    value: &serde_json::Value,
-    protocol: Protocol,
-) -> Option<NativeUsageEvidence> {
-    parser::evidence(value, protocol).ok()
-}
-
 // A checkpoint is a best-effort crash bridge, not a condition of delivery. One
 // second bounds the added wait even when server selection or a write hangs.
 pub(crate) const CHECKPOINT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
@@ -131,26 +124,56 @@ impl StreamCheckpoints {
     /// A later ambiguous report can withdraw the prior final report once.
     /// After withdrawal (or its failure), this stream does no further work.
     pub(crate) async fn invalidate(&mut self) {
+        self.withdraw().await;
+        self.recorder = None;
+    }
+
+    async fn withdraw(&mut self) {
         let last = self.recorder.as_ref().and_then(|r| r.last.clone());
         if let Some(last) = last {
             self.publish(last.protocol, last.evidence, false, None)
                 .await;
         }
-        self.recorder = None;
     }
 
     pub(crate) async fn model_observation(
         &mut self,
         protocol: Protocol,
-        evidence: NativeUsageEvidence,
-        final_report: bool,
         charges: Option<Box<ModelChargeVector>>,
     ) {
-        if final_report && charges.is_some() {
-            self.publish(protocol, evidence, true, charges).await;
+        if let Some(charges) = charges {
+            self.publish(protocol, charges.native_usage.clone(), true, Some(charges))
+                .await;
         } else if self.recorder.as_ref().is_some_and(|r| r.last.is_some()) {
             self.invalidate().await;
         }
+    }
+
+    /// Apply all replacements in wire order, including withdrawals. Only
+    /// the last state of this read can become visible to recovery.
+    pub(crate) async fn chat_observations(
+        &mut self,
+        reports: impl Iterator<Item = Option<Box<ModelChargeVector>>>,
+    ) {
+        self.publish_batch(|recorder| {
+            for report in reports {
+                let evidence = match &report {
+                    Some(charges) => charges.native_usage.clone(),
+                    None => match &recorder.last {
+                        Some(last) if last.final_report => last.evidence.clone(),
+                        _ => continue,
+                    },
+                };
+                recorder.stage(
+                    Protocol::ChatCompletions,
+                    evidence,
+                    report.is_some(),
+                    report,
+                )?;
+            }
+            Ok(())
+        })
+        .await;
     }
 
     async fn publish(
@@ -160,18 +183,28 @@ impl StreamCheckpoints {
         final_report: bool,
         charges: Option<Box<ModelChargeVector>>,
     ) {
+        self.publish_batch(|recorder| recorder.stage(protocol, evidence, final_report, charges))
+            .await;
+    }
+
+    async fn publish_batch(
+        &mut self,
+        stage: impl FnOnce(&mut Recorder) -> Result<(), &'static str>,
+    ) {
         let Some(recorder) = &mut self.recorder else {
             return;
         };
-        let result = tokio::time::timeout(
-            CHECKPOINT_WRITE_TIMEOUT,
-            recorder.record(protocol, evidence, final_report, charges),
-        )
-        .await;
-        let reason = match result {
-            Ok(Ok(())) => return,
-            Ok(Err(reason)) => reason,
-            Err(_) => "timeout",
+        let before = recorder.sequence;
+        let reason = match stage(recorder) {
+            Err(reason) => reason,
+            Ok(()) if recorder.sequence == before => return,
+            Ok(()) => {
+                match tokio::time::timeout(CHECKPOINT_WRITE_TIMEOUT, recorder.write()).await {
+                    Ok(Ok(())) => return,
+                    Ok(Err(reason)) => reason,
+                    Err(_) => "timeout",
+                }
+            }
         };
         tracing::warn!(billing_request_id = %recorder.request_id, reason,
             "Stream usage checkpoint disabled");
@@ -180,7 +213,7 @@ impl StreamCheckpoints {
 }
 
 impl Recorder {
-    async fn record(
+    fn stage(
         &mut self,
         protocol: Protocol,
         evidence: NativeUsageEvidence,
@@ -211,10 +244,19 @@ impl Recorder {
         if !valid(&checkpoint) {
             return Err("invalid_evidence");
         }
-        let encoded = bson::to_bson(&checkpoint).map_err(|_| "invalid_evidence")?;
+        self.last = Some(checkpoint);
+        Ok(())
+    }
+
+    async fn write(&self) -> Result<(), &'static str> {
+        let checkpoint = self.last.as_ref().ok_or("invalid_evidence")?;
+        let encoded = bson::to_bson(checkpoint).map_err(|_| "invalid_evidence")?;
         #[cfg(test)]
-        crate::billing_integration_tests::usage_checkpoints::before_checkpoint_write(&self.db)
-            .await;
+        crate::billing_integration_tests::usage_checkpoints::before_checkpoint_write(
+            &self.db,
+            self.sequence,
+        )
+        .await;
         // Finalization, release and recovery touch this same attempt row. Losing
         // their predicate is ordinary; it disables this observer, not delivery.
         let changed = self.db.collection::<bson::Document>(METERS).update_one(doc! {
@@ -231,7 +273,6 @@ impl Recorder {
         if changed.matched_count != 1 {
             return Err("no_match");
         }
-        self.last = Some(checkpoint);
         #[cfg(test)]
         crate::billing_integration_tests::usage_checkpoints::point(
             crate::billing_integration_tests::usage_checkpoints::Phase::AfterCheckpoint,

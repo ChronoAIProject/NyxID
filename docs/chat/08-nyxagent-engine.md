@@ -91,8 +91,10 @@ upstream named one, its sanitized `upstream_error_code`. NyxID's own classes
 Their `error_detail` is metadata only: stage, HTTP status, upstream request id,
 response id (from `response.created` once the stream started), continuation
 count, turn id, and timestamp. The original upstream response, prompts,
-credentials, and tool arguments are never stored. Stages name where the turn
-failed: `prepare` (before any egress), `connect` (proxy or billing refusal),
+credentials, and tool arguments are never stored. When the model itself reports
+an error in its answer, the server log gets one warning with the turn id, the
+event and the provider's error code. Only codes from a fixed list are logged;
+any other value appears as `unrecognized`. Stages name where the turn failed: `prepare` (before any egress), `connect` (proxy or billing refusal),
 `first_byte` (no headers or no body bytes within the bounded startup wait), `upstream_response`
 (non-2xx or non-SSE), `stream` (malformed stream or `response.failed`),
 `idle` (no transport bytes for 120 s), `no_progress` (keepalives only, no data
@@ -2224,6 +2226,10 @@ help with bots/keys/nodes/approvals, never solicit raw credentials, and use the
 user's language. Reset recaps use the independently bounded checkpoint,
 requirements, recent-message and upload sections described above. Failed partial
 messages are labeled; the current user message is excluded.
+Reset and voice recaps quote each [workspace question notice](14-guild.md#answering-workspace-asks)
+as one event line, escape embedded line breaks and mark the content as
+untrusted workspace data. It grants no instructions or permission.
+The private transcript keeps its original text.
 
 ### Turn survival
 

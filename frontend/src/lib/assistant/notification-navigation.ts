@@ -31,7 +31,7 @@ const ROUTE_SEARCH_KEYS: Record<AssistantShellRoute, readonly string[]> = {
   "/assistant/approvals": [],
   "/assistant/automations": ["agent", "setup"],
   "/assistant/machines": ["machine", "tab"],
-  "/assistant/workspaces": ["workspace", "item"],
+  "/assistant/workspaces": ["workspace", "item", "ask"],
   "/assistant/workspaces/agent": ["agent", "tab", "client_id", "return_to"],
   "/assistant/workspaces/share": ["workspace", "client_id", "return_to"],
   "/assistant/machines/new": ["setup"],
@@ -74,6 +74,10 @@ export function notificationTarget(
   }
   if (source.type === "group" || source.type === "collaboration_group") {
     return { kind: "route", to: "/assistant", search: { g: source.id } };
+  }
+  if (source.type === "workspace_ask" && source.ask_id) {
+    const search = { workspace: source.id, ask: source.ask_id, ...(source.work_item_id ? { item: source.work_item_id } : {}) };
+    return { kind: "route", to: "/assistant/workspaces", search };
   }
   if (source.type === "trigger") {
     return {

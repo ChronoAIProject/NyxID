@@ -19,6 +19,6 @@ export function nyxBotSettingsSearchTerms(section: NyxBotSettingsSection, system
     return [SETTINGS_LABELS[field]];
   });
   if (section === "automations") labels.push(AUTOMATION_TIMEZONE_LABEL, ...AUTOMATION_BUDGET_ROWS.map(row => row[1]));
-  if (section === "notifications") labels.push(...NOTIFICATION_PUSH_ROWS.map(row => row.label));
+  if (section === "notifications") labels.push("Workspace requests in chat", ...NOTIFICATION_PUSH_ROWS.map(row => row.label));
   return [...NYXBOT_SETTINGS_KEYWORDS[section], ...labels.map(label => translateUi(label))];
 }

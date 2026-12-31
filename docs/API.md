@@ -10326,7 +10326,7 @@ rejected. Every read and preview uses the acting person's live source access.
 | [Workspace actions](chat/14-guild.md#assistant-workspaces) | GET `view=workspace_action&proposal=…` for the private review. POST `action.kind=workspace_action` with `proposal` and `expected` (archive, restore, restart, copy, edit_work, remove_agent or restore_agent). A confirmed edit returns the same [delivery result](chat/14-guild.md#review-rounds) as a page edit. When the active agent takes no messages and the person leaves restart off, both return `{"ok":true,"agent":"not_told","reason":"cannot_hear"}`. Older clients can ignore `reason`. Only copy takes a new `assignee` and optional future `due_at`. Page archive and restore take the workspace revision. Page copy takes `item`, its revision, `assignee` and optional future `due_at`. Copy returns the new ID. Item details may include `revision`, `due_at` and `started_from` with the verified ID and key. Agent rows may include `supports_expected_values`. |
 | [Workspace changes](chat/14-guild.md#assistant-workspaces) | `assign`, `start`, `resume` and `cancel` accept the displayed work `revision`. Read the item again after a 412. The workspace view can include `agent_changes: true`. Agent rows can include `removed` with `at`, optional member `by` and `on_restore`. The actions `remove_agent` and `restore_agent` require `agent` and `revision` and return `{"ok":true}`. |
 | [Work details](chat/14-guild.md#assistant-workspaces) | Items can include `closed_at`, `unclaimed_until` and `used_up_limit` (reason, decimal-string limit and optional used, reset time and scope IDs). Tree items and visible blockers use `closed`. For `view=runs`, each run includes `started_at` and can include `ended_at`. Full questions can include `pass_note`. When the item has `can_mention_agents`, a comment action can include `mentioned_agents`, up to 20 distinct agent IDs. The comment list returns those IDs. Where the item supplies `comment_count`, `view=comments` accepts `q` (up to 200 characters) and `from_comment_id` on that item. A missing count means unknown. |
-| [Question link](chat/14-guild.md#answering-workspace-asks) | GET with `view=questions`, `workspace`, `item` and optional `ask`. With an ask ID, return only that question on that item, without a cursor, under the signed-in person’s access. |
+| [Question link](chat/14-guild.md#answering-workspace-asks) | GET with `view=questions` and `workspace`. Include `item` for work-bound questions. With an `ask` ID, return only that question in the selected scope, without a cursor, under the signed-in person’s access. |
 | [Change a workspace role](chat/14-guild.md#leaving-and-switching-agents) | GET `view=roles` with `workspace` or private `proposal` returns workspace ID and name, a session-bound `review`, and active `members` (id, name, role, owns, choices). A proposal fixes `member` and `role` and includes `conversation` and `button`. POST `action.kind=change_role` with `member`, `role`, `review` and the same workspace or `action.proposal`. Demoting the personal owner requires `new_owner` naming another owner. Success returns `{"ok":true}`. |
 | [Leave a workspace](chat/14-guild.md#leaving-and-switching-agents) | GET with `view=leave` and either `workspace` or a private `proposal`. Returns the workspace name and ID, `organization` (boolean), `owners` (eligible successors), `last_owner`, `alone`, `candidates` (eligible for promotion) and a session-bound `review`. POST `action.kind=leave` with the reviewed `review` and the same workspace or `action.proposal`. Use `action.new_owner` for a transfer from `owners`. A last owner must name a member of `candidates` to promote before leaving. When `alone` and `archive` are true, `action.archive=true` without a successor archives the workspace and preserves membership. `owner_added_leave_unconfirmed` confirms only the promotion. `leave_unconfirmed` means the service could not confirm the outcome. Never automatically retry. |
 | [Connect a computer](chat/14-guild.md#connect-a-computer) | `view=workspace` optionally includes the person's `computer_runtimes`. GET `view=computer` with `workspace` and `agent` returns the verified name, last contact and settings for Claude Code and Codex with read or edit access. For an approved multi-agent file, each agent can include optional `plan.program` and `plan.repository_access` suggestions. With a private `proposal` alone, returns the owner's selection or addition to review. With `workspace` and a completed setup `proposal`, returns a settings `header` and an `agents` array of TOML sections by program and access for the owner's keyless computer agents. POST `action.kind=add_computer` with workspace, request key and `action.name`, or `action.heca_key` (ID only) for Heca. GET with just `view=computer` and `workspace` lists eligible Heca key IDs and labels. Heca settings return only `id` and `heca: true`. A chat confirmation supplies `action.proposal` instead of workspace and name, plus the selected ID for Heca. Returns the agent ID and workspace. |
@@ -10341,13 +10341,21 @@ rejected. Every read and preview uses the acting person's live source access.
 | `GET` and `POST /api/v1/assistant/nyxagent/workspaces/proposals…` | [Workspace setup proposals](#workspace-setup-proposals) in a private owner chat. |
 | `GET /api/v1/assistant/nyxagent/workspaces/events` | Workspaces SSE with `workspace` and optional 19-digit `after`. The page receives live, changed, progress, gap, capacity, refused and retry signals. Progress says that only the progress of runs moved, so the page reads the runs of an open item again and nothing else. Their data is a sequence, or `none` without one. A retry signal can carry a minimum wait in milliseconds instead. A capacity signal refreshes the board without moving the cursor. Resume after the last sequence. A full subscription pool returns 429 `stream_limit`. |
 | `POST /api/v1/assistant/nyxagent/workspaces/share-return` | [Check a return link](#open-the-sharing-choice-from-another-product) for the signed-in person. Read only. |
-| `GET /api/v1/assistant/nyxagent/notifications` | Cursor-paged list, `limit` 1–50, `unread_only`, `pending_only`, comma-separated `kind` filter; returns previews, canonical links, `next_cursor` and server `as_of` fence |
+| `GET /api/v1/assistant/nyxagent/notifications` | Cursor-paged list, `limit` 1–50, `unread_only`, `pending_only`, comma-separated `kind` filter; returns previews, canonical links, `next_cursor` and server `as_of` fence. Clients advertise `workspace-asks-v1` in `X-NyxID-Chat-Capabilities` for [workspace requests](chat/12-notifications.md#http-contract) on list, summary and mark-all. |
 | `GET /api/v1/assistant/nyxagent/notifications/summary` | [Unread counts](chat/12-notifications.md#http-contract), exact unread decisions and bounded source markers. `unread_count_truncated` signals a lower bound on activity. |
 | `POST /api/v1/assistant/nyxagent/notifications/read` | Exactly one of `ids` (at most 100), `source: {type,id}`, or `all: true` with server `before` fence; idempotent |
 | `GET /api/v1/assistant/nyxagent/settings/organizations` | Organization limits and live counts; [contract](ORG_AGENTS.md#specialist-limits) |
 | `PUT /api/v1/assistant/nyxagent/settings/organizations/{org_id}` | Update the live-specialist cap; closed `{max_live_subagents}`; [contract](ORG_AGENTS.md#specialist-limits) |
-| `GET /api/v1/assistant/nyxagent/settings` | Includes `notifications.push` preferences for all six kinds, default false |
-| `PUT /api/v1/assistant/nyxagent/settings` | Additively updates the complete `notifications: {push: {...}}` object |
+| `GET /api/v1/assistant/nyxagent/settings` | Includes `notifications.push` preferences for all six kinds, default false. When available, top-level `workspace_ask_chat` defaults to true. |
+| `PUT /api/v1/assistant/nyxagent/settings` | Accepts a complete `notifications: {push: {...}}` object and independently an optional `workspace_ask_chat` boolean when exposed by GET. Omitted settings retain their values. |
+
+The private [workspace request event](chat/14-guild.md#answering-workspace-asks)
+in conversation history includes a readable `text` and optional
+`turn_metadata.workspace_ask`. This object contains `workspace`, optional
+`item`, `ask`, `count`, `kind`, `sender`, `title`, `question`, `shortened`,
+`sender_fallback` and `title_fallback`. The page builds the answer link from
+the IDs and localizes the fixed labels. Recovery after an interrupted
+send can record a neutral text-only event. The event grants no access.
 
 Reading a pending decision marks it seen without resolving its card. Mark-all
 records only scope/count audit metadata. The existing live stream adds
@@ -10710,7 +10718,8 @@ not have seen the key. `daily_starts` is optional and accepts
 1–100000 or `"unlimited"`. The default is 200. The server returns 201 with
 `id`, `url`, `status` (initially `waiting`) and `expires_at`, the original
 seven-day decision deadline. The URL opens a new private NyxBot chat on
-the configured frontend at `/assistant?c=<conversation_id>`.
+the configured frontend at `/assistant?c=<conversation_id>`. The optional
+`window_url` opens [just the decision](#connected-app-review-window).
 
 To add one or more new specialists to an existing workspace, send only
 the destination and the following fields. Replace the sample IDs with
@@ -10800,6 +10809,28 @@ handling, `reason` for display and `can_retry` for whether the person can
 continue. The stable codes are `selection_unavailable` (review),
 `setup_paused` (job), `decision_stopped` and `review_expired`.
 
+### Connected app review window
+
+The 201 receipts for plans and setup requests can include `window_url`.
+If absent, use `url` as before. Check the exact configured HTTPS origin
+(including the port), reject credentials, query and fragment, and match the
+path to the receipt ID and kind. Plans use `/assistant/review/plans/{id}`
+and requests use `/assistant/review/requests/{id}`.
+
+On the person's click, [open the review](examples/workspace-review.js).
+Append `?popup=1` and open a small centered `_blank` window. On a phone
+or when blocked, navigate to the same address
+without the query. Sign-in and MFA return to this decision. On a full page,
+the owner can return to the app with the registered `return_to` where
+supported, or use browser Back. The server checks the exact address again
+on return.
+
+The popup tries to close after the server saves approval or decline.
+Closing it early decides nothing. It sends no messages. The browser can
+report a closed window while the review is still open. Read the authenticated
+result endpoint on focus and with increasing delays. Use one reader per ID
+because a setup request result can include a one-time secret.
+
 ## Workspace setup requests
 
 ### Submission and results
@@ -10847,9 +10878,10 @@ runtime leaves the request waiting until the person can review it.
 IDs, `principal`, `spend_reporter` and the delivery URL are one line with
 a visible character.
 
-The 201 receipt contains `id`, `url`, `status` and `expires_at`. Open `url`
-for the owner. A request waits up to 24 hours. During delivery, `expires_at`
-is the deadline for the first unresolved entry. Each entry must start less
+The 201 receipt contains `id`, `url`, `status`, `expires_at` and optional
+[`window_url`](#connected-app-review-window). A request waits up to 24 hours.
+During delivery, `expires_at` is the deadline for the first unresolved entry.
+Each entry must start less
 than seven days after approval. An entry in progress has seven days from
 its first token, with no retries in the final hour. A retry does not extend
 either deadline. If delivery times out, retention starts at the missed deadline.
@@ -10973,10 +11005,21 @@ view of the same connections.
 | POST `/{id}/approve` | Supply version, digest and confirm_coordinator set to true. Records approval only, permanently inert. |
 | POST `/{id}/create` | Supply version, digest, confirm_coordinator true and required boolean start_goal. Requires create_ready and all agent confirmations. When the card offers `confirm_team`, sending `confirm_team: true` confirms the displayed team in this same request. An empty goal requires `start_goal: false`. |
 | POST `/{id}/resume` | Supply version and digest. The same owner retries eligible paused steps with the original choice. Only a paused workspace step with `prefix_taken` requires and accepts a different `key_prefix`. It returns the next approved version with only this change. |
-| POST `/{id}/stop` | Supply version and digest. The same person can decline an undecided hire or permanently stop a running or paused setup. Returns the stopped card. |
+| POST `/{id}/stop` | Supply version and digest. The same person can decline an undecided hire or permanently stop a running or paused setup. Send `draft_only: true` to decline an undecided app plan, including a new workspace. This rejects a concurrent approval and never stops a job. Returns the stopped card. |
 | POST `/{id}/remove` | Send `version`, `digest` and the paused card's `progress.removal_review` as `removal_review` for every hire. Retires the reviewed specialists created by this job except the live coordinator, withdraws their shares and stops setup. A stale review returns the current card without removal for a new decision. Accepts no agent IDs. |
 | GET `/{id}/return` | After a decision, when the card offers `can_return`, fetch the checked `return_to` for this connected app. The request supplies no address. |
 | GET `/pending` | Up to 50 pending creations for this owner. Returns references with progress only. |
+
+For a connected app's new workspace, send `refresh_only: true` to `/edit`
+with the current version, digest and unchanged plan. Omit `daily_starts`.
+The server resolves current access for the saved plan, clears confirmations
+and returns the next draft. The app keeps its receipt and the original
+deadline. A private edit still ends the app's access to results.
+
+During a rolling update, an older server can reject `refresh_only` or
+`draft_only` with 400. Keep the card available for a manual retry with
+the same flag. Dropping it can turn a refresh into a private edit or
+a decline into a stop after someone else approved the draft.
 
 An [existing workspace plan](#workspace-plans-from-a-connected-app)
 has `plan.workspace_id`. The card identifies the workspace in `audience`
