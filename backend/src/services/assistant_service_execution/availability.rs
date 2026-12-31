@@ -34,6 +34,29 @@ pub(super) async fn verified_unavailable(
     service: &UserService,
     operation: &Value,
 ) -> AppResult<bool> {
+    unavailable(db, nodes, chat, service, operation, false).await
+}
+
+/// Implicit resolution also recognizes the selection fingerprint. Only
+/// this caller can use that broader match, never exact action admission.
+pub(super) async fn unavailable_for_selection(
+    db: &Database,
+    nodes: &crate::services::node_ws_manager::NodeWsManager,
+    chat: &acks::ChatAuthority,
+    service: &UserService,
+    operation: &Value,
+) -> AppResult<bool> {
+    unavailable(db, nodes, chat, service, operation, true).await
+}
+
+async fn unavailable(
+    db: &Database,
+    nodes: &crate::services::node_ws_manager::NodeWsManager,
+    chat: &acks::ChatAuthority,
+    service: &UserService,
+    operation: &Value,
+    selection: bool,
+) -> AppResult<bool> {
     if let Some(id) = service.node_id.as_deref() {
         let key =
             crate::services::key_service::get_api_key(db, &chat.user_id, &chat.api_key_id).await?;
@@ -75,17 +98,39 @@ pub(super) async fn verified_unavailable(
     if !chat.turn_live || chat.turn_stopped {
         return Ok(false);
     }
-    let mut filter = scope(chat)?;
-    filter.extend(
-        doc! {"kind": "unavailable_bucket", "entries": {"$elemMatch": {
-            "connection_id": &service.id, "operation": digest(operation.clone()),
-            "binding": connection_binding(db, &service.id, &chat.api_key_id).await?,
-            "expires_at": {"$gt":bson::DateTime::now()},
-        }}},
+    // Most turns have no outage evidence. A miss cannot authorize
+    // fallback, so reserve the full live binding for a possible match.
+    let exact = digest(operation.clone());
+    let mut identity = if selection {
+        doc! {"$or":[{"operation":exact},{"selection_operation":selection_fingerprint(operation)}]}
+    } else {
+        doc! {"operation":exact}
+    };
+    identity.insert("connection_id", &service.id);
+    let filter = |mut entry: Document| -> AppResult<Document> {
+        let mut filter = scope(chat)?;
+        entry.insert("expires_at", doc! {"$gt":bson::DateTime::now()});
+        filter.extend(doc! {"kind":"unavailable_bucket","entries":{"$elemMatch":entry}});
+        Ok(filter)
+    };
+    let evidence = db.collection::<Document>(COLLECTION);
+    if evidence
+        .find_one(filter(identity.clone())?)
+        .projection(doc! {"_id":1})
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    // Recheck scope, expiry, operation and binding in one array element
+    // after loading current authority. A stale generation is never proof.
+    identity.insert(
+        "binding",
+        connection_binding(db, &service.id, &chat.api_key_id).await?,
     );
-    Ok(db
-        .collection::<Document>(COLLECTION)
-        .find_one(filter)
+    Ok(evidence
+        .find_one(filter(identity)?)
+        .projection(doc! {"_id":1})
         .await?
         .is_some())
 }

@@ -151,6 +151,51 @@ async fn owner_selection_rejects_changed_catalog_but_leaves_other_families_unpin
 }
 
 #[tokio::test]
+async fn selection_outage_requires_current_binding_and_cannot_exempt_an_exact_call() {
+    let f = orchestrator_fixture("selection_evidence").await;
+    let db = &f.state.db;
+    let id = connection(&f, &f.owner, "inference", None).await;
+    let service = crate::services::user_service_service::find_user_service_by_id(db, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    let input = json!({"kind":"raw_inference","model":"m","input_admission":"original"});
+    let selection = json!({"kind":"raw_inference","model":"m"});
+    let nodes = &f.state.node_ws_manager;
+    let unavailable = async || {
+        availability::unavailable_for_selection(db, nodes, &f.chat, &service, &selection)
+            .await
+            .unwrap()
+    };
+    assert!(!unavailable().await);
+    let admission = gate(&f, &id, &f.owner, &input, None)
+        .await
+        .admission
+        .unwrap();
+    admission
+        .record_unavailable(db, &f.chat, "pre_dispatch")
+        .await
+        .unwrap();
+    assert!(unavailable().await);
+    assert!(
+        verified_unavailable(db, nodes, &f.chat, &service, &input)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !verified_unavailable(db, nodes, &f.chat, &service, &selection)
+            .await
+            .unwrap()
+    );
+    db.collection::<Document>("user_services")
+        .update_one(doc! {"_id":&id}, doc! {"$inc":{"state_version":1_i64}})
+        .await
+        .unwrap();
+    assert!(!unavailable().await);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn concurrent_outages_are_deduplicated_and_atomically_bounded() {
     let f = orchestrator_fixture("atomic_outage_bound").await;
     let id = connection(&f, &f.owner, "service", None).await;

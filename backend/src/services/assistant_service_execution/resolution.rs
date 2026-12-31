@@ -87,7 +87,6 @@ pub async fn resolve_implicit_for_request(
     let selected_id = selected
         .as_ref()
         .and_then(|row| row.get_str("connection_id").ok());
-    order_candidates(&state.db, &chat.user_id, &mut rows, selected_id).await?;
     let selection_applies = selected.as_ref().is_some_and(|selection| {
         selection.get_str("catalog_service_id") == Ok(catalog)
             || selection
@@ -105,9 +104,12 @@ pub async fn resolve_implicit_for_request(
                 "Selected connection is unavailable or outside current authority".into(),
             ));
         }
+    } else {
+        order_candidates(&state.db, &chat.user_id, &mut rows, None).await?;
     }
     let legacy_personal = shared.is_none()
         && selected_in_group.is_none()
+        && rows.iter().any(|row| row.user_id != chat.user_id)
         && crate::services::proxy_service::user_has_legacy_personal_connection(
             &state.db,
             &chat.user_id,
@@ -162,8 +164,7 @@ pub async fn resolve_implicit_for_request(
                             headers,
                             projection,
                         )
-                    {
-                        if verified_unavailable(
+                        && super::availability::unavailable_for_selection(
                             &state.db,
                             &state.node_ws_manager,
                             chat,
@@ -171,22 +172,8 @@ pub async fn resolve_implicit_for_request(
                             &operation,
                         )
                         .await?
-                        {
-                            continue;
-                        }
-                        let mut evidence = scope(chat)?;
-                        evidence.extend(doc! {"kind":"unavailable_bucket","entries":{"$elemMatch":{
-                                "connection_id":&row.id,"binding":connection_binding(&state.db,&row.id,&chat.api_key_id).await?,
-                                "selection_operation":selection_fingerprint(&operation),"expires_at":{"$gt":bson::DateTime::now()}}}});
-                        if state
-                            .db
-                            .collection::<Document>(COLLECTION)
-                            .find_one(evidence)
-                            .await?
-                            .is_some()
-                        {
-                            continue;
-                        }
+                    {
+                        continue;
                     }
                 }
                 return Ok(Some(resolved));
