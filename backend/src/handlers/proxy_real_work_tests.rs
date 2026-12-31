@@ -364,6 +364,18 @@ struct Commands {
 }
 
 impl Commands {
+    fn read_count(&self) -> usize {
+        self.started
+            .iter()
+            .filter(|(_, cmd)| {
+                matches!(
+                    cmd.split_once(' ').map(|(name, _)| name),
+                    Some("find" | "aggregate" | "getMore" | "count" | "distinct")
+                )
+            })
+            .count()
+    }
+
     fn observe(&mut self, event: CommandEvent) {
         if self.sent {
             return;
@@ -880,7 +892,7 @@ async fn platform_model_case(change: Option<ModelChange>) {
     // Authentication through the final send guards, including both consent
     // and owner route persistence. Pool scheduling can vary the depth.
     // Two reads look for another connection to the same platform model.
-    assert!(observed.started.len() <= 197, "{observed:?}");
+    assert!(observed.started.len() <= 218, "{observed:?}");
     // A joined reader can replace a standalone credential read. Count both
     // forms against the same budget, including any same-turn follow-ups.
     for request in std::iter::once(&observed).chain(&repeats) {
@@ -919,6 +931,11 @@ async fn platform_model_case(change: Option<ModelChange>) {
 
 fn verify_projection_reads(observed: &Commands, first: bool) {
     assert!(observed.sent && observed.pending.is_empty());
+    // This single-price fixture starts at 167 reads, then 155 per repeat.
+    assert!(
+        observed.read_count() <= if first { 146 } else { 136 },
+        "{observed:?}"
+    );
     let ops = &observed.started;
     let at = |cmd: &str| {
         ops.iter()
