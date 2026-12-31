@@ -974,6 +974,11 @@ next GET or worker observation adopts a restriction inherited from v3
 with a start time of zero, even when the answer is unchanged. Adoption
 alone leaves the revision and hint count unchanged.
 
+A stop that ended before activation leaves no period. Start an account's
+first pricing epoch at least ten minutes after both v4 activation and that
+account's first `ok` standing under the debit selection. One fact covers at
+most a minute, so no priced fact can then overlap an unrecorded stop.
+
 The first raw financial transaction writes the permanent
 `sandbox_raw_financial_protocol_v3` floor. Waivers, refunds and net-zero facts with
 delivery components also establish the floor. Shadow-only applications stay
