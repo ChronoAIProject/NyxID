@@ -251,6 +251,39 @@ fn first_expiry_exposing_debt_sets_both_risk_and_lease() {
 }
 
 #[test]
+fn settlement_and_read_agree_on_current_credit_even_when_the_forecast_is_low() {
+    use crate::models::billing_wallet::CollectionState::{Good, PastDue};
+    let mut w = wallet();
+    let now = w.balance_synced_at;
+    let c = Credits::from_whole;
+    w.balance_credits = c(-2);
+    let mut gift = grant(&w, 120);
+    gift.service_limits.clear();
+    let expiry = gift.expires_at.unwrap();
+    for (state, at, left, expected) in [
+        (Good, now, 4, Reason::Ok),
+        (Good, now, 2, Reason::CreditsExhausted),
+        (Good, expiry, 3, Reason::CreditsExhausted),
+        (PastDue, now, 4, Reason::WalletOnHold),
+        (PastDue, expiry, 3, Reason::WalletOnHold),
+    ] {
+        w.collection_state = state;
+        let mut plan = plan_cma(now, "service", &w, std::slice::from_ref(&gift)).unwrap();
+        plan.grants[0].1 = c(left);
+        assert_eq!(plan.reason_after(at, Credits::ZERO).unwrap(), expected);
+
+        let mut updated = gift.clone();
+        updated.remaining = c(left);
+        let read = plan_cma(at, "service", &w, &[updated])
+            .unwrap()
+            .answer(at, Credits::ZERO, c(1), None)
+            .unwrap();
+        assert_eq!(read.reason, expected);
+        assert_eq!(read.threshold, Some(c(1)));
+    }
+}
+
+#[test]
 fn positive_sum_pays_every_fact_inside_the_buffer() {
     let c = Credits::from_whole;
     for base in 1..=12 {

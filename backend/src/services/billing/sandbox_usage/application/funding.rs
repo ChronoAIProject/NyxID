@@ -13,11 +13,9 @@ use crate::{
         funding::spendable_grant_filter,
         grants,
         lago_carry::cumulative_quantity,
-        sandbox_runtime::eligibility::{require_paid_wallet, wallet_on_hold},
+        sandbox_runtime::eligibility::require_paid_wallet,
         sandbox_settings::CMA_SLUG,
-        sandbox_standing::{
-            Reason as StandingReason, RestrictionHistory, rules, unsupported_allowances,
-        },
+        sandbox_standing::{RestrictionHistory, rules, unsupported_allowances},
         sandbox_usage::hold::contention,
         service_limits::{available_for_service, matching_rule},
         taxes::tax_half_up,
@@ -164,14 +162,16 @@ impl FactPlan {
             .stream(&mut *tx)
             .try_collect()
             .await?;
-        let sources = match rules::plan_cma(now, service, &wallet, &active) {
+        let mut sources = match rules::plan_cma(now, service, &wallet, &active) {
             Ok(plan) => Some(plan),
             Err(error) if self.increases() => return Err(error.into()),
             // A stale snapshot cannot prevent returning funds.
             Err(_) => None,
         };
-        let settled = sources.as_ref().map(|plan| plan.wallet);
-        let mut pool = sources.map_or_else(Vec::new, |plan| plan.grants);
+        let pool = sources
+            .as_mut()
+            .map(|plan| plan.grants.as_mut_slice())
+            .unwrap_or_default();
         self.adjustment = Credits::ZERO;
         let mut gift = Credits::ZERO;
         for metric in self.metrics.iter_mut().filter(|m| !m.replayed) {
@@ -179,7 +179,7 @@ impl FactPlan {
                 let price = &mut metric.application.cumulative[delta.segment];
                 let prior = metric.previous.get(delta.segment);
                 let mut needed = delta.base;
-                for (grant, left) in &mut pool {
+                for (grant, left) in pool.iter_mut() {
                     if needed <= Credits::ZERO {
                         break;
                     }
@@ -216,18 +216,9 @@ impl FactPlan {
             // A gift appeared after a wallet-only refund was admitted. Reprove.
             return Err(Error::Unavailable);
         }
-        if let Some(settled) = settled {
-            // The pool already contains restored live gifts. Only remaining
-            // support counts, and a grant expiring during the write cannot
-            // keep the lease alive.
+        if let Some(plan) = sources {
             let at = Utc::now();
-            let gifts = Credits::checked_sum(
-                pool.iter()
-                    .filter(|(g, _)| g.expires_at.is_none_or(|end| end > at))
-                    .map(|(_, left)| *left),
-            )?;
-            let after = settled.checked_sub(self.adjustment)?.checked_add(gifts)?;
-            let reason = StandingReason::for_credit(after, wallet_on_hold(&wallet));
+            let reason = plan.reason_after(at, self.adjustment)?;
             RestrictionHistory::read(db, Some(&mut *tx), owner)
                 .await?
                 .observe(db, tx, owner, reason, at.timestamp_millis())

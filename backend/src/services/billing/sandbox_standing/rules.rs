@@ -27,16 +27,6 @@ pub(crate) enum Reason {
 }
 
 impl Reason {
-    pub(crate) fn for_credit(credit: Credits, on_hold: bool) -> Self {
-        if on_hold {
-            Self::WalletOnHold
-        } else if credit > Credits::ZERO {
-            Self::Ok
-        } else {
-            Self::CreditsExhausted
-        }
-    }
-
     pub(crate) fn is_restricted(self) -> bool {
         matches!(self, Self::CreditsExhausted | Self::WalletOnHold)
     }
@@ -79,7 +69,7 @@ impl Answer {
 
 pub(crate) struct Plan<'a> {
     pub grants: Vec<(&'a CreditGrant, Credits)>,
-    pub wallet: Credits,
+    wallet: Credits,
     on_hold: bool,
     fresh_until: DateTime<Utc>,
 }
@@ -132,11 +122,31 @@ pub(crate) fn plan_cma<'a>(
 }
 
 impl Plan<'_> {
-    pub fn total(&self) -> AppResult<Credits> {
+    fn total(&self) -> AppResult<Credits> {
         Ok(
             Credits::checked_sum(self.grants.iter().map(|(_, amount)| *amount))?
                 .checked_add(self.wallet)?,
         )
+    }
+
+    fn reason(&self, credit: Credits) -> Reason {
+        if self.on_hold {
+            Reason::WalletOnHold
+        } else if credit > Credits::ZERO {
+            Reason::Ok
+        } else {
+            Reason::CreditsExhausted
+        }
+    }
+
+    /// The transaction already deducted its grant shares from this plan.
+    /// Drop gifts that expired during the write. A forecast of low credit
+    /// must never open a restriction before the crossing.
+    pub fn reason_after(mut self, at: DateTime<Utc>, adjustment: Credits) -> AppResult<Reason> {
+        self.grants
+            .retain(|(g, _)| g.expires_at.is_none_or(|end| end > at));
+        self.wallet = self.wallet.checked_sub(adjustment)?;
+        Ok(self.reason(self.total()?))
     }
 
     pub(super) fn answer(
@@ -147,6 +157,7 @@ impl Plan<'_> {
         entry: Option<Credits>,
     ) -> AppResult<Answer> {
         let credit = self.total()?;
+        let reason = self.reason(credit);
         let threshold = spent.max(limit);
         // Ordered expiries can cross the low threshold before removing the
         // last support. Ignore expiries that leave both decisions unchanged.
@@ -158,9 +169,7 @@ impl Plan<'_> {
                 break;
             };
             let after = remaining.checked_sub(*amount)?;
-            if (remaining > threshold && after <= threshold)
-                || (!self.on_hold && remaining > Credits::ZERO && after <= Credits::ZERO)
-            {
+            if (remaining > threshold && after <= threshold) || self.reason(after) != reason {
                 until = until.min(end);
             }
             remaining = after;
@@ -174,7 +183,7 @@ impl Plan<'_> {
             None => low.then_some(threshold),
         };
         Ok(Answer {
-            reason: Reason::for_credit(credit, self.on_hold),
+            reason,
             threshold,
             until,
         })
