@@ -1,4 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
 import { z } from "zod";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
@@ -7,11 +8,12 @@ import { ApiError } from "@/lib/api-error";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { workItem, agent, member, department, itemId, type Item } from "@/schemas/assistant_workspaces";
-import { releaseFor, builtIn, contract, contractId, entry, graph, run, verification, version,
+import type { Wait } from "@/schemas/workspace-map";
+import { releaseFor, builtIn, canHaveQuestion, contract, contractId, entry, graph, run, verification, version,
   type Binding, type Inputs, type Run, type Graph, type Version, type Workflow, type Candidate,
   type Entry, type Verification } from "@/schemas/workspace-contracts";
-import { accountKey, guard, useWorkspaceKey, useWorkspaceRead, useWorkspacePages, retryWorkspaceRead,
-  type Board, type WorkspacePages } from "./use-assistant-workspaces";
+import { accountKey, guard, useWorkspaceKey, useWorkspaceRead, useWorkspacePages, useWorkspaceWaits,
+  retryWorkspaceRead, type Board } from "./use-assistant-workspaces";
 
 export type Recent = Pick<Run, "work_item_id" | "contract_id" | "version" | "state"> & { title: string };
 export type WorkflowData = {
@@ -20,7 +22,7 @@ export type WorkflowData = {
   library: { key: string; name: string; version: Version }[];
   people: Candidate[];
   recent: Recent[];
-  current?: { info: Run; graph: Graph; history: Entry[]; title: string; version?: Version };
+  current?: { info: Run; graph: Graph; history: Entry[]; title: string; version?: Version; waits?: Wait[] };
 };
 export type WorkflowAction =
   | { kind: "approve"; id: string; number: number; binding: Binding }
@@ -84,6 +86,8 @@ export type Section = ReturnType<typeof section>;
 
 export type WorkflowService = {
   board?: Board;
+  member?: string | null;
+  questions?: Section;
   roster?: Section;
   history?: Section;
   recent?: Section;
@@ -92,7 +96,7 @@ export type WorkflowService = {
   directory?: Section;
   versions?: Section;
   library?: Section;
-  pages?: WorkspacePages[];
+  pages?: { load: () => void; loading?: boolean; search?: boolean }[];
   data?: WorkflowData;
   error?: WorkflowError;
   retry: () => void;
@@ -102,6 +106,28 @@ export type WorkflowService = {
 
 export type Page = { id?: string; builtin?: string; run?: string; version?: number;
   step?: string; example?: "all_good" | "changes_once" };
+
+export type ListQuery<T> = Pick<ReturnType<typeof useWorkspacePages<T>>,
+  "data" | "isFetching" | "hasNextPage" | "fetchNextPage" | "isError">;
+
+// A cursor can lead to an empty page or a page of ordinary tasks. Look ahead
+// for a matching row, but never scan a whole workspace in the background.
+export function useWorkflowList<T>(query: ListQuery<T>, enabled: boolean, matches?: (row: T) => boolean) {
+  const [shown, show] = useState(1);
+  const pages = (query.data?.pages ?? []).map(p => matches ? p.items.filter(matches) : p.items);
+  const visible = Math.max(shown, pages.findIndex(rows => rows.length > 0) + 1);
+  const next = pages.findIndex((rows, index) => index >= visible && rows.length > 0);
+  const { fetchNextPage, isFetching } = query;
+  const lookAhead = enabled && next < 0 && query.hasNextPage && !query.isError;
+  const search = lookAhead && pages.length >= visible + 5;
+  useEffect(() => {
+    if (lookAhead && !search && !isFetching) void fetchNextPage({ cancelRefetch: false });
+  }, [lookAhead, search, isFetching, pages.length, fetchNextPage]);
+  return {
+    rows: pages.slice(0, visible).flat(),
+    more: enabled && !query.isError && (next >= 0 || search) ? [{ load: () => show(search ? pages.length : next + 1), search }] : [],
+  };
+}
 
 function candidates(members: z.infer<typeof member>[], agents: z.infer<typeof agent>[],
   departments: z.infer<typeof department>[], workspace: string, organization?: string): Candidate[] {
@@ -164,6 +190,7 @@ export function useWorkflows(board: Board, page: Page, work: Item[], organizatio
   const detail = !!id && !runId;
   const list = !id && !runId && !page.builtin;
   const contracts = useWorkspacePages({ ...board, view: "contracts" }, contract, { enabled: list });
+  const directory = useWorkflowList(contracts, list);
   const library = useWorkspacePages({ ...board, view: "built_in_contracts" }, builtIn);
   const selected = useWorkspaceRead({ ...board, view: "contract", filters: { contract: id } }, contract, { enabled: detail });
   const versions = useWorkspacePages({ ...board, view: "contract_versions", filters: { contract: id } }, version, { enabled: detail });
@@ -177,6 +204,7 @@ export function useWorkflows(board: Board, page: Page, work: Item[], organizatio
   const title = useWorkspaceRead({ ...board, view: "item", item: runId }, workItem, { enabled: !!runId });
   const info = useWorkspaceRead({ ...board, view: "contract_run", item: runId }, run, { enabled: !!runId });
   const map = useWorkspaceRead({ ...board, view: "contract_graph", item: runId }, graph, { enabled: !!runId });
+  const waits = useWorkspaceWaits(board, !!runId && info.data?.state === "running" && !!map.data?.nodes.some(canHaveQuestion));
   const runVersion = useGraphVersion(board, runId && map.isSuccess ? map.data : undefined);
   // Verification is explicit. It still uses the ordinary scoped, cancellable read.
   const check = useWorkspaceRead({ ...board, view: "contract_verification", item: runId }, verification, { enabled: false });
@@ -184,14 +212,15 @@ export function useWorkflows(board: Board, page: Page, work: Item[], organizatio
 
   const queries = [selected, versions, older, info, map, ...(page.builtin ? [library] : [])]
     .filter(q => q.isEnabled);
-  const pages = [contracts, library, versions, members, agents, departments, history]
-    .filter(q => q.isEnabled && q.hasNextPage && !q.isError && (q !== library || list || !!page.builtin));
+  const pages = [versions, members, agents, departments, history, waits]
+    .filter(q => q.isEnabled && q.hasNextPage && !q.isError)
+    .map(q => ({ load: () => void q.fetchNextPage(), loading: q.isFetchingNextPage }));
   const failures = queries.filter(q => q.isError && !retained(q));
   const interrupted = queries.some(q => "interrupted" in q && q.interrupted);
   const issues = failures.map(q => workflowError(q.error, q === older ? "version" :
     q === selected || q === versions ? "workflow" : q === library ? "unavailable" : "run"));
   const recent = work.flatMap(item => item.contract ? [{ ...item.contract, work_item_id: item.id, title: item.title }] : []);
-  const contractRows = detail && selected.data ? [selected.data] : list ? loaded(contracts) : [];
+  const contractRows = detail && selected.data ? [selected.data] : loaded({ ...contracts, rows: directory.rows });
   const rows = !detail ? [] : missing && older.data ? [older.data, ...versions.rows] : versions.rows;
   const mismatch = contractRows.some(c => c.workspace_id !== board.workspace || (detail && c.id !== id)) ||
     rows.some(v => v.contract_id !== id) || (missing && older.data && older.data.number !== number) ||
@@ -199,7 +228,7 @@ export function useWorkflows(board: Board, page: Page, work: Item[], organizatio
     (runId && title.isSuccess && title.data.id !== runId);
   const authorityGuard = guard(board, true);
   return {
-    pages, board,
+    pages: [...directory.more, ...pages], board, questions: section("unavailable", waits),
     directory: section("unavailable", contracts), library: section("unavailable", library),
     versions: section("workflow", versions), roster: section("unavailable", agents, members, departments),
     history: section("run", history), title: section("run", title), runVersion: runVersion.state,
@@ -210,6 +239,7 @@ export function useWorkflows(board: Board, page: Page, work: Item[], organizatio
       people: candidates(loaded(members), loaded(agents), loaded(departments), board.workspace, organization),
       current: info.data && map.data && {
         info: info.data, graph: map.data, history: loaded(history), version: runVersion.version,
+        waits: loaded(waits),
         title: title.isSuccess && title.data.title.trim() ? title.data.title : t("Run details"),
       },
     },

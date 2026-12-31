@@ -8,7 +8,7 @@ import { useUiTranslation, translateUi as t } from "@/i18n/use-ui-translation";
 import { retryWorkspaceRead, useWorkspaceRead, useWorkspaceStream, type Board, type LiveState, type WorkspacePages } from "@/hooks/use-assistant-workspaces";
 import { ApiError } from "@/lib/api-error";
 import type { Item } from "@/schemas/assistant_workspaces";
-import { fromLibrary, retryable, workflowError, workflowMessage, useWorkflows, type Page, type Recent, type WorkflowAction, type WorkflowData, type WorkflowService } from "@/hooks/use-workflows";
+import { fromLibrary, retryable, workflowError, workflowMessage, useWorkflowList, useWorkflows, type ListQuery, type Page, type Recent, type WorkflowAction, type WorkflowData, type WorkflowService } from "@/hooks/use-workflows";
 import { version as versionSchema, approved, hasProof, provenPromises, knownStep, knownInput, supported, type Candidate, type Version, type Workflow } from "@/schemas/workspace-contracts";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { NativeSelect } from "@/components/ui/native-select";
@@ -364,8 +364,10 @@ function WorkflowContent({ service, page, open, access, workspace, live }: PageP
       </Button> : <h2 tabIndex={-1} className="type-assistant-section outline-none">{t("Workflows")}</h2>}
       <WorkspaceStreamStatus live={live} />
     </div>
-    {!!service.pages?.length && <Button variant="quiet" isLoading={service.pages.some(q => q.isFetchingNextPage)}
-      onClick={() => { for (const q of service.pages ?? []) void q.fetchNextPage(); }}>{t("Load more")}</Button>}
+    {!!service.pages?.length && <Button variant="quiet" isLoading={service.pages.some(q => q.loading)}
+      onClick={() => service.pages?.forEach(q => q.load())}>
+      {service.pages.every(q => q.search) ? t("Check for more results") : t("Load more")}
+    </Button>}
     {page.run ? current && current.info.work_item_id === page.run
       ? <RunPage key={page.run} step={page.step} onStep={step => open({ ...page, step })} service={service} current={current} workspace={workspace} people={data.people} /> : unavailable
       : detail ? v && (selected || builtin) ? <Detail service={service} version={v} page={page} open={open}
@@ -398,8 +400,9 @@ function WorkflowContent({ service, page, open, access, workspace, live }: PageP
   </section>;
 }
 
-export default function Workflows({ board, role, writable, work, initial, organization }: {
-  board: Board; organization?: string; role?: string; writable: boolean; work: WorkspacePages & { rows: Item[] }; initial?: string | null;
+export default function Workflows({ board, role, member, writable, work, initial, organization }: {
+  board: Board; organization?: string; role?: string; member: string | null; writable: boolean;
+  work: WorkspacePages & ListQuery<Item>; initial?: string | null;
 }) {
   useUiTranslation();
   const { contract, builtin, version, run, step, example } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
@@ -413,7 +416,8 @@ export default function Workflows({ board, role, writable, work, initial, organi
   const top = useRef<HTMLDivElement>(null);
   const previous = useRef<Page>({});
   const live = useWorkspaceStream(board, initial);
-  const service = useWorkflows(board, page, work.isError && !work.isFetchNextPageError ? [] : work.rows, organization);
+  const runs = useWorkflowList(work, !run && !builtin, item => !!item.contract && (!contract || item.contract.contract_id === contract));
+  const service = useWorkflows(board, page, work.isError && !work.isFetchNextPageError ? [] : runs.rows, organization);
   // A list can paint before its rows. Restore the specific trigger when its
   // section is ready, without taking focus again on a background refresh.
   const focused = useRef<string | undefined>(undefined);
@@ -435,10 +439,10 @@ export default function Workflows({ board, role, writable, work, initial, organi
     if (!step) target.focus();
   });
   if (live === "refused") return <p role="alert">{t("You don’t have access to this workspace or action.")}</p>;
-  const pages = [...(service.pages ?? []), ...(!page.run && !page.builtin && work.hasNextPage && !work.isError ? [work] : [])];
+  const pages = [...(service.pages ?? []), ...runs.more];
   const manage = writable && (role === "owner" || role === "admin");
   const recent = work.isPending || work.isError
     ? { loading: work.isPending, error: workflowError(work.error), retry: () => retryWorkspaceRead(work) } : undefined;
-  return <div ref={top}><WorkflowPages live={live} workspace={board.workspace} service={{ ...service, pages, recent }} page={page} open={open}
+  return <div ref={top}><WorkflowPages live={live} workspace={board.workspace} service={{ ...service, member, pages, recent }} page={page} open={open}
     access={{ manage, write: manage || (writable && role === "member") }} /></div>;
 }

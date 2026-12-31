@@ -18,3 +18,38 @@
     var(--color-foreground)
   );
 }
+
+@media (max-height: 36rem) and (width < 28rem) {
+  .workspace-question > div {
+    gap: 0.375rem;
+  }
+  .workspace-question legend,
+  .workspace-question label:has(textarea) > span {
+    @apply sr-only;
+  }
+  .workspace-question textarea {
+    min-height: 3rem;
+  }
+}
+
+@media (min-width: 28rem) and (max-height: 42rem) {
+  .workspace-question > div {
+    display: grid;
+    grid-template-columns: minmax(0, 3fr) minmax(10rem, 2fr);
+    grid-template-rows: auto minmax(0, auto) minmax(0, 1fr) auto;
+  }
+  .workspace-question > div > [role="region"] {
+    grid-area: 1 / 1 / -1 / 2;
+    max-height: none;
+    border-bottom: 0;
+    border-inline-end: 1px solid var(--color-hairline);
+  }
+  .workspace-question > div > form {
+    grid-area: 3 / 2;
+  }
+  .workspace-question [data-dialog-footer] {
+    grid-area: 4 / 2;
+    margin-inline: 0;
+    padding-inline: 0;
+  }
+}

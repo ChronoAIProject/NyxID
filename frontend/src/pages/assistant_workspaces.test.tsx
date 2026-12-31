@@ -2016,6 +2016,27 @@ it("offers a returned page of workflows and stops at the end", async () => {
   expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
 });
 
+it("pauses after five pages of unrelated work and can look further for a run", async () => {
+  enableWorkflows();
+  location.workflows = 1;
+  const { info, title } = workflowExamples(workspace).runs[0]!;
+  const pages: number[] = [];
+  mapResponses((view, params) => {
+    if (view !== "work") return;
+    const page = Number(params.get("cursor"));
+    pages.push(page);
+    return page === 6 ? { items: [{ ...entry, id: info.work_item_id, title, contract: { ...info, head: info.head.number } }] }
+      : { items: [entry], next_cursor: String(page + 1) };
+  });
+  show();
+  const search = await screen.findByRole("button", { name: "Check for more results" });
+  expect(pages).toEqual([0, 1, 2, 3, 4, 5]);
+  expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+  await userEvent.click(search);
+  expect(await screen.findByText(title)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Check for more results" })).toBeNull();
+});
+
 it("keeps a failed task list cursor out of Workflows", async () => {
   enableWorkflows();
   mapResponses((view, params) => {

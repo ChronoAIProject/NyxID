@@ -72,7 +72,11 @@ async function open(page: Page, theme: string, language = "en", target?: string,
       if (url.searchParams.get("item") === decision.work_item_id) {
         const start = "## Publish the reading room guide?\n\nThe revised guide includes weekend hours and directions to the accessible entrance.\n\n" +
           "| Check | Result |\n| --- | --- |\n| Opening hours | Verified |\n| Links | Passed |\n\n" +
-          "> The new directions are clear. The guide is ready to publish.\n\n### Review notes\n\n";
+          "> The new directions are clear. The guide is ready to publish.\n\n### Review notes\n\n" +
+          "- The weekend schedule matches the notice at the front desk.\n- The map shows a step-free route from the courtyard.\n" +
+          "- The booking link opens the correct form.\n\n### Revised guide\n\n" +
+          "On weekends, enter through the courtyard. The reading room is on the ground floor, just past the information desk.\n\n" +
+          "You can use the open tables without a reservation. For group study, book a room before your visit.\n\n";
         const end = "\n\nEnd of review.";
         const text = start.padEnd(16_000 - end.length, "The guide lists the facilities on each floor and explains how to reserve a room.\n\n") + end;
         if (url.searchParams.get("view") === "item") return Response.json({
@@ -95,6 +99,7 @@ async function open(page: Page, theme: string, language = "en", target?: string,
         case "contract_graph": return Response.json(current!.graph);
         case "contract_history": return listing(current!.history);
         case "contract_verification": return Response.json(current!.verification);
+        case "waits": return listing([{ item: decision.work_item_id, id: decision.ask_id, kind: "question", to: decision.who }]);
         case "item": return Response.json({ id: current!.info.work_item_id, title: current!.title,
           key: "EX-1", goal: current!.title, status: "working", holds: [], blocked_by: [], acceptance_criteria: [] });
         case "work": return listing(runs.map(({ info, title }, i) => ({ id: info.work_item_id, key: "EX-" + i, title,
@@ -121,29 +126,37 @@ for (const width of [1440, 390]) test.describe(width + "px", () => {
     if (width === 390) await page.setViewportSize({ width, height: 640 });
     await open(page, "light");
     await page.getByRole("button", { name: /Reading room guide/ }).click();
-    await page.getByRole("button", { name: /Waiting for a decision/ }).click();
-    await page.getByRole("dialog").getByRole("link", { name: /EX-/ }).click();
+    await page.getByRole("link", { name: "Waiting for your decision" }).click();
     const dialog = page.getByRole("dialog", { name: "Answer" });
     const quote = dialog.getByRole("blockquote");
     await expect(quote).toContainText("ready to publish");
     await expect(dialog.getByRole("table")).toBeVisible();
     await page.evaluate(() => document.fonts.ready);
-    const height = await quote.evaluate(el => {
-      let region = el.parentElement;
-      while (region && getComputedStyle(region).overflowY !== "auto") region = region.parentElement;
-      return (region?.clientHeight ?? 0) / window.innerHeight;
-    });
-    expect(height).toBeGreaterThanOrEqual(0.6);
+    const question = dialog.getByRole("region", { name: "Question" });
     const actions = dialog.getByRole("button", { name: /^(Approve|Stop|Back|Answer)$/ });
     await expect(actions).toHaveCount(4);
-    for (const button of await actions.all()) await expect(button).toBeInViewport({ ratio: 1 });
+    const checkLayout = async () => {
+      expect(await question.evaluate(el => el.clientHeight / window.innerHeight)).toBeGreaterThanOrEqual(0.6);
+      for (const button of await actions.all()) await expect(button).toBeInViewport({ ratio: 1 });
+    };
+    await checkLayout();
     if (process.env.NYX_REVIEW_SHOTS) await page.screenshot({
       path: join(process.env.NYX_REVIEW_SHOTS, `decision-${width}.png`), animations: "disabled",
     });
-    await dialog.getByText("End of review.").scrollIntoViewIfNeeded();
-    for (const button of await actions.all()) await expect(button).toBeInViewport({ ratio: 1 });
+    const end = question.getByText("End of review.");
+    await end.scrollIntoViewIfNeeded();
+    await expect(end).toBeInViewport({ ratio: 1 });
+    await checkLayout();
+    if (width === 390) {
+      await page.setViewportSize({ width: 320, height: 480 });
+      await checkLayout();
+      await page.setViewportSize({ width: 844, height: 390 });
+      await checkLayout();
+    }
     await dialog.getByRole("button", { name: "Approve", exact: true }).click();
     await expect(dialog.getByRole("button", { name: "Answer" })).toBeEnabled();
+    await dialog.getByRole("button", { name: "Back" }).click();
+    await expect(page.getByRole("heading", { name: "Publish the reading room guide?" })).toHaveCount(1);
   });
 
   for (const theme of ["light", "dark"]) test("published harness and human decision in " + theme, async ({ page }) => {
@@ -254,11 +267,11 @@ for (const width of [1440, 390]) test.describe(width + "px", () => {
     await screen("refused");
     await button("Workflows").click();
     await button(/Reading room guide/).click();
-    await expect(button(/Waiting for a decision/)).toBeVisible();
+    await expect(page.getByRole("link", { name: "Waiting for your decision" })).toBeVisible();
     await expect(page).toHaveURL(/run=wrk_/);
     await expect(page.getByRole("heading", { name: "Reading room guide" })).toBeVisible();
     await screen("run");
-    await expect(button(/Waiting for a decision/)).toHaveClass(/border-ask/);
+    await expect(button(/Decide.*Continues with .*Approve/)).toHaveClass(/border-ask/);
     await button(/Review the draft.*Superseded/).press("Enter");
     await expect(page.getByText("Add the opening hours.")).toBeVisible();
     await screen("evidence");
