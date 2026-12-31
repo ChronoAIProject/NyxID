@@ -103,7 +103,7 @@ export const workspaceResponseSchema = z.object({
   revision: z.number().int().nonnegative(),
   config: workspaceConfigSchema.nullable(),
 });
-const amount = z.number().int().nonnegative().nullable();
+const amount = z.number().int().nullable();
 const analyticsPointSchema = z.object({
   bucket: z.iso.datetime({ offset: true }),
   value: amount,

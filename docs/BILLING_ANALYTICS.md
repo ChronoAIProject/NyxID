@@ -196,6 +196,14 @@ are quiet and legends use small color dots. Hover markers and tooltips expose ex
 values; unknown costs still leave gaps. Every gradient is scoped to its chart
 instance so duplicated panels render independently.
 
+Sandbox CPU, memory and disk corrections can land on a later UTC day.
+A day with only a return has negative units and costs, including wallet and
+grant shares. Counts of requests, events and tokens remain nonnegative.
+Each period, service and account includes those signed amounts in its net
+total. A pie with a negative category displays horizontal bars for that
+response. Combined charts stack positive and negative bars separately.
+A return counts as activity even when net usage is zero.
+
 Panels retain NyxID's shared card background, text, border, radius, shadow, and
 heading styles in both themes. Chart colors cannot recolor cards, headers, or
 controls. The same rendering applies to existing views, new panels, and all three

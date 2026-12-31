@@ -238,6 +238,12 @@ False means the included meters have finished funding, independent of Lago
 acknowledgement. It does not guarantee all turn activity has arrived or
 make historical rate estimates exact. An absent flag gives no settlement signal.
 
+The personal usage page includes signed Sandbox corrections on their posting
+day and sums them with earlier charges for the selected period. A negative
+funding source is shown as an amount without a percentage or bar width.
+An unpriced return makes the total unavailable because the known subtotal
+could exceed the eventual charge.
+
 Owner usage groups sum the same exact credit values as the billing rows.
 `credits` is the known subtotal and `unpriced_rows` counts detail rows with an
 unknown price. Model requests, input, cached input, output and tool calls use
