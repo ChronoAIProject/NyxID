@@ -249,3 +249,28 @@ it("renders each structured channel identity on its own event row", () => {
     "Verified your Telegram account on @CakeBot",
   ]);
 });
+
+it("renders a localized workspace request with its exact answer link in the transcript", async () => {
+  const id = "0".repeat(26);
+  const ask = {
+    workspace: `wsp_${id}`, ask: `ask_${id}`, item: `wrk_${id}`, count: 2,
+    sender: "A workspace agent", sender_fallback: true, title: "Studio", kind: "review",
+    question: "Review the result", shortened: false,
+  };
+  const source = { ...message("event", "Legacy text https://outside.test"), workspaceAsk: ask };
+  const view = render(<NyxBotEventNotice message={source} />);
+  expect(screen.getByText("Review the result")).toBeVisible();
+  expect(screen.getByText("2 requests need you")).toBeVisible();
+  expect(screen.getByRole("link")).toHaveAttribute("href",
+    `/assistant/workspaces?workspace=wsp_${id}&item=wrk_${id}&ask=ask_${id}`);
+  await act(async () => { await appI18n.changeLanguage("zh-TW"); });
+  expect(screen.getByText("審核結果")).toBeVisible();
+  expect(screen.getByRole("note")).toHaveTextContent("一位工作區代理程式");
+  view.rerender(<NyxBotEventNotice message={{ ...source, workspaceAsk: {
+    ...ask, count: 1, item: null, kind: "question", question: "Which?", shortened: true,
+  } }} />);
+  expect(screen.getByText(/Which\?（已縮短）/)).toBeVisible();
+  expect(screen.getByRole("link")).toHaveAttribute("href",
+    `/assistant/workspaces?workspace=wsp_${id}&ask=ask_${id}`);
+  expect(screen.queryByText(/outside/)).toBeNull();
+});

@@ -12,6 +12,7 @@ import { challengeNavigationAction } from "./navigationHierarchy";
 import {
   extractUrlFromNotificationResponse,
   notificationLinkConfig,
+  openWorkspaceAsk,
   reportDeepLinkOpened,
   subscribeDirectLinkOpened,
 } from "./linking";
@@ -80,6 +81,12 @@ export function useNotificationNavigation(
       }
     };
     const next = pending.current;
+    if (openWorkspaceAsk(new URL(next.url))) {
+      pending.current = null;
+      if (next.notificationId && getAuthAccountId() === next.accountId)
+        void onNotificationNavigated?.(next.notificationId);
+      return;
+    }
     let action = destinationAction();
     const supportedDestination = Boolean(action);
     if (!action) {

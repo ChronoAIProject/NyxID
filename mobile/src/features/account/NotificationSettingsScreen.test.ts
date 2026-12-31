@@ -98,6 +98,17 @@ test("approval default is one row with its value that opens an in-app menu", () 
   env.harness.unmount();
 });
 
+test("workspace reminders have a separate default-on chat switch", () => {
+  const env = setupSettingsScreen("./NotificationSettingsScreen.tsx", "NotificationSettingsScreen", {
+    nyxbotNotifications: { enabled: true, push: { workspace_ask_chat: true } },
+  });
+  const toggle = elements(env.row("Workspace requests in chat")).find((node) => node.type === "Switch")!;
+  assert.equal(toggle.props.value, true);
+  toggle.props.onValueChange(false);
+  assert.deepEqual(JSON.parse(JSON.stringify(env.pushPreferenceMutations)), [{ workspace_ask_chat: false }]);
+  env.harness.unmount();
+});
+
 test("NyxBot push switches appear only with the flag, one per kind, and save the whole set", () => {
   const off = setup(true, 1);
   assert.equal(

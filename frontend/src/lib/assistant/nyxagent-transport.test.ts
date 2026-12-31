@@ -277,6 +277,26 @@ describe("NyxAgent server-backed transport", () => {
     }
   });
 
+  it("keeps workspace request metadata through history and ignores invalid references", async () => {
+    const key = "1".repeat(26);
+    const ask = { workspace: `wsp_${key}`, ask: `ask_${key}`, kind: "question", count: 1,
+      question: "Where?", title: "Studio", sender: "Rae", shortened: false };
+    const page = history();
+    page.messages = [ask, { ...ask, ask: "bad&item=other" }].map((workspace_ask, i) =>
+      nyxAgentMessageSchema.parse({
+        id: `event-${i}`, seq: i + 1, turn_id: `turn-${i}`, role: "event",
+        origin: "event", text: "Legacy question", status: "completed", error_code: null,
+        created_at: start, activities: [], attachments: [], turn_metadata: { workspace_ask },
+      }));
+    globalThis.__nyxidAssistantHttpMock = () => json(page);
+    const transport = new NyxAgentTransport();
+    await transport.history(id);
+    const messages = transport.session(id).messages;
+    expect(messages[0]?.workspaceAsk).toEqual(ask);
+    expect(messages[1]?.workspaceAsk).toBeUndefined();
+    expect(messages[1]?.content).toBe("Legacy question");
+  });
+
   it("renders a shielded voice link publication as a completed message without pending UI", async () => {
     const page = history();
     const link = "https://nyxid.ai/connect/bot/nyx_bcl_example";

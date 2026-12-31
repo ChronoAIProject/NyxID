@@ -179,8 +179,32 @@ pub struct WorkspaceAgentLabel {
     pub end: u32,
 }
 
+/// Display data for an owner's private event. No delivery or membership identifiers.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WorkspaceAskNotice {
+    pub workspace: String,
+    pub item: Option<String>,
+    pub ask: String,
+    pub count: u32,
+    pub kind: String,
+    pub sender: String,
+    pub title: String,
+    pub question: String,
+    pub shortened: bool,
+    pub sender_fallback: bool,
+    pub title_fallback: bool,
+}
+
+impl std::fmt::Debug for WorkspaceAskNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspaceAskNotice").finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TurnMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_ask: Option<Box<WorkspaceAskNotice>>,
     /// Original addressed post for an action approved in a later group turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_source_id: Option<String>,

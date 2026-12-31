@@ -107,7 +107,7 @@ async fn pm_f2_a_never_returning_provider_has_a_bounded_sweep_and_cannot_block_s
     );
     let source = include_str!("../handlers/assistant_team.rs");
     assert!(
-        source.contains("assistant_notification_service::spawn_worker(state.clone())"),
+        source.split_whitespace().collect::<String>().contains("assistant_notification_service::spawn_worker(state.clone(),&super::nyxbot::chats::WorkspacePosts"),
         "push must have its own task"
     );
     assert!(
@@ -774,7 +774,7 @@ async fn pm_g2_timeout_and_error_release_the_lease_without_clearing_a_successor(
     let f = fixture("pm_g2_lease_cleanup").await;
     let db = &f.state.db;
     let entered = std::sync::atomic::AtomicBool::new(false);
-    let result = with_worker_lease(db, std::time::Duration::from_secs(1), async {
+    let result = with_worker_lease(db, "push", std::time::Duration::from_secs(1), async {
         entered.store(true, Ordering::SeqCst);
         std::future::pending::<AppResult<()>>().await
     })
@@ -785,24 +785,30 @@ async fn pm_g2_timeout_and_error_release_the_lease_without_clearing_a_successor(
     );
     assert!(result.is_err());
     assert!(
-        acquire_worker(db, "next-after-timeout").await.unwrap(),
+        acquire_worker(db, "push", "next-after-timeout")
+            .await
+            .unwrap(),
         "another worker must acquire immediately"
     );
     db.collection::<Document>(PUSH_WORKER_STATE)
         .delete_one(doc! {"_id": "push"})
         .await
         .unwrap();
-    let result = with_worker_lease(db, std::time::Duration::from_secs(5), async {
+    let result = with_worker_lease(db, "push", std::time::Duration::from_secs(5), async {
         Err(AppError::Internal("injected work failure".into()))
     })
     .await;
     assert!(result.is_err());
-    assert!(acquire_worker(db, "next-after-error").await.unwrap());
+    assert!(
+        acquire_worker(db, "push", "next-after-error")
+            .await
+            .unwrap()
+    );
     db.collection::<Document>(PUSH_WORKER_STATE)
         .delete_one(doc! {"_id": "push"})
         .await
         .unwrap();
-    let result = with_worker_lease(db, std::time::Duration::from_secs(5), async {
+    let result = with_worker_lease(db, "push", std::time::Duration::from_secs(5), async {
         db.collection::<Document>(PUSH_WORKER_STATE)
             .update_one(doc! {"_id": "push"}, doc! {"$set": {"token": "successor"}})
             .await

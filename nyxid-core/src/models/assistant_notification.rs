@@ -66,16 +66,18 @@ pub enum SourceType {
     /// or its public provider thread id for organization routes.
     ChannelChat,
     AgentGrants,
+    WorkspaceAsk,
     CollaborationGroup,
     Trigger,
 }
 
 impl SourceType {
-    pub const ALL: [SourceType; 6] = [
+    pub const ALL: [SourceType; 7] = [
         Self::Conversation,
         Self::Group,
         Self::ChannelChat,
         Self::AgentGrants,
+        Self::WorkspaceAsk,
         Self::CollaborationGroup,
         Self::Trigger,
     ];
@@ -86,6 +88,7 @@ impl SourceType {
             Self::Group => "group",
             Self::ChannelChat => "channel_chat",
             Self::AgentGrants => "agent_grants",
+            Self::WorkspaceAsk => "workspace_ask",
             Self::CollaborationGroup => "collaboration_group",
             Self::Trigger => "trigger",
         }
@@ -96,12 +99,25 @@ impl SourceType {
     }
 }
 
+/// Stored only on isolated workspace notices. The source id is the workspace.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkspaceAsk {
+    pub runtime: String,
+    pub member: String,
+    pub ask: String,
+    pub revision: i64,
+    #[serde(default)]
+    pub item: Option<String>,
+}
+
 /// Identifiers of what the row is about. Purge paths delete by these
 /// nested fields (`source.conversation_id`, `source.group_id`, ...).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct NotificationSource {
     #[serde(rename = "type")]
     pub source_type: SourceType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_ask: Option<WorkspaceAsk>,
     /// Conversation, group, channel chat or trigger identity visible to the recipient.
     pub id: String,
     #[serde(default)]
