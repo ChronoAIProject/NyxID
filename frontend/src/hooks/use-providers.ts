@@ -110,6 +110,7 @@ export function useConnectApiKey() {
 }
 
 export function useInitiateOAuth() {
+  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (
       input:
@@ -189,6 +190,12 @@ export function useInitiateOAuth() {
       return api.get<OAuthInitiateResponse>(
         `/providers/${params.providerId}/connect/oauth${suffix}`,
       );
+    },
+    // An ended grant turns the same row into "Reconnect".
+    onError: (_error, input) => {
+      if (typeof input !== "string" && input.allowImages) {
+        void queryClient.invalidateQueries({ queryKey: ["keys"] });
+      }
     },
   });
 }

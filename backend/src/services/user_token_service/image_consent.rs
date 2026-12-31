@@ -67,7 +67,7 @@ async fn account(provider: &ProviderConfig, token: &str) -> AppResult<String> {
 
 fn reconnect() -> AppError {
     AppError::BadRequest(
-        "The shared connection has expired. Use the regular reconnect option first.".into(),
+        "The shared connection has expired. Choose Reconnect first, then allow images.".into(),
     )
 }
 
@@ -91,13 +91,14 @@ async fn refresh(
         if !matches!(token.status.as_str(), "active" | "expired")
             || (expired && token.refresh_token_encrypted.is_none())
         {
+            transition_legacy_keys_from_stored_token_state(db, &token, None).await?;
             return Err(reconnect());
         }
         if token.credential_user_id != app.credential_user_id {
             return Err(changed());
         }
         // Delegation can rotate the shared token without updating the key copies.
-        refresh_provider_token_with_runtime(
+        match refresh_provider_token_with_runtime(
             db,
             keys,
             &token,
@@ -105,13 +106,17 @@ async fn refresh(
             true,
         )
         .await
-        .map_err(|error| match error {
-            AppError::ProviderConnection {
+        {
+            Err(AppError::ProviderConnection {
                 reason: ProviderConnectionFailure::Ended,
                 ..
-            } => reconnect(),
-            other => other,
-        })?;
+            }) => {
+                // As in the proxy, every older copy of an ended grant shows Reconnect.
+                transition_legacy_keys_from_stored_token_state(db, &token, None).await?;
+                return Err(reconnect());
+            }
+            other => other?,
+        };
         let current = load_provider_token(db, &token.id).await?;
         if current.state_version != token.state_version
             || current.status != "active"

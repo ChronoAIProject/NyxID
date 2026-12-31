@@ -738,7 +738,7 @@ async fn newer_shared_token_is_used_without_replaying_an_old_refresh() {
 
 #[tokio::test]
 async fn dead_shared_token_points_to_ordinary_reconnect_without_using_the_key_copy() {
-    let (f, _, _) = idle_shared_connections().await;
+    let (f, _, second_key) = idle_shared_connections().await;
     f.app
         .db
         .collection::<UserProviderToken>(USER_PROVIDER_TOKENS)
@@ -750,7 +750,31 @@ async fn dead_shared_token_points_to_ordinary_reconnect_without_using_the_key_co
         .unwrap();
     let result = f.start(f.image_query(SCOPES)).await;
     assert!(
-        matches!(result, Err(AppError::BadRequest(reason)) if reason.contains("regular reconnect"))
+        matches!(result, Err(AppError::BadRequest(reason)) if reason.contains("Choose Reconnect"))
     );
     assert!(f.server.received_requests().await.unwrap().is_empty());
+    for id in [&f.key.id, &second_key] {
+        assert_eq!(get_api_key(&f.app.db, id).await.status, "refresh_failed");
+    }
+}
+
+#[tokio::test]
+async fn refused_shared_refresh_lets_every_copy_reconnect() {
+    let (f, _, second_key) = idle_shared_connections().await;
+    f.server.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(serde_json::json!({"error":"invalid_grant"})),
+        )
+        .mount(&f.server)
+        .await;
+    let result = f.start(f.image_query(SCOPES)).await;
+    assert!(
+        matches!(result, Err(AppError::BadRequest(reason)) if reason.contains("Choose Reconnect"))
+    );
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+    for id in [&f.key.id, &second_key] {
+        assert_eq!(get_api_key(&f.app.db, id).await.status, "refresh_failed");
+    }
 }

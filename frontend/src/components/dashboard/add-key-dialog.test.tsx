@@ -1520,7 +1520,7 @@ describe("AddKeyDialog — managed OAuth popup", () => {
       catalog_service_slug: "api-twitter",
       granted_scopes: ["tweet.read", "users.read", "tweet.write"],
     });
-    const reason = "The shared connection has expired. Use the regular reconnect option first.";
+    const reason = "The shared connection has expired. Choose Reconnect first, then allow images.";
     initiateOAuthMutateAsync.mockRejectedValue(new ApiError(400, {
       error: "bad_request", error_code: 1000, message: `Bad request: ${reason}`,
     }));
@@ -1530,8 +1530,8 @@ describe("AddKeyDialog — managed OAuth popup", () => {
     expect(await screen.findByText(reason)).toBeVisible();
     try {
       for (const [language, instruction] of [
-        ["zh-CN", "共享连接已过期。请先使用常规的重新连接选项。"],
-        ["zh-TW", "共用連線已過期。請先使用一般的重新連線選項。"],
+        ["zh-CN", "共享连接已过期。请先选择“重新连接”，然后再允许图片。"],
+        ["zh-TW", "共用連線已過期。請先選擇「重新連線」，然後再允許圖片。"],
       ] as const) {
         await act(async () => { await appI18n.changeLanguage(language); });
         expect(await screen.findByText(instruction)).toBeVisible();
