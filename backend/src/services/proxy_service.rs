@@ -3574,30 +3574,30 @@ async fn finish_resolution(
     };
     // Use the exact catalog revision that passed auto-provision checks.
     // Each revalidation loads it anew, before any credential materialization.
-    let catalog = async {
-        match eligible_auto_catalog(db, &user_service, effective_owner_id).await? {
-            Some(catalog) => Ok(Some(catalog)),
-            None => load_linked_catalog(db, &user_service).await,
-        }
-    };
-    let endpoint = async {
-        crate::services::service_history::collection::<UserEndpoint>(db, USER_ENDPOINTS)
-            .find_one(doc! { "_id": &user_service.endpoint_id })
-            .await?
-            .ok_or_else(|| {
-                tracing::error!(
-                    endpoint_id = %user_service.endpoint_id,
-                    "UserService references missing endpoint"
-                );
-                AppError::Internal("Data integrity error: endpoint not found".to_string())
-            })
-    };
     // Keep eligibility refusals ahead of endpoint errors.
     let (catalog, mut endpoint, no_requirement) = if let Some(route) =
         Box::pin(platform_route(db, &user_service, effective_owner_id)).await?
     {
         (Some(route.catalog), route.endpoint, true)
     } else {
+        let catalog = async {
+            match eligible_auto_catalog(db, &user_service, effective_owner_id).await? {
+                Some(catalog) => Ok(Some(catalog)),
+                None => load_linked_catalog(db, &user_service).await,
+            }
+        };
+        let endpoint = async {
+            crate::services::service_history::collection::<UserEndpoint>(db, USER_ENDPOINTS)
+                .find_one(doc! { "_id": &user_service.endpoint_id })
+                .await?
+                .ok_or_else(|| {
+                    tracing::error!(
+                        endpoint_id = %user_service.endpoint_id,
+                        "UserService references missing endpoint"
+                    );
+                    AppError::Internal("Data integrity error: endpoint not found".to_string())
+                })
+        };
         let (catalog, endpoint) = tokio::join!(Box::pin(catalog), endpoint);
         (catalog?, endpoint?, false)
     };
