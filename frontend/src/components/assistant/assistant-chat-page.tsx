@@ -3,7 +3,7 @@ import { sanitizeAssistantMessageContent } from "@/lib/assistant/chat-content";
 import { moodInputFor, settledReplyOf, useAgentMood } from "@/lib/assistant/use-agent-mood";
 import { usePublishAgentActivity } from "@/hooks/use-agent-activity";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
-import { conversationDisplayTitle } from "@/lib/assistant/channel-thread-presentation";
+import { connectedChannelApps, conversationDisplayTitle } from "@/lib/assistant/channel-thread-presentation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { cardSummary } from "@/lib/assistant/card-text";
 import { translateErrorMessage } from "@/lib/error-messages";
@@ -1447,6 +1447,7 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
                 <NewChatEmptyState
                   agent={headerAgent}
                   name={agentName}
+                  channels={panel ? undefined : connectedChannelApps(currentHeaderAgent)}
                   onWrite={reviewOnly || destroyed || channelPlatform ? undefined : () => setWriteRequest((value) => value + 1)}
                 />
               }

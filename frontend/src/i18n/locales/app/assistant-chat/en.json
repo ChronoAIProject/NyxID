@@ -67,6 +67,7 @@
   "Completed actions cannot be verified for this retry.": "Completed actions cannot be verified for this retry.",
   "Configure dictation": "Configure dictation",
   "Confirmed saves linked by NyxBot to this failure ({{saved}} of {{total}}).": "Confirmed saves linked by NyxBot to this failure ({{saved}} of {{total}}).",
+  "Connected channels": "Connected channels",
   "Connecting dictation…": "Connecting dictation…",
   "Connection for this message": "Connection for this message",
   "Continued after a restart.": "Continued after a restart.",

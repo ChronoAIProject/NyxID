@@ -88,7 +88,7 @@ vi.mock("@/hooks/use-feature-flag", () => ({
 vi.mock("@/hooks/use-media-query", () => ({ useMediaQuery: () => state.desktop }));
 vi.mock("@/hooks/use-nyxbot-agents", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/hooks/use-nyxbot-agents")>(),
-  useNyxBotAgents: () => ({ data: state.agentLoaded ? { agents: [{ ...agent, status: state.destroyed ? "destroyed" : "idle", can_use: !state.destroyed, access_mode_override: state.override, ...(state.orgViewer ? { owner_kind: "org", can_maintain: false } : {}), ...(state.shared ? { kind: "specialist", name: "researcher", share_role: "user" } : {}) }] } : undefined }),
+  useNyxBotAgents: () => ({ data: state.agentLoaded ? { agents: [{ ...agent, channels: [], status: state.destroyed ? "destroyed" : "idle", can_use: !state.destroyed, access_mode_override: state.override, ...(state.orgViewer ? { owner_kind: "org", can_maintain: false } : {}), ...(state.shared ? { kind: "specialist", name: "researcher", share_role: "user" } : {}) }] } : undefined }),
   selectedAgentOf: (rows?: unknown[]) => rows?.[0],
   nyxBotOf: (rows?: unknown[]) => rows?.[0],
   useNyxBotSettings: () => ({ data: { access_mode: state.mode, voice: state.savedVoice ? voicePreferences : null } }),

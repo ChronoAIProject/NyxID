@@ -837,6 +837,11 @@ decision controls. Layer transitions obey both reduced-motion settings.
 - **Fold on scroll.** Once the chat scrolls past the heading, it folds into a small pill at the column's
   top right with the agent's face, name and header buttons, and unfolds when the reader returns to the
   top.
+- **Empty chat.** A chat with no messages centres the agent's face, "New chat with {agent}", what the agent
+  can do and Write a message. When the agent has active channels, one quiet, centred line under the button
+  reads "Connected channels" with each app's glyph and name once, wrapping on narrow screens. It is text, not
+  a control: it names no bots, since messages written here stay in the app. Agents without channels, shared
+  agents and chats the person cannot write in leave it out (`connectedChannelApps`).
 - **Crews** use the same heading and show one help line under it: who messages go to, or how
   collaboration crews work.
 - **Replies.** In a chat with one agent, each reply starts beside the agent's 24px face in a 30px column
@@ -1613,6 +1618,7 @@ Get Started / Shortcuts = actionable setup steps inside the product. Quick Links
 | 2026-12-31 | The + menu names all four choices, and it, the header menus and the ownership lists grow out of their trigger (see Assistant sidebar, New crew window and Assistant motion) | User-requested. An organization crew no longer starts as a personal one, and a short growth from the trigger shows where a menu came from. Scoped to these menus; the shared menu components keep their motion. |
 | 2026-12-31 | The content column and the sidebar share one always-visible scrollbar, and the + menu lines up with Hide sidebar (see Assistant shell and Assistant sidebar) | User-requested. The sidebar had a wide bar while Home and crews hid theirs on macOS, so nothing showed that there was more to scroll. |
 | 2026-12-31 | Message boxes and Home's suggestions are flat by day: one fine border and a trace of contact shadow (see Composer and Assistant Home) | User-requested. The wide shadow read as heavy on white, the chips' extra ring doubled their border, and their row cut the shadow off. |
+| 2026-12-31 | A new chat names the agent's connected channels under Write a message (see Chat heading) | User-requested. The agent list already carries them, so nothing is fetched. Only app names show, so the line cannot read as a place to send to. |
 | 2026-11-28 | Sign-in and sign-up use the assistant's look in one split card with a dithered NyxID mark (see Sign-in pages) | Chloe chose it from the mockup over the public site's painting layout. The pages fit one screen with no scrollbar; a short window scales the form column instead. The approval pages keep their own look. |
 | 2026-11-27 | The assistant has its own scoped theme, fonts and full-size type (see Assistant themes and Assistant type) | Tokens and fonts are scoped to `html.assistant-display`, so Studio keeps its own look. The assistant renders at a 100% root so its type matches the mockup's px. Controls with fixed sizes carry `assistant-ui` and skip the shared icon-row padding. Parts of the mockup with no backing data stay out of the UI rather than showing invented data. |
 | 2026-11-27 | The assistant is designed for non-technical users (see Aesthetic Direction → Assistant workspace) | The audience is non-technical, so the assistant favours plain words, calm surfaces, one type and spacing scale, the system font for text and keyboard reach for every control. The designer picked each choice from side-by-side prototypes on the mockup at `designs/assistant-redesign/assistant-new.html`. |

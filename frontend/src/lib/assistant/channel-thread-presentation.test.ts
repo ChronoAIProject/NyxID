@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { appI18n } from "@/i18n";
-import { channelSourceGroups, channelSourceTitle, conversationDisplayTitle } from "./channel-thread-presentation";
+import { channelSourceGroups, channelSourceTitle, connectedChannelApps, conversationDisplayTitle } from "./channel-thread-presentation";
+import type { AssistantAgent } from "@/schemas/assistant-nyxagent";
 import type { Conversation } from "@/types/assistant";
 
 const thread: Conversation = {
@@ -11,6 +12,23 @@ const thread: Conversation = {
 };
 
 afterEach(async () => { await appI18n.changeLanguage("en"); });
+
+describe("connected channel apps", () => {
+  const link = (platform: string, status = "active") => ({ id: `${platform}-${status}`, platform, bot_label: "Private bot name", status });
+  const agent = { id: "agent", kind: "nyxbot", status: "idle", channels: [link("telegram-new"), link("slack"), link("telegram"), link("slack"), link("discord", "pending")] } as unknown as AssistantAgent;
+
+  it("names each active app once, without its bots", () => {
+    expect(connectedChannelApps(agent)).toEqual([{ platform: "telegram", name: "Telegram" }, { platform: "slack", name: "Slack" }]);
+    expect(connectedChannelApps({ ...agent, owner_kind: "org", can_use: true, can_maintain: false })).toHaveLength(2);
+  });
+
+  it("names none when nothing is active, or for agents that are shared, deleted or closed to the person", () => {
+    expect(connectedChannelApps({ ...agent, channels: [link("telegram", "error"), link("", "active")] })).toEqual([]);
+    expect(connectedChannelApps(undefined)).toEqual([]);
+    for (const change of [{ share_role: "user" }, { share_role: "manager" }, { status: "destroyed" }, { can_use: false }] as Partial<AssistantAgent>[])
+      expect(connectedChannelApps({ ...agent, ...change })).toEqual([]);
+  });
+});
 
 describe("channel thread presentation", () => {
   it("distinguishes creation times in the same minute without using last activity", () => {

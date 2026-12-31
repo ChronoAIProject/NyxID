@@ -67,6 +67,7 @@
   "Completed actions cannot be verified for this retry.": "无法为此次重试验证已完成的操作。",
   "Configure dictation": "配置口述",
   "Confirmed saves linked by NyxBot to this failure ({{saved}} of {{total}}).": "已确认 NyxBot 关联到此失败的保存操作（{{saved}} / {{total}}）。",
+  "Connected channels": "已连接的频道",
   "Connecting dictation…": "正在连接口述…",
   "Connection for this message": "此消息使用的连接",
   "Continued after a restart.": "重启后已继续。",

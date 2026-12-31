@@ -52,8 +52,10 @@ const state = vi.hoisted(() => ({
       }
     | undefined,
 }));
-const specialist = { id: "agent-researcher", kind: "specialist", name: "researcher", status: "idle", can_use: true };
-const nyxbot = { id: "agent-nyxbot", kind: "nyxbot", name: "NyxBot", status: "idle", can_use: true };
+const specialist = { id: "agent-researcher", kind: "specialist", name: "researcher", status: "idle", can_use: true,
+  channels: [{ id: "bot-1", platform: "slack", bot_label: "Research desk", status: "active" }] };
+const nyxbot = { id: "agent-nyxbot", kind: "nyxbot", name: "NyxBot", status: "idle", can_use: true,
+  channels: [{ id: "bot-2", platform: "telegram-new", bot_label: "Dannick's bot", status: "active" }, { id: "bot-3", platform: "discord", bot_label: "Old bot", status: "revoked" }] };
 const firstRun: AssistantOnboarding = {
   show_intro: true,
   suggestions_hidden: false,
@@ -215,6 +217,20 @@ it("keeps the composer stable across transcript updates and switches its draft w
   state.search = { c: "two" };
   rerender();
   expect(state.composer).toHaveBeenLastCalledWith("conv:two");
+});
+
+it("names the open agent's own connected channels in its empty chat, and follows the agent", () => {
+  const named = () => screen.queryAllByRole("list", { name: "Connected channels" }).flatMap((list) => [...list.children].map((item) => item.textContent));
+  state.search = { agent: nyxbot.id };
+  const rerender = mount();
+  expect(named()).toEqual(["Telegram"]);
+  expect(screen.queryByText(/Dannick's bot|Old bot/)).toBeNull();
+  state.search = { agent: specialist.id };
+  rerender();
+  expect(named()).toEqual(["Slack"]);
+  state.agentsLoading = true;
+  rerender();
+  expect(named()).toEqual([]);
 });
 
 it("does not take focus when Home loads, and New chat clears and focuses it on every press", () => {
