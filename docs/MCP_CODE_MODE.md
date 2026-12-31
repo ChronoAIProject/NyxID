@@ -443,14 +443,13 @@ JavaScript of NyxID. It checks that arguments are one JSON object and
 names an unknown tool in its error.
 
 The crate defines exactly two profiles. `Contract` uses the complete
-Contract limits table in the pinned crate unchanged, including 250,000,000
-fuel. That table is authoritative for workflow contracts. NyxID selects
+Contract limits table in the pinned crate unchanged. That table is authoritative for workflow contracts. NyxID selects
 `Code` for source, private programs and built-ins. The caller cannot
 select or override the profile.
 
 | Code resource | Inclusive limit | Scope |
 |---|---:|---|
-| Wasmi fuel | 250,000,000 | Each replay from the beginning |
+| Wasmi fuel | 2,000,000,000 | Each replay from the beginning |
 | Instance memory | 64 MiB | One instance |
 | Interpreter heap | 48 MiB | Within the 64 MiB |
 | Original source | 32 KiB | Before erasing types |
@@ -497,8 +496,11 @@ code loading, timers, shared memory or access to host objects.
    fails with `unsettled`.
 
 The fuel allowance starts afresh on **each replay**, including the cost of
-reconstructing the entire prefix. Save fuel and engine identity for each
-boundary. A history check runs the current engine against the recorded source,
+reconstructing the entire prefix. The host also adds up the fuel of all
+replays of one run and stops with `fuel_limit` above 10,000,000,000. The
+interpreter's main loop is charged for every instruction, so a simple loop
+costs far more fuel than its time suggests. Save fuel and engine identity
+for each boundary. A history check runs the current engine against the recorded source,
 input and bindings. It requires identical results, states and order,
 including open positions, exact requests, canonical arguments, answers,
 faults and logs. Compare fuel only when engine identities match.
@@ -511,7 +513,9 @@ new dispatch. A history check alone never invokes a tool.
 
 Run interpreter work in the server on blocking threads. Acquire a permit
 on a server-wide semaphore **before** scheduling the blocking work.
-Up to 8 executions run at once. At most 32 more wait for a permit for
+As many executions run at once as the server has CPU cores, at least 2
+and at most 8. One caller holds at most one permit, so the other programs of
+the same caller wait for their turn. At most 32 more wait for a permit for
 up to 5 seconds. A full queue or elapsed wait gives `capacity_limit`.
 Remove timed-out and cancelled waiters. A cancelled running job holds
 its permit until the blocking work really ends. Release it on every
@@ -539,7 +543,7 @@ limits survive waits and resumes. Section 8 owns the engine profile.
 | Tool name / arguments per call | 200 / 32,768 bytes | `invalid_arguments` |
 | Requests / parallel reads / active changes per run | 50 / 8 / 1 | `call_limit` or queue within this run |
 | Complete answer / sum including rejections, as compact JSON | 1,048,576 / 4,194,304 bytes | `answer_too_large` / `answers_too_large` |
-| Fuel per replay | 250,000,000 | `fuel_limit` |
+| Fuel per replay / sum of all replays of a run | 2,000,000,000 / 10,000,000,000 | `fuel_limit` |
 | Instance / included heap | 64 / 48 MiB | `memory_limit` |
 | Returned JSON value | 262,144 bytes | Return a marked prefix and original size |
 | Log including separators and cut mark | 16 lines and 1,024 bytes | Mark the cut and continue |
@@ -547,7 +551,8 @@ limits survive waits and resumes. Section 8 owns the engine profile.
 | Service call / active run including tool I/O | 30,000 / 120,000 ms | `time_limit` subject to section 5 |
 | Total elapsed time including approvals | 86,400 seconds | `expired` subject to section 5 |
 | Running / waiting per caller / open cards per workspace job | 4 / 10 / 1 | Section 2 |
-| Interpreter permits / queued per server / queue wait | 8 / 32 / 5 seconds | `capacity_limit` |
+| Interpreter permits per server / per caller | CPU cores, 2 to 8 / 1 | Wait in the queue |
+| Queued per server / queue wait | 32 / 5 seconds | `capacity_limit` |
 
 Charge actual replay time, including repeated computation, to active
 time. Pause active time during approval waits. Keep the original source
