@@ -20,15 +20,19 @@ export function creditHelp() {
   return t("Agents that run on their own AI plan use no credits. A charge that NyxID still has to count appears here a little later.");
 }
 
-export function creditNote(runs?: string, source?: Usage["credit_source"], tokens?: string) {
+export function creditNote(runs?: string, agent?: Usage) {
   if (!runs || runs === "0") return;
   const total = number(runs);
-  if (source === "pending") {
+  if (agent?.credit_source === "pending") {
+    if (agent.amount_unreported) {
+      return runs === "1" ? t("Amount not reported yet · 1 run") : t("Amount not reported yet · {{total}} runs", { total });
+    }
     return runs === "1" ? t("1 run not charged yet") : t("{{total}} runs not charged yet", { total });
   }
-  if (source !== "own_plan") {
+  if (agent?.credit_source !== "own_plan") {
     return runs === "1" ? t("1 run used no NyxID credits") : t("{{total}} runs used no NyxID credits", { total });
   }
+  const { tokens } = agent;
   if (!tokens || tokens === "0") {
     return runs === "1" ? t("Own AI plan · 1 run") : t("Own AI plan · {{total}} runs", { total });
   }

@@ -49,6 +49,8 @@
   "Allow creation of work": "Allow creation of work",
   "Allow guests": "Allow guests",
   "Already have a guild-runner.toml here? Copy only the [[agents]] parts into it and restart the runner.": "Already have a guild-runner.toml here? Copy only the [[agents]] parts into it and restart the runner.",
+  "Amount not reported yet · 1 run": "Amount not reported yet · 1 run",
+  "Amount not reported yet · {{total}} runs": "Amount not reported yet · {{total}} runs",
   "An administrator has to connect CMA to this workspace first.": "An administrator has to connect CMA to this workspace first.",
   "An agent": "An agent",
   "An organization administrator must approve this change.": "An organization administrator must approve this change.",

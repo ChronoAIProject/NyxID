@@ -49,6 +49,8 @@
   "Allow creation of work": "允许创建工作",
   "Allow guests": "允许访客",
   "Already have a guild-runner.toml here? Copy only the [[agents]] parts into it and restart the runner.": "这台电脑上已有 guild-runner.toml？只需将 [[agents]] 部分复制到该文件中，然后重启运行器。",
+  "Amount not reported yet · 1 run": "金额尚未上报 · 1 次运行",
+  "Amount not reported yet · {{total}} runs": "金额尚未上报 · {{total}} 次运行",
   "An administrator has to connect CMA to this workspace first.": "管理员必须先将 CMA 连接到此工作区。",
   "An agent": "一个智能体",
   "An organization administrator must approve this change.": "此更改须由组织管理员批准。",

@@ -5102,6 +5102,15 @@ it("keeps a mixed goal and all credit totals neutral and labels only the individ
   expect(screen.queryByText(/Incomplete · cost missing/)).toBeNull();
 });
 
+it("keeps reported CMA spend beside the count of runs still missing an amount", async () => {
+  activityPage((view, params) => view === "usage" && params.get("by") === "agent" ? Response.json({
+    counted_since: "2026-11-01T00:00:00Z",
+    items: [{ ...cmaCost, runs: "3", runs_of_unknown_cost: "2", spend_micros: "100000" }],
+  }) : undefined);
+  const note = await screen.findByText("Amount not reported yet · 2 runs");
+  expect(note.parentElement).toHaveTextContent("0.1 credits");
+});
+
 it("lets an already open Costs page read a CMA agent with the old credit source schema", () => {
   const previous = page(z.object({
     id: id("agt"), name: z.string(), key: z.string().nullish(),
