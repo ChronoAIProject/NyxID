@@ -321,6 +321,19 @@ pub(crate) async fn confirm(
     key: &str,
     form: Form,
 ) -> Result<(bool, Value)> {
+    let (accepted, job) = record_confirmation(state, p, key, form).await?;
+    if accepted {
+        apply::kick(state, &job.id);
+    }
+    Ok((accepted, progress(state, &job).await?))
+}
+
+async fn record_confirmation(
+    state: &AppState,
+    p: Person,
+    key: &str,
+    form: Form,
+) -> Result<(bool, Proposal)> {
     p.revalidate(state).await?;
     let key = Uuid::parse_str(key).map_err(|_| Error::Invalid)?;
     let body = canonical_digest(&json!(form));
@@ -428,10 +441,7 @@ pub(crate) async fn confirm(
             e
         }
     })?;
-    if accepted {
-        apply::kick(state, id);
-    }
-    Ok((accepted, progress(state, &job).await?))
+    Ok((accepted, job))
 }
 
 fn parts(h: &Proposal) -> Result<(&Creation, &CmaSetup)> {

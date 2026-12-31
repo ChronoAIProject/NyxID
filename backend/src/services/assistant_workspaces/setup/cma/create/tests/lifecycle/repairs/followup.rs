@@ -11,12 +11,9 @@ async fn before_reservation(t: &Case, retry: bool) -> Proposal {
     let mut body = form();
     body["parent"] = view["choices"][0]["parent"].clone();
     body["review"] = view["choices"][0]["review"].clone();
-    // Suppress only the automatic kick. The test takes the actual lease below.
-    let mut state = t.state.clone();
-    state.shutdown = Default::default();
-    let _ = state.shutdown.begin_drain();
-    let (accepted, job) = Box::pin(confirm(
-        &state,
+    // Take the lease between durable confirmation and the automatic kick.
+    let (accepted, job) = Box::pin(record_confirmation(
+        &t.state,
         t.p,
         &Uuid::new_v4().to_string(),
         serde_json::from_value(body).unwrap(),
@@ -24,8 +21,7 @@ async fn before_reservation(t: &Case, retry: bool) -> Proposal {
     .await
     .unwrap();
     assert!(accepted);
-    let id = job["job"].as_str().unwrap();
-    t.leased(id, doc! {"creation.steps.0.result":WS}).await
+    t.leased(&job.id, doc! {"creation.steps.0.result":WS}).await
 }
 
 #[tokio::test]
