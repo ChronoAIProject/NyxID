@@ -15,6 +15,12 @@ personal newest first, then organization membership order and newest within
 each organization. Custom `connection:<id>` groups are singletons. Unrelated
 providers/models never compete.
 
+An exact selection matching the current operation and connection needs no
+additional ranking. For unpinned calls, a personal target present in the
+eligible personal group can only be outranked by a personal connection.
+An absent or filtered target requires full discovery. Groups with fewer
+than two candidates need no saved order.
+
 Discovery reads organization connections in batches of up to 100 memberships,
 applying the requested catalog, connection IDs and enabled-state filters first.
 Only matching owners need display metadata and only inheriting memberships need

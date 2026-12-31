@@ -208,12 +208,67 @@ pub async fn resolve_implicit_for_request(
     Ok(None)
 }
 
+/// Exact selections have already been handled. Only candidates preceding
+/// the proposed service can affect this decision. Authorization of the
+/// operation and the final dispatch are independent of discovery.
+pub(super) async fn priority_candidates(
+    db: &Database,
+    owner: &str,
+    target: &UserService,
+    eligible: impl Fn(&UserService) -> bool,
+) -> AppResult<Vec<UserService>> {
+    let load = async |memberships: &[crate::models::org_membership::OrgMembership]| {
+        let rows = user_service_service::list_user_services_with_sources_selected_in_group(
+            db,
+            owner,
+            false,
+            false,
+            memberships,
+            user_service_service::ServiceSelection {
+                ids: None,
+                catalog_service_id: target.catalog_service_id.as_deref(),
+            },
+        )
+        .await?;
+        Ok::<Vec<_>, AppError>(
+            rows.into_iter()
+                .filter(|row| {
+                    !matches!(
+                        row.source,
+                        user_service_service::CredentialSource::Org { allowed: false, .. }
+                    )
+                })
+                .map(|row| row.service)
+                .filter(|row| row.catalog_service_id == target.catalog_service_id && eligible(row))
+                .collect(),
+        )
+    };
+
+    let mut candidates = if target.user_id == owner {
+        load(&[]).await?
+    } else {
+        Vec::new()
+    };
+    // A stale or filtered personal target proves nothing about the order.
+    // Rebuild the full group in that case, as for an organization target.
+    if !candidates.iter().any(|row| row.id == target.id) {
+        let memberships =
+            crate::services::org_service::list_memberships_for_member(db, owner, false).await?;
+        candidates = load(&memberships).await?;
+    }
+    order_candidates(db, owner, &mut candidates, None).await?;
+    Ok(candidates)
+}
+
 pub(super) async fn order_candidates(
     db: &Database,
     owner: &str,
     rows: &mut [UserService],
     selected_id: Option<&str>,
 ) -> AppResult<()> {
+    if rows.len() < 2 {
+        return Ok(());
+    }
     let order = preferences::get(db, owner)
         .await?
         .map(|row| row.ordered)

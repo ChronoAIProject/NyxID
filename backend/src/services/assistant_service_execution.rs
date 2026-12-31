@@ -623,7 +623,16 @@ async fn check_inner(
         args["acknowledgement_id"] = json!(id);
     }
     let selected = selection::selected(db, chat).await?;
-    if let Some(selected) = selected.as_ref()
+    let explicit = selected.as_ref().is_some_and(|row| {
+        row.get_str("connection_id") == Ok(connection_id)
+            && selection_matches(row, &service, &approval)
+            && row.get("operation").is_none_or(|bound| {
+                card_binding::operation_bson(operation).is_ok_and(|current| current == *bound)
+            })
+    });
+
+    if !explicit
+        && let Some(selected) = selected.as_ref()
         && let Ok(selected_id) = selected.get_str("connection_id")
     {
         let selected_service =
@@ -661,11 +670,7 @@ async fn check_inner(
             } else {
                 false
             };
-        if (same_group || selected_id == connection_id)
-            && !pool_fallback
-            && applies
-            && (selected_id != connection_id || !selection_matches(selected, &service, &approval))
-        {
+        if (same_group || selected_id == connection_id) && !pool_fallback && applies {
             let (reason, instructions) = match selected_service.as_ref() {
                 None => (
                     "selected_connection_unavailable",
@@ -688,14 +693,6 @@ async fn check_inner(
             });
         }
     }
-    let explicit = selected.as_ref().is_some_and(|row| {
-        row.get_str("connection_id") == Ok(connection_id)
-            && selection_matches(row, &service, &approval)
-            && row.get("operation").is_none_or(|bound| {
-                card_binding::operation_bson(operation).is_ok_and(|current| current == *bound)
-            })
-    });
-
     if !explicit && service.catalog_service_id.is_some() {
         let key = db
             .collection::<ApiKey>("api_keys")
@@ -711,51 +708,27 @@ async fn check_inner(
         .await?;
         let (allow_all_nodes, allowed_nodes) =
             super::org_agent_service::key_nodes(db, &key, request_access.as_deref()).await?;
-        let memberships =
-            super::org_service::list_memberships_for_member(db, &chat.user_id, false).await?;
-        let rows = super::user_service_service::list_user_services_with_sources_selected_in_group(
-            db,
-            &chat.user_id,
-            false,
-            false,
-            &memberships,
-            super::user_service_service::ServiceSelection {
-                ids: None,
-                catalog_service_id: service.catalog_service_id.as_deref(),
-            },
-        )
-        .await?;
         let inference = matches!(
             operation["kind"].as_str(),
             Some("inference" | "raw_inference")
         );
-        let mut candidates: Vec<_> = rows
-            .into_iter()
-            .filter(|row| {
-                !matches!(
-                    row.source,
-                    super::user_service_service::CredentialSource::Org { allowed: false, .. }
-                ) && (chat.turn_live || row.service.user_id == chat.user_id)
+        let candidates =
+            resolution::priority_candidates(db, &chat.user_id, &service, |candidate| {
+                (chat.turn_live || candidate.user_id == chat.user_id)
                     && (key.allow_all_services
-                        || allowed_services.contains(&row.service.id)
+                        || allowed_services.contains(&candidate.id)
                         || matches!(
                             operation["kind"].as_str(),
                             Some("raw_inference" | "legacy_inference")
                         ))
                     && (allow_all_nodes
-                        || row
-                            .service
+                        || candidate
                             .node_id
                             .as_ref()
                             .is_none_or(|id| allowed_nodes.contains(id)))
-                    && row.service.catalog_service_id == service.catalog_service_id
+                    && (candidate.id == connection_id || !pool_members.contains(&candidate.id))
             })
-            .map(|row| row.service)
-            .collect();
-        candidates.retain(|candidate| {
-            candidate.id == connection_id || !pool_members.contains(&candidate.id)
-        });
-        resolution::order_candidates(db, &chat.user_id, &mut candidates, None).await?;
+            .await?;
         for candidate in candidates {
             if candidate.id == connection_id {
                 break;
