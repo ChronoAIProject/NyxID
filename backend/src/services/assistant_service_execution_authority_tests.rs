@@ -1074,6 +1074,53 @@ async fn personal_model_revalidation_reloads_each_turn_and_fences_the_original_k
 }
 
 #[tokio::test]
+async fn shared_model_consent_rejects_confirmation_mode_change() {
+    use crate::services::{
+        assistant_settings_service as settings, org_agent_tests, shared_agent_tests,
+    };
+    let f = org_agent_tests::Fixture::new("shared_model_mode").await;
+    let agent = shared_agent_tests::publish(&f, false).await;
+    let (chat, id) = shared_agent_tests::shared_service_chat(&f, &agent).await;
+    assert!(is_shared_chat(&chat));
+    let db = &f.state.db;
+    let set_mode = async |mode| {
+        settings::update(
+            db,
+            &f.outsider,
+            settings::Update {
+                access_mode: Some(mode),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    };
+    set_mode(AccessMode::Autopilot).await;
+    let stored = connection_binding(db, &id, &chat.api_key_id).await.unwrap();
+    let consent = ModelConsent::Stored(stored.clone());
+    let (binding, _) = authority::admission_bindings(db, &chat, &id, &consent, false)
+        .await
+        .unwrap();
+    assert_eq!(binding, stored);
+    set_mode(AccessMode::Nyxmode).await;
+    assert_ne!(
+        connection_binding(db, &id, &chat.api_key_id).await.unwrap(),
+        stored
+    );
+    assert!(matches!(
+        authority::admission_bindings(db, &chat, &id, &consent, false).await,
+        Err(AppError::AssistantModelAuthorityChanged)
+    ));
+    db.drop().await.unwrap();
+}
+
+fn route_node(n: i32, catalog: &str, owner: &str) -> Document {
+    doc! {"_id": format!("route-{n}"),"node_id":format!("node-{n}"),
+    "service_id":catalog,"user_id":owner,"is_active":true,"priority":n,
+    "created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()}
+}
+
+#[tokio::test]
 async fn joined_execution_checks_current_user_credential_and_stored_consent() {
     use crate::services::user_api_key_service::{CreateApiKeyParams, create_api_key};
     let f = orchestrator_fixture("joined_user_credential").await;
@@ -1121,6 +1168,50 @@ async fn joined_execution_checks_current_user_credential_and_stored_consent() {
             .unwrap(),
         (stored.clone(), stored.clone())
     );
+    // The bounded join must fall back without losing the actor's credential
+    // or ignoring routes beyond the first 64 entries.
+    let nodes = db.collection::<Document>("node_service_bindings");
+    nodes
+        .insert_many((1..=65).map(|n| route_node(n, &catalog, &f.owner)))
+        .await
+        .unwrap();
+    let full = connection_binding(db, &id, &f.chat.api_key_id)
+        .await
+        .unwrap();
+    assert_ne!(full, stored);
+    assert!(
+        authority::model_bindings_match(db, &id, &f.chat, &[&full])
+            .await
+            .unwrap()
+    );
+    let overflow_consent = ModelConsent::Stored(full.clone());
+    authority::admission_bindings(db, &f.chat, &id, &overflow_consent, false)
+        .await
+        .unwrap();
+    nodes
+        .update_one(
+            doc! {"_id":"route-65"},
+            doc! {"$set":{"node_id":"last-replaced"}},
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        connection_binding(db, &id, &f.chat.api_key_id)
+            .await
+            .unwrap(),
+        full
+    );
+    assert!(matches!(
+        authority::admission_bindings(db, &f.chat, &id, &overflow_consent, false).await,
+        Err(AppError::AssistantModelAuthorityChanged)
+    ));
+    nodes.delete_many(doc! {"user_id":&f.owner}).await.unwrap();
+    assert_eq!(
+        connection_binding(db, &id, &f.chat.api_key_id)
+            .await
+            .unwrap(),
+        stored
+    );
     let keys = db.collection::<Document>("user_api_keys");
     keys.update_one(
         doc! {"_id":&credential.id},
@@ -1166,11 +1257,7 @@ async fn joined_model_inputs_preserve_binding_and_recheck_routes() {
         .await
         .unwrap();
     let nodes = db.collection::<Document>("node_service_bindings");
-    let node = |n: i32| {
-        doc! {"_id": format!("route-{n}"),"node_id":format!("node-{n}"),
-        "service_id":&catalog,"user_id":&f.owner,"is_active":true,"priority":n,
-        "created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()}
-    };
+    let node = |n| route_node(n, &catalog, &f.owner);
     nodes.insert_many([node(2), node(1)]).await.unwrap();
     let legacy = connection_binding(db, &id, key).await.unwrap();
     let before = authority::model_resolution_digest(db, &id, &f.chat)
