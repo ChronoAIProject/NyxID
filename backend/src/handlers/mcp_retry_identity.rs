@@ -5,6 +5,11 @@ use serde_json::{Value, json};
 /// the call; a non-string keeps the established nested/flat fallback behavior.
 pub(super) fn decode_arguments(wrapper: &Value) -> Result<Value, serde_json::Error> {
     if let Some(raw) = wrapper["arguments_json"].as_str() {
+        // Keep the interpreter's exact property names in both the retry
+        // identity and the handler's view of this prepared call.
+        if super::program::active() {
+            return serde_json::from_str::<program_engine::Data>(raw).map(|data| data.to_json());
+        }
         serde_json::from_str(raw)
     } else if let Some(nested) = wrapper.get("arguments") {
         Ok(nested.clone())

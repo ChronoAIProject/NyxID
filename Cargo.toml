@@ -1,5 +1,5 @@
 [workspace]
-members = ["backend", "nyxid-core", "cli", "cloud-auth", "mcp-demo", "nyxid-crypto", "service-adapters", "machine", "machine-updater", "permissions"]
+members = ["backend", "nyxid-core", "cli", "cloud-auth", "mcp-demo", "nyxid-crypto", "service-adapters", "machine", "machine-updater", "permissions", "crates/nyxid-code-mode"]
 resolver = "3"
 
 [workspace.package]

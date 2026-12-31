@@ -159,6 +159,7 @@ use crate::{
 pub const PLATFORM_POLICY: &str = "platform:operation-policy";
 pub(crate) const MCP_CODE_MODE: &str = "mcp:code-mode-v1";
 pub const CAPABILITIES: &[&str] = &[
+    MCP_CODE_MODE,
     super::catalog_spec_sync::GITHUB_FILE_WRITE,
     super::catalog_spec_sync::GITHUB_PR_WRITE,
     super::catalog_spec_sync::GITHUB_ACTIONS_WRITE,
@@ -1063,7 +1064,6 @@ async fn serving_report_for(
 
 fn known_capability(capability: &str) -> bool {
     CAPABILITIES.contains(&capability)
-        || (cfg!(test) && capability == MCP_CODE_MODE)
         || matches!(
             capability,
             AUTOMATION_COMPLETION | super::key_lifecycle::retirement::CAPABILITY

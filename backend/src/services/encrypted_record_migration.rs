@@ -78,6 +78,7 @@ enum Adapter {
     ChannelGuestReplyHandle,
     GeminiCallSignature,
     GuildRun,
+    McpProgramRun,
 }
 
 struct Entry {
@@ -441,6 +442,11 @@ const REGISTRY: &[Entry] = &[
         adapter: Adapter::GuildRun,
         fields: &["sealed"],
     },
+    Entry {
+        collection: "mcp_code_runs",
+        adapter: Adapter::McpProgramRun,
+        fields: super::mcp_code::record::FIELDS,
+    },
 ];
 
 /// Safe control-plane report: no database cursors, record IDs, ciphertext,
@@ -666,6 +672,13 @@ pub async fn status(db: &Database, keys: &EncryptionKeys) -> AppResult<Option<Re
             &row,
             REGISTRY
                 .iter()
+                .map(|entry| (entry.collection, entry.fields)),
+        )?,
+        Some("7bd787901a75413c9e977b24de985a910c4ccc48c65768bf33c9f25b980b5b4f") => project_labels(
+            &row,
+            REGISTRY
+                .iter()
+                .take_while(|entry| !matches!(entry.adapter, Adapter::McpProgramRun))
                 .map(|entry| (entry.collection, entry.fields)),
         )?,
         Some("5439cda004eda8391af25d41e83f7c8245c8a3e0b31e913e522d3c9f241baa3c") => project_labels(
@@ -1072,6 +1085,7 @@ async fn verify(
         Adapter::MetaConsentAssets => {
             Box::pin(super::channel_meta_service::asset_record::verify(keys, row)).await
         }
+        Adapter::McpProgramRun => Box::pin(super::mcp_code::record::verify(keys, row)).await,
         Adapter::GuildRun => {
             Box::pin(super::guild::record::verify(entry.collection, keys, row)).await
         }
@@ -1279,6 +1293,7 @@ async fn migrate(
             ))
             .await
         }
+        Adapter::McpProgramRun => Box::pin(super::mcp_code::record::rewrap(db, keys, row)).await,
         Adapter::GuildRun => {
             Box::pin(super::guild::record::rewrap(
                 entry.collection,
@@ -1310,6 +1325,9 @@ fn path<'a>(row: &'a Document, field: &str) -> Option<&'a Bson> {
     Some(value)
 }
 fn field_has_material(entry: &Entry, row: &Document, field: &str) -> bool {
+    if matches!(entry.adapter, Adapter::McpProgramRun) {
+        return !super::mcp_code::record::envelopes(row, field).is_ok_and(|items| items.is_empty());
+    }
     if matches!(entry.adapter, Adapter::ChannelGuestReplyHandle) {
         return row.get_str(field).is_ok_and(|thread| {
             thread.starts_with(super::channel_guest_access::relay::REPLY_HANDLE_PREFIX)
@@ -1503,7 +1521,10 @@ pub async fn lookup_finding(
     }
     let large = matches!(
         entry.adapter,
-        Adapter::GeneratedArtifact | Adapter::Attachment | Adapter::ToolResult
+        Adapter::GeneratedArtifact
+            | Adapter::Attachment
+            | Adapter::ToolResult
+            | Adapter::McpProgramRun
     );
     let _artifact_budget = if large {
         Some(
@@ -1685,7 +1706,10 @@ pub async fn advance(db: &Database, keys: &EncryptionKeys, generation: &str) -> 
     }
     let large = matches!(
         entry.adapter,
-        Adapter::GeneratedArtifact | Adapter::Attachment | Adapter::ToolResult
+        Adapter::GeneratedArtifact
+            | Adapter::Attachment
+            | Adapter::ToolResult
+            | Adapter::McpProgramRun
     );
     let _artifact_budget = if large {
         Some(

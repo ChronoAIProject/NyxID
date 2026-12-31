@@ -80,6 +80,15 @@ pub(crate) fn families() -> impl Iterator<Item = Family> {
                 "pending_callback.id",
                 "pending_callback.expires_at",
             ],
+            Adapter::McpProgramRun => &[
+                "owner_id",
+                "program.revision",
+                "input.revision",
+                "checkpoint.revision",
+                "replays",
+                "journal",
+                "final_answer.revision",
+            ],
             Adapter::Broker => &["user_id", "client_id", "secret_context_versions", "revoked"],
             Adapter::OAuthWebhook => &["created_by", "secret_context_versions"],
             _ => retained::source_companions(entry)
@@ -274,6 +283,7 @@ impl Family {
                 );
             }
             match self.entry.adapter {
+                Adapter::McpProgramRun => Box::pin(source.program_run(&mut out)).await,
                 Adapter::Credential
                 | Adapter::OAuthWebhook
                 | Adapter::Connection
@@ -364,6 +374,28 @@ impl Family {
 }
 
 impl Source<'_> {
+    async fn program_run(&self, out: &mut Observation) -> AppResult<()> {
+        for &label in self.family.entry.fields {
+            let items = crate::services::mcp_code::record::envelopes(self.row, label)?;
+            if items.is_empty() {
+                out.instances.push((label, Storage::Absent));
+            }
+            for data in items {
+                self.record(
+                    out,
+                    label,
+                    data.owner,
+                    &data.parts(),
+                    Marker::ImplicitV3,
+                    data.bytes,
+                    |_| Ok(()),
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "Every authenticated identity component is explicit at the codec call site"

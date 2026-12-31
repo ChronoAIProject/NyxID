@@ -2747,15 +2747,17 @@ curl http://localhost:3001/api/v1/mcp/config \
   -H "Authorization: Bearer <access_token>"
 ```
 
+Eligible callers can run inline programs through `nyx__run_code` directly or through `nyx__call_tool`. The [request](MCP_CODE_MODE.md#1-request-and-answer) supplies `code` and optionally `run`. Inner calls keep the original caller's permissions, approvals and prices.
+
 #### Tool search detail
 
 `nyx__search_tools` takes a nonempty `query`. When [code mode](MCP_CODE_MODE.md#11-switch-readiness-and-rollback) is ready and enabled for the caller, `tools/list` offers an optional `detail` argument.
 
 - `names` lists the matching tool names as objects with a `name` field.
-- `signatures` adds a [TypeScript argument type](MCP_CODE_MODE.md#6-discovery-and-signatures) in `signature` and the first sentence or line of `description` (up to 160 characters).
+- `signatures` adds a [TypeScript argument type](MCP_CODE_MODE.md#6-discovery-and-signatures) in `signature`, including the callable spelling for program tools, and the first sentence or line of `description` (up to 160 characters).
 - `full` is the default. It includes the input schema and connection details without a signature.
 
-Other values give an error that lists the three choices. The `mcp:code-mode` flag defaults off. This build does not advertise the capability. When unavailable, `tools/list` omits `detail` and search ignores it. Channel guests keep the existing full results within their grants.
+Other values give an error that lists the three choices. The `mcp:code-mode` flag defaults off. Serving replicas must support the capability. When unavailable, `tools/list` omits `detail` and search ignores it. Channel guests keep the existing full results within their grants.
 
 Both short levels explain how to pass `tool_name` and `arguments_json` to `nyx__call_tool` and how to get one tool's schema by searching its exact name with `detail: "full"`. They retain calling restrictions, including `executable: false`, `chat_access: acknowledgement_required`, `owner_kind: organization` and shared connection consent. Chat includes `chat_access_hint` when a returned row has restricted chat access, belongs to an organization or uses a shared connection.
 

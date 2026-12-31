@@ -95,6 +95,7 @@ pub mod login_client_context;
 pub mod login_code;
 pub mod login_grant;
 pub mod managed_execution;
+pub mod mcp_code_run;
 pub mod mcp_notification;
 pub mod mcp_session;
 pub mod mfa_factor;

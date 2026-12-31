@@ -16,7 +16,7 @@ must retain their established dimensions during rewrap.
 
 ## Registered fields
 
-The registry has 59 entries for 57 collections, with 59 implemented adapters
+The registry has 60 entries for 58 collections, with 60 implemented adapters
 and 0 Pending entries. Each row lists the exact BSON paths for one adapter.
 A collection may use separate adapters for different fields.
 
@@ -81,6 +81,7 @@ A collection may use separate adapters for different fields.
 | `guild_reviews` | `sealed` | [Organization workspace actions](../chat/14-guild.md#organization-ownership) | Implemented |
 | `workspace_templates` | `sealed` | [Workspace templates](../chat/14-guild.md#workspace-templates) | Implemented |
 | `workspace_requests` | `sealed` | [Workspace setup requests](../chat/14-guild.md#workspace-setup-requests) | Implemented |
+| `mcp_code_runs` | `program.ciphertext`, `input.ciphertext`, `checkpoint.ciphertext`, `replays[].ciphertext`, `journal[].payload.ciphertext`, `final_answer.ciphertext` | [Program journal](../MCP_CODE_MODE.md#10-storage-activity-and-audit) | Implemented |
 
 The workspace worker binds each envelope to the row, owner (the organization ID for an organization agent), share generation and purpose. On a running or settled run, `question_pending` identifies a sealed question to the person who gave the goal. Once the ask is confirmed the sealed pause replaces the question. The worker clears the envelope on consumption or termination.
 
@@ -232,6 +233,19 @@ the stored marker. Marker 3 requires authenticated v3. An absent marker permits
 the historical decoder only while legacy reads are enabled. BSON decoding,
 version-map validation and exact-source migration stay in services.
 [Crypto API](../../backend/src/crypto/record_field.rs) · [Storage orchestration](../../backend/src/services/record_field_service.rs)
+
+[MCP code mode](../MCP_CODE_MODE.md#10-storage-activity-and-audit) requires
+contextual writes. Both `mcp_code_runs` and `mcp_code_callers` have an
+`owner_id` index. The caller row holds quota metadata and keyed digests.
+Run fields `program`, `input`, `checkpoint`, `replays[]`, `journal[].payload`
+and `final_answer`
+each store a revision and binary ciphertext bound to the run, owner, field,
+position and revision. They cover source, input, name mappings, arguments,
+decisions, answers, logs and results. These transient fields have no legacy
+format. Migration verifies and rewraps each envelope against the exact source
+snapshot. The retirement census observes every retained envelope, including
+expired rows awaiting cleanup. A non-surviving key blocks retirement.
+Top-level fields use position zero. Replay and journal positions start at one.
 
 The dedicated connector store owns `oauth_states.pending_callback.encrypted_code` and its `context_version` marker under the [browser callback storage contract](../BROWSER_SSO_OPERATIONS.md#prepare-the-browser-origins). This transient field is outside the generic OAuth-state migration adapter’s registered paths. Retirement evidence includes retained callback payloads, including expired rows awaiting purge.
 

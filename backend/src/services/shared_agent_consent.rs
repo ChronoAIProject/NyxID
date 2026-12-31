@@ -303,7 +303,30 @@ async fn authorize_inner(
         created_at: now,
         updated_at: now,
     };
-    if let Err(error) = rows.insert_one(&row).await {
+    let inserted = if super::service_tool_outcome::program_active() {
+        let mut tx = super::transaction_service::begin_journaled(db).await?;
+        match rows.insert_one(&row).session(&mut tx).await {
+            Ok(inserted) => {
+                Box::pin(super::mcp_code::bind_card(
+                    &mut tx,
+                    nyxid_code_mode::Reason::SharedConnectionConsentRequired,
+                    &row.id,
+                    row.expires_at.ok_or_else(sharing::missing)?,
+                    false,
+                ))
+                .await?;
+                super::transaction_service::commit(&mut tx).await?;
+                Ok(inserted)
+            }
+            Err(error) => {
+                let _ = tx.abort_transaction().await;
+                Err(error)
+            }
+        }
+    } else {
+        rows.insert_one(&row).await
+    };
+    if let Err(error) = inserted {
         if super::service_pool_service::is_duplicate_key(&error) {
             let existing = rows.find_one(pending).await?.ok_or_else(|| {
                 AppError::Conflict("Consent changed concurrently; retry the request".into())
@@ -322,6 +345,13 @@ async fn activity_card(
 ) -> AppResult<Value> {
     super::assistant_activity_decision::bind(db, chat, "shared_consent", &row.id, false, None)
         .await?;
+    if let Some(expires_at) = row.expires_at.filter(|at| *at > Utc::now()) {
+        super::service_tool_outcome::pending_decision(
+            "shared_connection_consent_required",
+            &row.id,
+            expires_at,
+        );
+    }
     Ok(card(row))
 }
 

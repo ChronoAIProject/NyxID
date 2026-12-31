@@ -297,7 +297,7 @@ feature flags requires deployment readiness:
 | `channel:discord-gateway` | Relay socket ownership and gateway transport handoff; every transport writer must wait for relay shutdown before remote setup. The socket worker additionally requires live readiness at acquisition and renewal. |
 | `nyxbot:guest-audience-v1` | Global-only channel guest access with per-bot opt-in, rollout selection, and work revision checks. |
 | `approval:org-service-named-approvers-v1` | Organization service approver authoring. Effective enables, clear-that-enables and every approver-list PUT require activation and support from every live generation. |
-| `mcp:code-mode-v1` | This build includes [tool search detail](API.md#tool-search-detail) but does not advertise the capability. No scope can enable `mcp:code-mode` until the [whole surface](MCP_CODE_MODE.md#11-switch-readiness-and-rollback) is available on every serving replica. |
+| `mcp:code-mode-v1` | [Inline execution and search detail](MCP_CODE_MODE.md#11-switch-readiness-and-rollback) require support on every serving replica before enabling `mcp:code-mode`. |
 | `assistant:skillset-templates-v1` | Native skillset template Start and attachment writes; read-only overviews remain available. |
 | `assistant:model-policy` | Scoped model-policy writes, cohort activation and admitted model choices. See [NyxBot model policy](chat/14-model-policy.md). |
 | `assistant:workspace-plans-v1` | Require all replicas before accepting [connected app plans](API.md#workspace-plans-from-a-connected-app) or writing reviews with department text or an empty goal. Drain active app drafts and jobs before rollback. |
@@ -823,6 +823,12 @@ generation. Enrollments created before activation stay redeemable for their
 15-minute approval window. After activation, wait for pending hash-format
 enrollments to expire before reintroducing older binaries, or have those
 devices start enrollment again. See [device-code binding](device-code-binding.md).
+
+## MCP code mode
+
+The personal flag `mcp:code-mode` defaults off. Enabling it requires
+`mcp:code-mode-v1` across the serving fleet. Live execution and delivery
+recheck the same capability. See [code mode rollout](MCP_CODE_MODE.md#11-switch-readiness-and-rollback).
 
 ## MCP session identifier storage
 

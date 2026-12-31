@@ -10,6 +10,7 @@ COPY backend/Cargo.toml backend/Cargo.toml
 COPY cli/Cargo.toml cli/Cargo.toml
 COPY cloud-auth/Cargo.toml cloud-auth/Cargo.toml
 COPY nyxid-core/Cargo.toml nyxid-core/Cargo.toml
+COPY crates/nyxid-code-mode/Cargo.toml crates/nyxid-code-mode/Cargo.toml
 COPY service-adapters/Cargo.toml service-adapters/Cargo.toml
 COPY mcp-demo/Cargo.toml mcp-demo/Cargo.toml
 COPY nyxid-crypto/Cargo.toml nyxid-crypto/Cargo.toml
@@ -33,6 +34,7 @@ COPY --from=dependency-recipe /recipe/ ./
 RUN mkdir -p backend/src && echo "fn main() {}" > backend/src/main.rs \
     && mkdir -p cli/src && echo "fn main() {}" > cli/src/main.rs \
     && mkdir -p cloud-auth/src && echo "pub fn _stub() {}" > cloud-auth/src/lib.rs \
+    && mkdir -p crates/nyxid-code-mode/src && echo "" > crates/nyxid-code-mode/src/lib.rs \
     && mkdir -p nyxid-core/src && echo "pub fn _stub() {}" > nyxid-core/src/lib.rs \
     && mkdir -p service-adapters/src && echo "pub fn _stub() {}" > service-adapters/src/lib.rs \
     && mkdir -p mcp-demo/src && echo "fn main() {}" > mcp-demo/src/main.rs \

@@ -48,8 +48,9 @@ async fn set(
 }
 
 #[tokio::test]
-async fn code_mode_refuses_serving_and_all_enable_scopes_before_rollout() {
-    let (db, actor, org, _) = fixture().await;
+async fn code_mode_refuses_serving_and_all_enable_scopes_on_a_mixed_fleet() {
+    let (db, actor, org, sibling) = fixture().await;
+    remove_test_replica_capability(&db, &sibling, MCP_CODE_MODE).await;
     assert!(matches!(
         require_serving(&db, MCP_CODE_MODE).await,
         Err(AppError::SecurityReadinessUnavailable)

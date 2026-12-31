@@ -1,6 +1,9 @@
+mod code;
 mod github_reads;
 #[path = "mcp_lark_diagnostics.rs"]
 mod lark_diagnostics;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod program;
 #[path = "mcp_tool_results.rs"]
 mod retained_results;
 #[path = "mcp_retry_identity.rs"]
@@ -195,6 +198,7 @@ fn rpc_success(id: Option<serde_json::Value>, result: serde_json::Value) -> Resp
 }
 
 fn rpc_error(id: Option<serde_json::Value>, code: i32, message: &str) -> Response {
+    program::failure_message(message);
     let digest = result_digest(&serde_json::json!({"code": code, "message": message}));
     let mut response = axum::Json(JsonRpcResponse {
         jsonrpc: JSONRPC_VERSION.into(),
@@ -238,6 +242,9 @@ fn session_not_found(id: Option<serde_json::Value>) -> Response {
 
 /// MCP tool result (success or error are conveyed via `isError`, not JSON-RPC error).
 fn tool_result(id: Option<serde_json::Value>, text: &str, is_error: bool) -> Response {
+    if is_error {
+        program::failure_message(text);
+    }
     rpc_success(
         id,
         serde_json::json!({
@@ -503,6 +510,9 @@ fn chat_tool_result_with_outcome(
     is_error: bool,
     mut outcome: crate::models::assistant_conversation::ServiceToolOutcome,
 ) -> Response {
+    if is_error {
+        program::failure_message(text);
+    }
     if is_guest_chat(auth) {
         outcome.connection_id = None;
     }
@@ -703,6 +713,64 @@ fn tool_response_service_outcome(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn service_response(
+    state: &AppState,
+    auth: &McpAuthContext,
+    request_id: Option<serde_json::Value>,
+    endpoint: &mcp_service::McpToolEndpoint,
+    answer: program::ServiceToolResult,
+    chat_outcome: Option<crate::models::assistant_conversation::ServiceToolOutcome>,
+    diagnostic: Option<&crate::services::invocation_diagnostic_service::IssuedHandle>,
+    notify: bool,
+) -> Response {
+    let is_error = answer.is_error;
+    let (content, business_digest, projected_outcome) = if program::active() {
+        let digest =
+            result_digest(&serde_json::json!({"content":answer.content,"isError":is_error}));
+        program::capture(answer);
+        (Vec::new(), Some(digest), chat_outcome)
+    } else if crate::services::lark_base_attachment_read::candidate(endpoint) {
+        (answer.content, None, chat_outcome)
+    } else {
+        box_tool_future(|| {
+            retained_results::project_with_outcome(
+                state,
+                auth,
+                answer.content,
+                is_error,
+                chat_outcome,
+            )
+        })
+        .await
+    };
+    let mut result = if notify {
+        content_result_with_notifications_and_outcome_and_diagnostic(
+            request_id,
+            content,
+            is_error,
+            vec![serde_json::json!({
+                "jsonrpc": JSONRPC_VERSION,
+                "method": "notifications/tools/list_changed",
+            })],
+            projected_outcome.as_ref(),
+            diagnostic,
+        )
+    } else {
+        content_result_with_outcome_and_diagnostic(
+            request_id,
+            content,
+            is_error,
+            projected_outcome.as_ref(),
+            diagnostic,
+        )
+    };
+    if let Some(digest) = business_digest {
+        result.extensions_mut().insert(digest);
+    }
+    result
+}
+
 fn classify_service_tool_response(
     response: &mut Response,
     is_policy_refusal: bool,
@@ -892,8 +960,8 @@ async fn service_tool_content(
             None,
         );
     }
-    let resource_note = if let (Some(chat), Some(read)) =
-        (auth.chat.as_ref(), response.resources.as_ref())
+    let resource_note = if !program::active()
+        && let (Some(chat), Some(read)) = (auth.chat.as_ref(), response.resources.as_ref())
     {
         match crate::services::assistant_resource_service::annotations(&state.db, chat, read).await
         {
@@ -922,6 +990,8 @@ async fn service_tool_content(
     let Some(media) = response.media.as_ref().filter(|_| !is_error) else {
         let text = if is_error {
             response.service_error_text()
+        } else if program::active() {
+            response.text
         } else {
             let evidence = auth.chat.as_ref().and_then(|_| {
                 response.resources.as_ref().and_then(|read| {
@@ -1176,6 +1246,8 @@ fn untracked_discovery_allowed(name: Option<&str>) -> bool {
 /// limits, and audit attribution.
 #[derive(Debug, Clone)]
 struct McpAuthContext {
+    code_identity: Option<code::Identity>,
+    permission_source: Option<std::sync::Arc<program::PermissionSource>>,
     connection_cancellation: tokio_util::sync::CancellationToken,
     execution_permission:
         Option<std::sync::Arc<crate::services::execution_permission_dispatch::RequestContext>>,
@@ -1258,6 +1330,8 @@ impl McpAuthContext {
     fn user(user_id: String, auth_method: AuthMethod) -> Self {
         Self {
             connection_cancellation: Default::default(),
+            code_identity: None,
+            permission_source: None,
             execution_permission: None,
             oauth_lineage: None,
             machine_source: None,
@@ -1583,7 +1657,7 @@ async fn authenticate_mcp_or_public(
                 }
                 return Ok(McpAuthentication::Ordinary(Box::new(McpAuthContext {
                     connection_cancellation: Default::default(),
-                    execution_permission,
+                    execution_permission: execution_permission.clone(),
                     oauth_lineage: None,
                     machine_source: if chat.is_none()
                         && !auth::is_assistant_conversation_key_candidate(&api_key)
@@ -1639,6 +1713,15 @@ async fn authenticate_mcp_or_public(
                     rate_limit_burst: api_key.rate_limit_burst,
                     ip_address: request_ip.clone(),
                     user_agent: request_ua.clone(),
+                    code_identity: Some(code::Identity::Key(api_key.state_version)),
+                    permission_source: execution_permission.map(|_| {
+                        let modes = headers.get_all("x-nyxid-approval-mode");
+                        let mut modes = modes.iter();
+                        std::sync::Arc::new(program::PermissionSource {
+                            key: api_key,
+                            approval_mode: modes.next().filter(|_| modes.next().is_none()).cloned(),
+                        })
+                    }),
                 })));
             }
             Err(error) if thread_initialize.is_some() && error.status_code().is_server_error() => {
@@ -1796,6 +1879,13 @@ async fn authenticate_mcp_or_public(
                 };
 
                 let mut ctx = McpAuthContext::user(user_id, auth_method.clone());
+                if matches!(
+                    auth_method,
+                    AuthMethod::AccessToken | AuthMethod::Delegated | AuthMethod::ServiceAccount
+                ) {
+                    ctx.code_identity =
+                        Some(code::Identity::Access(std::sync::Arc::new(claims.clone())));
+                }
                 ctx.sender_constrained = claims.cnf.is_some();
                 if auth_method == AuthMethod::AccessToken && claims.client_id.is_none() {
                     ctx.parent_session_id = claims.sid.clone();
@@ -1929,6 +2019,7 @@ async fn authenticate_mcp_or_public(
         .map_err(|_| mcp_401(&state.config.base_url))?;
         let user_id = session.user_id;
         let mut ctx = McpAuthContext::user(user_id, AuthMethod::Session);
+        ctx.code_identity = Some(code::Identity::Session);
         ctx.parent_session_id = session.parent_session_id;
         ctx.ip_address = request_ip;
         ctx.user_agent = request_ua;
@@ -3023,7 +3114,8 @@ async fn handle_tools_list(
         }
         None => mcp_service::generate_tool_definitions(&services, None),
     };
-    if code_mode_enabled(state, auth).await
+    let available = code_mode_enabled(state, auth).await;
+    if available
         && let Some(search) = tool_defs
             .iter_mut()
             .find(|tool| tool.name == "nyx__search_tools")
@@ -3031,9 +3123,9 @@ async fn handle_tools_list(
         search.input_schema["properties"]["detail"] = serde_json::json!({
             "type": "string", "enum": ["names", "signatures", "full"], "default": "full"
         });
-        search.description.push_str(
-            r#" Set detail to "names" to see what exists, "signatures" to call a tool, or "full" only when the signature is not enough."#,
-        );
+        search
+            .description
+            .push_str(r#" Use detail "names", "signatures" or "full" (default)."#);
     }
     if add_on.is_some() {
         guest_tools::project_sheets_discovery(&services, &mut tool_defs);
@@ -3125,7 +3217,13 @@ async fn handle_tools_list(
             std::collections::HashMap::new()
         }
     };
-    let tools_json: Vec<serde_json::Value> = tool_defs
+    let enabled = available && code::eligible(auth);
+    if enabled && let Some(search) = tool_defs.iter_mut().find(|t| t.name == "nyx__search_tools") {
+        search
+            .description
+            .push_str(nyxid_code_mode::discovery::SEARCH_HINT);
+    }
+    let mut tools_json: Vec<serde_json::Value> = tool_defs
         .iter()
         .map(|t| {
             let mut tool = serde_json::json!({
@@ -3144,6 +3242,9 @@ async fn handle_tools_list(
         })
         .collect();
 
+    if enabled {
+        tools_json.push(code::listing());
+    }
     rpc_success(
         request.id.clone(),
         serde_json::json!({ "tools": tools_json }),
@@ -3657,6 +3758,7 @@ async fn handle_tools_call_inner(
         && let Some((identity, card, args)) = request
             .params
             .as_ref()
+            .filter(|params| !code::target(params))
             .and_then(retry_identity::workspace_call)
     {
         match Box::pin(authorization::dispatch(
@@ -3863,6 +3965,17 @@ async fn dispatch_tools_call(
         .get("arguments")
         .cloned()
         .unwrap_or(serde_json::json!({}));
+
+    if code::target(params) {
+        let output = code::execute(state, auth, session_id, params, billing_egress_permit).await;
+        let mut response = rpc_success(request.id.clone(), output.result());
+        if output.waiting() {
+            response
+                .extensions_mut()
+                .insert(ToolOutcome::DecisionRequired);
+        }
+        return response;
+    }
 
     // NyxAgent reaches discovered tools through the universal wrapper.
     // Use the direct SSH dispatcher, including its approval and receipt path.
@@ -5244,31 +5357,26 @@ fn dispatch_service_tool<'a>(
                 visible_connection_id,
             )
         });
-        let (content, business_digest, projected_outcome) =
-            if crate::services::lark_base_attachment_read::candidate(endpoint) {
-                (content, None, chat_outcome)
-            } else {
-                box_tool_future(|| {
-                    retained_results::project_with_outcome(
-                        state,
-                        auth,
-                        content,
-                        is_error,
-                        chat_outcome,
-                    )
-                })
-                .await
-            };
-        let mut result = content_result_with_outcome_and_diagnostic(
-            request.id.clone(),
+        let answer = program::ServiceToolResult::from_response(
             content,
             is_error,
-            projected_outcome.as_ref(),
-            diagnostic.as_ref(),
+            is_policy_refusal,
+            wire_status,
+            body_error_code.is_some() || resource_materialization_failed,
         );
-        if let Some(digest) = business_digest {
-            result.extensions_mut().insert(digest);
-        }
+        let mut result = box_tool_future(|| {
+            service_response(
+                state,
+                auth,
+                request.id.clone(),
+                endpoint,
+                answer,
+                chat_outcome,
+                diagnostic.as_ref(),
+                false,
+            )
+        })
+        .await;
         classify_service_tool_response(&mut result, is_policy_refusal, failure, provider_detail);
         match concurrency {
             Some(lease) => lease.hold_response(result),
@@ -5345,6 +5453,7 @@ fn tool_failure_with_outcome_and_diagnostic(
     outcome: Option<&crate::models::assistant_conversation::ServiceToolOutcome>,
     diagnostic: Option<&crate::services::invocation_diagnostic_service::IssuedHandle>,
 ) -> Response {
+    program::failure_message(original_error);
     let content = vec![serde_json::json!({"type":"text","text":original_error})];
     content_result_with_outcome_and_diagnostic(id, content, true, outcome, diagnostic)
 }
@@ -5727,6 +5836,7 @@ async fn wait_for_mcp_approval(
         )
         .await
         .map_err(|error| {
+            program::connected_stop(&error);
             let outcome =
                 approval_service::wait_failure_result(error, &req_id, &state.config.frontend_url);
             outcome.to_string()
@@ -6976,6 +7086,15 @@ async fn handle_meta_call_tool(
         }
     };
 
+    if program::active()
+        && auth.chat.is_some()
+        && inner_args
+            .get("acknowledgement_id")
+            .is_some_and(|v| !code::supplied_card(v))
+    {
+        return tool_result(request_id, "A program cannot select an action card", true);
+    }
+
     if let Some(chat) = auth
         .chat
         .as_ref()
@@ -7110,7 +7229,14 @@ async fn handle_meta_call_tool(
             );
         }
     };
-    let services = catalog.services;
+    let mut services = catalog.services;
+    if program::active() {
+        services = match visible_services(state, auth, services).await {
+            Ok(services) => services,
+            Err(error) => return app_error_to_rpc(request_id, &error),
+        };
+        services.retain(|service| !matches!(service.source, mcp_service::McpToolSource::Internal));
+    }
 
     // Resolve tool (no activation gate -- that's the whole point)
     let (service, endpoint) = match mcp_service::resolve_tool_call(tool_name, &services) {
@@ -7277,6 +7403,9 @@ async fn handle_meta_call_tool(
             };
         }
     };
+    if !code::agrees(service, endpoint, &prepared) {
+        return tool_result(request_id, "The operation changed before dispatch", true);
+    }
     if result_query.is_some()
         && (prepared.method() != reqwest::Method::GET || prepared.carries_method_override())
     {
@@ -7343,6 +7472,11 @@ async fn handle_meta_call_tool(
         .await;
         if let Err(error) = result {
             let (stage, code) = crate::services::service_tool_outcome::classify_app_error(&error);
+            program::prepared(&prepared);
+            if matches!(error, crate::errors::AppError::ClientDisconnected) {
+                program::connected_stop(&error);
+            }
+            box_tool_future(|| program::admission_failure(state, &error)).await;
             let response = permission_admission_failure(state, request_id.clone(), error);
             return attach_chat_service_outcome_response(
                 auth,
@@ -7368,6 +7502,7 @@ async fn handle_meta_call_tool(
         ))
         .await;
     }
+    program::prepared(&prepared);
     let mut auto_allowed = match box_tool_future(|| {
         webhook_service_gate(
             state,
@@ -7541,6 +7676,7 @@ async fn handle_meta_call_tool(
     )
     .await;
 
+    program::dispatching();
     let execution = mcp_service::execute_tool_response_with_outcome(
         &state.http_client,
         &state.db,
@@ -7566,6 +7702,9 @@ async fn handle_meta_call_tool(
             crate::services::async_service_operation::submitted(state, watch, &execution).await
     {
         tracing::warn!(watch_id = %watch.id, code = error.error_code(), "Async submission tracking deferred");
+    }
+    if let Err(error) = &execution {
+        box_tool_future(|| program::admission_failure(state, error)).await;
     }
     let failure_outcome =
         execution_error_service_outcome(&execution, &endpoint.name, visible_connection_id.clone());
@@ -7623,7 +7762,7 @@ async fn handle_meta_call_tool(
         }
     };
 
-    if async_watch.is_some() && (200..300).contains(&response.status) {
+    if !program::active() && async_watch.is_some() && (200..300).contains(&response.status) {
         response.text.push_str("\nNyxID will wake this originating thread with the asynchronous result and deliver to its original place. End this turn or do other work; do not poll this operation yourself.");
     }
     // Audit log -- attribute the API key when the caller is an agent.
@@ -7648,7 +7787,7 @@ async fn handle_meta_call_tool(
         );
     }
 
-    if mcp_service::github::job_log::enabled(endpoint) {
+    if !program::active() && mcp_service::github::job_log::enabled(endpoint) {
         Box::pin(github_reads::annotate_log(
             state,
             auth,
@@ -7703,40 +7842,26 @@ async fn handle_meta_call_tool(
             visible_connection_id,
         )
     });
-    let (content, business_digest, projected_outcome) =
-        if crate::services::lark_base_attachment_read::candidate(endpoint) {
-            (content, None, chat_outcome)
-        } else {
-            box_tool_future(|| {
-                retained_results::project_with_outcome(state, auth, content, is_error, chat_outcome)
-            })
-            .await
-        };
-    // Embed tools/list_changed inline for SSE-capable clients
-    let mut result = if changed && client_accepts_sse {
-        content_result_with_notifications_and_outcome_and_diagnostic(
+    let answer = program::ServiceToolResult::from_response(
+        content,
+        is_error,
+        is_policy_refusal,
+        wire_status,
+        body_error_code.is_some(),
+    );
+    let mut result = box_tool_future(|| {
+        service_response(
+            state,
+            auth,
             request_id,
-            content,
-            is_error,
-            vec![serde_json::json!({
-                "jsonrpc": JSONRPC_VERSION,
-                "method": "notifications/tools/list_changed",
-            })],
-            projected_outcome.as_ref(),
+            endpoint,
+            answer,
+            chat_outcome,
             diagnostic.as_ref(),
+            changed && client_accepts_sse,
         )
-    } else {
-        content_result_with_outcome_and_diagnostic(
-            request_id,
-            content,
-            is_error,
-            projected_outcome.as_ref(),
-            diagnostic.as_ref(),
-        )
-    };
-    if let Some(digest) = business_digest {
-        result.extensions_mut().insert(digest);
-    }
+    })
+    .await;
     classify_service_tool_response(&mut result, is_policy_refusal, failure, provider_detail);
     match concurrency {
         Some(lease) => lease.hold_response(result),
@@ -7863,9 +7988,11 @@ impl SearchDetail {
         }
         let mut row = json!({"name": tool["name"]});
         if self == Self::Signatures {
-            row["signature"] = json!(crate::services::mcp_signatures::signature(
-                &tool["inputSchema"]
-            ));
+            row["signature"] = tool.get("signature").cloned().unwrap_or_else(|| {
+                json!(crate::services::mcp_signatures::signature(
+                    &tool["inputSchema"]
+                ))
+            });
             row["description"] = json!(search_description(
                 tool["description"].as_str().unwrap_or_default()
             ));
@@ -8009,8 +8136,9 @@ async fn handle_meta_search(
         return tool_result(request_id, "Search query too long (max 200 chars)", true);
     }
 
+    let available = code_mode_enabled(state, auth).await;
     let detail = match arguments.get("detail") {
-        Some(value) if code_mode_enabled(state, auth).await => match value.as_str() {
+        Some(value) if available => match value.as_str() {
             Some("names") => SearchDetail::Names,
             Some("signatures") => SearchDetail::Signatures,
             Some("full") => SearchDetail::Full,
@@ -8036,10 +8164,15 @@ async fn handle_meta_search(
     // Search across ALL tools (does NOT activate services -- use nyx__call_tool
     // to invoke discovered tools, which auto-activates on first call)
     let exact_service_id_query = mcp_service::exact_connection_query(&services, query).is_some();
+    let enabled = available && code::eligible(auth);
+    let names = (enabled && detail == SearchDetail::Signatures).then(|| code::catalog(&services));
     let search_result = mcp_service::search_all_tools_ranked(&services, query, &ranks);
 
     let mut candidates = search_result.matches;
     if !exact_service_id_query {
+        if enabled {
+            candidates.push(code::definition());
+        }
         if let Some(chat) = auth
             .chat
             .as_ref()
@@ -8157,12 +8290,19 @@ async fn handle_meta_search(
     let results: Vec<_> = ranked_candidates
         .into_iter()
         .map(|tool| {
+            if enabled && tool.name == code::NAME {
+                return detail.project(code::listing());
+            }
             let mut value = serde_json::json!({
                 "name": tool.name,
                 "description": tool.description,
                 "inputSchema": webhook_tool_schema(auth, attachment_schemas.get(&tool.name).unwrap_or(&tool.input_schema)),
             });
             if let Some((service, _)) = mcp_service::resolve_tool_call(&tool.name, &services) {
+                let schema = attachment_schemas.get(&tool.name).unwrap_or(&tool.input_schema);
+                if let Some(signature) = names.as_ref().and_then(|n| n.signature(&tool.name, schema)) {
+                    value["signature"] = serde_json::json!(signature);
+                }
                 value["service_id"] = serde_json::json!(service.service_id);
                 value["connection"] = connection_facts
                     .get(&service.service_id)
@@ -8282,7 +8422,7 @@ async fn load_all_services_for_meta_tools(
     state: &AppState,
     auth: &McpAuthContext,
 ) -> crate::errors::AppResult<Vec<mcp_service::McpToolService>> {
-    let mut services = mcp_service::load_user_tools_all_scoped(
+    let services = mcp_service::load_user_tools_all_scoped(
         &state.db,
         state.node_ws_manager.as_ref(),
         &auth.user_id,
@@ -8290,9 +8430,20 @@ async fn load_all_services_for_meta_tools(
         mcp_service_scope(auth),
     )
     .await?;
+    let mut services = visible_services(state, auth, services).await?;
+    if let Some(chat) = auth.chat.as_ref().filter(|c| c.channel_guest.is_none()) {
+        services.push(personal_catalog(state, chat).await);
+    }
+    Ok(services)
+}
+
+async fn visible_services(
+    state: &AppState,
+    auth: &McpAuthContext,
+    mut services: Vec<mcp_service::McpToolService>,
+) -> crate::errors::AppResult<Vec<mcp_service::McpToolService>> {
     apply_meta_tool_discovery_filters(state, auth, &mut services).await?;
     if let Some(chat) = auth.chat.as_ref() {
-        let mut services = services;
         if chat.guest {
             services.retain(|service| match &service.source {
                 mcp_service::McpToolSource::UserManaged { .. } => {
@@ -8313,9 +8464,7 @@ async fn load_all_services_for_meta_tools(
                 &mut services,
             )
             .await?;
-            return Ok(services);
         }
-        services.push(personal_catalog(state, chat).await);
         Ok(services)
     } else {
         Ok(filter_services_by_scope(services, auth))
@@ -10352,6 +10501,8 @@ mod tests {
     fn api_key_auth(allowed_service_ids: Vec<String>) -> McpAuthContext {
         McpAuthContext {
             connection_cancellation: Default::default(),
+            code_identity: None,
+            permission_source: None,
             execution_permission: None,
             oauth_lineage: None,
             machine_source: None,
@@ -15448,4 +15599,4 @@ mod image_publication_tests;
 
 #[cfg(test)]
 #[path = "mcp_service_tool_outcome_tests.rs"]
-mod service_tool_outcome_tests;
+pub(crate) mod service_tool_outcome_tests;

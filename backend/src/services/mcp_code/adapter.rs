@@ -1,0 +1,759 @@
+//! Translate the synchronous decisions of the coordinator into conditional
+//! writes on the caller's leased journal.
+use super::*;
+use crate::services::audit_service;
+use nyxid_code_mode::{
+    self as code,
+    answer::{Audience, Counts, Output},
+};
+use sha2::{Digest, Sha256};
+
+impl From<Error> for code::Failure {
+    fn from(value: Error) -> Self {
+        Self(match value {
+            Error::AccessChanged => "authority_changed",
+            Error::RunNotFound => "run_not_found",
+            Error::RunClosed => "run_closed",
+            Error::RunBusy => "run_busy",
+            Error::RunningLimit => "running_limit",
+            Error::WaitingLimit => "waiting_limit",
+            Error::CallLimit => "call_limit",
+            Error::FuelLimit => "fuel_limit",
+            Error::AnswerTooLarge => "answer_too_large",
+            Error::AnswersTooLarge => "answers_too_large",
+            Error::OutcomeUnknown => "outcome_unknown",
+            Error::InvalidTransition => "replay_mismatch",
+            Error::StorageUnavailable | Error::LeaseLost | Error::NotMarked | Error::Retry => {
+                "storage_unavailable"
+            }
+        })
+    }
+}
+
+pub struct RunJournal<'a> {
+    pub store: Store<'a>,
+    pub caller: Caller,
+    pub authority: Value,
+    pub audience: Audience,
+}
+
+// Complete values live on their sealed positions, never in both records.
+fn checkpoint_progress(p: &code::Progress) -> code::Progress {
+    code::Progress {
+        active_ms: p.active_ms,
+        reads: p.reads.clone(),
+        ready: p
+            .ready
+            .iter()
+            .filter(|(_, r)| !matches!(r, code::Reply::Known(_)))
+            .cloned()
+            .collect(),
+    }
+}
+
+impl RunJournal<'_> {
+    async fn bound_wait(&self, invocation: &Invocation, w: &code::Wait) -> Result<Wait> {
+        let row = self
+            .store
+            .db
+            .collection::<McpCodeRun>(RUNS)
+            .find_one(doc! {
+                "_id":&w.id,"caller":&self.caller.key,"owner_id":&self.caller.owner_id,
+                "fingerprint":self.store.fingerprint(&self.caller,invocation),"state":"waiting"
+            })
+            .await?
+            .ok_or(Error::RunClosed)?;
+        self.store.check_access(&row)?;
+        let stored = self.store.wait(&row).await?;
+        let (mut original, read) = pending(&stored.decision)?;
+        original.expires_ms = stored.expires_at.timestamp_millis() as u64;
+        if original != w.pending || read != w.read || stored.position as u32 != w.position {
+            return Err(Error::RunClosed);
+        }
+        Ok(stored)
+    }
+
+    fn invocation(&self, program: &Program, input: &Data) -> Invocation {
+        Invocation {
+            program: program.clone(),
+            input: input.clone(),
+            authority: self.authority.clone(),
+            intent: json!("inline"),
+        }
+    }
+}
+
+fn request(p: &code::Prepared) -> Request {
+    Request {
+        name: p.request.name.clone(),
+        arguments: p.request.args.clone(),
+        destination: p.binding.destination.clone(),
+        operation: p.binding.operation.clone(),
+        connection: p.binding.connection.clone(),
+        generations: p.binding.generations.clone(),
+        remaining_budget: Value::Null,
+        effect: if p.binding.read {
+            Effect::Read
+        } else {
+            Effect::Change
+        },
+    }
+}
+
+fn pending(d: &Decision) -> Result<(code::Pending, bool)> {
+    serde_json::from_str(&d.reference).map_err(|_| Error::InvalidTransition)
+}
+
+fn wait(w: Wait) -> Result<code::Wait> {
+    let (mut pending, read) = pending(&w.decision)?;
+    pending.expires_ms = w.expires_at.timestamp_millis() as u64;
+    Ok(code::Wait {
+        id: w.id,
+        position: w.position as u32,
+        pending,
+        read,
+        counts: Counts {
+            calls: w.calls as u32,
+            changes: w.changes as u32,
+            fuel: w.fuel as u64,
+        },
+    })
+}
+
+fn decision(w: &code::Wait) -> Result<Decision> {
+    Ok(Decision {
+        reason: json!(w.pending.reason)
+            .as_str()
+            .ok_or(Error::InvalidTransition)?
+            .to_owned(),
+        reference: serde_json::to_string(&(&w.pending, w.read))
+            .map_err(|_| Error::InvalidTransition)?,
+        background: w.pending.background,
+    })
+}
+
+#[async_trait::async_trait]
+impl code::Journal for RunJournal<'_> {
+    type Lease = Lease;
+    fn caller(&self) -> &str {
+        &self.caller.key
+    }
+
+    async fn admit(
+        &self,
+        program: &Program,
+        input: &Data,
+        selector: code::Selector,
+    ) -> code::Result<code::Selection<Lease>> {
+        let selector = match selector {
+            code::Selector::Latest => Selector::Latest,
+            code::Selector::New => Selector::New,
+            code::Selector::Id(id) => Selector::Id(id),
+        };
+        Ok(
+            match self
+                .store
+                .admit_or_select(&self.caller, &self.invocation(program, input), selector)
+                .await?
+            {
+                Selection::Acquired(lease) => code::Selection::Acquired(code::Selected {
+                    id: lease.id.clone(),
+                    lease,
+                }),
+                Selection::Waiting(w) => code::Selection::Waiting(wait(w)?),
+                Selection::Repeated(answer) => code::Selection::Closed(Output::from_stored(
+                    String::from_utf8(
+                        code::answer::record_json(&answer)
+                            .map_err(|_| Error::StorageUnavailable)?,
+                    )
+                    .map_err(|_| Error::StorageUnavailable)?,
+                    self.audience,
+                )),
+                Selection::Unknown {
+                    id,
+                    position,
+                    calls,
+                    changes,
+                    fuel,
+                } => code::Selection::Closed(code::answer::failure(
+                    &id,
+                    Counts {
+                        calls: calls as u32,
+                        changes: changes as u32,
+                        fuel: fuel as u64,
+                    },
+                    code::Failure("outcome_unknown"),
+                    Some(position as u32),
+                )),
+            },
+        )
+    }
+    async fn park(
+        &self,
+        lease: &Lease,
+        w: &code::Wait,
+        progress: &code::Progress,
+    ) -> code::Result<code::Wait> {
+        if !w.read
+            && let Some(row) = self
+                .store
+                .db
+                .collection::<McpCodeRun>(RUNS)
+                .find_one(
+                    doc! {"_id":&lease.id,"caller":&lease.caller.key,"generation":lease.generation,
+                    "fingerprint":&lease.fingerprint,"state":"waiting"},
+                )
+                .await
+                .map_err(Error::from)?
+        {
+            let saved = wait(self.store.wait(&row).await?)?;
+            if saved.position != w.position || saved.pending.reference != w.pending.reference {
+                return Err(Error::LeaseLost.into());
+            }
+            return Ok(saved);
+        }
+        let decision = decision(w)?;
+        let expiry = DateTime::from_millis(w.pending.expires_ms as i64);
+        let stored = self
+            .store
+            .park(
+                lease,
+                w.position as i32,
+                &decision,
+                expiry,
+                Some(&checkpoint_progress(progress)),
+            )
+            .await?;
+        Ok(wait(stored)?)
+    }
+
+    async fn resume(
+        &self,
+        program: &Program,
+        input: &Data,
+        w: &code::Wait,
+    ) -> code::Result<code::Selected<Lease>> {
+        let invocation = self.invocation(program, input);
+        let stored = self.bound_wait(&invocation, w).await?;
+        let lease = self
+            .store
+            .resume(&self.caller, &invocation, &stored)
+            .await?;
+        Ok(code::Selected {
+            id: lease.id.clone(),
+            lease,
+        })
+    }
+
+    async fn stop(
+        &self,
+        program: &Program,
+        input: &Data,
+        w: &code::Wait,
+        out: &Output,
+    ) -> code::Result<()> {
+        let invocation = self.invocation(program, input);
+        let fingerprint = self.store.fingerprint(&self.caller, &invocation);
+        let stored = self.bound_wait(&invocation, w).await?;
+        self.store
+            .transact(
+                &self.caller,
+                (&self.caller, &fingerprint, &stored, out),
+                |store, tx, &(caller, fingerprint, expected, out)| {
+                    Box::pin(async move {
+                        let mut slots = store.slots(caller, tx).await?;
+                        let mut filter = doc! {
+                            "_id": &expected.id, "caller": &caller.key,
+                            "owner_id": &caller.owner_id, "fingerprint": fingerprint,
+                            "state": "waiting", "wait_expires_at": expected.expires_at
+                        };
+                        let mut row = store
+                            .db
+                            .collection::<McpCodeRun>(RUNS)
+                            .find_one(filter.clone())
+                            .session(&mut *tx)
+                            .await?
+                            .ok_or(Error::RunClosed)?;
+                        let current = store.wait(&row).await?;
+                        if current.position != expected.position
+                            || current.decision != expected.decision
+                        {
+                            return Err(Error::RunClosed);
+                        }
+                        filter.insert("generation", row.generation);
+                        if out.unknown() {
+                            store.unknown(&mut row).await?;
+                        } else {
+                            row.operation_digest = None;
+                            store.terminal(&mut row, RunState::Error, out).await?;
+                        }
+                        store.assign(&mut slots, &row, tx).await?;
+                        store.write(filter, &row, tx).await
+                    })
+                },
+            )
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn renew(&self, lease: &Lease) -> code::Result<()> {
+        self.store.keep_alive(lease).await.map_err(Into::into)
+    }
+    async fn history(
+        &self,
+        lease: &Lease,
+        program: &Program,
+        input: &Data,
+    ) -> code::Result<code::History> {
+        let h = self.store.load_history::<code::Progress>(lease).await?;
+        if h.invocation.input != *input
+            || h.invocation.program != *program
+            || h.invocation.authority != self.authority
+        {
+            return Err(code::Failure("replay_mismatch"));
+        }
+        let mut progress = h.checkpoint.unwrap_or_default();
+        for (n, answer) in h.buffered {
+            progress.ready.push((n, code::Reply::Known(answer)));
+        }
+        for (i, p) in h.journal.iter().enumerate() {
+            let n = i as u32 + 1;
+            if p.state == PositionState::Prepared
+                && p.request.effect == Effect::Read
+                && p.request.remaining_budget["pending_attempt"] == p.attempt
+                && let Some(d) = &p.decision
+            {
+                progress.ready.retain(|(pos, _)| *pos != n);
+                progress.ready.push((n, code::Reply::Wait(pending(d)?.0)));
+            }
+        }
+        let counts = Counts {
+            calls: h.replays.last().map_or(0, |r| r.replay.issued),
+            changes: h.changes as u32,
+            fuel: h.fuel as u64,
+        };
+        Ok(code::History {
+            boundaries: h
+                .replays
+                .into_iter()
+                .map(|b| code::Boundary {
+                    after_entries: b.after_entries,
+                    identity: b.code_id,
+                    replay: b.replay,
+                })
+                .collect(),
+            dispatching: h
+                .journal
+                .iter()
+                .position(|p| p.state == PositionState::Dispatching)
+                .map(|n| n as u32 + 1),
+            entries: h.entries,
+            prepared: h
+                .journal
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    Ok(code::Prepared {
+                        continuation: p
+                            .decision
+                            .as_ref()
+                            .map(pending)
+                            .transpose()?
+                            .map(|(pending, _)| pending),
+                        attempt: p.attempt as u32,
+                        request: program_engine::Request {
+                            n: i as u32 + 1,
+                            name: p.request.name,
+                            args: p.request.arguments,
+                        },
+                        binding: code::Binding {
+                            read: p.request.effect == Effect::Read,
+                            connection: p.request.connection,
+                            destination: p.request.destination,
+                            operation: p.request.operation,
+                            generations: p.request.generations,
+                        },
+                    })
+                })
+                .collect::<Result<_>>()?,
+            progress,
+            fuel_used: h.steps as u64,
+            counts,
+        })
+    }
+    async fn checkpoint(
+        &self,
+        lease: &Lease,
+        id: &CodeId,
+        turn: &code::Turn,
+        progress: &code::Progress,
+    ) -> code::Result<()> {
+        self.store
+            .checkpoint(lease, id, turn, &checkpoint_progress(progress))
+            .await
+            .map_err(Into::into)
+    }
+    async fn charge_check(&self, lease: &Lease, fuel: u64) -> code::Result<()> {
+        self.store
+            .edit(lease, fuel, |_, row, &cost| {
+                Box::pin(async move {
+                    row.steps = code::rules::charge_fuel(row.steps as u64, cost)
+                        .ok_or(Error::FuelLimit)? as i64;
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(Into::into)
+    }
+    async fn prepare(&self, lease: &Lease, call: &code::Prepared) -> code::Result<()> {
+        self.store
+            .record_prepared(lease, call.request.n as i32, &request(call))
+            .await
+            .map_err(Into::into)
+    }
+    async fn progress(&self, lease: &Lease, progress: &code::Progress) -> code::Result<()> {
+        self.store
+            .edit(lease, progress, |store, row, &value| {
+                Box::pin(async move {
+                    let revision = row
+                        .checkpoint
+                        .as_ref()
+                        .ok_or(Error::InvalidTransition)?
+                        .revision
+                        + 1;
+                    for (n, reply) in &value.ready {
+                        let i = n.checked_sub(1).ok_or(Error::InvalidTransition)? as usize;
+                        let pos = row.journal.get(i).ok_or(Error::InvalidTransition)?;
+                        match reply {
+                            code::Reply::Known(answer) if pos.state != PositionState::Answered => {
+                                store.buffer_read(row, *n as i32, answer).await?;
+                            }
+                            code::Reply::Stopped(code::Stop::AnswersTooLarge)
+                                if pos.state == PositionState::Answered
+                                    && pos.effect == Effect::Read =>
+                            {
+                                // An earlier arrival displaced this buffered value.
+                                // Its terminal size disposition now lives in the
+                                // checkpoint and it has never had an answer event.
+                                if i + row.journal.len() < row.history.len() {
+                                    return Err(Error::InvalidTransition);
+                                }
+                                let mut payload = store.payload(row, i).await?;
+                                payload.answer = None;
+                                store.replace_payload(row, i, &payload).await?;
+                                row.journal[i].state = PositionState::Prepared;
+                                row.journal[i].bytes = 0;
+                            }
+                            _ => {}
+                        }
+                    }
+                    row.checkpoint = Some(
+                        store
+                            .seal(row, "checkpoint", 0, revision, &checkpoint_progress(value))
+                            .await?,
+                    );
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(Into::into)
+    }
+    async fn mark(&self, lease: &Lease, call: &code::Prepared) -> code::Result<()> {
+        let digest = self.store.change_digest(&self.caller, &request(call));
+        if self.store.unresolved_change(&self.caller, &digest).await? {
+            return Err(Error::OutcomeUnknown.into());
+        }
+        self.store
+            .mark_dispatching(lease, call.request.n as i32, call.attempt as i32)
+            .await
+            .map_err(Into::into)
+    }
+    async fn stop_unsent(&self, lease: &Lease, n: u32, out: &Output) -> code::Result<()> {
+        self.store
+            .edit(lease, (n, out), |store, row, &(n, out)| {
+                Box::pin(async move {
+                    let p = row
+                        .journal
+                        .get_mut(n as usize - 1)
+                        .ok_or(Error::InvalidTransition)?;
+                    if p.state != PositionState::Dispatching {
+                        return Err(Error::InvalidTransition);
+                    }
+                    p.state = PositionState::NotSent;
+                    row.changes -= 1;
+                    row.operation_digest = None;
+                    store.terminal(row, RunState::Error, out).await
+                })
+            })
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn refuse(&self, lease: &Lease, n: u32, refusal: &Data) -> code::Result<()> {
+        self.store
+            .release_marker(lease, n as i32, refusal)
+            .await
+            .map_err(Into::into)
+    }
+    async fn unknown(&self, lease: &Lease, n: u32) -> code::Result<()> {
+        self.store
+            .settle_unknown(lease, n as i32)
+            .await
+            .map_err(Into::into)
+    }
+    async fn answer(&self, lease: &Lease, n: u32, answer: &Answer) -> code::Result<()> {
+        self.store
+            .settle_answered(lease, n as i32, answer)
+            .await
+            .map_err(Into::into)
+    }
+    async fn finish(&self, lease: &Lease, out: &Output) -> code::Result<()> {
+        self.store
+            .finish(
+                lease,
+                if out.error {
+                    RunState::Error
+                } else {
+                    RunState::Done
+                },
+                out,
+            )
+            .await
+            .map_err(Into::into)
+    }
+}
+
+impl Store<'_> {
+    // Only a keyed comparison survives clearing the encrypted payload.
+    pub(super) fn access_digest(&self, caller: &str, generations: &Value) -> String {
+        self.digest(b"mcp-code-access", json!([caller, generations]))
+    }
+
+    pub fn bind_access(&mut self, caller: &Caller, visible: impl Iterator<Item = Value>) {
+        self.visible = Some(
+            visible
+                .map(|g| self.access_digest(&caller.key, &g))
+                .collect(),
+        );
+    }
+
+    pub(super) fn check_access(&self, run: &McpCodeRun) -> Result<()> {
+        if let Some(access) = &self.visible
+            && run
+                .journal
+                .iter()
+                .any(|p| !p.access_digest.as_ref().is_some_and(|d| access.contains(d)))
+        {
+            return Err(Error::AccessChanged);
+        }
+        Ok(())
+    }
+
+    pub async fn delivery(&self, caller: &Caller, id: &str) -> Result<()> {
+        let run = self
+            .db
+            .collection::<McpCodeRun>(RUNS)
+            .find_one(doc! {"_id":id,"caller":&caller.key,"owner_id":&caller.owner_id})
+            .await?
+            .ok_or(Error::RunNotFound)?;
+        self.check_access(&run)
+    }
+
+    pub(super) async fn audit_transition(
+        &self,
+        run: &McpCodeRun,
+        tx: &mut ClientSession,
+    ) -> Result<()> {
+        if matches!(run.state, RunState::Running | RunState::Interrupted) {
+            return Ok(());
+        }
+        // The terminal write discards the sealed source. Read it from the
+        // transaction snapshot so expiry and takeover use the same evidence.
+        let prior = self
+            .db
+            .collection::<McpCodeRun>(RUNS)
+            .find_one(doc! {"_id":&run.id})
+            .session(&mut *tx)
+            .await?
+            .ok_or(Error::LeaseLost)?;
+        let (program, authority, _): (Program, Value, Value) = self
+            .open(&prior, "program", 0, prior.program.as_ref())
+            .await?;
+        let actor = audit_service::AuditActor {
+            user_id: run.owner_id.clone(),
+            api_key_id: authority["key"].as_str().map(str::to_owned),
+            ip_address: None,
+            user_agent: None,
+            api_key_name: None,
+        };
+        let mut data = json!({"run":run.id,"calls":run.calls,"changes":run.changes});
+        let event = if run.state == RunState::Waiting {
+            data["call"] = json!(self.wait(run).await?.position);
+            "mcp_code_waiting"
+        } else {
+            data["source_sha256"] = json!(hex::encode(Sha256::digest(program.source.as_bytes())));
+            data["outcome"] = json!(run.state);
+            "mcp_code_finished"
+        };
+        audit_service::log_actor_event_in_transaction(self.db, tx, &actor, event, data).await?;
+        Ok(())
+    }
+}
+// The ordinary card writer invokes this hook inside its own transaction.
+// A handler-local context distinguishes a tool occurrence from user input.
+struct Occurrence {
+    state: crate::AppState,
+    lease: Lease,
+    active: code::ActiveTime,
+    n: u32,
+    attempt: u32,
+    read: bool,
+    limit: std::sync::atomic::AtomicBool,
+}
+
+tokio::task_local! {
+    static OCCURRENCE: Occurrence;
+}
+
+pub(crate) async fn dispatch<F: std::future::Future>(
+    state: &crate::AppState,
+    lease: &Lease,
+    p: &code::Prepared,
+    active: code::ActiveTime,
+    f: F,
+) -> (F::Output, bool) {
+    let context = Occurrence {
+        state: state.clone(),
+        lease: lease.clone(),
+        active,
+        n: p.request.n,
+        attempt: p.attempt,
+        read: p.binding.read,
+        limit: Default::default(),
+    };
+    OCCURRENCE
+        .scope(context, async {
+            let reply = f.await;
+            (
+                reply,
+                OCCURRENCE.with(|c| c.limit.load(std::sync::atomic::Ordering::Relaxed)),
+            )
+        })
+        .await
+}
+
+pub(crate) async fn bind_card(
+    tx: &mut ClientSession,
+    reason: code::Reason,
+    id: &str,
+    expires: chrono::DateTime<chrono::Utc>,
+    background: bool,
+) -> crate::errors::AppResult<()> {
+    let Ok((state, lease, n, attempt, read, active)) = OCCURRENCE.try_with(|c| {
+        (
+            c.state.clone(),
+            c.lease.clone(),
+            c.n,
+            c.attempt,
+            c.read,
+            c.active,
+        )
+    }) else {
+        return Ok(());
+    };
+    let store = Store::new(&state);
+    let pending = code::Pending {
+        reason,
+        reference: id.to_owned(),
+        expires_ms: expires.timestamp_millis().max(0) as u64,
+        background,
+    };
+    let wait = code::Wait {
+        id: lease.id.clone(),
+        position: n,
+        pending,
+        read,
+        counts: Counts::default(),
+    };
+    let result = store.capture(&lease, &wait, attempt, active, tx).await;
+    if matches!(result, Err(Error::WaitingLimit)) {
+        OCCURRENCE.with(|c| c.limit.store(true, std::sync::atomic::Ordering::Relaxed));
+    }
+    result.map_err(|_| AppError::Conflict("Cannot reserve this program decision".into()))
+}
+
+impl Store<'_> {
+    async fn capture(
+        &self,
+        lease: &Lease,
+        wait: &code::Wait,
+        attempt: u32,
+        active: code::ActiveTime,
+        tx: &mut ClientSession,
+    ) -> Result<()> {
+        erasure_admission::fence_in_session(self.db, &lease.caller.owner_id, tx).await?;
+        let mut slots = self.slots(&lease.caller, tx).await?;
+        let mut row = self
+            .db
+            .collection::<McpCodeRun>(RUNS)
+            .find_one(lease.filter())
+            .session(&mut *tx)
+            .await?
+            .ok_or(Error::LeaseLost)?;
+        let i = wait.position as usize - 1;
+        let read = wait.read;
+        let position = row.journal.get(i).ok_or(Error::InvalidTransition)?;
+        if position.attempt != attempt as i32
+            || (read
+                && (position.effect != Effect::Read || position.state != PositionState::Prepared))
+            || (!read && position.state != PositionState::Dispatching)
+        {
+            return Err(Error::InvalidTransition);
+        }
+        let expiry = DateTime::from_millis(wait.pending.expires_ms as i64).min(row.expires_at);
+        if expiry <= slots.updated_at {
+            return Err(Error::InvalidTransition);
+        }
+        let checkpoint = row.checkpoint.as_ref().ok_or(Error::InvalidTransition)?;
+        let mut progress: code::Progress =
+            self.open(&row, "checkpoint", 0, Some(checkpoint)).await?;
+        let elapsed = active.elapsed(code::Clock::now_ms(&code::SystemClock));
+        progress.active_ms = progress.active_ms.max(elapsed);
+        row.checkpoint = Some(
+            self.seal(&row, "checkpoint", 0, checkpoint.revision + 1, &progress)
+                .await?,
+        );
+        let mut payload = self.payload(&row, i).await?;
+        payload.decision = Some(decision(wait)?);
+        payload.request.remaining_budget = json!({"pending_attempt":attempt});
+        self.replace_payload(&mut row, i, &payload).await?;
+        if read {
+            // Other members of this batch still need their original lease.
+            // Reserve the waiting slot now, then park the earliest position
+            // after draining the batch.
+            if !slots.waiting.contains(&row.id) {
+                if slots.waiting.len() >= super::selection::MAX_WAITING {
+                    return Err(Error::WaitingLimit);
+                }
+                slots.waiting.push(row.id.clone());
+                self.db
+                    .collection::<McpCodeCaller>(CALLERS)
+                    .replace_one(doc! {"_id":&slots.id,"revision":slots.revision}, &slots)
+                    .session(&mut *tx)
+                    .await?;
+            }
+        } else {
+            row.changes -= 1;
+            if !wait.pending.background {
+                row.operation_digest = None;
+            }
+            row.journal[i].state = PositionState::Waiting;
+            row.state = RunState::Waiting;
+            row.lease_token = None;
+            row.lease_expires_at = None;
+            row.wait_expires_at = Some(expiry);
+            self.assign(&mut slots, &row, tx).await?;
+        }
+        self.write(lease.filter(), &row, tx).await
+    }
+}

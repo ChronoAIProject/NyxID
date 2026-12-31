@@ -439,6 +439,7 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "machine_free_slots" => roundtrip::<crate::models::machine_free_slot::MachineFreeSlot>(row),
         "machine_jobs" => roundtrip::<crate::models::machine_job::MachineJob>(row),
         "machine_orphan_inventory" => roundtrip::<MachineOrphan>(row),
+        "mcp_code_runs" => roundtrip::<crate::models::mcp_code_run::McpCodeRun>(row),
         "mcp_session_notifications" => {
             roundtrip::<crate::models::mcp_notification::McpSessionNotification>(row)
         }
@@ -651,6 +652,29 @@ fn cma_creation_export_excludes_covered_recovery_identity() {
     let exported = safe_item(&stored, fields_for(COLLECTION).unwrap());
     assert!(!exported.as_object().unwrap().contains_key("covered_key"));
     assert!(!exported.to_string().contains("private-covered-key"));
+}
+
+#[test]
+fn mcp_code_exports_only_run_times_state_and_counts() {
+    let mut row = model_fixture("mcp_code_runs");
+    row.insert("operation_digest", "private-claim");
+    row.insert("journal", vec![doc! {"payload":"private-request"}]);
+    let exported = safe_item(&row, fields_for("mcp_code_runs").unwrap());
+    let fields = exported.as_object().unwrap();
+    assert_eq!(fields.len(), 8);
+    for key in [
+        "created_at",
+        "updated_at",
+        "finished_at",
+        "state",
+        "calls",
+        "changes",
+        "steps",
+        "fuel",
+    ] {
+        assert!(fields.contains_key(key));
+    }
+    assert!(export_spec("mcp_code_callers").is_none());
 }
 
 #[test]

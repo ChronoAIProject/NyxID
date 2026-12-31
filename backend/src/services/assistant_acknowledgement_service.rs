@@ -4140,6 +4140,16 @@ async fn request_candidate_in_session(
         db, chat, candidate, origin, approval, session,
     ))
     .await?;
+    if result.0.status == "pending" {
+        Box::pin(super::mcp_code::bind_card(
+            session,
+            nyxid_code_mode::Reason::AcknowledgementRequired,
+            &result.0.id,
+            result.0.expires_at,
+            false,
+        ))
+        .await?;
+    }
     // A durable origin is validated in its own home. Its recovering caller
     // binds the MCP activity after commit using the caller's actual turn.
     let binding = if origin.is_some() {
@@ -4557,6 +4567,13 @@ pub fn presentation_status(row: &AssistantAcknowledgement) -> &str {
 
 pub fn refusal(row: &AssistantAcknowledgement) -> Value {
     let status = presentation_status(row);
+    if status == "pending" {
+        super::service_tool_outcome::pending_decision(
+            "acknowledgement_required",
+            &row.id,
+            row.expires_at,
+        );
+    }
     let review_path = super::assistant_links::AssistantPage::ReviewCard {
         conversation: &row.conversation_id,
         card: &row.id,

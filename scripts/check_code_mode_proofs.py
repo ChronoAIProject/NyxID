@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Require a checked contract on every Rust function in the rules module."""
+
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path("crates/nyxid-code-mode/src/rules")
+FORBIDDEN = re.compile(
+    r"\b(?:assume\w*|admit|axiom|external\w*|verifier|uninterp|unsafe|exec|"
+    r"todo|unimplemented|cfg|cfg_attr|include\w*|path|macro\w*|verus_verify|verus_only)\b"
+)
+FUNCTION = re.compile(r"\bfn\s+(\w+)")
+GHOST = re.compile(r"#\[cfg\(verus_only\)\]\s+(verus|proof)!\s*\{")
+CONTRACT = re.compile(
+    r"#\[cfg_attr\(verus_only, verus_spec\(\w+\s*=>\s*ensures\s+"
+    r"(?:(?!\)\)\]).)+\)\)\]\s*(?:pub\s+)?fn\s+(\w+)", re.S
+)
+
+
+def inventory(file, prefix):
+    """Accept a small Rust subset so flags, macros or strings cannot hide a body."""
+    source = re.sub(r"//.*", "", file.read_text())
+    if '"' in source or "'" in source or "/*" in source:
+        sys.exit(f"{file}: use line comments and keep literals containing delimiters out of rules")
+    source = source.replace("#[cfg(verus_only)]\nuse vstd::prelude::*;", "")
+    if file == ROOT / "mod.rs":
+        source = source.replace("#![cfg_attr(verus_only, feature(proc_macro_hygiene))]", "")
+
+    proofs = set()
+    while block := GHOST.search(source):
+        depth = 1
+        for end in range(block.end(), len(source)):
+            depth += {"{": 1, "}": -1}.get(source[end], 0)
+            if not depth:
+                break
+        else:
+            sys.exit(f"{file}: unfinished proof block")
+        body = source[block.end():end]
+        if bad := FORBIDDEN.search(body):
+            sys.exit(f"{file}: forbidden in proofs: {bad[0]}")
+        if FUNCTION.findall(body) != re.findall(r"\b(?:spec|proof)\s+fn\s+(\w+)", body):
+            sys.exit(f"{file}: move executable functions outside proof blocks")
+        proofs.update(re.findall(r"\bproof\s+fn\s+(\w+)", body))
+        source = source[:block.start()] + source[end + 1:]
+
+    rules = FUNCTION.findall(source)
+    if rules != CONTRACT.findall(source) or len(set(rules)) != len(rules):
+        sys.exit(f"{file}: each rule needs its own name and ensures clause")
+    constants = re.findall(r"\bconst\s+(\w+)", source)
+    source = source.replace("#[cfg_attr(verus_only, verus_verify)]", "")
+    source = re.sub(r"#\[cfg_attr\(verus_only, verus_verify\(dual_spec\(\w+\)\)\)\]", "", source)
+    source = source.replace("#[cfg_attr(verus_only, verus_spec(", "")
+    source = re.sub(r"#\[derive\((?:Clone, Copy, )?Debug, PartialEq, Eq\)\]", "", source)
+    source = source.replace("#[trigger]", "")
+    if bad := FORBIDDEN.search(source) or re.search(r"#|\b(?!(?:matches|if|while|return)\b)\w+\s*!\s*[({\[]", source):
+        sys.exit(f"{file}: unsupported rule syntax: {bad[0]}")
+    modules = re.findall(r"\bmod\s+(\w+)\s*;", source)
+    if len(modules) != len(re.findall(r"\bmod\b", source)) or (modules and file != ROOT / "mod.rs"):
+        sys.exit(f"{file}: each module needs a file next to mod.rs")
+    qualified = [{prefix + n for n in names} for names in (rules, proofs, constants)]
+    return modules, *qualified
+
+
+def check(report):
+    lib = re.sub(r"//[^\n]*|/\*.*?\*/", "", (ROOT.parent / "lib.rs").read_text(), flags=re.S)
+    if (len(re.findall(r"(?m)^pub mod rules;$", lib)) != 1
+            or re.search(r"#\[[^]]*\]\s*pub mod rules;", lib)
+            or (ROOT.parent / "rules.rs").exists()):
+        sys.exit("lib.rs must compile the verified rules/mod.rs unconditionally")
+    modules, rules, proofs, constants = inventory(ROOT / "mod.rs", "code_rules::")
+    files = {ROOT / "mod.rs"}
+    for module in modules:
+        file = ROOT / f"{module}.rs"
+        _, functions, lemmas, values = inventory(file, f"code_rules::{module}::")
+        files.add(file)
+        rules.update(functions)
+        proofs.update(lemmas)
+        constants.update(values)
+    if files != set(ROOT.rglob("*.rs")):
+        sys.exit("unverified source file in rules")
+    result = report["verification-results"]
+    if (not result["success"] or result["errors"] or not result["is-verifying-entire-crate"]
+            or not rules or not proofs):
+        sys.exit("Verus must successfully verify the entire rules module")
+    if missing := (rules | proofs | constants) - report["func-details"].keys():
+        sys.exit(f"Verus skipped {sorted(missing)}")
+    if result["verified"] < len(rules | proofs):
+        sys.exit("fewer verified functions than rules and proofs")
+    for label, names in (("rules", rules), ("proofs", proofs)):
+        print(f"Verified {len(names)} {label}: " + ", ".join(sorted(n.split("::")[-1] for n in names)))
+
+
+if __name__ == "__main__":
+    check(json.loads(Path(sys.argv[1]).read_text()))

@@ -1499,6 +1499,12 @@ its ranked connections first, then unranked connections in their original order.
 Custom singleton connections and platform/internal catalog entries keep their
 slots and have `preference_rank: null`.
 
+When [code mode](MCP_CODE_MODE.md#6-discovery-and-signatures) is enabled
+and ready, `detail: "signatures"` returns typed service calls in `signature`.
+Aliases reflect the whole scoped catalog before ranking. The runner is
+listed and searchable under `nyx__run_code`. Chat search still measures
+the complete escaped response and preserves whole signatures.
+
 `nyx__search_tools` splits its nonempty query on non-alphanumeric characters,
 ignores common filler words, and matches the remaining words as case-insensitive
 substrings of the qualified tool name

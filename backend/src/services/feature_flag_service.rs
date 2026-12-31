@@ -133,7 +133,7 @@ const DIRECT_CHAT_ENGINE_FLAG: FeatureFlagDef = FeatureFlagDef {
 pub const MCP_CODE_MODE_FLAG_KEY: &str = "mcp:code-mode";
 const MCP_CODE_MODE_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: MCP_CODE_MODE_FLAG_KEY,
-    description: "Let callers request names or argument signatures when searching for tools.",
+    description: "Run short programs over connected MCP tools with the caller's permissions and approvals.",
     default_enabled: false,
 };
 
@@ -3205,7 +3205,7 @@ mod tests {
         assert!(!find_flag(key).unwrap().default_enabled);
         assert!(!is_global_only(key));
         assert!(
-            !super::super::security_readiness_service::CAPABILITIES.contains(&"mcp:code-mode-v1")
+            super::super::security_readiness_service::CAPABILITIES.contains(&"mcp:code-mode-v1")
         );
         let memberships = [member("org", OrgRole::Member)];
         let allow = override_row(Some("org"), key, FlagTargetKind::Org, None, true);

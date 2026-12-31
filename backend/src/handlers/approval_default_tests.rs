@@ -401,3 +401,33 @@ async fn writes_only_catalog_inference_allows_stateless_chat_but_gates_provider_
     ));
     assert_eq!(f.forwarded.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn program_connected_wait_honors_the_original_rejection() {
+    let f = Fixture::new().await;
+    f.set_mode(GlobalApprovalMode::WritesOnly).await;
+    f.endpoint("POST", "create_item", Some(EndpointRisk::Write))
+        .await;
+    let mut auth = McpAuthContext::user(f.owner.clone(), AuthMethod::ApiKey);
+    auth.api_key_id = Some("default-policy-agent".into());
+    auth.is_api_key = true;
+    let name = format!("{}__create_item", f.service.slug);
+    let call = program::call(
+        &f.state,
+        &auth,
+        None,
+        crate::services::billing::route_inventory::internal_node_dispatch_permit(),
+        &name,
+        "{}",
+    );
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(call, f.reject_pending("write"))
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result.disposition, program::Disposition::NotSent));
+    assert_eq!(result.stop_reason, Some(program::StopReason::Denied));
+    let message = result.message.unwrap();
+    assert!(message.contains("denied") && !message.contains("request_id"));
+    assert_eq!(f.forwarded.load(Ordering::SeqCst), 0);
+}

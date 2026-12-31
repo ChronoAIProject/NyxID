@@ -333,6 +333,7 @@ class GateReuseTests(unittest.TestCase):
                               "Rust Features (aws-and-gcp-kms)"),
             "cli-test": ("CLI Test",),
             "permissions-test": ("Google Permissions",),
+            "code-mode-proofs": ("Code Mode Proofs",),
             "rust-client-test": ("Rust Client",),
             "coverage-cli": ("Coverage (CLI)",),
             "claude-plugin-validate": ("Claude Plugin Validate",),
@@ -387,6 +388,18 @@ class GateReuseTests(unittest.TestCase):
                 self.assertEqual(names.count(f"{label} / Test shard {shard}"), 1)
         self.assertIn("Backend Test / Billing route coverage smoke",
                       analysis.reusable["backend-test"].exact_names)
+
+    def test_code_mode_proofs_are_selected_and_required(self):
+        workflows, _ = _load_workflow_bundle(Path("."), ".github/workflows/ci.yml")
+        jobs = workflows[".github/workflows/ci.yml"]["jobs"]
+        step = next(s for s in jobs["changes"]["steps"] if s.get("id") == "filter")
+        filters = strict_load_workflow(step["with"]["filters"])
+        for path in ("crates/nyxid-code-mode/src/rules/mod.rs", "scripts/verify-code-mode.sh",
+                     "scripts/check_code_mode_proofs.py", "Cargo.lock"):
+            self.assertTrue(any(fnmatch.fnmatchcase(path, p) for p in filters["code_mode"]))
+        gate = next(job for job in jobs.values() if job.get("name") == "CI Pipeline")
+        self.assertIn("code-mode-proofs", gate["needs"])
+        self.assertIn("needs.code-mode-proofs.result", gate["steps"][-1]["env"]["RESULTS"])
 
     def test_management_api_paths_and_reuse_require_the_ordinary_check(self):
         workflows, _ = _load_workflow_bundle(Path("."), ".github/workflows/ci.yml")
