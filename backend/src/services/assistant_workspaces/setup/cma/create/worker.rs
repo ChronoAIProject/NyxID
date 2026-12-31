@@ -452,7 +452,9 @@ async fn settle(state: &AppState, p: Person, id: &str) -> Result<()> {
         {
             links.gateway.cancel_creation(&h.user_id, op).await.is_ok()
         } else {
-            run.steps[1].attempted_at.is_none()
+            // Dispatch clears this flag in the same transaction as attempted_at.
+            // Only the stopped job can prove that every send was refused.
+            run.steps[1].attempted_at.is_none() || c.credential_retry
         }
     };
     if confirmed && run.stopped {

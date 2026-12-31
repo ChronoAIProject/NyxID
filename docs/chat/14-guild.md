@@ -665,6 +665,20 @@ credential retry flag at dispatch so a lost response still requires normal
 recovery. Use the login URL only from the confirmed deployment. Both waits
 preserve the original deadlines and cancellation.
 
+For a new Sandbox without outcome lookup, an exact first
+[`connection_required` refusal](12-cma-sessions.md#sandbox-creation-refusals)
+releases the place during sign-in. Each retry must acquire the place again.
+If another creation occupies it, retry with backoff until the place is free
+or the original 24 hours end. For a covered key, keep the place until CMA
+confirms the outcome, even after cancellation. A pending creation with no
+operation can later yield `creation_expired` and release the place.
+
+On cancellation during sign-in, read the stopped job again. If every send
+was refused for missing credentials before admission and no place remains
+held, return `cancelled` with no reason and `check_first: false`. The person
+can confirm again with a new key. A later credential refusal cannot resolve
+an earlier lost reply. Keep `check_first: true` while the outcome is uncertain.
+
 The job stores the confirming session ID. Before each call, check the live
 session, including revocation and MFA. Recheck the exact agent and active
 workspace after mapping, including owner, name, rules, deletion, parent,

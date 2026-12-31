@@ -1,19 +1,5 @@
 use super::*;
 
-impl Case {
-    async fn submit_existing(&self) -> String {
-        let mut body = form();
-        body["review"] = self.place().await["choices"][0]["review"].clone();
-        self.confirm_and_wait(body).await
-    }
-
-    fn assert_no_permission(&self) {
-        let remote = self.remote.lock().unwrap();
-        assert!(remote.share.is_none());
-        assert_eq!(remote.grant_calls, 0);
-    }
-}
-
 #[tokio::test]
 async fn review_reads_renamed_agents_at_the_cma_character_limit() {
     for (field, title) in [("title", "文".repeat(64)), ("owner_title", "📝".repeat(64))] {
@@ -151,16 +137,13 @@ async fn deletion_while_opening_or_accepting_review_closes_the_job() {
 
 #[tokio::test]
 async fn credential_refusals_wait_and_retry_identical_creation() {
-    for (status, mut body) in [
-        (409, json!({"code":SIGN_IN})),
-        (409, json!({"error":SIGN_IN})),
-        (
-            422,
-            json!({"code":"connection_required","services":["cma-credentials"]}),
-        ),
-    ] {
-        body["login_url"] = json!("https://untrusted.invalid/login");
-        for placement in ["existing", "new", "covered"] {
+    for placement in ["existing", "new", "covered"] {
+        for (status, mut body) in [
+            (409, json!({"code":SIGN_IN})),
+            (409, json!({"error":SIGN_IN})),
+            (422, connection_required(placement == "existing")),
+        ] {
+            body["login_url"] = json!("https://untrusted.invalid/login");
             let mut t = Box::pin(Case::new()).await;
             if placement == "covered" {
                 t.state.config.cma_creation_outcome_epoch = Some("e".repeat(32));
@@ -234,11 +217,10 @@ async fn legacy_sign_in_after_a_lost_reply_keeps_the_original_request() {
 #[tokio::test]
 async fn another_connection_is_not_a_cma_sign_in() {
     let t = Box::pin(Case::new()).await;
+    let mut body = connection_required(true);
+    body["services"] = json!(["other"]);
     Mock::given(path("/api/v1/agents"))
-        .respond_with(
-            ResponseTemplate::new(422)
-                .set_body_json(json!({"code":"connection_required","services":["other"]})),
-        )
+        .respond_with(ResponseTemplate::new(422).set_body_json(body))
         .with_priority(1)
         .mount(&t.server)
         .await;

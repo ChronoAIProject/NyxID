@@ -5,6 +5,19 @@ use crate::models::{
 };
 use crate::services::{assistant_cma_admission::creation_outcome, token_service};
 
+fn connection_required(existing: bool) -> Value {
+    let target = if existing {
+        json!({"type":"workspace","id":"tools"})
+    } else {
+        json!({"type":"sandbox_profile","profile":{"id":"default","revision":1}})
+    };
+    json!({
+        "type":"https://spec.chrono-ai.fun/cma/1.0/problems/agent-manager-connection-required",
+        "status":422,"code":"connection_required","services":["cma-credentials"],
+        "connection_target":target
+    })
+}
+
 impl Case {
     async fn tick(&self, id: &str) -> Value {
         let h = self.leased(id, doc! {}).await;
@@ -28,8 +41,20 @@ impl Case {
         self.confirm_and_wait(body).await
     }
 
+    async fn submit_existing(&self) -> String {
+        let mut body = form();
+        body["review"] = self.place().await["choices"][0]["review"].clone();
+        self.confirm_and_wait(body).await
+    }
+
+    fn assert_no_permission(&self) {
+        let remote = self.remote.lock().unwrap();
+        assert!(remote.share.is_none());
+        assert_eq!(remote.grant_calls, 0);
+    }
+
     async fn confirm_and_wait(&self, body: Value) -> String {
-        let (_, v) = Box::pin(confirm(
+        let (accepted, v) = Box::pin(confirm(
             &self.state,
             self.p,
             &Uuid::new_v4().to_string(),
@@ -37,6 +62,7 @@ impl Case {
         ))
         .await
         .unwrap();
+        assert!(accepted);
         let id = v["job"].as_str().unwrap();
         self.wait(id, |h| {
             let (r, c) = parts(h).unwrap();
@@ -440,3 +466,4 @@ async fn a_rename_after_the_receipt_requires_fresh_permission() {
 mod capacity;
 mod readback;
 mod review2;
+mod sign_in;
