@@ -32,6 +32,7 @@ function preflight(status, expected) {
   const before = hash();
   const result = run("--file", script);
   assert.equal(result.status, status, result.stderr);
+  assert.doesNotMatch(result.stdout, /owner_id|private-owner/);
   const metadata = JSON.parse(result.stdout);
   for (const [field, value] of Object.entries(expected)) {
     assert.equal(metadata[field], value);
@@ -95,6 +96,18 @@ test("rollback preflight on a local replica set", async (suite) => {
       writeFixture('db.billing_wallet.deleteOne({_id:"crossing"})');
     });
   }
+
+  await suite.test("count all periods still available to late disk facts", () => {
+    writeFixture('db.billing_wallet.insertOne({_id:"old",owner_id:"private-owner",cma_restrictions:[]})');
+    preflight(0, { restrictionPeriodCount: 0 });
+    writeFixture('db.billing_wallet.updateOne({_id:"old"},{$push:{cma_restrictions:{start_ms:1,end_ms:2}}})');
+    preflight(2, { compatibility: "refused", restrictionPeriodCount: 1 });
+    writeFixture('db.billing_wallet.insertOne({_id:"new",cma_restrictions:[{start_ms:3,end_ms:4},{start_ms:5,end_ms:null}]})');
+    preflight(2, { compatibility: "refused", restrictionPeriodCount: 3 });
+    writeFixture('db.billing_wallet.updateOne({_id:"old"},{$set:{cma_restrictions:null}})');
+    preflight(2, { compatibility: "unknown" });
+    writeFixture('db.billing_wallet.deleteMany({_id:{$in:["old","new"]}})');
+  });
 
   await suite.test("crossing floor alone refuses a v3 candidate", () => {
     writeFixture('db.schema_migrations.insertOne({_id:"sandbox_raw_financial_protocol_v3"})');

@@ -212,6 +212,17 @@ pub async fn update(
         .upsert(true)
         .session(&mut session)
         .await?;
+    if old_receiver.is_some() && next.standing_receiver_client_id.is_none() {
+        // The single CMA receiver serves all crossings. Preserve every
+        // published period, including those needed by late disk facts.
+        db.collection::<Document>(crate::models::billing_wallet::COLLECTION_NAME)
+            .update_many(
+                doc! {"cma_crossing":{"$exists":true}},
+                doc! {"$unset":{"cma_crossing":""}},
+            )
+            .session(&mut session)
+            .await?;
+    }
     audit_service::log_actor_event_in_session(db, &mut session, key, actor, "sandbox_billing_producer_updated", serde_json::json!({
         "previous_receiver": old_receiver, "receiver": next.standing_receiver_client_id,
         "previous_limit": old_limit, "limit": limit,

@@ -232,6 +232,21 @@ async fn refresh_wallet_balance_with_receipt(
     Ok(outcome)
 }
 
+/// A periodic check must not move a queued top-up to the back of the queue
+/// or invalidate a refresh already in progress.
+pub(super) async fn ensure_refresh(db: &mongodb::Database, wallet_id: &str) -> AppResult<()> {
+    db.collection::<bson::Document>("billing_wallet_refresh_requests")
+        .update_one(
+            doc! {"_id":wallet_id},
+            doc! {"$setOnInsert":{
+                "requested_at":bson::DateTime::now(), "token":uuid::Uuid::new_v4().to_string(),
+            }},
+        )
+        .upsert(true)
+        .await?;
+    Ok(())
+}
+
 pub(super) async fn queue_refresh(
     db: &mongodb::Database,
     wallet_id: &str,
@@ -263,7 +278,9 @@ pub(super) async fn provider_snapshot(
     lago: &dyn LagoApi,
     wallet: &BillingWallet,
 ) -> AppResult<WalletReading> {
-    let mut reading = lago.wallet_reading(&wallet.lago_customer_id).await?;
+    let mut reading = lago
+        .wallet_reading(&wallet.lago_customer_id, wallet.lago_wallet_id.as_deref())
+        .await?;
     let accrued = match wallet.lago_subscription_id.as_deref() {
         Some(subscription) => {
             let usage = lago
@@ -593,8 +610,7 @@ async fn apply_provider_snapshot(
     };
     let has_sandbox_application =
         wallet_document.contains_key(super::sandbox_financial_revision::REVISION_FIELD);
-    let cma =
-        super::sandbox_standing::Refresh::read(&wallet_document, has_sandbox_application, snapshot);
+    let mut cma = super::sandbox_standing::Refresh::read(&wallet_document, has_sandbox_application);
     let wallet: BillingWallet = bson::from_document(wallet_document)
         .map_err(|_| AppError::Internal("Unable to decode wallet for refresh".into()))?;
     // Reservation/settlement counters may advance while Lago is read. Use the
@@ -606,6 +622,7 @@ async fn apply_provider_snapshot(
         || wallet.balance_synced_at.timestamp_millis()
             != snapshot.balance_synced_at.timestamp_millis()
         || wallet.lago_customer_id != snapshot.lago_customer_id
+        || wallet.lago_wallet_id != snapshot.lago_wallet_id
         || wallet.lago_subscription_id != snapshot.lago_subscription_id
         || wallet.pending_lago_debits < snapshot.pending_lago_debits
     {
@@ -644,6 +661,21 @@ async fn apply_provider_snapshot(
         .await?
     {
         return Ok(None);
+    }
+    // The delivery gate above already checked marked wallets. An ordinary
+    // wallet can still refresh during rollout without installing a first pair.
+    if !has_sandbox_application && cma.is_some() {
+        match super::sandbox_usage::fleet::require_raw_financial_fleet_in_session(db, session).await
+        {
+            Ok(()) => {}
+            Err(AppError::SecurityReadinessUnavailable) => {
+                if cma.as_ref().is_some_and(|state| state.has_evidence()) {
+                    return Ok(None);
+                }
+                cma = None;
+            }
+            Err(error) => return Err(error),
+        }
     }
     let pending = if clear {
         Credits::ZERO
@@ -719,6 +751,9 @@ async fn apply_provider_snapshot(
         refreshed.balance_credits = balance;
         refreshed.balance_synced_at = now.to_chrono();
         refreshed.pending_lago_debits = pending;
+        if expiry.is_some() {
+            refreshed.pending_topup_expiry_credits = Credits::ZERO;
+        }
         cma.apply(db, session, &refreshed, pair, &mut update)
             .await?;
     }

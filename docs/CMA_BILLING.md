@@ -346,7 +346,11 @@ and a low limit that covers the pinned buffer.
 ### Confirming a crossing
 
 Settlement uses local gifts and wallet entries regardless of sync age.
-When a debit exhausts the selected person's credit with no open restriction,
+Without a receiver settlement saves no crossing. After activation the
+first read or worker pass that observes exhaustion records its own time.
+Clearing the receiver atomically removes pending crossings and retains
+published periods. With a receiver, when a debit exhausts the selected
+person's credit with no open restriction,
 the same transaction saves the first time and token in `cma_crossing`.
 It opens no waiver and sends no hint. The application pass requests
 confirmation after commit. The elected worker and GET can also take over.
@@ -358,16 +362,28 @@ pair saved at the last full refresh. Consumption distinguishes a top-up and
 invoice of equal size. When both are unchanged, recheck the claim, balance
 and eligible gifts in the publication transaction. If still restricted,
 open the period at the recorded time, remove the marker and publish once.
-A stale wallet with unsent usage can verify a follow-up GET the same way.
+
+While the same restriction continues (`wallet_on_hold` or
+`credits_exhausted`), GET and the worker reuse a fresh snapshot with a
+valid pair and no pending crossing. Moving from hold to exhaustion requires
+a new provider read and keeps the same restriction start revision. A partial
+refresh cannot renew a restriction. If the restriction still applies, return
+503 until a full refresh restores the pair. A stale wallet with unsent usage
+can verify a follow-up GET the same way as the initial confirmation.
 This check leaves the shared balance and sync time untouched.
 
-A missing pair, a difference or provider failure queues a normal refresh.
-Until the crossing is resolved, return 503. The provider may still be
-counting events when the refresh first reports positive credit. With the
-same pair, repeat refreshes and clear the marker only on a positive result
-at least ten minutes after the crossing. A changed pair or the first full
-measurement after a missing pair clears it immediately on positive credit.
-No positive result authorizes a pause.
+When confirmation is needed, a missing pair, a difference or provider
+failure queues a normal refresh. Return 503 while confirmation is pending.
+Positive local credit in good standing clears any pending crossing, even
+during backoff. The next GET or worker observation immediately releases
+a published restriction and closes its disk waiver. This needs no pair or
+provider read, including after a partial refresh that retains all pending
+debits. A stale answer still requires its usual refresh.
+
+Lago can still be counting when a snapshot first looks positive. Once that
+snapshot is 60 seconds old, the worker requests another for the selected
+payer even without new usage. If credit is exhausted then, a new crossing
+starts at the next observation. No positive result authorizes a pause.
 
 Only a full refresh clearing all pending debits can save `cma_wallet_pair`.
 It must match the active wallet, `balance_synced_at` and `balance_credits`.
@@ -931,7 +947,11 @@ sharing the database in the declared, drained fleet. Each process advertises
 `billing:sandbox-raw-finance-v4`. Keep debit disabled through drain and until
 fresh observations match the complete v4 roster and the capability is durably
 activated. Cursor rotation, shadow settlement, delivery and balance publication
-for marked wallets require this fleet evidence. The first raw financial transaction writes the permanent
+for marked wallets require this fleet evidence. The selected payer's
+observation and balance refresh check live support and durable activation
+in the writing transaction. While readiness is missing, standing returns
+503 and an unmarked wallet can refresh without installing its first pair.
+The first raw financial transaction writes the permanent
 `sandbox_raw_financial_protocol_v3` floor. Waivers, refunds and net-zero facts with
 delivery components also establish the floor. Shadow-only applications stay
 below the financial floor.
@@ -944,7 +964,10 @@ includes automatic rollback and manual recovery. The controller uses reviewed
 candidate-build capability evidence and serializes this decision with raw
 financial activation. The preflight refuses on any durable financial floor, raw
 financial evidence, either wallet field `cma_crossing` or `cma_wallet_pair`,
-or unknown state. The refusal persists after
+any stored restriction period, or unknown state. `restrictionPeriodCount`
+counts open and closed periods without reporting owner IDs. Late facts
+and corrections have no final cutoff, so even a closed period can still
+waive disk. An empty array contributes zero. The refusal persists after
 either raw switch is turned off and after the delivery queue drains. Keep debit
 disabled throughout a clean downgrade. Resume partially settled events under
 v4 with their existing evidence and floor. No historical usage is backcharged.

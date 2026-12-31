@@ -53,7 +53,11 @@ impl RestrictionHistory {
         at_ms: i64,
     ) -> AppResult<()> {
         let history = Self::read(db, Some(&mut *tx), owner).await?;
-        if history.crossing.is_none() && history.periods.last().is_none_or(|p| p.end_ms.is_some()) {
+        // Settlement already fenced the settings row in this transaction.
+        if history.crossing.is_none()
+            && history.periods.last().is_none_or(|p| p.end_ms.is_some())
+            && refresh::selected_service(db, tx, owner).await?.is_some()
+        {
             Crossing::new(at_ms).save(db, tx, owner).await?;
         }
         Ok(())
@@ -83,7 +87,6 @@ pub(super) struct Check {
     wallet: BillingWallet,
     baseline: Option<Baseline>,
     crossing: Crossing,
-    restricted: bool,
     renewal: Option<i64>,
 }
 
@@ -98,6 +101,7 @@ impl Check {
         db: &Database,
         tx: &mut ClientSession,
         at: DateTime<Utc>,
+        binding: &Binding,
     ) -> AppResult<()> {
         if !self.due(at) || self.crossing.at_ms > at.timestamp_millis() {
             return Err(unknown());
@@ -106,6 +110,23 @@ impl Check {
             // A follow-up GET still needs a fresh read if unsent rows block
             // refresh. The confirmed period already exists.
             return Ok(());
+        }
+        // Serialize creation by GET or worker with clearing the receiver.
+        // Retries already conflict with removal on the wallet itself.
+        if self.crossing.attempts == 0
+            && db
+                .collection::<Document>(SETTINGS)
+                .update_one(
+                    doc! {"_id":&binding.service,"revision":binding.revision,
+                    "standing_receiver_client_id":&binding.receiver},
+                    doc! {"$inc":{"admission_revision":1_i64}},
+                )
+                .session(&mut *tx)
+                .await?
+                .matched_count
+                != 1
+        {
+            return Err(unknown());
         }
         let delay = (5_i64 << self.crossing.attempts.min(3)).min(30);
         self.crossing.retry_at_ms = (at + Duration::seconds(delay)).timestamp_millis();
@@ -116,13 +137,15 @@ impl Check {
     /// No transaction is open here. Only an unchanged pair can bypass the
     /// ordinary refresh and its delivery fences, even for a recent balance.
     pub async fn verify(&self, billing: &BillingService) -> Result<(), Error> {
-        if self.restricted
-            && !self.crossing.refresh_required
+        if !self.crossing.refresh_required
             && let Some(baseline) = &self.baseline
             && let Some(lago) = billing.lago.as_deref()
             && let Ok(Ok(reading)) = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                lago.wallet_reading(&self.wallet.lago_customer_id),
+                lago.wallet_reading(
+                    &self.wallet.lago_customer_id,
+                    self.wallet.lago_wallet_id.as_deref(),
+                ),
             )
             .await
         {
@@ -130,14 +153,17 @@ impl Check {
                 return Ok(());
             }
             // Once movement has been seen only a full refresh can decide.
-            transaction_service::durable_database(&billing.db)
-                .collection::<Document>(WALLETS)
-                .update_one(
-                    doc! {"_id":&self.wallet.id,"cma_crossing.token":&self.crossing.token,
-                    "cma_crossing.attempts":i64::from(self.crossing.attempts)},
-                    doc! {"$set":{"cma_crossing.refresh_required":true}},
-                )
-                .await?;
+            if self.renewal.is_none() {
+                sandbox_usage::fleet::require_raw_financial_fleet(&billing.db).await?;
+                transaction_service::durable_database(&billing.db)
+                    .collection::<Document>(WALLETS)
+                    .update_one(
+                        doc! {"_id":&self.wallet.id,"cma_crossing.token":&self.crossing.token,
+                        "cma_crossing.attempts":i64::from(self.crossing.attempts)},
+                        doc! {"$set":{"cma_crossing.refresh_required":true}},
+                    )
+                    .await?;
+            }
         }
         webhook::queue_refresh(&billing.db, &self.wallet.id, None).await?;
         Err(Error::Unavailable)
@@ -161,7 +187,6 @@ impl Check {
             && self.wallet.lago_customer_id == current.wallet.lago_customer_id
             && self.wallet.lago_subscription_id == current.wallet.lago_subscription_id
             && self.baseline == current.baseline
-            && current.restricted
     }
 }
 
@@ -175,27 +200,31 @@ impl RestrictionHistory {
         baseline: Option<Baseline>,
         proof: Option<&Check>,
     ) -> AppResult<Option<Box<Check>>> {
-        let restricted = plan.restricted()?;
-        let continuing = self.crossing.is_none()
-            && previous.reason.is_restricted()
-            && !self.needs_transition(Reason::CreditsExhausted);
-        if self.crossing.is_none() && !restricted {
+        let reason = plan.current_reason()?;
+        // Recovery never needs provider evidence, even during a retry.
+        if reason == Reason::Ok {
             return Ok(None);
         }
-        if continuing
+        let baseline = baseline.and_then(|b| b.valid(wallet));
+        // The episode can continue across a reason change. The evidence
+        // for a hold cannot confirm exhaustion, even on a recent snapshot.
+        let renewal = self.crossing.is_none()
+            && previous.reason == reason
+            && baseline.is_some()
+            && !self.needs_transition(reason);
+        if renewal
             && (plan.fresh_until(at).is_some() || wallet.pending_lago_debits == Credits::ZERO)
         {
             return Ok(None);
         }
         let check = Check {
-            baseline: baseline.and_then(|b| b.valid(wallet)),
+            baseline,
             wallet: wallet.clone(),
             crossing: self
                 .crossing
                 .clone()
                 .unwrap_or_else(|| Crossing::new(at.timestamp_millis())),
-            restricted,
-            renewal: continuing.then_some(previous.revision),
+            renewal: renewal.then_some(previous.revision),
         };
         if let Some(proof) = proof {
             if !proof.proves(&check, at) {

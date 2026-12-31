@@ -1,6 +1,8 @@
 //! An observation and its targeted hint are one durable operation. This path
 //! never reserves or consumes funds.
 mod crossing;
+#[cfg(test)]
+pub(crate) mod pair_fixture;
 mod refresh;
 pub(super) use refresh::Refresh;
 pub(super) mod rules;
@@ -201,6 +203,9 @@ impl BillingService {
                 &context,
                 |tx, &(db, binding, owner, producer, cache, proof, attempt)| {
                     Box::pin(async move {
+                        if binding.payer.as_deref() == Some(owner) {
+                            sandbox_usage::fleet::require_raw_financial_fleet_in_session(db, tx).await?;
+                        }
                         let settings = binding.current(db, tx).await?;
                         if let Some(p) = producer
                             && settings.authorized_producer_service_account_id.as_deref()
@@ -219,10 +224,22 @@ impl BillingService {
                                 Ok(Ok(standing))
                             }
                             Some(Evaluation::Check(mut check)) if attempt == 0 => {
-                                check.claim(db, tx, at).await?;
+                                check.claim(db, tx, at, binding).await?;
                                 Ok(Err(Evaluation::Check(check)))
                             }
-                            Some(work @ Evaluation::Refresh(_)) if attempt == 0 => Ok(Err(work)),
+                            Some(Evaluation::Refresh(wallet, cancel)) if attempt == 0 => {
+                                // Cancel before any independent refresh of an expired answer.
+                                if let Some(token) = cancel {
+                                    if let Some(p) = producer {
+                                        sandbox_runtime::fence_producer(db, tx, p).await?;
+                                    }
+                                    db.collection::<Document>(WALLETS)
+                                        .update_one(doc! {"_id":&wallet.id,"cma_crossing.token":token},
+                                            doc! {"$unset":{"cma_crossing":""}})
+                                        .session(tx).await?;
+                                }
+                                Ok(Err(Evaluation::Refresh(wallet, None)))
+                            }
                             _ => Err(unknown()),
                         }
                     })
@@ -239,7 +256,7 @@ impl BillingService {
                     proof = Some(check);
                     continue;
                 }
-                Err(Evaluation::Refresh(wallet)) => wallet,
+                Err(Evaluation::Refresh(wallet, _)) => wallet,
                 Err(_) => return Err(Error::Unavailable),
             };
             // Never wait on Lago in a transaction. The existing refresh uses
@@ -453,6 +470,12 @@ impl RestrictionHistory {
                 && self.periods.last().is_some_and(|p| p.end_ms.is_none()) != reason.is_restricted()
     }
 
+    fn resolved_crossing(&self, reason: Reason) -> Option<&crossing::Crossing> {
+        self.crossing
+            .as_ref()
+            .filter(|_| reason != Reason::NotBilled)
+    }
+
     pub async fn observe(
         &self,
         db: &Database,
@@ -461,9 +484,9 @@ impl RestrictionHistory {
         reason: Reason,
         at: i64,
     ) -> AppResult<()> {
-        let confirmed = self.crossing.as_ref().filter(|_| reason.is_restricted());
+        let resolved = self.resolved_crossing(reason);
         let mut update = if !self.needs_transition(reason) {
-            if confirmed.is_none() {
+            if resolved.is_none() {
                 return Ok(());
             }
             doc! {}
@@ -471,7 +494,7 @@ impl RestrictionHistory {
             let start = if self.legacy {
                 0
             } else {
-                confirmed.map_or(at, |c| c.at_ms)
+                resolved.map_or(at, |c| c.at_ms)
             };
             let end = (reason == Reason::Ok).then_some(at);
             doc! {"$push":{"cma_restrictions":{"start_ms":start,"end_ms":end}}}
@@ -485,7 +508,7 @@ impl RestrictionHistory {
             doc! {"$set":fields}
         };
         let mut filter = doc! {"owner_id":owner};
-        if let Some(crossing) = confirmed {
+        if let Some(crossing) = resolved {
             filter.insert("cma_crossing.token", &crossing.token);
             update.insert("$unset", doc! {"cma_crossing":""});
         }

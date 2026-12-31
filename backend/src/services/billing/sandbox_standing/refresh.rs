@@ -1,10 +1,7 @@
 //! Only the refresh transaction can pair a settled wallet reading with the
 //! effective balance it actually installed. Partial snapshots retain exposure.
 use super::super::{grants, lago_client::WalletPair};
-use super::{
-    crossing::{Baseline, Crossing},
-    *,
-};
+use super::{crossing::Baseline, *};
 use crate::models::{
     billing_wallet::BillingWallet,
     credit_grant::{COLLECTION_NAME as GRANTS, CreditGrant},
@@ -12,13 +9,12 @@ use crate::models::{
 use futures::TryStreamExt;
 
 pub(in crate::services::billing) struct Refresh {
-    previous: Option<Baseline>,
     had_pair: bool,
-    crossing: Option<Crossing>,
+    crossing: bool,
 }
 
 impl Refresh {
-    pub fn read(row: &Document, raw: bool, wallet: &BillingWallet) -> Option<Self> {
+    pub fn read(row: &Document, raw: bool) -> Option<Self> {
         let had_pair = row.contains_key("cma_wallet_pair");
         if !raw
             && !had_pair
@@ -28,15 +24,13 @@ impl Refresh {
             return None;
         }
         Some(Self {
-            previous: row
-                .get("cma_wallet_pair")
-                .and_then(|v| bson::from_bson::<Baseline>(v.clone()).ok())
-                .and_then(|old| old.valid(wallet)),
             had_pair,
-            crossing: row
-                .get("cma_crossing")
-                .and_then(|v| bson::from_bson(v.clone()).ok()),
+            crossing: row.contains_key("cma_crossing"),
         })
+    }
+
+    pub fn has_evidence(&self) -> bool {
+        self.had_pair || self.crossing
     }
 
     pub async fn apply(
@@ -51,32 +45,26 @@ impl Refresh {
         if self.had_pair {
             unset.insert("cma_wallet_pair", "");
         }
-        if let Some(pair) =
-            pair.filter(|p| Some(p.wallet_id.as_str()) == wallet.lago_wallet_id.as_deref())
-            && let Some(service) = selected_service(db, tx, &wallet.owner_id).await?
-        {
-            let baseline = Baseline {
-                pair: pair.clone(),
-                synced_ms: wallet.balance_synced_at.timestamp_millis(),
-                balance: wallet.balance_credits,
-            };
-            let set = update.get_document_mut("$set").map_err(|_| unknown())?;
-            set.insert(
-                "cma_wallet_pair",
-                bson::to_document(&baseline).map_err(|_| unknown())?,
-            );
-            unset.remove("cma_wallet_pair");
-            if let Some(crossing) = self.crossing {
-                let at = now();
-                let moved = self.previous.is_none_or(|old| old.pair != *pair);
-                let elapsed = at.timestamp_millis().saturating_sub(crossing.at_ms);
-                if (moved || elapsed >= Duration::minutes(10).num_milliseconds())
-                    && recovered(db, tx, &service, wallet, at).await?
-                {
+        if let Some(service) = selected_service(db, tx, &wallet.owner_id).await? {
+            let pair =
+                pair.filter(|p| Some(p.wallet_id.as_str()) == wallet.lago_wallet_id.as_deref());
+            if let Some(pair) = pair {
+                let baseline = Baseline {
+                    pair: pair.clone(),
+                    synced_ms: wallet.balance_synced_at.timestamp_millis(),
+                    balance: wallet.balance_credits,
+                };
+                let set = update.get_document_mut("$set").map_err(|_| unknown())?;
+                set.insert(
+                    "cma_wallet_pair",
+                    bson::to_document(&baseline).map_err(|_| unknown())?,
+                );
+                unset.remove("cma_wallet_pair");
+            }
+            if self.crossing {
+                if recovered(db, tx, &service, wallet, now()).await? {
                     unset.insert("cma_crossing", "");
-                } else {
-                    // A positive snapshot with the same pair can be stale usage.
-                    // Keep its original time and retry schedule for the next read.
+                } else if pair.is_some() {
                     unset.insert("cma_crossing.refresh_required", "");
                 }
             }
@@ -88,7 +76,7 @@ impl Refresh {
     }
 }
 
-async fn selected_service(
+pub(super) async fn selected_service(
     db: &Database,
     tx: &mut ClientSession,
     owner: &str,
@@ -127,5 +115,5 @@ async fn recovered(
         .stream(&mut *tx)
         .try_collect()
         .await?;
-    Ok(!rules::plan_cma(at, service, wallet, &active)?.restricted()?)
+    Ok(rules::plan_cma(at, service, wallet, &active)?.current_reason()? == Reason::Ok)
 }

@@ -133,10 +133,19 @@ impl LagoApi for Provider {
             }),
         })
     }
-    async fn wallet_reading(&self, customer: &str) -> AppResult<WalletReading> {
+    async fn wallet_reading(
+        &self,
+        customer: &str,
+        wallet_id: Option<&str>,
+    ) -> AppResult<WalletReading> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         let balance = self.wallet_balance_exact(customer).await?;
         let pair = self.pair.lock().unwrap().clone();
+        if let (Some(expected), Some(pair)) = (wallet_id, &pair)
+            && expected != pair.wallet_id.as_str()
+        {
+            return Err(unavailable("Wallet binding changed"));
+        }
         Ok(WalletReading {
             balance: pair.as_ref().map_or(balance, |p| p.settled),
             pair,

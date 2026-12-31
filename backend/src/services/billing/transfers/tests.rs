@@ -928,6 +928,8 @@ async fn paid_transfer_readback_recovers_without_double_debit_and_preserves_ages
     let (same, reused) = wallet::submit(&db, &lago, &actor, request).await.unwrap();
     assert_eq!(same.id, held.id);
     assert!(reused);
+    use crate::services::billing::sandbox_standing::pair_fixture;
+    pair_fixture::seed(&db, &[&actor, &org]).await;
     wallet::recover(&db, &lago, now + chrono::Duration::minutes(3))
         .await
         .unwrap();
@@ -938,6 +940,7 @@ async fn paid_transfer_readback_recovers_without_double_debit_and_preserves_ages
         .unwrap()
         .unwrap();
     assert_eq!(final_row.status, CreditTransferStatus::Completed);
+    pair_fixture::assert_removed(&db, &[&actor, &org]).await;
     assert_eq!(lago.calls.load(Ordering::SeqCst), 1);
     let source = db
         .collection::<BillingWallet>(WALLETS)
