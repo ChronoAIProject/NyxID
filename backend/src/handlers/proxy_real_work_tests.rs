@@ -646,7 +646,7 @@ fn verify_permission_reads(observed: &Commands) {
             .iter()
             .position(|(_, cmd)| cmd == "find assistant_conversations")
             .unwrap();
-    assert!(end - start <= 16, "permission admission: {observed:?}");
+    assert!(end + 1 - start <= 16, "permission admission: {observed:?}");
     let drain = ops
         .iter()
         .rposition(|(_, cmd)| cmd == "aggregate users")
@@ -857,8 +857,8 @@ async fn platform_model_case(change: Option<ModelChange>) {
         .await
         .unwrap();
     let observed = std::mem::take(&mut *commands.lock().unwrap());
+    let mut repeats = Vec::new();
     if change.is_none() {
-        verify_permission_reads(&observed);
         for _ in 0..2 {
             let response = ADMISSION
                 .scope((), router.clone().oneshot(request()))
@@ -868,8 +868,7 @@ async fn platform_model_case(change: Option<ModelChange>) {
             axum::body::to_bytes(response.into_body(), 1_000_000)
                 .await
                 .unwrap();
-            let repeat = std::mem::take(&mut *commands.lock().unwrap());
-            verify_permission_reads(&repeat);
+            repeats.push(std::mem::take(&mut *commands.lock().unwrap()));
         }
     }
     server.abort();
@@ -913,18 +912,31 @@ async fn platform_model_case(change: Option<ModelChange>) {
             "{required}"
         );
     }
+    for request in std::iter::once(&observed).chain(&repeats) {
+        verify_permission_reads(request);
+    }
     // Authentication through the final send guards, including both consent
     // and owner route persistence. Pool scheduling can vary the depth.
     // Two reads look for another connection to the same platform model.
     assert!(observed.started.len() <= 218, "{observed:?}");
-    // Only persisted consent needs a mode. Budget both find and aggregate
-    // commands so a return to repeated standalone reads is visible.
+    // A joined reader can replace a standalone credential read. Count both
+    // forms against the same budget, including any same-turn follow-ups.
+    for request in std::iter::once(&observed).chain(&repeats) {
+        assert!(request.sent && request.pending.is_empty());
+        assert!(
+            request
+                .started
+                .iter()
+                .filter(|(_, cmd)| cmd.ends_with(" assistant_agent_credentials"))
+                .count()
+                <= 14,
+            "{request:?}"
+        );
+    }
     for (name, budget) in [
         ("find assistant_settings", 1),
         ("find api_keys", 14),
         ("find user_services", 23),
-        ("find assistant_agent_credentials", 2),
-        ("aggregate assistant_agent_credentials", 12),
         // The initial execution binding now uses the same catalog join.
         ("aggregate downstream_services", 9),
         ("find user_endpoints", 6),
