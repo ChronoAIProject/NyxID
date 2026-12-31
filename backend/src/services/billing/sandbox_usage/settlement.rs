@@ -203,7 +203,7 @@ impl BillingService {
             )?,
         )
         .await?;
-        if fact.evidence_revision.0 > 1 && !plan.pure_decrease() {
+        if fact.evidence_revision.0 > 1 && plan.increases() {
             proof
                 .prepaid
                 .require_selected(db, &proof.owner_id, None)
@@ -284,7 +284,7 @@ impl BillingService {
         if plan.commitment()? != admission.plan.commitment()? {
             return Err(Error::Unavailable);
         }
-        if !plan.pure_decrease() {
+        if fact.evidence_revision.0 == 1 || plan.increases() {
             proof
                 .prepaid
                 .require_selected(db, &proof.owner_id, Some(session))

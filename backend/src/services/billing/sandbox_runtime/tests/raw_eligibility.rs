@@ -573,23 +573,23 @@ async fn decreases_use_the_original_policy_and_increases_require_selection() {
     current.insert("revision", 2_i64);
     current.insert("buffer_credits", Credits::from_whole(1));
     policies.insert_one(current).await.unwrap();
-    for (revision, cpu, change) in [
-        (2, 900, doc! {"$unset":{"fixture_payer":""}}),
-        (
-            3,
-            800,
-            doc! {"$set":{"fixture_payer":&f.owner,"standing_low_limit_credits":Credits::from_whole(1)}},
-        ),
-        (
-            4,
-            900,
-            doc! {"$set":{"standing_low_limit_credits":Credits::from_whole(1)}},
-        ),
-    ] {
-        settings
-            .update_one(doc! {"_id":&f.service.id}, change)
-            .await
-            .unwrap();
+    settings
+        .update_one(
+            doc! {"_id":&f.service.id},
+            doc! {"$unset":{"fixture_payer":""}},
+        )
+        .await
+        .unwrap();
+    for (revision, cpu) in [(2, 1000), (3, 800), (4, 900), (5, 800)] {
+        if revision == 5 {
+            settings
+                .update_one(
+                    doc! {"_id":&f.service.id},
+                    doc! {"$set":{"standing_low_limit_credits":Credits::from_whole(1)}},
+                )
+                .await
+                .unwrap();
+        }
         revise_event(&mut event, &bytes, revision, cpu, 256);
         bytes = serde_json::to_vec(&event).unwrap();
         accept_event(&f, &producer, &bytes).await;
@@ -601,26 +601,42 @@ async fn decreases_use_the_original_policy_and_increases_require_selection() {
         .await;
         let id = event["event_id"].as_str().unwrap();
         if revision == 4 {
-            assert!(billing.apply_sandbox_usage().await.is_err());
-            assert_eq!(
-                raw_event_status(&f.db.collection(EVENTS), id)
+            for limit in [1, 5] {
+                assert!(billing.apply_sandbox_usage().await.is_err());
+                let held = raw_event_status(&f.db.collection(EVENTS), id).await;
+                assert_eq!(held.financial_status, FinancialStatus::Held);
+                assert_eq!(held.hold_reason.as_deref(), Some("policy_unproven"));
+                assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 10_560_000);
+                settings
+                    .update_one(
+                        doc! {"_id":&f.service.id},
+                        doc! {"$set":{"fixture_payer":&f.owner,"standing_low_limit_credits":Credits::from_whole(limit)}},
+                    )
                     .await
-                    .hold_reason
-                    .as_deref(),
-                Some("policy_unproven")
-            );
-            assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 10_560_000);
-            settings
-                .update_one(
-                    doc! {},
-                    doc! {"$set":{"standing_low_limit_credits":Credits::from_whole(5)}},
-                )
-                .await
-                .unwrap();
-            retry_raw_event(&f, id).await;
+                    .unwrap();
+                retry_raw_event(&f, id).await;
+            }
         }
         assert!(billing.apply_sandbox_usage().await.unwrap());
         assert_eq!(raw_status(&f, id).await, FinancialStatus::Applied);
+        if revision == 2 {
+            assert_eq!(
+                f.db.collection::<Document>(APPLICATIONS)
+                    .count_documents(doc! {"evidence_revision":2_i64,"deliveries":{"$size":0}})
+                    .await
+                    .unwrap(),
+                3
+            );
+            for collection in [USAGE, "billing_ledger"] {
+                assert_eq!(
+                    f.db.collection::<Document>(collection)
+                        .count_documents(doc! {})
+                        .await
+                        .unwrap(),
+                    2
+                );
+            }
+        }
         assert_eq!(
             wallet(&f).await.pending_lago_debits.pico(),
             i128::from(cpu) * 10_000 + 2_560_000
