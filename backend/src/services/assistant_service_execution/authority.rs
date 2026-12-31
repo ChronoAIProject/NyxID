@@ -155,9 +155,7 @@ fn projection_for_service<'a>(
         // that can be joined. An oversized route falls back to complete
         // readers without reloading the credential or truncating the digest.
         let inputs = async {
-            let separate_inputs = matches!(purpose, Projection::Workspace(_))
-                || (!platform && matches!(purpose, Projection::ModelComparison(_)));
-            if !separate_inputs
+            if !matches!(purpose, Projection::Workspace(_))
                 && let Some(catalog_id) = service.catalog_service_id.as_deref()
                 && let Some(rows) =
                     Box::pin(catalog_inputs(db, &service, catalog_id, api_key_id)).await?
@@ -425,11 +423,13 @@ pub(super) async fn model_resolution_digest(
 ) -> AppResult<String> {
     let mut projection =
         connection_projection(db, id, &chat.api_key_id, Projection::ModelComparison(chat)).await?;
-    projection["authority"]["mode"] = json!("nyxmode");
+    if !is_shared_chat(chat) && projection.get("shared_policy").is_none() {
+        projection["authority"]["mode"] = json!("nyxmode");
+    }
     Ok(digest(projection))
 }
 
-/// Model consent is independent of the owner's action-confirmation mode. Compare
+/// Non-shared model consent is independent of confirmation mode. Compare
 /// legacy digests against the same live projection under the three known modes;
 /// every other authority field must still match. No approval or tool path uses this.
 pub(super) async fn model_bindings_match(
@@ -460,6 +460,12 @@ pub(super) async fn personal_model_bindings_match(
 }
 
 fn model_projection_matches(mut projection: Value, bindings: &[&str]) -> bool {
+    // The live policy is present only for shared credentials. Never accept
+    // a different confirmation mode for them, even on a later comparison.
+    if projection.get("shared_policy").is_some() {
+        let exact = digest(projection);
+        return bindings.iter().all(|binding| *binding == exact);
+    }
     let mut accepted = Vec::new();
     for mode in ["nyxmode", "autopilot", "ask_every_time"] {
         projection["authority"]["mode"] = json!(mode);

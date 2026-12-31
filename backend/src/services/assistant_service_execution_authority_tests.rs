@@ -1102,7 +1102,27 @@ async fn shared_model_consent_rejects_confirmation_mode_change() {
         .await
         .unwrap();
     assert_eq!(binding, stored);
+    let before = authority::model_resolution_digest(db, &id, &chat)
+        .await
+        .unwrap();
+    assert_eq!(before, stored);
+    assert!(
+        authority::model_bindings_match(db, &id, &chat, &[&stored])
+            .await
+            .unwrap()
+    );
     set_mode(AccessMode::Nyxmode).await;
+    assert_ne!(
+        authority::model_resolution_digest(db, &id, &chat)
+            .await
+            .unwrap(),
+        before
+    );
+    assert!(
+        !authority::model_bindings_match(db, &id, &chat, &[&stored])
+            .await
+            .unwrap()
+    );
     assert_ne!(
         connection_binding(db, &id, &chat.api_key_id).await.unwrap(),
         stored
@@ -1155,12 +1175,45 @@ async fn joined_execution_checks_current_user_credential_and_stored_consent() {
     let stored = connection_binding(db, &id, &f.chat.api_key_id)
         .await
         .unwrap();
-    // Non-platform model comparisons still read each input individually.
+    // Check actual commands for the user-credential comparison, independently
+    // of whether the two digest calculations happen to agree.
+    use mongodb::event::{EventHandler, command::CommandEvent};
+    use std::sync::{Arc, Mutex};
+    let counts = Arc::new(Mutex::new([0usize; 3]));
+    let observed = counts.clone();
+    let mut options =
+        mongodb::options::ClientOptions::parse(test_utils::selected_test_database_uri())
+            .await
+            .unwrap();
+    options.command_event_handler = Some(EventHandler::callback(move |event| {
+        if let CommandEvent::Started(e) = event {
+            let mut n = observed.lock().unwrap();
+            match (
+                e.command_name.as_str(),
+                e.command.get_str(&e.command_name).unwrap_or(""),
+            ) {
+                ("aggregate", "downstream_services") => n[0] += 1,
+                ("find", "user_api_keys") => n[1] += 1,
+                (
+                    "find",
+                    "user_endpoints"
+                    | "agent_service_bindings"
+                    | "node_service_bindings"
+                    | "downstream_services",
+                ) => n[2] += 1,
+                _ => {}
+            }
+        }
+    }));
+    let observed_db = mongodb::Client::with_options(options)
+        .unwrap()
+        .database(db.name());
     assert!(
-        authority::model_bindings_match(db, &id, &f.chat, &[&stored])
+        authority::model_bindings_match(&observed_db, &id, &f.chat, &[&stored])
             .await
             .unwrap()
     );
+    assert_eq!(*counts.lock().unwrap(), [1, 1, 0]);
     let consent = ModelConsent::Stored(stored.clone());
     assert_eq!(
         authority::admission_bindings(db, &f.chat, &id, &consent, false)
@@ -1175,15 +1228,17 @@ async fn joined_execution_checks_current_user_credential_and_stored_consent() {
         .insert_many((1..=65).map(|n| route_node(n, &catalog, &f.owner)))
         .await
         .unwrap();
+    *counts.lock().unwrap() = [0; 3];
     let full = connection_binding(db, &id, &f.chat.api_key_id)
         .await
         .unwrap();
     assert_ne!(full, stored);
     assert!(
-        authority::model_bindings_match(db, &id, &f.chat, &[&full])
+        authority::model_bindings_match(&observed_db, &id, &f.chat, &[&full])
             .await
             .unwrap()
     );
+    assert_eq!(*counts.lock().unwrap(), [1, 1, 4]);
     let overflow_consent = ModelConsent::Stored(full.clone());
     authority::admission_bindings(db, &f.chat, &id, &overflow_consent, false)
         .await

@@ -175,9 +175,11 @@ card compares the supported formats against one new projection.
 A stored grant is checked against the same live projection used to bind the
 admission before any approval or selection is recorded. An invalid grant
 fails closed. Only non-shared model consent tolerates a confirmation-mode
-change. Action approvals and shared model consent retain exact bindings.
+change. Action approvals and shared model consent retain exact bindings
+at admission, during resolution and at revalidation.
 Catalog projections for models and tools use bounded joined reads with
-complete individual reads on overflow. Active user credential generations
+complete individual reads on overflow. The same bound applies to platform
+and user-key model comparisons. Active user credential generations
 and overrides remain live inputs. Later dispatch and route checks stay fresh.
 
 NyxAgent uses the same caller key for callbacks; NyxID does not claim to recognize
