@@ -25,7 +25,17 @@ async fn review_reads_renamed_agents_at_the_cma_character_limit() {
 #[tokio::test]
 async fn failed_operations_keep_only_a_display_id() {
     for status in [409, 429, 200] {
-        for outcome in ["failed", "cancelled"] {
+        for (outcome, agent_status, final_start) in [
+            ("failed", "failed", true),
+            ("failed", "deleting", true),
+            ("failed", "deleted", true),
+            ("failed", "starting", false),
+            ("failed", "stopped", false),
+            ("failed", "ready", false),
+            ("failed", "unavailable", false),
+            ("failed", "missing", false),
+            ("cancelled", "failed", false),
+        ] {
             let t = Box::pin(Case::new()).await;
             let mut body = json!({"id":"job","status":outcome,"agent_id":"writer"});
             if status == 429 {
@@ -41,6 +51,19 @@ async fn failed_operations_keep_only_a_display_id() {
                 .with_priority(1)
                 .mount(&t.server)
                 .await;
+            let agent = match agent_status {
+                "unavailable" => ResponseTemplate::new(503),
+                "missing" => ResponseTemplate::new(404),
+                _ => ResponseTemplate::new(200).set_body_json(json!({
+                    "id":"writer","owner_id":t.p.user.to_string(),"status":agent_status,
+                    "workspace":{"id":"tools"},"sandbox":{"id":"box"}
+                })),
+            };
+            Mock::given(path("/api/v1/agents/writer"))
+                .respond_with(agent)
+                .with_priority(1)
+                .mount(&t.server)
+                .await;
             let id = if status == 200 {
                 let id = Box::pin(t.start()).await;
                 t.tick(&id).await;
@@ -52,14 +75,118 @@ async fn failed_operations_keep_only_a_display_id() {
             let v = progress(&t.state, &h).await.unwrap();
             assert_eq!(v["status"], "failed");
             assert_eq!(v["agent_id"], "writer");
+            let reason = if final_start {
+                "cma_agent_start_failed"
+            } else if status == 429 {
+                LIMIT
+            } else {
+                "cma_creation_failed"
+            };
+            assert_eq!(v["reason"], reason, "{status} {outcome} {agent_status}");
+            let requests = t.server.received_requests().await.unwrap();
+            let reads = requests
+                .iter()
+                .filter(|r| r.method.as_str() == "GET" && r.url.path() == "/api/v1/agents/writer")
+                .count();
+            assert_eq!(reads, usize::from(outcome == "failed"));
+            assert_eq!(v["step"], "cma_agent");
+            assert!(v["poll_after_seconds"].is_null());
+            assert!(v["registration_id"].is_null());
             assert_eq!(v["check_first"], true);
             assert_eq!(v["permission"], "none");
             let (run, c) = parts(&h).unwrap();
+            assert!(run.complete && run.steps[1].retry.is_none());
             assert!(run.steps[1].result.is_none());
             assert!(c.agent.is_none());
             assert!(c.spent.is_none());
             t.assert_no_permission();
         }
+    }
+}
+
+#[tokio::test]
+async fn an_expired_agent_check_deadline_keeps_the_operation_failure() {
+    let t = Box::pin(Case::new()).await;
+    let id = Box::pin(t.start()).await;
+    Mock::given(path("/api/v1/agent-lifecycle/job"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id":"job","status":"failed","agent_id":"writer","failure":{"code":LIMIT}
+        })))
+        .with_priority(1)
+        .mount(&t.server)
+        .await;
+    t.remote.lock().unwrap().agent_status = Some("failed");
+    let h = t.leased(&id, doc! {}).await;
+    let (_, payload) = store::open(&t.state, &h, 1).await.unwrap();
+    let form = serde_json::from_value(payload["form"].clone()).unwrap();
+    let mut set = Document::new();
+    let result = Box::pin(worker::create(
+        &t.state,
+        t.p,
+        &h,
+        &form,
+        &payload,
+        tokio::time::Instant::now(),
+        &mut set,
+    ))
+    .await;
+    assert_eq!(result, Err(Error::Reason(StatusCode::CONFLICT, LIMIT)));
+    assert_eq!(set.get_str("cma.failed_agent").unwrap(), "writer");
+    t.assert_no_permission();
+}
+
+#[tokio::test]
+async fn an_unverified_agent_cannot_confirm_a_failed_start() {
+    for mismatch in [
+        "id",
+        "owner_id",
+        "workspace",
+        "sandbox",
+        "receipt",
+        "journal",
+    ] {
+        let t = Box::pin(Case::new()).await;
+        let id = if mismatch == "journal" {
+            let id = Box::pin(t.new_box()).await;
+            let row = t.creation_row(&id).await;
+            t.state
+                .db
+                .collection::<AssistantCmaCreation>(assistant_cma_creation::COLLECTION_NAME)
+                .update_one(
+                    doc! {"_id":row.id},
+                    doc! {"$set":{"cma_sandbox_id":"other"}},
+                )
+                .await
+                .unwrap();
+            id
+        } else {
+            Box::pin(t.start()).await
+        };
+        let mut operation = json!({"id":"job","status":"failed","agent_id":"writer"});
+        let mut agent = json!({"id":"writer","owner_id":t.p.user.to_string(),"status":"failed",
+            "workspace":{"id":"tools"},"sandbox":{"id":"box"}});
+        match mismatch {
+            "journal" => {}
+            "receipt" => operation["sandbox_id"] = json!("other"),
+            "workspace" | "sandbox" => agent[mismatch]["id"] = json!("other"),
+            _ => agent[mismatch] = json!("other"),
+        }
+        for (route, body) in [
+            ("/api/v1/agent-lifecycle/job", operation),
+            ("/api/v1/agents/writer", agent),
+        ] {
+            Mock::given(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .with_priority(1)
+                .mount(&t.server)
+                .await;
+        }
+        let v = t.tick(&id).await;
+        assert_eq!(v["status"], "failed");
+        assert_eq!(v["reason"], "cma_creation_failed", "{mismatch}");
+        assert_eq!(v["check_first"], true);
+        assert_eq!(v["agent_id"], "writer");
+        t.assert_no_permission();
     }
 }
 

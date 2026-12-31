@@ -1323,6 +1323,98 @@ async fn consent_fixture(name: &str) -> (Database, String, ApiKey, String, Strin
 }
 
 #[tokio::test]
+async fn approving_a_key_keeps_the_bindings_of_running_tasks() {
+    use crate::models::downstream_service::{COLLECTION_NAME as CATALOG, DownstreamService};
+    use crate::models::user_api_key::{COLLECTION_NAME as CONNECTIONS, UserApiKey};
+    use crate::services::assistant_service_execution::connection_binding;
+    let (db, actor, key, service, credential) = consent_fixture("login_keeps_bindings").await;
+    let mut catalog = crate::models::downstream_service::test_helpers::dummy_service();
+    catalog.id = Uuid::new_v4().to_string();
+    catalog.slug = "shared-model".into();
+    catalog.is_active = true;
+    db.collection::<DownstreamService>(CATALOG)
+        .insert_one(&catalog)
+        .await
+        .unwrap();
+    db.collection::<UserService>(SERVICES)
+        .update_one(
+            doc! {"_id": &service},
+            doc! {"$set": {"catalog_service_id": &catalog.id}},
+        )
+        .await
+        .unwrap();
+    db.collection("user_endpoints")
+        .insert_one(crate::test_utils::test_user_endpoint(
+            "endpoint",
+            &actor,
+            "Shared model",
+            "https://example.com",
+            None,
+            Some(&catalog.id),
+        ))
+        .await
+        .unwrap();
+    let mut chosen = db
+        .collection::<UserApiKey>(CONNECTIONS)
+        .find_one(doc! {"_id": &credential})
+        .await
+        .unwrap()
+        .unwrap();
+    chosen.id = Uuid::new_v4().to_string();
+    db.collection::<UserApiKey>(CONNECTIONS)
+        .insert_one(&chosen)
+        .await
+        .unwrap();
+    crate::services::agent_binding_service::create_binding(
+        &db, &actor, &key.id, &service, &chosen.id,
+    )
+    .await
+    .unwrap();
+
+    let running = connection_binding(&db, &service, &key.id).await.unwrap();
+    let options = options_for_actor(&db, &actor).await.unwrap();
+    let request = start(&db).await;
+    approve(
+        &db,
+        &test_encryption_keys(),
+        HMAC_KEY,
+        &actor,
+        &request.user_code,
+        Selection::Existing {
+            api_key_id: key.id.clone(),
+            permission_snapshot: Some(options.keys[0].permission_snapshot.clone()),
+        },
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        connection_binding(&db, &service, &key.id).await.unwrap(),
+        running
+    );
+    // The approval did write to the reviewed rows, so a change of them at the
+    // same time still conflicts with it.
+    for (rows, filter) in [
+        (CATALOG, doc! {"_id": &catalog.id}),
+        ("agent_service_bindings", doc! {"api_key_id": &key.id}),
+    ] {
+        let row = db
+            .collection::<bson::Document>(rows)
+            .find_one(filter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.get_i64("execution_dispatch_fence").unwrap(),
+            1,
+            "{rows}"
+        );
+    }
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn permission_summary_resolves_agent_override_and_never_falls_back_when_missing_or_inactive()
 {
     use crate::models::user_api_key::{COLLECTION_NAME as CONNECTIONS, UserApiKey};

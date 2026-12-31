@@ -134,6 +134,20 @@ async fn billing_pass_isolation_wallet_refresh() {
     prove("wallet_balances",super::super::BILLING_WALLET,doc!{"_id":"poison","owner_id":"bad-fixture-wallet","plan_kind":"bad","lago_wallet_id":Bson::Null,"balance_synced_at":bson::DateTime::from_millis(0)}).await;
 }
 
+fn assert_grant_clock_read(commands: &[(String, Document)]) {
+    let clock = Bson::Document(doc! {"$project": {"now": "$$NOW"}});
+    let reads = commands
+        .iter()
+        .filter(|(name, command)| {
+            name == "aggregate"
+                && command
+                    .get_array("pipeline")
+                    .is_ok_and(|p| p.contains(&clock))
+        })
+        .count();
+    assert_eq!(reads, 1, "one database timestamp per grant expiry sweep");
+}
+
 #[tokio::test]
 async fn billing_pass_isolation_prerequisite_and_clean_commands() {
     use mongodb::event::{EventHandler, command::CommandEvent};
@@ -161,7 +175,8 @@ async fn billing_pass_isolation_prerequisite_and_clean_commands() {
     assert!(flags::cma_sandbox_rate_sync_enabled(&db).await.unwrap());
     let assert_command_budget = |reason| {
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 54, "{reason}");
+        assert_grant_clock_read(&seen);
+        assert_eq!(seen.len(), 55, "{reason}");
         assert_eq!(
             seen.iter()
                 .filter(|(kind, command)| {

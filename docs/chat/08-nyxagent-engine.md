@@ -1501,8 +1501,10 @@ or `error`, plus optional metadata-only `failure`, `decision`, `machine`,
 [Service tool outcomes](#service-tool-outcomes)). The upstream stream carries text only, so NyxID records activity at
 its own MCP boundary: every `tools/call` authenticated by a conversation key whose
 turn is live appends one entry (bounded to the newest 40, label capped at 120
-scalars) and settles it when the call returns; a non-2xx transport response marks
-`error`, while MCP `isError` results still count as `completed`. The label is the
+scalars) and settles it when the call returns. Only a 2xx transport response
+with the typed outcome `ToolOutcome::Completed` marks the activity `completed`.
+An MCP result with `isError: true` marks it `error` even over HTTP 200.
+A linked decision can show a pending approval separately. The label is the
 effective tool identifier (`nyxid__…`, `<slug>__<tool>`, the inner `tool_name` of
 `nyx__call_tool`, or the meta-tool name) and never arguments, results or secrets.
 Settlement copies the entries onto the assistant reply, marking any still-running

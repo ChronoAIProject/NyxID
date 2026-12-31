@@ -377,12 +377,13 @@ pub(super) async fn account_spending(
     let page = args["page"].as_u64().unwrap_or(1) as usize;
     const SIZE: usize = 10;
     let offset = (page - 1) * SIZE;
-    let grants = grants::list_active_for_user(&state.db, &owner, Utc::now()).await?;
+    let now = crate::services::billing::database_now(&state.db).await?;
+    let grants = grants::list_active_for_user(&state.db, &owner, now).await?;
     let allowances = allowances::list_current_for_user(&state.db, &owner, Utc::now()).await?;
     let more = grants.len().max(allowances.len()) > offset + SIZE;
     let mut credits = Vec::new();
     for g in grants.into_iter().skip(offset).take(SIZE) {
-        let g = grant_response(g, None, None)?;
+        let g = grant_response(g, None, None, now)?;
         let limits = g
             .service_limits
             .iter()

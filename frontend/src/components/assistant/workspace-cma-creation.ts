@@ -88,6 +88,17 @@ export const progress = job.extend({
 export type Progress = z.infer<typeof progress>;
 export type Review = z.infer<typeof review>;
 
+// The button and a replay after a lost reply must agree about this exact job.
+export function canCreateAgain(row: Progress) {
+  if (row.permission !== "none" || row.registration_id || row.expires_at) return false;
+  if (row.reason === "cma_agent_start_failed") {
+    return row.status === "failed" && row.step === "cma_agent" && !!row.agent_id &&
+      !row.can_cancel && row.poll_after_seconds === null && !row.action;
+  }
+  return (row.status === "failed" || row.status === "cancelled") && !row.agent_id &&
+    !row.check_first && !row.slot_reason && row.reason !== "creation_cancellation_unavailable";
+}
+
 export const options = { gcTime: 0, retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
 export const creationKey = (board: Board) => [...accountKey(board), board.workspace, "cma-creations"];
 
@@ -107,6 +118,8 @@ export async function request<T>(client: QueryClient, board: Board, path: string
 export function usePages<T extends { next_cursor: string | null }>(board: Board, path: string, schema: z.ZodType<T>) {
   return useInfiniteQuery({
     ...options, queryKey: [...creationKey(board), path], initialPageParam: undefined as string | undefined,
+    // The owner can free a Sandbox in CMA and come straight back.
+    refetchOnWindowFocus: path === "" ? "always" : false,
     queryFn: ({ client, signal, pageParam }) => {
       const params = new URLSearchParams({ workspace: board.workspace });
       if (pageParam) params.set("cursor", pageParam);
@@ -196,6 +209,7 @@ export function useCreation(board: Board) {
   const form = useAppForm({ defaultValues: { name: "", system_prompt: "", preset: "", days: "7" } });
   const [target, select] = useState<Target>();
   const [view, show] = useState<Progress | string | null>();
+  const [repeatedJob, setRepeatedJob] = useState<string>();
   const [focus, focusJob] = useState<OpenJob>();
   const viewed = typeof view === "string" ? view : view?.job;
   const repeat = useRef<{ job: string; ready: boolean } | null>(null);
@@ -240,17 +254,16 @@ export function useCreation(board: Board) {
       let data = await send();
       // If the first confirmation was lost, replay its key before honoring a
       // new submission after Ready or Create again. Never guess by name.
-      if (previous && data.job === previous.job && !data.check_first && !data.slot_reason &&
-          (previous.ready ? data.status === "ready" :
-            (data.status === "failed" || data.status === "cancelled") && !data.agent_id &&
-            data.permission === "none" && data.reason !== "creation_cancellation_unavailable")) {
+      if (previous && data.job === previous.job && (previous.ready
+        ? data.status === "ready" && !data.check_first && !data.slot_reason
+        : canCreateAgain(data))) {
         releaseJob(data.job);
         data = await send();
       }
       if (data.status === "ready") releaseJob(data.job);
       return data;
     },
-    onSuccess: data => show(data),
+    onSuccess: data => { setRepeatedJob(undefined); show(data); },
     onError: error => {
       const changed = error instanceof ApiError && ["changed", "partial", "cma_not_available", "cma_parent_unavailable", "cma_quota_unavailable",
         "sandbox_limit_reached", "cma_sandbox_slot_held", "cma_sandbox_account_slot_occupied"].includes(error.errorResponse.error);
@@ -269,6 +282,7 @@ export function useCreation(board: Board) {
     }
     if (again && viewed) {
       releaseJob(viewed);
+      setRepeatedJob(viewed);
       repeat.current = { job: viewed, ready: false };
     } else if (repeat.current?.job !== viewed) {
       repeat.current = null;
@@ -279,5 +293,5 @@ export function useCreation(board: Board) {
   const reopen = () => show(previous => previous && typeof previous !== "string" ? previous.job : previous);
   const conflict = submit.error instanceof ApiError && submit.error.errorResponse.error === "cma_creation_idempotency_conflict";
   const atLimit = submit.error instanceof ApiError && submit.error.errorResponse.error === "cma_creation_limit_reached";
-  return { board, form, target, select, submit, view, show, back, reopen, releaseReady, focus, focusJob, conflict, atLimit, limited: useRetryAfter(submit.error) };
+  return { board, form, target, select, submit, view, show, back, reopen, releaseReady, repeatedJob, focus, focusJob, conflict, atLimit, limited: useRetryAfter(submit.error) };
 }

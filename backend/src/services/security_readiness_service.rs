@@ -172,6 +172,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::execution_permission_dispatch::proposals::continuation::READINESS,
     super::approval_service::RULES_READINESS,
     super::device_code_service::USER_CODE_READINESS,
+    super::billing::offers::READINESS,
     super::billing::schedules::recipients::READINESS,
     super::assistant_wake_service::READINESS,
     super::guild::READINESS,
@@ -1100,6 +1101,8 @@ pub async fn require_flag_enable(db: &Database, key: &str) -> AppResult<()> {
             super::feature_flag_service::COMBINED_OFFER,
             super::ownership_transfer_service::reconnect::READINESS,
         ][..]
+    } else if key == super::billing::offers::FLAG {
+        &[super::billing::offers::READINESS][..]
     } else if key == super::billing::transfers::FLAG {
         &[super::billing::transfers::READINESS][..]
     } else if key == super::saved_login_service::receipt_create::FLAG {

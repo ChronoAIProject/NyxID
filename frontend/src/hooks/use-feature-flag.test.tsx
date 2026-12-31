@@ -162,6 +162,7 @@ describe("feature flag catalog", () => {
       OWN_MODEL_KEYS: "assistant:own-model-keys",
       INFERENCE_PLATFORM_MODELS: "inference:platform-models",
       BILLING: "experimental:billing",
+      CLAIMS_REFILLS: "billing:claims-refills",
       CMA_SANDBOX_BILLING: "experimental:cma-sandbox-billing",
       CMA_SANDBOX_RATE_SYNC: "experimental:cma-sandbox-rate-sync",
       SERVICE_MONITORING: "services:monitoring",

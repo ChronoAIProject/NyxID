@@ -655,7 +655,28 @@ inconclusive. Only a successful receipt identifies the agent for permission.
 CMA accepts owner cancellation only before allocation. NyxID can stop linking
 after allocation, and even a failed lifecycle can name an agent. Show any
 agent ID from the exact cancellation reply or recovered creation journal
-with `check_first` and **Use one I already have**. This ID is for display only.
+with `check_first`. This ID is for display only. Offer **Use one I already have**
+unless the agent failed to start as described below.
+
+A failed operation can leave an agent starting or able to restart. When the
+exact operation ends as `failed` with a valid agent ID, read that agent once
+with the owner's session. This applies to lifecycle GET 200 and creation
+POST 409 or 429. Report `cma_agent_start_failed` only at the agent step,
+before permission or registration, when the ID, owner and parent match
+and the agent is `failed`, `deleting` or `deleted`. Check the selected
+workspace and Sandbox or, for a new Sandbox, any recorded binding. Any
+other status (including `starting` and `stopped`), mismatch, read error
+or timeout ends the job with the original failure reason and warning.
+This check never schedules a retry.
+
+Keep `check_first: true` so the owner sees the result. Only for
+`cma_agent_start_failed`, the [form](05-frontend-ui.md#personal-cma-links)
+explains that the agent was never linked and offers **Create again** with
+a fresh key after explicit confirmation. The failed receipt cannot authorize
+a link or release a Sandbox reservation. A CMA `cancelled` result, an older
+failure without this reason, a lost reply and expiry do not qualify for this
+exception.
+
 A stopped job keeps the warning while its own key holds a place or has a
 bound Sandbox, even before recovery can identify the agent.
 A matching name or an early ID cannot identify success. No model, app, key
@@ -690,13 +711,17 @@ can confirm again with a new key. A later credential refusal cannot resolve
 an earlier lost reply. Keep `check_first: true` while the outcome is uncertain.
 After cancellation or expiry, job detail and history can confirm absence
 from the exact journal and released Sandbox generation. The evidence can
-come from a covered outcome or a late uncovered credential refusal that
-accounts for every send. The stored stop or expiry stays unchanged. Neither
-read contacts CMA. An inventory release alone cannot prove absence.
-While a cancelled or expired job still holds the place, the open progress
-view reads it once a minute for up to 15 reads. It stops when the place is
-released, the Sandbox is bound or the view closes. A longer server retry
-delay takes precedence.
+come from a covered outcome. For a new Sandbox without outcome lookup,
+only an exact late [HTTP 422 `connection_required` refusal](12-cma-sessions.md#sandbox-creation-refusals)
+can confirm absence, and only if every send is accounted for. A late legacy
+409 leaves the outcome uncertain. The stored stop or expiry stays unchanged.
+Neither read contacts CMA. An inventory release alone cannot prove absence.
+
+When a cancelled or expired job holds the place, the open progress view
+reads it once a minute for up to 15 reads. A longer server retry delay takes
+precedence. Once the hold clears, continue within the same limit while
+`check_first` is true and the agent ID is missing. Recovery can bind the
+Sandbox before it reports the agent. Closing the view stops these reads.
 
 The job stores the confirming session ID. Before each call, check the live
 session, including revocation and MFA. Recheck the exact agent and active
