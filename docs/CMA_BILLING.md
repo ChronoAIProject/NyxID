@@ -323,9 +323,11 @@ a balance refresh is pending. Only a fresh balance can open or close a period.
 With a fresh balance, the debit that exhausts credit opens the period on the
 wallet in the same transaction. Standing observations also record restriction.
 The first observed positive balance with the wallet in good standing
-closes the open period. A switch between restricted reasons keeps it open. Keep every
-`cma_restrictions` period, including one that ends before standing publishes
-a revision. The episode revision identifies a published restriction, while
+closes the open period. A switch between restricted reasons keeps it open.
+Leaving the selection returns `normal/not_billed` and clears the published
+restriction, but the disk waiver stays open until verified recovery.
+Keep every `cma_restrictions` period, including one that ends before standing
+publishes a revision. The episode revision identifies a published restriction, while
 this history records usage times even between publications.
 
 `is_usage_waived` waives an entire interval of positive disk with zero CPU,

@@ -412,6 +412,7 @@ impl RestrictionHistory {
         Self::from_wallet(&wallet)
     }
 
+    // Unlike restriction_start, keep the waiver open on NotBilled. Leaving selection proves no recovery.
     fn needs_transition(&self, reason: Reason) -> bool {
         self.legacy
             || reason != Reason::NotBilled

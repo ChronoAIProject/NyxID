@@ -1044,15 +1044,21 @@ async fn standing_retains_each_stop_and_closes_an_unpublished_crossing() {
     f.db.drop().await.unwrap();
 }
 
-#[tokio::test]
-async fn debit_standing_is_scoped_and_requires_low_at_least_the_buffer() {
-    let (mut f, _, _) = setup("standing_low_buffer").await;
-    enable(&f).await;
+async fn setup_debit(name: &str) -> (Fixture, Router, String) {
+    let mut f = fixture(name).await;
     Arc::make_mut(&mut f.billing.config).sandbox_usage.debit = true;
-    let settings = f.db.collection::<Document>(SETTINGS);
+    let (f, router, token) = configure(f).await;
+    enable(&f).await;
     f.db.collection::<Document>(crate::models::sandbox_usage::prepaid_policy::COLLECTION_NAME)
         .insert_one(doc!{"service_id":&f.service.id,"effective_at_ms":0_i64,"schema_version":1,
             "policy_version":"floor","revision":1_i64,"currency":"USD","buffer_credits":Credits::from_whole(5)}).await.unwrap();
+    (f, router, token)
+}
+
+#[tokio::test]
+async fn debit_standing_is_scoped_and_requires_low_at_least_the_buffer() {
+    let (f, _, _) = setup_debit("standing_low_buffer").await;
+    let settings = f.db.collection::<Document>(SETTINGS);
     let read = || {
         f.billing
             .standing(f.producer.id(), READ_SCOPE, &f.producer.token_jti, &f.owner)
@@ -1073,27 +1079,79 @@ async fn debit_standing_is_scoped_and_requires_low_at_least_the_buffer() {
     let (empty, _) = read().await.unwrap();
     assert_eq!(empty.reason, standing::Reason::CreditsExhausted);
     assert_eq!(empty.restricted_since_revision, Some(empty.revision));
-    settings
-        .update_one(
-            doc! {},
-            doc! {"$set":{"fixture_payer":Uuid::new_v4().to_string()}},
-        )
-        .await
-        .unwrap();
-    // Simulate a restriction published before period history was available.
-    f.db.collection::<Document>(WALLETS)
-        .update_one(
-            doc! {"owner_id":&f.owner},
-            doc! {"$unset":{"cma_restrictions":""}},
-        )
-        .await
-        .unwrap();
-    let (other, _) = read().await.unwrap();
-    let history = standing::RestrictionHistory::read(&f.db, None, &f.owner)
-        .await
-        .unwrap();
-    assert_eq!(history.periods[0].start_ms, 0);
-    assert_eq!(other.reason, standing::Reason::NotBilled);
-    assert_eq!(other.restricted_since_revision, None);
     f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn leaving_selection_clears_the_notice_but_keeps_paused_disk_waived_until_recovery() {
+    for legacy in [false, true] {
+        let (f, router, token) = setup_debit("standing_selection_gap").await;
+        select_payer(&f).await;
+        change(&f, doc! {"balance_credits":Credits::ZERO}).await;
+        let path = format!("/standing/{}", f.owner);
+        let start = Utc::now();
+        let at = |seconds| start + Duration::seconds(seconds);
+        let read = |seconds| {
+            standing::CLOCK.scope(
+                at(seconds),
+                call_raw(&router, Some(&token), "GET", &path, vec![]),
+            )
+        };
+        assert_eq!(read(0).await.1["funding_state"], "restricted");
+        if legacy {
+            f.db.collection::<Document>(WALLETS)
+                .update_one(
+                    doc! {"owner_id":&f.owner},
+                    doc! {"$unset":{"cma_restrictions":""}},
+                )
+                .await
+                .unwrap();
+        }
+        f.db.collection::<Document>(SETTINGS)
+            .update_one(
+                doc! {},
+                doc! {"$set":{"fixture_payer":Uuid::new_v4().to_string()}},
+            )
+            .await
+            .unwrap();
+        let (status, excluded) = read(1).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(excluded["funding_state"], "normal");
+        assert_eq!(excluded["reason_code"], "not_billed");
+        assert_eq!(
+            excluded.get("restricted_since_revision"),
+            Some(&serde_json::Value::Null)
+        );
+        let history = || standing::RestrictionHistory::read(&f.db, None, &f.owner);
+        let open = history().await.unwrap().periods;
+        assert_eq!(open.len(), 1);
+        assert_eq!(
+            open[0].start_ms,
+            if legacy { 0 } else { start.timestamp_millis() }
+        );
+        assert_eq!(open[0].end_ms, None);
+
+        select_payer(&f).await;
+        assert_eq!(read(3).await.1["reason_code"], "credits_exhausted");
+        change(&f, doc! {"balance_credits":Credits::from_whole(10)}).await;
+        assert_eq!(read(4).await.1["reason_code"], "ok");
+        let periods = history().await.unwrap().periods;
+        assert_eq!(periods.len(), 1);
+        assert_eq!(periods[0].start_ms, open[0].start_ms);
+        assert_eq!(periods[0].end_ms, Some(at(4).timestamp_millis()));
+        let waived = |from, to| {
+            standing::rules::is_usage_waived(
+                [0, 0, 1],
+                0,
+                at(from).timestamp_millis(),
+                at(to).timestamp_millis(),
+                &periods,
+                false,
+            )
+        };
+        assert!(waived(1, 3));
+        assert!(waived(2, 5));
+        assert!(!waived(4, 5));
+        f.db.drop().await.unwrap();
+    }
 }
