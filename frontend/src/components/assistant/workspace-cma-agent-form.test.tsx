@@ -571,6 +571,43 @@ it("keeps a credential wait cancellable and polls the same job after sign-in", a
   expect(writes).toHaveLength(1);
 });
 
+it.each([false, true])("cancels during CMA sign-in and retries only a certain refusal (uncertain = %s)", async uncertain => {
+  current = { ...running, status: "waiting", action: "sign_in", phase: null, check_first: uncertain,
+    reason: "sandbox_credential_setup_required", login_url: "https://cma.example/auth/login" };
+  await fill();
+  fireEvent.click(radio(/Build/));
+  await waitFor(() => expect(create()).toBeEnabled());
+  fireEvent.click(create());
+  await screen.findByRole("link", { name: "Sign in to CMA" });
+  post = () => {
+    current = { ...running, status: "cancelled", phase: null, can_cancel: false, poll_after_seconds: null,
+      reason: uncertain ? "creation_cancellation_unavailable" : null, check_first: uncertain };
+    return Response.json(current);
+  };
+  fireEvent.click(button("Cancel"));
+  await screen.findByRole("heading", { name: "Cancelled" });
+  expect(writes[1]).toEqual({ path: base + "/job/cancel", body: {}, key: null });
+  expect(screen.queryByRole("link", { name: "Sign in to CMA" })).toBeNull();
+  if (uncertain) {
+    expect(screen.getByText("Linking stopped. Creation may still finish in CMA.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Create again" })).toBeNull();
+    expect(writes).toHaveLength(2);
+    return;
+  }
+  fireEvent.click(button("Create again"));
+  await waitFor(() => expect(create()).toBeEnabled());
+  post = () => writes.at(-1)?.key === writes[0]?.key
+    ? Response.json(current)
+    : Response.json({ ...running, job: "second" }, { status: 202 });
+  fireEvent.click(create());
+  await screen.findByText(/Starting the Sandbox/);
+  expect(writes).toHaveLength(3);
+  expect(writes[2]?.path).toBe(base);
+  expect(writes[2]?.body).toEqual(writes[0]?.body);
+  expect(writes[2]?.key).toMatch(/^[\da-f-]{36}$/);
+  expect(writes[2]?.key === writes[0]?.key).toBe(false);
+});
+
 it("shows the ID from a failed operation before another creation", async () => {
   current = { ...running, status: "failed", reason: "cma_creation_failed", agent_id: "agent-from-failure",
     poll_after_seconds: null, can_cancel: false, check_first: true };
