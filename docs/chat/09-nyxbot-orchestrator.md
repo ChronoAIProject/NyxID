@@ -151,18 +151,19 @@ non-overlapping matches in the tool identifier, then additional words in
 the native title, then whole words in the native summary. For example,
 “work” and “workspace” together score once against `workspace` in a name.
 With GitHub connected, “issue” shows repository operations before the
-workspace tool. “Schedule” starts with personal
-scheduling, while “make a schedule” finds workspace scheduling.
+workspace tool. “Schedule” starts with personal scheduling, while
+“make a schedule” finds workspace scheduling.
 
 Chat replies fit 10,000 bytes including the escaped MCP envelope. When the
 full results exceed that limit, chat reserves 1,200 bytes for up to eight
 short rows. The first definition stays complete if it fits alongside those
 rows. Each short row shows the name, a preview of the first description
-line and a hint. Search the exact name to get that tool's input schema.
-If a single schema is too large, `input_schema_omitted` flags the missing
-schema and the hint points to `tools/list` for the
-full definition. `count` includes short rows. `omitted` counts ranked matches
-left out of the reply. `truncated` marks any shortened reply.
+line and a hint. It keeps the tool's availability and connection rank.
+Search the exact name to get that tool's input schema. If a single schema
+is too large, `input_schema_omitted` flags the missing schema and the hint
+points to `tools/list` for the full definition. `count` includes short rows.
+`omitted` counts ranked matches left out of the reply. `truncated` marks
+any shortened reply.
 
 [Workspace goals and live facts](14-guild.md#work-and-return-routing) use
 the actor-specific workspace tools. In a private chat, personal NyxBot can

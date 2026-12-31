@@ -7805,10 +7805,16 @@ fn bounded_chat_search_result(mut result: serde_json::Value) -> String {
             .as_str()
             .and_then(|text| text.lines().next())
             .unwrap_or_default();
-        json!({
+        let mut row = json!({
             "name": tool["name"], "description": line,
             "hint": "Search this exact name for its input."
-        })
+        });
+        for key in ["executable", "preference_rank"] {
+            if let Some(value) = tool.get(key) {
+                row[key] = value.clone();
+            }
+        }
+        row
     };
 
     // Reserve the largest possible counts before adding escaped rows and commas.

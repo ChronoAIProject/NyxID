@@ -1508,8 +1508,7 @@ identifier matches, additional whole words in the native title and whole words
 in the native summary, in descending order. Within each equal-relevance bucket,
 only slots occupied by the same catalog group are refilled by connection
 preference. Operations of each connection keep their relative order.
-Search always consumes the original loader
-vector, never the listing permutation. Native machine/upload candidates join the
+Search always consumes the original loader vector. Native machine/upload candidates join the
 service matches in one stable relevance ranking, then the combined result is
 capped at 25. Equal relevance retains the preference-ordered service slots and
 original candidate order. Better matches remain above preferred partial matches.
@@ -1517,14 +1516,15 @@ With no ranks, existing search and listing order is preserved. Word order is irr
 such as `getentitystate` match "entity state". The pure helper also accepts an
 empty query using the same slot rule; the transport requires a nonempty query.
 
-Every full search match and listing row carries `preference_rank` (dense within the
+Every search match and listing row carries `preference_rank` (dense within the
 caller's discovered catalog group, or null) and `executable`. Enabled rows with
 revoked, expired or missing credentials may appear with `executable: false`;
 disabled rows are not loaded. Native machine/upload search matches carry
 `preference_rank: null` and `executable: true` while competing with service
 matches by relevance. Ranks do not verify downstream providers or grant execution.
-[Short chat matches](chat/09-nyxbot-orchestrator.md#7-native-tools) give the
-name and a description preview. Search the exact name for the full row.
+[Short chat matches](chat/09-nyxbot-orchestrator.md#7-native-tools) keep
+these fields alongside the name and a description preview. Search the exact
+name for the full row.
 
 Ranks derive after all existing membership, allowlist, node, operation and guest
 filters. For example, a disabled saved position 1 appears as `Saved #1 · disabled` in the
