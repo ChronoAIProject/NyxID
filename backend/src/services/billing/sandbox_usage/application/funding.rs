@@ -24,6 +24,28 @@ use crate::{
 use futures::TryStreamExt;
 use mongodb::bson::{self, Document};
 
+#[derive(serde::Deserialize)]
+struct FundingSnapshot {
+    wallet: BillingWallet,
+    now: bson::DateTime,
+}
+
+async fn snapshot(
+    db: &Database,
+    owner: &str,
+    tx: Option<&mut ClientSession>,
+) -> Result<FundingSnapshot, Error> {
+    let wallets = db.collection::<FundingSnapshot>(WALLETS);
+    let read = wallets
+        .find_one(doc! {"owner_id":owner,"balance_credits":{"$exists":true}})
+        .projection(doc! {"_id":0,"wallet":"$$ROOT","now":"$$NOW"});
+    match tx {
+        Some(tx) => read.session(tx).await?,
+        None => read.await?,
+    }
+    .ok_or(Error::Unavailable)
+}
+
 impl FactPlan {
     fn increases(&self) -> bool {
         self.metrics.iter().any(|m| {
@@ -58,24 +80,27 @@ impl FactPlan {
     pub(in crate::services::billing::sandbox_usage) async fn needs_authority(
         &self,
         db: &Database,
-        owner: &str,
+        ctx: ApplicationContext<'_>,
     ) -> Result<bool, Error> {
         if !self.increases() {
             return Ok(false);
         }
         // Mixed corrections can move cost between sources even at zero net.
         // This read only requests proof. It never commits a funding choice.
-        Ok(self.adjustment > Credits::ZERO
-            || self
-                .metrics
-                .iter()
-                .any(|m| m.previous.iter().any(|p| !p.grants.is_empty()))
-            || db
-                .collection::<Document>(GRANTS)
-                .find_one(grants::active_for_user_filter(owner, None))
-                .projection(doc! {"_id":1})
-                .await?
-                .is_some())
+        if self.adjustment > Credits::ZERO {
+            return Ok(true);
+        }
+        for metric in self.metrics.iter().filter(|m| !m.replayed) {
+            for (price, prior) in metric.application.cumulative.iter().zip(&metric.previous) {
+                if grant_excess(&prior.grants, price.base)? > Credits::ZERO {
+                    return Ok(true);
+                }
+            }
+        }
+        let FundingSnapshot { wallet, now } = snapshot(db, ctx.owner_id, None).await?;
+        let active = grants::list_active_for_user(db, ctx.owner_id, now.to_chrono()).await?;
+        let plan = rules::plan_cma(now.to_chrono(), ctx.service_id, &wallet, &active)?;
+        Ok(!plan.grants.is_empty())
     }
 
     pub(in crate::services::billing::sandbox_usage) async fn fund(
@@ -89,18 +114,7 @@ impl FactPlan {
         let service = ctx.service_id;
         // Use the database clock for the shared planner and for reversals.
         // A fast application clock must not discard a still-spendable gift.
-        #[derive(serde::Deserialize)]
-        struct FundingSnapshot {
-            wallet: BillingWallet,
-            now: bson::DateTime,
-        }
-        let FundingSnapshot { wallet, now } = db
-            .collection::<FundingSnapshot>(WALLETS)
-            .find_one(doc! {"owner_id":owner,"balance_credits":{"$exists":true}})
-            .projection(doc! {"_id":0,"wallet":"$$ROOT","now":"$$NOW"})
-            .session(&mut *tx)
-            .await?
-            .ok_or(Error::Unavailable)?;
+        let FundingSnapshot { wallet, now } = snapshot(db, owner, Some(tx)).await?;
         if authorized {
             require_paid_wallet(&wallet).hold(Reason::DebitIneligible)?;
         }
@@ -137,8 +151,7 @@ impl FactPlan {
             }
             for delta in &mut metric.application.deliveries {
                 let price = &mut metric.application.cumulative[delta.segment];
-                let mut excess = Credits::checked_sum(price.grants.iter().map(|g| g.amount))?
-                    .checked_sub(price.base)?;
+                let mut excess = grant_excess(&price.grants, price.base)?;
                 while excess > Credits::ZERO {
                     let last = price.grants.last_mut().ok_or(Error::Unavailable)?;
                     let amount = excess.min(last.amount);
@@ -214,7 +227,7 @@ impl FactPlan {
             // A gift appeared after a wallet-only refund was admitted. Reprove.
             return Err(Error::Unavailable);
         }
-        let at = Utc::now();
+        let at = now.to_chrono();
         if (gift > Credits::ZERO || self.adjustment > Credits::ZERO)
             && plan.reason_after(at, self.adjustment)?.is_restricted()
         {
@@ -222,6 +235,10 @@ impl FactPlan {
         }
         Ok(())
     }
+}
+
+fn grant_excess(shares: &[Share], base: Credits) -> Result<Credits, Error> {
+    Ok(Credits::checked_sum(shares.iter().map(|g| g.amount))?.checked_sub(base)?)
 }
 
 fn finish_split(

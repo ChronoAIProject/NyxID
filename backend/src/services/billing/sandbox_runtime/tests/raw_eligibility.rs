@@ -59,6 +59,13 @@ async fn rollout_only_holds_net_debits_and_preserves_mixed_component_refunds() {
 
     set_rollout(&f, BILLING_FLAG_KEY, false).await;
     set_rollout(&f, CMA_SANDBOX_BILLING_FLAG_KEY, false).await;
+    let grants = f.db.collection::<Document>("credit_grants");
+    let mut other = gift(&f, Credits::from_whole(1));
+    other.insert(
+        "scope",
+        doc! {"all_services":false,"service_ids":["other"],"service_slugs":["other"]},
+    );
+    grants.insert_one(other).await.unwrap();
     f.db.collection::<Document>(WALLETS)
         .update_one(
             doc! {"owner_id":&f.owner},
@@ -92,6 +99,17 @@ async fn rollout_only_holds_net_debits_and_preserves_mixed_component_refunds() {
         );
     }
 
+    grants
+        .update_one(
+            doc! {"_id":"gift"},
+            doc! {"$set":{
+                "scope.all_services":true,
+                "service_limits.0.limit":Credits::from_micros(1),
+                "service_limits.0.consumed":Credits::from_micros(1),
+            }},
+        )
+        .await
+        .unwrap();
     let mut net_zero = refund.clone();
     revise_event(&mut net_zero, &refund_bytes, 3, 1150, 50);
     let net_zero_bytes = serde_json::to_vec(&net_zero).unwrap();
@@ -133,6 +151,34 @@ async fn rollout_only_holds_net_debits_and_preserves_mixed_component_refunds() {
             .0
     );
     assert!(!billing.apply_sandbox_usage().await.unwrap());
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn wallet_adjustment_preserves_the_original_gift_share() {
+    let f = fixture("sandbox_wallet_adjustment").await;
+    let (producer, billing, mut event, bytes, statement) = ready_fact(&f).await;
+    let grants = f.db.collection::<Document>("credit_grants");
+    grants
+        .insert_one(gift(&f, Credits::from_micros(1)))
+        .await
+        .unwrap();
+    assert!(billing.apply_sandbox_usage().await.unwrap());
+    let before = grants.find_one(doc! {}).await.unwrap().unwrap();
+    assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 11_560_000);
+    set_rollout(&f, CMA_SANDBOX_BILLING_FLAG_KEY, false).await;
+    revise_event(&mut event, &bytes, 2, 1100, 100);
+    let correction = serde_json::to_vec(&event).unwrap();
+    accept_event(&f, &producer, &correction).await;
+    accept_statement(
+        &f,
+        &producer,
+        &corrected_statement(&event, &correction, &statement, 2),
+    )
+    .await;
+    assert!(billing.apply_sandbox_usage().await.unwrap());
+    assert_eq!(grants.find_one(doc! {}).await.unwrap().unwrap(), before);
+    assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 11_000_000);
     f.db.drop().await.unwrap();
 }
 
@@ -801,6 +847,7 @@ async fn stale_wallet_settles_an_increase_with_an_unsent_row_but_cannot_restrict
     use axum::http::StatusCode;
 
     let f = fixture("sandbox_stale_split").await;
+    standing::enable(&f).await;
     let (producer, billing, mut event, bytes, statement) = ready_fact(&f).await;
     let pico = |n| Credits::from_pico(n).unwrap();
     let rows = f.db.collection::<UsageMeterRow>(USAGE);
@@ -886,7 +933,6 @@ async fn stale_wallet_settles_an_increase_with_an_unsent_row_but_cannot_restrict
     // The provider responds, but delivery still prevents a verified read.
     f.provider.balance_readback.store(true, Ordering::SeqCst);
     let (f, router, token) = standing::configure(Fixture { billing, ..f }).await;
-    standing::enable(&f).await;
     let path = format!("/standing/{}", f.owner);
     let (status, _) = call_raw(&router, Some(&token), "GET", &path, vec![]).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -912,7 +958,13 @@ async fn stale_wallet_settles_an_increase_with_an_unsent_row_but_cannot_restrict
 async fn parallel_zero_remembers_only_the_winning_crossing() {
     use crate::services::billing::sandbox_standing::RestrictionHistory;
     let f = fixture("sandbox_crossing").await;
+    super::standing::enable(&f).await;
     let (_, billing, _, _, _) = ready_fact(&f).await;
+    let grants = f.db.collection::<Document>("credit_grants");
+    grants
+        .insert_one(gift(&f, Credits::from_micros(1)))
+        .await
+        .unwrap();
     f.db.collection::<Document>(WALLETS)
         .update_one(
             doc! {"owner_id":&f.owner},
@@ -920,12 +972,11 @@ async fn parallel_zero_remembers_only_the_winning_crossing() {
         )
         .await
         .unwrap();
-    let start = Utc::now().timestamp_millis();
     let (a, b) = tokio::join!(billing.apply_sandbox_usage(), billing.apply_sandbox_usage());
     assert!(matches!(a, Ok(true)) || matches!(b, Ok(true)));
     // No standing worker or GET ran. A rapid top-up cannot erase the start.
-    let end = Utc::now().timestamp_millis();
-    assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 12_560_000);
+    let booked = grants.find_one(doc! {"_id":"gift"}).await.unwrap().unwrap();
+    assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 11_560_000);
     f.db.collection::<Document>(WALLETS)
         .update_one(
             doc! {"owner_id":&f.owner},
@@ -938,7 +989,13 @@ async fn parallel_zero_remembers_only_the_winning_crossing() {
         .unwrap();
     assert!(history.periods.is_empty());
     let crossing = history.crossing.unwrap();
-    assert!((start..=end).contains(&crossing.at_ms));
+    assert_eq!(
+        crossing.at_ms,
+        booked
+            .get_datetime("updated_at")
+            .unwrap()
+            .timestamp_millis()
+    );
     assert!(Uuid::parse_str(&crossing.token).is_ok());
     f.db.drop().await.unwrap();
 }

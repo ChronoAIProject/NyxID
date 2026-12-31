@@ -200,7 +200,7 @@ impl BillingService {
         )
         .await?;
         plan.check_buffer(proof.prepaid.buffer)?;
-        let prepaid_buffer = if plan.needs_authority(db, &proof.owner_id).await? {
+        let prepaid_buffer = if plan.needs_authority(db, context).await? {
             let buffer = self.prove_raw_debit(db, &proof, &row.receipt_id).await?;
             Some(buffer)
         } else {

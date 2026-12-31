@@ -307,6 +307,11 @@ It spends eligible grants in expiry order across CPU, memory and disk and
 taxes only each remaining wallet share. A matching Sandbox unit allowance
 holds a new charge. Model allowances have no effect.
 
+Admission and payment use the same grant eligibility and service ceilings.
+A grant for another service or an exhausted CMA ceiling does not require
+debit authorization for a wallet-only correction that returns funds or
+leaves net exposure unchanged. Gift selection and the crossing timestamp
+use the same MongoDB time in the settlement transaction.
 MongoDB checks gift expiry when selecting grants and again when booking
 each share. If a selected gift expires before booking, the whole fact rolls
 back. After five seconds a new transaction selects the remaining eligible
