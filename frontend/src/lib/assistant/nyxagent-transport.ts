@@ -1,6 +1,7 @@
 import { findTurnReply, turnReplyKey } from "../../../../shared/assistantReplyIdentity";
 import { readTurnSubscription } from "../../../../shared/assistantTurnResume";
 import { modelDisplayName } from "./nyxbot-labels";
+import type { OpenWorkspace } from "./workspace-chat";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { parseHistoryResponse } from "@/schemas/assistant-history-compat";
 import { useAssistantPinsStore } from "@/stores/assistant-pins-store";
@@ -994,6 +995,7 @@ export class NyxAgentTransport {
         turnId: message.turn_id,
         status: failed ? "error" : message.error_code === "cancelled" ? "stopped" : message.status === "completed" ? "complete" : "unknown",
         error: failed ? storedError(message.error_code, message.error_detail?.capacity_wait_ms, message.turn_metadata?.failure_reason?.model_route?.reason) : undefined,
+        workspaceAsk: message.turn_metadata?.workspace_ask,
         channelBotNotices: message.turn_metadata?.channel_bot_notices,
         connectLinks: message.turn_metadata?.connect_links,
         channelDelivery: message.turn_metadata?.channel_delivery,
@@ -1308,6 +1310,7 @@ export class NyxAgentTransport {
       readonly attachments?: readonly NyxAgentAttachment[];
       readonly adoptExisting?: boolean;
       readonly retryOf?: string;
+      readonly openWorkspace?: OpenWorkspace;
       readonly acknowledgementId?: string;
       /** Isolate a handoff's optimistic state from the composer's draft. */
       readonly clientDraftKey?: `handoff:${string}`;
@@ -1409,6 +1412,13 @@ export class NyxAgentTransport {
     };
     try {
       const zone = detectedBrowserTimezone();
+      const capabilities = ["nyxbot-handoff-v1"];
+      if (zone) capabilities.push(`timezone=${zone}`);
+      if (options.openWorkspace) {
+        const { workspace, item } = options.openWorkspace;
+        capabilities.push(`workspace_id=${workspace}`);
+        if (item) capabilities.push(`work_item_id=${item}`);
+      }
       const response = await subscriptionDeadline(
         assistantHttp(`${ROOT}/turns`, {
           method: "POST",
@@ -1429,7 +1439,7 @@ export class NyxAgentTransport {
           headers: {
             Accept: "text/event-stream",
             "Accept-Language": assistantTitleLanguage(),
-            "X-NyxID-Chat-Capabilities": zone ? `nyxbot-handoff-v1, timezone=${zone}` : "nyxbot-handoff-v1",
+            "X-NyxID-Chat-Capabilities": capabilities.join(", "),
           },
           signal: controller.signal,
           creditsDenial: {
@@ -1760,7 +1770,7 @@ export class NyxAgentTransport {
     this.changed();
   }
 
-  async retry(id: string, messageId: string, onAdopt: (id: string) => void) {
+  async retry(id: string, messageId: string, onAdopt: (id: string) => void, openWorkspace?: OpenWorkspace) {
     const messages = this.histories.get(id)?.messages ?? [];
     const failed = messages.find(
       (message) => message.id === messageId && message.role === "assistant" && message.status === "failed",
@@ -1780,6 +1790,7 @@ export class NyxAgentTransport {
       const result = await this.send(id, recovery.text, onAdopt, undefined, {
         adoptExisting: true,
         retryOf: failed.turn_id,
+        openWorkspace,
       });
       admitted = true;
       return result;

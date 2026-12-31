@@ -378,6 +378,7 @@ pub async fn reserve_runtime_window_in_session(
         &mut layer,
         remaining_cost,
         false,
+        &mut None,
     )
     .await?;
     if gross > Credits::ZERO && wallet.available_credits()? < gross {

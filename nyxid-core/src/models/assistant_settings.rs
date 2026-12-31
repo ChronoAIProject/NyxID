@@ -110,8 +110,15 @@ pub struct AssistantSettings {
     /// NyxBot Notifications preferences; additive, old readers ignore it.
     #[serde(default)]
     pub notifications: NotificationPreferences,
+    // Separate from the push subdocument, which older clients replace.
+    #[serde(default = "default_workspace_ask_chat")]
+    pub workspace_ask_chat: bool,
     #[serde(default)]
     pub system_skills_for_specialists: SystemSkillsForSpecialists,
+}
+
+fn default_workspace_ask_chat() -> bool {
+    true
 }
 
 fn default_schedule_minimum() -> i32 {
@@ -160,6 +167,7 @@ impl AssistantSettings {
             trigger_runs_per_day: DEFAULT_TRIGGER_RUNS_PER_DAY,
             specialist_access_requests: SpecialistAccessRequests::Denied,
             notifications: NotificationPreferences::default(),
+            workspace_ask_chat: true,
             system_skills_for_specialists: SystemSkillsForSpecialists::Default,
         }
     }

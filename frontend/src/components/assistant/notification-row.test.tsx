@@ -325,3 +325,34 @@ it("translates a private workspace limit notice while preserving ordinary messag
     await appI18n.changeLanguage("en");
   }
 });
+
+it("includes the localized workspace request in the accessible name", async () => {
+  const item = fixture("needs_decision", {
+    actor: { type: "system", name: "The workspace" },
+    source: { type: "workspace_ask", id: "w", label: "Workspace", sender_fallback: true, title_fallback: true },
+    preview: "Review the result", reason: "workspace_review",
+  });
+  try {
+    await appI18n.changeLanguage("zh-CN");
+    render(<NotificationRow item={item} onOpen={vi.fn()} />);
+    const button = screen.getByRole("button");
+    expect(button).toHaveAccessibleName(/审核结果/);
+    expect(button).not.toHaveTextContent(/workspace/i);
+  } finally {
+    await appI18n.changeLanguage("en");
+  }
+});
+
+it("localizes unavailable workspace previews in the bell", async () => {
+  const item = fixture("needs_decision", {
+    source: { type: "workspace_ask", id: "w", label: "Workspace", title_fallback: true },
+    preview: "Workspace details unavailable", reason: "workspace_unavailable",
+  });
+  try {
+    await appI18n.changeLanguage("zh-CN");
+    render(<NotificationRow item={item} onOpen={vi.fn()} />);
+    expect(screen.getByRole("button")).toHaveAccessibleName(/工作区详细信息不可用/);
+  } finally {
+    await appI18n.changeLanguage("en");
+  }
+});

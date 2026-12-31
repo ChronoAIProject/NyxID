@@ -13,11 +13,11 @@ import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
 import { workItem, type Item, agent, id, memberId, message, page, position, itemId, workspaceId, type Action, type Agent, type WorkspaceMessage } from "@/schemas/assistant_workspaces";
 
 const path = "/assistant/nyxagent/workspaces";
-type View = "roles" | "workspace_action" | "agent_keys" | "github_issues" | "github_connections" | "start_limit" | "recurring" | "computer" | "leave" | "activity" | "usage" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
+type View = "roles" | "workspace_action" | "agent_keys" | "github_issues" | "github_connections" | "start_limit" | "recurring" | "computer" | "leave" | "activity" | "usage" | "work_stats" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
 export type Session = { user: string; revision: number };
 export type Board = Session & { workspace: string };
 type Request = Session & { workspace?: string; item?: string; view: View; cacheScope?: "team"; filters?: Partial<
-  Record<"q" | "status" | "from_comment_id" | "ask" | "proposal" | "may_start_for" | "agent" | "root" | "kind" | "department" | "by" | "from" | "to", string>
+  Record<"q" | "status" | "from_comment_id" | "ask" | "proposal" | "may_start_for" | "agent" | "root" | "kind" | "department" | "by" | "from" | "to" | "all" | "limit", string>
 > };
 
 export function accountKey({ user, revision }: Session) {

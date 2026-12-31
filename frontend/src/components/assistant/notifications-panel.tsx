@@ -36,6 +36,7 @@ import {
 import {
   NOTIFICATION_KIND_PRESENTATION,
   notificationRowLabel,
+  workspaceQuestion,
   notificationSentence,
   notificationFilterCount,
   notificationContextLabel,
@@ -192,7 +193,9 @@ export function NotificationRow({
           </span>
           {item.preview ? (
             <span className="mt-0.5 line-clamp-2 break-words type-secondary text-text-tertiary">
-              {item.reason === "workspace_limit" ? workspaceLimitNotice(item.preview) ?? item.preview : item.preview}
+              {item.reason === "workspace_limit" ? workspaceLimitNotice(item.preview) ?? item.preview
+                : item.source.type === "workspace_ask" ? workspaceQuestion(item.reason?.slice("workspace_".length) ?? "", item.preview)
+                : item.preview}
             </span>
           ) : null}
           <span className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1 gap-y-0.5 type-secondary text-text-tertiary">

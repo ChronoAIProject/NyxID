@@ -13,13 +13,31 @@ export type Entry = z.infer<typeof event>;
 const row = z.object({
   id: z.string(), name: z.string(), key: z.string().nullish(),
   spend_micros: counter.nullish(), runs: counter, runs_of_unknown_cost: counter,
-  credit_source: z.enum(["own_plan", "pending"]).optional(), tokens: counter.optional(),
+  credit_source: z.enum(["own_plan", "pending"]).optional(),
+  amount_unreported: z.boolean().optional(), tokens: counter.optional(),
 });
 export type Usage = z.infer<typeof row>;
 export const breakdowns = { workspace: "wsp", root: "wrk", department: "dep", agent: "agt" } as const;
 export type Group = keyof typeof breakdowns;
 export function report(by: Group) {
   return page(row.extend({ id: id(breakdowns[by]) })).extend({ counted_since: time });
+}
+
+const count = z.number().int().nonnegative();
+const milliseconds = z.number().nonnegative().nullable();
+const stats = z.object({
+  id: z.string(), name: z.string(), completed: count, timed: count,
+  failed: count, canceled: count, rejected: count, mean_ms: milliseconds, median_ms: milliseconds,
+});
+export type WorkStats = z.infer<typeof stats>;
+export type StatsGroup = "agent" | "department";
+export function workStats(by: StatsGroup) {
+  const item = stats.extend({ id: id(breakdowns[by]).or(z.literal("unattributed")) })
+    .refine(r => r.timed <= r.completed && (r.timed > 0) === (r.mean_ms != null) && (r.timed > 0) === (r.median_ms != null));
+  return z.discriminatedUnion("status", [
+    page(item).extend({ status: z.literal("ok"), items: item.array().max(200) }),
+    z.object({ status: z.enum(["unavailable", "range_too_large"]), next_cursor: z.null().optional() }),
+  ]);
 }
 
 const meter = z.object({

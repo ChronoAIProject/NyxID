@@ -8,7 +8,7 @@ import {
   type NotificationReadRequest,
 } from "@/schemas/assistant-notifications";
 
-const feedHeaders = { "X-NyxID-Chat-Capabilities": "agent-grants-v1" };
+const feedHeaders = { "X-NyxID-Chat-Capabilities": "agent-grants-v1,workspace-asks-v1" };
 
 export const NOTIFICATIONS_PATH = "/assistant/nyxagent/notifications";
 /** One page of the feed; the server caps requests at 50. */

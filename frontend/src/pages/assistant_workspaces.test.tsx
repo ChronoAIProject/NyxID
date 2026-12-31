@@ -6,10 +6,13 @@ import { passReason } from "@/lib/assistant/workspace-question";
 import { RoleDecision } from "@/components/assistant/workspace-roles";
 import { LeaveDecision } from "@/components/assistant/workspace-leave";
 import { appI18n } from "@/i18n";
+import { counter, id, page } from "@/schemas/assistant_workspaces";
+import cmaCost from "@/schemas/fixtures/workspace-cma-cost.json";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import { z } from "zod";
 import type { ReactNode } from "react";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { useAuthStore } from "@/stores/auth-store";
@@ -198,6 +201,7 @@ beforeEach(() => {
       { id: member.slice(0, -1) + "1", display_name: "Former", active: false },
     ] });
     if (view === "identity") return Response.json(member);
+    if (view === "work_stats") return Response.json({ status: "ok", items: [], next_cursor: null });
     if (view === "invitations") return Response.json({items:[link]});
     if (view === "connections" && worker) return Response.json({items:[{runtime_id:agent.runtime_id, delivery_state:"healthy", scopes:["work_create","work_perform","agents_manage"]}]});
     if (view === "workspace") return Response.json({...place,coordinator: agent.id,nyxid_runtime:agent.runtime_id,spend_unit:"credit"});
@@ -2510,6 +2514,14 @@ it.each([
   await waitFor(() => expect(actions).toEqual([action]));
 });
 
+it("identifies a missing linked question on a loaded workspace", async () => {
+  location.ask = "ask_00000000000000000000000000";
+  failing.questions = 404;
+  show();
+  expect(await screen.findByText("This question could not be found.")).toBeVisible();
+  expect(screen.queryByText("This workspace or work item could not be found.")).toBeNull();
+});
+
 it.each(["mine", "other", "answered", "workspace"])("opens the linked answer field only for an open question to me (%s)", async mode => {
   const user = userEvent.setup();
   if (mode !== "workspace") location.item = item;
@@ -4472,7 +4484,7 @@ it("stops at 200 agents even when the last page crosses the limit", async () => 
   expect(screen.queryByText("Load more")).toBeNull();
 });
 
-it.each(["team", "waits", "agents", "members", "identity", "departments"])(
+it.each(["team", "waits", "work_stats", "agents", "members", "identity", "departments"])(
   "keeps the map hidden until the refused %s read succeeds", async view => {
     location.map = view === "departments" ? "work" : "team";
     location.tree = true;
@@ -4845,14 +4857,213 @@ function activityPage(change?: (v: string, params: URLSearchParams) => Response 
   return (view: string) => requests.filter(p => p.get("view") === view);
 }
 
+const finishedStats = { id: agent.id, name: agent.name, completed: 4, timed: 3, failed: 2, canceled: 1, rejected: 0,
+  mean_ms: 8_100_000.5, median_ms: 180_000 };
+const singleStat = { ...finishedStats, id: department.id, name: department.name,
+  completed: 1, timed: 1, mean_ms: 60_000, median_ms: 60_000 };
+
+it.each([
+  ["zh-CN", "已完成的任务", "3 项有用时记录", "2 小时 15 分钟", "3 分钟"],
+  ["zh-TW", "已完成的任務", "3 項有耗時紀錄", "2 小時 15 分鐘", "3 分鐘"],
+] as const)("shows the finished task sample size and durations in %s", async (language, name, timed, mean, median) => {
+  await appI18n.changeLanguage(language);
+  try {
+    activityPage(view => view === "work_stats" ? Response.json({ status: "ok", items: [finishedStats] }) : undefined);
+    const panel = within(await screen.findByRole("region", { name }));
+    expect(await panel.findByText(timed)).toBeVisible();
+    expect(panel.getByText(mean)).toBeVisible();
+    expect(panel.getByText(median)).toBeVisible();
+  } finally {
+    await appI18n.changeLanguage("en");
+  }
+});
+
+it("labels unnamed finished task rows from the directory or their group", async () => {
+  activityPage((view, params) => {
+    if (view !== "work_stats") return;
+    const [known, missing] = params.get("by") === "agent" ? [agent, chief] : [department, second];
+    const items = [known, missing].map(row => ({ ...finishedStats, id: row.id, name: "" }));
+    return Response.json({ status: "ok", items, next_cursor: null });
+  });
+  const panel = within(await screen.findByRole("region", { name: "Finished tasks" }));
+  expect(await panel.findByText(agent.name)).toBeVisible();
+  expect(panel.getByText("Agent")).toBeVisible();
+  await userEvent.selectOptions(panel.getByLabelText("Group by"), "department");
+  expect(await panel.findByText(department.name)).toBeVisible();
+  expect(panel.getByText("Department")).toBeVisible();
+});
+
+it.each(["From", "To"])("rejects an extended year in the finished task period’s %s field", async field => {
+  const calls = activityPage();
+  const panel = within(await screen.findByRole("region", { name: "Finished tasks" }));
+  await userEvent.selectOptions(panel.getByLabelText("Task period"), "custom");
+  fireEvent.change(panel.getByLabelText(field === "From" ? "To" : "From"), { target: { value: "2026-12-30" } });
+  const input = panel.getByLabelText(field);
+  // Happy DOM clears extended years that browsers allow in date inputs.
+  input.setAttribute("type", "text");
+  fireEvent.change(input, { target: { value: field === "From" ? "10000-01-01" : "99999-01-01" } });
+  expect(calls("work_stats")).toHaveLength(1);
+  expect(panel.getByRole("alert")).toHaveTextContent(/four-digit year/);
+});
+
+it("groups finished tasks independently of costs and keeps the period across pages", async () => {
+  const calls = activityPage((view, params) => {
+    if (view !== "work_stats") return;
+    if (params.has("cursor")) return Response.json({ status: "ok", items: [{ ...finishedStats, id: "unattributed", name: "",
+      completed: 2, timed: 0, mean_ms: null, median_ms: null }], next_cursor: null });
+    return Response.json(params.get("by") === "department" ? { status: "ok", items: [singleStat], next_cursor: null }
+      : { status: "ok", items: [finishedStats], next_cursor: "next" });
+  });
+  const panel = within(await screen.findByRole("region", { name: "Finished tasks" }));
+  expect(await panel.findByText("2 h 15 min")).toBeVisible();
+  expect(panel.getByText("3 min")).toBeVisible();
+  expect(panel.getByText("3 timed")).toBeVisible();
+  expect(panel.getByText("4")).toBeVisible();
+  for (const [label, value] of [["Failed", "2"], ["Canceled", "1"], ["Rejected", "0"]] as const) {
+    expect(panel.getByText(label, { selector: "dt" }).nextElementSibling).toHaveTextContent(value);
+  }
+  expect(panel.getByLabelText("Task period")).toHaveDisplayValue("Last 7 days");
+  const latest = () => Object.fromEntries(calls("work_stats").at(-1)!);
+  expect(latest()).toMatchObject({ by: "agent", workspace });
+  await userEvent.selectOptions(panel.getByLabelText("Task period"), "30");
+  await userEvent.click(await panel.findByRole("button", { name: "Load more" }));
+  expect(await panel.findByText("Unattributed")).toBeVisible();
+  expect(panel.getByText("No time recorded")).toBeVisible();
+  expect(latest()).toMatchObject({ by: "agent", cursor: "next", from: daysAgo(29).slice(0, 10), to: daysAgo(0).slice(0, 10) });
+  await userEvent.selectOptions(panel.getByLabelText("Group by"), "department");
+  expect(await panel.findByText("1 min")).toBeVisible();
+  expect(panel.getByText("Time taken")).toBeVisible();
+  expect(panel.queryByText("Average time")).toBeNull();
+  expect(latest()).not.toHaveProperty("cursor");
+  await userEvent.selectOptions(panel.getByLabelText("Task period"), "all");
+  expect(latest()).toMatchObject({ by: "department", all: "true" });
+  expect(latest()).not.toHaveProperty("from");
+  await userEvent.selectOptions(panel.getByLabelText("Task period"), "custom");
+  const before = calls("work_stats").length;
+  fireEvent.change(panel.getByLabelText("From"), { target: { value: "2026-04-05" } });
+  fireEvent.change(panel.getByLabelText("To"), { target: { value: "2026-04-04" } });
+  expect(calls("work_stats")).toHaveLength(before);
+  fireEvent.change(panel.getByLabelText("To"), { target: { value: "2026-04-05" } });
+  await waitFor(() => expect(latest()).toMatchObject({ from: "2026-04-05", to: "2026-04-05" }));
+  expect(latest()).not.toHaveProperty("all");
+  expect(calls("usage")).toHaveLength(4);
+  expect(calls("activity")).toHaveLength(1);
+});
+
+it.each([
+  ["unavailable", "This report isn’t available yet."],
+  ["range_too_large", "Too many tasks. Choose a shorter period."],
+  ["ok", "No finished tasks in this period."],
+] as const)("explains the finished task report response %s without hiding events", async (status, text) => {
+  activityPage(view => view === "work_stats"
+    ? Response.json(status === "ok" ? { status, items: [], next_cursor: null } : { status })
+    : undefined);
+  expect(await screen.findByText(text)).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Events" })).toBeVisible();
+});
+
+it("clears earlier figures if a continuation returns an oversized report", async () => {
+  activityPage((view, params) => view === "work_stats" ? Response.json(params.has("cursor")
+    ? { status: "range_too_large" } : { status: "ok", items: [finishedStats], next_cursor: "more" }) : undefined);
+  const panel = within(await screen.findByRole("region", { name: "Finished tasks" }));
+  expect(await panel.findByText("2 h 15 min")).toBeVisible();
+  await userEvent.click(panel.getByRole("button", { name: "Load more" }));
+  expect(await panel.findByText("Too many tasks. Choose a shorter period.")).toBeVisible();
+  expect(panel.queryByText("2 h 15 min")).toBeNull();
+  expect(panel.queryByText("No finished tasks in this period.")).toBeNull();
+});
+
+it.each(["graph", "tree"])("shares the two weekly reports across the Team %s", async mode => {
+  location.map = "team";
+  if (mode === "tree") location.tree = true;
+  vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  onTestFinished(() => { vi.unstubAllGlobals(); });
+  mapResponses((view, params) => {
+    if (view === "team") return mapTeam;
+    if (view === "work_stats") return { status: "ok", items: [params.get("by") === "agent" ? finishedStats : singleStat], next_cursor: null };
+  });
+  show();
+  const times = await screen.findAllByText(/Average time · 2 h 15 min/);
+  expect(times).toHaveLength(mode === "graph" ? 2 : 1);
+  for (const time of times) expect(time.closest("article")).toHaveTextContent("4 finished · 3 timed");
+  expect(screen.getByRole("region", { name: department.name })).toHaveTextContent("1 finished · Time taken · 1 min");
+  expect(screen.getByText(chief.name).closest("article")).toHaveTextContent("0 finished");
+  const requests = seen.filter(url => url.includes("view=work_stats")).map(url => new URLSearchParams(url.split("?")[1]));
+  expect(requests.map(p => p.get("by")).sort()).toEqual(["agent", "department"]);
+  expect(requests.every(p => p.get("limit") === "200" && !p.has("from") && !p.has("all"))).toBe(true);
+});
+
+it.each([false, true])("retries failed weekly reports with Team when the map also failed: %s", async together => {
+  location.map = "team";
+  failing = together ? { team: 503, work_stats: 503 } : { work_stats: 0 };
+  mapResponses((view, params) => {
+    if (view === "team" && !failing.team) return mapTeam;
+    if (view === "work_stats" && failing.work_stats === undefined) {
+      return { status: "ok", items: [params.get("by") === "agent" ? finishedStats : singleStat], next_cursor: null };
+    }
+  });
+  show();
+  if (!together) expect(await screen.findByText(chief.name)).toBeVisible();
+  const retry = await screen.findByRole("button", { name: "Retry" });
+  failing = {};
+  await userEvent.click(retry);
+  expect((await screen.findAllByText(/Average time · 2 h 15 min/))[0]).toBeVisible();
+  expect(screen.getByRole("region", { name: department.name })).toHaveTextContent("1 finished");
+  expect(seen.filter(url => url.includes("view=work_stats"))).toHaveLength(4);
+});
+
+it.each([400, 404])("keeps Team visible when an older server rejects weekly reports with %i", async status => {
+  location.map = "team";
+  failing = { work_stats: status };
+  mapResponses(view => view === "team" ? mapTeam : undefined);
+  show();
+  expect(await screen.findByText(chief.name)).toBeVisible();
+  expect(screen.getByText(/This view isn’t available on this server yet/)).toBeVisible();
+  expect(screen.queryByText("0 finished")).toBeNull();
+});
+
+it.each(["empty", "failures only"])("explains a week with no completions once for the whole team (%s)", async week => {
+  location.map = "team";
+  mapResponses((view, params) => {
+    if (view === "team") return mapTeam;
+    if (view !== "work_stats" || week === "empty") return;
+    const row = params.get("by") === "agent" ? finishedStats : singleStat;
+    return { status: "ok", items: [{ ...row, completed: 0, timed: 0, mean_ms: null, median_ms: null }], next_cursor: null };
+  });
+  show();
+  expect(await screen.findByText(chief.name)).toBeVisible();
+  expect(await screen.findByText(/Last 7 days · No finished tasks in this period/)).toBeVisible();
+  expect(screen.queryByText("0 finished")).toBeNull();
+});
+
+it("keeps Team usable without inventing zeroes for missing or unavailable totals", async () => {
+  location.map = "team";
+  mapResponses((view, params) => {
+    if (view === "team") return mapTeam;
+    if (view !== "work_stats") return;
+    if (params.get("by") === "department") return { status: "unavailable" };
+    const items = Array.from({ length: 31 }, (_, n) => ({ ...finishedStats, id: "agt_" + String(n + 10).padStart(26, "0") }));
+    return { status: "ok", items: [...items, finishedStats], next_cursor: "more" };
+  });
+  show();
+  expect(await screen.findByText(chief.name)).toBeVisible();
+  expect(await screen.findByText(/This report isn’t available yet/)).toBeVisible();
+  expect(await screen.findByRole("link", { name: "See Activity for the full report." })).toHaveAttribute("href", expect.stringContaining("activity=1"));
+  expect((await screen.findAllByText(/Average time · 2 h 15 min/))[0]).toBeVisible();
+  expect(screen.queryByText("0 finished")).toBeNull();
+  expect(seen.filter(url => url.includes("view=work_stats"))).toHaveLength(2);
+});
+
 it("opens activity links and refreshes history and costs over the single board stream", async () => {
   const calls = activityPage();
   const link = await screen.findByRole("link", { name: /Editor.*Asked you for a response.*Prepare notes/ });
   expect(link).toHaveAttribute("href", "/assistant/workspaces?workspace=" + workspace + "&item=" + item);
   expect(calls("usage")).toHaveLength(4);
   expect(calls("activity")).toHaveLength(1);
+  expect(calls("work_stats")).toHaveLength(1);
   act(() => event("changed", next));
   await waitFor(() => expect(calls("activity")).toHaveLength(2));
+  expect(calls("work_stats")).toHaveLength(2);
   expect(calls("usage")).toHaveLength(8);
   expect(calls("period_use")).toHaveLength(2);
   expect(seen.filter(s => s.includes("/events?"))).toHaveLength(1);
@@ -4899,11 +5110,31 @@ it("keeps a mixed goal and all credit totals neutral and labels only the individ
   expect(screen.queryByText(/Incomplete · cost missing/)).toBeNull();
 });
 
+it("keeps reported CMA spend beside the count of runs still missing an amount", async () => {
+  activityPage((view, params) => view === "usage" && params.get("by") === "agent" ? Response.json({
+    counted_since: "2026-11-01T00:00:00Z",
+    items: [{ ...cmaCost, runs: "3", runs_of_unknown_cost: "2", spend_micros: "100000" }],
+  }) : undefined);
+  const note = await screen.findByText("Amount not reported yet · 2 runs");
+  expect(note.parentElement).toHaveTextContent("0.1 credits");
+});
+
+it("lets an already open Costs page read a CMA agent with the old credit source schema", () => {
+  const previous = page(z.object({
+    id: id("agt"), name: z.string(), key: z.string().nullish(),
+    spend_micros: counter.nullish(), runs: counter, runs_of_unknown_cost: counter,
+    credit_source: z.enum(["own_plan", "pending"]).optional(), tokens: counter.optional(),
+  })).extend({ counted_since: z.iso.datetime({ offset: true }) });
+  const result = previous.parse({ counted_since: "2026-11-01T00:00:00Z", items: [cmaCost] });
+  expect(result.items[0]?.credit_source).toBe("pending");
+  expect(result.items[0]).not.toHaveProperty("amount_unreported");
+});
+
 it.each([
-  ["en", "Own AI plan · 1 run", "1 run not charged yet", "2 runs used no NyxID credits"],
-  ["zh-CN", "自有 AI 套餐 · 1 次运行", "1 次运行尚未扣费", "2 次运行未使用 NyxID 额度"],
-  ["zh-TW", "自有 AI 方案 · 1 次執行", "1 次執行尚未扣款", "2 次執行未使用 NyxID 額度"],
-])("shows a neutral credit note with an older reader and exact agent notes in %s", async (language, own, pending, neutral) => {
+  ["en", "Own AI plan · 1 run", "1 run not charged yet", "Amount not reported yet · 1 run", "2 runs used no NyxID credits"],
+  ["zh-CN", "自有 AI 套餐 · 1 次运行", "1 次运行尚未扣费", "金额尚未上报 · 1 次运行", "2 次运行未使用 NyxID 额度"],
+  ["zh-TW", "自有 AI 方案 · 1 次執行", "1 次執行尚未扣款", "金額尚未回報 · 1 次執行", "2 次執行未使用 NyxID 額度"],
+])("shows a neutral credit note with an older reader and exact agent notes in %s", async (language, own, pending, cma, neutral) => {
   await appI18n.changeLanguage(language);
   try {
     const row = { name: "Example", spend_micros: "0", runs: "2", runs_of_unknown_cost: "1" };
@@ -4912,9 +5143,10 @@ it.each([
       const by = params.get("by");
       return Response.json({ counted_since: new Date().toISOString(), items: by === "root"
         ? [{ ...row, id: item, runs_of_unknown_cost: "2" }] : by === "agent"
-        ? [{ ...row, id: agent.id, credit_source: "own_plan" }, { ...row, id: pixel.id, credit_source: "pending" }] : [] });
+        ? [{ ...row, id: agent.id, credit_source: "own_plan" }, { ...row, id: pixel.id, credit_source: "pending" }, cmaCost] : [] });
     });
     expect(await screen.findByText(own!)).toBeVisible();
+    expect(screen.getByText(cma!)).toBeVisible();
     expect(screen.getByText(pending!)).toBeVisible();
     expect(screen.getByText(neutral!)).toHaveClass("text-muted-foreground");
     expect(document.getElementById("cost-heading")!.closest("section")!.querySelector(".text-warning")).toBeNull();
@@ -5156,6 +5388,27 @@ const closedAt = "2026-12-24T10:15:30Z";
 const firstRun = { id: "run_00000000000000000000000001", state: "submitted", holder: editor,
   started_at: "2026-12-24T09:00:00Z", ended_at: "2026-12-24T09:20:00Z" };
 
+it.each(["Board", "List", "detail"])("uses the recorded first agent start on %s without extra reads", async view => {
+  const end = new Date(Date.now() - 60_000);
+  const timing = { closed_at: end.toISOString(), first_agent_started_at: new Date(end.getTime() - 28 * 3600_000).toISOString() };
+  const task = boardWork(1, { ...timing, status: "completed" });
+  if (view === "Board") {
+    boardResponses(() => [task]);
+    await showBoard(true);
+  } else {
+    if (view === "detail") {
+      location.item = item;
+      status = "completed";
+      planning = timing;
+    }
+    mapResponses(name => name === "work" ? { items: [task] } : name === "runs" ? { items: [firstRun] } : undefined);
+    show();
+  }
+  expect((await screen.findByText("Time taken")).parentElement).toHaveTextContent("1 d 4 h");
+  expect(screen.queryByText("Working time")).toBeNull();
+  expect(seen.filter(url => /view=(item|runs)&/.test(url))).toHaveLength(view === "detail" ? 2 : 0);
+});
+
 it("times a closed item from the first agent across handoffs as the person loads the run history", async () => {
   location.item = item;
   status = "completed";
@@ -5179,20 +5432,20 @@ it("times a closed item from the first agent across handoffs as the person loads
   expect(screen.queryByText("Time taken")).toBeNull();
   expect(reads()).toHaveLength(1);
   await userEvent.click(button);
-  expect((await screen.findByText("Time taken")).parentElement).toHaveTextContent("1h 15m 30s");
+  expect((await screen.findByText("Time taken")).parentElement).toHaveTextContent("1 h 15 min 30 s");
   expect(screen.queryByText("Working time")).toBeNull();
   expect(screen.queryByText("Waiting")).toBeNull();
   expect(reads()).toHaveLength(2);
   await userEvent.click(screen.getByRole("button", more));
-  expect((await screen.findByText("Working time")).parentElement).toHaveTextContent("40m");
-  expect(screen.getByText("Waiting").parentElement).toHaveTextContent("35m 30s");
+  expect((await screen.findByText("Working time")).parentElement).toHaveTextContent("40 min");
+  expect(screen.getByText("Waiting").parentElement).toHaveTextContent("35 min 30 s");
   expect(reads()).toHaveLength(3);
 });
 
 it.each([
-  ["10:15:30.903", [["09:00:00.347", "09:20:00.812"], ["09:45:00.109", "10:00:00.522"]], ["1h 15m 30s", "35m", "40m 30s"]],
-  ["09:20:00.501", [["09:00:00.500", "09:20:00.500"]], ["20m", "20m", "0s"]],
-  ["09:00:01.400", [["09:00:00.000", "09:00:00.600"], ["09:00:00.800", "09:00:01.400"]], ["1s", "1s", "0s"]],
+  ["10:15:30.903", [["09:00:00.347", "09:20:00.812"], ["09:45:00.109", "10:00:00.522"]], ["1 h 15 min 30 s", "35 min", "40 min 30 s"]],
+  ["09:20:00.501", [["09:00:00.500", "09:20:00.500"]], ["20 min", "20 min", "0 s"]],
+  ["09:00:01.400", [["09:00:00.000", "09:00:00.600"], ["09:00:00.800", "09:00:01.400"]], ["1 s", "1 s", "0 s"]],
 ] as const)("shows whole seconds that add up when work closes at %s", async (end, intervals, expected) => {
   location.item = item;
   status = "completed";
@@ -5220,7 +5473,7 @@ it.each([
   planning = { closed_at: closedAt };
   mapResponses(view => view === "runs" ? { items } : undefined);
   show();
-  expect((await screen.findByText("Time taken")).parentElement).toHaveTextContent("1h 15m 30s");
+  expect((await screen.findByText("Time taken")).parentElement).toHaveTextContent("1 h 15 min 30 s");
   expect(screen.queryByText("Working time")).toBeNull();
   expect(screen.queryByText("Waiting")).toBeNull();
 });

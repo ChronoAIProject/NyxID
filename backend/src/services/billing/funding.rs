@@ -328,6 +328,7 @@ fn reserve_and_open_durable_once<'a>(
             }
             if wallet.lago_subscription_id != expected_subscription { return Err(AppError::Conflict("Billing subscription changed; retry".into())); }
             let mut layers = layers.clone();
+            let mut tax_profile = None;
             for (layer, candidates) in layers.iter_mut().zip(&allowance_candidates) {
                 let mut remaining = layer.estimated_quantity.max(0);
                 for candidate in candidates {
@@ -377,8 +378,12 @@ fn reserve_and_open_durable_once<'a>(
                 // The submitted job already exists. Meter its bounded cleanup
                 // at the normal rate and settle the actual usage with no new hold.
                 let gross = super::taxes::reserve_gross_in_session(
-                    &db, session, &wallet, layer, remaining_cost,ctx.cleanup.is_some(),
+                    &db, session, &wallet, layer, remaining_cost,ctx.cleanup.is_some(), &mut tax_profile,
                 ).await?;
+                #[cfg(test)]
+                crate::billing_integration_tests::hold_release::point(
+                    crate::billing_integration_tests::hold_release::Phase::LayerTaxRead,
+                ).await;
                 layer.reserved_credits = if ctx.cleanup.is_some() { Credits::ZERO } else { gross };
             }
             let total = layers.iter().map(|layer| layer.reserved_credits)

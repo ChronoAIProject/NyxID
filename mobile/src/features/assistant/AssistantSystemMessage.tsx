@@ -1,6 +1,9 @@
 import { useAppLanguage } from "../../i18n/LanguageProvider";
 import { translateApp } from "../../i18n/appTranslation";
 import { useState } from "react";
+import { getFrontendUrl } from "../../lib/env";
+import { workspaceAskFromRefs } from "../../lib/notifications/notificationDestination";
+import { workspaceNames, workspaceQuestion } from "../notifications/notificationPresentation";
 import { Pressable, View } from "react-native";
 import {
   BellRing,
@@ -149,11 +152,13 @@ function EventRow({
 export function AssistantSystemMessage({
   message,
   conversationId,
+  onOpenLink,
   onOpenAutomations,
   nyxbot = NYXBOT_PLACEHOLDER,
 }: {
   message: AssistantMessage;
   conversationId?: string;
+  onOpenLink: (url: string) => void;
   onOpenAutomations: () => void;
   /** The person's own NyxBot, so its messages carry its chosen avatar. */
   nyxbot?: AgentIdentity;
@@ -191,6 +196,28 @@ export function AssistantSystemMessage({
         <AssistantMessageTime value={message.created_at} />
       </View>
     );
+  const ask = message.turn_metadata?.workspace_ask;
+  if (ask) {
+    const { actor, target } = workspaceNames(ask.sender, ask.title, ask);
+    const question = workspaceQuestion(ask.kind, ask.question);
+    const url = workspaceAskFromRefs(ask.workspace, ask.ask, ask.item, getFrontendUrl());
+    return (
+      <View style={{ backgroundColor: colors.segmentTrack, borderRadius: 12, padding: 12, gap: 4 }}>
+        {ask.count > 1 && <Label>{translateApp("{{count}} requests need you", { count: ask.count })}</Label>}
+        <Label muted>{actor} · {target}</Label>
+        <Label>{ask.shortened ? translateApp("{{question}} (shortened)", { question }) : question}</Label>
+        {url && (
+          <Pressable
+            accessibilityRole="link"
+            style={{ minHeight: 44, justifyContent: "center", alignSelf: "flex-start" }}
+            onPress={() => onOpenLink(url)}
+          >
+            <Label style={{ color: colors.primary }}>{translateApp("Open request")}</Label>
+          </Pressable>
+        )}
+      </View>
+    );
+  }
   const automation = message.origin === "trigger" || !!message.automation;
   const notices = message.turn_metadata?.desktop_handoff_turn_id
     ? [{

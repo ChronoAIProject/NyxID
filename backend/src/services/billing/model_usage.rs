@@ -178,7 +178,14 @@ pub fn normalize(c: &UsageContract, e: &Evidence) -> AppResult<BTreeMap<Selector
         let output = count(e.output)?;
         let read = applicable(e.cache_read, c.cache_read)?;
         let write = applicable(e.cache_write, !c.cache_write_ttls.is_empty())?;
-        if e.writes.keys().any(|t| !c.cache_write_ttls.contains(t)) {
+        // Messages reports both supported TTLs even for a tariff without
+        // cache writes. Keep those zeros in the evidence, never in the price set.
+        if e.writes.iter().any(|(ttl, &n)| {
+            let unused_claude_ttl = c.family == UsageFamily::Claude
+                && n == 0
+                && matches!(ttl, CacheTtl::FiveMinutes | CacheTtl::OneHour);
+            !unused_claude_ttl && !c.cache_write_ttls.contains(ttl)
+        }) {
             return Err(invalid());
         }
         let mut writes = 0;

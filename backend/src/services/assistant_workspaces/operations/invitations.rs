@@ -68,6 +68,7 @@ pub(super) async fn list(
         request = request.query(&[("cursor", cursor)]);
     }
     let bytes = Call {
+        name: "listInvitations",
         request,
         success: 200,
     }
@@ -96,6 +97,7 @@ pub(super) async fn change(
                 .json(&json!({"role":role}));
             let bytes = Zeroizing::new(
                 Call {
+                    name: "createInvitation",
                     request,
                     success: 201,
                 }
@@ -111,6 +113,7 @@ pub(super) async fn change(
         Action::RevokeInvitation { invitation } => {
             let request = http.delete(format!("{url}/{}", invitation.0));
             Call {
+                name: "revokeInvitation",
                 request,
                 success: 204,
             }
@@ -132,6 +135,11 @@ pub(super) async fn change(
             }
             let bytes = Zeroizing::new(
                 Call {
+                    name: if accept {
+                        "acceptInvitation"
+                    } else {
+                        "previewInvitation"
+                    },
                     request,
                     success: 200,
                 }

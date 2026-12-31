@@ -12,7 +12,7 @@ import { useAuthStore } from "./stores/auth-store";
 import { useConsentStore } from "./stores/consent-store";
 import { usePublicConfig } from "./hooks/use-public-config";
 import { initTelemetry, identify as telemetryIdentify } from "./lib/telemetry";
-import { isConnectorContinuationPath, isSessionResumeLogin } from "./lib/return-url";
+import { isConnectorContinuationPath, isSessionResumeLogin, workspaceReviewPath } from "./lib/return-url";
 import { isPublicPath } from "./lib/public-paths";
 import { clearTemplateLink } from "./lib/workspace-template-link";
 import { clearWorkspaceInvite } from "./lib/workspace-invite";
@@ -193,10 +193,12 @@ function Root() {
       const [, , foundRoute] = router.getMatchedRoutes(path);
       if (foundRoute && !isPublicBrowserEntry(path)) {
         preserveTelegramClaimForLogin();
+        const review = workspaceReviewPath(path, window.location.search);
         router.navigate({
           to: "/login",
+          replace: !!review,
           search: {
-            return_to: window.location.origin + path + window.location.search,
+            return_to: window.location.origin + (review ?? path + window.location.search),
           },
         });
       }
@@ -217,8 +219,10 @@ function Root() {
   return (
     <>
       <RouterProvider router={router} />
-      <BuildUpdateBanner ready={ready} queryClient={queryClient} />
-      {!agentKeyLogin && <ConsentBanner renewWebPageviews />}
+      {!workspaceReviewPath(window.location.pathname, "") && <>
+        <BuildUpdateBanner ready={ready} queryClient={queryClient} />
+        {!agentKeyLogin && <ConsentBanner renewWebPageviews />}
+      </>}
     </>
   );
 }

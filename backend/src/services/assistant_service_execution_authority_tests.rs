@@ -870,6 +870,75 @@ async fn unproved_model_callback_preserves_marker_and_exposes_real_owner_card() 
 }
 
 #[tokio::test]
+async fn model_comparisons_skip_speculative_reads_for_non_owner_paths() {
+    use crate::services::assistant_authority_tests::{direct_fixture, fixture};
+    use mongodb::event::{EventHandler, command::CommandEvent};
+    use std::sync::{Arc, Mutex};
+
+    for case in ["specialist", "assigned", "organization", "guest"] {
+        let mut f = match case {
+            "specialist" => Box::pin(direct_fixture("model_specialist")).await,
+            "assigned" => Box::pin(fixture("model_assigned")).await,
+            _ => Box::pin(orchestrator_fixture("model_owner")).await,
+        };
+        let db = &f.state.db;
+        if case == "guest" {
+            f.chat.guest = true;
+            db.collection::<Document>("assistant_conversations")
+                .update_one(doc! {"_id":&f.row.id}, doc! {"$set":{"guest_turn":true}})
+                .await
+                .unwrap();
+        }
+        let owner = if case == "organization" {
+            org(&f).await
+        } else {
+            f.owner.clone()
+        };
+        let catalog = catalog(&f).await;
+        let id = connection(&f, &owner, "model", Some(&catalog)).await;
+        db.collection::<Document>("user_services")
+            .update_one(
+                doc! {"_id":&id},
+                doc! {"$set":{"credential_binding":"platform"}},
+            )
+            .await
+            .unwrap();
+        let counts = Arc::new(Mutex::new([0usize; 3]));
+        let observed = counts.clone();
+        let mut options =
+            mongodb::options::ClientOptions::parse(test_utils::selected_test_database_uri())
+                .await
+                .unwrap();
+        options.command_event_handler = Some(EventHandler::callback(move |event| {
+            if let CommandEvent::Started(e) = event {
+                let mut n = observed.lock().unwrap();
+                match (
+                    e.command_name.as_str(),
+                    e.command.get_str(&e.command_name).unwrap_or(""),
+                ) {
+                    ("find", "api_keys") => n[0] += 1,
+                    ("find", "assistant_agent_credentials") => n[1] += 1,
+                    ("aggregate", "assistant_agent_credentials") => n[2] += 1,
+                    _ => {}
+                }
+            }
+        }));
+        let observed_db = mongodb::Client::with_options(options)
+            .unwrap()
+            .database(db.name());
+        Box::pin(authority::model_resolution_digest(
+            &observed_db,
+            &id,
+            &f.chat,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(*counts.lock().unwrap(), [1, 1, 0], "{case}");
+        db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn model_projection_reads_live_authority_across_confirmation_modes() {
     let f = orchestrator_fixture("platform_model_projection").await;
     let db = &f.state.db;
@@ -897,7 +966,17 @@ async fn model_projection_reads_live_authority_across_confirmation_modes() {
     assert_ne!(bindings[0], bindings[1]);
     assert_ne!(bindings[1], bindings[2]);
     assert!(
-        authority::model_bindings_match(db, &id, key, &bindings)
+        !authority::model_bindings_match(
+            db,
+            &id,
+            &f.chat,
+            &[bindings[0], "changed during resolution"]
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        authority::model_bindings_match(db, &id, &f.chat, &bindings)
             .await
             .unwrap()
     );
@@ -907,7 +986,7 @@ async fn model_projection_reads_live_authority_across_confirmation_modes() {
         .await
         .unwrap();
     assert!(
-        !authority::model_bindings_match(db, &id, key, &bindings)
+        !authority::model_bindings_match(db, &id, &f.chat, &bindings)
             .await
             .unwrap()
     );
@@ -923,7 +1002,7 @@ async fn model_projection_reads_live_authority_across_confirmation_modes() {
         .await
         .unwrap();
     assert!(matches!(
-        authority::model_bindings_match(db, &id, key, &bindings).await,
+        authority::model_bindings_match(db, &id, &f.chat, &bindings).await,
         Err(AppError::Unauthorized(_))
     ));
     db.drop().await.unwrap();
@@ -1019,7 +1098,7 @@ async fn joined_model_inputs_preserve_binding_and_recheck_routes() {
     };
     nodes.insert_many([node(2), node(1)]).await.unwrap();
     let legacy = connection_binding(db, &id, key).await.unwrap();
-    let before = authority::model_resolution_digest(db, &id, key)
+    let before = authority::model_resolution_digest(db, &id, &f.chat)
         .await
         .unwrap();
     bindings
@@ -1030,7 +1109,7 @@ async fn joined_model_inputs_preserve_binding_and_recheck_routes() {
         .await
         .unwrap();
     assert!(
-        authority::model_bindings_match(db, &id, key, &[&legacy])
+        authority::model_bindings_match(db, &id, &f.chat, &[&legacy])
             .await
             .unwrap()
     );
@@ -1039,13 +1118,13 @@ async fn joined_model_inputs_preserve_binding_and_recheck_routes() {
         .await
         .unwrap();
     assert!(
-        !authority::model_bindings_match(db, &id, key, &[&legacy])
+        !authority::model_bindings_match(db, &id, &f.chat, &[&legacy])
             .await
             .unwrap()
     );
     assert_ne!(
         before,
-        authority::model_resolution_digest(db, &id, key)
+        authority::model_resolution_digest(db, &id, &f.chat)
             .await
             .unwrap()
     );
@@ -1054,7 +1133,7 @@ async fn joined_model_inputs_preserve_binding_and_recheck_routes() {
     nodes.insert_many((3..=65).map(node)).await.unwrap();
     let full = connection_binding(db, &id, key).await.unwrap();
     assert!(
-        authority::model_bindings_match(db, &id, key, &[&full])
+        authority::model_bindings_match(db, &id, &f.chat, &[&full])
             .await
             .unwrap()
     );
@@ -1066,7 +1145,7 @@ async fn joined_model_inputs_preserve_binding_and_recheck_routes() {
         .await
         .unwrap();
     assert!(
-        !authority::model_bindings_match(db, &id, key, &[&full])
+        !authority::model_bindings_match(db, &id, &f.chat, &[&full])
             .await
             .unwrap()
     );
@@ -1089,7 +1168,7 @@ async fn joined_model_inputs_preserve_binding_and_recheck_routes() {
         .await
         .unwrap();
     assert!(matches!(
-        authority::model_resolution_digest(db, &id, key).await,
+        authority::model_resolution_digest(db, &id, &f.chat).await,
         Err(AppError::NotFound(_))
     ));
     db.drop().await.unwrap();

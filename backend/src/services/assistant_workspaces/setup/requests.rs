@@ -483,7 +483,9 @@ pub(crate) async fn post(
 
 fn receipt(state: &AppState, row: &Approval) -> Value {
     let url = AssistantPage::WorkspaceRequest { id: &row.id }.url(&state.config.frontend_url);
-    json!({"id":row.id,"url":url,"status":row.state,"expires_at":row.expires_at})
+    let window_url =
+        AssistantPage::WorkspaceRequestReview { id: &row.id }.url(&state.config.frontend_url);
+    json!({"id":row.id,"url":url,"window_url":window_url,"status":row.state,"expires_at":row.expires_at})
 }
 
 fn secret_present(answer: &Value) -> bool {
