@@ -68,7 +68,7 @@ function periodName(period: Period) {
 
 function useWork(board: Board, status: string) {
   const query = useWorkspacePages({ ...board, view: "work", filters: { status } }, workItem);
-  return { ...query, refused: useReadRefused(query) };
+  return { ...query, workStatus: status, refused: useReadRefused(query) };
 }
 
 function Filter({ title, all, choices, value, change }: {
@@ -119,7 +119,11 @@ export default function WorkspaceBoard({ board, refused, work, agents, departmen
   });
 
   if (denied.length) return <WorkspaceRefusal reads={denied} problem={problem} />;
-  const items = latest([...work.rows, ...open.flatMap(q => q.rows), ...finished.flatMap(q => q.rows)]);
+  // A move can put a task beyond the loaded pages of its new status.
+  // Use List only until the corresponding Board list has loaded.
+  const lists = [...open, ...finished];
+  const loaded = new Set(lists.filter(q => q.data).map(q => q.workStatus));
+  const items = latest([...work.rows.filter(row => !loaded.has(row.status)), ...lists.flatMap(q => q.rows)]);
   const asks = asksByItem(waits.data?.pages.flatMap(p => p.items) ?? []);
   const teams = groups.data?.pages ?? [];
   const held = claims(teams);

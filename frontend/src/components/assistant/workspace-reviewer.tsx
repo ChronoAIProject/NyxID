@@ -1,14 +1,15 @@
-import { useState, type ReactNode } from "react";
+import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { useAppForm } from "@/components/ui/form";
 import { Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/native-select";
-import { useWorkspaceChange, type Board } from "@/hooks/use-assistant-workspaces";
+import { useItemAgents, useWorkspaceChange, type Board } from "@/hooks/use-assistant-workspaces";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { ApiError } from "@/lib/api-error";
 import { translateErrorMessage } from "@/lib/error-messages";
+import { DirectoryStatus } from "./workspace-departments";
 
 type Props = {
   board: Board;
@@ -16,14 +17,15 @@ type Props = {
   revision: number;
   inReview: boolean;
   canReview: boolean;
-  agents: { id: string; label: string; owner?: string }[];
-  directory: ReactNode;
+  choices: (directory: ReturnType<typeof useItemAgents>) => { id: string; label: string; owner?: string }[];
   problem: (error: unknown, command: "reviewer") => string;
 };
 
-export function WorkspaceReviewer({ board, item, revision, inReview, canReview, agents, directory, problem }: Props) {
+export function WorkspaceReviewer({ board, item, revision, inReview, canReview, choices, problem }: Props) {
   const { t } = useUiTranslation();
   const [openedAt, setOpenedAt] = useState<number>();
+  const directory = useItemAgents(board, openedAt !== undefined ? item : undefined);
+  const agents = openedAt === undefined ? [] : choices(directory);
   const submit = useWorkspaceChange(board);
   const form = useAppForm({ defaultValues: { reviewer: "" } });
   const choice = form.watch("reviewer");
@@ -70,7 +72,7 @@ export function WorkspaceReviewer({ board, item, revision, inReview, canReview, 
           </NativeSelect>
         </Label>
         {agent?.owner && <p className="type-secondary text-text-tertiary"><bdi>{agent.owner}</bdi></p>}
-        {directory}
+        <DirectoryStatus query={directory} kind="agents" />
         {(submit.isError || changed) && <p role="alert" className="type-secondary text-destructive">
           {submit.isError ? problem(submit.error, "reviewer") : t("The work changed. Review the latest version before trying again.")}
         </p>}
