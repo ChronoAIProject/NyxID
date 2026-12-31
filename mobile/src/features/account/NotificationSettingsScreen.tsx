@@ -37,7 +37,7 @@ import { useTheme } from "../../theme/ThemeContext";
 import type { ThemeColors } from "../../theme/mobileTheme";
 import { radius, spacing, typeScale } from "../../theme/designTokens";
 import { approvalDeliveryWarning } from "./approvalDeliveryPolicy";
-import type { NotificationPushPreferences } from "../notifications/notificationContracts";
+import type { PreferenceUpdate } from "../notifications/notificationContracts";
 import {
   useNotificationPushPreferences,
   useNotificationsEnabled,
@@ -117,9 +117,10 @@ export function NotificationSettingsScreen(
 
   // NyxBot notification pushes: hidden until the flag is on for this person.
   const nyxbotNotifications = useNotificationsEnabled(true);
+  const workspaceNotices = useNotificationsEnabled(true, true);
   const pushPreferences = useNotificationPushPreferences(nyxbotNotifications);
   const pushPreferenceMutation = useUpdateNotificationPushPreferences();
-  const saveNyxBotPush = (next: NotificationPushPreferences) => {
+  const saveNyxBotPush = (next: PreferenceUpdate) => {
     pushPreferenceMutation.mutate(next, {
       onSuccess: () =>
         showToast(
@@ -457,6 +458,7 @@ export function NotificationSettingsScreen(
             {nyxbotNotifications ? (
               <NyxBotPushSwitches
                 preferences={pushPreferences.data}
+                workspaceNotices={workspaceNotices}
                 saving={pushPreferenceMutation.isPending}
                 pushReady={
                   notifSettings.push_enabled && notifSettings.push_device_count > 0

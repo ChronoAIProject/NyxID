@@ -3,10 +3,11 @@ import { ApiError } from "@/lib/api-error";
 import { assistantJson } from "@/lib/assistant/assistant-http";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
+import { isWorkspaceReturnTo } from "@/lib/oauth";
 import { workspaceRequest, type WorkspaceDecision, type WorkspaceRequest } from "@/schemas/workspace-request";
 import { useAuthStore } from "@/stores/auth-store";
 
-export function useWorkspaceRequest(id: string) {
+export function useWorkspaceRequest(id: string, popup = false) {
   const owner = useAuthStore(state => state.user?.id);
   const revision = getAssistantIdentityRevision();
   const client = useQueryClient();
@@ -34,7 +35,7 @@ export function useWorkspaceRequest(id: string) {
 
   const review = useQuery<WorkspaceRequest>({
     queryKey, gcTime: 0, retry: false, staleTime: Infinity,
-    refetchInterval: query => query.state.data?.status === "sending" && !query.state.error ? 1500 : false,
+    refetchInterval: query => !popup && query.state.data?.status === "sending" && !query.state.error ? 1500 : false,
     queryFn: ({ signal }) => request(signal),
   });
   const decision = useMutation({
@@ -56,5 +57,16 @@ export function useWorkspaceRequest(id: string) {
     decision.mutate(body);
   }
 
-  return { review, decision, decide };
+  const returnToApp = useMutation({
+    retry: false, gcTime: 0, networkMode: "always",
+    mutationFn: async () => {
+      const expected = review.data?.return_to;
+      const latest = await request();
+      if (!expected || latest.return_to !== expected || latest.status === "waiting" ||
+          latest.status === "expired" || !isWorkspaceReturnTo(expected)) throw new Error("unavailable");
+      window.location.assign(expected);
+    },
+  });
+
+  return { review, decision, decide, returnToApp };
 }

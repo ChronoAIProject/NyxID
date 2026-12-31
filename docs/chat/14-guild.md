@@ -620,6 +620,112 @@ decision transaction consumes the request once before calling CMA outside the
 transaction. If the response is uncertain, refresh current status before a
 fresh decision. Erasure removes the receipt and the encrypted request.
 
+**New CMA agent in an existing workspace.** The [form](05-frontend-ui.md#personal-cma-links)
+has one exception to the live browser requirement. A signed-in, non-viewer
+member confirms creation and one owner-only permission. The account pays in CMA.
+The workspace shows progress. A private chat titled `New agent: <name>`
+records the setup without opening or starting a NyxBot turn. The form uses the
+[creation routes](../API.md#nyxbot-notifications), Workspaces, workspace setup,
+personal CMA links and `assistant:workspace-cma-agent-create-v1`. A new Sandbox
+also requires the personal Sandboxes switch.
+
+The existing leased job uses a distinct `cma_create` pointer. It seals the
+person, workspace and membership, connection decision, deployment and runtime,
+name, exact prompt, rules, duration, owner access, payer, place, creation bytes,
+nonce and confirmation time. A permanent owner and form key receipt prevents a
+second job. Creation requires a trimmed name without controls, at most 64
+characters and 80 UTF-8 bytes. A later CMA rename can use all 64 characters
+even when the title exceeds 80 bytes. At most three jobs per person may be in
+progress across all workspaces, including sign-in and review waits.
+Confirmation checks the key first, then counts unfinished, unstopped jobs
+under the existing owner write fence in the insertion transaction. A full
+account creates no bot, chat or job.
+Each sweep selects up to four oldest due jobs per phase. Empty scans skip
+readiness checks and claims.
+
+The worker connects only as reviewed. Its next step submits
+[agent creation](12-cma-sessions.md#sandbox-trust-confirmation-and-stranded-requests) and observes one operation.
+Persist the successful receipt ID before looking up the agent. After an
+uncertain send, settle the original key even if the workspace name, owner
+or role changed. A timeout, throttle or upstream server error retries with
+backoff. On the first dispatch into an existing workspace, CMA's exact
+`agent_limit_reached` problem with status 429 and no IDs ends setup with
+`cma_parent_unavailable`. If any earlier send is uncertain, this answer is
+inconclusive. Only a successful receipt identifies the agent for permission. A failed or
+cancelled operation can name an agent that already exists. Keep that ID for
+display, set `check_first` and end setup without linking or granting access.
+A matching name or an early ID cannot identify success. No model, app, key
+or ordinary setup proposal can authorize the worker to grant access.
+
+When an operation waits for `cma-credentials`, poll that operation through
+sign-in. A 422 `connection_required` for just that service or a 409
+`sandbox_credential_setup_required` before admission also waits for sign-in.
+Without an operation, retry the same bytes and key with backoff. Clear the
+credential retry flag at dispatch so a lost response still requires normal
+recovery. Use the login URL only from the confirmed deployment. Both waits
+preserve the original deadlines and cancellation.
+
+For a new Sandbox without outcome lookup, an exact first
+[`connection_required` refusal](12-cma-sessions.md#sandbox-creation-refusals)
+releases the place during sign-in. Each retry must acquire the place again.
+If another creation occupies it, retry with backoff until the place is free
+or the original 24 hours end. For a covered key, keep the place until CMA
+confirms the outcome, even after cancellation. A pending creation with no
+operation can later yield `creation_expired` and release the place.
+
+On cancellation during sign-in, read the stopped job again. If every send
+was refused for missing credentials before admission and no place remains
+held, return `cancelled` with no reason and `check_first: false`. The person
+can confirm again with a new key. A later credential refusal cannot resolve
+an earlier lost reply. Keep `check_first: true` while the outcome is uncertain.
+
+The job stores the confirming session ID. Before each call, check the live
+session, including revocation and MFA. Recheck the exact agent and active
+workspace after mapping, including owner, name, rules, deletion, parent,
+membership, role, deployment, runtime, connection and switches. On change or
+loss of session require the signed-in owner to review current details.
+Automatic permission expires 30 minutes after confirmation, including time
+waiting for CMA sign-in. Creation continues. A fresh decision binds the
+current session and review to this job. Store the digest of the reviewed
+workspace facts and selected place separately. A further change needs a
+fresh review. A review before creation covers one permission within the same
+30-minute window if those facts still match, the receipt identifies an agent
+with the chosen name, rules and parent, and no share exists yet. Only a
+review with the agent present can acknowledge an active grant.
+
+Immediately before granting access, the worker conditionally spends the
+confirmation once under the live lease, owner and session fences. This write
+starts the chosen duration, in whole UTC seconds. Cancellation or failure
+that wins first prevents the grant. After spend use read-back only. Require
+the same active owner grant, agent, workspace, mapping version and expiry.
+An uncertain result cannot authorize another send. Ready requires the current
+grant and one active, enabled owner-only registration for the same member,
+runtime and share with the Guild start decision for new work. Wait-only
+obstacles such as offline are compatible with registration. A missing,
+partial, ambiguous or blocked result needs another read. Record the spend time.
+For a spent decision, a complete read showing no permission on the exact
+active mapping is conclusive only at least two minutes after that time.
+Without the timestamp keep waiting. After a successful receipt, an exact
+owner read of `deleting` or `deleted` ends setup with `cma_agent_deleted`,
+including when opening or accepting a permission review. Keep the agent ID.
+A 404 alone cannot establish deletion. For the same share and workspace,
+any newer version ends the job. A cancelled or closed share for the same
+agent proves the permission ended. An active or reassigned link leaves access
+unknown. Older versions and an ended share at the saved version require
+another read.
+On session loss after spend or grant, ask only to continue checking
+the job with the new session. Keep the approval time and permission intact.
+
+If confirmation expires or the job is cancelled after mapping and before
+permission, the active mapping remains. It grants no access. A fresh review
+of a waiting job reuses that mapping. The owner can manage it through the
+existing link controls or end it with Unlink.
+
+The job expires after 24 hours. Terminal records remain for seven days.
+Cancellation withdraws unspent consent before asking CMA to cancel. Creation
+may finish after allocation. Cancellation never deletes an agent or disconnects
+CMA. Once dispatch wins, use the existing stop and unlink controls.
+
 Setup with `assistant:workspace-cma-setup-v1` accepts a personal CMA inventory
 ID. Resolve it in the CMA inventory even when it matches a local specialist ID.
 Confirming an agent in the diagram approves its place on the team. After
@@ -817,10 +923,14 @@ Never infer the composition of a total from other rows or another read.
 
 Only a visible agent row with unpriced runs can have `credit_source`.
 Use the person's `listAgents` result for that agent ID. The configured
-NyxID runtime means `pending` (“2 runs not charged yet”). A different
-runtime means `own_plan` (“Own AI plan · 2 runs”), with `tokens` for
-positive input plus output in that period. An unavailable or incomplete
-lookup falls back to the neutral note. Keep any positive reported spend.
+NyxID runtime means `pending` (“2 runs not charged yet”). The configured
+CMA runtime also uses `pending` so older pages can read the report. It
+adds `amount_unreported: true`. CMA uses the agent owner's NyxID credits,
+but the workspace has no amount yet. Both Costs and private NyxBot chat
+say “Amount not reported yet · 2 runs”. Other runtimes use `own_plan`
+(“Own AI plan · 2 runs”), with `tokens` for positive input plus output
+in that period. An unavailable or incomplete lookup falls back to the
+neutral note. Keep any positive reported spend.
 The Costs column identifies who pays today. A dated report does not
 identify historical payers. Other units retain their unknown amounts
 and incomplete-cost warnings.
@@ -890,6 +1000,7 @@ as on the [work item](#permission-modes-and-waiting-for-a-person).
 The directory counts distinct read and unread ask notices in the person's
 inbox plus these permissions for entered, active workspaces. Mark incomplete
 reads explicitly and keep the ordinary directory and waits pages usable.
+Shortening the text of a row does not make the list incomplete.
 
 On the existing signed-in agent list, project the string at
 `extensions["nyxid.ai/computer"]` as `computer`. Omit missing, blank,
@@ -1825,12 +1936,85 @@ key and a fresh token. Report success only on a matching Guild receipt.
 
 ## Answering workspace asks
 
+A person receives a [Needs you notification](12-notifications.md) for
+an open question, review, routing request or decision addressed to their
+current member ID. The configured connection lacks `workspace_read`.
+Events about work between another runtime and a person can therefore be
+absent. A separate database lease on the notification tick rotates through
+connected workspaces, effective members and recipient-filtered pages of
+both item and workspace asks. A pass has 25 seconds for up to eight
+connections, eight members per workspace and 24 asks per member per
+scope. An empty connection or member page allows one more page.
+The worker saves the next offset or page before starting the first pair
+of workspaces. Only these workspaces advance their first member pair
+before its reads. Later pairs at either level advance when they finish.
+When the deadline interrupts a later workspace, its unfinished members
+therefore start first on its next visit.
+New rows on each ask page commit together with its cursor. A pass also
+rechecks up to 64 existing rows, groups up to 64 due rows and settles up
+to 64 interrupted attempts from their receipts. The service account
+supplies only directory facts. Match the active member's subject to a live personal account and
+verify the member again with the [delegated reader](../OIDC.md). Require
+the person's engine, notifications, Guild and Workspaces flags.
+A stop, archive, withdrawal, removed asker, expired request, departure,
+answer, cancellation or change of recipient ends visibility. Incomplete
+reads hide content and cannot establish removal.
+
+Allow a minute from discovery for a quick answer. Group a burst in
+the first minute once its requests have each waited a minute. Deliver
+one private message per person and workspace at most every ten minutes.
+The existing linked requester path retains its own reply codes and receipts. The
+new notice grants no answer authority. It names the requester and work,
+marks shortened questions and links to the exact answer controls. A
+verified private chat on an active personal bot of the person's own
+coordinator requires posting permission and listening mode off. Otherwise
+use that coordinator’s private home, or the person's NyxBot home when
+the coordinator is not theirs. Never post to an organization or group.
+
+Before looking up a workspace, move its due questions back 60 seconds
+in one write so another workspace can go first on the next pass. Check
+eight at a time in due order. Each has two seconds for the question,
+work item, sender and linked delivery check together. Completed checks
+replace that provisional time. At the cutoff, group the eligible results
+already in hand. Two consecutive cutoffs on a question count as one
+failed attempt. Within the 25-second pass and 45-second
+worker lease, reserve six seconds for preparation including access tokens
+and another six for an in-flight message, plus time to claim and settle.
+A late group waits. Home-only delivery can spend the send allowance on
+checking questions.
+
+Each group lives for one attempt and has a fresh delivery key. A failed
+check delays only that question. If preparation fails, the token request
+times out or the platform [confirms refusal](../CHANNEL_BOT_RELAY.md)
+of the first part, release the group and reschedule its questions in
+one transaction. This consumes no ten-minute allowance. Count failures
+on each question at its current revision. Wait 30 seconds, doubling up
+to 16 minutes, and respect any longer platform delay. After 12 attempts
+the open question remains in the bell alone.
+
+Any sent or possibly sent part finishes the whole group, even if a later
+part is refused. Only this outcome or a home delivery starts the ten-minute
+wait. A restart settles an interrupted attempt from the first part's
+receipt. It never sends from that attempt. The short-lived claim retains
+the original agent, home and language without text or a question list.
+For a sent or uncertain post, recovery writes one neutral event in the
+settlement transaction if the original home is still private and belongs
+to the person.
+
+A home-only delivery records the event when the group commits. For a
+bot delivery the worker records it on settlement of a sent or uncertain
+post. During live delivery the private transcript retains readable text and
+[structured request fields](../API.md) for web and mobile. When a label
+is unavailable the sender is **The workspace**, **A workspace agent** or
+**A workspace member**, and the title starts with **Workspace** if the
+workspace name is unavailable. No notice starts a turn.
+
 An open ask of an unfamiliar kind addressed to a local agent passes on
 at its current revision with `other`. It consumes no model turn, slot or usage.
 
 A signed event projects one personal `guild_answers` row per runtime, workspace,
 ask and revision. Push wakes a separate processor. A local sweep recovers
-missed wakes. Never poll the workspace for asks. Require serving readiness
+missed wakes. The agent answer worker never polls for asks. Require serving readiness
 for `assistant:guild-answers-v1`, contextual encryption, a live personal
 share, owner, flags and exact agent binding. Recheck the addressed open
 revision before admission and publication. Immediately before generation,

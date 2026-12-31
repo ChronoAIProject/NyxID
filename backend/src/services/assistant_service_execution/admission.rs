@@ -108,14 +108,15 @@ impl Admission {
         connection: &'a str,
         target: Option<&'a crate::services::proxy_service::ProxyTarget>,
     ) -> futures::future::BoxFuture<'a, AppResult<()>> {
-        Box::pin(self.revalidate_inner(db, connection, target))
+        Box::pin(self.revalidate_inner(db, connection, target, None))
     }
 
-    async fn revalidate_inner(
+    pub(super) async fn revalidate_inner(
         &self,
         db: &Database,
         connection: &str,
         target: Option<&crate::services::proxy_service::ProxyTarget>,
+        before_resolution: Option<&str>,
     ) -> AppResult<()> {
         if let Some(permit) = self
             .chat
@@ -307,30 +308,46 @@ impl Admission {
         }
         let model =
             self.operation_identity["kind"] == "raw_inference" && !is_shared_chat(&self.chat);
+        // Exact actions require byte-for-byte equality on both sides of
+        // resolution. Only model consent tolerates a confirmation-mode change.
+        if (model || before_resolution.is_some()) && self.api_key_id != self.chat.api_key_id {
+            return Err(AppError::AssistantModelAuthorityChanged);
+        }
+        let both;
+        let binding = self.binding.as_str();
+        let expected = if let Some(before) = before_resolution {
+            if self.async_continuation.is_some() {
+                return Err(AppError::AssistantModelAuthorityChanged);
+            }
+            if model {
+                both = [binding, before];
+                &both[..]
+            } else {
+                if before != binding {
+                    return Err(AppError::Conflict(
+                        "Service selection changed; request a new exact confirmation".into(),
+                    ));
+                }
+                super::node_routes::verify_server_route(
+                    &service,
+                    target.ok_or(AppError::AssistantTurnRequired)?,
+                )?;
+                std::slice::from_ref(&binding)
+            }
+        } else {
+            std::slice::from_ref(&binding)
+        };
         let binding_matches = if let Some(watch) = &self.async_continuation {
             self.binding == watch.binding(db).await?
-        } else if model
-            && self.chat.org_agent_access.is_none()
+        } else if self.chat.org_agent_access.is_none()
             && !self.chat.guest
+            && self.api_key_id == self.chat.api_key_id
             && service.user_id == self.chat.user_id
         {
-            // Direct owner access above is local. The active row just read for
-            // this revalidation is also the first input to the live projection.
-            super::authority::personal_model_binding_matches(
-                db,
-                service,
-                &self.api_key_id,
-                &self.binding,
-            )
-            .await?
+            super::authority::direct_binding_matches(db, service, &self.chat, model, expected)
+                .await?
         } else if model {
-            super::authority::model_bindings_match(
-                db,
-                connection,
-                &self.api_key_id,
-                &[&self.binding],
-            )
-            .await?
+            super::authority::model_bindings_match(db, connection, &self.chat, expected).await?
         } else {
             self.binding == connection_binding(db, connection, &self.api_key_id).await?
         };

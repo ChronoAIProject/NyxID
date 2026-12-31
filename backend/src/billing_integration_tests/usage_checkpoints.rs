@@ -6,7 +6,8 @@ use std::sync::Mutex;
 pub(crate) mod realtime_ws;
 mod round2;
 
-pub(crate) async fn before_checkpoint_write(db: &mongodb::Database) {
+pub(crate) async fn before_checkpoint_write(db: &mongodb::Database, sequence: i64) {
+    point(Phase::BeforeCheckpoint(sequence)).await;
     if round2::take_stalled_write(db.name()) {
         std::future::pending::<()>().await;
     }
@@ -28,6 +29,7 @@ impl crate::services::billing::usage_checkpoint::StreamCheckpoints {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
+    BeforeCheckpoint(i64),
     AfterCheckpoint,
     BeforePromotion,
     AfterPromotion,
@@ -72,6 +74,21 @@ pub(crate) async fn crash_after_checkpoint<T>(future: impl std::future::Future<O
         () = gate.entered() => {},
     }
     drop(future);
+}
+
+pub(crate) async fn lose_lease_at<T>(
+    phase: Phase,
+    lease: tokio_util::sync::CancellationToken,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    let gate = Gate::new(phase);
+    let mut future = Box::pin(GATE.scope(gate.clone(), future));
+    tokio::select! {
+        _ = &mut future => panic!("executor exited before lease loss"),
+        () = gate.entered() => lease.cancel(),
+    }
+    gate.resume.notify_one();
+    future.await
 }
 
 pub(crate) struct Fixture {

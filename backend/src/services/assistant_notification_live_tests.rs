@@ -73,6 +73,35 @@ async fn notification_stream_projects_content_and_routes_visible_changes_only_to
     .unwrap();
     assert_eq!(next_notification(&mut stream).await, expected);
 
+    // The shared execution queue contains unrelated records and internal
+    // reservations. Only feed state changes invalidate this person's bell.
+    let notices = db.collection::<Document>(NOTICES);
+    notices
+        .insert_one(doc! {"_id":"gate","user_id":&owner,"kind":"workspace_ask_chat"})
+        .await
+        .unwrap();
+    notices
+        .insert_one(doc! {"_id":&id,"user_id":&owner,"kind":"needs_decision",
+        "source":{"type":"workspace_ask","id":"private"},"unread":true})
+        .await
+        .unwrap();
+    assert_eq!(next_notification(&mut stream).await, expected);
+    notices
+        .update_one(
+            doc! {"_id":&id},
+            doc! {"$set":{"check_at":bson::DateTime::now()}},
+        )
+        .await
+        .unwrap();
+    notices
+        .update_one(
+            doc! {"_id":&id},
+            doc! {"$set":{"resolved_at":bson::DateTime::now()}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(next_notification(&mut stream).await, expected);
+
     // The sentinel follows push bookkeeping in oplog order. Seeing it next
     // proves a push-only change cannot make clients reload their feed.
     rows.update_one(doc! {"_id":&id}, doc! {"$set":{"push.state":"sending"}})

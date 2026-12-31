@@ -9,16 +9,55 @@ pub(super) struct Refusal<'a> {
     pub zero_consumption: bool,
 }
 
+fn vertex_claude_status(body: &Value, status: u16, allow_list: bool) -> Option<&'static str> {
+    let expected = match status {
+        404 => "NOT_FOUND",
+        _ => adapters::google_refusal_status(status)?,
+    };
+    let envelope = match body.as_array().map(Vec::as_slice) {
+        Some([only]) if allow_list => only,
+        None if status == 404 => body,
+        _ => return None,
+    };
+    let error = envelope.get("error")?.as_object()?;
+    (envelope.as_object()?.len() == 1
+        && error
+            .keys()
+            .all(|k| matches!(k.as_str(), "code" | "status" | "message" | "details"))
+        && error.get("code")?.as_u64() == Some(u64::from(status))
+        && error.get("message").is_none_or(Value::is_string)
+        && error.get("details").is_none_or(Value::is_array)
+        && error.get("status")? == expected)
+        .then_some(expected)
+}
+
 pub(super) async fn read<'a>(
     response: reqwest::Response,
     route: &'a ModelRoute,
     native: adapters::Native,
     family_contract: bool,
+    streaming: bool,
 ) -> Refusal<'a> {
     let status = response.status().as_u16();
+    let vertex_claude = matches!(
+        route.target,
+        RouteTarget::VertexPublisher {
+            publisher: VertexPublisher::Anthropic,
+            ..
+        }
+    );
+    let partner_not_found = status == 404 && vertex_claude;
+    let allow_list = vertex_claude
+        && streaming
+        && response
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
     let eligible = matches!(status, 401 | 403 | 429);
     let read = bounded_body(response, 16_384);
-    let body = if eligible {
+    let body = if eligible || partner_not_found {
         read.await.ok()
     } else {
         // A diagnostic-only read must not stall the pending transition.
@@ -28,6 +67,17 @@ pub(super) async fn read<'a>(
             .and_then(Result::ok)
     };
     let parsed = body.as_ref().and_then(|b| contract_usage::parse(b).ok());
+    if partner_not_found || allow_list && parsed.as_ref().is_some_and(Value::is_array) {
+        let certified = parsed
+            .as_ref()
+            .and_then(|v| vertex_claude_status(v, status, allow_list));
+        // This envelope's details are opaque, including typed ErrorInfo entries.
+        return Refusal {
+            route_id: &route.id,
+            codes: certified.map(|s| doc! {"status":s}).unwrap_or_default(),
+            zero_consumption: certified.is_some(),
+        };
+    }
     let zero_consumption = eligible
         && body.as_ref().is_some_and(|body| {
             (!family_contract || parsed.is_some())

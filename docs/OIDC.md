@@ -609,6 +609,14 @@ Use `getRuntime` only to verify the private runtime of the person's own
 computer agent before preparing settings lines. Neither reader gives the
 credential to an agent or accepts a destination from chat.
 
+[Personal ask notices](chat/14-guild.md#answering-workspace-asks) use
+`purpose=workspace_ask_notice` with the same short delegated profile.
+The server checks the active person and personal flags at issue and
+introspection. Only the notice reader uses this credential, for `getMe`,
+`listAsks`, `getAsk` and `getWorkItem` on the configured service. Check
+the active member ID before reading asks. This profile cannot act for an
+agent or answer an ask.
+
 A [private chat answer](chat/14-guild.md#answers-from-a-private-chat) uses
 a separate reserved client, purpose `guild_answer`, delegated true and a
 60-second maximum. It has no session, name or scope. Its sole RFC 9396

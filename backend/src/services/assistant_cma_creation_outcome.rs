@@ -17,6 +17,32 @@ fn hash_fields(fields: &[&str]) -> String {
     }
     hex::encode(hash.finalize())
 }
+/// Names the CMA deployment by its service ID and address only, so CMA can
+/// derive the same value and later policy changes do not alter it.
+pub(crate) fn creation_target(service_id: &str, base_url: &str) -> String {
+    hash_fields(&["nyxid-cma-creation-target-v1", service_id, base_url])
+}
+/// The deployment value of a saved request, checked against the current
+/// catalog. Its covered key proves which value it was made for. Every other
+/// row still needs the complete execution fingerprint. This only authorizes
+/// reads of the original outcome, never sending or cancelling.
+pub(crate) async fn observed_deployment(
+    gateway: &dyn CmaGateway,
+    owner: &str,
+    service_id: &str,
+    row: &AssistantCmaCreation,
+) -> CmaResult<String> {
+    if row.covered_key.is_some()
+        && let Some(target) = gateway.creation_target(owner, service_id).await?
+        && identity(row, &target).is_ok()
+    {
+        return Ok(target);
+    }
+    gateway
+        .verify_creation_deployment(owner, service_id, &row.deployment_fingerprint)
+        .await?;
+    Ok(row.deployment_fingerprint.clone())
+}
 pub(super) fn new_key(
     epoch: &str,
     owner: &str,
@@ -92,6 +118,7 @@ enum Outcome {
     },
 }
 struct Identity<'a> {
+    deployment: &'a str,
     key: &'a str,
     epoch: &'a str,
     day: &'a str,
@@ -101,7 +128,7 @@ struct Identity<'a> {
 fn invalid_reply() -> CmaGatewayError {
     CmaGatewayError::InvalidResponse
 }
-fn identity(row: &AssistantCmaCreation) -> CmaResult<Identity<'_>> {
+fn identity<'a>(row: &'a AssistantCmaCreation, deployment: &'a str) -> CmaResult<Identity<'a>> {
     let key = row.covered_key.as_deref().ok_or_else(invalid_reply)?;
     let mut parts = key.split('.');
     let (Some("cma1"), Some(epoch), Some(day), Some(nonce), Some(binding), None) = (
@@ -121,7 +148,7 @@ fn identity(row: &AssistantCmaCreation) -> CmaResult<Identity<'_>> {
     };
     if !lower_hex(epoch, 32)
         || !lower_hex(nonce, 32)
-        || !lower_hex(&row.deployment_fingerprint, 64)
+        || !lower_hex(deployment, 64)
         || !lower_hex(&row.request_hash, 64)
         || day
             .parse::<u32>()
@@ -134,7 +161,7 @@ fn identity(row: &AssistantCmaCreation) -> CmaResult<Identity<'_>> {
                 day,
                 nonce,
                 &row.user_id,
-                &row.deployment_fingerprint,
+                deployment,
                 "POST",
                 &row.path,
                 &row.request_hash,
@@ -145,7 +172,7 @@ fn identity(row: &AssistantCmaCreation) -> CmaResult<Identity<'_>> {
     let digest = hash_fields(&[
         "cma-creation-identity-v1",
         &row.user_id,
-        &row.deployment_fingerprint,
+        deployment,
         "POST",
         &row.path,
         key,
@@ -153,6 +180,7 @@ fn identity(row: &AssistantCmaCreation) -> CmaResult<Identity<'_>> {
         &row.request_hash,
     ]);
     Ok(Identity {
+        deployment,
         key,
         epoch,
         day,
@@ -173,7 +201,7 @@ fn operation_matches(row: &AssistantCmaCreation, observed: Option<&str>) -> bool
 fn parse(row: &AssistantCmaCreation, id: &Identity<'_>, value: Value) -> CmaResult<Evidence> {
     let response: Response = serde_json::from_value(value).map_err(|_| invalid_reply())?;
     if response.version != 1
-        || response.deployment != row.deployment_fingerprint
+        || response.deployment != id.deployment
         || response.operation != id.operation
         || response.identity_digest != id.digest
     {
@@ -253,28 +281,49 @@ pub(crate) async fn lookup(
     gateway: &dyn CmaGateway,
     row: &AssistantCmaCreation,
 ) -> CmaResult<Evidence> {
-    let id = identity(row)?;
-    gateway
-        .verify_creation_deployment(
-            &row.user_id,
-            &row.cma_service_id,
-            &row.deployment_fingerprint,
-        )
-        .await?;
-    let request = serde_json::json!({"version":1,"deployment":row.deployment_fingerprint,"method":"POST","path":row.path,"idempotency_key":id.key,
+    let deployment = observed_deployment(gateway, &row.user_id, &row.cma_service_id, row).await?;
+    let id = identity(row, &deployment)?;
+    let request = serde_json::json!({"version":1,"deployment":id.deployment,"method":"POST","path":row.path,"idempotency_key":id.key,
         "fingerprint":{"algorithm":"nyxid-wire-v1","digest":row.request_hash},"operation_id":row.operation_id});
     let value = gateway.creation_outcome(&row.user_id, &request).await?;
     parse(row, &id, value)
 }
 
+/// The value the fixture's key was made for: the catalog's target or the row's fingerprint.
 #[cfg(test)]
-pub(super) fn fixture_response(row: &AssistantCmaCreation, result: Value) -> Value {
-    let id = identity(row).unwrap();
-    serde_json::json!({"version":1,"deployment":row.deployment_fingerprint,"operation":id.operation,"identity_digest":id.digest,"result":result})
+pub(in crate::services) fn fixture_deployment(
+    row: &AssistantCmaCreation,
+    catalog: &crate::models::downstream_service::DownstreamService,
+) -> String {
+    let target = creation_target(&catalog.id, &catalog.base_url);
+    if identity(row, &target).is_ok() {
+        target
+    } else {
+        row.deployment_fingerprint.clone()
+    }
 }
 
 #[cfg(test)]
-pub(super) fn fixture_never_received(row: &AssistantCmaCreation) -> Value {
-    let id = identity(row).unwrap();
+pub(in crate::services) fn fixture_response(
+    row: &AssistantCmaCreation,
+    deployment: &str,
+    result: Value,
+) -> Value {
+    let id = identity(row, deployment).unwrap();
+    serde_json::json!({"version":1,"deployment":deployment,"operation":id.operation,"identity_digest":id.digest,"result":result})
+}
+
+#[cfg(test)]
+pub(super) fn fixture_never_received(row: &AssistantCmaCreation, deployment: &str) -> Value {
+    let id = identity(row, deployment).unwrap();
     serde_json::json!({"kind":"never_received","proof_id":never_received_proof(&id)})
+}
+
+#[cfg(test)]
+#[test]
+fn creation_target_is_the_value_cma_derives() {
+    assert_eq!(
+        creation_target("service-1", "https://cma.example.test"),
+        "5e61f43aa68eaf1f62f1794c3b06d8b0bfb46bf795235bebce735a41f44a0f58"
+    );
 }

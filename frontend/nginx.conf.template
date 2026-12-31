@@ -7,6 +7,10 @@ map $request_uri $nyxid_has_claim {
     ~[?&]claim(?:=|&|$) 1;
     ~^/onboarding/link(?:[?]|$) 1;
 }
+map $uri $nyxid_review_policy {
+    default "";
+    ~^/assistant/review/(?:requests|plans)/ same-origin;
+}
 # Never write raw queries or Referer values. This also protects encoded names,
 # duplicate parameters and asset requests from a client ignoring the policy.
 map $uri $nyxid_route_label {
@@ -95,6 +99,7 @@ server {
     include @@STATIC_HEADERS@@;
     # Evaluate the cached map on the normalized path before an index redirect.
     set $nyxid_access_path $nyxid_route_label;
+    set $nyxid_opener_policy $nyxid_review_policy;
     set $nyxid_public_page "";
     @@ACCESS_LOGS@@
     # Request diagnostics come from the formatted access log, which records route labels.

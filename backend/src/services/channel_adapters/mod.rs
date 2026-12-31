@@ -24,6 +24,45 @@ use super::channel_platform::PlatformAdapter;
 use super::provider_token_exchange_service::TokenExchangeCache;
 use crate::errors::{AppError, AppResult};
 
+// The private text planner owns individual receipts. Ordinary replies
+// retain their diagnostics and must never invite replay of a sent prefix.
+tokio::task_local! { static WORKSPACE_POST: (); }
+
+pub(crate) async fn with_workspace_post<F: Future>(send: F) -> F::Output {
+    WORKSPACE_POST.scope((), send).await
+}
+
+fn workspace_post() -> bool {
+    WORKSPACE_POST.try_with(|_| ()).is_ok()
+}
+
+// Only a final success or client error can carry a confirmed refusal.
+// In particular, a proxy's 5xx can include the body of an earlier response.
+fn workspace_response(status: reqwest::StatusCode) -> AppResult<()> {
+    if workspace_post() && !(status.is_success() || status.is_client_error()) {
+        return Err(crate::services::channel_text_delivery::unconfirmed());
+    }
+    Ok(())
+}
+
+fn retry_seconds(value: &str) -> Option<u64> {
+    value
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|seconds| seconds.is_finite())
+        .map(|seconds| seconds.ceil().clamp(1.0, 86400.0) as u64)
+}
+
+fn retry_after(response: &reqwest::Response) -> u64 {
+    response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(retry_seconds)
+        .unwrap_or(1)
+}
+
 /// Verification errors describe the HTTP outcome, never a provider error body
 /// (which may contain credentials or an HTML edge-proxy response).
 fn check_token_verification_status(
@@ -36,14 +75,7 @@ fn check_token_verification_status(
         200..=299 => Ok(()),
         401 | 403 => Err(AppError::ValidationError(rejected_credentials.into())),
         429 => Err(AppError::RateLimitedWithRetry {
-            retry_after: response
-                .headers()
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.trim().parse::<f64>().ok())
-                .filter(|seconds| seconds.is_finite())
-                .map(|seconds| seconds.ceil().clamp(1.0, 86400.0) as u64)
-                .unwrap_or(1),
+            retry_after: retry_after(response),
         }),
         _ => Err(AppError::ChannelPlatformError(format!(
             "{endpoint} failed (HTTP {})",
@@ -456,4 +488,230 @@ mod media_contract {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn notice_round3_workspace_rate_limits_are_structured_only_on_confirmed_refusal() {
+    use super::channel_platform::{BotCredentials, OutboundReply};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+    let server = MockServer::start().await;
+    let http = reqwest::Client::new();
+    let credentials = BotCredentials {
+        token: "test",
+        platform_bot_id: Some("123"),
+        platform_secrets: None,
+        billing: None,
+    };
+    let reply = OutboundReply {
+        text: Some("Request".into()),
+        metadata: None,
+        attachments: Vec::new(),
+        reply_to_platform_message_id: None,
+    };
+    let x = x::XAdapter {
+        api_base: Some(server.uri()),
+    };
+    for status in [429, 503] {
+        server.reset().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("Retry-After", "41")
+                    .set_body_json(serde_json::json!({"error":{"code":130429}})),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        let expected = (status == 429).then_some(41);
+        let error = with_workspace_post(x.send_reply(&http, &credentials, "999", &reply))
+            .await
+            .unwrap_err();
+        assert_eq!(error.retry_after_seconds(), expected);
+        let error = with_workspace_post(whatsapp::send_outcome_at(
+            &http,
+            &credentials,
+            "999",
+            &reply,
+            &server.uri(),
+        ))
+        .await
+        .map_or_else(|e| e, |outcome| outcome.error.unwrap());
+        assert_eq!(error.retry_after_seconds(), expected);
+        server.verify().await;
+    }
+}
+
+#[cfg(test)]
+async fn reminder_error(
+    platform: &str,
+    status: u16,
+    body: serde_json::Value,
+    private: bool,
+) -> AppError {
+    use super::channel_platform::{BotCredentials, OutboundReply};
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{any, path},
+    };
+    let server = MockServer::start().await;
+    let base = server.uri();
+    let http = reqwest::Client::new();
+    let credentials = BotCredentials {
+        token: "app:secret",
+        platform_bot_id: Some("123"),
+        platform_secrets: None,
+        billing: None,
+    };
+    let reply = OutboundReply {
+        text: Some("Request".into()),
+        metadata: None,
+        attachments: Vec::new(),
+        reply_to_platform_message_id: None,
+    };
+    if matches!(platform, "lark" | "feishu") {
+        Mock::given(path("/open-apis/auth/v3/tenant_access_token/internal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"code":0,"tenant_access_token":"tenant","expire":7200}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(status).set_body_json(body))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let send = async {
+        if platform == "whatsapp" {
+            return whatsapp::send_outcome_at(&http, &credentials, "999", &reply, &base)
+                .await
+                .and_then(|outcome| outcome.into_result());
+        }
+        let adapter: Box<dyn PlatformAdapter> = match platform {
+            "slack" => Box::new(slack::SlackAdapter::media_test_adapter(&base)),
+            "discord" => Box::new(discord::DiscordAdapter::media_test_adapter(&base)),
+            "lark" | "feishu" => {
+                Box::new(lark::LarkFamilyAdapter::media_test_adapter(&base, platform))
+            }
+            "x" => Box::new(x::XAdapter {
+                api_base: Some(base),
+            }),
+            "telegram" => Box::new(telegram::TelegramAdapter::media_test_adapter(&base)),
+            "telegram-new" => Box::new(telegram_new::TelegramNewAdapter::media_test_adapter(&base)),
+            _ => unreachable!(),
+        };
+        adapter.send_reply(&http, &credentials, "999", &reply).await
+    };
+    let result = if private {
+        with_workspace_post(send).await
+    } else {
+        send.await
+    };
+    server.verify().await;
+    result.unwrap_err()
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn notice_round5_whatsapp_confirmed_non_send_reaches_the_private_planner_only() {
+    for code in [190, 131030, 10, 200, 100, 131047, 131026, 131051, 131053] {
+        let body = serde_json::json!({"error":{"code":code}});
+        if matches!(code, 190 | 131030) {
+            assert!(matches!(
+                reminder_error("whatsapp", 400, body.clone(), false).await,
+                AppError::ChannelPlatformError(_)
+            ));
+        }
+        let error = reminder_error("whatsapp", 400, body, true).await;
+        assert!(
+            matches!(error, AppError::ChannelConversationNotReachable(_)),
+            "Graph error {code} lost refusal evidence"
+        );
+    }
+    assert!(matches!(
+        reminder_error(
+            "whatsapp",
+            400,
+            serde_json::json!({"error":{"code":999}}),
+            true
+        )
+        .await,
+        AppError::ChannelPlatformError(_)
+    ));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn notice_round5_server_errors_with_platform_codes_never_release_the_group() {
+    use serde_json::json;
+    for (platform, status, body) in [
+        ("lark", 400, json!({"code":230002})),
+        ("feishu", 200, json!({"code":230002})),
+        ("slack", 200, json!({"ok":false,"error":"is_archived"})),
+        (
+            "discord",
+            403,
+            json!({"code":50001,"message":"Missing Access"}),
+        ),
+    ] {
+        assert!(
+            matches!(
+                reminder_error(platform, status, body, true).await,
+                AppError::ChannelConversationNotReachable(_)
+            ),
+            "{platform}"
+        );
+    }
+    let mut released = Vec::new();
+    for (platform, status, body) in [
+        ("lark", 503, json!({"code":230002})),
+        ("feishu", 503, json!({"code":230002})),
+        ("slack", 503, json!({"ok":false,"error":"is_archived"})),
+        (
+            "discord",
+            503,
+            json!({"code":50001,"message":"Missing Access"}),
+        ),
+        ("whatsapp", 503, json!({"error":{"code":131026}})),
+        ("x", 503, json!({"detail":"recipient cannot receive"})),
+        (
+            "telegram",
+            503,
+            json!({"ok":false,"error_code":429,"parameters":{"retry_after":32}}),
+        ),
+        (
+            "telegram-new",
+            503,
+            json!({"ok":false,"error_code":403,"description":"bot was blocked by the user"}),
+        ),
+        ("telegram", 302, json!({"ok":false,"error_code":429})),
+        ("telegram-new", 400, json!({"ok":false,"error_code":500})),
+        (
+            "lark",
+            400,
+            json!({"code":-1,"msg":"bot can not be outside the group"}),
+        ),
+        (
+            "discord",
+            400,
+            json!({"code":-1,"message":"Missing Access"}),
+        ),
+        (
+            "slack",
+            200,
+            json!({"ok":false,"error":"unknown_is_archived"}),
+        ),
+    ] {
+        let error = reminder_error(platform, status, body, true).await;
+        if !matches!(error, AppError::ChannelPlatformError(ref message) if !message.starts_with("Telegram send failed:"))
+        {
+            released.push((platform, status));
+        }
+    }
+    assert!(
+        released.is_empty(),
+        "uncertain response treated as confirmed by {released:?}"
+    );
 }

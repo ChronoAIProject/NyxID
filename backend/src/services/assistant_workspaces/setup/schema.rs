@@ -5,7 +5,7 @@ use std::{borrow::Cow, collections::HashSet};
 use super::{Error, Result};
 use crate::{models::assistant_settings::AccessMode, services::assistant_team_service as team};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Plan {
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -162,6 +162,8 @@ pub(crate) struct Edit {
     pub plan: Plan,
     #[serde(default)]
     pub daily_starts: Option<u32>,
+    #[serde(default)]
+    pub refresh_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -494,6 +496,7 @@ impl Edit {
             let fields = &mut spec["properties"];
             fields.as_object_mut().unwrap().remove("proposal_id");
             fields["daily_starts"] = starts_spec();
+            fields["refresh_only"] = json!({"type":"boolean"});
             fields["plan"]["properties"]["agents"]["items"]["properties"]["mode"]["enum"] =
                 json!(["nyxmode", "ask_every_time", "autopilot"]);
             spec["required"] = json!(["version", "digest", "plan"]);
@@ -1105,6 +1108,8 @@ pub(crate) struct Create {
 pub(crate) struct JobRequest {
     pub version: i64,
     pub digest: String,
+    #[serde(default)]
+    pub draft_only: bool,
     pub key_prefix: Option<String>,
     pub removal_review: Option<String>,
 }

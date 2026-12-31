@@ -972,6 +972,7 @@ async fn instruction_text_never_leaks_to_non_web_surfaces_audit_logs_or_other_us
         &f.owner,
         &ListQuery {
             include_agent_grants: true,
+            include_workspace_asks: true,
             cursor: None,
             limit: 50,
             unread_only: false,

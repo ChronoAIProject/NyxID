@@ -46,7 +46,7 @@ pub(crate) async fn visible_in(db: &mongodb::Database, keys: &[String]) -> bool 
 
 // Capture only the fleet requirements on a ticket. Support itself can
 // change between a step's initial check and its final dispatch.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct PlanRequirements {
     coordinator: bool,
     hire_access: bool,

@@ -251,6 +251,33 @@ impl LarkFamilyAdapter {
             return Ok(fresh.token);
         }
 
+        if super::workspace_post() {
+            let key = provider_token_exchange_service::cache_key(
+                &self.base_url,
+                &credential_json,
+                &config,
+            );
+            return self
+                .token_exchange_cache
+                .get_or_fetch(&key, || {
+                    provider_token_exchange_service::fetch_exchange_token_with_response_check(
+                        http,
+                        &self.base_url,
+                        &config,
+                        &credential_map,
+                        |response| {
+                            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                                return Err(AppError::RateLimitedWithRetry {
+                                    retry_after: super::retry_after(response),
+                                });
+                            }
+                            Ok(())
+                        },
+                    )
+                })
+                .await;
+        }
+
         provider_token_exchange_service::get_cached_exchange_token(
             &self.token_exchange_cache,
             http,
@@ -1337,7 +1364,7 @@ impl PlatformAdapter for LarkFamilyAdapter {
         );
 
         crate::services::channel_platform::mark_provider_attempt().await?;
-        let resp: serde_json::Value = http
+        let response = http
             .post(&url)
             .bearer_auth(tenant_token.as_str())
             .json(&body)
@@ -1349,19 +1376,30 @@ impl PlatformAdapter for LarkFamilyAdapter {
                     self.platform,
                     e.without_url()
                 ))
-            })?
-            .json()
-            .await
-            .map_err(|e| {
-                AppError::ChannelPlatformError(format!(
-                    "{} send message response parse failed: {}",
-                    self.platform,
-                    e.without_url()
-                ))
             })?;
+        let status = response.status();
+        super::workspace_response(status)?;
+        let retry_after = super::retry_after(&response);
+        if super::workspace_post() && status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(AppError::RateLimitedWithRetry { retry_after });
+        }
+        let resp: serde_json::Value = response.json().await.map_err(|e| {
+            AppError::ChannelPlatformError(format!(
+                "{} send message response parse failed: {}",
+                self.platform,
+                e.without_url()
+            ))
+        })?;
 
         // Lark success: { "code": 0, "data": { "message_id": "..." } }
         let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
+        if super::workspace_post() {
+            match code {
+                230020 | 99991400 => return Err(AppError::RateLimitedWithRetry { retry_after }),
+                0 | 230002 => {}
+                _ => return Err(crate::services::channel_text_delivery::unconfirmed()),
+            }
+        }
         if code != 0 {
             let msg = resp
                 .get("msg")

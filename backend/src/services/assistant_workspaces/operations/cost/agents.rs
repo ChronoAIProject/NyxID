@@ -11,7 +11,7 @@ pub(in crate::services::assistant_workspaces::operations) struct AgentRuntime {
     runtime_id: RuntimeId,
 }
 impl Reader<'_> {
-    async fn runtimes(&self, ws: &WorkspaceId, local: &str) -> Result<HashMap<String, bool>> {
+    async fn runtimes(&self, ws: &WorkspaceId) -> Result<HashMap<String, RuntimeId>> {
         let mut query = AgentQuery {
             limit: Some(PAGE_SIZE as u32),
             ..Default::default()
@@ -33,10 +33,7 @@ impl Reader<'_> {
                 query.cursor.as_deref(),
             )?;
             for a in page.items {
-                if agents
-                    .insert(a.id.to_string(), a.runtime_id.as_str() == local)
-                    .is_some()
-                {
+                if agents.insert(a.id.to_string(), a.runtime_id).is_some() {
                     return Err(Error::Unavailable);
                 }
             }
@@ -96,17 +93,30 @@ impl Reader<'_> {
             if !self.credits(ws).await? {
                 return Ok(HashMap::new());
             }
-            self.runtimes(ws, &config.runtime_id).await
+            self.runtimes(ws).await
         };
         if let Ok(Ok(agents)) = tokio::time::timeout(Duration::from_secs(4), Box::pin(lookup)).await
         {
+            let cma = state
+                .workspaces
+                .as_ref()
+                .and_then(|config| config.cma_runtime.as_ref());
             for (row, data) in rows.iter_mut().zip(&page.items) {
-                if visible(row, data)
-                    && let Some(&local) = agents.get(&data.id)
-                {
-                    row["credit_source"] = json!(if local { "pending" } else { "own_plan" });
+                if !visible(row, data) {
+                    continue;
+                }
+                let Some(runtime) = agents.get(&data.id) else {
+                    continue;
+                };
+                if runtime.as_str() == config.runtime_id {
+                    row["credit_source"] = json!("pending");
+                } else if Some(runtime) == cma {
+                    row["credit_source"] = json!("pending");
+                    row["amount_unreported"] = json!(true);
+                } else {
+                    row["credit_source"] = json!("own_plan");
                     let tokens = u128::from(data.input_tokens) + u128::from(data.output_tokens);
-                    if !local && tokens > 0 {
+                    if tokens > 0 {
                         row["tokens"] = json!(tokens.to_string());
                     }
                 }

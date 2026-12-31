@@ -8,9 +8,43 @@ pub(super) fn parse(bytes: &[u8]) -> AppResult<Value> {
     crate::unique_json::from_slice(bytes).map_err(|_| invalid_response())
 }
 
+const CLAUDE_CACHE_COUNTERS: [&str; 2] = ["cache_read_input_tokens", "cache_creation_input_tokens"];
+
+/// Initial cache totals follow JSON Usage. A null delta leaves the
+/// cumulative value unchanged. Missing counters remain unknown.
+pub(super) fn claude_stream_update(event: &mut Value) {
+    let (usage, initial) = match event["type"].as_str() {
+        Some("message_start") => (event.pointer_mut("/message/usage"), true),
+        Some("message_delta") => (event.get_mut("usage"), false),
+        _ => return,
+    };
+    if let Some(fields) = usage.and_then(Value::as_object_mut) {
+        for key in CLAUDE_CACHE_COUNTERS.into_iter().chain(["input_tokens"]) {
+            if !fields.get(key).is_some_and(Value::is_null) {
+                continue;
+            }
+            if initial && key != "input_tokens" {
+                fields.insert(key.into(), Value::from(0));
+            } else {
+                fields.remove(key);
+            }
+        }
+    }
+}
+
 fn object<'a>(v: &'a Value, allowed: &[&str]) -> AppResult<&'a serde_json::Map<String, Value>> {
     let o = v.as_object().ok_or_else(invalid_response)?;
-    if o.keys().any(|k| !allowed.contains(&k.as_str())) {
+    if let Some(key) = o.keys().find(|k| !allowed.contains(&k.as_str())) {
+        // Provider keys are untrusted. Log only short schema identifiers.
+        let field = if key.len() <= 64
+            && key.starts_with(|c: char| c.is_ascii_alphabetic())
+            && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            key.as_str()
+        } else {
+            "invalid_identifier"
+        };
+        tracing::warn!(field, "platform_model_unknown_usage_field");
         return Err(invalid_response());
     }
     Ok(o)
@@ -105,18 +139,34 @@ pub(super) fn validate(native: Native, usage: &Value) -> AppResult<()> {
                     "speed",
                 ],
             )?;
-            optional_counters(
-                usage,
-                "cache_creation",
-                &["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"],
-            )?;
-            optional_counters(usage, "output_tokens_details", &["thinking_tokens"])?;
-            if let Some(tools) = usage.get("server_tool_use") {
+            if let Some(cache) = usage.get("cache_creation").filter(|v| !v.is_null()) {
+                counters(
+                    cache,
+                    &["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"],
+                )?;
+            }
+            if let Some(details) = usage.get("output_tokens_details").filter(|v| !v.is_null()) {
+                counters(details, &["thinking_tokens"])?;
+                if let (Some(thinking), Some(output)) = (
+                    details["thinking_tokens"].as_i64(),
+                    usage["output_tokens"].as_i64(),
+                ) && thinking > output
+                {
+                    return Err(invalid_response());
+                }
+            }
+            if let Some(tools) = usage.get("server_tool_use").filter(|v| !v.is_null()) {
                 zero_counters(tools, &["web_search_requests", "web_fetch_requests"])?;
             }
-            metadata(usage, "service_tier", &["standard"])?;
-            metadata(usage, "speed", &["standard"])?;
-            metadata(usage, "inference_geo", &["global", "us", "eu"])?;
+            for (key, values) in [
+                ("service_tier", &["standard"][..]),
+                ("speed", &["standard"]),
+                ("inference_geo", &["global", "us", "eu"]),
+            ] {
+                if !usage[key].is_null() {
+                    metadata(usage, key, values)?;
+                }
+            }
             &[
                 "input_tokens",
                 "output_tokens",
@@ -254,6 +304,12 @@ pub(super) fn gemini_finish(reason: &Value, family_contract: bool) -> GeminiFini
     }
 }
 
+pub(super) fn gpt_oss_finished(choice: &Value) -> bool {
+    choice["finish_reason"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty())
+}
+
 /// Non-stream responses must carry terminal evidence too. A cumulative usage
 /// object on a queued/in-progress response is not the final billed quantity.
 pub(super) fn final_response(native: Native, body: &Value, family_contract: bool) -> AppResult<()> {
@@ -261,25 +317,16 @@ pub(super) fn final_response(native: Native, body: &Value, family_contract: bool
     let terminal = match native {
         Native::Responses => matches!(body["status"].as_str(), Some("completed" | "incomplete")),
         Native::Claude => {
-            body["type"] == "message"
-                && matches!(
-                    body["stop_reason"].as_str(),
-                    Some(
-                        "end_turn"
-                            | "max_tokens"
-                            | "stop_sequence"
-                            | "tool_use"
-                            | "pause_turn"
-                            | "refusal"
-                    )
-                )
+            body["type"] == "message" && super::claude::finish(&body["stop_reason"]).is_ok()
         }
         Native::Gemini => {
             body["candidates"].as_array().is_some_and(|c| c.len() == 1)
                 && gemini_finish(&body["candidates"][0]["finishReason"], family_contract)
                     == GeminiFinish::Terminal
         }
-        Native::GptOss => false,
+        Native::GptOss => body["choices"]
+            .as_array()
+            .is_some_and(|choices| choices.len() == 1 && gpt_oss_finished(&choices[0])),
     };
     if !terminal {
         return Err(invalid_response());
@@ -295,6 +342,17 @@ pub(super) fn evidence(
     if !super::certification::family_contract(c) {
         return adapters::evidence(native, usage);
     }
+    // Stream counters have already been normalized. In a complete JSON
+    // response only explicit cache nulls denote zero. Missing keys stay absent.
+    let mut normalized = std::borrow::Cow::Borrowed(usage);
+    if native == Native::Claude {
+        for key in CLAUDE_CACHE_COUNTERS {
+            if usage.get(key).is_some_and(Value::is_null) {
+                normalized.to_mut()[key] = Value::from(0);
+            }
+        }
+    }
+    let usage = normalized.as_ref();
     validate(native, usage)?;
     let mut e = adapters::evidence(native, usage).map_err(|_| invalid_response())?;
     match native {
@@ -308,14 +366,8 @@ pub(super) fn evidence(
         }
         Native::Claude => {
             e.cache_write = usage["cache_creation_input_tokens"].as_i64();
-            if let Some(n) = usage.pointer("/output_tokens_details/thinking_tokens") {
-                let n = n.as_i64().ok_or_else(invalid_response)?;
-                if e.output.is_none_or(|output| n > output) {
-                    return Err(invalid_response());
-                }
-                // Aggregate billing only; this observability counter is inclusive.
-                e.reasoning = Some(n);
-            }
+            // Aggregate billing only. The inclusive counter was checked above.
+            e.reasoning = usage["output_tokens_details"]["thinking_tokens"].as_i64();
         }
         Native::Gemini => {
             if !c.bill_tool_input && e.tool_input != Some(0) {

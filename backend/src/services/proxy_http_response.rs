@@ -225,7 +225,7 @@ async fn relay_response_inner(
                                     framing_fault_recorded = true;
                                 }
                                 if observer.provider_failed() && !provider_fault_recorded {
-                                    let _ = request.fault("provider_error", true).await;
+                                    request.provider_fault(observer).await;
                                     provider_fault_recorded = true;
                                 }
                             }
@@ -760,7 +760,7 @@ pub(crate) async fn observe_model_response(
                         framing_fault_recorded = true;
                     }
                     if observer.provider_failed() && !provider_fault_recorded {
-                        let _ = request.fault("provider_error", true).await;
+                        request.provider_fault(&observer).await;
                         provider_fault_recorded = true;
                     }
                     if tx.send(Ok::<_, std::io::Error>(bytes)).await.is_err() {

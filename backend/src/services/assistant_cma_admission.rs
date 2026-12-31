@@ -332,7 +332,10 @@ pub(super) fn recovery_submission(creation: &AssistantCmaCreation) -> String {
 }
 
 // No Debug: the binding includes an idempotency key and no caller may log it.
+type SetupTicket = super::assistant_workspaces::setup::apply::Ticket;
+
 pub struct CmaDispatchPermit {
+    setup: Option<SetupTicket>,
     db: Database,
     gateway: CatalogCmaGateway,
     owner: String,
@@ -526,6 +529,7 @@ enum CreationChange {
     Dispatch,
     Receipt(CreationReceipt),
     NoResource,
+    WithdrawPending,
     Refused {
         evidence: RefusalEvidence,
         status: u16,
@@ -657,7 +661,14 @@ fn apply_creation_change(
                 parent.updated_at = Utc::now();
             }
         }
-        CreationChange::NoResource | CreationChange::Refused { .. } => {
+        CreationChange::NoResource
+        | CreationChange::WithdrawPending
+        | CreationChange::Refused { .. } => {
+            if matches!(change, CreationChange::WithdrawPending)
+                && (row.submission_state != "pending" || row.first_dispatched_at.is_some())
+            {
+                return Err(drift());
+            }
             if row.submission_state == "confirmed"
                 || row.operation_id.is_some()
                 || row.cma_agent_id.is_some()
@@ -719,15 +730,32 @@ fn apply_creation_change(
     row.revision = row.revision.checked_add(1).ok_or_else(drift)?;
     Ok(())
 }
+pub(super) async fn withdraw_pending(db: &Database, row: &AssistantCmaCreation) -> AppResult<()> {
+    change_creation(db, row, CreationChange::WithdrawPending)
+        .await
+        .map(|_| ())
+}
 async fn change_creation(
     db: &Database,
     expected: &AssistantCmaCreation,
     change: CreationChange,
 ) -> AppResult<AssistantCmaCreation> {
-    let context = (db.clone(), expected.clone(), change);
-    super::transaction_service::run_db_only(db, &context, |tx, (db, expected, change)| {
+    change_with_ticket(db, expected, change, None).await
+}
+
+async fn change_with_ticket(
+    db: &Database,
+    expected: &AssistantCmaCreation,
+    change: CreationChange,
+    ticket: Option<&SetupTicket>,
+) -> AppResult<AssistantCmaCreation> {
+    let context = (db.clone(), expected.clone(), change, ticket);
+    super::transaction_service::run_db_only(db, &context, |tx, (db, expected, change, ticket)| {
         Box::pin(async move {
             super::erasure_admission::fence_in_session(db, &expected.user_id, tx).await?;
+            if let Some(ticket) = ticket {
+                ticket.mark_creation(db, tx).await?;
+            }
             let collection = db.collection::<AssistantCmaCreation>(COLLECTION_NAME);
             let current = collection
                 .find_one(creation_filter(expected))
@@ -758,7 +786,7 @@ async fn change_creation(
             apply_creation_change(&mut next, &mut next_parent, change)?;
             if matches!(
                 change,
-                CreationChange::Dispatch | CreationChange::Receipt(_) | CreationChange::NoResource | CreationChange::Refused { .. }
+                CreationChange::Dispatch | CreationChange::Receipt(_) | CreationChange::NoResource | CreationChange::WithdrawPending | CreationChange::Refused { .. }
             ) && current.creates_sandbox
             {
                 let mut set = sandboxes::observation_set(&next_parent)?;
@@ -801,13 +829,13 @@ pub(super) mod creation_outcome;
 pub(crate) mod reservation_admin;
 
 #[allow(clippy::too_many_arguments)]
-pub async fn admit(
+pub(crate) async fn admit<'a>(
     db: &Database,
     keys: &EncryptionKeys,
     jwt: &JwtKeys,
     config: &AppConfig,
     owner: &str,
-    personal: bool,
+    personal: impl Into<super::service_dispatch_registry::Personal<'a>>,
     target: &ProxyTarget,
     method: &str,
     wire_path: &str,
@@ -816,7 +844,9 @@ pub async fn admit(
     headers: &[(String, String)],
     unsupported_transport: bool,
 ) -> AppResult<CmaDispatchPermit> {
-    if !personal
+    use super::service_dispatch_registry::Personal;
+    let personal = personal.into();
+    if matches!(personal, Personal::Standard(false))
         || unsupported_transport
         || target.auth_method != "none"
         || !target.credential.is_empty()
@@ -838,7 +868,16 @@ pub async fn admit(
     ))
     .map_err(|_| drift())?;
     wire_url.set_query(query);
-    let gateway = CatalogCmaGateway::from_parts(db, jwt, config, &target.service.id);
+    let (gateway, setup) = match personal {
+        Personal::Standard(_) => (
+            CatalogCmaGateway::from_parts(db, jwt, config, &target.service.id),
+            None,
+        ),
+        Personal::Setup(g, t) if matches!(operation, Operation::CreateAgent { .. }) => {
+            (g.clone(), Some(t.clone()))
+        }
+        Personal::Setup(..) => return Err(unsupported()),
+    };
     let deployment_fingerprint = gateway
         .deployment_fingerprint_for_target(owner, &target.service.id, &target.base_url)
         .await?;
@@ -864,6 +903,7 @@ pub async fn admit(
     })();
     let db = super::transaction_service::durable_database(db);
     let mut permit = CmaDispatchPermit {
+        setup,
         db: db.clone(),
         gateway,
         owner: owner.into(),
@@ -1019,7 +1059,7 @@ pub async fn admit(
                     creation_outcome::new_key(
                         epoch,
                         owner,
-                        &deployment_fingerprint,
+                        &creation_outcome::creation_target(&target.service.id, &target.base_url),
                         path,
                         &normalized.hash,
                     )
@@ -1314,6 +1354,15 @@ fn creation_refusal_confirms_no_resource(path: &str, status: u16, value: &Value)
         }
 }
 
+pub(super) fn agent_limit_refusal(value: &Value) -> bool {
+    value["status"] == 429
+        && value["code"] == "sandbox_limit_reached"
+        && value["type"] == "https://spec.chrono-ai.fun/cma/1.0/problems/resource-limit-reached"
+        && ["id", "operation_id", "agent_id", "sandbox_id"]
+            .into_iter()
+            .all(|field| value[field].is_null())
+}
+
 /// CMA caches the Sandbox body verdict and owner limit under the exact key and
 /// wire digest. Authentication, budget and buffering failures can precede that
 /// ledger. The Agent lifecycle also decodes the body before consulting its ledger.
@@ -1337,7 +1386,7 @@ fn creation_refusal(
         if creation.covered_key.is_some() {
             return None;
         }
-        serde_json::from_slice(body).ok()?
+        crate::unique_json::from_slice(body).ok()?
     };
     let path = creation.path.as_str();
     if creation_refusal_confirms_no_resource(path, status, &value) {
@@ -1368,6 +1417,20 @@ fn creation_refusal(
         }
         (429, "resource-limit-reached", "sandbox_limit_reached") if sandbox => {
             RefusalEvidence::KeyedOutcome
+        }
+        // POST /agents checks capacity before admission. This proves absence
+        // only for the original dispatch, never for an uncertain earlier one.
+        (429, _, _) if creation.method == "POST" && agent_limit_refusal(&value) => {
+            RefusalEvidence::ThisAttempt
+        }
+        // A credential refusal precedes the durable operation. It cannot
+        // settle a previous dispatch whose reply was lost.
+        (422, "agent-manager-connection-required", "connection_required")
+            if creation.method == "POST"
+                && path == "/api/v1/agents"
+                && value["services"] == serde_json::json!(["cma-credentials"]) =>
+        {
+            RefusalEvidence::ThisAttempt
         }
         (415, "json_content_type_required", "json_content_type_required")
         | (422 | 400, "invalid_json", "invalid_json") => RefusalEvidence::ThisAttempt,
@@ -1417,7 +1480,32 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
             }
         }
         if let Some(creation) = &self.creation {
-            change_creation(&self.db, creation, CreationChange::Dispatch).await?;
+            use super::feature_flag_service as flags;
+            if self.setup.is_some()
+                && creation.creates_sandbox
+                && !flags::personal_flag_enabled(
+                    &self.db,
+                    &self.owner,
+                    flags::ASSISTANT_CMA_SANDBOXES_FLAG_KEY,
+                )
+                .await?
+            {
+                return Err(unsupported());
+            }
+            change_with_ticket(
+                &self.db,
+                creation,
+                CreationChange::Dispatch,
+                self.setup.as_ref(),
+            )
+            .await?;
+        } else if let Some(ticket) = &self.setup {
+            super::transaction_service::run_db_only(
+                &self.db,
+                &(&self.db, ticket),
+                |tx, &(db, ticket)| Box::pin(ticket.mark_creation(db, tx)),
+            )
+            .await?;
         } else if let Some(sandbox) = &self.sandbox {
             let context = (
                 self.db.clone(),
@@ -1490,6 +1578,9 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
                     change_creation(&self.db, creation, CreationChange::Receipt(receipt.clone()))
                         .await?;
                 let observed = match receipt {
+                    // The form checkpoints the exact successful receipt under
+                    // its lease before allowing observation to read an agent.
+                    CreationReceipt::Lifecycle(_) if self.setup.is_some() => Ok(()),
                     CreationReceipt::Lifecycle(operation) => {
                         record_creation_observation(
                             &self.db,
@@ -1513,7 +1604,8 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
                 {
                     return Err(error);
                 }
-            } else if (status != http::StatusCode::SERVICE_UNAVAILABLE || same_destination)
+            } else if (status != http::StatusCode::SERVICE_UNAVAILABLE
+                || (same_destination && self.setup.is_none()))
                 && let Some(change) = creation_refusal(creation, status.as_u16(), &headers, &bytes)
             {
                 change_creation(&self.db, creation, change).await?;
@@ -1547,10 +1639,21 @@ fn observation_unavailable(error: &AppError) -> bool {
         || matches!(error, AppError::Conflict(message) if matches!(message.as_str(),
         "cma_observation_unavailable" | "cma_configuration_required" | "cma_creation_authority_changed" | "cma_sandbox_generation_changed"))
 }
+/// For reading what became of a saved request. `verify_effect` guards changes.
 async fn verify_creation(
     gateway: &dyn CmaGateway,
     creation: &AssistantCmaCreation,
 ) -> AppResult<()> {
+    creation_outcome::observed_deployment(
+        gateway,
+        &creation.user_id,
+        &creation.cma_service_id,
+        creation,
+    )
+    .await?;
+    Ok(())
+}
+async fn verify_effect(gateway: &dyn CmaGateway, creation: &AssistantCmaCreation) -> AppResult<()> {
     gateway
         .verify_creation_deployment(
             &creation.user_id,
@@ -2250,6 +2353,59 @@ mod tests {
             409,
             &serde_json::json!({"code":"sandbox_credential_setup_required"}),
         ));
+    }
+
+    #[test]
+    fn credential_refusal_proves_only_one_uncovered_agent_attempt() {
+        use serde_json::json;
+        let problem = json!({
+            "type":"https://spec.chrono-ai.fun/cma/1.0/problems/agent-manager-connection-required",
+            "status":422,"code":"connection_required","services":["cma-credentials"],
+            "connection_target":{"type":"sandbox_profile","profile":{"id":"default","revision":1}}
+        });
+        let classify = |row: &AssistantCmaCreation, status, body: &Value| {
+            creation_refusal(
+                row,
+                status,
+                &http::HeaderMap::new(),
+                body.to_string().as_bytes(),
+            )
+        };
+        let mut row = creation();
+        assert!(matches!(
+            classify(&row, 422, &problem),
+            Some(CreationChange::Refused {
+                evidence: RefusalEvidence::ThisAttempt,
+                status: 422
+            })
+        ));
+        for (field, value) in [
+            ("services", json!(["cma-credentials", "other"])),
+            ("services", json!(["other"])),
+            (
+                "type",
+                json!("https://other.invalid/agent-manager-connection-required"),
+            ),
+            ("status", json!(409)),
+            ("code", json!("invalid_request")),
+            ("id", json!("job")),
+            ("operation_id", json!("job")),
+            ("agent_id", json!("writer")),
+            ("sandbox_id", json!("box")),
+        ] {
+            let mut changed = problem.clone();
+            changed[field] = value;
+            assert!(classify(&row, 422, &changed).is_none(), "{field}");
+        }
+        assert!(classify(&row, 409, &problem).is_none());
+        row.method = "GET".into();
+        assert!(classify(&row, 422, &problem).is_none());
+        row = creation();
+        row.path = "/api/v1/sandboxes".into();
+        assert!(classify(&row, 422, &problem).is_none());
+        row = creation();
+        row.covered_key = Some("covered".into());
+        assert!(classify(&row, 422, &problem).is_none());
     }
 
     fn creation() -> AssistantCmaCreation {

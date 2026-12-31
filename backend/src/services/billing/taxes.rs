@@ -71,7 +71,7 @@ pub fn gross_ceiling(base: Credits, rate: Credits) -> AppResult<Credits> {
     Ok(base.checked_add(proportional(base, rate, true)?)?)
 }
 
-fn parse_taxes(value: &serde_json::Value) -> AppResult<Vec<TaxComponent>> {
+pub(super) fn parse_taxes(value: &serde_json::Value) -> AppResult<Vec<TaxComponent>> {
     let taxes = value
         .get("taxes")
         .and_then(serde_json::Value::as_array)
@@ -270,7 +270,7 @@ pub async fn refresh(
     if let Some(profile) = captured.as_ref().filter(|p| is_fresh(p, wallet, ttl)) {
         return Ok(profile.clone());
     }
-    refresh_captured(db, lago, wallet, ttl, captured, None)
+    refresh_captured(db, lago, wallet, ttl, captured, None, None)
         .await?
         .ok_or_else(|| super::recovery_batch::waiting(unavailable()))
 }
@@ -286,6 +286,7 @@ async fn refresh_captured(
     ttl: u64,
     captured: Option<BillingTaxProfile>,
     provider_deadline: Option<tokio::time::Instant>,
+    batch: Option<&mut super::lago_client::TaxBatch>,
 ) -> AppResult<Option<BillingTaxProfile>> {
     let subscription = wallet
         .lago_subscription_id
@@ -300,11 +301,25 @@ async fn refresh_captured(
         // Capture used the remaining budget; no provider call failed.
         return Err(refresh_timeout());
     }
+    let prefetch = batch.is_some() && captured.as_ref().is_some_and(|p| is_fresh(p, wallet, ttl));
     let result = tokio::time::timeout_at(deadline, async {
-        let config = lago
-            .tax_config(&wallet.lago_customer_id, subscription)
-            .await?;
-        resolve_config(&wallet.owner_id, subscription, &config)
+        if let Some(batch) = batch {
+            batch.prepare(epoch, ttl);
+            let config = lago
+                .tax_config_in_batch(&wallet.lago_customer_id, subscription, batch)
+                .await?;
+            let mut profile = resolve_config(&wallet.owner_id, subscription, &config)?;
+            // A reused entity must not gain extra lifetime on each wallet.
+            if let Some(at) = batch.entity_read_at {
+                profile.fetched_at = profile.fetched_at.min(at);
+            }
+            Ok(profile)
+        } else {
+            let config = lago
+                .tax_config(&wallet.lago_customer_id, subscription)
+                .await?;
+            resolve_config(&wallet.owner_id, subscription, &config)
+        }
     })
     .await
     .unwrap_or_else(|_| Err(refresh_timeout()));
@@ -326,6 +341,10 @@ async fn refresh_captured(
                 .filter(|p| is_fresh(p, wallet, ttl)))
         }
         Err(error) => {
+            // Speculative refresh must not delay a later mandatory refresh.
+            if prefetch {
+                return Err(error);
+            }
             // Empty fingerprint is an unverified cold-cache failure marker,
             // never a zero-tax profile. Preserve any previously verified data.
             let mut initial = bson::to_document(&BillingTaxProfile {
@@ -417,6 +436,7 @@ pub async fn ensure_fresh(
                 ttl,
                 captured,
                 Some(provider_deadline),
+                None,
             )
             .await?
             {
@@ -457,6 +477,7 @@ pub async fn reserve_gross_in_session(
     layer: &mut LayerReservation,
     base: Credits,
     cleanup: bool,
+    profile_in_attempt: &mut Option<BillingTaxProfile>,
 ) -> AppResult<Credits> {
     if !cleanup
         && let Some(enrollment) = &wallet.stripe_enrollment
@@ -485,18 +506,24 @@ pub async fn reserve_gross_in_session(
             "The Stripe-funded Lago usage period requires verification".into(),
         ));
     }
-    let profile = match certified {
+    // Ordinary layers share this transaction's snapshot. Country
+    // certification and all time-dependent checks remain per layer.
+    let profile = match certified.as_ref() {
         Some(profile) => Some(profile),
         None => {
-            db.collection::<BillingTaxProfile>(COLLECTION_NAME)
-                .find_one(doc! {"owner_id": &wallet.owner_id})
-                .session(session)
-                .await?
+            if profile_in_attempt.is_none() {
+                *profile_in_attempt = db
+                    .collection::<BillingTaxProfile>(COLLECTION_NAME)
+                    .find_one(doc! {"owner_id": &wallet.owner_id})
+                    .session(session)
+                    .await?;
+            }
+            profile_in_attempt.as_ref()
         }
     }
-    .filter(|p| is_fresh(p, wallet, layer.tax_cache_ttl_secs))
+    .filter(|p| p.owner_id == wallet.owner_id && is_fresh(p, wallet, layer.tax_cache_ttl_secs))
     .ok_or_else(unavailable)?;
-    let applied = snapshot(&profile, &layer.lago_metric_code)?;
+    let applied = snapshot(profile, &layer.lago_metric_code)?;
     let gross = gross_ceiling(base, applied.rate_percent)?;
     layer.applied_tax = Some(applied);
     Ok(gross)
@@ -579,7 +606,19 @@ pub(super) async fn repair_subscription(
 }
 /// Missing profiles sort first, then oldest fetched_at. Bounded each sweep.
 pub async fn reconcile(db: &Database, lago: &dyn LagoApi, ttl: u64) -> AppResult<()> {
-    let cutoff = Utc::now() - Duration::seconds(ttl.min(i64::MAX as u64 / 1000) as i64);
+    reconcile_ahead(db, lago, ttl, 0).await
+}
+
+pub(super) async fn reconcile_ahead(
+    db: &Database,
+    lago: &dyn LagoApi,
+    ttl: u64,
+    interval: u64,
+) -> AppResult<()> {
+    // Only spend spare capacity on warm profiles, after stale/missing rows.
+    let age = ttl - interval.min(ttl / 3);
+    let cutoff = Utc::now() - Duration::seconds(age.min(i64::MAX as u64 / 1000) as i64);
+    let mut batch = super::lago_client::TaxBatch::default();
     let rows: Vec<Document> = db
         .collection::<Document>(crate::models::billing_wallet::COLLECTION_NAME)
         .aggregate(vec![
@@ -615,7 +654,19 @@ pub async fn reconcile(db: &Database, lago: &dyn LagoApi, ttl: u64) -> AppResult
         failures.unit(async {
             let wallet: BillingWallet = super::recovery_batch::decode(&row)?;
             // Forced refresh bypasses the inline negative-cache backoff.
-            if let Err(error) = refresh(db, lago, &wallet, ttl).await {
+            let refresh_due = async {
+                let captured = load_profile(db, &wallet.owner_id).await?;
+                if captured.as_ref().is_some_and(|p| {
+                    p.fetched_at > cutoff && is_fresh(p, &wallet, ttl)
+                }) {
+                    return Ok(());
+                }
+                refresh_captured(db, lago, &wallet, ttl, captured, None, Some(&mut batch))
+                    .await?
+                    .ok_or_else(|| super::recovery_batch::waiting(unavailable()))?;
+                Ok(())
+            };
+            if let Err(error) = refresh_due.await {
                 tracing::warn!(owner_id = %wallet.owner_id, %error, "Lago tax profile refresh failed");
                 return Err(error);
             }

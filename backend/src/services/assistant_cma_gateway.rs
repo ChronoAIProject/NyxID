@@ -282,6 +282,15 @@ pub trait CmaGateway: Send + Sync {
         }
         Ok(())
     }
+    /// The deployment alone, without its policy: a digest of the current
+    /// catalog service ID and address. `None` without a catalog address.
+    async fn creation_target(
+        &self,
+        _owner_id: &str,
+        _service_id: &str,
+    ) -> CmaResult<Option<String>> {
+        Ok(None)
+    }
     async fn get_controls(
         &self,
         _owner_id: &str,
@@ -390,6 +399,7 @@ pub struct CatalogCmaGateway {
     // One boundary instance cannot switch deployments during an operation.
     service_id: Arc<OnceLock<String>>,
     execution_fingerprint: Arc<OnceLock<String>>,
+    setup_session: Option<(AppState, super::assistant_workspaces::Person)>,
     native_authority: Option<(
         super::assistant_acknowledgement_service::ChatAuthority,
         crate::models::assistant_settings::AccessMode,
@@ -449,6 +459,7 @@ impl CatalogCmaGateway {
             config: state.config.clone(),
             service_id: Arc::new(OnceLock::new()),
             execution_fingerprint: Arc::new(OnceLock::new()),
+            setup_session: None,
             native_authority: None,
             watch_authority: None,
         }
@@ -472,6 +483,7 @@ impl CatalogCmaGateway {
             config: config.clone(),
             service_id: Arc::new(pinned),
             execution_fingerprint: Arc::new(OnceLock::new()),
+            setup_session: None,
             native_authority: None,
             watch_authority: None,
         }
@@ -1099,7 +1111,30 @@ impl CatalogCmaGateway {
         // Only this request path revalidates native chat and leased watch
         // authority before sending. Management-only requests have no key.
         use super::identity_service::PrincipalClaims;
-        let caller = if let Some((chat, _)) = &self.native_authority {
+        let caller = if let Some((state, person)) = &self.setup_session {
+            if !person.is_subject(owner_id)
+                || !matches!(
+                    (method.as_str(), segments),
+                    (
+                        "GET",
+                        [
+                            "api",
+                            "v1",
+                            "agent-lifecycle" | "agents" | "sandboxes" | "workspaces",
+                            _
+                        ]
+                    ) | ("POST", ["api", "v1", "sandbox-creation-outcomes", "lookup"])
+                        | ("POST", ["api", "v1", "agent-lifecycle", _, "cancel"])
+                )
+            {
+                return Err(CmaGatewayError::Forbidden);
+            }
+            person
+                .revalidate(state)
+                .await
+                .map_err(|_| CmaGatewayError::Forbidden)?;
+            PrincipalClaims::Person
+        } else if let Some((chat, _)) = &self.native_authority {
             PrincipalClaims::authenticated(
                 &crate::mw::auth::AuthMethod::ApiKey,
                 owner_id,
@@ -1144,6 +1179,38 @@ impl CatalogCmaGateway {
         body: Option<Vec<u8>>,
         caller: &super::identity_service::PrincipalClaims,
     ) -> CmaResult<(reqwest::Response, Url)> {
+        let (client, request, base, service) = self
+            .prepare(
+                owner_id,
+                method.clone(),
+                segments,
+                cursor,
+                extra_query,
+                idempotency_key,
+                body,
+                caller,
+            )
+            .await?;
+        let url = request.url().clone();
+        let response = client
+            .execute(request)
+            .await
+            .map_err(|e| catalog_http_error(&service, method.as_str(), url.path(), e))?;
+        Ok((response, base))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare(
+        &self,
+        owner_id: &str,
+        method: reqwest::Method,
+        segments: &[&str],
+        cursor: Option<&str>,
+        extra_query: &[(&str, &str)],
+        idempotency_key: Option<&str>,
+        body: Option<Vec<u8>>,
+        caller: &super::identity_service::PrincipalClaims,
+    ) -> CmaResult<(reqwest::Client, reqwest::Request, Url, DownstreamService)> {
         let (service, owner, base) = self.resolve(owner_id).await?;
         let url = endpoint_url_with_query(&base, segments, cursor, extra_query)?;
         let principal = super::identity_service::Principal::from(&owner);
@@ -1256,11 +1323,7 @@ impl CatalogCmaGateway {
             .await
             .map_err(|_| CmaGatewayError::Forbidden)?;
         }
-        let response = client
-            .execute(request)
-            .await
-            .map_err(|e| catalog_http_error(&service, method.as_str(), url.path(), e))?;
-        Ok((response, base))
+        Ok((client, request, base, service))
     }
 
     async fn lifecycle(
@@ -1934,6 +1997,10 @@ fn text(value: &Value, key: &str, max: usize) -> Option<String> {
         .filter(|v| !v.is_empty() && v.len() <= max && !v.contains('\0'))
         .map(str::to_owned)
 }
+// CMA renames allow 64 Unicode characters even when creation would exceed 80 bytes.
+fn agent_title(value: &Value, key: &str) -> Option<String> {
+    text(value, key, 256).filter(|s| s.chars().count() <= 64)
+}
 fn date(value: &Value, key: &str) -> Option<DateTime<Utc>> {
     value
         .get(key)
@@ -2525,7 +2592,7 @@ fn parse_agent(body: &Value, owner_id: &str, agent_id: &str) -> CmaResult<CmaAge
         sandbox_id: parent("sandbox")?,
         workspace_id: parent("workspace")?,
         worktree_id: parent("worktree")?,
-        name: text(value, "owner_title", 120).or_else(|| text(value, "title", 120)),
+        name: agent_title(value, "owner_title").or_else(|| agent_title(value, "title")),
         status: text(value, "status", 120).unwrap_or_else(|| "unknown".into()),
         phase: text(value, "phase", 120),
         revision: value.get("revision").and_then(Value::as_i64),
@@ -2594,6 +2661,18 @@ impl CmaGateway for CatalogCmaGateway {
             return Err(CmaGatewayError::ConfigurationRequired);
         }
         Ok(())
+    }
+    async fn creation_target(&self, owner_id: &str, service_id: &str) -> CmaResult<Option<String>> {
+        let (service, _, _) = self.resolve(owner_id).await?;
+        if service.id != service_id {
+            return Err(CmaGatewayError::ConfigurationRequired);
+        }
+        Ok(Some(
+            super::assistant_cma_admission::creation_outcome::creation_target(
+                &service.id,
+                &service.base_url,
+            ),
+        ))
     }
     async fn get_controls(
         &self,

@@ -1,6 +1,6 @@
 import { translateApp } from "../../i18n/appTranslation";
 import { formatRelativeTimeFromMs } from "../../lib/time";
-import { notificationRunTarget } from "../../lib/notifications/notificationDestination";
+import { notificationRunTarget, workspaceAskFromRefs, workspaceAskUrl } from "../../lib/notifications/notificationDestination";
 import {
   isNotificationKind,
   type AssistantNotification,
@@ -105,6 +105,8 @@ export function notificationTitle(
 
 /** Completed runs can carry an empty-result marker in their stored reply. */
 export function notificationPreview(item: AssistantNotification): string {
+  if (item.reason?.startsWith("workspace_"))
+    return workspaceQuestion(item.reason.slice("workspace_".length), item.preview);
   if (item.kind === "automation_result") {
     const preview = item.preview.trim();
     if (!preview || preview === "无（建设中，未发送）") return "";
@@ -165,6 +167,7 @@ export type NotificationTarget =
   | { kind: "automation"; triggerId: string }
   | { kind: "automationRun"; triggerId: string; runId: string }
   | { kind: "automations"; agentId?: string }
+  | { kind: "workspaceAsk"; url: string }
   | { kind: "none" };
 
 /**
@@ -213,6 +216,8 @@ export function notificationLinkTarget(
   )
     return null;
   const search = url.searchParams;
+  const ask = workspaceAskUrl(url.pathname, search, origins[0] ?? url.origin);
+  if (ask) return { kind: "workspaceAsk", url: ask };
   if (/^\/(?:assistant\/)?automations\/?$/.test(url.pathname)) {
     const agentId = search.get("agent") ?? search.get("agentId");
     return agentId && AGENT_ID.test(agentId)
@@ -244,7 +249,13 @@ export function notificationLinkTarget(
 /** The destination a row's own references name, without reading its link. */
 export function notificationRefsTarget(
   source: AssistantNotification["source"],
+  frontend?: string,
 ): NotificationTarget {
+  if (source.type === "workspace_ask") {
+    const url = frontend && source.ask_id &&
+      workspaceAskFromRefs(source.id, source.ask_id, source.work_item_id, frontend);
+    return url ? { kind: "workspaceAsk", url } : { kind: "none" };
+  }
   // Conversation and channel-chat rows are keyed by their thread id.
   const conversationId =
     source.conversation_id ??
@@ -290,7 +301,7 @@ export function notificationTarget(
     const run = notificationRunTarget(kind, source.trigger_id ?? source.id, source.run_id);
     if (run) return run;
   }
-  const refs = notificationRefsTarget(source);
+  const refs = notificationRefsTarget(source, typeof frontendUrls === "string" ? frontendUrls : frontendUrls[0]);
   const link = notificationLinkTarget(item.url, frontendUrls);
   if (!link || link.kind === "none") return refs;
   if (link.kind === "automations" && refs.kind === "automation") return refs;
@@ -389,14 +400,35 @@ export function notificationIdFromPushData(data: unknown): string | null {
   );
 }
 
+export function workspaceNames(
+  sender: string, title: string,
+  source: { sender_fallback?: boolean; title_fallback?: boolean },
+  t = translateApp,
+) {
+  const actor = !source.sender_fallback ? sender
+    : sender === "A workspace agent" ? t("A workspace agent")
+    : sender === "A workspace member" ? t("A workspace member")
+    : t("The workspace");
+  const target = source.title_fallback ? title.replace(/^Workspace/, t("Workspace")) : title;
+  return { actor, target };
+}
+
+export function workspaceQuestion(kind: string, question: string, t = translateApp) {
+  if (kind === "unavailable") return t("Workspace details unavailable");
+  if (kind === "review") return t("Review the result");
+  if (kind === "routing") return t("Choose a worker");
+  if (kind === "decision") return t("Decision needed");
+  return question;
+}
+
 /** One client-owned action vocabulary for rows, accessibility and tests. */
 export function notificationSentence(item: AssistantNotification) {
-  const actor =
+  const name =
     item.actor?.display_name?.trim() ||
     item.actor?.name ||
     item.title ||
     "NyxID";
-  const target = item.source.label?.trim() || "";
+  const { actor, target } = workspaceNames(name, item.source.label?.trim() || "", item.source);
   let action: string;
   let showTarget = true;
   switch (item.kind) {
@@ -477,6 +509,7 @@ export function notificationPlatformLabel(platform: string): string {
 
 /** Extra source context, never a second copy of the sentence target. */
 export function notificationContextLabel(item: AssistantNotification): string | null {
+  if (item.source.type === "workspace_ask") return null;
   const target = notificationSentence(item).target;
   const agent = item.actor?.type === "agent" ? item.actor : undefined;
   const agentName = agent?.display_name?.trim() || agent?.name.trim() || "";

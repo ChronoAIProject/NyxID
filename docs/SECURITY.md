@@ -371,6 +371,22 @@ A platform administrator can set `identity_include_principal` on an HTTP catalog
 
 These fields identify the caller without granting authority or proving a human is present. Shared and guest turns carry `agent` when an assertion is permitted. They never identify a guest as a signed-in person. Calls without a verified key omit the key and agent identifiers. The proxy ignores incoming identity-token and agent headers. Receivers verify the signature, issuer, audience, expiry and expected `nyx_service_id` before reading claims. A missing kind means unknown. A service requiring an agent binding must reject missing evidence. Deploy readers and all issuing replicas before enabling the switch. Older issuers omit these claims.
 
+The [new CMA agent form](chat/14-guild.md#personal-cma-agents) has one narrow
+exception for background execution. The sealed workspace job retains only
+the confirming session ID as session material. It can sign as `person` for
+the exact personal CMA deployment without an open browser. Check the live
+account, session, revocation, MFA, feature access and owner before calls.
+The single owner-only permission is limited to the agent returned by this
+job's creation request. Recheck current authority after mapping and spend
+the decision once within 30 minutes of confirmation. An expired or revoked
+session cannot give access. Require a new signed-in review when needed.
+A lost permission reply permits read-back only. After spend or an observed
+grant a session review binds the new live session to the same job. It cannot
+change consent, duration, mapping, grant or expiry. Before spend, reviews
+bind current workspace facts separately from the sealed request. Deployment,
+runtime, workspace ID and person stay fixed. Existing-agent links still require
+foreground decisions.
+
 The [destination rule](#identity-assertion-destination) still applies. A linked connection must resolve to the catalog base URL before any catalog-defined target selection. A private endpoint override, custom connection or another owner's node cannot acquire the new fields. The same checks apply before direct and node dispatch for HTTP, WebSocket and MCP. Shared connections still require identity propagation to be disabled. Standalone LLM gateway requests do not send an identity token. Model calls through the proxy use its normal policy. Request-bound resource proofs remain separate.
 
 ---
@@ -939,6 +955,12 @@ When authenticating via API key, configured scopes populate `AuthUser.scope` and
 ---
 
 ## HTTP Security Headers
+
+The frontend serves the [connected app review window](API.md#connected-app-review-window)
+with `Cross-Origin-Opener-Policy: same-origin` through the SPA rewrite.
+It keeps `X-Frame-Options: DENY`, CSP `frame-ancestors 'none'` and
+`Referrer-Policy: no-referrer`. The window exchanges no messages with its
+opener. Only the authenticated result request tells the app the outcome.
 
 Backend security-header middleware sets the following headers on its responses. The separately served SPA and deployment edge need their own configuration; this table does not establish their headers:
 

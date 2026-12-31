@@ -33,6 +33,7 @@ import { buildLinkingPrefixes } from "../lib/linkingPrefixes";
 import {
   nativeNotificationUrl,
   notificationDestination,
+  workspaceAskUrl,
 } from "../lib/notifications/notificationDestination";
 
 export const notificationLinkConfig = {
@@ -58,6 +59,14 @@ function consumeServiceOAuthReturn(url: string): boolean {
 const openFallback = deduplicatedWebFallback((url) =>
   WebBrowser.openBrowserAsync(url),
 );
+export function openWorkspaceAsk(url: URL): boolean {
+  if (url.protocol !== `${NYXID_APP_SCHEME}:` || url.host !== "assistant") return false;
+  const target = workspaceAskUrl(`/assistant${url.pathname}`, url.searchParams, getFrontendUrl());
+  if (!target) return false;
+  openFallback(target);
+  return true;
+}
+
 function consumeWebFallback(url: string): boolean {
   if (isSupportedDirectLink(url)) return false;
   const target = nativeWebFallback(

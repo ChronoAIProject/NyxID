@@ -934,6 +934,19 @@ describe("workspace setup requests", () => {
     expect(reads).toEqual([]);
   });
 
+  it.each(["requests", "plans"])("waits for account restoration before resuming a %s window", async kind => {
+    useAuthStore.getState().setUser(null);
+    useAuthStore.setState({ isLoading: true });
+    const target = `/assistant/review/${kind}/66973522-e335-4028-98a3-ebeb9f9ee537?popup=1`;
+    const router = await open(target + "&return_to=https://other.example");
+    expect(router.state.location.pathname).toBe(target.split("?")[0]);
+    await act(async () => useAuthStore.setState({ isLoading: false }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/login"));
+    expect(router.state.location.search).toEqual({ return_to: window.location.origin + target });
+    expect(reads).toEqual([]);
+    expect(writes).toEqual([]);
+  });
+
   it("shows the unknown address page without the flag and never reads the request", async () => {
     useAuthStore.getState().setUser(person);
     await open(path);
@@ -1247,7 +1260,10 @@ describe("workspace setup requests", () => {
     const assign = vi.spyOn(window.location, "assign").mockImplementation(() => undefined);
     review.return_to = "https://app.example/back";
     review.requester = { kind: "nyxid", id: "self", name: "ignored" };
-    decide = () => Response.json({ ...review, status: "declined" });
+    decide = () => {
+      review.status = "declined";
+      return Response.json(review);
+    };
     await open(path);
     const button = await screen.findByRole("button", { name: "Decline" });
     expect(screen.getByText(/NyxID is asking/)).toBeVisible();
@@ -1257,7 +1273,7 @@ describe("workspace setup requests", () => {
     expect(writes).toEqual([{ url: endpoint + "/decide", body: { decision: "decline" } }]);
     expect(assign).not.toHaveBeenCalled();
     fireEvent.click(back);
-    expect(assign).toHaveBeenCalledWith(review.return_to);
+    await waitFor(() => expect(assign).toHaveBeenCalledWith(review.return_to));
   });
 
   it("never offers an unsafe return address", async () => {

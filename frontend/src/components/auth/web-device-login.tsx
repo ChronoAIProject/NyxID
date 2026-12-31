@@ -22,7 +22,7 @@ import {
   DialogHeader, DialogTitle, DialogTrigger,
 } from "@/components/ui/dialog";
 import { formatAuthDeviceUserCodeInput, type AuthDeviceRequestResponse } from "@/schemas/auth-device";
-import { resolveTrustedAuthReturnTo } from "@/lib/return-url";
+import { resumeAuthReturnTo } from "@/lib/return-url";
 import { copyToClipboard } from "@/lib/utils";
 import { formatWebAuthDeviceRemaining } from "@/lib/auth-device-time";
 import { useWebAuthDeviceLogin, type WebAuthDeviceTransport } from "@/hooks/use-auth-device";
@@ -122,11 +122,7 @@ export function WebDeviceLogin({
       verifiedRef.current();
       return;
     }
-    const trustedReturnTo = resolveTrustedAuthReturnTo(returnTo);
-    if (trustedReturnTo) {
-      window.location.assign(trustedReturnTo);
-      return;
-    }
+    if (resumeAuthReturnTo(returnTo)) return;
     void navigate({ to: "/assistant" as string });
   }, [deviceLogin.phase, navigate, returnTo]);
 

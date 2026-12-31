@@ -1,4 +1,5 @@
 import { useCardTranslation } from "@/components/assistant/card-language";
+import { workspaceNames, workspaceQuestion } from "@/lib/assistant/notification-presentation";
 import { useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import {
@@ -146,6 +147,24 @@ export function NyxBotEventNotice({ message }: { readonly message: ChatMessage }
   const { t: translateUi } = useCardTranslation();
   if (message.origin === "trigger" || message.automation) {
     return <AutomationNotice message={message} />;
+  }
+  const ask = message.workspaceAsk;
+  if (ask) {
+    const { actor, target } = workspaceNames(ask.sender, ask.title, ask, translateUi);
+    const question = workspaceQuestion(ask.kind, ask.question, translateUi);
+    const query = new URLSearchParams({ workspace: ask.workspace });
+    if (ask.item) query.set("item", ask.item);
+    query.set("ask", ask.ask);
+    return (
+      <div role="note" className={cn(ACCORDION_MAX_W, BANNER_FRAME, BANNER_NEUTRAL, "space-y-1 p-3 wrap-anywhere")}>
+        {ask.count > 1 && <p className="type-secondary-emphasis">{translateUi("{{count}} requests need you", { count: ask.count })}</p>}
+        <p className="type-secondary text-muted-foreground"><bdi>{actor}</bdi> · <bdi>{target}</bdi></p>
+        <p className="text-16 text-foreground">{ask.shortened ? translateUi("{{question}} (shortened)", { question }) : question}</p>
+        <a className="inline-block type-action-link text-violet-deep" href={`/assistant/workspaces?${query}`}>
+          {translateUi("Open request")}
+        </a>
+      </div>
+    );
   }
   const notices = eventNotices(message.content).map((text, index) => {
     const bot = message.channelBotNotices?.[index];
