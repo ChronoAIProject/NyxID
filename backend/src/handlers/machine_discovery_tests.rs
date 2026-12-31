@@ -356,13 +356,43 @@ fn machine_discovery_search_budget_handles_escaped_text_and_one_oversized_schema
     assert_eq!(result["matches"][0]["input_schema_omitted"], true);
     assert!(result["matches"][0].get("inputSchema").is_none());
     assert_eq!(result["truncated"], true);
-    assert_eq!(result["count"], 1);
+    assert_eq!(result["count"], 2);
+    assert_eq!(result["omitted"], 0);
+    assert_eq!(result["matches"][1]["name"], "lower_rank");
     // Bounds include JSON escaping, even for malformed legacy metadata.
     let text = bounded_chat_search_result(json!({"matches": [{
         "name": "\0".repeat(1024), "description": "\0".repeat(512), "inputSchema": {}
     }], "count": 1}));
     let wire = json!({"content":[{"type":"text","text":text}], "isError":false});
     assert!(wire.to_string().len() <= 10_000);
+}
+
+#[test]
+fn chat_search_reserves_short_rows_and_counts_only_missing_matches() {
+    let first =
+        json!({"name":"top","description":"First","inputSchema":{"title":"a".repeat(8400)}});
+    let mut matches = vec![first.clone()];
+    for i in 1..=10 {
+        matches.push(json!({
+            "name":format!("tool_{i}"), "description":"First line\nPrivate details",
+            "inputSchema":{"title":"雪".repeat(1000)}
+        }));
+    }
+    let text = bounded_chat_search_result(json!({"matches":matches, "count":11}));
+    let wire = json!({"content":[{"type":"text","text":&text}], "isError":false});
+    assert!(wire.to_string().len() <= 10_000);
+    let result: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(result["matches"][0], first);
+    assert_eq!(result["count"], 9);
+    assert_eq!(result["omitted"], 2);
+    let short = &result["matches"].as_array().unwrap()[1..];
+    assert_eq!(short.len(), 8);
+    for (i, row) in short.iter().enumerate() {
+        assert_eq!(row["name"], format!("tool_{}", i + 1));
+        assert_eq!(row["description"], "First line");
+        assert_eq!(row["hint"], "Search this exact name for its input.");
+        assert!(row.get("inputSchema").is_none());
+    }
 }
 
 #[test]

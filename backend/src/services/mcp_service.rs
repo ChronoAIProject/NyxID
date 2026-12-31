@@ -13243,6 +13243,27 @@ mod tests {
     }
 
     #[test]
+    fn tool_search_prefers_identifiers_to_titles_and_titles_to_summaries() {
+        let query = ToolSearch::new("add a schedule");
+        let title = query.rank("nyxid__draft_workspace", "Add an agent.\nUse a card.");
+        let summary = query.rank("nyxid__other", "Add an agent.\nUse a card.");
+        assert!(query.rank("nyxid__create_schedule", "") > title);
+        assert!(title > summary);
+
+        let services = [make_service(
+            "svc",
+            "Tasks",
+            "tasks",
+            vec![
+                make_endpoint("add_item_detail", "Detail"),
+                make_endpoint("add_item", "Add"),
+            ],
+        )];
+        let results = search_all_tools(&services, "tasks__add_item");
+        assert_eq!(results.matches[0].name, "tasks__add_item");
+    }
+
+    #[test]
     fn only_whole_words_in_native_summaries_break_description_ties() {
         let query = ToolSearch::new("assign");
         let summary = "Assign work.\nUse the selected workspace.";

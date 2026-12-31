@@ -53,11 +53,9 @@ fn repo(mut args: Value) -> Value {
     args
 }
 
-#[tokio::test]
-async fn private_workspace_search_with_github_fits_the_chat_budget() {
+async fn enable_workspace_search(f: &Fixture) {
     use crate::services::feature_flag_service as flags;
 
-    let (f, _server, auth) = Box::pin(github("api-github")).await;
     let db = &f.state.db;
     for key in [
         flags::NYXAGENT_ENGINE_FLAG_KEY,
@@ -84,6 +82,60 @@ async fn private_workspace_search_with_github_fits_the_chat_budget() {
             "generation":1_i64, "observed_generation":1_i64, "created_at":now, "updated_at":now
         })
         .await.unwrap();
+}
+
+#[tokio::test]
+async fn private_workspace_search_keeps_related_tools_with_and_without_github() {
+    let f = Box::pin(orchestrator_fixture("workspace_search")).await;
+    enable_workspace_search(&f).await;
+    set_access_mode(&f, AccessMode::Autopilot).await;
+    let server = MockServer::start().await;
+    let mut misses = Vec::new();
+    for connected in [false, true] {
+        if connected {
+            connection(&f, "api-github", &server).await;
+            Box::pin(catalog_spec_sync::sync_seeded_service_endpoints(
+                &f.state.db,
+            ))
+            .await
+            .unwrap();
+        }
+        let auth = authenticate(&f).await;
+        for (query, required) in [
+            ("add a schedule", "nyxid__create_schedule"),
+            ("add a reminder", "nyxid__reminder"),
+            ("change an agent", "nyxid__update_subagent"),
+            ("change the agent name", "nyxid__update_subagent"),
+            ("department", "nyxid__guild_list_agents"),
+            ("my department", "nyxid__guild_list_agents"),
+            ("who leads the department", "nyxid__guild_list_agents"),
+            ("schedule a task", "nyxid__create_schedule"),
+            ("schedule a task", "nyxid__workspace_recurring"),
+            ("cancel a task", "nyxid__workspace_answer"),
+            ("cancel a task", "nyxid__delete_schedule"),
+        ] {
+            let response =
+                direct_call(&f, &auth, "nyx__search_tools", json!({"query":query})).await;
+            let found = result(response, false).await;
+            let rows = found["matches"].as_array().unwrap();
+            let names: Vec<_> = rows
+                .iter()
+                .map(|row| row["name"].as_str().unwrap())
+                .collect();
+            if !names.contains(&required) {
+                misses.push(format!(
+                    "{query:?} (GitHub {connected}) missing {required} in {names:?}"
+                ));
+            }
+        }
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+}
+
+#[tokio::test]
+async fn private_workspace_search_with_github_fits_the_chat_budget() {
+    let (f, _server, auth) = Box::pin(github("api-github")).await;
+    enable_workspace_search(&f).await;
     let create = "nyxid__guild_create_work";
     let draft = "nyxid__draft_workspace";
     let answer = "nyxid__workspace_answer";
@@ -139,6 +191,19 @@ async fn private_workspace_search_with_github_fits_the_chat_budget() {
     for &(query, required) in cases {
         let response = direct_call(&f, &auth, "nyx__search_tools", json!({"query":query})).await;
         let found = result(response, false).await;
+        if query == "create a new workspace" {
+            let rows = found["matches"].as_array().unwrap();
+            assert!(rows[0]["inputSchema"].is_object());
+            let short = rows
+                .iter()
+                .find(|row| row.get("inputSchema").is_none())
+                .unwrap();
+            let name = &short["name"];
+            let lookup = direct_call(&f, &auth, "nyx__search_tools", json!({"query":name})).await;
+            let full = result(lookup, false).await;
+            assert_eq!(full["matches"][0]["name"], *name);
+            assert!(full["matches"][0]["inputSchema"].is_object());
+        }
         let names: Vec<_> = found["matches"]
             .as_array()
             .unwrap()
