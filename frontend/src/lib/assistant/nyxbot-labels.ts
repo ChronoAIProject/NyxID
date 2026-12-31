@@ -391,6 +391,8 @@ export function describeEventNotice(text: string, t = translateUi): EventNotice 
     };
   }
   switch (notice) {
+    case "Follow agent setup in the workspace.":
+      return { kind: "notice", tone: "neutral", summary: t("Follow agent setup in the workspace.") };
     case "Your answer was sent to the workspace.":
       return { kind: "notice", tone: "success", summary: t("Your answer was sent to the workspace.") };
     case "This question was already answered or canceled.":
