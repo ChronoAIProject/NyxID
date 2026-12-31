@@ -11658,7 +11658,9 @@ are ceilings inside a shared total, not earmarked pots; unspecified eligible
 services remain unrestricted. Returned rules include exact limit/consumed/raw
 reserved/additive held values and canonical members. Grant responses preserve
 legacy fields and add exact `held`, `terminal_amount`, `reclaimed`, pending reclaim
-and rule details. Money supports twelve fractional digits without JSON-number loss.
+and rule details. The optional exact decimal string `used` gives net consumption
+after returns, excluding transfers and any unspent terminal amount. Older
+servers omit it. Money supports twelve fractional digits without JSON-number loss.
 
 An actor-scoped request UUID freezes payload and recipients. Retrying the same
 payload resumes safely; reusing the UUID for different settings returns conflict.
@@ -12018,6 +12020,12 @@ A suspended wallet or a collection state other than good gives
 `restricted/wallet_on_hold` with the same actions as `credits_exhausted`.
 A change between these reasons advances `standing_revision` and keeps
 `restricted_since_revision`. Incomplete or unavailable wallet data gives 503.
+For a billed owner, zero or less means the sum of eligible CMA gifts and
+the signed settled wallet is exhausted. A reservation alone never restricts
+access. An unavailable policy or unsupported Sandbox allowance gives 503.
+With raw debit on, an unconfirmed crossing also gives 503, even if the
+last balance is less than five minutes old. Retry the read. A pending
+confirmation grants no lease and sends no restriction hint.
 Malformed input returns 400, missing credentials 401, insufficient authority 403
 and throttling 429 with Retry-After. **Treat 404 (disabled, including an empty
 receiver) and 503 (unavailable) as unknown, never as a refusal.** Only a fresh

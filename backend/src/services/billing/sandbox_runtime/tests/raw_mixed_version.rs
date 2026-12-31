@@ -105,6 +105,7 @@ async fn old_dev_snapshot_pending(f: &Fixture, wallet: &BillingWallet) -> Credit
 }
 
 async fn raw_billing(f: &Fixture) -> (sandbox_usage::Producer, BillingService) {
+    crate::services::billing::sandbox_runtime::tests::select_payer(f).await;
     let mut config = (*f.billing.config).clone();
     config.jwt_issuer = ISSUER.into();
     config.sandbox_usage = Config::test_ingest(NAMESPACE);
@@ -223,7 +224,7 @@ async fn custody_with_optional_sibling(
         .unwrap();
     f.db.collection::<Document>(PREPAID_POLICIES).insert_one(doc! {
         "schema_version":1,"policy_version":"fixture-policy","currency":"USD",
-        "buffer_credits":Credits::ZERO,"service_id":&f.service.id,"effective_at_ms":0_i64,"revision":1_i64,
+        "buffer_credits":Credits::from_whole(5),"service_id":&f.service.id,"effective_at_ms":0_i64,"revision":1_i64,
     }).await.unwrap();
     assert!(
         sandbox_usage::custody::accept(&f.db, producer, &opening)

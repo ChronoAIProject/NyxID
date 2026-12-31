@@ -57,7 +57,7 @@ fn settled_sources_ignore_holds_and_obey_caps_scope_and_expiry_order() {
     early.reserved = early.remaining;
     assert_eq!(total(&w, &early), Credits::from_whole(12));
     w.balance_credits = Credits::ZERO;
-    assert_eq!(total(&w, &early), Credits::from_whole(8));
+    assert_eq!(total(&w, &early), Credits::from_whole(2));
 }
 
 #[test]
@@ -85,7 +85,11 @@ fn lease_ends_at_last_support_or_freshness_to_the_millisecond() {
     }
     assert_eq!(read(sync_end - ms, &w).until, sync_end);
     for t in [now - ms, sync_end, sync_end + ms] {
-        assert!(plan_cma(t, "service", &w, &grants).is_err());
+        let plan = plan_cma(t, "service", &w, &grants).unwrap();
+        assert!(
+            plan.answer(t, Credits::ZERO, Credits::from_whole(1), None)
+                .is_err()
+        );
     }
     w.balance_synced_at = now;
     w.overdraft_cap_credits = Credits::from_whole(100);
@@ -212,5 +216,131 @@ fn restriction_start_tracks_only_transitions_into_restriction() {
         assert!(restriction_start(CreditsExhausted, lost, CreditsExhausted, 3).is_err());
         assert!(restriction_start(WalletOnHold, lost, CreditsExhausted, 3).is_err());
         assert!(restriction_start(CreditsExhausted, lost, WalletOnHold, 3).is_err());
+    }
+}
+
+#[test]
+fn first_expiry_exposing_debt_sets_both_risk_and_lease() {
+    let mut w = wallet();
+    let now = w.balance_synced_at;
+    let mut first = grant(&w, 120);
+    first.remaining = Credits::from_whole(3);
+    let mut perpetual = grant(&w, 3600);
+    perpetual.remaining = Credits::from_whole(2);
+    perpetual.expires_at = None;
+    let expiry = first.expires_at.unwrap();
+    let answer = |w: &BillingWallet, time, grants: &[CreditGrant]| {
+        plan_cma(time, "service", w, grants)
+            .unwrap()
+            .answer(time, Credits::ZERO, Credits::ZERO, None)
+            .unwrap()
+    };
+    w.balance_credits = Credits::from_whole(-4);
+    let grants = [perpetual, first.clone()];
+    let a = answer(&w, now, &grants);
+    assert_eq!(a.reason, Reason::Ok);
+    assert_eq!(a.until, expiry);
+    assert_eq!(a.threshold, Some(Credits::ZERO));
+    assert_eq!(answer(&w, expiry, &grants).reason, Reason::CreditsExhausted);
+    w.balance_credits = Credits::from_whole(-5);
+    assert_eq!(answer(&w, now, &grants).reason, Reason::CreditsExhausted);
+    w.balance_credits = w
+        .balance_credits
+        .checked_add(Credits::from_pico(1).unwrap())
+        .unwrap();
+    assert_eq!(answer(&w, now, &grants).reason, Reason::Ok);
+    w.balance_credits = Credits::from_whole(-1);
+    assert_eq!(answer(&w, now, &grants).threshold, None);
+    assert_eq!(answer(&w, now, &[first.clone(), first]).until, expiry);
+}
+
+#[test]
+fn settlement_and_read_agree_on_current_credit_even_when_the_forecast_is_low() {
+    use crate::models::billing_wallet::CollectionState::{Good, PastDue};
+    let mut w = wallet();
+    let now = w.balance_synced_at;
+    let c = Credits::from_whole;
+    w.balance_credits = c(-2);
+    let mut gift = grant(&w, 120);
+    gift.service_limits.clear();
+    let expiry = gift.expires_at.unwrap();
+    for (state, at, left, expected) in [
+        (Good, now, 4, Reason::Ok),
+        (Good, now, 2, Reason::CreditsExhausted),
+        (Good, expiry, 3, Reason::CreditsExhausted),
+        (PastDue, now, 4, Reason::WalletOnHold),
+        (PastDue, expiry, 3, Reason::WalletOnHold),
+    ] {
+        w.collection_state = state;
+        let mut plan = plan_cma(now, "service", &w, std::slice::from_ref(&gift)).unwrap();
+        plan.grants[0].1 = c(left);
+        assert_eq!(plan.reason_after(at, Credits::ZERO).unwrap(), expected);
+
+        let mut updated = gift.clone();
+        updated.remaining = c(left);
+        let read = plan_cma(at, "service", &w, &[updated])
+            .unwrap()
+            .answer(at, Credits::ZERO, c(1), None)
+            .unwrap();
+        assert_eq!(read.reason, expected);
+        assert_eq!(read.threshold, Some(c(1)));
+    }
+}
+
+#[test]
+fn positive_sum_pays_every_fact_inside_the_buffer() {
+    let c = Credits::from_whole;
+    for base in 1..=12 {
+        let tax = |cost: i64| (cost + 5) / 10;
+        let full = c(base + tax(base));
+        assert!(!buffer_covers_fact(
+            full,
+            full.checked_sub(Credits::from_pico(1).unwrap()).unwrap()
+        ));
+        assert!(buffer_covers_fact(full, full));
+        for gift in 0..=16 {
+            for wallet in -15..=8 {
+                let rest = base - gift.min(base);
+                let debit = rest + tax(rest);
+                if gift + wallet > 0 && debit > 0 {
+                    assert!(c(wallet - debit) > c(-base - tax(base)));
+                }
+                if gift >= base {
+                    assert_eq!(debit, 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn disk_before_during_after_boundary_and_late_disk() {
+    let history = [
+        Restriction {
+            start_ms: 1000,
+            end_ms: Some(3000),
+        },
+        Restriction {
+            start_ms: 6000,
+            end_ms: None,
+        },
+    ];
+    let disk = |start, end| is_usage_waived([0, 0, 1], 0, start, end, &history, false);
+    assert!(!disk(0, 1000));
+    assert!(disk(0, 1001));
+    assert!(disk(1500, 2500));
+    assert!(disk(2999, 4000));
+    assert!(!disk(3000, 6000));
+    assert!(disk(7000, 8000));
+    assert!(is_usage_waived([0, 0, 1], 0, 3000, 4000, &[], true));
+    for (quantities, uptime) in [
+        ([1, 0, 1], 0),
+        ([0, 1, 1], 0),
+        ([0, 0, 0], 0),
+        ([0, 0, 1], 1),
+    ] {
+        assert!(!is_usage_waived(
+            quantities, uptime, 1000, 2000, &history, true
+        ));
     }
 }

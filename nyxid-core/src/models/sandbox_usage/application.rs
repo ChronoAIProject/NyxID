@@ -29,6 +29,12 @@ pub struct ApplicationDelivery {
     pub row_id: String,
     pub segment: usize,
     pub quantity: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallet_quantity_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<crate::models::usage_meter::GrantConsumptionAllocation>,
     #[serde(with = "crate::models::credits::whole")]
     pub base: Credits,
     #[serde(with = "crate::models::credits::whole")]

@@ -1,27 +1,9 @@
 import { creditsSchema } from "./credits";
 import { z } from "zod";
 import { BILLING_METRICS } from "./billing-metrics";
-import { usageStatsSchema } from "./admin-usage";
+import { ANALYTICS_MEASURES, isCountUnit, usageStatsSchema } from "./admin-usage";
 
-export const ANALYTICS_MEASURES = [
-  "cost",
-  "requests",
-  "events",
-  "exact_cost_events",
-  "legacy_cost_events",
-  "unknown_cost_events",
-  "total_tokens",
-  "prompt_tokens",
-  "completion_tokens",
-  "cached_tokens",
-  "cache_creation_tokens",
-  "audio_input_tokens",
-  "audio_output_tokens",
-  "quantity",
-  "wallet_cost",
-  "grant_cost",
-  "allowance_cost",
-] as const;
+export { ANALYTICS_MEASURES };
 export const CHART_TYPES = ["line", "bar", "pie", "combo"] as const;
 export const LAYOUTS = ["operations", "overview", "explorer"] as const;
 export const ANALYTICS_INTERVALS = [
@@ -103,7 +85,7 @@ export const workspaceResponseSchema = z.object({
   revision: z.number().int().nonnegative(),
   config: workspaceConfigSchema.nullable(),
 });
-const amount = z.number().int().nonnegative().nullable();
+const amount = z.number().int().nullable();
 const analyticsPointSchema = z.object({
   bucket: z.iso.datetime({ offset: true }),
   value: amount,
@@ -147,6 +129,16 @@ export const analyticsResponseSchema = z.object({
       is_other: z.boolean(),
     }),
   ),
+}).refine(({ unit, total, points, series, slices }) => {
+  if (!isCountUnit(unit)) return true;
+  const valid = ({ value }: { value: number | null }) =>
+    value === null || value >= 0;
+  return (
+    (total === null || total >= 0) &&
+    points.every(valid) &&
+    series.every((line) => line.points.every(valid)) &&
+    slices.every(valid)
+  );
 });
 export const analyticsBatchResponseSchema = z.object({
   window: analyticsResponseSchema.shape.window,

@@ -74,7 +74,16 @@ impl Worker {
             .collect();
         let mut tx = transaction_service::begin_journaled(db).await?;
         let settings = binding.current(db, &mut tx).await?;
-        let page = snapshot::evaluate(db, &mut tx, &settings, owners, at, &cache).await?;
+        let page = snapshot::evaluate(
+            db,
+            &mut tx,
+            &settings,
+            owners,
+            at,
+            &cache,
+            (binding.payer.as_deref(), None),
+        )
+        .await?;
         transaction_service::commit(&mut tx).await?;
         for (owner, amount) in page.spend {
             self.spend.insert(owner.clone(), (at, amount));
@@ -86,8 +95,9 @@ impl Worker {
             .evaluations
             .into_iter()
             .filter_map(|(id, result)| match result {
-                Evaluation::Ready(d) if d.changed() => Some(id),
-                Evaluation::Refresh(_) => Some(id),
+                Evaluation::Ready(d) if d.needs_observation() => Some(id),
+                Evaluation::Refresh(..) => Some(id),
+                Evaluation::Check(c) if c.due(at) => Some(id),
                 _ => None,
             });
         let errors = stream::iter(changes)
@@ -103,6 +113,9 @@ impl Worker {
             .buffer_unordered(8)
             .fold(0, |acc, n| async move { acc + n })
             .await;
+        if let Some(wallet_id) = page.recheck {
+            webhook::ensure_refresh(db, &wallet_id).await?;
+        }
         if errors > 0 {
             tracing::warn!(errors, "Standing observations deferred");
         }
@@ -120,7 +133,9 @@ impl Worker {
         let at = now();
         self.spend
             .retain(|_, (t, _)| *t <= at && at - *t < Duration::seconds(60));
-        let ids = candidates(&billing.db, namespace, at).await?;
+        let mut ids = candidates(&billing.db, namespace, at).await?;
+        // Even a late settlement can open a period after its receipt ages out.
+        ids.extend(binding.payer.iter().cloned());
         let mut ids: Vec<_> = ids.iter().map(String::as_str).collect();
         let offset = ids.partition_point(|id| *id <= self.after.as_str());
         ids.rotate_left(offset);

@@ -1026,6 +1026,8 @@ async fn exercise_stripe_purchase_route(
         .find(|r| r["provider_id"].as_str().unwrap().starts_with("re_"))
         .unwrap();
     assert_eq!(refund["decision"]["state"], "refused");
+    use crate::services::billing::sandbox_standing::pair_fixture;
+    pair_fixture::seed(&db, &[&owner]).await;
     let corrected = json!({"decision_id":Uuid::new_v4(), "action":"reverse_credits", "credits":20,"reason":"fixture verified unused amount"});
     assert_eq!(
         call(&app, &admin_token, Method::POST, &route, corrected.clone())
@@ -1039,6 +1041,7 @@ async fn exercise_stripe_purchase_route(
             .0,
         StatusCode::NO_CONTENT
     );
+    pair_fixture::assert_removed(&db, &[&owner]).await;
     assert_eq!(wallet_balance(&db, &owner).await, Credits::from_whole(80));
     let (_, history) = call(
         &app,

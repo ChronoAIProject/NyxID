@@ -124,6 +124,9 @@ pub struct CreditGrantResponse {
     pub service_limits: Vec<ServiceLimitResponse>,
     pub reclaimed: String,
     pub terminal_amount: String,
+    /// Exact net usage after all returns, including those sent to write-off.
+    #[schema(required = false)]
+    pub used: String,
     pub held: String,
     pub available: String,
     pub revoke_requested_at: Option<DateTime<Utc>>,
@@ -436,31 +439,29 @@ pub async fn revoke_grant(
     Path(grant_id): Path<String>,
 ) -> AppResult<Json<CreditGrantResponse>> {
     require_credit_grant_manager(&state, &auth_user).await?;
-    let before = state
-        .db
-        .collection::<CreditGrant>(crate::models::credit_grant::COLLECTION_NAME)
-        .find_one(doc! { "_id": &grant_id })
-        .await?
-        .ok_or_else(|| {
-            AppError::BadRequest("credit grant is not active or has an in-flight settlement".into())
-        })?;
-    let grant = if state.config.billing_allocations_enabled {
+    let deferred = state.config.billing_allocations_enabled;
+    let (grant, changed) = if deferred {
         billing::grants::request_revoke_grant(
             &state.db,
             &grant_id,
             Some(&auth_user.user_id.to_string()),
         )
-        .await?
+        .await
     } else {
-        billing::grants::revoke_grant_immediate(&state.db, &grant_id).await?
-    };
+        billing::grants::revoke_grant_immediate(&state.db, &grant_id).await
+    }
+    .map_err(|error| match error {
+        AppError::NotFound(_) => {
+            AppError::BadRequest("credit grant is not active or has an in-flight settlement".into())
+        }
+        other => other,
+    })?;
     audit_service::log_for_user(
         state.db.clone(),
         &auth_user,
-        if before.status == grant.status && before.revoke_requested_at == grant.revoke_requested_at
-        {
+        if !changed {
             "billing.credit_grant.reclaim_unchanged"
-        } else if grant.status == CreditGrantStatus::Revoked {
+        } else if !deferred || grant.status == CreditGrantStatus::Revoked {
             "billing.credit_grant.revoked"
         } else {
             "billing.credit_grant.reclaim_requested"
@@ -809,6 +810,7 @@ pub(super) fn grant_response(
         })
         .collect::<AppResult<Vec<_>>>()?;
     Ok(CreditGrantResponse {
+        used: grant.net_consumption()?.to_string(),
         id: grant.id,
         batch_id: grant.batch_id,
         schedule_id,

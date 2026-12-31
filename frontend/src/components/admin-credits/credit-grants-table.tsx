@@ -273,15 +273,17 @@ function AllocationAmounts({ grant }: { readonly grant: AdminCreditGrant }) {
   const held =
     grant.held ?? exactCredits(grant.reserved, grant.reserved_micros) ?? "0";
   const terminal = grant.terminal_amount ?? "0";
-  const used =
+  const used = grant.used ?? (
     grant.terminal_amount === undefined &&
     (grant.status === "expired" || grant.status === "revoked")
       ? null
       : decimalCredits(
           parseCredits(amount) -
             parseCredits(remaining) -
-            parseCredits(terminal) - parseCredits(grant.transferred_out ?? "0"),
-        );
+            parseCredits(terminal) -
+            parseCredits(grant.transferred_out ?? "0"),
+        )
+  );
   return (
     <dl className="min-w-0 whitespace-normal space-y-1 text-14 tabular-nums">
       {[

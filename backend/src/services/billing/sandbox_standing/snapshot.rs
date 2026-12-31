@@ -13,7 +13,7 @@ use crate::{
         usage_meter::COLLECTION_NAME as METER,
         user::COLLECTION_NAME as USERS,
     },
-    services::feature_flag_service as flags,
+    services::{feature_flag_service as flags, security_readiness_service},
 };
 use futures::TryStreamExt;
 use serde::Deserialize;
@@ -31,9 +31,17 @@ pub(super) struct Previous {
 pub(super) struct Decision {
     pub previous: Previous,
     pub answer: rules::Answer,
+    pub history: RestrictionHistory,
+    pub write_period: bool,
 }
 
 impl Decision {
+    pub fn needs_observation(&self) -> bool {
+        self.changed()
+            || self.write_period
+            || self.history.resolved_crossing(self.answer.reason).is_some()
+    }
+
     pub fn changed(&self) -> bool {
         self.answer.reason != self.previous.reason
             || self.answer.threshold.is_some() != self.previous.threshold.is_some()
@@ -41,12 +49,14 @@ impl Decision {
 }
 
 pub(super) enum Evaluation {
-    Ready(Decision),
-    Refresh(Box<BillingWallet>),
+    Ready(Box<Decision>),
+    Refresh(Box<BillingWallet>, Option<String>),
+    Check(Box<crossing::Check>),
     Unknown,
 }
 
 pub(super) struct Page {
+    pub recheck: Option<String>,
     pub evaluations: HashMap<String, Evaluation>,
     pub spend: HashMap<String, Credits>,
 }
@@ -102,7 +112,7 @@ async fn hourly(
     Ok(totals)
 }
 
-async fn unsupported_allowances(
+pub(in crate::services::billing) async fn unsupported_allowances(
     db: &Database,
     tx: &mut ClientSession,
     service: &str,
@@ -147,6 +157,7 @@ pub(super) async fn evaluate(
     owners: &[&str],
     at: DateTime<Utc>,
     cache: &HashMap<String, Credits>,
+    (payer, proof): (Option<&str>, Option<&crossing::Check>),
 ) -> AppResult<Page> {
     #[derive(Deserialize)]
     struct Person {
@@ -166,13 +177,16 @@ pub(super) async fn evaluate(
         .try_collect()
         .await?;
     let ids: Vec<_> = people.iter().map(|p| p.id.as_str()).collect();
-    let billed = flags::personal_batch_in_session(
+    let mut billed = flags::personal_batch_in_session(
         db,
         &ids,
         &[flags::BILLING_FLAG_KEY, flags::CMA_SANDBOX_BILLING_FLAG_KEY],
         Some(&mut *tx),
     )
     .await?;
+    if let Some(selected) = payer {
+        billed.retain(|id| id == selected);
+    }
     let mut wallets: HashMap<String, Document> = db
         .collection::<Document>(WALLETS)
         .find(doc! {"owner_id":{"$in":owners}})
@@ -211,10 +225,13 @@ pub(super) async fn evaluate(
             .collect();
         spend = hourly(db, tx, &missing, at).await?;
     }
+    let mut recheck = None;
     let mut evaluations = HashMap::new();
+    let mut periods_active = None;
     for &owner in owners {
         let mut evaluate_one = || -> AppResult<Evaluation> {
             let mut row = wallets.remove(owner).unwrap_or_default();
+            let history = RestrictionHistory::from_wallet(&row)?;
             let previous: Previous = match row.remove("cma_standing") {
                 Some(v) => bson::from_bson(v).map_err(|_| unknown())?,
                 None => Previous::default(),
@@ -233,29 +250,74 @@ pub(super) async fn evaluate(
                 if !row.contains_key("balance_credits") {
                     return Ok(Evaluation::Unknown);
                 }
+                let baseline = row
+                    .remove("cma_wallet_pair")
+                    .and_then(|v| bson::from_bson(v).ok());
                 let wallet: BillingWallet = bson::from_document(row).map_err(|_| unknown())?;
                 require_provisioned_wallet(&wallet)?;
-                if at.signed_duration_since(wallet.balance_synced_at) >= Duration::minutes(5) {
-                    return Ok(Evaluation::Refresh(Box::new(wallet)));
+                let mut plan = rules::plan_cma(
+                    at,
+                    &settings.service_id,
+                    &wallet,
+                    grants.get(owner).map_or(&[], Vec::as_slice),
+                )?;
+                if payer == Some(owner) {
+                    if let Some(check) =
+                        history.confirmation(at, &previous, &mut plan, &wallet, baseline, proof)?
+                    {
+                        return Ok(Evaluation::Check(check));
+                    }
+                } else if history.crossing.is_some() {
+                    return Ok(Evaluation::Unknown);
+                }
+                if plan.fresh_until(at).is_none() && at >= wallet.balance_synced_at {
+                    // Only a locally recovered candidate can get past confirmation
+                    // with a marker still present and no fresh proof.
+                    let cancel = history.crossing.map(|c| c.token);
+                    return Ok(Evaluation::Refresh(Box::new(wallet), cancel));
                 }
                 let spent = cache
                     .get(owner)
                     .or_else(|| spend.get(owner))
                     .ok_or_else(unknown)?;
-                rules::plan_cma(
-                    at,
-                    &settings.service_id,
-                    &wallet,
-                    grants.get(owner).map_or(&[], Vec::as_slice),
-                )?
-                .answer(at, *spent, limit, previous.threshold)?
+                let answer = plan.answer(at, *spent, limit, previous.threshold)?;
+                // Lago may still have been counting at the last positive refresh.
+                // Recheck even if no further usage or hints arrive.
+                if payer == Some(owner)
+                    && history.crossing.is_none()
+                    && answer.reason == Reason::Ok
+                    && at - wallet.balance_synced_at >= Duration::seconds(60)
+                {
+                    recheck = Some(wallet.id);
+                }
+                answer
             };
-            Ok(Evaluation::Ready(Decision { previous, answer }))
+            Ok(Evaluation::Ready(Box::new(Decision {
+                previous,
+                answer,
+                history,
+                write_period: false,
+            })))
         };
-        evaluations.insert(
-            owner.to_owned(),
-            evaluate_one().unwrap_or(Evaluation::Unknown),
-        );
+        let mut evaluation = evaluate_one().unwrap_or(Evaluation::Unknown);
+        if let Evaluation::Ready(decision) = &mut evaluation
+            && decision.history.needs_transition(decision.answer.reason)
+        {
+            // Share one activation read within this snapshot only. A worker
+            // preview never supplies evidence to the publishing transaction.
+            if periods_active.is_none() {
+                periods_active = Some(
+                    security_readiness_service::sandbox_finance_activated_in_session(db, tx)
+                        .await?,
+                );
+            }
+            decision.write_period = periods_active == Some(true);
+        }
+        evaluations.insert(owner.to_owned(), evaluation);
     }
-    Ok(Page { evaluations, spend })
+    Ok(Page {
+        evaluations,
+        spend,
+        recheck,
+    })
 }

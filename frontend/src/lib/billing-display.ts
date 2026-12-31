@@ -59,7 +59,7 @@ export type CreditField =
 export function knownTotal(
   rows: readonly BillingUsageRow[],
   field: CreditField,
-): { sum: bigint; unknown: number } {
+): { sum: bigint; unknown: number; unpricedReturn: boolean } {
   const exactField = field.replace(/_micros$/, "") as
     | "estimated_credits"
     | "wallet_credits"
@@ -67,12 +67,15 @@ export function knownTotal(
     | "allowance_credits";
   let sum = 0n;
   let unknown = 0;
+  let unpricedReturn = false;
   for (const row of rows) {
     const value = exactCredits(row[exactField], row[field]);
-    if (value === null) unknown += 1;
-    else sum += parseCredits(value);
+    if (value === null) {
+      unknown += 1;
+      if (row.quantity < 0) unpricedReturn = true;
+    } else sum += parseCredits(value);
   }
-  return { sum, unknown };
+  return { sum, unknown, unpricedReturn };
 }
 
 /** The exact decimal sum, or null when any row could not be priced. */
@@ -105,14 +108,20 @@ export function creditsSumLabel(
   }
   let sum = 0n;
   let unknown = 0;
+  let unpricedReturn = false;
   for (const field of fields) {
     const known = knownTotal(rows, field);
     sum += known.sum;
     unknown += known.unknown;
+    if (known.unpricedReturn) unpricedReturn = true;
   }
   const charged = rows.filter((row) => row.billable);
-  if (charged.length > 0 && unknown === charged.length * fields.length)
-    return { text: "Unavailable", partial: false, unknown };
+  // An unpriced return can reduce the sum, so the known part is no lower bound.
+  if (
+    (charged.length > 0 && unknown === charged.length * fields.length) ||
+    unpricedReturn
+  )
+    return { text: translateUi("Unavailable"), partial: false, unknown };
   const text = formatExactCredits(decimalCredits(sum));
   return unknown > 0
     ? { text: `≥\u00a0${text}`, partial: true, unknown }

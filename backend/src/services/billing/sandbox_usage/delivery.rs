@@ -11,7 +11,7 @@ use crate::{
     },
 };
 
-use super::{fleet::require_raw_financial_fleet, sandbox_runtime::METRICS};
+use super::{fleet::require_raw_financial_fleet_in_session, sandbox_runtime::METRICS};
 
 pub(in crate::services::billing) const RAW_ORIGIN: &str = "raw_usage_v2";
 
@@ -29,7 +29,7 @@ pub(in crate::services::billing) async fn can_publish_provider_balance(
     wallet: &BillingWallet,
     can_clear_existing_pending: bool,
 ) -> AppResult<bool> {
-    match require_raw_financial_fleet(db).await {
+    match require_raw_financial_fleet_in_session(db, session).await {
         Ok(()) => (),
         Err(AppError::SecurityReadinessUnavailable) => return Ok(false),
         Err(error) => return Err(error),

@@ -25,6 +25,7 @@ mod pricing;
 pub(super) mod provider;
 pub(crate) mod schema;
 mod settlement;
+pub(super) use settlement::{ApplicationPass, debit_payer};
 mod statement;
 pub(crate) mod summary;
 pub(crate) mod validation;

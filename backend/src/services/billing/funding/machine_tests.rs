@@ -764,9 +764,11 @@ async fn capped_machine_window_and_pending_reclaim_retain_evidence_boundary() {
         credits(3)
     );
     assert_eq!(reservation.total_reserved_credits, credits(7));
-    let pending = super::super::super::grants::request_revoke_grant(&db, "grant", Some("admin"))
-        .await
-        .unwrap();
+    let (pending, changed) =
+        super::super::super::grants::request_revoke_grant(&db, "grant", Some("admin"))
+            .await
+            .unwrap();
+    assert!(changed);
     assert!(pending.revoke_requested_at.is_some());
     let usage = usage(&db, "cap-window").await;
     assert!(

@@ -3,12 +3,47 @@ import {
   adminUsageResponseSchema,
   normalizeAdminUsageSearch,
   usageRangeError,
+  usageStatsSchema,
 } from "./admin-usage";
 import { metricLabel } from "./billing-metrics";
-import { usageFixture } from "@/test/admin-usage-fixture";
-import { usageStatsSchema } from "./admin-usage";
+import { usageFixture, usageStats } from "@/test/admin-usage-fixture";
 
 describe("admin usage contracts", () => {
+  it.each(["requests", "events", "input_tokens", "images"])(
+    "rejects a negative %s quantity alongside a Sandbox return",
+    (unit) => {
+      const quantities = { sandbox_cpu_millis_seconds: -10, [unit]: 0 };
+      expect(
+        usageStatsSchema.safeParse(usageStats({ quantities })).success,
+      ).toBe(true);
+      quantities[unit] = -1;
+      expect(
+        usageStatsSchema.safeParse(usageStats({ quantities })).success,
+      ).toBe(false);
+    },
+  );
+
+  it("accepts net returns in totals, services and account rankings while counting events", () => {
+    const response = usageFixture();
+    const correction = {
+      quantities: { sandbox_memory_mib_seconds: -50, sandbox_disk_gib_seconds: -10, new_unit: -1 },
+      gross_cost_micros: -20,
+      wallet_cost_micros: -12,
+      grant_cost_micros: -8,
+      allowance_cost_micros: 0,
+    };
+    for (const stats of [response.totals, ...response.by_service, ...response.ranking])
+      Object.assign(stats, correction);
+    const result = adminUsageResponseSchema.parse(response);
+    expect(result.ranking[0]).toMatchObject(correction);
+    for (const invalid of [
+      { requests: -1 }, { events: -1 },
+      { total_tokens: -1 }, { allowance_cost_micros: -1 },
+    ]) {
+      expect(usageStatsSchema.safeParse({ ...result.totals, ...invalid }).success).toBe(false);
+    }
+  });
+
   it("accepts older responses without image subsets while preserving reported totals", () => {
     const response = usageFixture();
     const { image_input_tokens, image_output_tokens, ...older } =

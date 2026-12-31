@@ -400,7 +400,29 @@ async fn standing_settings_require_active_receiver_preserve_omissions_and_allow_
     assert_eq!(unchanged.revision, 2);
     assert_eq!(unchanged.standing_receiver_client_id, Some(id));
     assert_eq!(unchanged.standing_low_limit_credits, limit);
+    let wallets = f.db.collection::<Document>(WALLETS);
+    let periods = vec![doc! {"start_ms":1_i64,"end_ms":2_i64}];
+    wallets
+        .update_one(
+            doc! {"owner_id":&f.owner},
+            doc! {"$set":{
+                "cma_crossing":{"at_ms":3_i64,"token":Uuid::new_v4().to_string()},
+                "cma_restrictions":periods.clone(),
+            }},
+        )
+        .await
+        .unwrap();
     let disabled = save(Some(None), Some(None), 2).await.unwrap();
+    let saved = wallets
+        .find_one(doc! {"owner_id":&f.owner})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!saved.contains_key("cma_crossing"));
+    assert_eq!(
+        saved.get("cma_restrictions"),
+        Some(&bson::to_bson(&periods).unwrap())
+    );
     assert_eq!(disabled.revision, 3);
     assert_eq!(disabled.standing_receiver_client_id, None);
     assert_eq!(disabled.standing_low_limit_credits, None);
