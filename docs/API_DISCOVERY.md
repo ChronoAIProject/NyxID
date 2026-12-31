@@ -624,6 +624,31 @@ NyxID owns attachment authorization, immutable drafts, approval and dispatch
 persistence. A fixture adapter exercises reuse without another production
 connector.
 
+### Read back a post with one photo
+
+The hosted `api-twitter` operation `get_tweet` reads `GET /tweets/{id}` on
+the selected connection. Request `post.fields=attachments,text,entities`,
+`expansions=author_id,attachments.media_keys` and `media.fields=media_key,type`.
+The operation forwards each field name as supplied. Existing `tweet.fields`,
+`user.fields` and `expansions` calls still work. A text-only post can omit
+attachments. The read returns the provider response, including any errors.
+
+A caller with the creation receipt and approved text can use
+`ExpectedXPhotoPost::matches` in the image publication adapter. Verification
+requires HTTP 200 without errors, the exact post ID, author ID and text,
+and exactly one saved media key in both `data.attachments.media_keys` and
+`includes.media`. The included item must be a `photo`. Only a trailing
+short link with a matching URL entity, character range and media key can be
+ignored. Missing evidence, denial or a mismatch leaves creation unverified.
+A failed read does not establish that the post was never created.
+
+Startup sync keeps the endpoint ID, publication and active state. The changed
+contract advances its operation generation once. Existing operation selections
+still refer to the same route. Exact approvals bound to the previous contract
+need a fresh approval. An older server can restore the previous fields on
+startup. Check the advertised fields before requesting media during a rolling
+upgrade and run startup sync on the new version after the last old server.
+
 ### Rich catalog metadata
 
 Catalog entries can include metadata to help AI agents understand what a service is and how it works:
