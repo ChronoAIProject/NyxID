@@ -1419,6 +1419,16 @@ async fn hire_tools_require_a_current_page_and_support_before_sharing() {
         send(&f, &auth, "new", &request).await,
         Err(Error::Unavailable)
     );
+    assert_eq!(
+        Box::pin(propose(
+            &f.state,
+            &f.chat,
+            "draft_workspace",
+            &json!({"plan":request["plan"]})
+        ))
+        .await,
+        Err(Error::Unavailable)
+    );
     assert!(send(&f, &auth, "legacy", &hire()).await.is_ok());
     assert_eq!(
         plans::get(&f.state, &auth, id).await.unwrap()["status"],
@@ -1553,6 +1563,58 @@ async fn hire_two_specialists_in_one_click_keeps_the_persons_access_choices_priv
     assert_eq!(r.agents.len(), 2);
     assert_eq!(r.departments[0]["members"].as_array().unwrap().len(), 4);
     assert_eq!(r.place["revision"], 1);
+}
+
+#[tokio::test]
+async fn private_nyxbot_hire_access_keeps_the_draft_read_budget() {
+    use mongodb::event::{EventHandler, command::CommandEvent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (mut f, _) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    studio(&f, &records);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let observed = crate::test_utils::connect_transaction_test_database_with_command_handler(
+        "hire_reads",
+        EventHandler::callback(move |event| {
+            if let CommandEvent::Started(e) = event
+                && matches!(
+                    e.command_name.as_str(),
+                    "find" | "aggregate" | "getMore" | "count" | "distinct"
+                )
+            {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        }),
+    )
+    .await;
+    f.state.db = observed.client().database(f.state.db.name());
+    let mut totals = Vec::new();
+    for choices in [
+        json!({}),
+        json!({"access":"owner"}),
+        json!({"tools":"read"}),
+        json!({"access":"department","tools":"read_and_create"}),
+    ] {
+        let mut args = json!({"plan":hire()["plan"]});
+        args["plan"]["agents"][0]
+            .as_object_mut()
+            .unwrap()
+            .extend(choices.as_object().unwrap().clone());
+        reads.store(0, Ordering::Relaxed);
+        let (reply, error) = Box::pin(crate::handlers::assistant_team::execute_tool(
+            &f.state,
+            &f.chat,
+            "nyxid__draft_workspace",
+            &args,
+        ))
+        .await;
+        assert!(!error, "{reply}");
+        totals.push(reads.load(Ordering::Relaxed));
+    }
+    println!("Draft reads for defaults, owner, read and department: {totals:?}");
+    assert!(totals[0] > 0 && totals[1..].iter().all(|count| *count <= totals[0]));
 }
 
 #[tokio::test]

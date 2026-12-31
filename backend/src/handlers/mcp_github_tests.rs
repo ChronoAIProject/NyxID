@@ -53,6 +53,67 @@ fn repo(mut args: Value) -> Value {
     args
 }
 
+#[tokio::test]
+async fn private_workspace_search_with_github_fits_the_chat_budget() {
+    use crate::services::feature_flag_service as flags;
+
+    let (f, _server, auth) = Box::pin(github("api-github")).await;
+    let db = &f.state.db;
+    for key in [
+        flags::NYXAGENT_ENGINE_FLAG_KEY,
+        flags::ASSISTANT_GUILD_FLAG_KEY,
+        flags::WORKSPACES_FLAG_KEY,
+        flags::WORKSPACE_SETUP_FLAG_KEY,
+    ] {
+        flags::set_platform_override(
+            db,
+            key,
+            &flags::FlagTarget::User(f.owner.clone()),
+            true,
+            &f.owner,
+        )
+        .await
+        .unwrap();
+    }
+    let now = bson::DateTime::now();
+    db.collection::<bson::Document>(crate::models::guild_share::COLLECTION_NAME)
+        .insert_one(doc! {
+            "_id":"share", "user_id":&f.owner, "agent_id":&f.chat.agent_id,
+            "runtime_id":"runtime", "workspace_id":"workspace", "member_id":"member", "remote_id":"agent",
+            "desired":true, "status":"active", "tools":"read_and_create", "may_be_live":true,
+            "generation":1_i64, "observed_generation":1_i64, "created_at":now, "updated_at":now
+        })
+        .await.unwrap();
+    let create = "nyxid__guild_create_work";
+    let mut misses = Vec::new();
+    for (query, expected, limit) in [
+        ("create a new agent", "nyxid__spawn_subagent", 1),
+        ("add an agent", "nyxid__draft_workspace", 3),
+        ("issue", create, 3),
+        ("create_issue", "personal__create_issue", 1),
+        ("give work to", create, 3),
+        ("ask an agent to do", create, 3),
+        (
+            "Which tools can you use to hand work to an agent in a workspace?",
+            create,
+            3,
+        ),
+    ] {
+        let response = direct_call(&f, &auth, "nyx__search_tools", json!({"query":query})).await;
+        let found = result(response, false).await;
+        let names: Vec<_> = found["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        if !names.iter().take(limit).any(|&name| name == expected) {
+            misses.push(format!("{query:?} expected {expected}, got {names:?}"));
+        }
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+}
+
 async fn error_text(response: Response) -> String {
     let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
         .await
