@@ -197,7 +197,10 @@ in saved order, and returns the existing optional absence when unavailable.
 
 ## Availability and pools
 
-Implicit resolution filters an exact selection before ranking. A legacy
+Implicit resolution filters an exact selection before ranking. Unpinned
+non-shared requests try the personal tier first. Organization discovery
+runs only if no personal route succeeds, using the same membership and
+scope rules without retrying personal credentials. A legacy
 personal connection can only displace an organization candidate, so no
 legacy lookup is needed when all candidates are personal.
 

@@ -280,6 +280,61 @@ async fn unrelated_custom_singletons_do_not_compete() {
 }
 
 #[tokio::test]
+async fn implicit_personal_success_defers_organization_inventory_until_needed() {
+    use mongodb::event::{EventHandler, command::CommandEvent};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let mut f = orchestrator_fixture("implicit_inventory").await;
+    let c = catalog(&f).await;
+    let owner = org(&f).await;
+    let personal = connection(&f, &f.owner, "personal", Some(&c)).await;
+    let fallback = connection(&f, &owner, "organization", Some(&c)).await;
+    let scans = Arc::new(AtomicUsize::new(0));
+    let observed = scans.clone();
+    let mut options =
+        mongodb::options::ClientOptions::parse(test_utils::selected_test_database_uri())
+            .await
+            .unwrap();
+    options.command_event_handler = Some(EventHandler::callback(move |event| {
+        if let CommandEvent::Started(event) = event
+            && event.command.get_str("find") == Ok("user_services")
+            && let Ok(filter) = event.command.get_document("filter")
+            && filter.get_str("user_id") == Ok(owner.as_str())
+            && filter.contains_key("catalog_service_id")
+        {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    f.state.db = mongodb::Client::with_options(options)
+        .unwrap()
+        .database(f.state.db.name());
+    let mut auth = f.auth.clone();
+    auth.assistant_chat = Some(Arc::new(f.chat.clone()));
+    let resolve = async || {
+        Box::pin(resolution::resolve_implicit_for_request(
+            &f.state, &auth, &c, None,
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .user_service_id
+    };
+    assert_eq!(resolve().await, personal);
+    assert_eq!(scans.load(Ordering::SeqCst), 0);
+    f.state
+        .db
+        .collection::<Document>("user_services")
+        .update_one(doc! {"_id": &personal}, doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    assert_eq!(resolve().await, fallback);
+    assert_eq!(scans.load(Ordering::SeqCst), 1);
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn personal_priority_stops_only_at_an_eligible_target() {
     use mongodb::event::{EventHandler, command::CommandEvent};
     use std::sync::{Arc, Mutex};

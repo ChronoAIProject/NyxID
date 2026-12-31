@@ -45,49 +45,71 @@ pub async fn resolve_implicit_for_request(
         .org_agent_access
         .as_ref()
         .and_then(|access| access.shared());
-    let mut rows: Vec<UserService> = if let Some(shared) = shared {
-        shared.catalog_connections(catalog, inference_catalog)
-    } else {
-        let memberships = crate::services::org_service::list_memberships_for_member(
-            &state.db,
-            &chat.user_id,
-            false,
-        )
-        .await?;
-        let rows =
-        crate::services::user_service_service::list_user_services_with_sources_selected_in_group(
-            &state.db,
-            &chat.user_id,
-            false,
-            false,
-            &memberships,
-            crate::services::user_service_service::ServiceSelection {
-                ids: None,
-                catalog_service_id: Some(catalog),
-            },
-        )
-        .await?;
-        rows.into_iter()
-            .filter(|row| {
-                !matches!(
-                    row.source,
-                    crate::services::user_service_service::CredentialSource::Org {
-                        allowed: false,
-                        ..
-                    }
-                ) && (chat.turn_live || row.service.user_id == chat.user_id)
-                    && (auth.allow_all_services
-                        || auth.allowed_service_ids.contains(&row.service.id)
-                        || inference_catalog)
-            })
-            .map(|row| row.service)
-            .collect()
-    };
     let selected = selection::selected(&state.db, chat).await?;
     let selected_id = selected
         .as_ref()
         .and_then(|row| row.get_str("connection_id").ok());
-    let selection_applies = selected.as_ref().is_some_and(|selection| {
+    // Exact selections may name an organization and shared callers have
+    // a dedicated resolver. Only unpinned calls can defer the second tier.
+    let defer_org = shared.is_none() && selected_id.is_none();
+    let eligible = |row: &UserService| {
+        (chat.turn_live || row.user_id == chat.user_id)
+            && (auth.allow_all_services
+                || auth.allowed_service_ids.contains(&row.id)
+                || inference_catalog)
+    };
+    let rows = if let Some(shared) = shared {
+        shared.catalog_connections(catalog, inference_catalog)
+    } else {
+        let memberships = if defer_org || !chat.turn_live {
+            Vec::new()
+        } else {
+            crate::services::org_service::list_memberships_for_member(
+                &state.db,
+                &chat.user_id,
+                false,
+            )
+            .await?
+        };
+        catalog_candidates(
+            &state.db,
+            &chat.user_id,
+            Some(catalog),
+            &memberships,
+            eligible,
+        )
+        .await?
+    };
+    let resolve =
+        |rows| resolve_implicit_tier(state, auth, chat, catalog, request, selected.as_ref(), rows);
+    let resolved = Box::pin(resolve(rows)).await?;
+    if resolved.is_some() || !defer_org || !chat.turn_live {
+        return Ok(resolved);
+    }
+    let memberships =
+        crate::services::org_service::list_memberships_for_member(&state.db, &chat.user_id, false)
+            .await?;
+    let rows =
+        user_service_service::organization_catalog_candidates(&state.db, &memberships, catalog)
+            .await?;
+    Box::pin(resolve(eligible_services(rows, eligible))).await
+}
+
+async fn resolve_implicit_tier(
+    state: &crate::AppState,
+    auth: &crate::mw::auth::AuthUser,
+    chat: &acks::ChatAuthority,
+    catalog: &str,
+    request: Option<HttpResolutionRequest<'_>>,
+    selected: Option<&Document>,
+    mut rows: Vec<UserService>,
+) -> AppResult<Option<proxy_service::UserServiceResolution>> {
+    let shared = auth
+        .org_agent_access
+        .as_ref()
+        .and_then(|access| access.shared());
+    let selected_id = selected.and_then(|row| row.get_str("connection_id").ok());
+    let selection_applies = selected.is_some_and(|selection| {
         selection.get_str("catalog_service_id") == Ok(catalog)
             || selection
                 .get_document("operation")
@@ -195,6 +217,46 @@ pub async fn resolve_implicit_for_request(
     Ok(None)
 }
 
+fn eligible_services(
+    rows: Vec<user_service_service::UserServiceWithSource>,
+    eligible: impl Fn(&UserService) -> bool,
+) -> Vec<UserService> {
+    rows.into_iter()
+        .filter(|row| {
+            !matches!(
+                row.source,
+                user_service_service::CredentialSource::Org { allowed: false, .. }
+            )
+        })
+        .map(|row| row.service)
+        .filter(eligible)
+        .collect()
+}
+
+async fn catalog_candidates(
+    db: &Database,
+    owner: &str,
+    catalog: Option<&str>,
+    memberships: &[crate::models::org_membership::OrgMembership],
+    eligible: impl Fn(&UserService) -> bool,
+) -> AppResult<Vec<UserService>> {
+    let rows = user_service_service::list_user_services_with_sources_selected_in_group(
+        db,
+        owner,
+        false,
+        false,
+        memberships,
+        user_service_service::ServiceSelection {
+            ids: None,
+            catalog_service_id: catalog,
+        },
+    )
+    .await?;
+    Ok(eligible_services(rows, |row| {
+        row.catalog_service_id.as_deref() == catalog && eligible(row)
+    }))
+}
+
 /// Exact selections have already been handled. Only candidates preceding
 /// the proposed service can affect this decision. Authorization of the
 /// operation and the final dispatch are independent of discovery.
@@ -205,30 +267,14 @@ pub(super) async fn priority_candidates(
     eligible: impl Fn(&UserService) -> bool,
 ) -> AppResult<Vec<UserService>> {
     let load = async |memberships: &[crate::models::org_membership::OrgMembership]| {
-        let rows = user_service_service::list_user_services_with_sources_selected_in_group(
+        catalog_candidates(
             db,
             owner,
-            false,
-            false,
+            target.catalog_service_id.as_deref(),
             memberships,
-            user_service_service::ServiceSelection {
-                ids: None,
-                catalog_service_id: target.catalog_service_id.as_deref(),
-            },
+            &eligible,
         )
-        .await?;
-        Ok::<Vec<_>, AppError>(
-            rows.into_iter()
-                .filter(|row| {
-                    !matches!(
-                        row.source,
-                        user_service_service::CredentialSource::Org { allowed: false, .. }
-                    )
-                })
-                .map(|row| row.service)
-                .filter(|row| row.catalog_service_id == target.catalog_service_id && eligible(row))
-                .collect(),
-        )
+        .await
     };
 
     let mut candidates = if target.user_id == owner {
