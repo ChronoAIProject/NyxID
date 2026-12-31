@@ -364,6 +364,18 @@ struct Commands {
 }
 
 impl Commands {
+    fn read_count(&self) -> usize {
+        self.started
+            .iter()
+            .filter(|(_, cmd)| {
+                matches!(
+                    cmd.split_once(' ').map(|(name, _)| name),
+                    Some("find" | "aggregate" | "getMore" | "count" | "distinct")
+                )
+            })
+            .count()
+    }
+
     fn observe(&mut self, event: CommandEvent) {
         if self.sent {
             return;
@@ -932,6 +944,11 @@ async fn platform_model_case(change: Option<ModelChange>) {
 
 fn verify_route_reads(observed: &Commands, first: bool) {
     assert!(observed.sent && observed.pending.is_empty());
+    // This single-price fixture starts at 167 reads, then 155 per repeat.
+    assert!(
+        observed.read_count() <= if first { 157 } else { 145 },
+        "{observed:?}"
+    );
     let ops = &observed.started;
     let index = |from: usize, name: &str| {
         from + ops[from..]
