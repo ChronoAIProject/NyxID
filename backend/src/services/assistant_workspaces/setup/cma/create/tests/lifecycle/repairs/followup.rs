@@ -1,7 +1,9 @@
 use super::*;
 use crate::services::{
+    assistant_cma_admission::CmaDispatchPermit,
     assistant_cma_gateway::{CatalogCmaGateway, workspace::Links},
     assistant_cma_reservation_recovery::recover_one,
+    service_dispatch_guard::ServiceDispatchGuard,
 };
 
 async fn before_reservation(t: &Case, retry: bool) -> Proposal {
@@ -76,56 +78,70 @@ async fn cancellation_fences_a_late_reservation_and_reacquisition() {
     }
 }
 
-#[tokio::test]
-async fn stop_after_reservation_withdraws_exactly_the_undispatched_generation() {
+async fn reserve(t: &Case, h: &Proposal) -> (CmaDispatchPermit, reqwest::Request) {
     use crate::services::{
         assistant_cma_admission::admit, assistant_cma_gateway::CmaGateway, proxy_service,
         service_dispatch_registry::Personal,
     };
+    let (run, _) = parts(h).unwrap();
+    let ticket = Ticket::lease(h, run, 1, t.p);
+    let (_, payload) = store::open(&t.state, h, 1).await.unwrap();
+    let links = Links::setup(&t.state, &Session(t.p)).await.unwrap();
+    let service = links.gateway.service_id(&h.user_id).await.unwrap();
+    let state = &t.state;
+    let config = &state.config;
+    let policy = crate::mw::rate_limit::PlatformUserRateLimitPolicy::new(
+        config.platform_service_rate_limit_per_second,
+        config.platform_service_rate_limit_burst,
+    );
+    let target = proxy_service::resolve_proxy_target(
+        &state.db,
+        &state.encryption_keys,
+        &h.user_id,
+        &service,
+        policy,
+    )
+    .await
+    .unwrap();
+    let headers = [
+        ("Idempotency-Key".into(), run.steps[1].key.clone()),
+        ("Content-Type".into(), "application/json".into()),
+    ];
+    let permit = Box::pin(admit(
+        &state.db,
+        &state.encryption_keys,
+        &state.jwt_keys,
+        config,
+        &h.user_id,
+        Personal::Setup(&links.gateway, &ticket),
+        &target,
+        "POST",
+        "/api/v1/agents",
+        None,
+        payload["wire"].as_str().unwrap().as_bytes(),
+        &headers,
+        false,
+    ))
+    .await
+    .unwrap();
+    let request = reqwest::Client::new()
+        .post(format!("{}/api/v1/agents", t.server.uri()))
+        .header("Idempotency-Key", run.steps[1].key.as_str())
+        .header("Content-Type", "application/json")
+        .body(payload["wire"].as_str().unwrap().to_owned())
+        .build()
+        .unwrap();
+    (permit, request)
+}
+
+#[tokio::test]
+async fn stop_after_reservation_withdraws_exactly_the_undispatched_generation() {
     for retry in [false, true] {
         let t = Box::pin(Case::new()).await;
         let h = Box::pin(before_reservation(&t, retry)).await;
         let (run, _) = parts(&h).unwrap();
-        let ticket = Ticket::lease(&h, run, 1, t.p);
-        let (_, payload) = store::open(&t.state, &h, 1).await.unwrap();
-        let links = Links::setup(&t.state, &Session(t.p)).await.unwrap();
-        let service = links.gateway.service_id(&h.user_id).await.unwrap();
         let state = &t.state;
-        let config = &state.config;
-        let policy = crate::mw::rate_limit::PlatformUserRateLimitPolicy::new(
-            config.platform_service_rate_limit_per_second,
-            config.platform_service_rate_limit_burst,
-        );
-        let target = proxy_service::resolve_proxy_target(
-            &state.db,
-            &state.encryption_keys,
-            &h.user_id,
-            &service,
-            policy,
-        )
-        .await
-        .unwrap();
-        let headers = [
-            ("Idempotency-Key".into(), run.steps[1].key.clone()),
-            ("Content-Type".into(), "application/json".into()),
-        ];
-        let _permit = Box::pin(admit(
-            &state.db,
-            &state.encryption_keys,
-            &state.jwt_keys,
-            config,
-            &h.user_id,
-            Personal::Setup(&links.gateway, &ticket),
-            &target,
-            "POST",
-            "/api/v1/agents",
-            None,
-            payload["wire"].as_str().unwrap().as_bytes(),
-            &headers,
-            false,
-        ))
-        .await
-        .unwrap();
+        let _reserved = Box::pin(reserve(&t, &h)).await;
         let leased = load(state, t.p, &h.id).await.unwrap();
         let (reserved, c) = parts(&leased).unwrap();
         assert_eq!(reserved.steps[1].attempted_at, run.steps[1].attempted_at);
@@ -138,6 +154,7 @@ async fn stop_after_reservation_withdraws_exactly_the_undispatched_generation() 
         assert_eq!(c.sandbox_generation, Some(pending.sandbox_generation));
         assert_eq!(pending.submission_generation, i64::from(retry));
         assert!(pending.first_dispatched_at.is_none());
+        assert!(!pending.credential_refusal);
         assert_eq!(pending.submission_state, "pending");
         let v = Box::pin(get(state, t.p, &h.id, true)).await.unwrap();
         assert_eq!(v["status"], "cancelled");
@@ -288,6 +305,61 @@ async fn invalid_cancel_replies_neither_identify_an_agent_nor_prove_absence() {
         assert!(v["agent_id"].is_null());
     }
     t.assert_no_permission();
+}
+
+#[tokio::test]
+async fn withdrawing_a_retry_after_lost_reply_and_409_does_not_prove_absence() {
+    let t = Box::pin(Case::new()).await;
+    t.remote.lock().unwrap().lose_creation = true;
+    let id = Box::pin(t.new_box()).await;
+    t.refuse_credentials(409, false, 1).await;
+    assert_eq!(t.tick(&id).await["action"], "sign_in");
+    let h = t.leased(&id, doc! {}).await;
+    assert!(!parts(&h).unwrap().1.credential_retry);
+    let _reserved = Box::pin(reserve(&t, &h)).await;
+    let pending = t.creation_row(&id).await;
+    assert!(pending.first_dispatched_at.is_none());
+    assert_eq!(pending.submission_generation, 1);
+    let v = Box::pin(get(&t.state, t.p, &id, true)).await.unwrap();
+    assert_eq!(v["reason"], "creation_cancellation_unavailable");
+    assert_eq!(v["check_first"], true);
+    assert_eq!(t.initial().await["slot"]["used"], 0);
+    assert_eq!(t.agent_posts().await.len(), 2);
+    t.assert_no_permission();
+}
+
+#[tokio::test]
+async fn exact_422_observed_after_stop_only_resolves_known_attempts() {
+    for (lost, retry) in [(false, false), (false, true), (true, true)] {
+        let t = Box::pin(Case::new()).await;
+        let h = if lost {
+            t.remote.lock().unwrap().lose_creation = true;
+            let id = Box::pin(t.new_box()).await;
+            t.refuse_credentials(409, false, 1).await;
+            assert_eq!(t.tick(&id).await["action"], "sign_in");
+            t.leased(&id, doc! {}).await
+        } else {
+            Box::pin(before_reservation(&t, retry)).await
+        };
+        let (permit, mut request) = Box::pin(reserve(&t, &h)).await;
+        t.refuse_credentials(422, false, 1).await;
+        permit.prepare_request(&mut request).await.unwrap();
+        let reply = reqwest::Client::new().execute(request).await.unwrap();
+        assert_eq!(reply.status().as_u16(), 422);
+        // Delay delivery to the admission observer until Stop has committed.
+        let v = Box::pin(get(&t.state, t.p, &h.id, true)).await.unwrap();
+        assert_eq!(v["slot_reason"], HELD);
+        assert_eq!(v["check_first"], true);
+        let _reply = permit.observe_response(reply).await.unwrap();
+        let after = Box::pin(get(&t.state, t.p, &h.id, false)).await.unwrap();
+        assert!(after["slot_reason"].is_null());
+        assert_eq!(after["check_first"], lost);
+        assert_eq!(after["reason"].is_null(), !lost);
+        let row = t.creation_row(&h.id).await;
+        assert!(row.audited_refusals.contains("connection_required"));
+        assert_eq!(row.credential_refusal, !lost);
+        t.assert_no_permission();
+    }
 }
 
 #[tokio::test]

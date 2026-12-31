@@ -675,8 +675,9 @@ releases the place during sign-in. Each retry must acquire the place again.
 Reserving or reacquiring the place writes its generation to the live leased
 job in the same transaction as the Sandbox and creation journal. A stop
 that commits first blocks reservation. A stop that follows reservation can
-withdraw the undispatched journal. Only dispatch records a send and consumes
-the credential retry flag.
+withdraw the undispatched journal. Withdrawing a retry after a legacy 409
+leaves any earlier lost reply unresolved. Only dispatch records a send and
+consumes the credential retry flag.
 If another creation occupies it, retry with backoff until the place is free
 or the original 24 hours end. For a covered key, keep the place until CMA
 confirms the outcome, even after cancellation. A pending creation with no
@@ -687,13 +688,15 @@ was refused for missing credentials before admission and no place remains
 held, return `cancelled` with no reason and `check_first: false`. The person
 can confirm again with a new key. A later credential refusal cannot resolve
 an earlier lost reply. Keep `check_first: true` while the outcome is uncertain.
-If background recovery later proves absence for the covered key, job detail
-and history derive the same certain result from the settled journal and
-released Sandbox generation. The stored stop stays unchanged. Neither read
-contacts CMA. An inventory release alone cannot prove absence. While a
-cancelled job still holds the place, the open progress view reads it once
-a minute for up to 15 reads. It stops when the place is released or the
-view closes. A longer server retry delay takes precedence.
+After cancellation or expiry, job detail and history can confirm absence
+from the exact journal and released Sandbox generation. The evidence can
+come from a covered outcome or a late uncovered credential refusal that
+accounts for every send. The stored stop or expiry stays unchanged. Neither
+read contacts CMA. An inventory release alone cannot prove absence.
+While a cancelled or expired job still holds the place, the open progress
+view reads it once a minute for up to 15 reads. It stops when the place is
+released, the Sandbox is bound or the view closes. A longer server retry
+delay takes precedence.
 
 The job stores the confirming session ID. Before each call, check the live
 session, including revocation and MFA. Recheck the exact agent and active

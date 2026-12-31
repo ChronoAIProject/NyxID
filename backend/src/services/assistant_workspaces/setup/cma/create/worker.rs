@@ -67,8 +67,17 @@ pub(super) async fn evidence(db: &Database, h: &Proposal, payload: &Value) -> Re
             row.cma_agent_id.filter(|id| remote(id).is_ok()),
         ));
     }
+    let proof = match row.covered_key.as_deref() {
+        Some(key) => !key.is_empty(),
+        None => {
+            row.credential_refusal
+                && row.operation_id.is_none()
+                && row.first_dispatched_at.is_some()
+                && c.sandbox_generation == Some(row.sandbox_generation)
+        }
+    };
     if !row.creates_sandbox
-        || row.covered_key.as_deref().is_none_or(str::is_empty)
+        || !proof
         || row.submission_state != "confirmed_not_created"
         || row.released_by_inventory
     {
@@ -258,7 +267,7 @@ pub(super) async fn create(
         }
         Box::pin(ctx.links.submit(key, wire, ticket)).await?
     };
-    let earlier_unknown = run.steps[1].attempted_at.is_some() && !c.credential_retry;
+    let earlier_unknown = ticket.earlier_creation_uncertain;
     let (operation, agent) = match receipt(&value, op, status) {
         Err(Error::Reason(_, SIGN_IN)) => {
             set.extend(
@@ -480,8 +489,10 @@ async fn settle(state: &AppState, p: Person, id: &str) -> Result<()> {
         .as_str()
         .ok_or(Error::Changed)?;
     let row = journal(&state.db, &h, wire, deployment).await?;
+    let no_unknown_send = run.steps[1].attempted_at.is_none() || c.credential_retry;
     let confirmed = if let Some(r) = row.as_ref().filter(|r| r.first_dispatched_at.is_none()) {
-        admission::withdraw_pending(&state.db, r).await.is_ok()
+        // Withdrawal releases this generation even if an older send is unresolved.
+        admission::withdraw_pending(&state.db, r).await.is_ok() && no_unknown_send
     } else {
         let links = Links::setup(state, &Session(p)).await?;
         if deployment != links.deployment {
@@ -532,9 +543,8 @@ async fn settle(state: &AppState, p: Person, id: &str) -> Result<()> {
                 Err(_) => false,
             }
         } else {
-            // Dispatch clears this flag in the same transaction as attempted_at.
-            // Only the stopped job can prove that every send was refused.
-            run.steps[1].attempted_at.is_none() || c.credential_retry
+            // Dispatch clears credential_retry in the same transaction as attempted_at.
+            no_unknown_send
         }
     };
     if confirmed && run.stopped {

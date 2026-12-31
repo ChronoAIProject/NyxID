@@ -486,6 +486,7 @@ async fn store_creation_in_session(
         .ok_or_else(drift)?;
     next.submission_state = "pending".into();
     next.released_by_inventory = false;
+    next.credential_refusal = false;
     next.request_ciphertext = candidate.request_ciphertext.clone();
     next.request_context_version = candidate.request_context_version;
     next.recovery_checked_at = None;
@@ -852,6 +853,14 @@ async fn change_with_ticket(
             let mut next = current.clone();
             let mut next_parent = parent.clone();
             apply_creation_change(&mut next, &mut next_parent, change)?;
+            // Stop can win before the worker saves the sign-in wait. Keep
+            // this proof with the release, separate from the key's audit history.
+            if let CreationChange::Refused { evidence: RefusalEvidence::ThisAttempt, status: 422, code } = change
+                && code == "connection_required"
+                && ticket.is_some_and(|t| !t.earlier_creation_uncertain)
+            {
+                next.credential_refusal = true;
+            }
             if matches!(
                 change,
                 CreationChange::Dispatch | CreationChange::Receipt(_) | CreationChange::NoResource | CreationChange::WithdrawPending | CreationChange::Refused { .. }
@@ -1178,6 +1187,7 @@ pub(crate) async fn admit<'a>(
                 .as_ref()
                 .map_or(0, |row| row.submission_generation),
             audited_refusals: Default::default(),
+            credential_refusal: false,
             recovery_checked_at: None,
             first_dispatched_at: None,
             request_ciphertext: Some(request_ciphertext.clone()),
@@ -2543,6 +2553,7 @@ mod tests {
             revision: 0,
             submission_generation: 0,
             audited_refusals: Default::default(),
+            credential_refusal: false,
             recovery_checked_at: None,
             first_dispatched_at: None,
             request_ciphertext: Some(vec![1, 2, 3]),

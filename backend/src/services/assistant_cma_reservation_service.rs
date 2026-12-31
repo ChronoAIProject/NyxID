@@ -851,6 +851,7 @@ mod tests {
             revision: 4,
             submission_generation: 0,
             audited_refusals: Default::default(),
+            credential_refusal: false,
             recovery_checked_at: None,
             first_dispatched_at: None,
             request_ciphertext: Some(vec![4, 5, 6]),

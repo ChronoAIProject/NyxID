@@ -929,6 +929,7 @@ pub(crate) struct Ticket {
     filter: Document,
     observed: Option<String>,
     attempted_at: Option<bson::DateTime>,
+    pub(crate) earlier_creation_uncertain: bool,
     appointment_epoch: Option<i64>,
     slot: usize,
     person: Person,
@@ -951,6 +952,8 @@ impl Ticket {
             filter,
             observed: None,
             attempted_at: run.steps[slot].attempted_at,
+            earlier_creation_uncertain: run.steps[slot].attempted_at.is_some()
+                && !head.cma.as_ref().is_some_and(|c| c.credential_retry),
             appointment_epoch: (run.steps[slot].kind == "coordinator").then_some(run.epoch),
             slot,
             person,

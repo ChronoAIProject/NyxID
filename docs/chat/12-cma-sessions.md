@@ -545,8 +545,12 @@ of a submission releases the place on HTTP 422 with numeric `status` 422,
 `code` equal to `connection_required` and `services` exactly
 `["cma-credentials"]`. Each of `id`, `operation_id`, `agent_id` and
 `sandbox_id` must be absent or null. This proves only that attempt was
-refused. After an earlier lost reply the place remains held. A retry after
-release uses the original key and bytes and must reacquire the place.
+refused. A replay after a lost reply cannot release that reservation on a
+422. A retry after release uses the original key and bytes and must reacquire
+the place. For the workspace form, the release transaction records a
+credential refusal as proof for this generation only when the job had no
+earlier uncertain send. Reacquiring clears that proof. The audit history
+spans generations and cannot establish absence.
 
 CMA's authentication layer can mark a pre-handler store failure on a
 slot-allocating `POST /api/v1/agents` or `POST /api/v1/sandboxes`.

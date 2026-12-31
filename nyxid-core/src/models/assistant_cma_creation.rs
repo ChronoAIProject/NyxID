@@ -43,6 +43,9 @@ pub struct AssistantCmaCreation {
     /// Recognized form refusal codes already audited across retries of this key.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub audited_refusals: BTreeSet<String>,
+    /// Exact credential refusal for this submission, with no earlier uncertain send.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub credential_refusal: bool,
     #[serde(default, with = "crate::models::bson_datetime::optional")]
     pub recovery_checked_at: Option<DateTime<Utc>>,
     #[serde(default, with = "crate::models::bson_datetime::optional")]
@@ -93,6 +96,7 @@ mod tests {
             revision: 0,
             submission_generation: 0,
             audited_refusals: BTreeSet::new(),
+            credential_refusal: false,
             recovery_checked_at: Some(Utc::now()),
             first_dispatched_at: Some(Utc::now()),
             request_ciphertext: Some(vec![1, 2, 3]),
@@ -104,6 +108,7 @@ mod tests {
         assert!(!document.contains_key("audited_refusals"));
         let legacy: AssistantCmaCreation = mongodb::bson::from_document(document.clone()).unwrap();
         assert!(legacy.audited_refusals.is_empty());
+        assert!(!legacy.credential_refusal);
         assert!(document.get("request_ciphertext").is_some());
         for key in [
             "created_at",
