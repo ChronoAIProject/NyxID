@@ -451,7 +451,21 @@ pub async fn initiate_oauth_connect(
     .await?;
     let connection_id = flow_key.as_ref().and_then(|key| key.connection_id.clone());
 
-    let initiate_result = user_token_service::initiate_oauth_connect(
+    let image_request = if flow_kind == Some(OAuthFlowKind::ChatConnect)
+        && scope_override.as_ref().is_some_and(|scopes| {
+            scopes
+                .iter()
+                .any(|s| matches!(s.as_str(), "media" | "media.write"))
+        })
+        && let (Some(service_id), Some(key)) = (query.key_id.as_deref(), flow_key.as_ref())
+        && key.status == "active"
+    {
+        super::login_client_context::require_first_party_human(&auth_user)?;
+        Some((service_id, key))
+    } else {
+        None
+    };
+    let initiate_result = user_token_service::initiate_oauth_connect_with_audit(
         &state.db,
         &state.encryption_keys,
         &state.config.base_url,
@@ -465,6 +479,8 @@ pub async fn initiate_oauth_connect(
         None,
         flow_kind,
         query.app_return_uri.as_deref(),
+        None,
+        image_request,
     )
     .await?;
 
@@ -1739,6 +1755,15 @@ async fn fail_callback_placeholders(
     owner_id: &str,
     error_message: &str,
 ) -> AppResult<u64> {
+    if let Some(consent) = &oauth_state.image_consent {
+        return user_api_key_service::clear_image_attempt(
+            db,
+            owner_id,
+            &consent.key_id,
+            &oauth_state.id,
+        )
+        .await;
+    }
     if is_chat_connect_state(oauth_state) {
         let (Some(connection_id), Some(attempt_nonce)) = (
             oauth_state.connection_id.as_deref(),
@@ -2522,6 +2547,7 @@ mod tests {
     fn test_oauth_state(state_id: &str, user_id: &str, provider_id: &str) -> OAuthState {
         let now = Utc::now();
         OAuthState {
+            image_consent: None,
             apex_issuing_app: None,
             apex_revision: None,
             launch_proof_hash: Some(crate::crypto::token::hash_token("test-launch-proof")),

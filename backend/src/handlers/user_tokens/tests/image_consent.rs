@@ -26,6 +26,7 @@ impl Fixture {
             .unwrap();
         let server = MockServer::start().await;
         let mut config = test_provider_config(&provider);
+        config.authorization_url = Some(format!("{}/authorize", server.uri()));
         config.slug = "twitter".into();
         config.supports_pkce = true;
         config.default_scopes = Some(vec!["dm.write".into(), "media.write".into()]);
@@ -40,7 +41,24 @@ impl Fixture {
         key.status = "active".into();
         key.error_message = None;
         key.token_scopes = Some("tweet.read users.read tweet.write offline.access".into());
-        key.refresh_token_encrypted = Some(vec![5, 6, 7]);
+        let field = "refresh_token_encrypted";
+        key.refresh_token_encrypted = Some(
+            credential_record_service::encrypt(
+                &app.encryption_keys,
+                USER_API_KEYS,
+                &key.id,
+                &owner,
+                field,
+                b"refresh",
+            )
+            .await
+            .unwrap(),
+        );
+        credential_record_service::mark_version(
+            &mut key.secret_context_versions,
+            &app.encryption_keys,
+            field,
+        );
         if legacy {
             key.connection_id = None;
         }
@@ -82,7 +100,7 @@ impl Fixture {
             Query(OAuthInitiateQuery {
                 flow: Some("cc".into()),
                 key_id: Some(self.service.clone()),
-                scope_override: Some(SCOPES.into()),
+                scope_override: Some(format!("{SCOPES} media.write media")),
                 ..Default::default()
             }),
         )
@@ -153,6 +171,11 @@ async fn upgrades_only_one_legacy_key_and_preserves_refresh() {
     let f = Fixture::new(true).await;
     let mut sibling = f.key.clone();
     sibling.id = Uuid::new_v4().to_string();
+    sibling.refresh_token_encrypted = None;
+    sibling.secret_context_versions.clear();
+    KeySecret::AccessToken
+        .set(&f.app.encryption_keys, &mut sibling, b"sibling")
+        .await;
     f.app
         .db
         .collection::<UserApiKey>(USER_API_KEYS)
@@ -166,7 +189,7 @@ async fn upgrades_only_one_legacy_key_and_preserves_refresh() {
     .await;
     let launched = f.launch().await;
     assert!(f.current().await.connection_id.is_none());
-    assert_eq!(f.finish(launched, false).await, "success");
+    assert_eq!(f.finish(launched, false).await, "complete");
     let key = f.current().await;
     assert!(key.connection_id.is_some());
     assert_eq!(key.credential_epoch, f.key.credential_epoch + 1);
@@ -216,7 +239,8 @@ async fn denial_partial_or_unknown_grant_and_wrong_account_preserve_text() {
     ] {
         let f = Fixture::new(deny).await;
         f.grant(scope, account).await;
-        assert_eq!(f.finish(f.launch().await, deny).await, "error");
+        let launch = f.launch().await;
+        assert_eq!(f.finish(launch, deny).await, "error");
         assert_eq!(
             bson::to_document(&f.current().await).unwrap(),
             bson::to_document(&f.key).unwrap()
@@ -225,12 +249,44 @@ async fn denial_partial_or_unknown_grant_and_wrong_account_preserve_text() {
 }
 
 #[tokio::test]
+async fn image_consent_requires_the_personal_owner_and_exact_scope_union() {
+    let f = Fixture::new(false).await;
+    for (user, requested) in [
+        (test_auth_user(), SCOPES.to_owned()),
+        (
+            crate::test_utils::test_auth_user(&f.owner),
+            format!("{SCOPES} dm.write"),
+        ),
+    ] {
+        let result = initiate_oauth_connect(
+            State(f.app.clone()),
+            user,
+            Path(f.provider.clone()),
+            Query(OAuthInitiateQuery {
+                flow: Some("cc".into()),
+                key_id: Some(f.service.clone()),
+                scope_override: Some(requested),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(f.current().await.oauth_attempt_nonce.is_none());
+    }
+}
+
+#[tokio::test]
 async fn only_current_attempt_can_swap_and_old_writer_cannot_install() {
     let f = Fixture::new(false).await;
     f.grant(Some(SCOPES), serde_json::json!({"data":{"id":"42"}}))
         .await;
-    let first = f.launch().await;
-    let second = f.launch().await;
+    let (a, b) = tokio::join!(f.launch(), f.launch());
+    let (first, second) = if f.current().await.oauth_attempt_nonce.as_deref() == Some(b.0.as_str())
+    {
+        (a, b)
+    } else {
+        (b, a)
+    };
     let nonce = user_token_service::chat_attempt_nonce_from_state(&second.0).unwrap();
     assert!(
         !user_api_key_service::write_chat_oauth_tokens_to_key(
@@ -247,8 +303,9 @@ async fn only_current_attempt_can_swap_and_old_writer_cannot_install() {
         .await
         .unwrap()
     );
-    assert_eq!(f.finish(first, false).await, "error");
-    assert_eq!(f.finish(second, false).await, "success");
+    let (stale, current) = tokio::join!(f.finish(first, false), f.finish(second, false));
+    assert_eq!(stale, "error");
+    assert_eq!(current, "complete");
     let key = f.current().await;
     assert_eq!(key.connection_id, f.key.connection_id);
     assert_eq!(key.credential_epoch, f.key.credential_epoch + 1);

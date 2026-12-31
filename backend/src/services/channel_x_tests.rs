@@ -257,7 +257,7 @@ async fn onboarding_initializes_cursor_checks_scopes_and_rejects_duplicate_accou
         .collection::<bson::Document>(KEYS)
         .update_one(
             doc! {"_id": &key},
-            doc! {"$set": {"token_scopes": REQUIRED_SCOPES.join(" ")}},
+            doc! {"$set": {"token_scopes": REQUIRED_SCOPES.join(" ").replace("media.write", "media")}},
         )
         .await
         .unwrap();

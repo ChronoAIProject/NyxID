@@ -1,3 +1,4 @@
+import { hasImageGrant, imageScopes, needsImageConsent } from "@/lib/image-consent";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
@@ -1449,6 +1450,7 @@ function OAuthStep({
   platformScopeAllowlist,
   targetOrgId,
   reconnectMode,
+  imageConsentKey,
   lockedScopes = [],
   grantedScopes = [],
   prefillScopes = [],
@@ -1474,6 +1476,7 @@ function OAuthStep({
   /** When set, initiate the OAuth flow under this org's scope. */
   readonly targetOrgId: string | null;
   readonly reconnectMode: boolean;
+  readonly imageConsentKey?: KeyInfo | null;
   /**
    * Subset of granted scopes that can't be removed (provider `scope_removal`
    * is `unsupported`, e.g. GitHub).
@@ -1540,7 +1543,11 @@ function OAuthStep({
     (pendingKey.data?.last_authorized_at != null &&
       pendingKey.data.last_authorized_at !== previousAuthorizationAt);
   const authorized =
-    authorizationStatus === KEY_AUTH_ACTIVE && authorizationAdvanced;
+    authorizationStatus === KEY_AUTH_ACTIVE &&
+    authorizationAdvanced &&
+    (!imageConsentKey ||
+      (pendingKey.data?.api_key_id === imageConsentKey.api_key_id &&
+        hasImageGrant(pendingKey.data?.granted_scopes)));
   const authorizationFailed = authorizationStatus === KEY_AUTH_FAILED;
   const popupRef = useRef<OAuthPopupHandle | null>(null);
   const launchIdRef = useRef<string | null>(null);
@@ -1550,15 +1557,14 @@ function OAuthStep({
   const authorizationAbortedRef = useRef(onAuthorizationAborted);
   const [activeLaunchId, setActiveLaunchId] = useState<string | null>(null);
   const submittedScopes = useMemo(
-    () =>
-      catalogEntry.supports_oauth_scopes === false
-        ? []
-        : platformScopeAllowlist
-        ? selectedScopes.filter((scope) =>
-            platformScopeAllowlist.includes(scope),
-          )
-        : selectedScopes,
-    [catalogEntry.supports_oauth_scopes, platformScopeAllowlist, selectedScopes],
+    () => {
+      if (imageConsentKey) return imageScopes(grantedScopes);
+      if (catalogEntry.supports_oauth_scopes === false) return [];
+      return platformScopeAllowlist
+        ? selectedScopes.filter((scope) => platformScopeAllowlist.includes(scope))
+        : selectedScopes;
+    },
+    [catalogEntry.supports_oauth_scopes, platformScopeAllowlist, selectedScopes, imageConsentKey, grantedScopes],
   );
 
   useEffect(() => {
@@ -1602,6 +1608,15 @@ function OAuthStep({
     setError(null);
     let announcedAttemptId: string | null = null;
     try {
+      if (
+        imageConsentKey &&
+        (!pendingKey.data ||
+          authorizationAdvanced ||
+          pendingKey.data.api_key_id !== imageConsentKey.api_key_id ||
+          !needsImageConsent(pendingKey.data))
+      ) {
+        throw new Error("Connection changed during image consent");
+      }
       const response = await initiateOAuthAsync({
         providerId: catalogEntry.provider_config_id,
         scopeOverride: submittedScopes,
@@ -1613,7 +1628,7 @@ function OAuthStep({
       if (
         !nextNonce ||
         !oauthAttemptNonceSchema.safeParse(nextNonce).success ||
-        validateAuthorizationUrl(response.authorization_url, nextNonce) === null
+        validateAuthorizationUrl(response.authorization_url, nextNonce, undefined, !!imageConsentKey) === null
       ) {
         throw new Error("OAuth retry returned an invalid authorization URL");
       }
@@ -1638,7 +1653,10 @@ function OAuthStep({
     abortAnnouncedAuthorization,
     announceAuthorization,
     catalogEntry.provider_config_id,
+    authorizationAdvanced,
+    pendingKey.data,
     flow,
+    imageConsentKey,
     initiateOAuthAsync,
     pendingKeyId,
     previousAuthorizationAt,
@@ -1778,7 +1796,7 @@ function OAuthStep({
         validatedAuthorizationUrl = validateHttpAuthorizationUrl(
           response.authorization_url,
         );
-        if (validatedAuthorizationUrl === null) {
+        if (validatedAuthorizationUrl === null || (imageConsentKey && !nonce)) {
           throw new Error(
             "OAuth provider returned an invalid authorization URL",
           );
@@ -1792,7 +1810,7 @@ function OAuthStep({
             throw new Error("OAuth provider returned an invalid attempt nonce");
           }
           if (
-            validateAuthorizationUrl(response.authorization_url, nonce) === null
+            validateAuthorizationUrl(response.authorization_url, nonce, undefined, !!imageConsentKey) === null
           ) {
             throw new Error(
               "OAuth provider returned an invalid authorization URL",
@@ -1956,10 +1974,12 @@ function OAuthStep({
         slug={catalogEntry?.slug}
         iconUrl={catalogEntry?.icon_url}
         title={reconnectMode ? translateUi("Reconnect to {{service}}", { service: catalogEntry.name }) : translateUi("Connect to {{service}}", { service: catalogEntry.name })}
-        description={translateUi("This service uses OAuth to authenticate. Click the button below to connect your account.")}
+        description={imageConsentKey
+          ? translateUi("Sign in to the same account to allow images. No post will be sent.")
+          : translateUi("This service uses OAuth to authenticate. Click the button below to connect your account.")}
       />
 
-      {catalogEntry.supports_oauth_scopes !== false && (
+      {!imageConsentKey && catalogEntry.supports_oauth_scopes !== false && (
         <UpstreamScopePicker
           catalog={catalogEntry.scope_catalog ?? []}
           defaultScopes={catalogEntry.default_scopes ?? []}
@@ -1994,7 +2014,8 @@ function OAuthStep({
           <>
             <ButtonIcon>
               <ExternalLink className="h-4 w-4" />
-            </ButtonIcon>{translateUi("Connect with ")}{catalogEntry.name}
+            </ButtonIcon>
+            {imageConsentKey ? translateUi("Allow images") : <>{translateUi("Connect with ")}{catalogEntry.name}</>}
           </>
         )}
       </Button>
@@ -2788,6 +2809,7 @@ export function AddKeyDialog({
   prefillCustom,
   prefillScopes,
   reconnectKey,
+  imageConsent = false,
   onSuccess,
   onAuthorizationPending,
   onAuthorizationAborted,
@@ -2816,6 +2838,7 @@ export function AddKeyDialog({
   /** Additional normalized OAuth scopes supplied by an assistant action. */
   readonly prefillScopes?: readonly string[];
   readonly reconnectKey?: KeyInfo | null;
+  readonly imageConsent?: boolean;
   /** Fires only when the user finishes the post-connect success step. */
   readonly onSuccess?: (result: AddKeyDialogCompletion) => void;
   /**
@@ -3170,6 +3193,15 @@ export function AddKeyDialog({
       const fresh = await api.get<KeyInfo>(
         `/keys/${encodeURIComponent(reconnectKey.id)}`,
       );
+      if (
+        imageConsent &&
+        (!needsImageConsent(fresh) ||
+          fresh.api_key_id !== reconnectKey.api_key_id ||
+          fresh.connection_id !== reconnectKey.connection_id ||
+          fresh.last_authorized_at !== reconnectKey.last_authorized_at)
+      ) {
+        throw new Error("Connection changed during image consent");
+      }
       if (fresh.id !== reconnectKey.id) {
         throw new Error("NyxID returned a different service than requested");
       }
@@ -3186,6 +3218,11 @@ export function AddKeyDialog({
   }
 
   function handleAuthComplete(keyId: string) {
+    if (imageConsent) {
+      onSuccess?.({ userServiceId: keyId });
+      handleOpenChange(false);
+      return;
+    }
     // Wave-aha-1 A4 — route OAuth + device-code completions through the
     // same verify step the form-submit path uses, so the user gets a
     // single coherent "this worked" moment regardless of which auth
@@ -3498,8 +3535,9 @@ export function AddKeyDialog({
                 ? (selectedEntry.platform_scope_allowlist ?? null)
                 : null
             }
-            launch={launch}
-            flow={flow}
+            imageConsentKey={imageConsent ? reconnectKey : null}
+            launch={imageConsent ? "popup" : launch}
+            flow={imageConsent ? "cc" : flow}
             onPopupViewResult={onPopupViewResult}
             onPopupDismiss={() => handleOpenChange(false)}
             onBack={() => {

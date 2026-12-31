@@ -61,6 +61,41 @@ pub(crate) async fn fence_backing_reference(
     Ok(false)
 }
 
+pub(crate) async fn update_linked_key(
+    db: &Database,
+    service: Document,
+    key: Document,
+    update: Vec<Document>,
+) -> mongodb::error::Result<UpdateResult> {
+    let context = (db, service, key, update);
+    super::transaction::run_send(db, &context, |tx, (db, service, key, update)| {
+        Box::pin(async move {
+            let result = collection::<Document>(db, "user_api_keys")
+                .update_one(key.clone(), update.clone())
+                .session(&mut *tx)
+                .await?;
+            if result.matched_count == 1 {
+                // Fence a concurrent unlink in the same transaction as the credential swap.
+                let linked = db
+                    .collection::<Document>("user_services")
+                    .update_one(
+                        service.clone(),
+                        doc! {"$inc":{"service_history_ref_epoch":1_i64}},
+                    )
+                    .session(&mut **tx)
+                    .await?;
+                if linked.matched_count != 1 {
+                    return Err(mongodb::error::Error::custom(
+                        "The connection changed during consent",
+                    ));
+                }
+            }
+            Ok(result)
+        })
+    })
+    .await
+}
+
 /// Only the three instance collections may enter this mutation boundary.
 pub struct Collection<T: Send + Sync> {
     db: Database,

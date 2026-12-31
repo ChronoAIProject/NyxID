@@ -3708,6 +3708,24 @@ Initiate an OAuth2 connection flow with a provider. Returns the authorization UR
 |---------------|------|-----------------|
 | `provider_id` | UUID | The provider ID |
 
+**Query parameters**
+
+`key_id` identifies the user service returned by `POST /keys`. The server resolves
+its backing credential under the effective owner. `scope` adds to the defaults.
+`scope_override` replaces them with a complete comma- or space-separated list.
+An empty override omits the upstream scope parameter.
+
+For **Allow images** on a personal X connection, the first-party browser sends
+`flow=cc`, `key_id` and `scope_override`. Include every existing grant plus
+`tweet.read users.read tweet.write media`. Use `media` once, including when the
+stored grant says `media.write`. Do not add direct-message scopes.
+The browser receives only `authorization_url` and `attempt_nonce` in the response
+body. Open the URL only when its state is `2cc_` followed by that nonce.
+An older server's ordinary popup response requires a fresh start.
+The [connection contract](AI_SERVICES_ARCHITECTURE.md#image-consent-on-an-existing-x-connection)
+defines the callback checks. Reload the connection after success and preview
+the post again. Consent does not upload or publish anything.
+
 **Response (200):**
 
 ```json

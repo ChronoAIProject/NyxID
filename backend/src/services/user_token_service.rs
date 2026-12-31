@@ -21,6 +21,8 @@ use crate::services::coordination_service::{self, ClusterLeaseRuntime, LeaseStor
 use crate::services::oauth_flow;
 use crate::services::user_credentials_service;
 
+mod image_consent;
+
 /// Decrypted token ready for injection.
 pub struct DecryptedProviderToken {
     pub token_type: String,
@@ -80,7 +82,20 @@ async fn insert_oauth_state_in_session(
     ),
 ) -> AppResult<()> {
     let &(db, state, owner, audit) = context;
-    if let Some(connection_id) = &state.connection_id {
+    if let Some(consent) = &state.image_consent {
+        // A previous server matches only the bare nonce. It must never be able
+        // to install this grant without checking the account and scopes.
+        let result = super::service_history::collection::<UserApiKey>(db, USER_API_KEYS)
+            .update_one(
+                image_consent::key_filter(state, consent),
+                doc! {"$set":{"oauth_attempt_nonce": &state.id}},
+            )
+            .session(&mut *tx)
+            .await?;
+        if result.matched_count != 1 {
+            return Err(image_consent::changed());
+        }
+    } else if let Some(connection_id) = &state.connection_id {
         let key = super::service_history::collection::<UserApiKey>(db, USER_API_KEYS)
                 .find_one(doc! {"connection_id":connection_id,"user_id":owner,"provider_config_id":&state.provider_config_id})
                 .session(&mut *tx).await?
@@ -141,7 +156,9 @@ crate::errors::redacted_debug!(OAuthInitiateResult);
 /// Return the canonical UUID-v4 nonce embedded in a chat-connect state id.
 /// Other state formats, including every legacy bare UUID, return `None`.
 pub fn chat_attempt_nonce_from_state(state: &str) -> Option<&str> {
-    let nonce = state.strip_prefix(CHAT_CONNECT_STATE_PREFIX)?;
+    let nonce = state
+        .strip_prefix(CHAT_CONNECT_STATE_PREFIX)
+        .or_else(|| state.strip_prefix(image_consent::PREFIX))?;
     let parsed = Uuid::parse_str(nonce).ok()?;
     if parsed.get_version() == Some(uuid::Version::Random) && parsed.to_string() == nonce {
         Some(nonce)
@@ -881,6 +898,7 @@ pub async fn initiate_oauth_connect(
         flow_kind,
         app_return_uri,
         None,
+        None,
     )
     .await
 }
@@ -901,6 +919,7 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
     flow_kind: Option<OAuthFlowKind>,
     app_return_uri: Option<&str>,
     audit: Option<&SecurityEffectIntent>,
+    image_request: Option<(&str, &UserApiKey)>,
 ) -> AppResult<OAuthInitiateResult> {
     let provider = db
         .collection::<ProviderConfig>(PROVIDER_CONFIGS)
@@ -951,11 +970,23 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
     // provider's shared credentials and never fall through "both"-mode
     // precedence to the user's own BYO row. Reconnect inherits this because it
     // threads the same connection_id.
-    let pinned_source = match connection_id {
-        Some(conn_id) => {
+    let image_request = image_request.filter(|_| provider.slug == "twitter");
+    if let Some((_, key)) = image_request
+        && (on_behalf_of.is_some()
+            || app_return_uri.is_some()
+            || key.user_id != user_id
+            || key.provider_config_id.as_deref() != Some(provider_id))
+    {
+        return Err(image_consent::changed());
+    }
+    let pinned_source = match (image_request, connection_id) {
+        (Some((_, key)), _) => super::oauth_app_source::from_key(key)
+            .map(|source| source.as_str().to_owned())
+            .or_else(|| key.credential_source.clone()),
+        (None, Some(conn_id)) => {
             user_credentials_service::connection_credential_source(db, conn_id).await?
         }
-        None => None,
+        (None, None) => None,
     };
 
     let mut used_connection_byo = false;
@@ -964,7 +995,26 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
         used_platform = true;
         user_credentials_service::resolve_platform_oauth_credentials(encryption_keys, &provider)
             .await?
+    } else if let Some((_, key)) = image_request
+        && key.user_oauth_client_id_encrypted.is_some()
+    {
+        used_connection_byo = true;
+        user_credentials_service::decrypt_claimed_key_oauth_credentials(
+            encryption_keys,
+            &provider,
+            key,
+        )
+        .await?
+    } else if image_request.is_some() && pinned_source.as_deref() == Some("byo") {
+        user_credentials_service::resolve_token_oauth_credentials(
+            db,
+            encryption_keys,
+            &provider,
+            Some(user_id),
+        )
+        .await?
     } else if let Some(conn_id) = connection_id
+        && image_request.is_none()
         && let Some(conn_creds) = user_credentials_service::resolve_connection_oauth_credentials(
             db,
             encryption_keys,
@@ -996,10 +1046,28 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
                 .map(|product| product.default_scopes())
                 .or_else(|| provider.default_scopes.clone())
         });
-    let scope_param = provider
+    let mut scope_param = provider
         .supports_oauth_scopes
         .then(|| resolve_scope_param(default_scopes.as_ref(), additional_scopes, scope_override))
         .flatten();
+    let image_consent = if let Some((service_id, key)) = image_request {
+        Some(
+            image_consent::prepare(
+                encryption_keys,
+                &provider,
+                service_id,
+                key,
+                &resolved.client_id,
+                &mut scope_param,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let staged =
+        (image_consent.is_some() && connection_id.is_none()).then(|| Uuid::new_v4().to_string());
+    let connection_id = connection_id.or(staged.as_deref());
     if let Some(product) = google_product {
         product.validate_scopes(scope_param.as_deref())?;
     }
@@ -1043,6 +1111,7 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
     // keep using the client that issues this grant even if the legacy row
     // changes or a platform app is provisioned later.
     if let Some(conn_id) = connection_id
+        && image_consent.is_none()
         && !used_connection_byo
         && resolved.credential_user_id.is_some()
     {
@@ -1076,6 +1145,7 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
     let attempt_nonce =
         (flow_kind == Some(OAuthFlowKind::ChatConnect)).then(|| Uuid::new_v4().to_string());
     let state_id = match attempt_nonce.as_deref() {
+        Some(nonce) if image_consent.is_some() => format!("{}{nonce}", image_consent::PREFIX),
         Some(nonce) => format!("{CHAT_CONNECT_STATE_PREFIX}{nonce}"),
         None => Uuid::new_v4().to_string(),
     };
@@ -1099,6 +1169,7 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
 
     let launch_proof = Zeroizing::new(crate::crypto::token::generate_random_token());
     let mut oauth_state = OAuthState {
+        image_consent,
         apex_issuing_app,
         apex_revision: provider.client_assertion.as_ref().map(|c| c.revision),
         launch_proof_hash: Some(crate::crypto::token::hash_token(&launch_proof)),
@@ -1140,7 +1211,8 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
 
     insert_oauth_state(db, &oauth_state, on_behalf_of.unwrap_or(user_id), audit).await?;
 
-    if let (Some(connection_id), Some(nonce)) = (connection_id, attempt_nonce.as_deref())
+    if oauth_state.image_consent.is_none()
+        && let (Some(connection_id), Some(nonce)) = (connection_id, attempt_nonce.as_deref())
         && let Err(error) = crate::services::user_api_key_service::begin_chat_oauth_attempt(
             db,
             on_behalf_of.unwrap_or(user_id),
@@ -1487,6 +1559,7 @@ pub(crate) async fn request_device_code_with_audit(
     let expires_at = now + Duration::seconds(expires_in);
 
     let mut oauth_state = OAuthState {
+        image_consent: None,
         apex_issuing_app: None,
         apex_revision: None,
         launch_proof_hash: None,
@@ -2415,7 +2488,18 @@ pub(crate) async fn complete_claimed_oauth_callback(
     // code-exchange would carry whatever (`user_provider_credentials` or
     // `ProviderConfig`) happened to be present, and Lark would reject
     // the exchange with `redirect_uri_mismatch` / `invalid_client`.
-    let resolved = if let Some(conn_id) = oauth_state.connection_id.as_deref()
+    let image_key = image_consent::load(db, oauth_state, &provider).await?;
+    let resolved = if let Some((key, _)) = &image_key
+        && key.user_oauth_client_id_encrypted.is_some()
+    {
+        user_credentials_service::decrypt_claimed_key_oauth_credentials(
+            encryption_keys,
+            &provider,
+            key,
+        )
+        .await?
+    } else if image_key.is_none()
+        && let Some(conn_id) = oauth_state.connection_id.as_deref()
         && let Some(conn_creds) = user_credentials_service::resolve_connection_oauth_credentials(
             db,
             encryption_keys,
@@ -2434,6 +2518,11 @@ pub(crate) async fn complete_claimed_oauth_callback(
         .await?
     };
 
+    if let Some(consent) = &oauth_state.image_consent
+        && crate::crypto::token::hash_token(&resolved.client_id) != consent.client_fingerprint
+    {
+        return Err(image_consent::changed());
+    }
     let apex_resource = super::apex_oauth_service::connection_resource(
         db,
         &provider,
@@ -2583,6 +2672,24 @@ pub(crate) async fn complete_claimed_oauth_callback(
                 let nonce = oauth_state.attempt_nonce.as_deref().ok_or_else(|| {
                     AppError::BadRequest("Invalid chat OAuth attempt".to_string())
                 })?;
+                let image_write = if let Some((key, predicate)) = image_key {
+                    let consent = oauth_state.image_consent.as_ref().ok_or_else(image_consent::changed)?;
+                    if token_data.get("errors").is_some()
+                        || token_payload.get("errors").is_some()
+                        || expires_in.is_some_and(|seconds| seconds <= 0)
+                    {
+                        return Err(image_consent::changed());
+                    }
+                    image_consent::verify(consent, &key, &provider, scope, access_token).await?;
+                    Some(super::user_api_key_service::ImageWrite {
+                        key,
+                        predicate,
+                        service_id: &consent.service_id,
+                        app: &resolved,
+                    })
+                } else {
+                    None
+                };
                 let wrote = super::personal_erasure_service::issuance::installing(&attempt, crate::services::user_api_key_service::write_chat_oauth_tokens_to_key_with_issuing_app(
                     db,
                     encryption_keys,
@@ -2593,7 +2700,8 @@ pub(crate) async fn complete_claimed_oauth_callback(
                     scope,
                     token_expires_at,
                     Some(resolved.app_source),
-                issuing_app.as_ref(),
+                    issuing_app.as_ref(),
+                    image_write,
                 ))
                 .await?;
                 if !wrote {
@@ -3973,6 +4081,7 @@ mod tests {
         let provider_id = uuid::Uuid::new_v4().to_string();
         db.collection::<OAuthState>(OAUTH_STATES)
             .insert_one(OAuthState {
+                image_consent: None,
                 apex_issuing_app: None,
                 apex_revision: None,
                 launch_proof_hash: None,

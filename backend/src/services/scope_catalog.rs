@@ -157,6 +157,7 @@ pub fn platform_scope_allowlist(slug: &str) -> Option<&'static [&'static str]> {
             "tweet.write",
             "users.read",
             "offline.access",
+            "media",
             "media.write",
             "dm.read",
             "dm.write",
@@ -402,7 +403,7 @@ const TWITTER: &[(&str, &str, &str, bool)] = &[
         true,
     ),
     (
-        "media.write",
+        "media",
         "Upload media",
         "Upload images and video (required for POST /2/media/upload).",
         true,
@@ -1322,9 +1323,9 @@ mod tests {
     }
 
     #[test]
-    fn twitter_includes_media_write_as_sensitive() {
+    fn twitter_includes_media_as_sensitive() {
         let cat = for_provider("twitter").unwrap();
-        let media = cat.iter().find(|e| e.scope == "media.write").unwrap();
+        let media = cat.iter().find(|e| e.scope == "media").unwrap();
         assert!(media.sensitive);
     }
 

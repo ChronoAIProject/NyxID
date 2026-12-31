@@ -94,6 +94,8 @@ vi.mock("@/hooks/use-keys", () => ({
   useKeyAuthorizationStatus: () => ({
     data: pendingKeyStatus.value
       ? {
+          ...lastReconnectKey.value,
+          ...freshReconnectRead.value,
           status: pendingKeyStatus.value,
           last_authorized_at: pendingLastAuthorizedAt.value,
         }
@@ -1494,8 +1496,7 @@ describe("AddKeyDialog — managed OAuth popup", () => {
     const key = makeReconnectKey({
       status: "active", catalog_service_slug: "api-twitter", granted_scopes: null,
     });
-    const props = { imageConsent: true };
-    render(<AddKeyDialog open onOpenChange={vi.fn()} reconnectKey={key} {...props} />);
+    render(<AddKeyDialog open onOpenChange={vi.fn()} reconnectKey={key} imageConsent />);
     await userEvent.click(screen.getByRole("button", { name: "Allow images" }));
     expect(initiateOAuthMutateAsync).toHaveBeenCalledWith({
       providerId: "provider-oauth", keyId: key.id, flow: "cc",
@@ -1507,6 +1508,62 @@ describe("AddKeyDialog — managed OAuth popup", () => {
     } else {
       expect(await screen.findByRole("link", { name: /Open X/i })).toHaveAttribute("href", url);
     }
+    expect(mockApiDelete).not.toHaveBeenCalled();
+  });
+
+  it("finishes only after the selected key gains the grant and stops stale retries", async () => {
+    catalog.entries = [{ ...OAUTH_ENTRY, slug: "api-twitter", name: "X" }];
+    const key = makeReconnectKey({
+      status: "active",
+      catalog_service_slug: "api-twitter",
+      granted_scopes: ["tweet.write", "offline.access", "media.write"],
+    });
+    initiateOAuthMutateAsync.mockResolvedValue({
+      authorization_url: `https://provider.example/authorize?state=2cc_${nonce}`,
+      attempt_nonce: nonce,
+    });
+    vi.spyOn(window, "open").mockReturnValue(null);
+    const close = vi.fn();
+    const dialog = () => (
+      <AddKeyDialog open onOpenChange={close} reconnectKey={key} imageConsent />
+    );
+    const view = render(dialog());
+    await userEvent.click(screen.getByRole("button", { name: "Allow images" }));
+    expect(initiateOAuthMutateAsync).toHaveBeenCalledWith(expect.objectContaining({
+      scopeOverride: ["tweet.write", "offline.access", "tweet.read", "users.read", "media"],
+    }));
+    pendingKeyStatus.value = "active";
+    pendingLastAuthorizedAt.value = "2026-01-01T00:05:00Z";
+    view.rerender(dialog());
+    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+    freshReconnectRead.value = {
+      api_key_id: "replacement",
+      granted_scopes: ["tweet.read", "tweet.write", "users.read", "media", "offline.access"],
+    };
+    view.rerender(dialog());
+    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+    await act(async () => {
+      await expect(popupReceiverOptions.current?.onRetry?.()).rejects.toThrow();
+    });
+    expect(initiateOAuthMutateAsync).toHaveBeenCalledTimes(1);
+    freshReconnectRead.value.api_key_id = key.api_key_id;
+    view.rerender(dialog());
+    await userEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(close).toHaveBeenCalledWith(false);
+    expect(createKeyMutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("stops when the service now points to a different credential", async () => {
+    catalog.entries = [{ ...OAUTH_ENTRY, slug: "api-twitter" }];
+    const key = makeReconnectKey({
+      status: "active", catalog_service_slug: "api-twitter", granted_scopes: ["tweet.write"],
+    });
+    freshReconnectRead.value = { api_key_id: "replacement" };
+    vi.spyOn(window, "open").mockReturnValue(null);
+    render(<AddKeyDialog open onOpenChange={vi.fn()} reconnectKey={key} imageConsent />);
+    await userEvent.click(screen.getByRole("button", { name: "Allow images" }));
+    expect(await screen.findByText("Failed to start OAuth flow")).toBeVisible();
+    expect(initiateOAuthMutateAsync).not.toHaveBeenCalled();
     expect(mockApiDelete).not.toHaveBeenCalled();
   });
 
