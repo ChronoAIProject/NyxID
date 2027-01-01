@@ -469,6 +469,21 @@ async fn live_guest_tool_discovery_and_execution_obey_policy_and_approval() {
     assert_eq!(tools.len(), 5);
     let update = tools.iter().find(|tool| tool.name == UPDATE).unwrap();
     assert!(update.input_schema["properties"].get("body").is_none());
+    let missing_id = || async {
+        let result = mcp_request(
+            &router,
+            credential.raw_key.as_str(),
+            "tools/call",
+            json!({"name":READ,"arguments":{}}),
+        )
+        .await;
+        assert_eq!(result["isError"], true);
+        serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(
+        missing_id().await["message"],
+        "Invalid personal record arguments: record_id: required"
+    );
     let result = mcp_request(
         &router,
         credential.raw_key.as_str(),
@@ -524,6 +539,7 @@ async fn live_guest_tool_discovery_and_execution_obey_policy_and_approval() {
         guest_tools::execute(db, &a, &f.owner, DELETE, &arguments).await,
         Err(AppError::Forbidden(_))
     ));
+    assert!(missing_id().await.get("message").is_none());
     db.collection::<Document>(notification_channel::COLLECTION_NAME)
         .update_one(
             doc! {"user_id":&f.owner},

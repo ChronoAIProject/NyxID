@@ -43,6 +43,40 @@ fn required_provider_connection_outcomes_are_typed_and_pre_dispatch() {
 }
 
 #[test]
+fn only_a_program_before_forwarding_clears_a_watch_limit_refusal() {
+    use ServiceToolStage::*;
+    let error = AppError::Conflict("Async operation watch limit reached".into());
+    assert_eq!(
+        classify_call_error(&error),
+        (TransportUnknown, "execution_failed")
+    );
+    let mut call = ProgramCall::default();
+    call.result.disposition = Disposition::NotSent;
+    PROGRAM_CALL.sync_scope(call.into(), || {
+        let (stage, code) = classify_call_error(&error);
+        assert_eq!((stage, code), (InvalidRequest, "conflict"));
+        assert!(workspace_action_settled(
+            false,
+            Some(&build(stage, None, Some(code), None, None))
+        ));
+        let stopped = "The originating invocation turn was stopped or replaced";
+        assert_eq!(
+            classify_policy_refusal_response(stopped),
+            (PolicyRefusal, "turn_stopped")
+        );
+        crate::services::mcp_programs::dispatching();
+        assert_eq!(
+            classify_call_error(&error),
+            (TransportUnknown, "execution_failed")
+        );
+        assert_eq!(
+            classify_policy_refusal_response(stopped),
+            (TurnStopped, "turn_stopped")
+        );
+    });
+}
+
+#[test]
 fn proven_program_refusal_clears_only_its_own_workspace_change() {
     use ServiceToolStage::*;
     for (error, stage, code) in [

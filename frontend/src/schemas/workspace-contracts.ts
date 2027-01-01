@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { actor, id, itemId, memberId, workspaceId } from "./assistant_workspaces";
+import { actor, id, itemId, memberId, workspaceId, type Department } from "./assistant_workspaces";
 
 export const contractId = id("ctr");
 const number = z.int().positive();
@@ -98,6 +98,8 @@ export type Inputs = Record<string, string | number | boolean>;
 export type Candidate = {
   id: string; type: "agent" | "member" | "department"; name: string; owner?: string; ownerId?: string;
   eligible: boolean; supports?: string[]; capabilities?: string[];
+  role?: string; description?: string; departments?: Pick<Department, "id" | "name">[];
+  leader?: Department["leader"]; members?: Department["members"];
 };
 
 export function knownInput(value: string) {

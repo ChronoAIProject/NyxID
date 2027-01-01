@@ -608,6 +608,39 @@ async fn changes_use_only_declared_paths_and_keep_the_action_key() {
 }
 
 #[tokio::test]
+async fn a_read_after_503_returns_the_second_answer_to_the_page() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    for reply in [
+        ResponseTemplate::new(503),
+        ResponseTemplate::new(200).set_body_json(json!({
+            "subject":auth.user_id,
+            "memberships":[{"workspace_id":WS,"member_id":MEMBER,"role":"member"}]
+        })),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/v1/me"))
+            .respond_with(reply)
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let response = crate::handlers::assistant_workspaces::read(
+        axum::extract::State(state.clone()),
+        auth,
+        Ok(axum::extract::Query(
+            serde_json::from_value(json!({"view":"identity","workspace":WS})).unwrap(),
+        )),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await, json!(MEMBER));
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn receiver_failures_are_distinct_and_never_forward_private_details() {
     let server = MockServer::start().await;
     let (state, auth) = fixture(&server.uri()).await;

@@ -620,6 +620,10 @@ async fn skill_read_source_channel_guest_exact_file_preload_and_live_revocation(
         .unwrap();
     assert!(guest_tool(state, &chat, &package).await.is_err());
     assert!(guest_tool_definition(state, &chat).await.is_some());
+    assert!(matches!(
+        guest_tool(state, &chat, &json!({})).await,
+        Err(AppError::ValidationError(message)) if message.ends_with(": skill: required")
+    ));
     assert!(guest_skills::lookup(state, token).await.is_err());
     assert_eq!(
         upstream.received_requests().await.unwrap().len(),
@@ -635,6 +639,10 @@ async fn skill_read_source_channel_guest_exact_file_preload_and_live_revocation(
         .unwrap();
     assert!(guest_skills::lookup(state, token).await.is_err());
     assert!(guest_tool_definition(state, &chat).await.is_none());
+    assert!(matches!(
+        guest_tool(state, &chat, &json!({})).await,
+        Err(AppError::ValidationError(message)) if message == "Invalid arguments for nyxid__skill_read"
+    ));
     assert!(guest_tool(state, &chat, &package).await.is_err());
     assert!(
         !preload_for_turn(state, &row, &agent)

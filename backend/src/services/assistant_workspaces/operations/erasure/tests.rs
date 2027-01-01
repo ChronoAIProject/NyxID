@@ -114,6 +114,7 @@ async fn outage_does_not_block_deletion_or_persist_personal_text() {
         .mount(&server)
         .await;
     assert_eq!(preview(&state, person).await.unwrap()["partial"], true);
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
     let user = person.user.to_string();
     let request = json!({"workspaces":{"choices":[{"member":MEMBER,"workspace":WS,"choice":"handover","new_owner":HEIR,
         "review":"private text","confirmed":true}]}});
@@ -141,10 +142,19 @@ async fn outage_does_not_block_deletion_or_persist_personal_text() {
         }
     }
     assert!(personal::status(&state.db, &user).await.unwrap().is_some());
-    let attempts = server.received_requests().await.unwrap().len();
-    assert_eq!(attempts, 2);
+    // Preview and acceptance each repeat their membership read once.
+    let attempts = server.received_requests().await.unwrap();
+    assert_eq!(attempts.len(), 4);
+    assert!(
+        attempts
+            .iter()
+            .all(|r| r.method == "GET" && r.url.path() == "/v1/me")
+    );
     Box::pin(accept()).await.unwrap();
-    assert_eq!(server.received_requests().await.unwrap().len(), attempts);
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        attempts.len()
+    );
     let list = list(&state, None).await.unwrap();
     assert_eq!(list["items"].as_array().unwrap().len(), 1);
     let row = &list["items"][0];
