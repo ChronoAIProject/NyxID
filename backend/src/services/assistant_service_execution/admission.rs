@@ -215,6 +215,7 @@ impl Admission {
             crate::services::shared_agent_transport::revalidate(db, binding).await?;
         }
         let compare = self.operation_identity["kind"] == "raw_inference"
+            && target.is_some_and(crate::services::proxy_service::uses_server_held_master)
             && self.async_continuation.is_none()
             && self.api_key_id == self.chat.api_key_id
             && self.job_id.is_none();

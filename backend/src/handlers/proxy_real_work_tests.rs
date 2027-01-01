@@ -103,6 +103,33 @@ async fn real_work_http_chat_key_counts_once_and_ordinary_key_never_writes_signa
     db.drop().await.unwrap();
 }
 
+async fn business_credential(f: &Fixture, owner: &str) -> String {
+    user_api_key_service::create_api_key(
+        &f.state.db,
+        &f.state.encryption_keys,
+        owner,
+        user_api_key_service::CreateApiKeyParams {
+            label: "Business",
+            credential_type: "bearer",
+            credential: "test-business-credential",
+            access_token: None,
+            refresh_token: None,
+            token_scopes: None,
+            expires_at: None,
+            provider_config_id: None,
+            connection_id: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            status: "active",
+            source: Some("user_created"),
+            source_id: None,
+        },
+    )
+    .await
+    .unwrap()
+    .id
+}
+
 async fn business_service(
     f: &Fixture,
     owner: &str,
@@ -127,29 +154,7 @@ async fn business_service(
     .insert_one(&service)
     .await
     .unwrap();
-    let credential = user_api_key_service::create_api_key(
-        db,
-        &f.state.encryption_keys,
-        owner,
-        user_api_key_service::CreateApiKeyParams {
-            label: "Business",
-            credential_type: "bearer",
-            credential: "test-business-credential",
-            access_token: None,
-            refresh_token: None,
-            token_scopes: None,
-            expires_at: None,
-            provider_config_id: None,
-            connection_id: None,
-            oauth_client_id: None,
-            oauth_client_secret: None,
-            status: "active",
-            source: Some("user_created"),
-            source_id: None,
-        },
-    )
-    .await
-    .unwrap();
+    let credential = business_credential(f, owner).await;
     let endpoint = Uuid::new_v4().to_string();
     db.collection::<crate::models::user_endpoint::UserEndpoint>(
         crate::models::user_endpoint::COLLECTION_NAME,
@@ -172,7 +177,7 @@ async fn business_service(
         Some(&service.id),
         None,
     );
-    connection.api_key_id = Some(credential.id);
+    connection.api_key_id = Some(credential);
     connection.auth_method = "bearer".into();
     db.collection::<crate::models::user_service::UserService>(
         crate::models::user_service::COLLECTION_NAME,
@@ -626,6 +631,10 @@ enum ModelChange {
     RevokeKey,
     DisableConnection,
     AttachNode,
+    AddOverride,
+    EditCatalog,
+    WithdrawPlatformKey,
+    AddRequirement,
 }
 
 #[tokio::test]
@@ -641,6 +650,18 @@ async fn platform_model_refuses_disabled_connection_after_forwarded() {
 #[tokio::test]
 async fn platform_model_refuses_node_attachment_after_forwarded() {
     Box::pin(platform_model_case(Some(ModelChange::AttachNode))).await;
+}
+
+#[tokio::test]
+async fn platform_model_refuses_authority_changes_after_forwarded() {
+    for change in [
+        ModelChange::AddOverride,
+        ModelChange::EditCatalog,
+        ModelChange::WithdrawPlatformKey,
+        ModelChange::AddRequirement,
+    ] {
+        Box::pin(platform_model_case(Some(change))).await;
+    }
 }
 
 async fn platform_model_case(change: Option<ModelChange>) {
@@ -709,8 +730,8 @@ async fn platform_model_case(change: Option<ModelChange>) {
     let upstream = Router::new().route(
         "/responses",
         axum::routing::post(move |headers: axum::http::HeaderMap| async move {
-            assert!(headers["authorization"] == "Bearer test-platform");
             sent.lock().unwrap().sent = true;
+            assert!(headers["authorization"] == "Bearer test-platform");
             axum::Json(
                 json!({"output":[],"usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}),
             )
@@ -723,6 +744,10 @@ async fn platform_model_case(change: Option<ModelChange>) {
     model.base_url = format!("http://{}", listener.local_addr().unwrap());
     model.service_category = "internal".into();
     model.auth_method = "bearer".into();
+    // A newly linked provider can then change the effective injection header.
+    if matches!(change, Some(ModelChange::AddRequirement)) {
+        model.auth_key_name.clear();
+    }
     model.platform_key =
         Some(serde_json::from_value(json!({"enabled":true,"audience":"public"})).unwrap());
     model.inference =
@@ -814,6 +839,44 @@ async fn platform_model_case(change: Option<ModelChange>) {
                     .await
                     .unwrap();
                 assert_eq!(update.modified_count, 1);
+            }
+            ModelChange::AddOverride => {
+                let connection = db
+                    .collection::<crate::models::user_service::UserService>("user_services")
+                    .find_one(doc! {"user_id":&f.admin,"catalog_service_id":&model.id})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let override_key = Box::pin(business_credential(&f, &f.admin)).await;
+                db.collection::<Document>("agent_service_bindings").insert_one(doc! {
+                    "_id":Uuid::new_v4().to_string(),"api_key_id":&row.credential_api_key_id,
+                    "user_service_id":connection.id,"user_id":&f.admin,"user_api_key_id":override_key,
+                    "created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
+                }).await.unwrap();
+            }
+            ModelChange::EditCatalog | ModelChange::WithdrawPlatformKey => {
+                let fields = if matches!(change, ModelChange::EditCatalog) {
+                    doc! {"name":"Updated model service"}
+                } else {
+                    doc! {"platform_key.enabled":false}
+                };
+                let update = db
+                    .collection::<Document>("downstream_services")
+                    .update_one(doc! {"_id":&model.id}, doc! {"$set":fields})
+                    .await
+                    .unwrap();
+                assert_eq!(update.modified_count, 1);
+            }
+            ModelChange::AddRequirement => {
+                db.collection::<Document>("service_provider_requirements")
+                    .insert_one(doc! {
+                        "_id":Uuid::new_v4().to_string(),"service_id":&model.id,
+                        "provider_config_id":Uuid::new_v4().to_string(),"required":true,
+                        "injection_method":"header","injection_key":"X-Model-Key",
+                        "created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
+                    })
+                    .await
+                    .unwrap();
             }
             ModelChange::AttachNode => {
                 db.collection::<Document>("node_service_bindings")

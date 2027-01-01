@@ -186,9 +186,11 @@ at admission, during resolution and at revalidation.
 Catalog projections for models and tools use bounded joined reads with
 complete individual reads on overflow. The same bound applies to platform
 and user-key model comparisons. Active user credential generations
-and overrides remain live inputs. Each personal platform comparison reads the active connection, catalog,
-destination, bindings and live thread together. An oversized or ineligible
-join falls back to complete readers. Automatic platform routes with no
+and overrides remain live inputs. Each personal platform model comparison
+reads the active connection, catalog, destination, bindings and live thread
+together. User-key models go directly to the ordinary connection reader.
+An oversized or ineligible join falls back to complete readers. Automatic
+platform routes with no
 provider requirements load the catalog and endpoint together. Later
 dispatch and route checks stay fresh, including both sides of the billing mark.
 

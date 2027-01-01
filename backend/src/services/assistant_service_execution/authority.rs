@@ -4,7 +4,7 @@ use crate::models::async_service_operation::AsyncServiceOperation;
 enum Projection<'a> {
     Execution,
     Action(&'a acks::ChatAuthority),
-    ModelComparison(&'a acks::ChatAuthority),
+    ModelComparison(Option<&'a acks::ChatAuthority>),
     Workspace(Workspace<'a>),
 }
 
@@ -23,7 +23,7 @@ fn connection_projection<'a>(
 ) -> futures::future::BoxFuture<'a, AppResult<Value>> {
     Box::pin(async move {
         let chat = match &purpose {
-            Projection::ModelComparison(chat) if chat.api_key_id == api_key_id => Some(*chat),
+            Projection::ModelComparison(Some(chat)) if chat.api_key_id == api_key_id => Some(*chat),
             _ => None,
         };
         let (service, inputs) = current_connection(db, id, chat)
@@ -33,8 +33,9 @@ fn connection_projection<'a>(
     })
 }
 
-/// Read only the inputs of one catalog projection. The credential override,
-/// key expiry and chat checks still run afterwards against current rows.
+/// Catalog inputs for one projection. The platform comparison also reads
+/// the current key and thread in the same command. An override credential,
+/// when present, is still loaded separately.
 #[derive(serde::Deserialize)]
 struct CatalogInputs {
     endpoint: UserEndpoint,
@@ -262,7 +263,7 @@ fn projection_for_service<'a>(
         // checks ownership, key class, active state and thread identity.
         let actor = match &purpose {
             Projection::Action(chat) => Some(*chat),
-            Projection::ModelComparison(chat) if platform => Some(*chat),
+            Projection::ModelComparison(chat) if platform => *chat,
             _ => None,
         };
         let personal = if actor_inputs.is_some() {
@@ -513,9 +514,16 @@ pub(super) async fn model_resolution_digest(
     db: &Database,
     id: &str,
     chat: &acks::ChatAuthority,
+    platform: bool,
 ) -> AppResult<String> {
-    let mut projection =
-        connection_projection(db, id, &chat.api_key_id, Projection::ModelComparison(chat)).await?;
+    // The resolved target only selects a reader. Both paths load the live binding.
+    let mut projection = connection_projection(
+        db,
+        id,
+        &chat.api_key_id,
+        Projection::ModelComparison(platform.then_some(chat)),
+    )
+    .await?;
     if !is_shared_chat(chat) && projection.get("shared_policy").is_none() {
         projection["authority"]["mode"] = json!("nyxmode");
     }
@@ -532,7 +540,7 @@ pub(super) async fn model_bindings_match(
     bindings: &[&str],
 ) -> AppResult<bool> {
     let projection =
-        connection_projection(db, id, &chat.api_key_id, Projection::ModelComparison(chat)).await?;
+        connection_projection(db, id, &chat.api_key_id, Projection::ModelComparison(None)).await?;
     Ok(model_projection_matches(projection, bindings))
 }
 
@@ -547,7 +555,7 @@ pub(super) async fn direct_binding_matches(
     bindings: &[&str],
 ) -> AppResult<bool> {
     let purpose = if model {
-        Projection::ModelComparison(chat)
+        Projection::ModelComparison(Some(chat))
     } else {
         Projection::Action(chat)
     };

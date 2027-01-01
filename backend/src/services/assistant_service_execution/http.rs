@@ -208,7 +208,13 @@ pub(super) async fn resolve_projected(
             }
             watch_binding(db, w).await
         } else if compare_model {
-            super::authority::model_resolution_digest(db, id, chat).await
+            super::authority::model_resolution_digest(
+                db,
+                id,
+                chat,
+                crate::services::proxy_service::uses_server_held_master(actual),
+            )
+            .await
         } else {
             super::authority::action_binding(db, chat, id).await
         }
