@@ -5,7 +5,6 @@ use crate::{
     errors::{AppError, AppResult},
     models::{
         accepted_answer::{AcceptedAnswer, AnswerIdentity},
-        api_key,
         nyxbot_channel::{
             COLLECTION_NAME as CHANNELS, EVENTS_COLLECTION_NAME as EVENTS, NyxbotChannel,
         },
@@ -185,15 +184,14 @@ async fn apply(
                         doc! {"$inc":{"answer_receipt_revision":1_i64}}).session(&mut *tx).await?;
                 if membership.matched_count != 1 { return Err(revoked()); }
             }
-            for (collection, predicate) in [
-                (api_key::COLLECTION_NAME, doc! {"_id":key,"user_id":owner,"key_hash":key_hash,"is_active":true,
-                    "$or":[{"expires_at":null},{"expires_at":{"$gt":bson::DateTime::now()}}]}),
-                (crate::models::user::COLLECTION_NAME,doc! {"_id":owner,"is_active":true,"platform_personal_deleting":{"$ne":true}}),
-            ] {
-                let live = db.collection::<Document>(collection)
-                    .update_one(predicate,doc! {"$inc":{"answer_receipt_revision":1_i64}}).session(&mut *tx).await?;
-                if live.matched_count != 1 { return Err(revoked()); }
+            let update = doc! {"$inc":{"answer_receipt_revision":1_i64}};
+            if !crate::services::key_service::client_keys::fence_current(db, tx, doc! {"_id":key,"user_id":owner,"key_hash":key_hash,"is_active":true,
+                "$or":[{"expires_at":null},{"expires_at":{"$gt":bson::DateTime::now()}}]},update.clone()).await? {
+                return Err(revoked());
             }
+            let live = db.collection::<Document>(crate::models::user::COLLECTION_NAME)
+                .update_one(doc! {"_id":owner,"is_active":true,"platform_personal_deleting":{"$ne":true}},update).session(&mut *tx).await?;
+            if live.matched_count != 1 { return Err(revoked()); }
             Ok(())
         })
     }).await

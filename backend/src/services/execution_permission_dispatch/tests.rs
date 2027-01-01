@@ -226,12 +226,26 @@ impl Fixture {
         }
     }
     async fn enroll(&self, enabled: bool) {
+        self.set_enrollment(
+            crate::models::feature_flag_override::FlagTargetKind::User,
+            Some(self.owner.clone()),
+            enabled,
+        )
+        .await;
+    }
+
+    async fn set_enrollment(
+        &self,
+        kind: crate::models::feature_flag_override::FlagTargetKind,
+        target_id: Option<String>,
+        enabled: bool,
+    ) {
         super::super::feature_flag_admin_service::mutate(
             &self.state.db,
             super::super::feature_flag_service::EXECUTION_PERMISSIONS_FLAG_KEY,
             super::super::feature_flag_admin_service::Mutation::Override {
-                kind: crate::models::feature_flag_override::FlagTargetKind::User,
-                target_id: Some(self.owner.clone()),
+                kind,
+                target_id,
                 enabled: Some(enabled),
             },
             &super::super::audit_service::AuditActor {
@@ -474,6 +488,64 @@ async fn proxy_uuid_and_slug_covered_have_no_prompts_and_one_attempt_each() {
     f.cleanup().await;
 }
 
+async fn enrolled_app_key(renew: bool) -> Fixture {
+    let mut f = Fixture::new("execution_app_key").await;
+    f.enroll(true).await;
+    let db = &f.state.db;
+    (f.key, f.raw) = crate::services::key_service::client_keys::tests::issue_for_service(
+        db,
+        &f.owner,
+        &f.connection,
+        renew,
+    )
+    .await;
+    f.store(&f.grant().await).await;
+    let key = db
+        .collection::<ApiKey>("api_keys")
+        .find_one(doc! {"_id":&f.key})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(key.client_ownership.unwrap().confirmed_at.is_none());
+    f
+}
+
+#[tokio::test]
+async fn proxy_first_use_of_created_app_key() {
+    let f = enrolled_app_key(false).await;
+    let (status, _) = f.call("/proxy/s/execution-fixture/status").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn proxy_first_use_of_renewed_app_key() {
+    let f = enrolled_app_key(true).await;
+    let (status, _) = f.call("/proxy/s/execution-fixture/status").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn concurrent_proxy_requests_confirm_an_app_key_once() {
+    let f = enrolled_app_key(false).await;
+    let path = "/proxy/s/execution-fixture/status";
+    let (a, b) = tokio::join!(Box::pin(f.call(path)), Box::pin(f.call(path)));
+    assert_eq!((a.0, b.0), (StatusCode::OK, StatusCode::OK));
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 2);
+    let confirmations = f
+        .state
+        .db
+        .collection::<Document>(crate::models::audit_log::COLLECTION_NAME)
+        .count_documents(doc! {"event_type":"client_key_first_used","event_data.key_id":&f.key})
+        .await
+        .unwrap();
+    assert_eq!(confirmations, 1);
+    f.cleanup().await;
+}
+
 #[tokio::test]
 async fn revoked_and_explicit_deny_are_prohibited_before_cards_or_provider_effects() {
     let f = Fixture::new("execution_proxy_prohibited").await;
@@ -499,6 +571,51 @@ async fn revoked_and_explicit_deny_are_prohibited_before_cards_or_provider_effec
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert!(f.server.received_requests().await.unwrap().is_empty());
     f.no_prompts().await;
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn held_request_checks_consent_when_released() {
+    use crate::services::{consent_service, key_service::client_keys};
+    let f = Fixture::new("execution_client_key").await;
+    let db = &f.state.db;
+    let client =
+        client_keys::tests::bind_client(db, &f.owner, &f.key, vec![f.connection.clone()]).await;
+    f.enroll(true).await;
+    f.store(&f.grant().await).await;
+    let target = f.target().await;
+    let context = RequestContext::enrolled(Some(1), &f.owner, &f.key, None).unwrap();
+    let permit = f.prepare(&context, &target).await;
+    permit.revalidate(&target).await.unwrap();
+    permit.reserve().await.unwrap();
+    consent_service::revoke_consent(db, &f.owner, &client)
+        .await
+        .unwrap();
+    for cleanup in [false, true] {
+        if cleanup {
+            client_keys::clean_withdrawn(db, &mut String::new())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            db.collection::<ApiKey>("api_keys")
+                .find_one(doc! {"_id":&f.key})
+                .await
+                .unwrap()
+                .unwrap()
+                .is_active,
+            !cleanup
+        );
+        let mut session = db.client().start_session().await.unwrap();
+        session.start_transaction().await.unwrap();
+        assert!(matches!(
+            permit.claim_in_session(&mut session, true).await,
+            Err(AppError::Forbidden(_))
+        ));
+        session.abort_transaction().await.unwrap();
+        assert!(permit.before_send(&target).await.is_err());
+    }
+    assert!(f.server.received_requests().await.unwrap().is_empty());
     f.cleanup().await;
 }
 
@@ -1847,6 +1964,25 @@ async fn enrollment_disable_fences_even_an_admitted_legacy_gap() {
     assert!(target.execution_permission.is_none());
     let context = target.execution_request.as_ref().unwrap();
     context.check_drain().await.unwrap();
+    use super::super::security_readiness_service as readiness;
+    let other = readiness::overlapping_test_replica(&f.state.db).await;
+    for capability in [
+        READINESS,
+        super::super::feature_flag_service::EXECUTION_PERMISSIONS_FLAG_KEY,
+    ] {
+        readiness::remove_test_replica_capability(&f.state.db, &other, capability).await;
+        assert!(matches!(
+            context.check_drain().await,
+            Err(AppError::SecurityReadinessUnavailable)
+        ));
+        f.state
+            .db
+            .collection::<Document>("security_replicas")
+            .replace_one(doc! {"_id":&other.id}, bson::to_document(&other).unwrap())
+            .await
+            .unwrap();
+        context.check_drain().await.unwrap();
+    }
     f.enroll(false).await;
     assert!(context.check_drain().await.is_err());
     assert!(f.server.received_requests().await.unwrap().is_empty());
@@ -3014,3 +3150,150 @@ mod enrollment_tests;
 mod migration_tests;
 #[path = "proposal_v2_tests.rs"]
 mod proposal_v2_tests;
+
+#[tokio::test]
+async fn covered_permit_rechecks_each_live_capability_before_dispatch() {
+    use super::super::security_readiness_service as readiness;
+    let f = Fixture::new("covered_readiness_loss").await;
+    f.enroll(true).await;
+    f.store(&f.grant().await).await;
+    let target = f.target().await;
+    let context = RequestContext::enrolled(Some(1), &f.owner, &f.key, None).unwrap();
+    let permit = f.prepare(&context, &target).await;
+    let db = &f.state.db;
+    let other = readiness::overlapping_test_replica(db).await;
+    for capability in [
+        READINESS,
+        super::super::feature_flag_service::EXECUTION_PERMISSIONS_FLAG_KEY,
+    ] {
+        permit.revalidate(&target).await.unwrap();
+        readiness::remove_test_replica_capability(db, &other, capability).await;
+        assert!(matches!(
+            permit.before_send(&target).await,
+            Err(AppError::SecurityReadinessUnavailable)
+        ));
+        db.collection::<Document>("security_replicas")
+            .replace_one(doc! {"_id":&other.id}, bson::to_document(&other).unwrap())
+            .await
+            .unwrap();
+    }
+    assert!(f.server.received_requests().await.unwrap().is_empty());
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn execution_requires_exactly_one_activation_per_capability() {
+    use crate::models::security_capability_activation::{COLLECTION_NAME, RECORD_KIND};
+    let f = Fixture::new("execution_activation_pair").await;
+    let db = &f.state.db;
+    let records = db.collection::<Document>(COLLECTION_NAME);
+    require_execution_serving(db).await.unwrap();
+    // Model a legacy database without the activation uniqueness index.
+    records
+        .drop_index("security_capability_activation_unique")
+        .await
+        .unwrap();
+    for capability in [
+        READINESS,
+        super::super::feature_flag_service::EXECUTION_PERMISSIONS_FLAG_KEY,
+    ] {
+        let mut row = records
+            .find_one_and_delete(doc! {"record_kind":RECORD_KIND,"capability":capability})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            require_execution_serving(db).await,
+            Err(AppError::SecurityReadinessUnavailable)
+        ));
+        records.insert_one(&row).await.unwrap();
+        require_execution_serving(db).await.unwrap();
+        let duplicate = Uuid::new_v4().to_string();
+        row.insert("_id", &duplicate);
+        records.insert_one(row).await.unwrap();
+        assert!(matches!(
+            require_execution_serving(db).await,
+            Err(AppError::SecurityReadinessUnavailable)
+        ));
+        records.delete_one(doc! {"_id":duplicate}).await.unwrap();
+    }
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn covered_permit_observes_membership_departure_and_scoped_disables() {
+    use crate::models::{feature_flag_override::FlagTargetKind, org_membership::OrgRole};
+    for change in ["leave", "org", "global"] {
+        let f = Fixture::new("covered_enrollment_change").await;
+        let db = &f.state.db;
+        let org = Uuid::new_v4().to_string();
+        let (kind, target_id) = if change == "global" {
+            (FlagTargetKind::Global, None)
+        } else {
+            db.collection("users")
+                .insert_one(test_utils::test_user(&org, UserType::Org))
+                .await
+                .unwrap();
+            db.collection("org_memberships")
+                .insert_one(test_utils::test_membership(
+                    &org,
+                    &f.owner,
+                    OrgRole::Member,
+                    None,
+                ))
+                .await
+                .unwrap();
+            (FlagTargetKind::Org, Some(org.clone()))
+        };
+        f.set_enrollment(kind, target_id.clone(), true).await;
+        f.store(&f.grant().await).await;
+        let target = f.target().await;
+        let context = RequestContext::enrolled(Some(1), &f.owner, &f.key, None).unwrap();
+        let permit = f.prepare(&context, &target).await;
+        permit.revalidate(&target).await.unwrap();
+        if change == "leave" {
+            let update = db
+                .collection::<Document>("org_memberships")
+                .update_one(
+                    doc! {"member_user_id":&f.owner,"org_user_id":&org},
+                    doc! {"$currentDate":{"revoked_at":true}},
+                )
+                .await
+                .unwrap();
+            assert_eq!(update.modified_count, 1);
+        } else {
+            f.set_enrollment(kind, target_id, false).await;
+        }
+        assert!(
+            matches!(
+                permit.before_send(&target).await,
+                Err(AppError::Forbidden(_))
+            ),
+            "{change}"
+        );
+        assert!(f.server.received_requests().await.unwrap().is_empty());
+        f.cleanup().await;
+    }
+}
+
+#[tokio::test]
+async fn authority_snapshot_refuses_membership_overflow_without_truncating() {
+    use crate::models::org_membership::{OrgMembership, OrgRole};
+    let f = Fixture::new("authority_membership_limit").await;
+    let db = &f.state.db;
+    let membership = || {
+        test_utils::test_membership(&Uuid::new_v4().to_string(), &f.owner, OrgRole::Member, None)
+    };
+    let rows = db.collection::<OrgMembership>("org_memberships");
+    rows.insert_many((0..255).map(|_| membership()).collect::<Vec<_>>())
+        .await
+        .unwrap();
+    let load = || authority::Snapshot::load(db, &f.connection, &f.key, None);
+    let below_limit = load().await.unwrap();
+    rows.insert_one(membership()).await.unwrap();
+    let at_limit = load().await.unwrap();
+    assert!(!at_limit.same(&below_limit));
+    rows.insert_one(membership()).await.unwrap();
+    assert!(matches!(load().await, Err(AppError::Forbidden(_))));
+    f.cleanup().await;
+}

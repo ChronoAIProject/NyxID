@@ -396,6 +396,35 @@ impl ModelConsent {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct ServiceOwner {
+    service: UserService,
+    #[serde(default)]
+    kind: crate::models::user::UserType,
+}
+
+async fn model_service_owner(
+    db: &Database,
+    owner: &str,
+    id: &str,
+) -> AppResult<Option<ServiceOwner>> {
+    let pipeline = [
+        doc! {"$match":{"_id":owner,"is_active":true}},
+        doc! {"$project":{"_id":0,"kind":"$user_type"}},
+        doc! {"$lookup":{"from":"user_services","pipeline":[
+        {"$match":{"_id":id,"user_id":owner}}],"as":"service"}},
+        doc! {"$unwind":"$service"},
+        doc! {"$match":{"$expr":{"$lt":[{"$bsonSize":"$$ROOT"},16*1024*1024]}}},
+    ];
+    Ok(db
+        .collection::<Document>("users")
+        .aggregate(pipeline)
+        .with_type::<ServiceOwner>()
+        .await?
+        .try_next()
+        .await?)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn check_inner(
     db: &Database,
@@ -420,8 +449,26 @@ async fn check_inner(
     if chat.workspace_report() && operation["kind"] != "raw_inference" {
         return Err(AppError::AssistantTurnRequired);
     }
-    let service =
-        super::user_service_service::get_user_service(db, effective_owner, connection_id).await?;
+    let raw = operation["kind"] == "raw_inference"
+        && authority::personal_reader(chat)
+        && chat.user_id == effective_owner;
+    let joined = if raw {
+        Box::pin(model_service_owner(db, effective_owner, connection_id)).await?
+    } else {
+        None
+    };
+    #[cfg(test)]
+    if joined.is_some() {
+        tests::after_model_owner_read(db).await;
+    }
+    let (service, owner_kind) = match joined {
+        Some(row) => (row.service, Some(row.kind)),
+        None => (
+            super::user_service_service::get_user_service(db, effective_owner, connection_id)
+                .await?,
+            None,
+        ),
+    };
     let instruction_covered = !matches!(
         operation["kind"].as_str(),
         Some("raw_inference" | "legacy_inference" | "machine_job")
@@ -564,12 +611,16 @@ async fn check_inner(
             }),
         });
     }
-    let owner_row = db
-        .collection::<crate::models::user::User>("users")
-        .find_one(doc! {"_id":effective_owner,"is_active":true})
-        .await?
-        .ok_or_else(|| AppError::Forbidden("Service owner unavailable".into()))?;
-    let org = owner_row.user_type == crate::models::user::UserType::Org;
+    let org = match owner_kind {
+        Some(kind) => kind.is_org(),
+        None => db
+            .collection::<crate::models::user::User>("users")
+            .find_one(doc! {"_id":effective_owner,"is_active":true})
+            .await?
+            .ok_or_else(|| AppError::Forbidden("Service owner unavailable".into()))?
+            .user_type
+            .is_org(),
+    };
     if org {
         scope(chat)?;
     }
@@ -586,9 +637,18 @@ async fn check_inner(
     if !eligible || !access.allows_resource(connection_id) {
         return Err(AppError::Forbidden("Service access revoked".into()));
     }
-    let (binding, approval) =
+    let (binding, approval) = if raw {
+        Box::pin(authority::model_admission_bindings(
+            db,
+            chat,
+            connection_id,
+            &consent,
+        ))
+        .await?
+    } else {
         authority::admission_bindings(db, chat, connection_id, &consent, instruction_covered)
-            .await?;
+            .await?
+    };
     let model_consent = !matches!(consent, ModelConsent::Absent);
     if pool
         && let Some(failure) =

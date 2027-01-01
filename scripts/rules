@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+import json
+import subprocess
+import sys
+
+from openchrono import run_check
+
+
+def rules(binary):
+    subprocess.run(["cargo", "fetch", "--locked"], check=True)
+    output = subprocess.check_output([binary, "gates", "boundaries", "--root", ".",
+                                      "--config", "scripts/crate-boundaries.json"], text=True)
+    print(output, end="", flush=True)
+    result = json.loads(output)
+    if result["status"] != "passed" or result["results"]["boundaries"]["offline_metadata_warnings"] != []:
+        sys.exit("OpenChrono could not verify the resolved dependency graph")
+    subprocess.run(["bash", "scripts/check-rci-backend-boundary.sh"], check=True)
+    return ["passed=boundaries,rci-backend-boundary", "proved=none", "rejected=none", "unproved=all"]
+
+
+run_check("rules", rules)

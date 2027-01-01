@@ -1,7 +1,10 @@
 //! MCP owns all live authority, preparation and dispatch. Only the outer
 //! request can select the program runner.
 use super::*;
-use crate::services::{billing::route_inventory::BillingEgressPermit, mcp_programs};
+use crate::services::{
+    billing::route_inventory::BillingEgressPermit,
+    execution_permission_dispatch::proposals::ProgramReceipt, mcp_programs,
+};
 use mcp_service::{McpToolEndpoint, McpToolService, McpToolSource, PreparedProxyCall};
 use nyxid_programs::{
     self as runner, Binding, Failure, Reply, Tools,
@@ -167,10 +170,16 @@ async fn key_fence(state: &AppState, auth: &McpAuthContext) -> runner::Result<Op
         .collection::<bson::Document>(crate::models::api_key::COLLECTION_NAME)
         .find_one(doc! {"_id":id,"user_id":&auth.user_id,"is_active":true,
         "$or":[{"expires_at":null},{"$expr":{"$gt":["$expires_at","$$NOW"]}}]})
-        .projection(doc! {"machine_external_fence":1})
+        .projection(doc! {"machine_external_fence":1,"user_id":1,"client_ownership.client_id":1})
         .await
         .map_err(|_| Failure("storage_unavailable"))?
         .ok_or(CHANGED)?;
+    if !crate::services::key_service::client_keys::allowed(&state.db, &row, None)
+        .await
+        .map_err(|_| Failure("storage_unavailable"))?
+    {
+        return Err(CHANGED);
+    }
     crate::services::machine_external_source_service::source_fence(&row)
         .map(Some)
         .map_err(|_| CHANGED)
@@ -456,12 +465,11 @@ impl Tools<mcp_programs::Lease> for Handler<'_> {
         Ok(operation(service, endpoint, &prepared))
     }
 
-    async fn decision(&self, pending: &runner::Pending) -> runner::Result<runner::Resolution> {
+    async fn decision(&self, pending: &runner::Pending) -> runner::Result<runner::Resolution<'_>> {
         use crate::models::{assistant_acknowledgement as ack, assistant_sharing as share};
         use runner::{Reason, Resolution, rules::Decision::*};
-        let auth = &*self.fresh().await?;
+        let auth = self.fresh().await?;
         let db = &self.state.db;
-        let mut receipt = None;
         let status = |s: &str| match s {
             "pending" | "queued" | "preparing" | "waiting" | "dispatched" => Pending,
             "approved" | "allowed" => Approved,
@@ -596,7 +604,6 @@ impl Tools<mcp_programs::Lease> for Handler<'_> {
                             Approved
                         }
                         "completed" | "unknown" => {
-                            use proposals::ProgramReceipt;
                             let result = if assistant {
                                 let Some(value) = proposals::program_receipt(
                                     self.state,
@@ -614,7 +621,7 @@ impl Tools<mcp_programs::Lease> for Handler<'_> {
                                 value
                             } else {
                                 let user = build_permission_dispatch_auth(
-                                    auth,
+                                    &auth,
                                     auth.api_key_credential_id.clone(),
                                 )
                                 .map_err(|_| CHANGED)?;
@@ -631,26 +638,13 @@ impl Tools<mcp_programs::Lease> for Handler<'_> {
                                     })?
                                     .map_or(ProgramReceipt::Unavailable, ProgramReceipt::Private)
                             };
-                            receipt = Some(match result {
-                                ProgramReceipt::Private(result)
-                                    if !result.partial || result.program_image.is_some() =>
-                                {
-                                    background_answer(self.state, auth, result).await
-                                }
-                                ProgramReceipt::Restricted => {
-                                    let text = restricted_notice(http_status);
-                                    let failed = row.activity_outcome.as_deref() == Some("failed");
-                                    answer::business(
-                                        &[json!({"type":"text","text":text})],
-                                        failed,
-                                        failed.then_some(text),
-                                    )
-                                }
-                                _ => answer::unavailable(
-                                    row.activity_outcome.as_deref() != Some("failed"),
-                                ),
-                            });
-                            Approved
+                            return Ok(completed_receipt(
+                                self.state,
+                                auth,
+                                result,
+                                http_status,
+                                row.activity_outcome.as_deref() == Some("failed"),
+                            ));
                         }
                         "denied" | "rejected" => Denied,
                         _ if matches!(row.status.as_str(), "rejected" | "denied") => Denied,
@@ -661,7 +655,10 @@ impl Tools<mcp_programs::Lease> for Handler<'_> {
                 }
             }
         };
-        Ok(Resolution { decision, receipt })
+        Ok(Resolution {
+            decision,
+            receipt: None,
+        })
     }
 
     async fn call(
@@ -867,6 +864,36 @@ fn program_shared_acceptance_does_not_claim_completion() {
         "The provider accepted the operation. It has not finished yet."
     );
     assert!(restricted_notice(Some(200)).starts_with("Operation finished."));
+}
+
+fn completed_receipt(
+    state: &AppState,
+    auth: Box<McpAuthContext>,
+    result: ProgramReceipt,
+    http_status: Option<u16>,
+    failed: bool,
+) -> runner::Resolution<'_> {
+    runner::Resolution {
+        decision: runner::rules::Decision::Approved,
+        receipt: Some(Box::pin(async move {
+            match result {
+                ProgramReceipt::Private(result)
+                    if !result.partial || result.program_image.is_some() =>
+                {
+                    background_answer(state, &auth, result).await
+                }
+                ProgramReceipt::Restricted => {
+                    let text = restricted_notice(http_status);
+                    answer::business(
+                        &[json!({"type":"text","text":text})],
+                        failed,
+                        failed.then_some(text),
+                    )
+                }
+                _ => answer::unavailable(!failed),
+            }
+        })),
+    }
 }
 
 async fn background_answer(
@@ -1132,10 +1159,9 @@ pub(super) async fn check_refresh_for_test(state: &AppState, auth: &McpAuthConte
 #[cfg(test)]
 #[tokio::test]
 async fn completed_image_receipt_uses_the_direct_content_blocks() {
-    let state = crate::test_utils::test_app_state(
-        crate::test_utils::connect_transaction_test_database("program_media").await,
-    );
-    let auth = McpAuthContext::user("owner".into(), AuthMethod::ApiKey);
+    use crate::services::{assistant_authority_tests::orchestrator_fixture, assistant_nyxagent};
+    let f = Box::pin(orchestrator_fixture("program_media")).await;
+    let mut auth = McpAuthContext::user(f.owner.clone(), AuthMethod::ApiKey);
     let result = crate::models::execution_proposal::ExecutionResult {
         status: 200,
         headers: vec![("Content-Type".into(), "image/png".into())],
@@ -1143,11 +1169,40 @@ async fn completed_image_receipt_uses_the_direct_content_blocks() {
         partial: true,
         program_image: Some("iVBORw0KGgpjb250ZW50".into()),
     };
-    let Reply::Known(Ok(data)) = background_answer(&state, &auth, result).await else {
+    let poll = |auth| {
+        completed_receipt(
+            &f.state,
+            Box::new(auth),
+            ProgramReceipt::Private(result.clone()),
+            Some(200),
+            false,
+        )
+    };
+    let Reply::Known(Ok(data)) = poll(auth.clone()).receipt.unwrap().await else {
         panic!("missing media")
     };
     assert_eq!(data.to_json()[1]["mimeType"], "image/png");
     assert_eq!(data.to_json()[1]["type"], "image");
+
+    auth.chat = Some(f.chat);
+    let winner = poll(auth.clone());
+    let loser = poll(auth);
+    let turn = || async {
+        assistant_nyxagent::get(&f.state.db, &f.owner, &f.row.id)
+            .await
+            .unwrap()
+            .active_turn
+            .unwrap()
+    };
+    assert!(turn().await.attachments.is_empty());
+    drop(loser);
+    let Reply::Known(Ok(note)) = winner.receipt.unwrap().await else {
+        panic!("missing note")
+    };
+    assert!(note.to_json().as_str().unwrap().contains("image/png"));
+    let attachments = turn().await.attachments;
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0].content_type, "image/png");
 }
 
 #[cfg(test)]

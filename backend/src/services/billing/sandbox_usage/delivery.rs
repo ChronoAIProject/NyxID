@@ -126,6 +126,11 @@ async fn transition(
         let filter = filter.clone();
         let update = update.clone();
         Box::pin(async move {
+            // A batch can outlive the check that admitted it, so each new
+            // attempt reads the fleet. A refusal already happened at Lago.
+            if !rejected {
+                require_raw_financial_fleet_in_session(db, tx).await?;
+            }
             let changed = db
                 .collection::<Document>(COLLECTION_NAME)
                 .update_one(filter, update)

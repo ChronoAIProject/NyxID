@@ -6,7 +6,10 @@ use mongodb::{
 use crate::models::{
     credits::Credits,
     sandbox_billing_settings::{COLLECTION_NAME as SETTINGS, SandboxBillingSettings},
-    sandbox_usage::prepaid_policy::{COLLECTION_NAME as PREPAID_POLICIES, PrepaidPolicy},
+    sandbox_usage::{
+        policy_epoch::{COLLECTION_NAME as POLICY_EPOCHS, PolicyEpoch},
+        prepaid_policy::{COLLECTION_NAME as PREPAID_POLICIES, PrepaidPolicy},
+    },
 };
 
 use super::super::{
@@ -30,34 +33,67 @@ impl PrepaidLimit {
     pub(super) async fn payer(
         &self,
         db: &Database,
-        session: Option<&mut ClientSession>,
-    ) -> Result<String, Error> {
+        mut session: Option<&mut ClientSession>,
+    ) -> Result<Option<String>, Error> {
         let settings = db.collection::<Document>(SETTINGS);
         let read = settings.find_one(doc! {"_id":&self.service_id});
-        let raw = match session {
+        let Some(raw) = (match session.as_deref_mut() {
             Some(tx) => read.session(tx).await?,
             None => read.await?,
-        }
-        .ok_or(Error::Unavailable)?;
-        let payer = selected_payer(&raw).ok_or(Error::Unavailable)?.to_owned();
+        }) else {
+            return Ok(None);
+        };
+        let fixture = fixture_payer(&raw);
         let settings: SandboxBillingSettings =
             from_document(raw).map_err(|_| Error::Unavailable)?;
         if settings
             .standing_low_limit_credits
             .is_none_or(|low| low < self.buffer)
         {
-            return Err(Error::Unavailable);
+            return Ok(None);
         }
-        Ok(payer)
+        if let Some(payer) = fixture {
+            return Ok(Some(payer));
+        }
+        let Some(selected) = settings.selected_policy_id else {
+            return Ok(None);
+        };
+        let epochs = db.collection::<PolicyEpoch>(POLICY_EPOCHS);
+        let read = epochs.find_one(doc! {"_id":selected,"service_id":&self.service_id});
+        let epoch = match session {
+            Some(tx) => read.session(tx).await?,
+            None => read.await?,
+        };
+        Ok(epoch.map(|epoch| epoch.account_ref))
     }
 
     pub(super) async fn require_selected(
         &self,
         db: &Database,
         owner: &str,
-        session: Option<&mut ClientSession>,
+        mut session: Option<&mut ClientSession>,
     ) -> Result<(), Error> {
-        if self.payer(db, session).await.hold(Reason::PolicyUnproven)? != owner {
+        // Late usage must satisfy both today's limit and the pinned buffer.
+        // Repeat the selection read inside the transaction that books the fact.
+        let current = require_policy(
+            db,
+            &self.service_id,
+            chrono::Utc::now().timestamp_millis(),
+            session.as_deref_mut(),
+        )
+        .await?;
+        let required = if current.buffer > self.buffer {
+            &current
+        } else {
+            self
+        };
+        if required
+            .payer(db, session)
+            .await
+            .hold(Reason::PolicyUnproven)?
+            .as_deref()
+            != Some(owner)
+        {
             return Err(Error::Unavailable).hold(Reason::PolicyUnproven);
         }
         Ok(())
@@ -124,12 +160,10 @@ async fn read_policy(
     })
 }
 
-/// One service-scoped selection seam for policy administration. No production
-/// account is selected until the publication path supplies that authority.
-fn selected_payer(_settings: &Document) -> Option<&str> {
-    #[cfg(test)]
-    if let Ok(id) = _settings.get_str("fixture_payer") {
-        return Some(id);
+/// Older settlement tests select a person without a publication.
+fn fixture_payer(settings: &Document) -> Option<String> {
+    if !cfg!(test) {
+        return None;
     }
-    None
+    settings.get_str("fixture_payer").ok().map(str::to_owned)
 }

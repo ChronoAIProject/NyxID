@@ -5865,6 +5865,37 @@ fn inject_credential_into_json_body(
     Ok(bytes::Bytes::from_owner(bytes))
 }
 
+/// The owner-route lookup already selected an active direct connection.
+/// Keep the normal catalog, readiness, audience, and credential checks.
+pub(super) async fn direct_route_metadata(
+    db: &mongodb::Database,
+    actor: &str,
+    service: UserService,
+) -> AppResult<UserServiceResolution> {
+    if service.user_id != actor
+        || !service.is_active
+        || !matches!(
+            super::org_service::resolve_owner_access(db, actor, &service.user_id).await?,
+            super::org_service::OwnerAccess::Direct
+        )
+    {
+        return Err(AppError::GuestModelRouteRequired);
+    }
+    Box::pin(finish_resolution(
+        db,
+        None,
+        actor,
+        service,
+        None,
+        None,
+        ProxyCredentialResolution {
+            resolve_header_values: false,
+            ..ProxyCredentialResolution::read_only_snapshot()
+        },
+    ))
+    .await
+}
+
 /// Reuse the exact execution resolver's live ACL, destination and credential
 /// identity checks without keys or refresh. This metadata-only result omits
 /// default-header values and must never be used to compute approval digests.
@@ -6501,6 +6532,7 @@ mod tests {
             broker_capability_enabled: false,
             first_party_management: false,
             organization_directory_enabled: false,
+            client_key_renewal_enabled: false,
             identity_event_url: None,
             identity_event_secret_encrypted: None,
             identity_event_generation: None,
@@ -8233,6 +8265,7 @@ mod tests {
                 is_active: true,
                 created_at: Utc::now(),
                 rotation_predecessor_id: None,
+                client_ownership: None,
                 machine_external_grants_present: false,
                 state_version: 1,
                 updated_at: Some(Utc::now()),

@@ -15,6 +15,20 @@
       "permissions": [],
       "principal_kind": "person"
     },
+    "person_with_app": {
+      "sub": "11111111-1111-4111-8111-111111111111",
+      "iss": "https://nyxid.test",
+      "aud": "https://app.test",
+      "exp": 0,
+      "iat": 0,
+      "jti": "id",
+      "nyx_service_id": "service",
+      "roles": [],
+      "groups": [],
+      "permissions": [],
+      "principal_kind": "person",
+      "client_id": "app"
+    },
     "service_account": {
       "sub": "22222222-2222-4222-8222-222222222222",
       "iss": "https://nyxid.test",

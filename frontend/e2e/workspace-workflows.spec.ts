@@ -2,7 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { join } from "node:path";
 
 const workspace = "wsp_00000000000000000000000000";
-async function open(page: Page, theme: string, language = "en", target?: string, scenario?: "published" | "text" | "choices") {
+async function open(page: Page, theme: string, language = "en", target?: string, scenario?: "published" | "text" | "choices" | "prepared") {
   if (!target) await page.route(/^https?:\/\/(?!localhost:)/, route => route.abort());
   if (!target) await page.route("**/api/v1/assistant/nyxagent/**", route => route.fulfill({ json: null }));
   if (!target) await page.addInitScript(({ theme, language }) => {
@@ -10,13 +10,16 @@ async function open(page: Page, theme: string, language = "en", target?: string,
     localStorage.setItem("nyxid.theme", JSON.stringify({ state: { mode: theme, motion: "reduce" }, version: 2 }));
     globalThis.__nyxidAssistantHttpFaults = { nyxagentEnabled: true, nyxagentLive: true };
   }, { theme, language });
-  await page.goto(target ?? "/assistant/workspaces?mock=1&workflows=1&workspace=" + workspace, { waitUntil: "domcontentloaded" });
+  const assignment = scenario === "prepared" ? "&contract=ctr_00000000000000000000000002&version=1&assign=" +
+    ["planner.agt_1", "builder.agt_4", "reviewer.dep_1", "approver.mem_2", "merger.agt_4", "tester.agt_2",
+      "check-test.agt_3", "check-safe.agt_3", "check-deployed.agt_3"].map(p => p.replace("_", "_" + "0".repeat(25))).join(",") : "";
+  await page.goto(target ?? "/assistant/workspaces?mock=1&workflows=1&workspace=" + workspace + assignment, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => window.__nyxApp?.authStore.getState().user && !!globalThis.__nyxidAssistantHttpMock);
   await page.evaluate(async ({ workspace, scenario }) => {
     const file = "/src/test/fixtures/workflows.ts";
     const { workflowExamples, waitingHarness } = await import(file) as typeof import("../src/test/fixtures/workflows");
     const data = workflowExamples(workspace);
-    if (scenario === "published") {
+    if (scenario === "published" || scenario === "prepared") {
       const source = "/src/test/fixtures/workflow-library.ts";
       waitingHarness(data, (await import(source)).harness);
     }
@@ -24,7 +27,7 @@ async function open(page: Page, theme: string, language = "en", target?: string,
     const decision = runs[0]!.graph.nodes.at(-1)!;
     contracts[0]!.newest_version = 2;
     versions.push({ ...versions[0]!, number: 2, approval: undefined, examples: [] });
-    let added = false;
+    let added = scenario === "prepared";
     const listing = (items: unknown[]) => Response.json({ items, as_of: "0000000000000000001" });
     const { authStore } = window.__nyxApp!;
     const user = authStore.getState().user!;
@@ -107,9 +110,24 @@ async function open(page: Page, theme: string, language = "en", target?: string,
         case "work": return listing(runs.map(({ info, title }, i) => ({ id: info.work_item_id, key: "EX-" + i, title,
           goal: title, status: "waiting", contract: { ...info, head: info.head.number }, holds: [], blocked_by: [], acceptance_criteria: [] })));
         case "members": return listing(people.filter(p => p.type === "member").map(p => ({
-          id: p.id, active: true, display_name: p.name, effective_role: "member" })));
-        case "agents": return listing(people.filter(p => p.type === "agent").map(p => ({ ...p, enabled: true,
-          state: "active", runtime_id: "rtm_00000000000000000000000001", owner: { type: "member", id: p.ownerId } })));
+          id: p.id, active: true, display_name: scenario === "prepared" && p.id !== people[0]!.id ? "Alex" : p.name,
+          effective_role: "member" })));
+        case "departments": return listing(scenario === "prepared" ? [{
+          id: people[7]!.id, name: "Review team", state: "active", description: "", revision: 1, routing: "open",
+          leader: people[3], members: [people[2], people[5]],
+        }] : []);
+        case "agents": {
+          const agents = people.filter(p => p.type === "agent").map(p => ({ ...p, enabled: true,
+            state: "active", runtime_id: "rtm_00000000000000000000000001", owner: { type: "member", id: p.ownerId } }));
+          if (scenario !== "prepared") return listing(agents);
+          agents[0]!.description = "Turns the goal into a plan and writes down how to test the change. " +
+            "Checks the plan with the team and updates it when the requirements change. ".repeat(12);
+          const extra = Array.from({ length: 27 }, (_, i) => ({
+            ...agents[1]!, id: "agt_" + String(i + 10).padStart(26, "0"), name: "Assistant " + i,
+          }));
+          return url.searchParams.has("cursor") ? listing([agents[2], { ...agents[2], id: "agt_00000000000000000000000005" }]) :
+            Response.json({ items: [...agents.filter(p => !p.supports), ...extra], next_cursor: "checks" });
+        }
         case "mine": return Response.json({ workspaces: [place], organizations: {}, can_create_for: [] });
         case "workspace": return Response.json(place);
         case "identity": return Response.json("mem_00000000000000000000000001");
@@ -172,6 +190,31 @@ for (const [width, height, full, top, bottom] of [
 
 for (const width of [1440, 390]) test.describe(width + "px", () => {
   test.use({ viewport: { width, height: width === 390 ? 844 : 990 }, isMobile: width === 390, hasTouch: width === 390 });
+  for (const theme of ["light", "dark"]) test("reviews prepared assignments in " + theme, async ({ page }) => {
+    await open(page, theme, "en", undefined, "prepared");
+    const dialog = page.getByRole("dialog", { name: "Approve version" });
+    const submit = dialog.getByRole("button", { name: "Approve version" });
+    await expect(submit).toBeEnabled();
+    const fields = dialog.getByRole("combobox");
+    await expect(fields).toHaveCount(9);
+    await expect(fields.nth(3).locator("option:checked")).toHaveText("Alex · Member · 0002");
+    await expect(fields.last().locator("option")).toHaveCount(3);
+    await expect(fields.last().locator("option:checked")).toContainText("Test runner · 0003");
+    expect(await fields.evaluateAll(rows => rows.every(row => !!(row as HTMLSelectElement).value))).toBe(true);
+    await page.evaluate(() => document.fonts.ready);
+    const description = dialog.getByText(/^Turns the goal/);
+    await expect(description).toBeInViewport();
+    expect(await description.evaluate(el => el.scrollHeight > el.clientHeight &&
+      el.clientHeight <= Math.ceil(2 * parseFloat(getComputedStyle(el).lineHeight)))).toBe(true);
+    expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    if (process.env.NYX_REVIEW_SHOTS) await page.screenshot({
+      path: join(process.env.NYX_REVIEW_SHOTS, `approve-form-${width}-${theme}.png`), animations: "disabled",
+    });
+    await submit.click();
+    await expect(dialog).toBeHidden();
+    await expect(page).not.toHaveURL(/assign=/);
+    await expect(page.getByRole("button", { name: "Change assignments" })).toBeVisible();
+  });
   test("keeps the choices in view while reading a 16,000 character decision", async ({ page }) => {
     if (width === 390) await page.setViewportSize({ width, height: 640 });
     await open(page, "light");

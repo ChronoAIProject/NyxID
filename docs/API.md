@@ -1559,6 +1559,18 @@ curl -X PUT http://localhost:3001/api/v1/users/me \
 
 List all API keys for the authenticated user. The full key value is never returned after creation.
 
+For a [key created by an app](OIDC.md#client-keys), `created_by_app` gives
+the app's `client_id` and `name`. A replacement also includes
+`created_by_app.predecessor_id`, the old key's ID. NyxID sets these fields.
+An unended key with no confirmed successor has `renewable_until` only
+while renewal is enabled for its app. The deadline is the UTC time 90 days
+after `expires_at`. NyxID checks the app setting, membership, account and
+consent when the app asks to renew.
+
+Rotating a live app key creates an ordinary personal key. The app can no
+longer renew the old key or manage the replacement. Rotation of an expired
+app key returns `409`. The owner can still list and revoke it after expiry.
+
 **Auth:** Required
 
 **Response (200):**
@@ -7871,6 +7883,7 @@ Update an OAuth client by `_id` as a platform admin, including ownerless Dynamic
 
 | Field                       | Type     | Description                                                  |
 |-----------------------------|----------|--------------------------------------------------------------|
+| `client_key_renewal_enabled` | boolean | Allows [client keys](OIDC.md#client-keys). Off by default. Only a platform admin in a first-party session can change this setting. The client must be confidential and have a secret. Enabling requires support on all serving replicas. NyxID audits each change. Turning it off stops creation, renewal and explicit confirmation immediately. Ordinary use and ending a key still work. |
 | `organization_directory_enabled` | boolean | First-party platform-admin approval for [membership checks](#post-oauthorganization-memberships) and [extended UserInfo](OIDC.md#organization-memberships). Defaults to false. |
 | `identity_event_url` | string | A first-party platform admin sets the full public HTTPS [identity event](SECURITY.md#identity-events) endpoint (up to 2,048 bytes, without credentials, query or fragment). Setting it generates a fresh signing secret, including for the same address. Send an empty string to disable and erase the secret. Omit to preserve. |
 | `token_issuer` | string or null | Fixed issuer from `available_issuers` for client access and ID tokens. Null follows the address the app uses. |
@@ -9117,6 +9130,13 @@ Returns a map keyed by security capability. Each report includes `ready`,
 `catalog_explicit_empty_policy`. Catalog counts apply to the platform-policy
 capability. Missing, duplicate, stale, unsupported or differently configured
 serving processes block strict rollout readiness (`ready` keeps its meaning).
+For `billing:sandbox-raw-finance-v5`, `missing_or_duplicate_replica` also names
+live servers that share a name without any declared roster. `serving_ready` alone
+does not open raw Sandbox finance: a fleet without any declaration also needs
+separate server names, and a declared roster or drain requires `ready`. The report
+does not show a drain that only some servers declare, so check both
+`SECURITY_ROLLOUT_REPLICAS` and `SECURITY_ROLLOUT_DRAINED` on every server. See
+[Entry points and what requires a clean roster](SECURITY_ROLLOUT_READINESS.md#entry-points-and-what-requires-a-clean-roster).
 Additive `activated` / `active_since` show durable capability activation;
 `serving_ready`, `serving_with_roster_warnings`, `roster_warnings` and
 `serving_blockers` explain continued serving separately. An activated capability
@@ -9752,7 +9772,7 @@ Creates or updates a per-service approval override. When set, this value takes p
 | --- | --- | --- |
 | `approval_required` | boolean, optional | Legacy fallback for a policy with no rules/default. |
 | `approval_mode` | `per_request` or `grant` | Default approval mode; omitted preserves it. |
-| `rules` | ordered array | Whole ordered list of `effect`, `methods`, `resource_pattern`, `verbs`, `mode` and optional `api_key_ids` (maximum 20 IDs per rule, 50 rules). Empty key IDs mean all callers; scoped rules match only the calling NyxID key. |
+| `rules` | ordered array | Whole ordered list of `effect`, `methods`, `resource_pattern`, `verbs`, `mode` and optional `api_key_ids` (maximum 20 keys per rule, 50 rules). An app key and its renewal count as one when both IDs are selected. Empty key IDs mean all callers. Scoped rules match only the calling NyxID key. |
 | `default_effect` | `auto_allow`, `require_approval`, `deny` or null | Unmatched fallback. Omitted preserves. Null restores the legacy/no-opinion behavior only together with `expected_revision`; without it (older clients), null leaves the stored fallback unchanged and a default-only body still creates a policy. |
 | `grant_expiry_days` | integer 1–365 or null | New remembered approvals use these days. Omitted preserves; null uses the account default. Existing grants retain identity and expiry. |
 | `disabled` | boolean, personal only | Suspend the override without rewriting rules; normal global/account fallback applies. |
@@ -12208,8 +12228,40 @@ or alter prices; `experimental:cma-sandbox-billing` controls admission rollout.
 
 GET also returns `standing_receiver_client_id` (active identity-event receiver
 record UUID) and `standing_low_limit_credits` (positive exact decimal string).
-Both default to null. On PUT omission preserves each field and null clears it.
+Both default to null. On PUT omission preserves each field and null requests
+removal. Once a policy is published, clearing the limit or lowering it below
+the buffer of the version in effect or of a scheduled version returns 400.
 Enabling the receiver requires a limit and a producer with usage read scope.
+
+### Sandbox usage policies
+
+Below the same path, `GET policies` lists the latest 100 versions and
+`POST policies/preview` checks the next one without writing. Both accept admins
+and operators. `POST policies` publishes and accepts platform admins only.
+All three routes require a first-party human session or access token.
+Unknown fields are rejected and credit amounts are exact decimal strings.
+
+The preview body has `account_id` and `sizing`, with `concurrent_sandboxes`,
+`cpu_millis`, `memory_mib`, `disk_gib`, `reporting_lag_ms` and `stop_ms`, all
+positive integers. The response has the latest `version` (0 before the first),
+`account_id`, `earliest_effective_from`, `latest_effective_from`,
+`low_limit_credits`, `peak_credits_per_minute`, `minimum_buffer_credits`,
+`streams` and `streams_truncated`. Each stream has `stream_id`, `sequence` and
+`digest`. The preview lists up to 1,000 validated allocated streams for this
+person and the current producer account and namespace, ordered by last
+accepted receipt descending, then by stream ID ascending. The flag is true
+when more streams qualify.
+
+The publication body adds `expected_version`, `effective_from`,
+`buffer_credits` and 1 to 1,000 distinct `streams`. The server verifies each
+submitted ID and position, including eligible streams outside the preview.
+Use a whole UTC second within the inclusive preview bounds. The server
+recalculates the bounds at publication and rejects starts more than 31 days
+ahead with 400. Publication returns `version`, `account_id`,
+`effective_from`, `buffer_credits`, `stream_count` and `created_at`. An unfit
+input returns 400 and a changed history, a second person, missing activation or
+disabled intake returns 409. See [publishing a usage
+policy](CMA_BILLING.md#publishing-a-usage-policy) for every refusal.
 
 CMA runtime price configuration: `GET /api/v1/admin/billing/cma-rate-cards`
 (admin/operator) and `POST /api/v1/admin/billing/cma-rate-cards` (admin-only)

@@ -437,7 +437,7 @@ pub fn policy_error_code_from_json(value: &Value) -> Option<&'static str> {
 pub fn classify_policy_refusal_response(text: &str) -> (ServiceToolStage, &'static str) {
     match text {
         "The originating invocation turn was stopped or replaced" => {
-            return (ServiceToolStage::TurnStopped, "turn_stopped");
+            return classify_call_error(&AppError::AssistantTurnRequired);
         }
         "Operation denied by approval policy" => {
             return (ServiceToolStage::PolicyRefusal, "approval_denied");
@@ -500,7 +500,26 @@ pub fn unknown_error_code(error: &AppError) -> &'static str {
     }
 }
 
-/// Only for a sender-confirmed program refusal. A stop or an unknown outcome
+/// The program starts in NotSent. The forwarding boundary clears that
+/// evidence before constructing a sender, even if it later returns an error.
+pub(crate) fn program_unsent() -> bool {
+    PROGRAM_CALL
+        .try_with(|call| {
+            let call = call.borrow();
+            call.pending.is_none() && matches!(call.result.disposition, Disposition::NotSent)
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn classify_call_error(error: &AppError) -> (ServiceToolStage, &'static str) {
+    if program_unsent() {
+        classify_program_pre_dispatch(error)
+    } else {
+        classify_app_error(error)
+    }
+}
+
+/// Only for a proven unsent program refusal. A stop or an unknown outcome
 /// would leave the workspace change open despite proof of non-dispatch.
 pub(crate) fn classify_program_pre_dispatch(error: &AppError) -> (ServiceToolStage, &'static str) {
     use ServiceToolStage::*;

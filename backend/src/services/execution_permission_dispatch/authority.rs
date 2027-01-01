@@ -2,31 +2,57 @@
 //! Refreshable OAuth material is deliberately excluded; replacement epochs are not.
 use super::*;
 
-pub(crate) struct Snapshot(Vec<(&'static str, Document, Vec<Document>)>);
+type RowSet = (&'static str, Document, Vec<Document>);
+pub(crate) struct Snapshot(Vec<RowSet>);
 
-// These fixed-size groups have no session. Keep the original filter and row
-// order even for an empty $in, as both are part of the digest and write fence.
-async fn read_rows(
+// Each dependency level uses one cursor outside transactions. Keep empty
+// slots and the original selectors in the digest. A tagged stream avoids
+// packing the entire authority set into a single size-limited BSON document.
+async fn read_group<const N: usize>(
     db: &Database,
-    (collection, filter): (&'static str, Document),
-) -> AppResult<(&'static str, Document, Vec<Document>)> {
-    let empty = filter
-        .get_document("_id")
-        .ok()
-        .and_then(|id| id.get_array("$in").ok())
-        .is_some_and(Vec::is_empty);
-    let rows = if empty {
-        Vec::new()
-    } else {
-        db.collection::<Document>(collection)
-            .find(filter.clone())
-            .projection(projection(collection))
-            .sort(doc! {"_id":1})
-            .await?
-            .try_collect()
-            .await?
-    };
-    Ok((collection, filter, rows))
+    specs: [(&'static str, Document); N],
+) -> AppResult<[RowSet; N]> {
+    let mut sets = specs.map(|(name, filter)| (name, filter, Vec::new()));
+    let mut pipeline = Vec::new();
+    for (index, (collection, filter, _)) in sets.iter().enumerate() {
+        if filter
+            .get_document("_id")
+            .ok()
+            .and_then(|id| id.get_array("$in").ok())
+            .is_some_and(Vec::is_empty)
+        {
+            continue;
+        }
+        let mut branch = vec![
+            doc! {"$match":filter},
+            doc! {"$project":projection(collection)},
+        ];
+        if *collection == "org_memberships" {
+            // The caller rejects overflow, so no partial set enters the digest.
+            branch.push(doc! {"$limit":257});
+        }
+        branch.push(doc! {"$replaceWith":{"slot":index as i32,"row":"$$ROOT"}});
+        if index == 0 {
+            pipeline.extend(branch);
+        } else {
+            pipeline.push(doc! {"$unionWith":{"coll":*collection,"pipeline":branch}});
+        }
+    }
+    // MongoDB does not guarantee union order. Match the transaction's
+    // per-selector _id order even for sets spread across cursor batches.
+    pipeline.push(doc! {"$sort":{"slot":1,"row._id":1}});
+    let mut cursor = db
+        .collection::<Document>(sets[0].0)
+        .aggregate(pipeline)
+        .await?;
+    while let Some(mut entry) = cursor.try_next().await? {
+        let slot = entry.get_i32("slot").map_err(encoding)? as usize;
+        let Some(bson::Bson::Document(row)) = entry.remove("row") else {
+            return Err(refused());
+        };
+        sets.get_mut(slot).ok_or_else(refused)?.2.push(row);
+    }
+    Ok(sets)
 }
 
 pub(super) fn key_digest(key: &crate::models::api_key::ApiKey) -> String {
@@ -122,23 +148,20 @@ impl Snapshot {
         key: &str,
         credential: Option<&str>,
     ) -> AppResult<Self> {
-        // Both selectors are known at entry. Preserve service error precedence
-        // and the original digest order, irrespective of completion order.
-        let (services, bindings) = tokio::join!(
-            read_rows(db, ("user_services", doc! {"_id":connection})),
-            read_rows(
-                db,
+        let [bindings, services] = Box::pin(read_group(
+            db,
+            [
                 (
                     "agent_service_bindings",
-                    doc! {"api_key_id":key,"user_service_id":connection}
-                )
-            ),
-        );
-        let services = services?;
+                    doc! {"api_key_id":key,"user_service_id":connection},
+                ),
+                ("user_services", doc! {"_id":connection}),
+            ],
+        ))
+        .await?;
         let service = services.2.first().ok_or_else(refused)?;
         let endpoint = service.get_str("endpoint_id").map_err(|_| refused())?;
         let catalog = service.get_str("catalog_service_id").ok();
-        let bindings = bindings?;
         let mut credentials = Vec::new();
         if let Ok(id) = service.get_str("api_key_id") {
             credentials.push(id.to_owned());
@@ -157,13 +180,18 @@ impl Snapshot {
             ),
             ("user_api_keys", doc! {"_id":{"$in":credentials}}),
         ];
-        let mut rows = futures::future::try_join_all(specs.map(|spec| read_rows(db, spec))).await?;
-        let actor = rows
+        let mut rows = Vec::from(Box::pin(read_group(db, specs)).await?);
+        let key_row = rows
             .iter()
             .find(|(name, _, _)| *name == "api_keys")
             .and_then(|(_, _, rows)| rows.first())
-            .and_then(|key| key.get_str("user_id").ok())
-            .ok_or_else(refused)?
+            .ok_or_else(refused)?;
+        if !crate::services::key_service::client_keys::allowed(db, key_row, None).await? {
+            return Err(refused());
+        }
+        let actor = key_row
+            .get_str("user_id")
+            .map_err(|_| refused())?
             .to_owned();
         if let Some(credential) = credential {
             let filter = doc! {"_id":credential,"api_key_id":key,"user_id":&actor};
@@ -177,25 +205,9 @@ impl Snapshot {
             require_live_credential(&current)?;
             rows.push(("api_key_credentials", filter, current));
         }
-        let memberships = db
-            .collection::<Document>("org_memberships")
-            .find(doc! {"member_user_id":&actor})
-            .projection(projection("org_memberships"))
-            .sort(doc! {"_id":1})
-            .limit(257)
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
-        if memberships.len() > 256 {
-            return Err(refused());
-        }
-        rows.push((
-            "org_memberships",
-            doc! {"member_user_id":&actor},
-            memberships,
-        ));
         let owner = service.get_str("user_id").map_err(|_| refused())?;
         let policies = [
+            ("org_memberships", doc! {"member_user_id":&actor}),
             ("users", doc! {"_id":{"$in":[&actor,owner]}}),
             (
                 "service_approval_configs",
@@ -206,7 +218,11 @@ impl Snapshot {
                 doc! {"user_id":{"$in":[&actor,owner]}},
             ),
         ];
-        rows.extend(futures::future::try_join_all(policies.map(|spec| read_rows(db, spec))).await?);
+        let policies = Box::pin(read_group(db, policies)).await?;
+        if policies[0].2.len() > 256 {
+            return Err(refused());
+        }
+        rows.extend(policies);
         rows.push(services);
         rows.push(bindings);
         Ok(Self(rows))
@@ -263,6 +279,16 @@ impl Snapshot {
             let rows = crate::db::read_documents(&mut cursor, session).await?;
             if *collection == "api_key_credentials" {
                 require_live_credential(&rows)?;
+            }
+            if *collection == "api_keys"
+                && !crate::services::key_service::client_keys::allowed(
+                    db,
+                    rows.first().ok_or_else(refused)?,
+                    Some(&mut *session),
+                )
+                .await?
+            {
+                return Err(refused());
             }
             if &rows != expected {
                 return Err(refused());

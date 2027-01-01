@@ -343,19 +343,18 @@ pub(crate) async fn fence_data_in_session(
             "is_active":true, "retired_by_transfer":{"$ne":true}, "agent_api_key_id":&route.agent_api_key_id},
         marker.clone(),
     ).session(&mut *session).await?;
-    let key_fence = db
-        .collection::<Document>(API_KEYS)
-        .update_one(
-            doc! {"_id":&route.agent_api_key_id, "user_id":&bot.user_id,
-            "is_active":true, "guest_relay_bot_id":&bot.id,
-            "guest_relay_dedicated_route_id": &route.id,
-            "guest_relay_activation_epoch": turn.activation_epoch,
-            "guest_relay_bot_revision": turn.bot_revision,
-            "$or":[{"expires_at":null}, {"expires_at":{"$gt":bson::DateTime::now()}}]},
-            marker.clone(),
-        )
-        .session(&mut *session)
-        .await?;
+    let key_fence = crate::services::key_service::client_keys::fence_current(
+        db,
+        session,
+        doc! {"_id":&route.agent_api_key_id, "user_id":&bot.user_id,
+        "is_active":true, "guest_relay_bot_id":&bot.id,
+        "guest_relay_dedicated_route_id": &route.id,
+        "guest_relay_activation_epoch": turn.activation_epoch,
+        "guest_relay_bot_revision": turn.bot_revision,
+        "$or":[{"expires_at":null}, {"expires_at":{"$gt":bson::DateTime::now()}}]},
+        marker.clone(),
+    )
+    .await?;
     let source_fence = db
         .collection::<Document>(crate::models::channel_message::COLLECTION_NAME)
         .update_one(
@@ -372,9 +371,10 @@ pub(crate) async fn fence_data_in_session(
         )
         .session(&mut *session)
         .await?;
-    if [bot_fence, route_fence, key_fence, source_fence]
-        .into_iter()
-        .any(|outcome| outcome.matched_count != 1)
+    if !key_fence
+        || [bot_fence, route_fence, source_fence]
+            .into_iter()
+            .any(|outcome| outcome.matched_count != 1)
     {
         return Err(refused());
     }
@@ -426,7 +426,7 @@ pub(crate) async fn bind_in_session(
             "is_active": true, "retired_by_transfer": {"$ne":true}, "agent_api_key_id": key},
         doc! {"$set":{"guest_relay_activated": true}},
     ).session(&mut *session).await?;
-    let retained = db.collection::<Document>(API_KEYS).update_one(
+    let retained = crate::services::key_service::client_keys::fence_current(db,session,
         doc! {
             "_id": key, "user_id": &source.user_id, "is_active": true,
             "guest_relay_dedicated_route_id": &turn.binding_id,
@@ -437,15 +437,12 @@ pub(crate) async fn bind_in_session(
         doc! {"$set":{"guest_relay_bot_id": &turn.bot_id,
             "guest_relay_activation_epoch": turn.activation_epoch, "guest_relay_bot_revision":turn.bot_revision},
             "$inc": {"guest_relay_binding_fence": 1_i64}},
-    ).session(&mut *session).await?;
+    ).await?;
     let bot = db.collection::<Document>(crate::models::channel_bot::COLLECTION_NAME).update_one(
         doc! {"_id":&turn.bot_id,"user_id":&source.user_id,"is_active":true},
         doc! {"$set":{"channel_guest_data_present":true,"diagnostics.guest_relay_work_present":true}},
     ).session(&mut *session).await?;
-    if [route, retained, bot]
-        .iter()
-        .any(|row| row.matched_count != 1)
-    {
+    if !retained || [route, bot].iter().any(|row| row.matched_count != 1) {
         return Err(refused());
     }
     super::bind_work_in_session(db, session, turn).await
@@ -480,7 +477,13 @@ pub(crate) async fn external_route_status(
         .as_ref()
         .and_then(|row| row.get_bool("guest_relay_activated").ok())
         == Some(true);
-    if !key.is_some_and(|key| compatible_key(&key.key, &route.user_id)) {
+    let ready = match key {
+        Some(key) if compatible_key(&key.key, &route.user_id) => {
+            crate::services::key_service::client_keys::allowed(db, &key.key, None).await?
+        }
+        _ => false,
+    };
+    if !ready {
         return if activated {
             Err(refused())
         } else {
@@ -640,6 +643,7 @@ impl RetainedRelayKey {
     }
 
     async fn broad_assignment(&self, db: &Database) -> AppResult<Option<String>> {
+        crate::services::key_service::client_keys::require_current(db, &self.key).await?;
         let current = self.broad_route(db).await?;
         if self.guest_relay_bot_id.is_none() {
             return Ok(None);
@@ -1110,14 +1114,14 @@ pub(crate) async fn revalidate_retry(
 }
 
 pub(crate) async fn current_key(db: &Database, id: &str, owner: &str) -> AppResult<()> {
-    if db
+    if let Some(key) = db
         .collection::<ApiKey>(API_KEYS)
         .find_one(doc! {"_id": id, "user_id": owner, "is_active": true})
         .await?
-        .is_some_and(|key| {
-            key.expires_at
-                .is_none_or(|expiry| expiry > chrono::Utc::now())
-        })
+        && key
+            .expires_at
+            .is_none_or(|expiry| expiry > chrono::Utc::now())
+        && crate::services::key_service::client_keys::allowed(db, &key, None).await?
     {
         return Ok(());
     }

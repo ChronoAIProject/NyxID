@@ -333,7 +333,22 @@ pub struct AllowedNodeInfo {
 }
 
 #[derive(Debug, Serialize, ToSchema)]
+pub struct CreatedByApp {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub predecessor_id: Option<String>,
+    pub client_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
 pub struct ApiKeyResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub created_by_app: Option<CreatedByApp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub renewable_until: Option<String>,
     pub id: String,
     /// Conversation metadata only; never encrypted or raw credential material.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -570,6 +585,48 @@ async fn enrich_api_keys_batch(
 ) -> AppResult<Vec<ApiKeyResponse>> {
     use crate::handlers::user_services_handler::CredentialSourceResponse;
 
+    let mut app_names = HashMap::new();
+    let mut enabled = HashSet::new();
+    let mut confirmed = HashSet::new();
+    let mut clients = HashSet::new();
+    let mut slots = Vec::new();
+    for key in keys {
+        if let Some(app) = &key.client_ownership {
+            clients.insert(app.client_id.clone());
+            slots.push(key.id.clone());
+        }
+    }
+    if !slots.is_empty() {
+        use mongodb::bson::Document;
+        let mut names = state
+            .db
+            .collection::<Document>(crate::models::oauth_client::COLLECTION_NAME)
+            .find(doc! {"_id":{"$in":clients.into_iter().collect::<Vec<_>>()}})
+            .projection(doc! {"client_name":1,"client_key_renewal_enabled":1,"is_active":1})
+            .await?;
+        while let Some(row) = names.try_next().await? {
+            if let (Ok(id), Ok(name)) = (row.get_str("_id"), row.get_str("client_name")) {
+                if matches!(row.get_bool("client_key_renewal_enabled"), Ok(true))
+                    && matches!(row.get_bool("is_active"), Ok(true))
+                {
+                    enabled.insert(id.to_owned());
+                }
+                app_names.insert(id.to_owned(), name.to_owned());
+            }
+        }
+        let mut successors = state.db.collection::<Document>(API_KEYS)
+            .find(doc!{"client_ownership.slot":{"$type":"string","$in":slots},"client_ownership.confirmed_at":{"$ne":null}})
+            .projection(doc!{"client_ownership.slot":1}).await?;
+        while let Some(row) = successors.try_next().await? {
+            if let Ok(slot) = row
+                .get_document("client_ownership")
+                .and_then(|app| app.get_str("slot"))
+            {
+                confirmed.insert(slot.to_owned());
+            }
+        }
+    }
+
     // Compute credential_source per key. Most batches contain keys from a
     // single owner (personal OR a single org), so cache by owner id to
     // avoid quadratic resolve_owner_access calls.
@@ -751,6 +808,25 @@ async fn enrich_api_keys_batch(
                 .collect();
 
             ApiKeyResponse {
+                created_by_app: key.client_ownership.as_ref().map(|app| CreatedByApp {
+                    predecessor_id: app.predecessor_id.clone(),
+                    client_id: app.client_id.clone(),
+                    name: app_names
+                        .get(&app.client_id)
+                        .unwrap_or(&app.client_id)
+                        .clone(),
+                }),
+                renewable_until: key
+                    .client_ownership
+                    .as_ref()
+                    .filter(|app| {
+                        key.is_active
+                            && enabled.contains(&app.client_id)
+                            && app.ended_at.is_none()
+                            && !confirmed.contains(&key.id)
+                    })
+                    .and(key.expires_at)
+                    .map(|expiry| (expiry + key_service::client_keys::WINDOW).to_rfc3339()),
                 assistant_conversation_id: assistant_chats.get(&key.id).cloned(),
                 id: key.id.clone(),
                 name: key.name.clone(),
@@ -760,7 +836,7 @@ async fn enrich_api_keys_batch(
                 last_used_at: key.last_used_at.map(|dt| dt.to_rfc3339()),
                 expires_at: key.expires_at.map(|dt| dt.to_rfc3339()),
                 is_active: key.is_active,
-                created_at: key.created_at.to_rfc3339(),
+                created_at: key.issued_at().to_rfc3339(),
                 rotation_predecessor_id: key.rotation_predecessor_id.clone(),
                 state_version: key.state_version,
                 updated_at: key.updated_at.map(|value| value.to_rfc3339()),
@@ -2024,6 +2100,8 @@ mod tests {
     #[test]
     fn api_key_read_response_exposes_lineage_without_secret_material() {
         let response = ApiKeyResponse {
+            created_by_app: None,
+            renewable_until: None,
             assistant_conversation_id: None,
             id: "successor-id".to_string(),
             name: "rotated-key".to_string(),
@@ -2070,6 +2148,8 @@ mod tests {
     /// `UserEndpoint.label` is `Bearer Bot`, and a node display name.
     fn poisoned_api_key_response(state_version: i64) -> ApiKeyResponse {
         ApiKeyResponse {
+            created_by_app: None,
+            renewable_until: None,
             assistant_conversation_id: None,
             id: "key-1".to_string(),
             name: "release-agent".to_string(),
@@ -2260,6 +2340,7 @@ mod tests {
                 is_active: true,
                 created_at: now,
                 rotation_predecessor_id: None,
+                client_ownership: None,
                 machine_external_grants_present: false,
                 state_version: 1,
                 updated_at: Some(now),
@@ -2697,6 +2778,7 @@ mod tests {
                 is_active: true,
                 created_at: Utc::now(),
                 rotation_predecessor_id: None,
+                client_ownership: None,
                 machine_external_grants_present: false,
                 state_version: 1,
                 updated_at: Some(Utc::now()),
@@ -2744,6 +2826,57 @@ mod tests {
                 .expect("insert api keys");
 
             (actor_id, org_id, personal_key_id, org_key_id)
+        }
+
+        #[tokio::test]
+        async fn list_and_detail_use_the_issue_time_of_app_keys() {
+            let f = key_service::client_keys::tests::Fixture::new().await;
+            let now = BsonDateTime::now().to_chrono();
+            let issued = now - chrono::Duration::hours(1);
+            let earlier = issued - chrono::Duration::hours(1);
+            let mut before = fixture_api_key("before", &f.user, "before");
+            before.created_at = earlier;
+            let mut after = fixture_api_key("after", &f.user, "after");
+            after.created_at = now;
+            f.db.collection::<ApiKey>(API_KEYS)
+                .insert_many([before, after])
+                .await
+                .unwrap();
+            crate::services::api_key_mutation_service::update_one(
+                &f.db,
+                doc! {"_id":&f.old.id},
+                doc! {"$set":{
+                    "created_at":BsonDateTime::from_chrono(now + chrono::Duration::days(1)),
+                    "client_ownership.issued_at":BsonDateTime::from_chrono(issued)
+                }},
+                None,
+            )
+            .await
+            .unwrap();
+            let state = test_app_state(f.db.clone());
+            let Json(list) = list_keys(
+                State(state.clone()),
+                test_auth_user(&f.user),
+                Query(ApiKeyListQuery::default()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                list.keys
+                    .into_iter()
+                    .map(|key| (key.id, key.created_at))
+                    .collect::<Vec<_>>(),
+                [
+                    ("after".to_owned(), now.to_rfc3339()),
+                    (f.old.id.clone(), issued.to_rfc3339()),
+                    ("before".to_owned(), earlier.to_rfc3339()),
+                ]
+            );
+            let Json(detail) = get_key(State(state), test_auth_user(&f.user), Path(f.old.id))
+                .await
+                .unwrap();
+            assert_eq!(detail.created_at, issued.to_rfc3339());
+            f.db.drop().await.unwrap();
         }
 
         #[tokio::test]
@@ -3101,6 +3234,7 @@ mod tests {
             is_active: true,
             created_at: Utc::now(),
             rotation_predecessor_id: None,
+            client_ownership: None,
             machine_external_grants_present: false,
             state_version: 1,
             updated_at: Some(Utc::now()),

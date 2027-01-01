@@ -8,6 +8,8 @@ import {
   useDeleteApiKey,
   useRotateApiKey,
 } from "@/hooks/use-api-keys";
+import { useApiKeyRenewal } from "@/hooks/use-api-key-renewal";
+import { DeleteKeyDescription } from "@/components/dashboard/api-key-detail/delete-key-dialog";
 import { OrgAvatar } from "@/components/orgs/org-avatar";
 import type { ApiKey } from "@/types/api";
 import { formatDate, formatRelativeTime, copyToClipboard } from "@/lib/utils";
@@ -61,6 +63,30 @@ function servicesSummary(key: ApiKey): string {
 
 function scopeBadgeVariant(scope: string): "info" | "warning" {
   return scope === "write" || scope === "delete" ? "warning" : "info";
+}
+
+function AppKeyInfo({ apiKey }: { readonly apiKey: ApiKey }) {
+  const { creator, expired, renewal } = useApiKeyRenewal(apiKey);
+  return (
+    <div className="mt-0.5 type-secondary whitespace-normal [overflow-wrap:anywhere]">
+      <p className="text-text-tertiary">{creator}</p>
+      {expired && <p className="text-destructive">{renewal ?? translateUi("Expired")}</p>}
+    </div>
+  );
+}
+
+function RotateItem({ apiKey, onRotate }: {
+  readonly apiKey: ApiKey;
+  readonly onRotate: (key: ApiKey) => Promise<void>;
+}) {
+  const { canRotate } = useApiKeyRenewal(apiKey);
+  return (
+    <DropdownMenuItem
+      onClick={() => void onRotate(apiKey)}
+      disabled={!canRotate}
+    >
+      <RefreshCw className="mr-2 h-4 w-4" aria-hidden="true" />{translateUi("Rotate")}</DropdownMenuItem>
+  );
 }
 
 export function ApiKeyTable({
@@ -150,11 +176,7 @@ export function ApiKeyTable({
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
-          <DropdownMenuItem
-            onClick={() => void handleRotate(key)}
-            disabled={!key.is_active}
-          >
-            <RefreshCw className="mr-2 h-4 w-4" aria-hidden="true" />{translateUi("Rotate")}</DropdownMenuItem>
+          <RotateItem apiKey={key} onRotate={handleRotate} />
           <DropdownMenuItem
             onClick={() => setDeleteTarget(key)}
             className="text-destructive focus:text-destructive"
@@ -189,6 +211,7 @@ export function ApiKeyTable({
                     <div className="min-w-0">
                       <p className="truncate type-row-title text-foreground">{key.name}</p>
                       <code className="text-14 font-mono text-muted-foreground">{key.key_prefix}••••••••</code>
+                      {key.created_by_app && <AppKeyInfo apiKey={key} />}
                     </div>
                   </div>
                   <div className="flex flex-wrap gap-1">
@@ -239,6 +262,7 @@ export function ApiKeyTable({
               </div>
               <p className="pr-10 type-card-title text-foreground truncate">{key.name}</p>
               <code className="text-14 font-mono text-muted-foreground">{key.key_prefix}••••••••</code>
+              {key.created_by_app && <AppKeyInfo apiKey={key} />}
               <div className="mt-2 flex flex-wrap gap-1">
                 {key.platform && <Badge variant="secondary">{key.platform}</Badge>}
                 {key.platform === "nyxid-assistant" && (
@@ -305,6 +329,7 @@ export function ApiKeyTable({
                         ownerLabel
                       )}
                     </p>
+                    {key.created_by_app && <AppKeyInfo apiKey={key} />}
                   </TableCell>
 
                   <TableCell>
@@ -395,7 +420,7 @@ export function ApiKeyTable({
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{translateUi("Revoke API Key")}</DialogTitle>
-            <DialogDescription>{translateUi("Are you sure you want to revoke \"")}{deleteTarget?.name}{translateUi("\"? This action cannot be undone and any applications using this key will stop working.")}</DialogDescription>
+            {deleteTarget && <DeleteKeyDescription apiKey={deleteTarget} />}
           </DialogHeader>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDeleteTarget(null)}>{translateUi("Cancel")}</Button>
