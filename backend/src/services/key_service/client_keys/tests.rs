@@ -559,7 +559,7 @@ async fn first_use_and_replacement_cannot_both_win() {
     f.db.drop().await.unwrap();
 }
 
-async fn issue_child(f: &Fixture) -> String {
+async fn issue_child(f: &Fixture) -> (String, Zeroizing<String>) {
     let child_id = Uuid::new_v4().to_string();
     let secret = api_key_credential_service::generate_secret();
     let mut tx = transaction_service::begin_journaled(&f.db).await.unwrap();
@@ -576,19 +576,22 @@ async fn issue_child(f: &Fixture) -> String {
     .await
     .unwrap();
     transaction_service::commit(&mut tx).await.unwrap();
-    child_id
+    (child_id, secret)
 }
 
 #[tokio::test]
 async fn withdrawal_and_renewal_leave_no_client_or_child_key() {
     let f = Fixture::new().await;
-    let child_id = issue_child(&f).await;
+    let (child_id, _) = issue_child(&f).await;
     let (renewed, revoked) = tokio::join!(
         f.renew(1),
         consent_service::revoke_consent(&f.db, &f.user, &f.client.id)
     );
     revoked.unwrap();
     assert!(matches!(renewed, Reply::Issued { .. } | Reply::KeyEnded));
+    assert!(observe_api_key(&f.db, &f.old.full_key).await.is_err());
+    assert!(matches!(f.renew(2).await, Reply::KeyEnded));
+    clean_withdrawn(&f.db, &mut String::new()).await.unwrap();
     f.active(0).await;
     let child =
         f.db.collection::<ApiKeyCredential>(API_KEY_CREDENTIALS)
@@ -612,6 +615,15 @@ async fn bulk_withdrawal_does_not_depend_on_an_event_receiver() {
         .await
         .unwrap();
     transaction_service::commit(&mut tx).await.unwrap();
+    f.active(2).await;
+    assert!(validate_api_key(&f.db, &f.old.full_key).await.is_err());
+    assert!(matches!(f.renew(2).await, Reply::KeyEnded));
+    f.db.collection::<OauthClient>(CLIENTS)
+        .delete_one(doc! {"_id":&f.client.id})
+        .await
+        .unwrap();
+    assert!(observe_api_key(&f.db, &f.old.full_key).await.is_err());
+    clean_withdrawn(&f.db, &mut String::new()).await.unwrap();
     f.active(0).await;
     f.db.drop().await.unwrap();
 }
@@ -670,6 +682,12 @@ async fn consent_withdrawal_stops_both_keys_in_grace() {
     consent_service::revoke_consent(&f.db, &f.user, &f.client.id)
         .await
         .unwrap();
+    assert!(matches!(f.renew(2).await, Reply::KeyEnded));
+    assert!(matches!(
+        f.call(Operation::Confirm(id.clone())).await,
+        Reply::KeyEnded
+    ));
+    clean_withdrawn(&f.db, &mut String::new()).await.unwrap();
     assert_overlap_ended(&f, &id).await;
     f.db.drop().await.unwrap();
 }
@@ -810,7 +828,7 @@ async fn confirm_after_first_use_and_end_audit_each_change_once() {
 async fn end_completes_bulk_deactivation_and_returns_one_stable_timestamp() {
     let f = Fixture::new().await;
     let bindings = add_rule_and_binding(&f).await;
-    let child_id = issue_child(&f).await;
+    let (child_id, _) = issue_child(&f).await;
     let (pending, _) = issued(f.renew(1).await);
     key_mutations::update_many(
         &f.db,
@@ -879,6 +897,96 @@ async fn expired_app_key_can_be_revoked_but_not_rotated() {
     ));
     f.active(1).await;
     delete_api_key(&f.db, &f.user, &f.old.id).await.unwrap();
+    f.active(0).await;
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn regrant_cannot_revive_parent_child_or_pending_attempt_before_cleanup() {
+    let f = Fixture::new().await;
+    let (child, raw) = issue_child(&f).await;
+    f.db.collection::<ApiKeyCredential>(API_KEY_CREDENTIALS)
+        .update_one(doc! {"_id":&child}, doc! {"$set":{"is_active":true}})
+        .await
+        .unwrap();
+    observe_api_key(&f.db, &raw).await.unwrap();
+    let (id, secret) = issued(f.renew(1).await);
+    consent_service::revoke_consent(&f.db, &f.user, &f.client.id)
+        .await
+        .unwrap();
+    consent_service::grant_consent_with_services(
+        &f.db,
+        &f.user,
+        &f.client.id,
+        "openid proxy",
+        Some(vec![f.service.clone()]),
+    )
+    .await
+    .unwrap();
+    f.active(2).await;
+    for key in [&f.old.full_key, &*raw, &secret] {
+        assert!(observe_api_key(&f.db, key).await.is_err());
+        assert!(
+            validate_api_key_for_channel(&f.db, key, true)
+                .await
+                .is_err()
+        );
+        assert!(validate_api_key(&f.db, key).await.is_err());
+    }
+    assert!(list_api_keys(&f.db, &f.user).await.unwrap().is_empty());
+    assert!(get_api_key(&f.db, &f.user, &id).await.is_err());
+    assert!(matches!(
+        f.call(Operation::Confirm(id.clone())).await,
+        Reply::KeyEnded
+    ));
+    assert!(matches!(f.renew(2).await, Reply::KeyEnded));
+    let keys = Arc::new(test_encryption_keys());
+    assert!(rotate_api_key(&f.db, &keys, &f.user, &id).await.is_err());
+    assert!(ownership(&f.row(&id).await).unwrap().confirmed_at.is_none());
+    clean_withdrawn(&f.db, &mut String::new()).await.unwrap();
+    assert_overlap_ended(&f, &id).await;
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn app_cutoff_includes_equal_timestamp_across_reactivation_and_cleanup_pages() {
+    let f = Fixture::new().await;
+    let mut key = f.row(&f.old.id).await;
+    key.created_at = now() + Duration::minutes(1);
+    let mut batch = Vec::new();
+    for _ in 0..64 {
+        key.id = Uuid::new_v4().to_string();
+        key.key_hash = hash_token(&Uuid::new_v4().to_string());
+        key.client_ownership.as_mut().unwrap().slot = Uuid::new_v4().to_string();
+        batch.push(key.clone());
+    }
+    f.db.collection::<ApiKey>(API_KEYS)
+        .insert_many(batch)
+        .await
+        .unwrap();
+    let clients = f.db.collection::<bson::Document>(CLIENTS);
+    let mut tx = transaction_service::begin_journaled(&f.db).await.unwrap();
+    clients
+        .update_one(doc! {"_id":&f.client.id}, doc! {"$set":{"is_active":false}})
+        .session(&mut tx)
+        .await
+        .unwrap();
+    crate::services::identity_event_service::revoke_consents(&f.db, &mut tx, &f.client.id)
+        .await
+        .unwrap();
+    transaction_service::commit(&mut tx).await.unwrap();
+    clients
+        .update_one(doc! {"_id":&f.client.id}, doc! {"$set":{"is_active":true}})
+        .await
+        .unwrap();
+    f.active(65).await;
+    assert!(!allowed(&f.db, &key, None).await.unwrap());
+    assert!(matches!(f.renew(1).await, Reply::KeyEnded));
+    let mut after = String::new();
+    clean_withdrawn(&f.db, &mut after).await.unwrap();
+    f.active(1).await;
+    assert!(list_api_keys(&f.db, &f.user).await.unwrap().is_empty());
+    clean_withdrawn(&f.db, &mut after).await.unwrap();
     f.active(0).await;
     f.db.drop().await.unwrap();
 }

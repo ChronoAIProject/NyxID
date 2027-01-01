@@ -109,6 +109,7 @@ fn retry_answer(
     attempt: i64,
     hash: &str,
     source_ended: bool,
+    withdrawn: bool,
 ) -> AppResult<Option<Reply>> {
     let own = ownership(last)?;
     let confirmed = own.confirmed_at.map(|_| own.attempt);
@@ -120,7 +121,7 @@ fn retry_answer(
         source_ended
     };
     Ok(
-        match decide_attempt(attempt, own.attempt, confirmed, ended) {
+        match decide_attempt(attempt, own.attempt, confirmed, ended || withdrawn) {
             Attempt::Superseded => Some(Reply::Superseded(own.attempt)),
             Attempt::Ended => Some(Reply::KeyEnded),
             Attempt::Confirmed => Some(Reply::AlreadyConfirmed {
@@ -190,14 +191,17 @@ impl Request<'_> {
             }
             return Ok(Reply::Ended(ended));
         }
+        let withdrawn = !allowed(db, &key, Some(&mut *tx)).await?;
         let pending = match &self.op {
             Operation::Renew { attempt, hash, .. } => {
                 let last = latest(db, tx, id).await?;
                 if let Some(previous) = &last {
-                    if let Some(answer) = retry_answer(previous, *attempt, hash, !key.is_active)? {
+                    if let Some(answer) =
+                        retry_answer(previous, *attempt, hash, !key.is_active, withdrawn)?
+                    {
                         return Ok(answer);
                     }
-                } else if !key.is_active {
+                } else if !key.is_active || withdrawn {
                     return Ok(Reply::KeyEnded);
                 }
                 last
@@ -207,7 +211,7 @@ impl Request<'_> {
                 if last.id != key.id {
                     return Ok(Reply::Superseded(ownership(&last)?.attempt));
                 }
-                if !key.is_active {
+                if !key.is_active || withdrawn {
                     return Ok(Reply::KeyEnded);
                 }
                 None
@@ -264,6 +268,9 @@ impl Request<'_> {
                     ..key.clone()
                 };
                 key_mutations::insert_one(db, &next, Some(&mut *tx)).await?;
+                if !allowed(db, &next, Some(&mut *tx)).await? {
+                    return Err(inconsistent());
+                }
                 copy_bindings(db, tx, &key, &next).await?;
                 approval_service::edit_personal_memberships(
                     db,
@@ -553,27 +560,7 @@ pub(super) async fn finish_deactivation(
         if key.id != id {
             deactivate_related(db, user, &key.id, tx).await?;
         }
-        key_mutations::update_one(
-            db,
-            doc! {"_id":&key.id,"user_id":user,"client_ownership.ended_at":null},
-            doc! {
-                "$set":{"client_ownership.ended_at":at},
-                "$unset":{"client_ownership.retire_at":""},
-            },
-            Some(&mut *tx),
-        )
-        .await?;
-        if !rotated || key.id != id {
-            approval_service::edit_personal_memberships(
-                db,
-                user,
-                user,
-                &key.id,
-                Membership::End,
-                tx,
-            )
-            .await?;
-        }
+        record_end(db, &key, rotated && key.id == id, at, tx).await?;
         // Only a confirmed key retires its older keys in grace. In the
         // other direction, a confirmed successor has its own lifetime.
         if own.confirmed_at.is_some()
@@ -593,6 +580,31 @@ pub(super) async fn finish_deactivation(
             }
             keys.push(next);
         }
+    }
+    Ok(())
+}
+
+async fn record_end(
+    db: &Database,
+    key: &ApiKey,
+    rotated: bool,
+    at: bson::DateTime,
+    tx: &mut ClientSession,
+) -> AppResult<()> {
+    let user = &key.user_id;
+    key_mutations::update_one(
+        db,
+        doc! {"_id":&key.id,"user_id":user,"client_ownership.ended_at":null},
+        doc! {
+            "$set":{"client_ownership.ended_at":at},
+            "$unset":{"client_ownership.retire_at":""},
+        },
+        Some(&mut *tx),
+    )
+    .await?;
+    if !rotated {
+        approval_service::edit_personal_memberships(db, user, user, &key.id, Membership::End, tx)
+            .await?;
     }
     Ok(())
 }
@@ -643,8 +655,11 @@ async fn audit(
 }
 
 mod lifecycle;
+pub(crate) use lifecycle::expire_overlaps;
 pub(super) use lifecycle::first_use;
-pub(crate) use lifecycle::{expire_overlaps, withdraw};
+mod withdrawal;
+pub(crate) use withdrawal::{allowed, clean_withdrawn, cutoff, require_current};
+pub(super) use withdrawal::{fence_use, retain_current};
 
 #[cfg(test)]
 pub(crate) mod tests;

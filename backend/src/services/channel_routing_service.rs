@@ -253,6 +253,7 @@ pub(crate) async fn load_retained_callback_key(
         .find_one(doc! { "_id": &route.api_key_id })
         .await?
         .ok_or_else(|| AppError::NotFound("Route agent key is unavailable".into()))?;
+    super::key_service::client_keys::require_current(db, &key.key).await?;
     ensure_route_agent(&key.key, owner_id)?;
     if route.conversation.user_id != owner_id
         || key.key.callback_url.as_deref() != Some(route.callback_url.as_str())

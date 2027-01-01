@@ -41,7 +41,13 @@ impl Creation {
         let slot = hash_token(&json!([client, user, self.hash]).to_string());
         let pending = latest(db, tx, &slot).await?;
         if let Some(last) = &pending
-            && let Some(answer) = retry_answer(last, self.attempt, &self.hash, !last.is_active)?
+            && let Some(answer) = retry_answer(
+                last,
+                self.attempt,
+                &self.hash,
+                !last.is_active,
+                !allowed(db, last, Some(&mut *tx)).await?,
+            )?
         {
             return Ok(answer);
         }
@@ -103,6 +109,11 @@ impl Creation {
             .session(&mut *tx)
             .await?
             .ok_or_else(inconsistent)?;
+        // A same-millisecond regrant or a slow clock cannot issue a key
+        // that is already on the withdrawn side of the cutoff.
+        if !allowed(db, &key, Some(&mut *tx)).await? {
+            return Err(inconsistent());
+        }
         audit(
             db,
             tx,

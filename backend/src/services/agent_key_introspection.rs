@@ -259,6 +259,7 @@ impl KeyAudience {
         let retained: RetainedRelayKey =
             mongodb::bson::from_document(row).map_err(|_| refused())?;
         let check = async {
+            super::key_service::client_keys::require_current(db, &retained.key).await?;
             retained.require_broad_access(db).await?;
             permit(db, &self.0, owner, &retained.key, None).await
         };

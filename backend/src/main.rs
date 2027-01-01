@@ -1926,6 +1926,7 @@ async fn server_run(cli: Cli) {
     let telemetry_for_expiry = state.telemetry.clone();
     let expiry_interval_secs = config.approval_expiry_interval_secs;
     services::shutdown::process().spawn_recurring(DbJob::Approvals, async move {
+        let mut after = String::new();
         let mut interval =
             tokio::time::interval(std::time::Duration::from_secs(expiry_interval_secs));
         // Prevent rapid-fire catch-up sweeps when a tick is delayed (e.g. under
@@ -1954,6 +1955,12 @@ async fn server_run(cli: Cli) {
                 .is_err()
             {
                 tracing::warn!("Client key overlap cleanup will retry");
+            }
+            if services::key_service::client_keys::clean_withdrawn(&db_for_expiry, &mut after)
+                .await
+                .is_err()
+            {
+                tracing::warn!("Withdrawn client key cleanup will retry");
             }
         }
     });

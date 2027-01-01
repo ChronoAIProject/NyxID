@@ -818,7 +818,7 @@ pub async fn active_auto_connected_service_ids(
 
 /// List all API keys for a user (without exposing the full key).
 pub async fn list_api_keys(db: &mongodb::Database, user_id: &str) -> AppResult<Vec<ApiKey>> {
-    let keys: Vec<ApiKey> = db
+    let mut keys: Vec<ApiKey> = db
         .collection::<ApiKey>(API_KEYS)
         .find(doc! { "user_id": user_id, "is_active": true, "purpose": {"$nin": ["public_nyxbot", "shared_entry_transport"]} })
         .sort(doc! { "created_at": -1 })
@@ -826,15 +826,20 @@ pub async fn list_api_keys(db: &mongodb::Database, user_id: &str) -> AppResult<V
         .try_collect()
         .await?;
 
+    client_keys::retain_current(db, &mut keys).await?;
     Ok(keys)
 }
 
 /// Get a single API key by ID, verifying ownership.
 pub async fn get_api_key(db: &mongodb::Database, user_id: &str, key_id: &str) -> AppResult<ApiKey> {
-    db.collection::<ApiKey>(API_KEYS)
+    let key = db.collection::<ApiKey>(API_KEYS)
         .find_one(doc! { "_id": key_id, "user_id": user_id, "is_active": true, "purpose": {"$nin": ["public_nyxbot", "shared_entry_transport"]} })
         .await?
-        .ok_or_else(|| AppError::NotFound("API key not found".to_string()))
+        .ok_or_else(|| AppError::NotFound("API key not found".to_string()))?;
+    if !client_keys::allowed(db, &key, None).await? {
+        return Err(AppError::NotFound("API key not found".into()));
+    }
+    Ok(key)
 }
 
 /// Delete (deactivate) an API key.
@@ -1348,6 +1353,9 @@ async fn rotate_api_key_with_scope_authorization_and_id_inner(
                     return Err(AppError::NotFound("API key not found".to_string()));
                 }
 
+                if old_key.client_ownership.is_some() {
+                    client_keys::fence_use(&db, &old_key, session).await?;
+                }
                 let mut cursor = db
                     .collection::<AgentServiceBinding>(AGENT_BINDINGS)
                     .find(doc! { "api_key_id": &old_key.id, "user_id": &user_id })
@@ -1732,6 +1740,7 @@ pub async fn update_api_key_scope_with_expected_state_version(
         return Err(stale_api_key_conflict());
     }
 
+    client_keys::require_current(db, &existing).await?;
     if existing.client_ownership.is_some()
         && (scopes.is_some_and(|s| !client_keys::exact_scopes(s))
             || allow_all_services == Some(true)
@@ -1955,13 +1964,15 @@ pub(crate) async fn validate_api_key_for_channel(
     exact_channel_reply: bool,
 ) -> AppResult<(String, ApiKey, Option<String>)> {
     let (user_id, key, credential_id) =
-        observe_api_key_for_channel(db, raw_key, exact_channel_reply).await?;
+        load_api_key_for_channel(db, raw_key, exact_channel_reply).await?;
     if key
         .client_ownership
         .as_ref()
         .is_some_and(|app| app.confirmed_at.is_none())
     {
         client_keys::first_use(db, &key).await?;
+    } else {
+        client_keys::require_current(db, &key).await?;
     }
     // Update last_used_at
     let now = Utc::now();
@@ -1989,10 +2000,12 @@ pub(crate) async fn observe_api_key(
     db: &mongodb::Database,
     raw_key: &str,
 ) -> AppResult<(String, ApiKey, Option<String>)> {
-    observe_api_key_for_channel(db, raw_key, false).await
+    let result = load_api_key_for_channel(db, raw_key, false).await?;
+    client_keys::require_current(db, &result.1).await?;
+    Ok(result)
 }
 
-async fn observe_api_key_for_channel(
+async fn load_api_key_for_channel(
     db: &mongodb::Database,
     raw_key: &str,
     exact_channel_reply: bool,

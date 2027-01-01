@@ -640,6 +640,7 @@ impl RetainedRelayKey {
     }
 
     async fn broad_assignment(&self, db: &Database) -> AppResult<Option<String>> {
+        crate::services::key_service::client_keys::require_current(db, &self.key).await?;
         let current = self.broad_route(db).await?;
         if self.guest_relay_bot_id.is_none() {
             return Ok(None);
@@ -1110,14 +1111,14 @@ pub(crate) async fn revalidate_retry(
 }
 
 pub(crate) async fn current_key(db: &Database, id: &str, owner: &str) -> AppResult<()> {
-    if db
+    if let Some(key) = db
         .collection::<ApiKey>(API_KEYS)
         .find_one(doc! {"_id": id, "user_id": owner, "is_active": true})
         .await?
-        .is_some_and(|key| {
-            key.expires_at
-                .is_none_or(|expiry| expiry > chrono::Utc::now())
-        })
+        && key
+            .expires_at
+            .is_none_or(|expiry| expiry > chrono::Utc::now())
+        && crate::services::key_service::client_keys::allowed(db, &key, None).await?
     {
         return Ok(());
     }

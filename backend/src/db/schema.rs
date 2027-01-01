@@ -131,8 +131,18 @@ pub(super) async fn ensure_agent_keys_indexes(db: &Database) -> mongodb::error::
             doc! {"is_active":true, "client_ownership.retire_at":{"$type":"date"}},
         ),
         (
-            "api_keys_client_owner",
-            doc! {"client_ownership.client_id":1,"user_id":1},
+            "api_keys_client_created",
+            doc! {"client_ownership.client_id":1,"created_at":-1},
+            doc! {"is_active":true, "client_ownership.client_id":{"$type":"string"}},
+        ),
+        (
+            "api_keys_client_cleanup",
+            doc! {"_id":1,"client_ownership.client_id":1},
+            doc! {"is_active":true, "client_ownership.client_id":{"$type":"string"}},
+        ),
+        (
+            "api_keys_client_owner_created",
+            doc! {"client_ownership.client_id":1,"user_id":1,"created_at":-1},
             doc! {"is_active":true, "client_ownership.client_id":{"$type":"string"}},
         ),
     ] {

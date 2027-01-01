@@ -1009,6 +1009,18 @@ pub(crate) async fn api_key_auth_user(
     ip_address: Option<String>,
     user_agent: Option<String>,
 ) -> Result<AuthUser, AppError> {
+    // ID-based reloads have not passed through raw credential validation.
+    crate::services::key_service::client_keys::require_current(db, key).await?;
+    authenticated_key_user(db, key, credential_id, ip_address, user_agent).await
+}
+
+async fn authenticated_key_user(
+    db: &mongodb::Database,
+    key: &crate::models::api_key::ApiKey,
+    credential_id: Option<String>,
+    ip_address: Option<String>,
+    user_agent: Option<String>,
+) -> Result<AuthUser, AppError> {
     api_key_auth_user_inner(
         db,
         key,
@@ -1028,6 +1040,7 @@ pub(crate) async fn api_key_auth_user_for_watch(
     key: &crate::models::api_key::ApiKey,
     watch: &crate::models::async_service_operation::AsyncServiceOperation,
 ) -> Result<AuthUser, AppError> {
+    crate::services::key_service::client_keys::require_current(db, key).await?;
     let shared_resume = if let Some(binding) = &watch.shared_execution {
         if binding.actor != watch.user_id
             || binding.agent != watch.agent_id
@@ -1577,7 +1590,7 @@ impl AuthUser {
                                 Ok((_api_user_id_str, api_key, credential_id)) => {
                                     let permission_readback = permission_key_execution_readback(&api_key, &parts.method, request_path);
                                     if !permission_readback {ensure_api_key_purpose_route(&api_key, request_path)?;}
-                                    let auth_user = api_key_auth_user(
+                                    let auth_user = authenticated_key_user(
                                         &state.db, &api_key, credential_id,
                                         request_ip.clone(), request_ua.clone(),
                                     ).await?;
@@ -2104,7 +2117,7 @@ impl AuthUser {
                 let permission_readback = permission_key_execution_readback(&key, &parts.method, request_path);
                 if !permission_readback {ensure_api_key_purpose_route(&key, request_path)?;}
 
-                let auth_user = api_key_auth_user(
+                let auth_user = authenticated_key_user(
                     &state.db, &key, credential_id, request_ip, request_ua,
                 ).await?;
                 if permission_readback && auth_user.execution_permission.is_none() {

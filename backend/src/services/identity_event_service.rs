@@ -253,7 +253,14 @@ pub(crate) async fn revoke_consents(
     tx: &mut ClientSession,
     client_id: &str,
 ) -> AppResult<()> {
-    super::key_service::client_keys::withdraw(db, tx, None, Some(client_id)).await?;
+    let at = super::key_service::client_keys::cutoff(db, tx, client_id, None).await?;
+    db.collection::<Document>(CLIENTS)
+        .update_one(
+            doc! {"_id":client_id},
+            doc! {"$max":{"client_keys_revoked_at":at}},
+        )
+        .session(&mut *tx)
+        .await?;
     let filter = doc! {"client_id":client_id};
     let targets = receivers(db, tx).await?;
     removed_rows(
@@ -269,8 +276,7 @@ pub(crate) async fn revoke_consents(
 // Acceptance is the authority change. Physical cleanup can take place
 // later and must not need to reconstruct revocations from erased records.
 pub(crate) async fn erasure(db: &Database, tx: &mut ClientSession, user_id: &str) -> AppResult<()> {
-    // The ordinary key revocation already emits an event for these rows.
-    super::key_service::client_keys::withdraw(db, tx, Some(user_id), None).await?;
+    // The deleting owner already fences every app key. Emit once at acceptance.
     let targets = receivers(db, tx).await?;
     removed_rows(
         db,

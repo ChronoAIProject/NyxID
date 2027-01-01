@@ -299,6 +299,7 @@ async fn eligible_delivery_key(db: &Database, actor: &str, id: &str) -> AppResul
         .await?
         .ok_or(AppError::AgentKeyLoginKeyIneligible)?;
     if !key_is_eligible(&key)
+        || !key_service::client_keys::allowed(db, &key, None).await?
         || !org_service::resolve_owner_access(db, actor, &key.user_id)
             .await?
             .can_write()
@@ -597,6 +598,7 @@ pub async fn issue_selected(
         .await?
         .ok_or(AppError::AgentKeyLoginKeyIneligible)?;
     if !key_is_eligible(&parent)
+        || !key_service::client_keys::allowed(db, &parent, Some(&mut *session)).await?
         || !org_service::resolve_owner_access(db, actor, &parent.user_id)
             .await?
             .can_write()
