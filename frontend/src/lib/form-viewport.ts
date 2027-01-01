@@ -1,8 +1,9 @@
 import { createContext, useLayoutEffect, useState, type CSSProperties } from "react";
 export const FormViewportContext = createContext<HTMLElement | null>(null);
-export function useVisualViewportBounds(): CSSProperties {
+export function useVisualViewportBounds(enabled = true): CSSProperties {
   const [bounds, setBounds] = useState<CSSProperties>({});
   useLayoutEffect(() => {
+    if (!enabled) return;
     const viewport = window.visualViewport;
     const mobile = window.matchMedia("(max-width: 767px)");
     function update() {
@@ -13,6 +14,6 @@ export function useVisualViewportBounds(): CSSProperties {
     viewport?.addEventListener("scroll", update);
     mobile.addEventListener("change", update);
     return () => { viewport?.removeEventListener("resize", update); viewport?.removeEventListener("scroll", update); mobile.removeEventListener("change", update); };
-  }, []);
-  return bounds;
+  }, [enabled]);
+  return enabled ? bounds : {};
 }

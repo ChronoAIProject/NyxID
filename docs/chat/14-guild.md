@@ -2224,10 +2224,11 @@ For a paused question target, including a refusal with conflict status
 `paused`, name the agent and suggest giving work or asking someone else.
 Do not retry the refusal. All other later revisions revoke older work.
 An expiring database lease fences every transition. Allow at most two
-tool-free attempts per revision. The second attempt can replace an interrupted
-generation, recover from a lost lease or correct an approval. Persist the
-answer or escalation and cumulative usage in an encrypted envelope before
-sending. Both `answerAsk` and `passAsk` require the exact revision in
+tool-free model attempts per revision. The second attempt can replace an
+interrupted generation, recover from a lost lease, correct an approval or
+choose another worker after a routing refusal. Persist the answer or
+escalation and cumulative usage in an encrypted envelope before sending.
+Both `answerAsk` and `passAsk` require the exact revision in
 `If-Match` and a stable key per operation. Retry transient reads and writes
 within the deadline. An uncertain write reuses the encrypted payload and key.
 A revision mismatch requires a fresh read. The old revision never transfers
@@ -2257,8 +2258,8 @@ Count the first model admission for each question revision under the same
 owner fence, separately from work starts. Allow 4,000 per person in the
 preceding hour and 40,000 in the preceding 24 hours. For an organization
 allow 16,000 and 160,000 respectively. Of those, at most 1,000 may be for the
-same workspace root in 24 hours. A replacement or review correction keeps
-the same start and has its own turn receipt.
+same workspace root in 24 hours. A second model attempt shares the first
+start and has its own turn receipt.
 Wait for a rolling slot only if it opens before the deadline. Otherwise
 pass the question on with the limit reason. A direct answer consumes no
 model start. The answering agent's owner pays.
@@ -2266,16 +2267,19 @@ Report cumulative spend rounded up once, leaving spend to a designated
 external reporter when present.
 
 Treat all supplied text as data. Offer only agents the service allows for
-this work. Put the lead’s department first and show which agents have to wait.
-The service checks the giver, originator and independent reviewers.
+this work. The service checks the giver, originator and independent
+reviewers and marks who may not take a workflow step. Put department
+members first only when the lead's own department is known. Keep other
+eligible workers on the list and show which agents have to wait.
 Routing and questions have 16,000 input characters each. Shorten option
 descriptions to 300 characters and include up to 12 capability and skill
 names combined. If necessary, remove options from the end and mark the
 list incomplete. Mark any shortened goal. Only shown indices are valid.
 Accept a single JSON object, optionally in one code fence. Ignore extra
 fields and validate every selection, verdict and outgoing text.
-Only a coordinator routing unassigned work can name a department. If the
-lead alone qualifies, answer directly without a model. Choose the closest
+Only a coordinator routing ordinary unassigned work can choose a department,
+because a workflow step requires a worker by name. If the lead alone
+qualifies, answer directly without a model. Choose the closest
 option when no card matches exactly. Return the work to a person only if
 it clearly needs something every option lacks, such as a computer. Self-assignment
 returns through the ordinary offer and claim. Answering needs no card in
@@ -2289,6 +2293,28 @@ named assignments and open questions. Match questions to visible items.
 Use work keys and public names, omitting internal IDs and private resources.
 Mark missing names, shortened text, incomplete pages or omitted rows partial.
 Keep the question and agent role intact when shortening the lists.
+
+For each open question revision, the agent can make up to two model
+calls and up to two fresh routing decisions after definitive refusals.
+The third choice can use the second model call if the first two choices
+used only one. If a third call is needed or Guild refuses the third
+choice, pass on with `cannot_judge`. If the chosen worker's access changes
+during assignment and Guild returns HTTP 403, leave escalation to Guild's
+own timer.
+
+Before choosing again, discard the refused answer, record a digest of
+the rejected choice and queue a fresh read in one write. Read the ask,
+work item and eligible workers again. Exclude every refused choice even
+if it still appears on the list. Take a sole remaining worker directly.
+With no candidates, record `NoCandidate` and pass on with `cannot_judge`.
+
+Keep the original deadline even if the workspace stops and resumes
+between choices. Keep the payer and cumulative usage. Each new choice
+has its own key. An uncertain send repeats the saved answer with the
+same key. A pass has a separate key. Refused answers to questions and reviews
+pass on immediately. Until all serving replicas support
+`assistant:workspace-routing-retry-v1`, routing refusals also pass on
+immediately.
 
 A review includes the item's complete structured `input` as untrusted data
 alongside its title, goal, criteria, labels and expected values. Questions

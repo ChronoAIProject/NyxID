@@ -42,6 +42,10 @@ pub(super) async fn send(access: &Access, row: &Job, reply: Reply) -> AppResult<
     let reason = decision.as_ref().err().copied().map(code);
     let result = match decision {
         Ok(answer) => {
+            let key = match row.refused_routes.len() {
+                0 => row.id.clone(),
+                n => format!("route-{n}-{}", row.id),
+            };
             access
                 .client
                 .answer_ask_at(
@@ -49,7 +53,7 @@ pub(super) async fn send(access: &Access, row: &Job, reply: Reply) -> AppResult<
                     &access.id,
                     revision,
                     &AnswerAsk { answer, usage },
-                    &row.id,
+                    &key,
                 )
                 .await
         }
@@ -116,10 +120,14 @@ pub(super) async fn send(access: &Access, row: &Job, reply: Reply) -> AppResult<
         return Ok(Outcome::Refused);
     }
     if reason.is_none()
+        && let Some(code) = error.code()
         && matches!(
-            error.code(),
-            Some(ErrorCode::InvalidRequest | ErrorCode::NotIndependent | ErrorCode::InvalidState)
+            code,
+            ErrorCode::InvalidRequest | ErrorCode::NotIndependent | ErrorCode::InvalidState
         )
+        && error
+            .status()
+            .is_some_and(|status| status.as_u16() == code.status())
     {
         return Ok(Outcome::Refused);
     }

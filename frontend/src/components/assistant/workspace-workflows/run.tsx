@@ -1,9 +1,13 @@
 import { workspaceDate } from "@/lib/assistant/workspace-question";
-import { useRef, useState } from "react";
+import { useRef, useState, type ReactNode } from "react";
+import { Link } from "@tanstack/react-router";
 import { ShieldCheck } from "lucide-react";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { fromLibrary, workflowError, workflowMessage, type WorkflowData, type WorkflowError, type WorkflowService } from "@/hooks/use-workflows";
-import type { Verification } from "@/schemas/workspace-contracts";
+import { canHaveQuestion, type Verification } from "@/schemas/workspace-contracts";
+import type { Wait } from "@/schemas/workspace-map";
+import { asksByItem } from "../workspace-board/model";
+import { canAnswer } from "../workspace-map/model";
 import { AssistantButton as Button } from "../ui/button";
 import { ASSISTANT_BOX } from "../ui/surfaces";
 import { SectionState } from "./section";
@@ -42,6 +46,18 @@ function result(value: string) {
   }
 }
 
+function requestLabel(ask: Wait, decision: boolean, member: string | null | undefined, people: WorkflowData["people"]) {
+  const mine = canAnswer(ask, member);
+  const recipient = people.find(p => p.type === "member" && p.id === ask.to.id);
+  const name = recipient ? isolate(recipient.name) : t("A person");
+  switch (decision && ask.kind === "question" ? "decision" : ask.kind) {
+    case "routing": return mine ? t("Choose a worker") : t("{{name}} has to choose a worker", { name });
+    case "review": return mine ? t("Waiting for your review") : t("{{name}} has to review the work", { name });
+    case "question": return mine ? t("Waiting for your answer") : t("{{name}} has to answer", { name });
+    case "decision": return mine ? t("Waiting for your decision") : t("{{name}} has to decide", { name });
+  }
+}
+
 export function RunPage({ current, service, workspace, people, step, onStep }: {
   step?: string; onStep: (step?: string) => void;
   current: NonNullable<WorkflowData["current"]>; service: WorkflowService; workspace: string; people: WorkflowData["people"];
@@ -68,6 +84,18 @@ export function RunPage({ current, service, workspace, people, step, onStep }: {
     return <p role="alert">{t("The run changed. Reload to see the latest steps.")} <Button onClick={service.retry}>{t("Retry")}</Button></p>;
   }
   const template = fromLibrary(service.data!.library, graph.contract.hash);
+  const asks = asksByItem(current.waits ?? []);
+  const questions = new Map<string, ReactNode>();
+  for (const node of graph.nodes) {
+    if (!canHaveQuestion(node)) continue;
+    const links = (asks.get(node.work_item_id) ?? []).flatMap(ask => {
+      if (ask.to.type !== "member" || !ask.id || (node.ask_id && node.ask_id !== ask.id)) return [];
+      const label = requestLabel(ask, node.kind === "decide", service.member, people);
+      return label ? [<Link key={ask.id} className="block type-action-link text-violet-deep [overflow-wrap:anywhere]"
+        to="/assistant/workspaces" search={{ workspace, item: ask.item, ask: ask.id }}>{label}</Link>] : [];
+    });
+    if (links.length) questions.set(node.id, links);
+  }
   return <>
     <div className="flex flex-wrap items-center gap-3">
       <div className="min-w-0 flex-1">
@@ -80,27 +108,33 @@ export function RunPage({ current, service, workspace, people, step, onStep }: {
     </div>
     <SectionState section={service.runVersion} label={t("Version")} />
     <SectionState section={service.roster} label={t("Roles")} />
+    <SectionState section={service.questions} label={t("Questions and reviews")} />
     {typeof verification === "string" && verification !== "busy" && <p role="alert">
       {verification === "error" ? t("Couldn’t verify this run. Try again.") : workflowMessage(verification)}
     </p>}
-    {report && <div role="status" className={`${ASSISTANT_BOX} space-y-2 p-4 type-body`}>
-      {!currentHead ? t("The run changed. Verify it again.") : <>
-        <h3 className={`type-assistant-row-title ${matches ? "text-done" : "text-stop"}`}>
-          {matches ? t("The history matches.") : t("The history does not match.")}
-        </h3>
+    {report && <div role="status" className={`${ASSISTANT_BOX} p-4 type-body`}>
+      {!currentHead ? t("The run changed. Verify it again.") : <details open={!matches} className="space-y-2">
+        <summary className={`cursor-pointer type-assistant-row-title ${matches ? "text-done" : "text-stop"}`}>
+          {!matches ? t("The history does not match.") : report.entries.length === 1
+            ? t("The history matches. 1 entry checked.")
+            : t("The history matches. {{count}} entries checked.", { count: report.entries.length })}
+        </summary>
         {report.entries.map((row, i) => <p key={i}>#{row.number} · {result(row.result)}{row.problem && <> · <bdi>{row.problem}</bdi></>}</p>)}
-      </>}
+      </details>}
     </div>}
     <h3 className="sr-only">{t("Steps")}</h3>
     <div className="grid min-w-0 items-start gap-5 xl:grid-cols-[minmax(0,1fr)_20rem]">
-      <WorkflowGraph template={template} step={step} onStep={onStep} graph={graph} version={current.version} people={people} workspace={workspace} />
+      <WorkflowGraph template={template} step={step} onStep={onStep} graph={graph} version={current.version}
+        people={people} workspace={workspace} questions={questions} />
       <div className="min-w-0 space-y-4">
         <section className={`${ASSISTANT_BOX} space-y-2 p-4 type-body`}>
           <h3 className="type-assistant-row-title">{t("Run details")}</h3>
           <p>{t("Started by {{name}}", { name: isolate(nameOf(people, info.started_by)) })}</p>
           <p>{workspaceDate(info.started_at)}</p>
           <p>{meaning(info.state)}</p>
-          <p>{t("{{ordered}} orders · {{open}} awaiting an answer · limit {{limit}}", info.steps)}</p>
+          <p>{info.steps.ordered === 1
+            ? t("1 order · {{open}} awaiting an answer · limit {{limit}}", info.steps)
+            : t("{{ordered}} orders · {{open}} awaiting an answer · limit {{limit}}", info.steps)}</p>
           <details className="type-secondary">
             <summary className="cursor-pointer">{t("How orders are counted")}</summary>
             <p>{t("Orders include End. Refused turns appear only in history. The outline sets the limit.")}</p>
