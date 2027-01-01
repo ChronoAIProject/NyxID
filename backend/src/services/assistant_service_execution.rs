@@ -457,6 +457,10 @@ async fn check_inner(
     } else {
         None
     };
+    #[cfg(test)]
+    if joined.is_some() {
+        tests::after_model_owner_read(db).await;
+    }
     let (service, owner_kind) = match joined {
         Some(row) => (row.service, Some(row.kind)),
         None => (

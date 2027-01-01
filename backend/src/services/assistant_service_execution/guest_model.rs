@@ -373,3 +373,44 @@ pub(super) async fn remember_owner(
         })
     }).await
 }
+
+#[tokio::test]
+async fn active_route_excludes_chat_overrides_and_destroyed_agents() {
+    use crate::services::assistant_authority_tests::{connected, orchestrator_fixture};
+    let f = orchestrator_fixture("active_route_guards").await;
+    let db = &f.state.db;
+    let id = connected(db, &f.owner, "model", "https://example.com").await;
+    db.collection::<Document>("user_services")
+        .update_one(
+            doc! {"_id":&id},
+            doc! {"$set":{"credential_binding":"platform"}},
+        )
+        .await
+        .unwrap();
+    begin_model_attempt(db, &f.row).await.unwrap();
+    let eligible = async || active_route(db, &f.chat, &id).await.unwrap().is_some();
+    assert!(eligible().await);
+    let overrides = db.collection::<Document>("agent_service_bindings");
+    let inserted = overrides.insert_one(doc!{
+        "_id":uuid::Uuid::new_v4().to_string(),"api_key_id":&f.chat.api_key_id,
+        "user_id":&f.owner,"user_service_id":&id,"user_api_key_id":uuid::Uuid::new_v4().to_string(),
+        "created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
+    }).await.unwrap();
+    assert!(!eligible().await);
+    overrides
+        .delete_one(doc! {"_id":inserted.inserted_id})
+        .await
+        .unwrap();
+    assert!(eligible().await);
+    let update = db
+        .collection::<Document>("assistant_agents")
+        .update_one(
+            doc! {"_id":&f.chat.agent_id},
+            doc! {"$set":{"destroyed_at":bson::DateTime::now()}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(update.modified_count, 1);
+    assert!(!eligible().await);
+    db.drop().await.unwrap();
+}

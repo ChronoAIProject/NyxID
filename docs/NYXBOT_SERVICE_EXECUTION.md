@@ -175,6 +175,8 @@ may change prompts and transport tracing within that grant. A new turn, model,
 semantic target/header or authority/config change requires fresh admission.
 Personal stateless model calls preserve existing no-extra-prompt behavior.
 A resumed selection's admitted input takes precedence over the current input.
+Duplicate live selections or input admissions for the same turn block model
+use, even when the selection carries its own input.
 Each personal decision reads live owner, key and thread evidence, including the
 confirmation mode. Route persistence independently checks the current model
 attempt, live thread, agent, direct connection, and absence of an override.
