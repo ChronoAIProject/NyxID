@@ -1608,6 +1608,63 @@ it.each([
   }
 });
 
+it.each(["agt_00000000000000000000000003", "agt_00000000000000000000000004"])(
+  "shows the exact workspace agent ID next to Planner for %s", async agentId => {
+    current = workspaceAgent("Planner", "agent_owner");
+    current.plan.agents[0]!.id = current.agents[0]!.id = agentId;
+    mount();
+    expect(await screen.findByRole("heading", { name: /Planner.*Workspace agent/ })).toHaveTextContent(agentId);
+  },
+);
+
+it.each([
+  [{ type: "member", name: "Design lead" }, "Another member (Design lead)", "Its owner"],
+  [{ type: "member" }, "Another member", "Its owner"],
+  [{ type: "workspace" }, "The workspace", "Workspace owner"],
+  [{ type: "you" }, "You", "You"],
+] as const)("shows the checked workspace agent owner %j", async (agentOwner, label, payer) => {
+  const card = workspaceAgent("Planner", agentOwner.type === "you" ? owner : "agent_owner");
+  current = proposal.parse({ ...card, agents: [{ ...card.agents[0], owner: agentOwner }] });
+  mount();
+  expect(await screen.findByText(/Agent owner ·/)).toHaveTextContent("Agent owner · " + label);
+  expect(screen.getByText("Who pays · " + payer)).toBeVisible();
+  expect(screen.getByText("The coordinator can give out, move and stop work.")).toBeVisible();
+});
+
+it("lets the reviewer decline a stale workspace agent without confirming it", async () => {
+  current = workspaceAgent("Planner", "agent_owner");
+  current.needs_review = true;
+  current.changed_agents = ["chief"];
+  current.confirm_team = false;
+  const u = mount();
+  const decline = await screen.findByRole("button", { name: "Decline" });
+  expect(screen.queryByRole("button", { name: /Appoint coordinator|Share and appoint|Create and share/ })).toBeNull();
+  await u.click(decline);
+  expect(writes).toEqual([{ path: "/" + id + "/stop", data: { version: 1, digest: "server-1" } }]);
+});
+
+it.each([
+  ["en", "Checking the coordinator appointment…"],
+  ["zh-CN", "正在核对协调员任命…"],
+  ["zh-TW", "正在核對協調員任命…"],
+] as const)("reports the final appointment check in %s", async (locale, title) => {
+  current = workspaceAgent("Planner", "agent_owner");
+  current.status = "approved";
+  current.confirm_team = false;
+  current.progress = { status: "running", workspace_id: current.audience.id, start_goal: false, steps: [
+    { kind: "workspace_agent", index: 0, status: "done" },
+    { kind: "coordinator", index: null, status: "done" },
+    { kind: "hire_ready", index: null, status: "running" },
+  ] };
+  try {
+    await appI18n.changeLanguage(locale);
+    mount();
+    expect(await screen.findByText(title)).toBeVisible();
+  } finally {
+    await act(async () => { await appI18n.changeLanguage("en"); });
+  }
+});
+
 it("refreshes an appointment using only the four workspace agent fields", async () => {
   current = workspaceAgent("Planner", "agent_owner");
   current.refresh_required = true;
