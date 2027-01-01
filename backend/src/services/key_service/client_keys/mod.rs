@@ -203,6 +203,7 @@ impl Request<'_> {
                     return Ok(Reply::WindowOver);
                 }
                 key_mutations::fence_issuance(db, &key, true, tx).await?;
+                lifecycle::confirm_use(db, tx, &key, at).await?;
                 if let Some(previous) = pending {
                     end(db, tx, &previous).await?;
                 }

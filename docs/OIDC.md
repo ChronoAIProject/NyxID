@@ -575,10 +575,10 @@ It returns `200` with `{}` and ends the old key immediately, including
 its child credentials and bindings. Repeating the call returns the same
 answer. A replaced key returns `409 attempt_superseded`.
 
-First use also confirms the new key. In that case the old key can still
-be used for ten minutes or until its original expiry, whichever comes
-first. An explicit confirmation ends this overlap immediately. Reading
-key details does not count as use.
+First use also confirms the new key. Renewing an unused key counts as
+its first use. Its predecessor then works for up to ten minutes or until
+its original expiry, whichever comes first. An explicit confirmation
+ends this overlap immediately. Reading key details does not count as use.
 
 `DELETE /oauth/client-keys/{key_id}` returns `200` with `ended_at`. It also
 ends any unconfirmed successor. This works after expiry and needs no

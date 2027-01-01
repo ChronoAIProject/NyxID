@@ -31,24 +31,39 @@ pub(crate) async fn first_use(db: &Database, observed: &ApiKey) -> AppResult<()>
             if result.matched_count != 1 {
                 return Err(denied());
             }
-            confirm(db, tx, &current, at).await?;
-            if let Some(id) = &app.predecessor_id {
-                let old = predecessor(db, tx, &current, id).await?;
-                let deadline = at + Duration::minutes(10);
-                if old.is_active && old.expires_at.is_none_or(|t| t > deadline) {
-                    key_mutations::update_one(
-                        db,
-                        doc! {"_id":id,"is_active":true},
-                        doc! {"$set":{"expires_at":bson::DateTime::from_chrono(deadline)}},
-                        Some(&mut *tx),
-                    )
-                    .await?;
-                }
-            }
-            audit(db, tx, &current, "client_key_first_used", None).await
+            confirm_use(db, tx, &current, at).await
         })
     })
     .await
+}
+
+/// Using a key to renew it also makes it the winner of its own slot.
+/// The caller has already serialized with withdrawal in this transaction.
+pub(super) async fn confirm_use(
+    db: &Database,
+    tx: &mut ClientSession,
+    key: &ApiKey,
+    at: DateTime<Utc>,
+) -> AppResult<()> {
+    let app = ownership(key)?;
+    if app.confirmed_at.is_some() {
+        return Ok(());
+    }
+    confirm(db, tx, key, at).await?;
+    if let Some(id) = &app.predecessor_id {
+        let old = predecessor(db, tx, key, id).await?;
+        let deadline = at + Duration::minutes(10);
+        if old.is_active && old.expires_at.is_none_or(|t| t > deadline) {
+            key_mutations::update_one(
+                db,
+                doc! {"_id":id,"is_active":true},
+                doc! {"$set":{"expires_at":bson::DateTime::from_chrono(deadline)}},
+                Some(&mut *tx),
+            )
+            .await?;
+        }
+    }
+    audit(db, tx, key, "client_key_first_used", None).await
 }
 
 /// Expiry itself is enforced by credential validation. Only retire rows

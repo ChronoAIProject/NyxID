@@ -655,3 +655,63 @@ async fn ending_unconfirmed_successor_preserves_predecessor_and_its_expiry() {
     issued(f.renew(2).await);
     f.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn renewing_an_unused_successor_confirms_it_and_starts_one_overlap() {
+    let f = Fixture::new().await;
+    let (second, _) = issued(f.renew(1).await);
+    let renew_second = |attempt| Operation::Renew {
+        id: second.clone(),
+        attempt,
+        hash: hash_token("next"),
+    };
+    let original = f.row(&f.old.id).await.expires_at;
+    let people = f.db.collection::<User>(USERS);
+    people
+        .update_one(doc! {"_id":&f.user}, doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    assert!(matches!(f.call(renew_second(1)).await, Reply::Inactive));
+    assert!(
+        ownership(&f.row(&second).await)
+            .unwrap()
+            .confirmed_at
+            .is_none()
+    );
+    assert_eq!(f.row(&f.old.id).await.expires_at, original);
+    people
+        .update_one(doc! {"_id":&f.user}, doc! {"$set":{"is_active":true}})
+        .await
+        .unwrap();
+
+    let (third, _) = issued(f.call(renew_second(1)).await);
+    let at = ownership(&f.row(&second).await)
+        .unwrap()
+        .confirmed_at
+        .unwrap();
+    let deadline = Some(at + Duration::minutes(10));
+    assert_eq!(f.row(&f.old.id).await.expires_at, deadline);
+    assert!(
+        ownership(&f.row(&third).await)
+            .unwrap()
+            .confirmed_at
+            .is_none()
+    );
+    assert!(
+        matches!(f.renew(2).await, Reply::AlreadyConfirmed { id, attempt:1, .. } if id == second)
+    );
+
+    issued(f.call(renew_second(2)).await);
+    assert!(!f.row(&third).await.is_active);
+    assert_eq!(f.row(&f.old.id).await.expires_at, deadline);
+    assert_eq!(
+        ownership(&f.row(&second).await).unwrap().confirmed_at,
+        Some(at)
+    );
+    assert!(matches!(
+        f.call(Operation::End(second)).await,
+        Reply::Ended(_)
+    ));
+    f.active(0).await;
+    f.db.drop().await.unwrap();
+}
