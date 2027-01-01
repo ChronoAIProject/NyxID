@@ -62,12 +62,17 @@
   },
   {
     "name": "a scheduled start can be cleared",
-    "items": [{"status":"queued","not_before":"2099-01-01T00:00:00Z"}],
+    "items": [{"status":"queued","not_before":"2099-01-01T00:00:00Z","can_continue_now":true}],
     "expected": {"group":"time","reason":"scheduled","action":"continue_now","stuck":null}
   },
   {
+    "name": "a time pause without a paused run cannot be resumed",
+    "items": [{"status":"waiting","waiting_for":{"type":"time","until":"2099-06-20T08:30:00Z"},"can_continue_now":false}],
+    "expected": {"reason":"time","action":null,"by":null}
+  },
+  {
     "name": "a time pause can be resumed",
-    "items": [{"status":"waiting","waiting_for":{"type":"time","until":"2099-06-20T08:30:00Z"}}],
+    "items": [{"status":"waiting","waiting_for":{"type":"time","until":"2099-06-20T08:30:00Z"},"paused_run_id":"run_00000000000000000000000001","can_continue_now":true}],
     "expected": {"group":"time","reason":"time","action":"continue_now","stuck":null}
   },
   {
@@ -85,7 +90,7 @@
   {
     "name": "offline assignee during time",
     "offline": true,
-    "items": [{"status":"waiting","waiting_for":{"type":"time","until":"2099-06-20T08:30:00Z"}}],
+    "items": [{"status":"waiting","waiting_for":{"type":"time","until":"2099-06-20T08:30:00Z"},"paused_run_id":"run_00000000000000000000000001","can_continue_now":true}],
     "expected": {"reason":"time","stuck":null,"action":"continue_now"}
   },
   {
@@ -118,7 +123,7 @@
   {
     "name": "offline assignee before a scheduled start",
     "offline": true,
-    "items": [{"status":"queued","not_before":"2099-06-20T08:30:00Z"}],
+    "items": [{"status":"queued","not_before":"2099-06-20T08:30:00Z","can_continue_now":true}],
     "expected": {"reason":"scheduled","stuck":null,"action":"continue_now"}
   },
   {
@@ -157,6 +162,13 @@
     "offline": true,
     "items": [{"status":"queued","step":{"run_item_id":"wrk_00000000000000000000000002","number":1,"kind":"work","name":"Draft"}}],
     "expected": {"stuck":"agent_unavailable","action":null,"by":null}
+  },
+  {
+    "name": "a different working position keeps an offline assignment marked",
+    "working_as_of": "0000000000000000002",
+    "offline": true,
+    "items": [{"status":"queued"}],
+    "expected": {"group":"stuck","stuck":"agent_unavailable"}
   },
   {
     "name": "a moving child can fall between status reads",

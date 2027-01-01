@@ -688,6 +688,59 @@ async fn edit_delivery_effect_is_optional_and_bounded() {
 }
 
 #[tokio::test]
+async fn continue_now_is_reported_on_lists_and_details_only_for_an_actionable_wait() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let path_items = format!("/v1/workspaces/{WS}/work-items");
+    let future = "2099-01-01T00:00:00Z";
+    for (fields, allowed) in [
+        (
+            json!({"status":"waiting","waiting_for":{"type":"time","until":future}}),
+            false,
+        ),
+        (
+            json!({"status":"waiting","waiting_for":{"type":"time","until":future},"paused_run_id":RUN}),
+            true,
+        ),
+        (json!({"status":"queued","not_before":future}), true),
+        (
+            json!({"status":"queued","not_before":future,"closed_at":"2020-01-01T00:00:00Z"}),
+            false,
+        ),
+    ] {
+        server.reset().await;
+        let mut row = json!({"id":ITEM,"revision":7,"key":"T-1","title":"Notes","goal":"Read",
+            "originator":MEMBER,"holds":[],"blocked_by":[],"acceptance_criteria":[]});
+        row.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        for (route, body) in [
+            (path_items.clone(), json!({"items":[row]})),
+            (format!("{path_items}/{ITEM}"), row),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+        let view = async |query| {
+            read(&state, person, serde_json::from_value(query).unwrap())
+                .await
+                .unwrap()
+        };
+        let list = view(json!({"workspace":WS,"view":"work"})).await;
+        let item = view(json!({"workspace":WS,"view":"item","item":ITEM})).await;
+        for result in [&list["items"][0], &item] {
+            assert_eq!(result["can_continue_now"], allowed, "{fields}");
+            assert!(result.get("paused_run_id").is_none());
+        }
+    }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn continue_now_returns_the_write_even_if_a_later_read_fails() {
     let server = MockServer::start().await;
     let (state, auth) = fixture(&server.uri()).await;

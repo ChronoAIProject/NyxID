@@ -6644,6 +6644,24 @@ it("searches every state by title words or key and resets the cursor when cleare
   expect(calls).toEqual([["FIX-32", ""], ["FIX-32", "older"]]);
 });
 
+for (const view of ["list", "item"]) {
+  it.each(["work", "review", "check", "decide"])(`keeps the offline status without reassignment for a named %s step on the ${view}`, async kind => {
+    role = "admin";
+    if (view === "item") location.item = item;
+    planning = { assignee: editor, step: { run_item_id: boardWork(1).id, kind, number: 1, name: "Step" } };
+    mapResponses(name => {
+      if (name === "agents") return { items: [{ ...agent, may_start: { allowed: false, obstacles: ["offline"] } }] };
+      if (name === "work") return { items: [{ ...entry, ...planning }], as_of: position };
+    });
+    show();
+    await screen.findByText(view === "item" ? "Goal" : entry.title);
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    expect(screen.getAllByText("Offline").length).toBeGreaterThan(0);
+    expect(screen.queryAllByRole("button", { name: "Reassign work" })).toHaveLength(0);
+    expect(screen.queryAllByText(/department lead or coordinator/)).toHaveLength(0);
+  });
+}
+
 it("labels an offline computer on the list and offers reassignment beside its queued work", async () => {
   role = "owner";
   computerPage();
@@ -8726,14 +8744,67 @@ it.each([
   expect(await screen.findByText(message)).toBeVisible();
 });
 
+it("keeps an unavailable agent marked when another task moves on the live board", async () => {
+  let movedTask = false;
+  boardResponses(() => [], (view, params) => {
+    if (view === "agents") return { items: [{ ...agent, enabled: false }] };
+    if (view === "work") {
+      const rows = [boardWork(1, { status: movedTask ? "working" : "queued" }), boardWork(3, { assignee: editor })];
+      return { as_of: movedTask ? next : position, items: rows.filter(row => row.status === params.get("status")) };
+    }
+  });
+  await showBoard(true);
+  expect(await lane("To do").findByText("Stuck")).toBeVisible();
+  movedTask = true;
+  changed([moved]);
+  expect(await lane("In progress").findByText("Task 1")).toBeVisible();
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(lane("To do").queryByText("Stuck")).toBeVisible();
+  expect(lane("To do").getByText("The assigned agent is unavailable.")).toBeVisible();
+});
+
+it("keeps a stuck card without reassignment or advice in a stopped workspace", async () => {
+  role = "admin";
+  boardResponses(() => [boardWork(8, { status: "waiting", waiting_for: { type: "children" }, assignee: editor })],
+    view => view === "workspace" ? { ...place, stopped } : undefined);
+  await showBoard(true);
+  const waiting = lane("Waiting");
+  expect(await waiting.findByText("Stuck")).toBeVisible();
+  expect(waiting.queryByRole("button", { name: "Give it to somebody else" })).toBeNull();
+  expect(waiting.queryByText(/administrator to reassign/)).toBeNull();
+});
+
+it("hides Continue now on the board for a pause without a run and a schedule from an older server", async () => {
+  role = "admin";
+  boardResponses(() => [
+    boardWork(1, { status: "waiting", waiting_for: { type: "time", until: "2099-01-01T08:00:00Z" }, can_continue_now: false }),
+    boardWork(2, { not_before: "2099-01-01T08:00:00Z" }),
+  ]);
+  await showBoard(true);
+  expect(await lane("Waiting").findByText(/Waits until .*2099/)).toBeVisible();
+  expect(await lane("To do").findByText(/can start no earlier than .*2099/)).toBeVisible();
+  expect(screen.queryAllByRole("button", { name: "Continue now" })).toHaveLength(0);
+});
+
+it.each([false, undefined])("hides Continue now on the item page when the server reports %s", async allowed => {
+  location.item = item;
+  status = "waiting";
+  planning = { originator: member, revision: 7, can_continue_now: allowed,
+    waiting_for: { type: "time", until: "2099-01-01T08:00:00Z" } };
+  show();
+  expect(await screen.findByText("Goal")).toBeVisible();
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(screen.queryByRole("button", { name: "Continue now" })).toBeNull();
+});
+
 it("explains the deepest wait, groups waiting work and offers only guarded repairs", async () => {
   role = "admin";
   const rows = [
     boardWork(1, { status: "waiting", waiting_for: { type: "children" } }),
     boardWork(2, { parent_id: boardWork(1).id, holds: ["blocked"], blocked_by: [boardWork(3).id] }),
-    boardWork(3, { assignee: editor, holds: ["not_before", "blocked"], not_before: "2099-06-20T08:30:00Z" }),
+    boardWork(3, { assignee: editor, can_continue_now: true, holds: ["not_before", "blocked"], not_before: "2099-06-20T08:30:00Z" }),
     boardWork(4, { holds: ["not_before"] }),
-    boardWork(5, { status: "waiting", waiting_for: { type: "time", until: "2099-06-20T08:30:00Z" } }),
+    boardWork(5, { status: "waiting", can_continue_now: true, waiting_for: { type: "time", until: "2099-06-20T08:30:00Z" } }),
     boardWork(6, { status: "waiting", waiting_for: { type: "children" }, assignee: editor }),
     boardWork(7, { status: "waiting", waiting_for: { type: "asks" } }),
     boardWork(8, { status: "working", ...ownJob, service_wait: { ...ownJob.service_wait, since: daysAgo(1), item: boardWork(8).id } }),
@@ -8835,7 +8906,7 @@ it.each([
 ] as const)("continues %s work from its item page at the displayed revision", async (state, fields) => {
   location.item = item;
   status = state;
-  planning = { ...fields, originator: member, revision: 7 };
+  planning = { ...fields, originator: member, revision: 7, can_continue_now: true };
   show();
   await userEvent.click(await screen.findByRole("button", { name: "Continue now" }));
   await waitFor(() => expect(actions).toEqual([{ kind: "continue_now", item, revision: 7 }]));
@@ -8848,7 +8919,7 @@ it.each([
   role = "admin";
   response = code;
   refusal = reason;
-  boardResponses(() => actions.length ? [] : [boardWork(1, { not_before: "2099-01-01T08:00:00Z" })]);
+  boardResponses(() => actions.length ? [] : [boardWork(1, { not_before: "2099-01-01T08:00:00Z", can_continue_now: true })]);
   await showBoard(true);
   await userEvent.click(await screen.findByRole("button", { name: "Continue now" }));
   await waitFor(() => expect(screen.queryByText("Task 1")).toBeNull());
