@@ -490,6 +490,19 @@ impl LagoApi for FakeLago {
         subscription_id: &str,
     ) -> AppResult<LagoUsage> {
         crate::services::billing::lago_client::require_subscription_id(subscription_id)?;
+        let bump = self
+            .external_purchases
+            .as_ref()
+            .and_then(|fixture| fixture.bump_generation_on_usage.lock().unwrap().take());
+        if let Some(db) = bump {
+            let changed = db.collection::<BillingWallet>(BILLING_WALLET)
+                .update_one(
+                    doc! {"lago_customer_id":customer_id,"sandbox_financial_revision":{"$exists":false}},
+                    doc! {"$inc":{"snapshot_generation":1_i64}},
+                )
+                .await?;
+            assert_eq!(changed.modified_count, 1);
+        }
         Ok(LagoUsage {
             customer_id: customer_id.to_string(),
             subscription_id: subscription_id.to_string(),

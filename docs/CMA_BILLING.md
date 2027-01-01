@@ -395,7 +395,8 @@ snapshot is 60 seconds old, the worker requests another for the selected
 payer even without new usage. If credit is exhausted then, a new crossing
 starts at the next observation. No positive result authorizes a pause.
 
-Only a full refresh clearing all pending debits can save `cma_wallet_pair`.
+Only a full refresh can save `cma_wallet_pair`. It retains the exact signed
+[raw charges and refunds still local](#ledger-and-provider-recovery).
 It must match the active wallet, `balance_synced_at` and `balance_credits`.
 Journal entries and acknowledgments advance `snapshot_generation` independently.
 An ongoing balance cannot supply the pair. A partial refresh retains pending
@@ -786,24 +787,92 @@ fractional quantities and late corrections against Lago before rollout.
 The meter row's `finalized_at` is the last covered second, placing delayed
 evidence in its usage month. The window's `finalized_at` records receipt time.
 Provider late-event limits and finalized invoice behavior must be verified on
-a controlled subscription before activation. A provider rejection follows the
-existing retry/dead-letter path and retains the pending debit.
+a controlled subscription before activation. Verify transaction uniqueness
+for the deployed provider and subscription. Upgrade every sender and balance
+writer before selecting the first payer.
 
 A raw Sandbox delivery has operation `raw_usage_v2` and a metric of
 `sandbox_cpu_millis_seconds`, `sandbox_memory_mib_seconds`, or
 `sandbox_disk_gib_seconds`. The delivery worker uses this classification to
 hold raw deliveries while either raw switch is off or fleet readiness is
-unavailable. The wallet publication check uses the same classification and
-holds a raw wallet snapshot when fleet readiness is unavailable, when raw
-delivery is outstanding, or when a partial refresh could count delivery already
-included in pending exposure. Dead-lettered raw deliveries remain outstanding.
-Ordinary pending usage retains its existing wallet refresh rules.
+unavailable. The one-second application pass and the maintenance pass share
+a lease. Each selects up to 100 eligible rows. New raw rows bypass the
+30-second maintenance grace. Transient failures wait five seconds on the
+application pass. Ordinary usage keeps its existing rules.
 
-The one-second application pass sends up to 100 eligible raw rows under
-the same lease as maintenance, including rows from earlier batches. New raw
-rows bypass the 30-second grace. Failed attempts wait five seconds. The
-sender reuses the same target checks, immutable receipts and duplicate
-handling. Ordinary rows keep their maintenance schedule.
+A failed check of the wallet, subscription or pinned price precedes the
+POST. The sender retries the check without opening a send. For a raw POST,
+a 4xx other than 408 or a duplicate is a definite refusal, including 401,
+403 and 429. A refusal leaves the meter finalized, released and
+unacknowledged. The frozen receipt has no expiry while unresolved. A retry
+rechecks the binding and uses the same target, transaction ID, original
+second and signed quantity without settling usage again.
+
+Both normal queues exclude refused rows at rest before their batch limits.
+After five minutes a separate step can retry up to ten due rows per minute,
+oldest first. The holder saves `raw_retry_after` in the shared reconcile
+checkpoint before dispatch. A closed period awaits Finance review. On every
+raw send, including the first, a duplicate counts as acknowledgement only
+when the single-event 422 response gives `transaction_id_taken` or
+`error_details.transaction_id = ["value_already_exist"]`. A generic uniqueness
+error leaves the delivery uncertain and visible in Integrity.
+
+For each wallet, the provider balance and local exposure follow these rules.
+
+- Every raw POST, including the first, records an attempt token and advances
+  `snapshot_generation` together before sending. An open attempt blocks
+  publication. HTTP 408, 5xx, timeout or connection loss leaves the token
+  open on the transient retry schedule. A refusal after an unanswered send
+  keeps publication blocked until acceptance is proved. See the
+  [Integrity actions](BILLING_OPERATIONS.md#raw-sandbox-delivery-recovery).
+- A finalized, released, unacknowledged row with neither an open attempt nor
+  uncertainty is still entirely local. This includes new rows, failed
+  pre-send checks and definite refusals. A full refresh replaces pending
+  with the signed sum of their `funding.wallet_charge_credits`, including
+  tax and refunds. The resulting credit governs ordinary use and Sandbox
+  standing. A top-up can restore both while those rows wait.
+- A partial refresh retains signed pending. A raw acknowledgement sets
+  `raw_ack_pending_refresh` on the wallet in the transaction that updates
+  the meter, receipt and generation. This mark blocks partial publication
+  until a full provider refresh replaces pending and clears the mark.
+  Transfers, top-up expiry operations, refusals and failed reads leave it
+  alone. The comparison needs neither the meter timestamp nor its retention.
+  Ordinary usage has a 30-second delivery grace, so a busy person's partial
+  refresh can wait for ordinary usage to drain after a raw acknowledgement.
+- With 6 settled credits, 1 local raw charge and ordinary charges of 3 and 1,
+  a partial refresh after Lago counts the 3 can show −2 available instead of
+  1 because it subtracts all 5 pending from the provider balance of 3.
+  The raw charge counts once, the next full refresh corrects the ordinary
+  double deduction, and the partial read has no pair to justify a stop.
+- On a wallet with raw history, a provider response naming another wallet
+  or external customer cannot publish a balance or release a restriction.
+  Missing consumption alone leaves the balance usable without a pair.
+- New purchased-credit expiries and Stripe reversal voids, including void
+  retries, wait while a raw acknowledgement needs a full refresh or a raw
+  send is open or uncertain. A definite local refusal alone permits a
+  reversal. Pending must equal the signed sum of local rows, with no
+  reservations. The void protects current provider usage plus each positive
+  local charge. A local refund cannot reduce that protection, and the same
+  holds for purchased-credit expiry. Each reversal attempt
+  checks the wallet generation and pending amount when claiming dispatch
+  and retains the original purchase, refund and decision IDs.
+- If an unanswered send later receives `closed_period`, automatic delivery
+  stops. Balance publication, top-ups, purchased-credit expiry and Stripe
+  reversals wait. Finance checks the transaction ID at the provider. There
+  is no supported resolution yet. Nobody edits the database by hand. See
+  [Integrity actions](BILLING_OPERATIONS.md#raw-sandbox-delivery-recovery).
+- A definite refusal also commits the receipt, meter and generation together.
+  A read begun before booking, dispatch, refusal or acknowledgement cannot
+  publish across that transition. A recovered acknowledgement queues a
+  fresh wallet read in the same transaction.
+- After acknowledgement, Lago may still be counting an accepted event.
+  With 10 credits and a charge of 1, a lagging full read can show 10 instead
+  of 9. The selected payer's positive snapshot triggers a recheck after
+  60 seconds. If another raw acknowledgement sets the mark, the recheck
+  cannot publish until ordinary usage is acknowledged too. This can take
+  until the next maintenance pass (`BILLING_RECONCILE_INTERVAL_SECS`,
+  300 seconds by default). Backlog, continuing usage and provider lag
+  can extend the wait.
 
 After a raw financial application sets `sandbox_financial_revision` on a wallet,
 provider balance refresh for that wallet defers while fleet readiness is lost.
@@ -955,9 +1024,11 @@ after writing these units does not make rollback to old readers safe.
 Before enabling raw Sandbox debit, include all serving API processes, standing,
 delivery and reconciliation workers and all provider balance writers
 sharing the database in the declared, drained fleet. Each process advertises
-`billing:sandbox-raw-finance-v4`. Keep debit disabled through drain and until
-fresh observations match the complete v4 roster and the capability is durably
-activated. Cursor rotation, shadow settlement, delivery and balance publication
+`billing:sandbox-raw-finance-v5`. Keep debit disabled through drain and until
+fresh observations match the complete v5 roster and the capability is durably
+activated. A v4 server blocks readiness. A stored v4 activation grants no v5
+authority. Existing meter rows, receipts and periods remain readable.
+Cursor rotation, shadow settlement, delivery and balance publication
 for marked wallets require this fleet evidence. Settlement checks readiness
 before provider calls and again at the start of the fact transaction.
 The selected payer's observation and balance refresh check live support
@@ -968,7 +1039,7 @@ removes any saved pair, clears a recovered crossing and installs no new
 evidence.
 
 With debit off or for anyone outside the selection, standing remains
-available during rollout. Before durable v4 activation, the writer publishes
+available during rollout. Before durable v5 activation, the writer publishes
 standing, revisions, `restricted_since_revision` and hints as on v3.
 It leaves `cma_restrictions` untouched. Resolution of a crossing remains
 independent of period storage. Opening or closing a period requires the
@@ -980,14 +1051,15 @@ alone leaves the revision and hint count unchanged.
 
 A stop that ended before activation leaves no period. The first pricing
 epoch for each account and service must take effect at least ten minutes
-after durable v4 activation. Debit-enabled startup refuses a missing activation
+after durable v5 activation. Debit-enabled startup refuses a missing activation
 or an earlier first epoch, even if a later epoch uses a new producer namespace.
 
-1. Deploy v4 everywhere with debit off. Wait for the complete fleet to be
-   ready and for `billing:sandbox-raw-finance-v4` to show `activated=true`
+1. Deploy v5 everywhere with debit off. Wait for the complete fleet to be
+   ready and for `billing:sandbox-raw-finance-v5` to show `activated=true`
    in [security readiness](SECURITY_ROLLOUT_READINESS.md#reading-the-report).
-2. Publish the selected payer's first epoch with an effective time at or
-   after `active_since` plus ten minutes. Round up to a whole second if needed.
+2. Only then select the first payer and publish the first priced epoch.
+   Set its effective time at or after v5 `active_since` plus ten minutes.
+   Round up to a whole second if needed.
 3. Wait until the epoch is effective. With the payer selected and the low
    limit covering the prepaid buffer, enable debit on every server.
 4. Set the standing receiver only once debit is active everywhere.
@@ -1000,7 +1072,7 @@ below the financial floor.
 Raw activation requires verified enforcement by the reviewed release controller.
 The controller must run the primary, majority-read
 `scripts/mongodb/check-sandbox-usage-rollback.js` preflight before replacing
-any image with a candidate that lacks v4, including v3. This
+any image with a candidate that lacks v5, including v4. This
 includes automatic rollback and manual recovery. The controller uses reviewed
 candidate-build capability evidence and serializes this decision with raw
 financial activation. The preflight refuses on any durable financial floor, raw
@@ -1011,7 +1083,7 @@ and corrections have no final cutoff, so even a closed period can still
 waive disk. An empty array contributes zero. The refusal persists after
 either raw switch is turned off and after the delivery queue drains. Keep debit
 disabled throughout a clean downgrade. Resume partially settled events under
-v4 with their existing evidence and floor. No historical usage is backcharged.
+v5 with their existing evidence and floor. No historical usage is backcharged.
 
 The CMA lifecycle adapter is a separate required change: persist generation and
 owner intent, consume these receipts, fence provider `shutdownTime` to coverage,

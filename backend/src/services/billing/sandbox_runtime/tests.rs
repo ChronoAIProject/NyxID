@@ -11,7 +11,15 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+struct Acceptance {
+    observed: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+}
+
 struct Provider {
+    responses: Mutex<std::collections::VecDeque<LagoError>>,
+    sent: Mutex<Vec<LagoEvent>>,
+    pause: Mutex<Option<Acceptance>>,
     owner: String,
     plan: String,
     rates: Mutex<Vec<PlanRate>>,
@@ -27,9 +35,32 @@ struct Provider {
     attempts: AtomicUsize,
     wallet_checks: AtomicUsize,
     events: Mutex<std::collections::BTreeMap<String, LagoEvent>>,
+    reversals: Mutex<Vec<(String, String, i64)>>,
 }
 #[async_trait]
 impl LagoApi for Provider {
+    async fn record_external_credit_refund(
+        &self,
+        _: &BillingWallet,
+        purchase: &str,
+        refund: &external_purchases::ExternalReversal<'_>,
+        _: &str,
+    ) -> AppResult<String> {
+        assert!(!refund.cancel_only);
+        assert_eq!(refund.provider_id, "re_fixture");
+        self.reversals.lock().unwrap().push((
+            purchase.to_owned(),
+            refund.decision_id.to_owned(),
+            refund.protected_minor,
+        ));
+        let mut pair = self.pair.lock().unwrap();
+        let wallet = pair.as_mut().unwrap();
+        wallet.settled = wallet
+            .settled
+            .checked_sub(Credits::from_whole(refund.credits))?;
+        Ok(refund.decision_id.to_owned())
+    }
+
     async fn ensure_customer(&self, _: &OwnerProvisionInput) -> AppResult<String> {
         panic!("must not provision")
     }
@@ -60,13 +91,24 @@ impl LagoApi for Provider {
     }
     async fn record_event(&self, event: &LagoEvent) -> Result<LagoAck, LagoError> {
         self.attempts.fetch_add(1, Ordering::SeqCst);
-        let mut events = self.events.lock().unwrap();
-        if events.contains_key(&event.transaction_id) {
-            return Err(LagoError::duplicate(
-                "Retained transaction already accepted",
-            ));
+        self.sent.lock().unwrap().push(event.clone());
+        if let Some(error) = self.responses.lock().unwrap().pop_front() {
+            return Err(error);
         }
-        events.insert(event.transaction_id.clone(), event.clone());
+        {
+            let mut events = self.events.lock().unwrap();
+            if events.contains_key(&event.transaction_id) {
+                return Err(LagoError::duplicate(
+                    "Retained transaction already accepted",
+                ));
+            }
+            events.insert(event.transaction_id.clone(), event.clone());
+        }
+        let pause = self.pause.lock().unwrap().take();
+        if let Some(pause) = pause {
+            pause.observed.send(()).unwrap();
+            pause.resume.await.unwrap();
+        }
         if self.lost_ack.swap(false, Ordering::SeqCst) {
             return Err(LagoError::retry("Accepted event response was lost"));
         }
@@ -148,6 +190,7 @@ impl LagoApi for Provider {
         }
         Ok(WalletReading {
             balance: pair.as_ref().map_or(balance, |p| p.settled),
+            binding_mismatch: false,
             pair,
         })
     }
@@ -331,6 +374,9 @@ async fn fixture_with_rates(db: Database, rate: impl Fn(BillingMetric) -> Credit
         ..crate::test_utils::test_app_config()
     });
     let provider = Arc::new(Provider {
+        responses: Mutex::default(),
+        sent: Mutex::default(),
+        pause: Mutex::default(),
         owner: owner.clone(),
         plan: config.lago_plan_code.clone(),
         rates: Mutex::new(rates),
@@ -346,6 +392,7 @@ async fn fixture_with_rates(db: Database, rate: impl Fn(BillingMetric) -> Credit
         attempts: AtomicUsize::new(0),
         wallet_checks: AtomicUsize::new(0),
         events: Mutex::new(Default::default()),
+        reversals: Mutex::default(),
     });
     super::super::sandbox_rates::ensure_indexes(&db)
         .await

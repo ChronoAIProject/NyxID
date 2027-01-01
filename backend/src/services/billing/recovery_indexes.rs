@@ -55,21 +55,34 @@ fn deliverable() -> Document {
 pub(super) fn raw_push_filter(retry_before: bson::DateTime) -> Document {
     let mut filter = deliverable();
     filter.extend(delivery::raw_usage_filter());
+    delivery::exclude_refused(&mut filter);
     // Only failures wait. Never delay a new fact behind the ordinary grace.
     filter.insert(
         "$or",
         vec![
-            doc! {"attempt":0},
+            doc! {"attempt":0,"raw_attempt":{"$exists":false}},
             doc! {"updated_at":{"$lte":retry_before}},
         ],
     );
     filter
 }
 
+pub(super) fn refused_push_filter(cutoff: bson::DateTime) -> Document {
+    let mut filter = deliverable();
+    filter.extend(delivery::raw_usage_filter());
+    filter.extend(doc! {
+        "raw_refusal":{"$type":"string", "$ne":"closed_period"},
+        "raw_attempt":{"$exists":false}, "updated_at":{"$lte":cutoff},
+    });
+    filter
+}
+
 pub(crate) fn push_filter(cutoff: bson::DateTime, allow_raw: bool) -> Document {
     let mut filter = deliverable();
     filter.insert("updated_at", doc! {"$lt": cutoff});
-    if !allow_raw {
+    if allow_raw {
+        delivery::exclude_refused(&mut filter);
+    } else {
         filter.insert("$nor", vec![delivery::raw_usage_filter()]);
     }
     filter

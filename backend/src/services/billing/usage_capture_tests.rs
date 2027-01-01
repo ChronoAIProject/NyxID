@@ -394,6 +394,7 @@ async fn usage_capture_acknowledgement_is_atomic_and_replay_safe() {
         &mut session,
         &row.id,
         Some(&(receipt.clone(), false)),
+        None,
     )
     .await
     .unwrap();
