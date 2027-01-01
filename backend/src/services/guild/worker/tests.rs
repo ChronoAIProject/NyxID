@@ -2323,17 +2323,22 @@ async fn open_children_reconciles_once_and_advances_key_after_signed_closure() {
                 .unwrap();
             assert!(!remote::children_closed(db, &row, &current).await.unwrap());
             let mut child = work();
-            child["status"] = json!("completed");
             child["id"] = json!(format!("wrk_{:026}", 2));
             child["parent_id"] = json!(id("wrk"));
             child["depth"] = json!(1);
-            push(
-                &state,
-                2,
-                "work_item.moved",
-                json!({"work_item":child,"from":"working","cause":"submit"}),
-            )
-            .await;
+            // A failed part that was started again is still open.
+            for (n, status) in [(2, "failed"), (3, "queued"), (4, "completed")] {
+                child["status"] = json!(status);
+                child["revision"] = json!(n);
+                assert!(n != 4 || !remote::children_closed(db, &row, &current).await.unwrap());
+                push(
+                    &state,
+                    n,
+                    "work_item.moved",
+                    json!({"work_item":child,"from":"working","cause":"submit"}),
+                )
+                .await;
+            }
             assert!(remote::children_closed(db, &row, &current).await.unwrap());
             // A goal can take longer than an answer can be repeated.
             jobs(db)

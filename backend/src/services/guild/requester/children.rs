@@ -226,7 +226,13 @@ pub(in crate::services::guild) async fn resume(
         }
         let w = a.read(&child).await?;
         if !crate::services::guild::work_over(&w) {
-            return Err(invalid());
+            // A person can start an ended part again while this goal waits.
+            // Wait for its next end, which can already be there.
+            store::reopen(db, &child, true).await?;
+            if crate::services::guild::work_over(&a.read(&child).await?) {
+                store::reopen(db, &child, false).await?;
+            }
+            return Ok(false);
         }
         let mut outcome = render::outcome(&a, &w).await?;
         outcome["title"] = json!(goals::facts::text(&w.title, 200));

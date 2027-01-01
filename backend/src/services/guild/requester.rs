@@ -91,6 +91,8 @@ pub(super) use children::{actionable, consume, resume};
 pub(crate) use delivery::{Admission, admit, before_publish, check_turn, settled, steering};
 pub(super) use render::directed;
 pub(crate) use render::{answer_url, choice_prompt};
+#[cfg(test)]
+pub(super) use store::reopen;
 pub(super) use store::{acquire, ensure_indexes, signal};
 
 fn invalid() -> AppError {

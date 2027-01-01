@@ -3584,6 +3584,13 @@ orders ready parents only in the epoch that recorded it.
 On drain release the local leases. After a crash the usual lease expiry
 allows a new epoch to confirm the same remote claim. Never restart a
 turn or reconstruct a submission from this wait.
+
+A person can start an ended part again while its parent still waits. Its
+earlier end is then no result. When the parent is about to continue and
+reads such a part as open, take back the mark on the local link together
+with its receipt and wait for the next end. Never fail the parent for it.
+A submission that waits for open parts uses the last move of each part in
+the same way.
 A new worker schedules parents waiting for parts and later rounds
 (from round two) on `synthesis_due_at`, clearing `due_at` atomically.
 Workers that understand `synthesis_due_at` but predate the shared loop

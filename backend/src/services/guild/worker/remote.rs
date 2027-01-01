@@ -1,5 +1,6 @@
 use super::*;
 use crate::services::assistant_team_service::workspace_credential;
+use futures::TryStreamExt;
 use guild_client::contract::runtime::{Agent, AgentState};
 use tokio::time::Instant;
 
@@ -1050,20 +1051,24 @@ pub(super) async fn children_closed(
     if ids.is_empty() {
         return Ok(true);
     }
-    let closed = db
+    // A part that ended can be started again. Only its last move counts.
+    let closed: Vec<Document> = db
         .collection::<Document>(guild_event::COLLECTION_NAME)
-        .distinct(
-            "route.item",
-            doc! {"runtime_id":&row.runtime_id,"workspace_id":&row.workspace_id,
-            "route.item":{"$in":&ids},"event_type":"work_item.moved",
-            "route.status":{"$in":["completed","failed","canceled","rejected","closed"]}},
-        )
+        .aggregate([
+            doc! {"$match":{"runtime_id":&row.runtime_id,"workspace_id":&row.workspace_id,
+            "route.item":{"$in":&ids},"event_type":"work_item.moved"}},
+            doc! {"$sort":{"route.item":1,"sequence":1}},
+            doc! {"$group":{"_id":"$route.item","status":{"$last":"$route.status"}}},
+            doc! {"$match":{"status":{"$in":["completed","failed","canceled","rejected","closed"]}}},
+        ])
+        .await?
+        .try_collect()
         .await?;
     if !row.owner_kind.is_person() && !closed.is_empty() {
         // Persist the remaining set so the same receipt cannot restart the clock.
         let remaining: Vec<_> = ids
             .iter()
-            .filter(|id| !closed.iter().any(|v| v.as_str() == Some(id.as_str())))
+            .filter(|id| !closed.iter().any(|v| v.get_str("_id") == Ok(id.as_str())))
             .collect();
         if remaining.len() < ids.len() {
             change(

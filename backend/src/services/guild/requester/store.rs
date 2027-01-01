@@ -143,7 +143,7 @@ pub(in crate::services::guild) async fn signal(
         return Ok(());
     }
     let key = match kind {
-        "terminal" => "terminal".to_owned(),
+        "terminal" => TERMINAL.to_owned(),
         "wait" => format!("wait-{}", r.revision.ok_or_else(invalid)?),
         _ => r
             .guidance
@@ -152,7 +152,7 @@ pub(in crate::services::guild) async fn signal(
             .unwrap_or(&id.event_id)
             .clone(),
     };
-    let receipt = digest(&format!("{}:{}:{key}", row.id, r.item));
+    let receipt = receipt(&row.id, &r.item, &key);
     if row.consumed.contains(&receipt)
         || row.in_flight.as_ref().is_some_and(|p| p.receipt == receipt)
         || row.pending.iter().any(|p| p.receipt == receipt)
@@ -225,6 +225,36 @@ pub(in crate::services::guild) async fn signal(
         )
         .session(tx)
         .await?;
+    Ok(())
+}
+
+const TERMINAL: &str = "terminal";
+
+fn receipt(link: &str, item: &str, key: &str) -> String {
+    digest(&format!("{link}:{item}:{key}"))
+}
+
+/// Take back the end of a part that was started again, with its receipt, so
+/// that its next end returns to the waiting parent. Put both back when that
+/// end came before this change and its event was therefore ignored.
+pub(in crate::services::guild) async fn reopen(
+    db: &Database,
+    row: &Link,
+    open: bool,
+) -> AppResult<()> {
+    let (Some(parent), Some(item)) = (&row.parent, &row.item) else {
+        return Err(invalid());
+    };
+    let receipt = receipt(&row.id, item, TERMINAL);
+    let mut filter = doc! {"_id":&row.id,"phase":"linked","terminal":open,
+    "parent.run":&parent.run,"parent.round":parent.round,"in_flight":null};
+    let update = if open {
+        doc! {"$set":{"terminal":false},"$pull":{"consumed":receipt}}
+    } else {
+        filter.insert("pending.kind", doc! {"$ne":TERMINAL});
+        doc! {"$set":{"terminal":true},"$addToSet":{"consumed":receipt}}
+    };
+    links(db).update_one(filter, update).await?;
     Ok(())
 }
 
