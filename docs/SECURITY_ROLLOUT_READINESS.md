@@ -317,6 +317,15 @@ verified, including the database-clock purge grace of two minutes and TTL lag.
 Keep the receipt indexes available during recovery. D16 defines the
 [saved-login retry window](MACHINE_NODES.md#d16-saved-logins-agents-sign-in-without-ever-seeing-the-password).
 
+### Caller binding settings
+
+Selecting a service or changing the idle limit to a nondefault value in
+[caller binding settings](OIDC.md#caller-binding-settings) requires recorded
+activation and support for `oauth:caller-bindings-v1` on every serving
+replica. Keeping the same settings, clearing the service and restoring the
+7-day default work during a mixed deployment. Clear the service and restore
+the default before rollback.
+
 ### OAuth client keys
 
 Turning on [client key renewal](OIDC.md#client-keys) for a confidential

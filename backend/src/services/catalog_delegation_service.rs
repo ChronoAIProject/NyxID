@@ -292,12 +292,12 @@ async fn ensure_consent_authority(
     if consent.allow_all_services {
         return Ok(());
     }
-    let Some(consent_service_ids) = consent.allowed_service_ids else {
+    let Some(caller_service_ids) = consent.allowed_service_ids else {
         return Err(invalid_catalog_authority());
     };
     if authority.allow_all_services
         || !authority.allowed_service_ids.iter().all(|service_id| {
-            consent_service_ids
+            caller_service_ids
                 .iter()
                 .any(|allowed| allowed == service_id)
         })
@@ -405,6 +405,8 @@ mod tests {
                     first_party_management: false,
                     organization_directory_enabled: false,
                     client_key_renewal_enabled: false,
+                    caller_service_id: None,
+                    binding_idle_days: crate::models::oauth_client::DEFAULT_BINDING_IDLE_DAYS,
                     identity_event_url: None,
                     identity_event_secret_encrypted: None,
                     identity_event_generation: None,

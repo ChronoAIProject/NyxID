@@ -481,6 +481,20 @@ bound the session or revalidation interval to the acceptable delay.
 
 ---
 
+### Caller binding settings
+
+Only a platform admin in a first-party session can [configure caller bindings](API.md#patch-apiv1adminoauth-clientsclient_id)
+for an active confidential app with a secret. Select one active catalog service
+by ID in `caller_service_id`. It identifies the service whose callers the app
+acts for. An absent or empty selection disables new exchanges. The idle
+limit `binding_idle_days` counts from the last exchange and defaults to 7
+days. Choose a whole number from 1 through 90.
+
+[Serving readiness](SECURITY_ROLLOUT_READINESS.md#caller-binding-settings)
+is required for activation. Before rollback send an empty string for
+`caller_service_id` and reset `binding_idle_days` to 7. Existing consents
+remain visible and revocable under Authorized Applications.
+
 ## Client keys
 
 A confidential app can create an Agent Key for a person and renew keys it

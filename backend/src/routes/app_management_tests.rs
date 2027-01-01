@@ -448,6 +448,129 @@ async fn client_key_renewal_is_audited_and_requires_a_confidential_client_and_hu
 }
 
 #[tokio::test]
+async fn caller_bindings_require_an_active_confidential_app_a_human_admin_and_ready_servers() {
+    use crate::{models::downstream_service, services::security_readiness_service as readiness};
+    let f = Fixture::new("consent_service_setting").await;
+    let session =
+        crate::services::token_service::create_session(&f.db, &f.actor.to_string(), None, None)
+            .await
+            .unwrap();
+    let state = test_app_state(f.db.clone());
+    let admin = jwt::generate_access_token(
+        &state.jwt_keys,
+        &state.config,
+        &f.actor,
+        "openid",
+        Some(&jwt::RbacClaimData {
+            roles: None,
+            groups: None,
+            permissions: None,
+            sid: Some(session.session_id),
+        }),
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let catalog = crate::test_utils::test_auto_connected_catalog_service();
+    f.db.collection::<downstream_service::DownstreamService>(downstream_service::COLLECTION_NAME)
+        .insert_one(&catalog)
+        .await
+        .unwrap();
+    let patch = json!({"caller_service_id":catalog.id,"binding_idle_days":90});
+    let (app, _) = oauth_client_service::create_client(
+        &f.db,
+        "Service app",
+        &[],
+        "confidential",
+        &f.actor.to_string(),
+        "",
+        "openid proxy",
+        crate::models::oauth_client::ScopeProvenance::Explicit,
+        false,
+        None,
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(app.caller_service_id.is_none());
+    assert_eq!(app.binding_idle_days, 7);
+    let path = format!("/api/v1/admin/oauth-clients/{}", app.id);
+    let public = format!("/api/v1/admin/oauth-clients/{}", f.client);
+    readiness::ready_test_replica(&f.db).await;
+    assert_eq!(
+        f.request("PATCH", &public, &admin, patch.clone()).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        f.request("PATCH", &path, &f.oauth, patch.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        f.request("PATCH", &path, &f.human, json!({"binding_idle_days":1}))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    for invalid in [
+        json!({"caller_service_id":"unknown"}),
+        json!({"binding_idle_days":0}),
+        json!({"binding_idle_days":91}),
+        json!({"caller_service_id":catalog.id,"is_active":false}),
+    ] {
+        assert_eq!(
+            f.request("PATCH", &path, &admin, invalid).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let (status, body) = f.request("PATCH", &path, &admin, patch.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["caller_service_id"], catalog.id);
+    assert_eq!(body["binding_idle_days"], 90);
+    assert!(f.db.collection::<Document>(crate::models::security_effect_intent::COLLECTION_NAME)
+        .find_one(doc!{"event.event_type":"admin_oauth_client_updated","event.event_data.client_id":&app.id,
+            "event.event_data.binding_idle_days":90,"event.event_data.caller_service_id":&catalog.id}).await.unwrap().is_some());
+    let other = readiness::overlapping_test_replica(&f.db).await;
+    readiness::remove_test_replica_capability(&f.db, &other, readiness::CALLER_BINDINGS).await;
+    for change in [
+        patch.clone(),
+        json!({"caller_service_id":"","binding_idle_days":7}),
+    ] {
+        assert_eq!(
+            f.request("PATCH", &path, &admin, change).await.0,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        f.request("PATCH", &path, &admin, patch).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        f.request("PATCH", &path, &admin, json!({"binding_idle_days":1}))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        oauth_client_service::get_client(&f.db, &app.id)
+            .await
+            .unwrap()
+            .binding_idle_days,
+        7
+    );
+    assert!(
+        oauth_client_service::get_client(&f.db, &app.id)
+            .await
+            .unwrap()
+            .caller_service_id
+            .is_none()
+    );
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn directory_admin_only_audit_and_one_time_receiver_secret() {
     let f = Fixture::new("directory_settings").await;
     let path = format!("/api/v1/admin/oauth-clients/{}", f.client);
