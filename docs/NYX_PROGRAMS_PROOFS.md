@@ -34,6 +34,50 @@ advancing. The proofs cover these decisions and their sequences. Database
 atomicity, adapter behavior, interpreter determinism and production of the
 serialized answer are outside the proof. Integration tests must check them.
 
+## Run the checks
+
+Run [`scripts/prove`](../scripts/prove) and [`scripts/rules`](../scripts/rules)
+without arguments from any directory. Both use Rust 1.100.1 through rustup,
+Git, curl and Python 3.9+. Each downloads OpenChrono v0.5.7 into a temporary
+directory under `target/`, checks its SHA-256 and removes it on exit.
+
+`prove` runs [Verus](../scripts/verify-programs.sh) with `--no-cheating` and
+`--no-external-by-default`. The [coverage check](../scripts/check_programs_proofs.py)
+compares the source inventory with the whole-module report. OpenChrono then
+applies each [proof control](../crates/nyxid-programs/proof-controls.json)
+to a fresh copy of `crates/nyxid-programs`. Verus must report the expected
+proof failure inside the named function. A compile error, an error elsewhere
+or a successful proof of the altered code fails the check.
+
+Every executable rule needs a control. The check lists verified lemmas without
+one. The current charging and scheduling controls break the executable rules
+while `cumulative_bound`, `progress`, `end_once`, `feed_in_order`, `active_source`,
+`isolation_preserved` and `isolation` still follow from their specifications.
+Allowing a change to retry breaks `retry_requires_wait`. Its caller
+`change_at_most_once` can still use that lemma's contract.
+
+`rules` fetches locked dependencies and checks the [crate boundaries](../scripts/crate-boundaries.json).
+These cover workspace dependencies and the direct external dependencies of
+`nyxid-programs`. Unresolved Cargo metadata fails the check. The
+[RCI boundary check](../scripts/check-rci-backend-boundary.sh) then checks
+backend sources and dependency trees. Neither check proves Rust behavior.
+
+Both commands ignore `CHECK_WITH_*`. If you set `CHECK_COMMIT` to a full commit
+ID, HEAD must match it and the tree must be clean before and after the run.
+Pull request checks leave it unset because HEAD is the merge commit. A
+successful run exits 0 and ends with five lines. The first identifies the
+check, HEAD and tree state. For `prove`, the rest give the verified module,
+rule and lemma counts, rejected control IDs, unchallenged counts and other
+workspace crates. The proof covers only the rules module of `nyxid-programs`.
+The `rules` summary names the checks that passed and reports all code as
+unproved.
+
+Failures have no summary. Exit 1 means a check failed, 2 means unexpected
+arguments and 3 means no pinned OpenChrono for the platform. The pins cover
+Linux x86-64 and macOS Arm64. For verification without controls, run
+`scripts/verify-programs.sh` on Linux or macOS (x86-64 or Arm64). Both Verus
+commands also require shasum and unzip. `rules` requires Bash and ripgrep.
+
 ## Add a rule
 
 1. Put a pure function in `src/rules`. Add a `verus_spec` attribute with a
@@ -41,9 +85,12 @@ serialized answer are outside the proof. Integration tests must check them.
    Use `dual_spec` to reference executable transitions in history proofs.
 2. Add a [boundary test](../crates/nyxid-programs/tests/rules.rs) and exercise
    the host call site. Run `cargo test --locked -p nyxid-programs`.
-3. Run [scripts/verify-programs.sh](../scripts/verify-programs.sh) with
-   Rust 1.100.1, rustup, curl, shasum, unzip and Python 3.9+ on Linux or macOS
-   (x86-64 or Arm64). The script checks the pinned download and runs Verus with
-   `--no-cheating`. The [coverage check](../scripts/check_programs_proofs.py)
-   compares the source inventory with the whole-module report. In a scratch copy,
-   break the body, confirm a proof fails, restore it and verify again.
+3. Copy a control in `crates/nyxid-programs/proof-controls.json`. Give it a
+   unique `id`, the crate-relative `source` and the rule's name as `function`.
+   Keep the same `root` and `extra_args`. Choose a `find` that matches once in
+   the executable body. Use `replace` to introduce a mistake such as rejecting
+   an exact fit. Leave the contract intact. Set `expect_output` to the Verus
+   diagnostic, for example `postcondition not satisfied`.
+4. For a lemma, change executable code in the same file and name the unchanged
+   lemma as `function`. Run `scripts/prove` and check the rejected IDs and
+   unchallenged names. Run `scripts/rules` to check the dependency boundaries.

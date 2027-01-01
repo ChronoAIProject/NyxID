@@ -1,0 +1,215 @@
+{
+  "schema": "openchrono-backend-gates/v1",
+  "proof_controls": [
+    {
+      "id": "charge",
+      "source": "src/rules/budget.rs",
+      "root": "src/rules/mod.rs",
+      "function": "charge",
+      "find": "cost > limit - used",
+      "replace": "cost >= limit - used",
+      "expect_output": "postcondition not satisfied",
+      "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
+    },
+    {
+      "id": "charge_answer",
+      "source": "src/rules/budget.rs",
+      "root": "src/rules/mod.rs",
+      "function": "charge_answer",
+      "find": "if bytes > MAX_ANSWER",
+      "replace": "if bytes >= MAX_ANSWER",
+      "expect_output": "postcondition not satisfied",
+      "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
+    },
+    {
+      "id": "charge_fuel",
+      "source": "src/rules/budget.rs",
+      "root": "src/rules/mod.rs",
+      "function": "charge_fuel",
+      "find": "if fuel > MAX_REPLAY_FUEL",
+      "replace": "if fuel >= MAX_REPLAY_FUEL",
+      "expect_output": "postcondition not satisfied",
+      "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
+    },
+    {
+      "id": "fits",
+      "source": "src/rules/budget.rs",
+      "root": "src/rules/mod.rs",
+      "function": "fits",
+      "find": "&& (kept == full || marked)",
+      "replace": "&& (kept == full || !marked)",
+      "expect_output": "postcondition not satisfied",
+      "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
+    },
+    {
+      "id": "position",
+      "source": "src/rules/schedule.rs",
+      "root": "src/rules/mod.rs",
+      "function": "position",
+      "find": "marker.position\n}",
+      "replace": "0\n}",
+      "expect_output": "postcondition not satisfied",
+      "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
+    },
+    {
+      "id": "marked",
+      "source": "src/rules/schedule.rs",
+      "root": "src/rules/mod.rs",
+      "function": "marked",
+      "find": "if committed &&",
+      "replace": "if !committed &&",
+      "expect_output": "postcondition not satisfied",
+      "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
+    },
+    {
+      "id": "send",
+      "source": "src/rules/schedule.rs",
+      "root": "src/rules/mod.rs",
+      "function": "send",
+      "find": "permit.position\n}",
+      "replace": "0\n}",
+      "expect_output": "postcondition not satisfied",
+      "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
+    },
+    {
+      "id": "accept_answer",
+      "source": "src/rules/schedule.rs",
+      "root": "src/rules/mod.rs",
+      "function": "accept_answer",
+      "find": "MAX_CALLS && position == next_position",
+      "replace": "MAX_CALLS && position != next_position",
+      "expect_output": "postcondition not satisfied",
+      "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
+    },
+    {
+      "id": "matches",
+      "source": "src/rules/schedule.rs",
+      "root": "src/rules/mod.rs",
+      "function": "matches",
+      "find": "accept_answer(position, recorded) && name_equal && args_equal",
+      "replace": "accept_answer(position, recorded) && name_equal",
+      "expect_output": "postcondition not satisfied",
+      "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
+    },
+    {
+      "id": "finish",
+      "source": "src/rules/schedule.rs",
+      "root": "src/rules/mod.rs",
+      "function": "finish",
+      "find": "if terminal {",
+      "replace": "if !terminal {",
+      "expect_output": "postcondition not satisfied",
+      "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
+    },
+    {
+      "id": "unknown_position",
+      "source": "src/rules/schedule.rs",
+      "root": "src/rules/mod.rs",
+      "function": "unknown_position",
+      "find": "return Some(i as u32 + 1);",
+      "replace": "return Some(i as u32);",
+      "expect_output": "postcondition not satisfied",
+      "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
+    },
+    {
+      "id": "next",
+      "source": "src/rules/schedule.rs",
+      "root": "src/rules/mod.rs",
+      "function": "next",
+      "find": "if terminal || calls.len() >",
+      "replace": "if terminal || calls.len() >=",
+      "expect_output": "postcondition not satisfied",
+      "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
+    },
+    {
+      "id": "resume",
+      "source": "src/rules/transition.rs",
+      "root": "src/rules/mod.rs",
+      "function": "resume",
+      "find": "if now_ms >= expires_ms",
+      "replace": "if now_ms > expires_ms",
+      "expect_output": "postcondition not satisfied",
+      "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
+    },
+    {
+      "id": "settle",
+      "source": "src/rules/transition.rs",
+      "root": "src/rules/mod.rs",
+      "function": "settle",
+      "find": "Disposition::Wait => State::Waiting",
+      "replace": "Disposition::Wait => State::Answered",
+      "expect_output": "postcondition not satisfied",
+      "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
+    },
+    {
+      "id": "step",
+      "source": "src/rules/transition.rs",
+      "root": "src/rules/mod.rs",
+      "function": "step",
+      "find": "Event::Recover) => Some(State::Unknown)",
+      "replace": "Event::Recover) => Some(State::Prepared)",
+      "expect_output": "postcondition not satisfied",
+      "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
+    },
+    {
+      "id": "no_reentry",
+      "source": "src/rules/transition.rs",
+      "root": "src/rules/mod.rs",
+      "function": "no_reentry",
+      "find": "Decision::Approved)) => Some(State::Receipt)",
+      "replace": "Decision::Approved)) => Some(State::Prepared)",
+      "expect_output": "precondition not satisfied",
+      "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
+    },
+    {
+      "id": "approval_required",
+      "source": "src/rules/transition.rs",
+      "root": "src/rules/mod.rs",
+      "function": "approval_required",
+      "find": "Event::Resume(_)) => Some(State::Stopped)",
+      "replace": "Event::Resume(_)) => Some(State::Prepared)",
+      "expect_output": "assertion failed",
+      "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
+    },
+    {
+      "id": "retry_requires_wait",
+      "source": "src/rules/transition.rs",
+      "root": "src/rules/mod.rs",
+      "function": "retry_requires_wait",
+      "find": "Disposition::Failed if matches!(effect, Effect::Change) => State::Unknown",
+      "replace": "Disposition::Failed if matches!(effect, Effect::Change) => State::Waiting",
+      "expect_output": "postcondition not satisfied",
+      "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
+    },
+    {
+      "id": "once_per_wait",
+      "source": "src/rules/transition.rs",
+      "root": "src/rules/mod.rs",
+      "function": "once_per_wait",
+      "find": "Decision::Approved)) => Some(State::Prepared)",
+      "replace": "Decision::Approved)) => Some(State::Waiting)",
+      "expect_output": "precondition not satisfied",
+      "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
+    },
+    {
+      "id": "wait_recorded",
+      "source": "src/rules/transition.rs",
+      "root": "src/rules/mod.rs",
+      "function": "wait_recorded",
+      "find": "(State::Reading, Event::Recover) => Some(State::Answered)",
+      "replace": "(State::Reading, Event::Recover) => Some(State::Waiting)",
+      "expect_output": "postcondition not satisfied",
+      "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
+    },
+    {
+      "id": "state_progress",
+      "source": "src/rules/transition.rs",
+      "root": "src/rules/mod.rs",
+      "function": "state_progress",
+      "find": "(State::Waiting, Event::Resume(Decision::Approved)) => Some(State::Prepared)",
+      "replace": "(State::Waiting, Event::Resume(Decision::Approved)) => Some(State::Dispatching)",
+      "expect_output": "postcondition not satisfied",
+      "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
+    }
+  ]
+}

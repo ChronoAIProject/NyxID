@@ -90,7 +90,10 @@ def check(report):
         sys.exit("fewer verified functions than rules and proofs")
     for label, names in (("rules", rules), ("proofs", proofs)):
         print(f"Verified {len(names)} {label}: " + ", ".join(sorted(n.split("::")[-1] for n in names)))
+    return {"rules": sorted(rules), "lemmas": sorted(proofs)}
 
 
 if __name__ == "__main__":
-    check(json.loads(Path(sys.argv[1]).read_text()))
+    coverage = check(json.loads(Path(sys.argv[1]).read_text()))
+    if len(sys.argv) == 3:
+        Path(sys.argv[2]).write_text(json.dumps(coverage))
