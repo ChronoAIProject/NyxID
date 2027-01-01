@@ -55,9 +55,8 @@ impl PrepaidLimit {
             return Ok(payer);
         }
         let selected = settings.selected_policy_id.ok_or(Error::Unavailable)?;
-        let read = db
-            .collection::<PolicyEpoch>(POLICY_EPOCHS)
-            .find_one(doc! {"_id":selected,"service_id":&self.service_id});
+        let epochs = db.collection::<PolicyEpoch>(POLICY_EPOCHS);
+        let read = epochs.find_one(doc! {"_id":selected,"service_id":&self.service_id});
         match session {
             Some(tx) => read.session(tx).await?,
             None => read.await?,
