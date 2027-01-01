@@ -1905,6 +1905,7 @@ pub struct CreateOAuthClientRequest {
 #[derive(Deserialize)]
 pub struct UpdateOAuthClientRequest {
     pub organization_directory_enabled: Option<bool>,
+    pub client_key_renewal_enabled: Option<bool>,
     pub identity_event_url: Option<String>,
     #[serde(
         default,
@@ -1960,6 +1961,7 @@ impl OAuthClientListQuery {
 #[derive(Serialize)]
 pub struct OAuthClientResponse {
     pub organization_directory_enabled: bool,
+    pub client_key_renewal_enabled: bool,
     pub identity_event_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity_event_secret: Option<zeroize::Zeroizing<String>>,
@@ -2131,6 +2133,7 @@ fn oauth_client_response(
         allowed_scopes: client.allowed_scopes,
         delegation_scopes: client.delegation_scopes,
         organization_directory_enabled: client.organization_directory_enabled,
+        client_key_renewal_enabled: client.client_key_renewal_enabled,
         identity_event_url: client.identity_event_url,
         identity_event_secret: None,
         first_party_management: client.first_party_management,
@@ -2520,6 +2523,7 @@ pub async fn update_oauth_client(
     let changed_fields = oauth_client_update_changed_fields(&body);
     let privileged = body.first_party_management.is_some()
         || body.organization_directory_enabled.is_some()
+        || body.client_key_renewal_enabled.is_some()
         || body.identity_event_url.is_some();
     let identity_event_secret = body
         .identity_event_url
@@ -2537,6 +2541,7 @@ pub async fn update_oauth_client(
                 "client_id": client_id,
                 "first_party_management": body.first_party_management,
                 "organization_directory_enabled": body.organization_directory_enabled,
+                "client_key_renewal_enabled": body.client_key_renewal_enabled,
                 "identity_events_enabled": body.identity_event_url.as_ref().map(|url|!url.is_empty()),
                 "changed_fields": changed_fields,
             })),
@@ -2544,6 +2549,7 @@ pub async fn update_oauth_client(
         Some(oauth_client_service::AdminSettings {
             first_party_management: body.first_party_management,
             organization_directory_enabled: body.organization_directory_enabled,
+            client_key_renewal_enabled: body.client_key_renewal_enabled,
             receiver: body.identity_event_url.as_deref().map(|url| {
                 oauth_client_service::ReceiverUpdate {
                     url,
@@ -2602,6 +2608,9 @@ fn oauth_client_update_changed_fields(body: &UpdateOAuthClientRequest) -> Vec<&'
     let mut changed = Vec::new();
     if body.organization_directory_enabled.is_some() {
         changed.push("organization_directory_enabled");
+    }
+    if body.client_key_renewal_enabled.is_some() {
+        changed.push("client_key_renewal_enabled");
     }
     if body.identity_event_url.is_some() {
         changed.push("identity_event_url");
@@ -4072,6 +4081,7 @@ mod operator_route_tests {
             broker_capability_enabled: false,
             first_party_management: false,
             organization_directory_enabled: false,
+            client_key_renewal_enabled: false,
             identity_event_url: None,
             identity_event_secret_encrypted: None,
             identity_event_generation: None,
@@ -4278,6 +4288,7 @@ mod operator_route_tests {
                 token_issuer: Some(Some(state.config.jwt_issuer.clone())),
                 first_party_management: None,
                 organization_directory_enabled: None,
+                client_key_renewal_enabled: None,
                 identity_event_url: None,
                 org_ids: None,
                 broker_capability_enabled: Some(true),
@@ -4357,6 +4368,7 @@ mod operator_route_tests {
                     token_issuer: Some(Some(state.config.jwt_issuer.clone())),
                     first_party_management: None,
                     organization_directory_enabled: None,
+                    client_key_renewal_enabled: None,
                     identity_event_url: None,
                     org_ids: None,
                     broker_capability_enabled: Some(true),
@@ -4397,6 +4409,7 @@ mod operator_route_tests {
                 token_issuer: None,
                 first_party_management: None,
                 organization_directory_enabled: None,
+                client_key_renewal_enabled: None,
                 identity_event_url: None,
                 org_ids: None,
                 broker_capability_enabled: None,
@@ -4418,6 +4431,7 @@ mod operator_route_tests {
                 token_issuer: None,
                 first_party_management: None,
                 organization_directory_enabled: None,
+                client_key_renewal_enabled: None,
                 identity_event_url: None,
                 org_ids: None,
                 broker_capability_enabled: None,

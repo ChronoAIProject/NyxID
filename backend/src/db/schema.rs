@@ -133,6 +133,22 @@ pub(super) async fn ensure_agent_keys_indexes(db: &Database) -> mongodb::error::
     api_keys
         .create_index(
             IndexModel::builder()
+                .keys(doc! {"client_ownership.slot":1,"client_ownership.attempt":1})
+                .options(
+                    IndexOptions::builder()
+                        .name("api_keys_client_slot_attempt".to_string())
+                        .unique(true)
+                        .partial_filter_expression(
+                            doc! {"client_ownership.slot":{"$type":"string"}},
+                        )
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+    api_keys
+        .create_index(
+            IndexModel::builder()
                 .keys(doc! { "rotation_predecessor_id": 1 })
                 .options(
                     IndexOptions::builder()

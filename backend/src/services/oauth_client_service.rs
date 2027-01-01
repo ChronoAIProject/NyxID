@@ -294,6 +294,7 @@ pub async fn seed_default_clients(db: &mongodb::Database) -> AppResult<()> {
         broker_capability_enabled: false,
         first_party_management: false,
         organization_directory_enabled: false,
+        client_key_renewal_enabled: false,
         identity_event_url: None,
         identity_event_secret_encrypted: None,
         identity_event_generation: None,
@@ -551,6 +552,7 @@ pub async fn create_client_with_id(
         broker_capability_enabled,
         first_party_management: false,
         organization_directory_enabled: false,
+        client_key_renewal_enabled: false,
         identity_event_url: None,
         identity_event_secret_encrypted: None,
         identity_event_generation: None,
@@ -1547,6 +1549,7 @@ pub struct ReceiverUpdate<'a> {
 pub struct AdminSettings<'a> {
     pub first_party_management: Option<bool>,
     pub organization_directory_enabled: Option<bool>,
+    pub client_key_renewal_enabled: Option<bool>,
     pub receiver: Option<ReceiverUpdate<'a>>,
     pub intent: SecurityEffectIntent,
 }
@@ -1627,6 +1630,20 @@ pub async fn admin_update_client(
         }
         if let Some(enabled) = settings.organization_directory_enabled {
             set_doc.insert("organization_directory_enabled", enabled);
+        }
+        if let Some(enabled) = settings.client_key_renewal_enabled {
+            let client = get_client(db, client_id).await?;
+            if client.client_type != "confidential"
+                || client.client_secret_hash.is_empty()
+                || client.client_secret_hash == "NONE"
+            {
+                return Err(AppError::ValidationError(
+                    "Client key renewal requires a confidential client with a secret".into(),
+                ));
+            }
+            filter.insert("client_type", "confidential");
+            filter.insert("client_secret_hash", client.client_secret_hash);
+            set_doc.insert("client_key_renewal_enabled", enabled);
         }
         if let Some(receiver) = &settings.receiver {
             if receiver.url.is_empty() {
@@ -2840,6 +2857,7 @@ mod tests {
                 broker_capability_enabled,
                 first_party_management: false,
                 organization_directory_enabled: false,
+                client_key_renewal_enabled: false,
                 identity_event_url: None,
                 identity_event_secret_encrypted: None,
                 identity_event_generation: None,
@@ -2919,6 +2937,7 @@ mod tests {
                 broker_capability_enabled: false,
                 first_party_management: false,
                 organization_directory_enabled: false,
+                client_key_renewal_enabled: false,
                 identity_event_url: None,
                 identity_event_secret_encrypted: None,
                 identity_event_generation: None,
@@ -3457,6 +3476,7 @@ mod tests {
                     broker_capability_enabled: false,
                     first_party_management: false,
                     organization_directory_enabled: false,
+                    client_key_renewal_enabled: false,
                     identity_event_url: None,
                     identity_event_secret_encrypted: None,
                     identity_event_generation: None,
@@ -3723,6 +3743,7 @@ mod tests {
                     broker_capability_enabled: false,
                     first_party_management: false,
                     organization_directory_enabled: false,
+                    client_key_renewal_enabled: false,
                     identity_event_url: None,
                     identity_event_secret_encrypted: None,
                     identity_event_generation: None,

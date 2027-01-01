@@ -19,7 +19,24 @@ pub enum ApiKeyPurpose {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientOwnership {
+    pub client_id: String,
+    pub slot: String,
+    pub attempt: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor_id: Option<String>,
+    pub idempotency_hash: String,
+    #[serde(default, with = "bson_datetime::optional")]
+    pub confirmed_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "bson_datetime::optional")]
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiKey {
+    /// Issued only through the confidential client's key endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ownership: Option<ClientOwnership>,
     /// Reader-only native policy indirection; issuance/enforcement is a later step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_policy_id: Option<String>,
@@ -178,6 +195,7 @@ mod tests {
             is_active: true,
             created_at: Utc::now(),
             rotation_predecessor_id: None,
+            client_ownership: None,
             machine_external_grants_present: false,
             state_version: 1,
             updated_at: Some(Utc::now()),
@@ -204,7 +222,9 @@ mod tests {
     fn bson_roundtrip() {
         let key = make_api_key();
         let doc = bson::to_document(&key).expect("serialize");
+        assert!(!doc.contains_key("client_ownership"));
         let restored: ApiKey = bson::from_document(doc).expect("deserialize");
+        assert!(restored.client_ownership.is_none());
         assert_eq!(key.id, restored.id);
         assert_eq!(key.name, restored.name);
         assert_eq!(key.scopes, restored.scopes);
