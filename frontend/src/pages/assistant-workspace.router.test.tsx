@@ -932,6 +932,38 @@ describe("workspace setup requests", () => {
     });
   });
 
+  it("discloses access to each response on the full review page", async () => {
+    await open(path);
+    expect(await screen.findByText(/requester can read the outcome and each response/i)).toBeVisible();
+  });
+
+  it("names inactive targets and explains why they block approval", async () => {
+    delete review.digest;
+    review.requests = [{ operation: "createTrigger", status: "not_sent", body: {},
+      inactive: [{ name: "Desk", reason: "archived" }, { name: "Editor", reason: "left" }],
+    } as Entry];
+    await open(path);
+    const card = await screen.findByRole("article");
+    expect(card).toHaveTextContent(/Desk is archived/);
+    expect(card).toHaveTextContent(/Editor left the workspace/);
+    expect(approve()).toBeNull();
+  });
+
+  it.each([true, false])("explains a refusal after partial delivery (limit %s)", async limit => {
+    delete review.digest;
+    review.status = "failed";
+    review.reason_code = "request_refused";
+    review.requests = [{ ...computer, status: "sent" }, {
+      operation: "updateWorkspace", status: "refused", body: { limits: { max_depth: 5 } },
+      ...(limit && { limit_refused: true }),
+    }, connection];
+    await open(path);
+    expect(await screen.findByText(/earlier requests took effect/i)).toBeVisible();
+    expect(screen.getByText(/later requests were not sent/i)).toBeVisible();
+    expect(screen.getByText(/app can send a new list/i)).toBeVisible();
+    expect(!!screen.queryByText(/workspace settings/i)).toBe(limit);
+  });
+
   it("preserves the request through sign-in without fetching it", async () => {
     useAuthStore.getState().setUser(null);
     const router = await open(path);
@@ -1348,7 +1380,7 @@ describe("workspace setup requests", () => {
     };
     await open(path);
     expect(await screen.findByText(/Receive work only/)).toBeVisible();
-    expect(screen.getAllByText(/People with an agent in the same department/)).toHaveLength(2);
+    expect(screen.getAllByText(/The owner, department members and people who own an agent in the same department/)).toHaveLength(2);
     fireEvent.click(approve()!);
     expect(await screen.findByText(/Read work and agents/)).toBeVisible();
     expect(writes).toHaveLength(1);

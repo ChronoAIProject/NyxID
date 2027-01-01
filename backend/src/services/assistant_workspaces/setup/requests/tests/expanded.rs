@@ -1,6 +1,7 @@
 use super::*;
 
 const AGENT: &str = "agt_00000000000000000000000000";
+const MEMBER: &str = "mem_00000000000000000000000000";
 const TRIGGER: &str = "trg_00000000000000000000000000";
 
 fn workspace() -> Value {
@@ -35,7 +36,7 @@ async fn ready() -> Case {
     let c = Case::new().await;
     c.target(
         "/readyz".into(),
-        json!({"status":"ready","version":"1.1.0"}),
+        json!({"status":"ready","version":"1.2.0"}),
     )
     .await;
     c
@@ -119,14 +120,30 @@ async fn targets(c: &Case, revision: u64, depth: u32) {
     .await;
     c.target(
         format!("/v1/workspaces/{WS}/agents/{AGENT}"),
-        json!({"id":AGENT,"name":"Reporter"}),
+        json!({"id":AGENT,"name":"Reporter","state":"active"}),
+    )
+    .await;
+    stored_trigger(
+        c,
+        revision,
+        json!({"title":"Check","goal":"Check status"}),
+        None,
+    )
+    .await;
+}
+
+async fn stored_trigger(c: &Case, revision: u64, template: Value, off: Option<&str>) {
+    c.target(
+        format!("/v1/workspaces/{WS}/members"),
+        json!({"items":[{"id":MEMBER,"display_name":"Editor","active":true}]}),
     )
     .await;
     c.target(
         format!("/v1/workspaces/{WS}/triggers/{TRIGGER}"),
         json!({"id":TRIGGER,"revision":revision,"name":"Weekly","enabled":false,
+            "originator":MEMBER,"switched_off":off.map(|reason| json!({"reason":reason})) ,
             "source":{"type":"schedule","cron":"0 8 * * 1","time_zone":"UTC"},
-            "template":{"title":"Check","goal":"Check status"}}),
+            "template":template}),
     )
     .await;
 }
@@ -439,6 +456,7 @@ async fn raised_limit_refuses_the_whole_update_and_stops_the_suffix() {
     assert_eq!(result["status"], "failed");
     assert_eq!(result["reason_code"], "request_refused");
     assert_eq!(result["results"][0]["error"], "person_required");
+    assert_eq!(c.review(&id).await["requests"][0]["limit_refused"], true);
     assert_eq!(result["results"][1]["status"], "not_sent");
     assert_eq!(c.writes().await.len(), 1);
 }
@@ -618,8 +636,7 @@ async fn limits_alone_and_schedules_with_a_member_and_department_resolve() {
     let mut limits = workspace();
     limits["body"] = json!({"limits":{"max_runs_per_period":120}});
     let mut job = schedule();
-    let member = "mem_00000000000000000000000000";
-    job["body"]["template"]["assignee"] = json!({"type":"member","id":member});
+    job["body"]["template"]["assignee"] = json!({"type":"member","id":MEMBER});
     job["body"]["template"]["department_id"] = json!(DEPT);
     c.target(
         format!("/v1/workspaces/{WS}"),
@@ -628,17 +645,17 @@ async fn limits_alone_and_schedules_with_a_member_and_department_resolve() {
     .await;
     c.target(
         format!("/v1/workspaces/{WS}/members"),
-        json!({"items":[{"id":member,"display_name":"Editor"}]}),
+        json!({"items":[{"id":MEMBER,"display_name":"Editor","active":true}]}),
     )
     .await;
     c.target(
         format!("/v1/workspaces/{WS}/departments/{DEPT}"),
-        json!({"id":DEPT,"name":"Editing"}),
+        json!({"id":DEPT,"name":"Editing","state":"active"}),
     )
     .await;
     c.target(
         format!("/v1/workspaces/{WS}/agents/{AGENT}"),
-        json!({"id":AGENT,"name":"Reporter"}),
+        json!({"id":AGENT,"name":"Reporter","state":"active"}),
     )
     .await;
     let id = c.start(json!([limits, job])).await;
@@ -651,4 +668,289 @@ async fn limits_alone_and_schedules_with_a_member_and_department_resolve() {
     );
     assert_eq!(view["requests"][1]["department_name"], "Editing");
     assert_eq!(view["requests"][1]["assignee_name"], "Editor");
+}
+
+#[tokio::test]
+async fn coordinator_only_service_rejects_limits_before_approval() {
+    let c = Case::new().await;
+    c.target(
+        "/readyz".into(),
+        json!({"status":"ready","version":"1.1.0"}),
+    )
+    .await;
+    targets(&c, 3, 4).await;
+    Mock::given(method("PATCH"))
+        .respond_with(|request: &wiremock::Request| {
+            if request
+                .body_json::<Value>()
+                .unwrap()
+                .get("limits")
+                .is_some()
+            {
+                refusal(403, "person_required")
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({"id":WS}))
+            }
+        })
+        .mount(&c.server)
+        .await;
+    c.reject(json!([schedule(), workspace()]), "requests[1].body.limits")
+        .await;
+    let mut only = workspace();
+    only["body"].as_object_mut().unwrap().remove("limits");
+    let id = c.start(json!([only])).await;
+    c.approve_pending(&id).await;
+    sweep(&c.state).await.unwrap();
+    assert_eq!(c.result(&id).await["status"], "sent");
+}
+
+#[tokio::test]
+async fn removing_coordinator_cannot_grant_read_access() {
+    let c = ready().await;
+    let mut remove = workspace();
+    remove["body"] = json!({"coordinator":null,"coordinator_reads_all":true});
+    c.reject(json!([remove]), "requests[0].body.coordinator_reads_all")
+        .await;
+}
+
+#[tokio::test]
+async fn workspace_schedules_need_a_possible_start_and_five_minutes_between_starts() {
+    let c = ready().await;
+    for cron in ["* * * * *", "2,58 23,0 * * 1", "0 0 30 2 *", "0 0 L * *"] {
+        for mut item in [schedule(), change()] {
+            item["body"]["source"]["cron"] = json!(cron);
+            c.reject(json!([item]), "requests[0].body.source.cron")
+                .await;
+        }
+    }
+    let mut item = schedule();
+    item["body"]["source"]["cron"] = json!("*/5 * * * *");
+    c.start(json!([item])).await;
+}
+
+#[test]
+fn workspace_calendar_matches_service_days_gaps_and_folds() {
+    for (cron, zone, after, expected) in [
+        (
+            "30 2 * * *",
+            "America/New_York",
+            "2026-03-08T00:00:00Z",
+            "2026-03-08T07:00:00Z",
+        ),
+        (
+            "30 1 * * *",
+            "America/New_York",
+            "2026-11-01T00:00:00Z",
+            "2026-11-01T05:30:00Z",
+        ),
+        (
+            "30 1 * * *",
+            "America/New_York",
+            "2026-11-01T06:10:00Z",
+            "2026-11-02T06:30:00Z",
+        ),
+        (
+            "0 0 13 * FRI",
+            "UTC",
+            "2026-01-09T00:00:00Z",
+            "2026-01-13T00:00:00Z",
+        ),
+        (
+            "0 9 */2 * 1",
+            "UTC",
+            "2026-01-05T09:00:00Z",
+            "2026-01-19T09:00:00Z",
+        ),
+        (
+            "0 9 1 * */2",
+            "UTC",
+            "2026-01-01T09:00:00Z",
+            "2026-02-01T09:00:00Z",
+        ),
+    ] {
+        let source = json!({"type":"schedule","cron":cron,"time_zone":zone});
+        assert_eq!(
+            review::next_start(&source, after.parse().unwrap()),
+            Some(expected.parse().unwrap()),
+            "{cron}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn inactive_destinations_block_approval_by_name_but_can_be_replaced() {
+    let c = ready().await;
+    c.target(
+        format!("/v1/workspaces/{WS}"),
+        json!({"id":WS,"name":"Studio","revision":3,"coordinator":AGENT,"limits":{}}),
+    )
+    .await;
+    c.target(
+        format!("/v1/workspaces/{WS}/agents/{AGENT}"),
+        json!({"id":AGENT,"name":"Reporter","state":"archived"}),
+    )
+    .await;
+    c.target(
+        format!("/v1/workspaces/{WS}/departments/{DEPT}"),
+        json!({"id":DEPT,"name":"Desk","state":"archived"}),
+    )
+    .await;
+    c.target(
+        format!("/v1/workspaces/{WS}/members"),
+        json!({"items":[{"id":MEMBER,"display_name":"Editor","active":false}]}),
+    )
+    .await;
+    let mut job = schedule();
+    job["body"]["template"]["department_id"] = json!(DEPT);
+    let mut other = schedule();
+    other["body"]["template"]["assignee"] = json!({"type":"member","id":MEMBER});
+    let id = c.start(json!([workspace(), job, other])).await;
+    let view = c.review(&id).await;
+    assert!(view.get("digest").is_none());
+    let items = &view["requests"];
+    assert_eq!(items[0]["current_coordinator_name"], "Reporter");
+    assert_eq!(
+        items[0]["inactive"],
+        json!([{"name":"Reporter","reason":"archived"}])
+    );
+    assert_eq!(
+        items[1]["inactive"],
+        json!([{"name":"Reporter","reason":"archived"},{"name":"Desk","reason":"archived"}])
+    );
+    assert_eq!(
+        items[2]["inactive"],
+        json!([{"name":"Editor","reason":"left"}])
+    );
+    let mut remove = workspace();
+    remove["body"] = json!({"coordinator":null});
+    let raw = RawValue::from_string(json!({"requests":[remove]}).to_string()).unwrap();
+    let receipt = post(&c.state, &c.app, Some("remove"), Some(&raw))
+        .await
+        .unwrap();
+    let review = c.review(receipt["id"].as_str().unwrap()).await;
+    assert_eq!(
+        review["requests"][0]["current_coordinator_name"],
+        "Reporter"
+    );
+    assert!(review["digest"].is_string());
+}
+
+#[tokio::test]
+async fn resuming_keeps_originator_and_waits_for_actual_enabled_state() {
+    let c = ready().await;
+    c.names().await;
+    stored_trigger(&c, 3, schedule()["body"]["template"].clone(), Some("admin")).await;
+    c.target(
+        format!("/v1/workspaces/{WS}/agents/{AGENT}"),
+        json!({"id":AGENT,"name":"Reporter","state":"active"}),
+    )
+    .await;
+    let id = c.start(json!([change()])).await;
+    let view = c.review(&id).await;
+    let item = &view["requests"][0];
+    assert_eq!(item["current"]["originator_name"], "Editor");
+    assert_eq!(item["current"]["switched_off"], "admin");
+    assert!(item.get("next_start").is_none());
+    Mock::given(method("PATCH")).respond_with(ResponseTemplate::new(200)
+        .set_body_json(json!({"id":TRIGGER,"enabled":false,"switched_off":{"reason":"owner"},"private":"hidden"}))).mount(&c.server).await;
+    c.approve_pending(&id).await;
+    sweep(&c.state).await.unwrap();
+    let sent = c.review(&id).await;
+    assert_eq!(sent["requests"][0]["delivered_enabled"], false);
+    assert!(sent["requests"][0].get("next_start").is_none());
+    assert!(!sent.to_string().contains("hidden"));
+}
+
+#[tokio::test]
+async fn stored_schedule_fields_survive_review_and_change_the_digest() {
+    let c = ready().await;
+    let mut edit = change();
+    edit["body"]["template"] = json!({"title":"New","goal":"Check"});
+    let id = c.start(json!([edit])).await;
+    let mut digest = Value::Null;
+    for failure in ["end", "ask"] {
+        c.server.reset().await;
+        c.names().await;
+        let template = json!({"title":"Check","goal":"Check status","priority":"high",
+            "on_failure":failure,"blocker_failed":"cancel","future":{"mode":"keep"}});
+        stored_trigger(&c, 3, template.clone(), None).await;
+        let view = c.review(&id).await;
+        assert!(view["digest"].is_string());
+        assert_ne!(digest, view["digest"]);
+        digest = view["digest"].clone();
+        assert_eq!(view["requests"][0]["current"]["template"], template);
+    }
+}
+
+#[tokio::test]
+async fn unassigned_work_uses_the_coordinator_at_its_place_in_the_list() {
+    for install in [true, false] {
+        let c = ready().await;
+        c.target(format!("/v1/workspaces/{WS}"),json!({"id":WS,"name":"Office","revision":3,"limits":{},"coordinator":(!install).then_some(AGENT)})).await;
+        c.target(
+            format!("/v1/workspaces/{WS}/agents/{AGENT}"),
+            json!({"id":AGENT,"name":"Reporter","state":"active"}),
+        )
+        .await;
+        let mut update = workspace();
+        if !install {
+            update["body"] = json!({"coordinator":null});
+        }
+        let mut job = schedule();
+        job["body"]["template"]
+            .as_object_mut()
+            .unwrap()
+            .remove("assignee");
+        let id = c.start(json!([job, update, job])).await;
+        let view = c.review(&id).await;
+        assert_eq!(view["requests"][0]["has_coordinator"], !install);
+        assert_eq!(view["requests"][2]["has_coordinator"], install);
+    }
+}
+
+#[test]
+fn approved_example_does_not_shorten_the_default_period() {
+    let defaults = json!(guild_client::contract::common::WorkspaceLimits::DEFAULTS);
+    assert!(
+        workspace()["body"]["limits"]["period_seconds"]
+            .as_u64()
+            .unwrap()
+            >= defaults["period_seconds"].as_u64().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn dropping_a_template_limit_or_review_refuses_the_whole_edit() {
+    for setting in [
+        json!({"limits":{"max_depth":2}}),
+        json!({"review":{"type":"leader"}}),
+    ] {
+        let c = ready().await;
+        c.names().await;
+        let mut template = json!({"title":"Old","goal":"Check"});
+        template
+            .as_object_mut()
+            .unwrap()
+            .extend(setting.as_object().unwrap().clone());
+        stored_trigger(&c, 3, template, None).await;
+        let mut edit = change();
+        edit["body"]["template"] = json!({"title":"New","goal":"Check"});
+        let id = c.start(json!([edit, schedule()])).await;
+        c.target(
+            format!("/v1/workspaces/{WS}/agents/{AGENT}"),
+            json!({"id":AGENT,"name":"Reporter","state":"active"}),
+        )
+        .await;
+        Mock::given(method("PATCH"))
+            .respond_with(refusal(403, "person_required"))
+            .mount(&c.server)
+            .await;
+        c.approve_pending(&id).await;
+        sweep(&c.state).await.unwrap();
+        let view = c.review(&id).await;
+        assert_eq!(view["requests"][0]["status"], "refused");
+        assert_eq!(view["requests"][1]["status"], "not_sent");
+        assert!(view["requests"][0].get("next_start").is_none());
+        assert!(view["requests"][0].get("limit_refused").is_none());
+    }
 }

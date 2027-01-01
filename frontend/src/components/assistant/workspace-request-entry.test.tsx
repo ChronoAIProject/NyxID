@@ -74,3 +74,68 @@ it("names the sign-in key, assignment access and permissions", () => {
     expect(screen.getByText(text)).toBeVisible();
   }
 });
+
+it("shows whose schedule it is and warns that another switch can keep it off", () => {
+  show({
+    operation: "updateTrigger", body: { enabled: true },
+    current: { enabled: false, switched_off: "admin", originator: "member", originator_name: "Editor", source, template },
+  });
+  expect(screen.getByText(/Set up by Editor/)).toBeVisible();
+  expect(screen.getByText(/someone else also switched it off/i)).toBeVisible();
+  expect(screen.queryByText(/to On/)).toBeNull();
+  expect(screen.queryByText("Next start in your time zone")).toBeNull();
+});
+
+it.each([true, false, undefined])("shows only the confirmed schedule state after delivery (%s)", delivered_enabled => {
+  show({ operation: "updateTrigger", status: "sent", delivered_enabled, body: { enabled: true } });
+  expect(!!screen.queryByText("On")).toBe(delivered_enabled === true);
+  expect(!!screen.queryByText("Off")).toBe(delivered_enabled === false);
+});
+
+it("separates retained policies, roles and unfamiliar fields from template defaults", () => {
+  const assignee = { type: "department", id: "desk" };
+  const review = { type: "leader" };
+  show({
+    operation: "updateTrigger",
+    current: { enabled: true, source, template: {
+      ...template, assignee: { ...assignee, role: "editor" }, review: { ...review, role: "checker" },
+      on_failure: "end", blocker_failed: "cancel", future: "extra", priority: "high", labels: ["urgent"],
+    } },
+    body: { template: { ...template, assignee, review } },
+  });
+  const kept = screen.getByText("Stays as it is").closest("dt")?.nextElementSibling;
+  for (const setting of ["on_failure", "end", "blocker_failed", "cancel", "future", "extra", "editor", "checker"]) {
+    expect(kept).toHaveTextContent(setting);
+  }
+  const next = screen.getByText("New work").closest("dt")?.nextElementSibling;
+  expect(next).toHaveTextContent(/priority · normal/);
+  expect(next).toHaveTextContent(/labels · \[\]/);
+  expect(next).not.toHaveTextContent("urgent");
+});
+
+it("does not carry roles over to another department", () => {
+  show({
+    operation: "updateTrigger",
+    current: { enabled: true, source, template: { ...template,
+      assignee: { type: "department", id: "old", role: "editor" }, review: { type: "leader", role: "checker" },
+    } },
+    body: { template: { ...template, assignee: { type: "department", id: "new" }, review: { type: "leader" } } },
+  });
+  expect(screen.queryByText("Stays as it is")).toBeNull();
+  const next = screen.getByText("New work").closest("dt")?.nextElementSibling;
+  expect(next).toHaveTextContent("new");
+  expect(next).not.toHaveTextContent(/editor|checker/);
+});
+
+it("shows priority and review defaults on a new schedule", () => {
+  const { container } = show({ operation: "createTrigger", body: { source, template } });
+  expect(container).toHaveTextContent("priority · normal");
+  expect(container).toHaveTextContent("review · none");
+});
+
+it.each([true, false])("uses the coordinator in effect for unassigned work (%s)", has_coordinator => {
+  const { container } = show({ operation: "createTrigger", has_coordinator,
+    body: { source, template: { title: "Report", goal: "Check" } } });
+  expect(container).toHaveTextContent(has_coordinator ? "The coordinator assigns the work."
+    : "No one gets this work automatically. The person who set it up is notified.");
+});

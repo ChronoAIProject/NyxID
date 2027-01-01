@@ -180,7 +180,10 @@ async fn template_names(
     Ok(())
 }
 
-fn next_start(source: &Value) -> Option<chrono::DateTime<Utc>> {
+pub(super) fn next_start(
+    source: &Value,
+    now: chrono::DateTime<Utc>,
+) -> Option<chrono::DateTime<Utc>> {
     use crate::models::trigger_schedule::{ScheduleKind, ScheduleSpec};
     let spec = ScheduleSpec {
         timing: ScheduleKind::Cron {
@@ -192,7 +195,7 @@ fn next_start(source: &Value) -> Option<chrono::DateTime<Utc>> {
         max_runs: None,
         grace_seconds: None,
     };
-    crate::services::trigger_schedule::compute::next(&spec, Utc::now())
+    crate::services::trigger_schedule::compute::next(&spec, now)
         .ok()
         .flatten()
 }
@@ -497,7 +500,7 @@ fn view(row: &Approval, data: &Payload, link: Option<&str>) -> Result<Value> {
             && let Some(source) = item["body"]
                 .get("source")
                 .or_else(|| item["current"].get("source"))
-            && let Some(next) = next_start(source)
+            && let Some(next) = next_start(source, Utc::now())
         {
             item["next_start"] = json!(next);
         }
