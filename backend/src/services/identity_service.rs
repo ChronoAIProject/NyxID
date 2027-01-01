@@ -95,7 +95,10 @@ impl From<&ServiceAccount> for Principal {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "principal_kind", rename_all = "snake_case")]
 pub enum PrincipalClaims {
-    Person,
+    Person {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
+    },
     ServiceAccount,
     Agent {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,6 +113,10 @@ pub enum PrincipalClaims {
 }
 
 impl PrincipalClaims {
+    pub fn person() -> Self {
+        Self::Person { client_id: None }
+    }
+
     pub fn from_auth(auth: &AuthUser) -> Self {
         Self::authenticated(
             &auth.auth_method,
@@ -117,6 +124,7 @@ impl PrincipalClaims {
             auth.api_key_id.as_deref(),
             auth.assistant_chat.as_deref(),
             auth.org_agent_access.as_deref(),
+            auth.oauth_client_id.as_deref(),
         )
     }
 
@@ -126,6 +134,7 @@ impl PrincipalClaims {
         key_id: Option<&str>,
         chat: Option<&ChatAuthority>,
         access: Option<&RequestAccess>,
+        oauth_client_id: Option<&str>,
     ) -> Self {
         match method {
             AuthMethod::ServiceAccount => Self::ServiceAccount,
@@ -133,7 +142,11 @@ impl PrincipalClaims {
             AuthMethod::Session | AuthMethod::AccessToken
                 if chat.is_none() && key_id.is_none() && access.is_none() =>
             {
-                Self::Person
+                Self::Person {
+                    client_id: oauth_client_id
+                        .filter(|id| *method == AuthMethod::AccessToken && !id.trim().is_empty())
+                        .map(str::to_owned),
+                }
             }
             _ => {
                 let Some(key_id) = key_id.filter(|id| !id.is_empty()) else {

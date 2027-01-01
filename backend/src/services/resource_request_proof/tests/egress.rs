@@ -45,6 +45,7 @@ pub(super) async fn call(
                 key_id,
                 chat.as_ref(),
                 None,
+                None,
             ),
         ),
         strict_response_utf8: false,

@@ -5556,6 +5556,7 @@ fn mcp_exec_context<'a>(auth: &'a McpAuthContext) -> mcp_service::McpExecContext
                 auth.api_key_id.as_deref(),
                 auth.chat.as_ref(),
                 auth.org_agent_access.as_deref(),
+                auth.oauth_client_id.as_deref(),
             ),
         ),
         strict_response_utf8: false,

@@ -238,16 +238,14 @@ full access. See the [device login protocol](DEVICE_LOGIN_PROTOCOL.md).
 | `confirm`, `agent_key`, `memberships`, `can_sign_in`, `check_client` | A confidential OAuth client |
 | `identity` | A catalog service with `identity_propagation_mode` set to `jwt` or `both` |
 | `Identity::caller` | [Principal claims](SECURITY.md#principal-claims) on that service |
-| `Identity::app` | Nothing yet. NyxID does not send the claim, so the field stays `None` |
+| `Identity::app` | [Principal claims](SECURITY.md#principal-claims) on that service and a person's access token issued to an OAuth app |
 | `agent_key` | Your client in the service's [`introspection_client_ids`](AGENT_ISOLATION.md#service-bound-agent-key-introspection) |
 | `memberships`, `can_sign_in` | Approval of your client for [membership checks](API.md#post-oauthorganization-memberships) |
 | `events::read` | Your receiver for [identity events](SECURITY.md#identity-events) |
 
-`Identity::app` is for the app that a person used. NyxID does not send this information yet and no
-setting turns it on, so the field is always `None`. The library already reads it: if a person's signed
-identity includes a text `client_id` that is not blank, the field holds it as the ID of the app that
-received the person's token. `None` means the app is unknown. The library ignores the claim for all
-other callers.
+`Identity::app` holds the ID of the OAuth app that received the person's access token.
+The library reads a nonblank text `client_id` from a person's signed identity. For other callers,
+or when the claim is missing or invalid, it returns `None`. This means the app is unknown.
 
 Call `check_client` when the server starts, so that a wrong secret shows before the first person comes.
 Later, `Error::Misconfigured` says that NyxID refuses your client. NyxID up to 0.80.1 instead gives such

@@ -1650,6 +1650,7 @@ When `identity_propagation_mode` is `jwt` or `both`, NyxID generates a short-liv
 |------------------|---------|------------------------------------------------|
 | `sub`            | string  | User or service account subject |
 | `principal_kind` | string | Optional `person`, `agent` or `service_account` |
+| `client_id` | string | Optional OAuth client ID for a `person` using an app's access token, only with [principal claims](SECURITY.md#principal-claims) |
 | `api_key_id`, `owner_sub`, `org_id`, `agent_id` | string | [Optional agent identifiers and bindings](SECURITY.md#principal-claims) |
 | `iss`            | string  | NyxID JWT issuer                               |
 | `aud`            | string  | Service's `identity_jwt_audience` or `base_url`|

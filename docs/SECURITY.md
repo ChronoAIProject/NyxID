@@ -355,7 +355,7 @@ Each service explicitly opts into which claims to include:
 - `identity_include_user_id` -- User ID header. The assertion always includes `sub`.
 - `identity_include_email` -- Email address
 - `identity_include_name` -- Display name
-- `identity_include_principal` -- [Signed caller kind and verified agent identifiers](#principal-claims)
+- `identity_include_principal` -- [Signed caller kind, OAuth app ID and verified agent identifiers](#principal-claims)
 
 ### Principal claims
 
@@ -364,6 +364,7 @@ A platform administrator can set `identity_include_principal` on an HTTP catalog
 | Field | Meaning |
 | --- | --- |
 | `principal_kind` | `person` for a session or ordinary user access token, `service_account` for client credentials, `agent` for key, relay or delegated calls and server operations on behalf of an owner |
+| `client_id` | The ID of the OAuth app to which NyxID issued the person's access token. Only a `person` can carry this claim. Sessions, keys, relays, service accounts and delegated tokens omit it. A missing `client_id` means the app is unknown. |
 | `api_key_id` | Authenticated parent key ID, including login children, scheduled keys and verified relay bindings. Matches ordinary key introspection's `jti`. The assertion's own `jti` stays unique per issuance. |
 | `owner_sub` | The person or organization responsible for a keyed agent. For an ordinary key this equals `sub`. For a shared specialist it identifies the agent owner while `sub` remains the actor. |
 | `org_id` | Organization subject for an organization-owned key or an organization-bound agent. Using an organization connection alone does not establish this binding. |
