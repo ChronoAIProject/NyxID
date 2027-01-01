@@ -124,17 +124,31 @@ pub(super) async fn ensure_users_indexes(db: &Database) -> mongodb::error::Resul
 pub(super) async fn ensure_agent_keys_indexes(db: &Database) -> mongodb::error::Result<()> {
     // ── api_keys ──
     let api_keys = db.collection::<mongodb::bson::Document>("api_keys");
-    for (name, fields) in [
-        ("api_keys_client_expiry", doc! {"expires_at":1}),
+    for (name, fields, filter) in [
+        (
+            "api_keys_client_retire_at",
+            doc! {"client_ownership.retire_at":1},
+            doc! {"is_active":true, "client_ownership.retire_at":{"$type":"date"}},
+        ),
         (
             "api_keys_client_owner",
             doc! {"client_ownership.client_id":1,"user_id":1},
+            doc! {"is_active":true, "client_ownership.client_id":{"$type":"string"}},
         ),
     ] {
-        api_keys.create_index(IndexModel::builder().keys(fields).options(
-            IndexOptions::builder().name(name.to_owned())
-                .partial_filter_expression(doc!{"client_ownership.client_id":{"$type":"string"},"is_active":true}).build()
-        ).build()).await?;
+        api_keys
+            .create_index(
+                IndexModel::builder()
+                    .keys(fields)
+                    .options(
+                        IndexOptions::builder()
+                            .name(name.to_owned())
+                            .partial_filter_expression(filter)
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await?;
     }
     api_keys
         .create_index(IndexModel::builder().keys(doc! { "key_hash": 1 }).build())

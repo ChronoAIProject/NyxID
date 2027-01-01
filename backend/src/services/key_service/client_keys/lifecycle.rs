@@ -52,40 +52,56 @@ pub(super) async fn confirm_use(
     confirm(db, tx, key, at).await?;
     if let Some(id) = &app.predecessor_id {
         let old = predecessor(db, tx, key, id).await?;
-        let deadline = at + Duration::minutes(10);
-        if old.is_active && old.expires_at.is_none_or(|t| t > deadline) {
-            key_mutations::update_one(
+        if old.is_active {
+            let grace = at + Duration::minutes(10);
+            let deadline =
+                bson::DateTime::from_chrono(old.expires_at.map_or(grace, |t| t.min(grace)));
+            let changed = key_mutations::update_one(
                 db,
                 doc! {"_id":id,"is_active":true},
-                doc! {"$set":{"expires_at":bson::DateTime::from_chrono(deadline)}},
+                doc! {"$set":{"expires_at":deadline, "client_ownership.retire_at":deadline}},
                 Some(&mut *tx),
             )
             .await?;
+            if changed.matched_count != 1 {
+                return Err(inconsistent());
+            }
         }
     }
     audit(db, tx, key, "client_key_first_used", None).await
 }
 
-/// Expiry itself is enforced by credential validation. Only retire rows
-/// with a confirmed successor. Sleeping keys remain renewable after expiry.
+/// Expiry itself is enforced by credential validation. Sleeping keys have
+/// no retirement date and stay out of the partial index even after expiry.
 pub(crate) async fn expire_overlaps(db: &Database) -> AppResult<()> {
-    let mut cursor=db.collection::<ApiKey>(API_KEYS).aggregate(vec![
-        doc!{"$match":{"is_active":true,"client_ownership.client_id":{"$type":"string"},"expires_at":{"$lte":bson::DateTime::now()}}},
-        doc!{"$project":{"_id":1}},
-        doc!{"$lookup":{"from":API_KEYS,"localField":"_id","foreignField":"client_ownership.slot",
-          "pipeline":[{"$match":{"client_ownership.slot":{"$type":"string"},"client_ownership.confirmed_at":{"$ne":null}}},{"$project":{"_id":1}}],"as":"confirmed"}},
-        doc!{"$match":{"confirmed.0":{"$exists":true}}},doc!{"$limit":64}
-    ]).await?;
+    let due = doc! {
+        "is_active":true,
+        "client_ownership.retire_at":{"$type":"date", "$lte":bson::DateTime::now()},
+    };
+    let mut cursor = db
+        .collection::<bson::Document>(API_KEYS)
+        .find(due.clone())
+        .sort(doc! {"client_ownership.retire_at":1})
+        .projection(doc! {"_id":1})
+        .limit(64)
+        .await?;
     while let Some(row) = cursor.try_next().await? {
-        let id = row.get_str("_id").map_err(|_| inconsistent())?;
-        transaction_service::run_db_only(db,&(db,id),|tx,(db,id)|Box::pin(async move{
-            if let Some(key)=db.collection::<ApiKey>(API_KEYS).find_one(doc!{"_id":*id,"is_active":true,"expires_at":{"$lte":bson::DateTime::now()}}).session(&mut *tx).await?
-                && let Some(last)=latest(db,tx,id).await?
-                && ownership(&last)?.confirmed_at.is_some(){
-                end(db,tx,&key).await?;
-            }
-            Ok(())
-        })).await?;
+        let mut filter = due.clone();
+        filter.insert("_id", row.get_str("_id").map_err(|_| inconsistent())?);
+        transaction_service::run_db_only(db, &(db, filter), |tx, (db, filter)| {
+            Box::pin(async move {
+                if let Some(key) = db
+                    .collection::<ApiKey>(API_KEYS)
+                    .find_one(filter.clone())
+                    .session(&mut *tx)
+                    .await?
+                {
+                    end(db, tx, &key).await?;
+                }
+                Ok(())
+            })
+        })
+        .await?;
     }
     Ok(())
 }

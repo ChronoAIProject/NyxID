@@ -90,6 +90,7 @@ impl Fixture {
             predecessor_id: None,
             idempotency_hash: hash_token("initial"),
             confirmed_at: Some(now()),
+            retire_at: None,
             ended_at: None,
         };
         key_mutations::update_one(
@@ -466,16 +467,21 @@ async fn observe_does_not_confirm_and_first_use_keeps_old_for_nine_but_not_eleve
     let at = ownership(&f.row(&id).await).unwrap().confirmed_at.unwrap();
     let expiry = f.row(&f.old.id).await.expires_at.unwrap();
     assert_eq!(expiry, at + Duration::minutes(10));
+    assert_eq!(
+        ownership(&f.row(&f.old.id).await).unwrap().retire_at,
+        Some(expiry)
+    );
     validate_api_key(&f.db, &secret).await.unwrap();
     assert_eq!(f.row(&f.old.id).await.expires_at, Some(expiry));
     assert!(matches!(f.renew(2).await, Reply::AlreadyConfirmed { .. }));
     // Shift the stored deadline relative to the real validation clock.
     for elapsed in [9, 11] {
         let remaining = expiry - (at + Duration::minutes(elapsed));
+        let shifted = bson::DateTime::from_chrono(now() + remaining);
         key_mutations::update_one(
             &f.db,
             doc! {"_id":&f.old.id},
-            doc! {"$set":{"expires_at":bson::DateTime::from_chrono(now()+remaining)}},
+            doc! {"$set":{"expires_at":shifted, "client_ownership.retire_at":shifted}},
             None,
         )
         .await
@@ -484,9 +490,11 @@ async fn observe_does_not_confirm_and_first_use_keeps_old_for_nine_but_not_eleve
             validate_api_key(&f.db, &f.old.full_key).await.is_ok(),
             elapsed == 9
         );
+        expire_overlaps(&f.db).await.unwrap();
+        let old = f.row(&f.old.id).await;
+        assert_eq!(old.is_active, elapsed == 9);
+        assert_eq!(ownership(&old).unwrap().retire_at.is_some(), elapsed == 9);
     }
-    expire_overlaps(&f.db).await.unwrap();
-    assert!(!f.row(&f.old.id).await.is_active);
     f.active(1).await;
     f.db.drop().await.unwrap();
 }
@@ -506,6 +514,10 @@ async fn first_use_never_extends_expiry_and_explicit_confirmation_ends_overlap()
     .unwrap();
     validate_api_key(&f.db, &secret).await.unwrap();
     assert_eq!(f.row(&f.old.id).await.expires_at, Some(expiry));
+    assert_eq!(
+        ownership(&f.row(&f.old.id).await).unwrap().retire_at,
+        Some(expiry)
+    );
     assert!(matches!(
         f.call(Operation::Confirm(id)).await,
         Reply::Confirmed
@@ -690,6 +702,11 @@ async fn renewing_an_unused_successor_confirms_it_and_starts_one_overlap() {
         .confirmed_at
         .unwrap();
     let deadline = Some(at + Duration::minutes(10));
+    assert_eq!(
+        ownership(&f.row(&f.old.id).await).unwrap().retire_at,
+        deadline
+    );
+    assert!(ownership(&f.row(&third).await).unwrap().retire_at.is_none());
     assert_eq!(f.row(&f.old.id).await.expires_at, deadline);
     assert!(
         ownership(&f.row(&third).await)
@@ -713,5 +730,38 @@ async fn renewing_an_unused_successor_confirms_it_and_starts_one_overlap() {
         Reply::Ended(_)
     ));
     f.active(0).await;
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn retirement_skips_sleeping_keys_and_only_sweeps_confirmed_predecessors() {
+    let f = Fixture::new().await;
+    f.expire(30).await;
+    let sleeping = f.row(&f.old.id).await;
+    let (id, secret) = issued(f.renew(1).await);
+    expire_overlaps(&f.db).await.unwrap();
+    let old = f.row(&f.old.id).await;
+    assert!(old.is_active);
+    assert!(ownership(&old).unwrap().retire_at.is_none());
+    assert_eq!(old.expires_at, sleeping.expires_at);
+    assert!(ownership(&old).unwrap().ended_at.is_none());
+
+    validate_api_key(&f.db, &secret).await.unwrap();
+    assert_eq!(
+        ownership(&f.row(&f.old.id).await).unwrap().retire_at,
+        sleeping.expires_at
+    );
+    expire_overlaps(&f.db).await.unwrap();
+    let old = f.row(&f.old.id).await;
+    assert!(!old.is_active);
+    assert!(ownership(&old).unwrap().ended_at.is_some());
+    assert!(f.row(&id).await.is_active);
+    assert_eq!(
+        f.db.collection::<ApiKey>(API_KEYS)
+            .count_documents(doc! {"client_ownership.retire_at":{"$exists":true}})
+            .await
+            .unwrap(),
+        0
+    );
     f.db.drop().await.unwrap();
 }

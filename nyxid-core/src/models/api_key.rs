@@ -28,6 +28,13 @@ pub struct ClientOwnership {
     pub idempotency_hash: String,
     #[serde(default, with = "bson_datetime::optional")]
     pub confirmed_at: Option<DateTime<Utc>>,
+    /// Only predecessors in the overlap have a retirement deadline.
+    #[serde(
+        default,
+        with = "bson_datetime::optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub retire_at: Option<DateTime<Utc>>,
     #[serde(default, with = "bson_datetime::optional")]
     pub ended_at: Option<DateTime<Utc>>,
 }

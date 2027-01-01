@@ -61,6 +61,7 @@ impl Creation {
             predecessor_id: None,
             idempotency_hash: self.hash.clone(),
             confirmed_at: None,
+            retire_at: None,
             ended_at: None,
         };
         // Validate and insert before retiring the previous attempt. A validation

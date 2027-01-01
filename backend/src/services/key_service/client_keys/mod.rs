@@ -227,6 +227,7 @@ impl Request<'_> {
                         attempt: *attempt,
                         idempotency_hash: hash.clone(),
                         confirmed_at: None,
+                        retire_at: None,
                         ended_at: None,
                     }),
                     ..key.clone()
@@ -504,7 +505,10 @@ pub(super) async fn finish_deactivation(
         key_mutations::update_one(
             db,
             doc! {"_id":&key.id,"user_id":user,"client_ownership.ended_at":null},
-            doc! {"$set":{"client_ownership.ended_at":at}},
+            doc! {
+                "$set":{"client_ownership.ended_at":at},
+                "$unset":{"client_ownership.retire_at":""},
+            },
             Some(&mut *tx),
         )
         .await?;
