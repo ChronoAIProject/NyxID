@@ -688,7 +688,7 @@ async fn edit_delivery_effect_is_optional_and_bounded() {
 }
 
 #[tokio::test]
-async fn continue_now_guards_time_and_start_and_reads_the_new_hold() {
+async fn continue_now_returns_the_write_even_if_a_later_read_fails() {
     let server = MockServer::start().await;
     let (state, auth) = fixture(&server.uri()).await;
     let person = Person::authenticated(&auth).unwrap();
@@ -707,21 +707,24 @@ async fn continue_now_guards_time_and_start_and_reads_the_new_hold() {
         }
         let mut after = work.clone();
         after["holds"] = json!(["capacity"]);
-        for row in [original, after] {
-            Mock::given(method("GET"))
-                .and(path(&route))
-                .respond_with(ResponseTemplate::new(200).set_body_json(row))
-                .up_to_n_times(1)
-                .mount(&server)
-                .await;
-        }
+        Mock::given(method("GET"))
+            .and(path(&route))
+            .respond_with(ResponseTemplate::new(200).set_body_json(original))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(&route))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
         Mock::given(method(if timed { "POST" } else { "PATCH" }))
             .and(path(if timed {
                 format!("{route}/resume")
             } else {
                 route.clone()
             }))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":ITEM})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(after))
             .mount(&server)
             .await;
         let act = json!({"kind":"continue_now","item":ITEM,"revision":7});
@@ -730,7 +733,7 @@ async fn continue_now_guards_time_and_start_and_reads_the_new_hold() {
             .unwrap();
         assert_eq!(result["item"]["holds"], json!(["capacity"]));
         let calls = server.received_requests().await.unwrap();
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.len(), 2);
         let write = &calls[1];
         if timed {
             assert_eq!(write.body_json::<Value>().unwrap()["run_id"], RUN);
@@ -776,5 +779,34 @@ async fn continue_now_refuses_a_changed_item_or_an_implicit_delay() {
         );
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn continue_now_reports_a_stale_fence_as_changed() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let route = format!("/v1/workspaces/{WS}/work-items/{ITEM}");
+    Mock::given(method("GET")).and(path(&route))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id":ITEM,"revision":7,"key":"T-1","title":"Notes","goal":"Read","originator":MEMBER,
+            "status":"waiting","paused_run_id":RUN,"waiting_for":{"type":"time","until":"2099-01-01T00:00:00Z"},
+            "holds":[],"blocked_by":[],"acceptance_criteria":[]
+        }))).mount(&server).await;
+    Mock::given(method("POST"))
+        .and(path(format!("{route}/resume")))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({"code":"stale_fence"})))
+        .mount(&server)
+        .await;
+    let act = json!({"kind":"continue_now","item":ITEM,"revision":7});
+    assert_eq!(
+        change(
+            &state,
+            Person::authenticated(&auth).unwrap(),
+            request_change(act, Uuid::new_v4())
+        )
+        .await,
+        Err(Error::Changed)
+    );
     state.db.drop().await.unwrap();
 }

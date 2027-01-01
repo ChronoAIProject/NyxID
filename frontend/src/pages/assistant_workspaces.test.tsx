@@ -8481,7 +8481,7 @@ it.each([
   ["woken", "The agent can continue now with the new text."],
   ["told", "The agent was sent the new text."],
   ["restarted", "The agent started again with the new text."],
-  ["next_start", "The agent will get the new text when it next starts."],
+  ["next_start", "The new text was saved."],
 ])("reports the confirmed edit effect %s", async (code, message) => {
   status = "working";
   delivery = "told";
@@ -8544,7 +8544,7 @@ it("keeps a partial list from proving no parts and uses an ask’s actual age", 
 });
 
 it("uses the full queue before filtering and names the team’s current work", async () => {
-  const queued = { assignee: editor, holds: ["capacity"] };
+  const queued = { assignee: editor, holds: ["capacity"], priority: "normal" };
   boardResponses(() => [boardWork(4, queued), boardWork(1, queued),
     boardWork(3, { ...queued, holds: ["blocked", "capacity"] })]);
   await showBoard(true);
@@ -8552,4 +8552,61 @@ it("uses the full queue before filtering and names the team’s current work", a
   await userEvent.selectOptions(screen.getByRole("combobox", { name: "Goal" }), boardWork(4).id);
   expect(lane("To do").queryByText("Task 1")).toBeNull();
   expect(lane("To do").getByText(/Number 2 in line at Editor .*working on PR-2/)).toBeVisible();
+});
+
+it.each([
+  ["zh-CN", /工作将于.*2099.*开始/, "智能体现在可以按新内容继续工作。"],
+  ["zh-TW", /工作將於.*2099.*開始/, "代理程式現在可以依新內容繼續工作。"],
+] as const)("uses workspace copy for scheduled work in %s", async (language, start, woken) => {
+  await appI18n.changeLanguage(language);
+  try {
+    location.item = item;
+    planning = { not_before: "2099-01-01T08:00:00Z" };
+    show();
+    expect(await screen.findByText(start)).toBeVisible();
+    expect(appI18n.t("The agent can continue now with the new text.", { ns: "app" })).toBe(woken);
+  } finally {
+    cleanup();
+    await appI18n.changeLanguage("en");
+  }
+});
+
+it.each([
+  ["queued", { not_before: "2099-01-01T08:00:00Z" }],
+  ["waiting", { waiting_for: { type: "time", until: "2099-01-01T08:00:00Z" } }],
+] as const)("continues %s work from its item page at the displayed revision", async (state, fields) => {
+  location.item = item;
+  status = state;
+  planning = { ...fields, originator: member, revision: 7 };
+  show();
+  await userEvent.click(await screen.findByRole("button", { name: "Continue now" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "continue_now", item, revision: 7 }]));
+});
+
+it.each([
+  [403, "refused", "You don’t have access to this workspace or action."],
+  [409, "invalid_state", "This action is unavailable at the current stage of work."],
+] as const)("keeps the %i refusal when refresh removes the scheduled card", async (code, reason, message) => {
+  role = "admin";
+  response = code;
+  refusal = reason;
+  boardResponses(() => actions.length ? [] : [boardWork(1, { not_before: "2099-01-01T08:00:00Z" })]);
+  await showBoard(true);
+  await userEvent.click(await screen.findByRole("button", { name: "Continue now" }));
+  await waitFor(() => expect(screen.queryByText("Task 1")).toBeNull());
+  expect(screen.getByText(message)).toBeVisible();
+});
+
+it.each(["failed", "decision"])("clears the saved edit notice after refresh to %s", async state => {
+  status = "working";
+  delivery = "told";
+  effect = "next_start";
+  const dialog = await openEdit();
+  await userEvent.type(dialog.getByLabelText("Goal"), " again");
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  status = state === "decision" ? "waiting" : "failed";
+  planning = { ...planning, revision: 8, waiting_for: state === "decision" ? { type: "decision" } : undefined };
+  await act(() => client.invalidateQueries());
+  await waitFor(() => expect(screen.queryByText(/The new text was saved|The agent will get the new text/)).toBeNull());
 });

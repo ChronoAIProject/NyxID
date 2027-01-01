@@ -301,6 +301,20 @@ impl Remote {
             .uri()
             .query()
             .is_some_and(|q| q.contains("may_start_for="));
+        if (path.ends_with("/team") || path.ends_with("/agents"))
+            && self.organization_owner.load(SeqCst)
+            && req
+                .uri()
+                .query()
+                .is_some_and(|q| q.contains("may_start_for=new"))
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"code":"invalid_argument",
+                "message":"originator_subject is required"})),
+            )
+                .into_response();
+        }
         let target_query = path.contains("/agents/") && eligibility;
         if path.ends_with("/agents") && !eligibility {
             // Work status joins a single directory page without asking for assignment rights.

@@ -10,15 +10,22 @@ const complete = { open: true, queued: true, asks: true, team: true, agents: tru
 function item(fields: object, index = 0) {
   return workItem.parse({
     id: "wrk_" + String(index + 1).padStart(26, "0"), key: "T-" + (index + 1),
-    title: "Notes", goal: "Read", holds: [], blocked_by: [], acceptance_criteria: [], assignee,
+    title: "Notes", goal: "Read", priority: "normal", holds: [], blocked_by: [], acceptance_criteria: [], assignee,
     created_at: "2019-01-01T00:00:00Z", updated_at: "2020-01-01T00:00:00Z", ...fields,
   });
 }
 
 it.each(cases)("$name", test => {
   const rows = test.items.map(item);
-  const facts = waitFacts(rows, [], [], [], { ...complete, open: !test.partial }, now);
-  expect(facts.get(rows[0]!.id)).toMatchObject(test.expected);
+  const work = test.busy ? [{ id: "other", root_id: "other", key: "T-9", title: "Other" }] : [];
+  const agents = [{ id: agent, name: "Editor", department_ids: [], department_count: 0, enabled: !test.paused,
+    connected: true, capabilities: [], state: test.paused ? "paused" : "active", active_runs: work.length, work, offline: test.offline }];
+  const asks = test.question ? [{ item: test.question, kind: "question", to: assignee, created_at: "2020-01-03T00:00:00Z" }] : [];
+  const facts = waitFacts(rows, asks, [{ agents, departments: [], partial: false, as_of: "1" }], [], { ...complete, open: !test.partial }, now);
+  const actual = facts.get(rows[0]!.id)!;
+  for (const [key, value] of Object.entries(test.expected)) {
+    expect(actual[key as keyof typeof actual] ?? null, key).toEqual(value);
+  }
 });
 
 it("requires explicit offline evidence and an hour for a holder, even on an old task", () => {

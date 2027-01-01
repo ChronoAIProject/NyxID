@@ -930,10 +930,22 @@ async fn owner_costs_separate_the_item_from_its_parts_and_keep_unknown_months_pr
 #[tokio::test]
 async fn queued_work_uses_the_services_offline_obstacle() {
     scenario_with("Report", async |c| {
-        let (_server, remote) = service(c).await;
+        let (server, remote) = service(c).await;
         let args = json!({"workspace": c.goal().await["workspace"],"item":"T-1"});
         remote.lock().unwrap().offline = true;
         let item = c.ok(GET, &args).await;
+        let requests = server.received_requests().await.unwrap();
+        let team = requests
+            .iter()
+            .find(|r| r.url.path().ends_with("/team"))
+            .unwrap();
+        assert!(
+            team.url
+                .query_pairs()
+                .any(|(k, v)| k == "may_start_for" && v == "new"),
+            "{:?}",
+            team.url.query()
+        );
         assert_eq!(item["items"][0]["assigned_to"]["offline"], true);
         assert!(
             item["items"][0]["availability"]

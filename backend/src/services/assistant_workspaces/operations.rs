@@ -3196,6 +3196,17 @@ mod contract_tests {
     }
 
     #[test]
+    fn board_work_preserves_priority_for_the_queue() {
+        let item: Item = serde_json::from_value(json!({
+            "id":"wrk_00000000000000000000000001","key":"T-1","title":"Read","goal":"Read",
+            "originator":"mem_00000000000000000000000001","status":"queued","priority":"high",
+            "holds":["capacity"],"blocked_by":[],"acceptance_criteria":[]
+        }))
+        .unwrap();
+        assert_eq!(json!(item)["priority"], "high");
+    }
+
+    #[test]
     fn workspace_conflicts_and_named_limits_use_only_known_fields() {
         let read =
             |v: Value| Error::problem(StatusCode::CONFLICT, &serde_json::to_vec(&v).unwrap(), None);

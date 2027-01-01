@@ -47,6 +47,7 @@
   },
   {
     "name": "only capacity holds count in creation order",
+    "busy": true,
     "items": [
       {"status":"queued","holds":["capacity"],"created_at":"2020-01-01T00:00:00Z"},
       {"status":"queued","holds":["capacity"],"created_at":"2019-01-01T00:00:00Z"},
@@ -68,5 +69,133 @@
     "name": "a time pause can be resumed",
     "items": [{"status":"waiting","waiting_for":{"type":"time","until":"2099-06-20T08:30:00Z"}}],
     "expected": {"group":"time","reason":"time","action":"continue_now","stuck":null}
+  },
+  {
+    "name": "offline assignee during backlog",
+    "offline": true,
+    "items": [{"status":"backlog"}],
+    "expected": {"reason":"backlog","stuck":null,"action":null}
+  },
+  {
+    "name": "offline assignee during in_review",
+    "offline": true,
+    "items": [{"status":"in_review"}],
+    "expected": {"reason":"in_review","stuck":null,"action":null}
+  },
+  {
+    "name": "offline assignee during time",
+    "offline": true,
+    "items": [{"status":"waiting","waiting_for":{"type":"time","until":"2099-06-20T08:30:00Z"}}],
+    "expected": {"reason":"time","stuck":null,"action":"continue_now"}
+  },
+  {
+    "name": "offline assignee during asks",
+    "offline": true,
+    "items": [{"status":"waiting","waiting_for":{"type":"asks","ask_ids":["ask_00000000000000000000000001"]}}],
+    "expected": {"reason":"asks","stuck":null,"action":null}
+  },
+  {
+    "name": "offline assignee during decision",
+    "offline": true,
+    "items": [{"status":"waiting","waiting_for":{"type":"decision","ask_id":"ask_00000000000000000000000001"}}],
+    "expected": {"reason":"decision","stuck":null,"action":null}
+  },
+  {
+    "name": "offline assignee during authorization",
+    "offline": true,
+    "items": [{"status":"waiting","waiting_for":{"type":"authorization","reason":"Confirm","url":"https://example.invalid/"}}],
+    "expected": {"reason":"authorization","stuck":null,"action":null}
+  },
+  {
+    "name": "offline assignee while a part is open",
+    "offline": true,
+    "items": [
+      {"status":"waiting","waiting_for":{"type":"children"}},
+      {"status":"backlog","parent_id":"wrk_00000000000000000000000001"}
+    ],
+    "expected": {"reason":"backlog","stuck":null,"action":null}
+  },
+  {
+    "name": "offline assignee before a scheduled start",
+    "offline": true,
+    "items": [{"status":"queued","not_before":"2099-06-20T08:30:00Z"}],
+    "expected": {"reason":"scheduled","stuck":null,"action":"continue_now"}
+  },
+  {
+    "name": "offline assignee can block a queued item",
+    "offline": true,
+    "items": [{"status":"queued"}],
+    "expected": {"stuck":"agent_unavailable","action":"assign"}
+  },
+  {
+    "name": "claim time does not date a wait for parts",
+    "items": [{"status":"working","waits_for_parts":true}],
+    "expected": {"reason":"children","stuck":null,"basis":null,"since":null,"action":null}
+  },
+  {
+    "name": "a free agent has no personal queue",
+    "items": [{"status":"queued","holds":["capacity"]}],
+    "expected": {"reason":"capacity","position":null}
+  },
+  {
+    "name": "a paused agent has no queue position",
+    "paused": true,
+    "busy": true,
+    "items": [{"status":"queued","holds":["capacity"]}],
+    "expected": {"reason":"capacity","position":null,"stuck":"agent_unavailable"}
+  },
+  {
+    "name": "an open question takes precedence over capacity",
+    "busy": true,
+    "question": "wrk_00000000000000000000000001",
+    "items": [{"status":"queued","holds":["capacity"]}],
+    "expected": {"reason":"answer","position":null}
+  },
+  {
+    "name": "high priority precedes an older normal item",
+    "busy": true,
+    "items": [
+      {"status":"queued","holds":["capacity"],"priority":"normal"},
+      {"status":"queued","holds":["capacity"],"priority":"high","created_at":"2021-01-01T00:00:00Z"}
+    ],
+    "expected": {"reason":"capacity","position":2}
+  },
+  {
+    "name": "a part stuck on a service also has an open question",
+    "question": "wrk_00000000000000000000000002",
+    "stuck_keys": ["T-2"],
+    "items": [
+      {"status":"waiting","waiting_for":{"type":"children"}},
+      {"status":"working","parent_id":"wrk_00000000000000000000000001","local_working":true,"service_wait":{"item":"wrk_00000000000000000000000002","agent":"agt_00000000000000000000000001","service":"Export","since":"2020-01-02T00:00:00Z"}}
+    ],
+    "expected": {"reason":"service","basis":"service","since":"2020-01-02T00:00:00Z","waiting_on_stuck":"service_wait","stuck":null}
+  },
+  {
+    "name": "equal creation times use the smaller id",
+    "items": [
+      {"status":"waiting","waiting_for":{"type":"children"}},
+      {"status":"backlog","parent_id":"wrk_00000000000000000000000001","id":"wrk_00000000000000000000000003"},
+      {"status":"backlog","parent_id":"wrk_00000000000000000000000001","id":"wrk_00000000000000000000000002"}
+    ],
+    "expected": {"waiting_on":"T-3"}
+  },
+  {
+    "name": "creation order preserves fractions below a millisecond",
+    "items": [
+      {"status":"waiting","waiting_for":{"type":"children"}},
+      {"status":"backlog","parent_id":"wrk_00000000000000000000000001","created_at":"2020-01-01T00:00:00.0002Z"},
+      {"status":"backlog","parent_id":"wrk_00000000000000000000000001","created_at":"2020-01-01T00:00:00.0001Z"}
+    ],
+    "expected": {"waiting_on":"T-3"}
+  },
+  {
+    "name": "unfamiliar wait",
+    "items": [{"status":"waiting","waiting_for":{"type":"future_kind"}}],
+    "expected": {"reason":"unknown"}
+  },
+  {
+    "name": "unfamiliar hold",
+    "items": [{"status":"queued","holds":["future_kind"]}],
+    "expected": {"reason":"unknown"}
   }
 ]
