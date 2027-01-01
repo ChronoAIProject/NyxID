@@ -97,15 +97,37 @@ pub(crate) async fn route_for_actor(
         } else {
             None
         };
-        json!({"key":authority.api_key_id,"epoch":authority.credential_epoch,
-            "master":authority.master_credential,"revision":authority.master_credential_revision,
-            "override":override_key.map(|key| (key.api_key_id, key.credential_epoch))})
+        credential_identity(
+            &authority,
+            override_key.map(|key| (key.api_key_id, key.credential_epoch)),
+        )
     } else {
         // The catalog master credential route is identified by its catalog
         // service (bound below); never derive identity from credential material.
         json!({"master": true})
     };
-    Ok(OwnerModelRoute {
+    Ok(bound_route(
+        profile, connection, target, operation, credential,
+    ))
+}
+
+fn credential_identity(
+    authority: &crate::services::proxy_service::UserServiceResolution,
+    override_key: Option<(String, i64)>,
+) -> Value {
+    json!({"key":authority.api_key_id,"epoch":authority.credential_epoch,
+            "master":authority.master_credential,"revision":authority.master_credential_revision,
+            "override":override_key})
+}
+
+fn bound_route(
+    profile: &str,
+    connection: Option<&str>,
+    target: &crate::services::proxy_service::ProxyTarget,
+    operation: &Value,
+    credential: Value,
+) -> OwnerModelRoute {
+    OwnerModelRoute {
         profile: profile.to_owned(),
         catalog_service_id: target.service.id.clone(),
         connection_id: connection.map(str::to_owned),
@@ -114,7 +136,7 @@ pub(crate) async fn route_for_actor(
             json!({"version":1,"target":execution_projection_digest(target, false),
             "credential":credential}),
         ),
-    })
+    }
 }
 
 /// The admitted input token bounds model rounds to the same server-started
@@ -186,6 +208,75 @@ pub(super) async fn require(
     refuse(db, chat, reason).await
 }
 
+#[derive(serde::Deserialize)]
+struct ActiveRoute {
+    thread: AssistantConversation,
+    agent: AssistantAgent,
+    service: UserService,
+}
+
+/// Only a direct, active platform route without an override can use this
+/// bounded join. The fallback handles missing evidence, other owners, large
+/// documents and overrides, including their normal refusal semantics.
+async fn active_route(
+    db: &Database,
+    chat: &acks::ChatAuthority,
+    id: &str,
+) -> AppResult<Option<ActiveRoute>> {
+    let mut input = scope(chat)?;
+    input.extend(
+        doc! {"kind":"input_admission","$expr":{"$eq":[{"$type":"$input_admission"},"string"]}},
+    );
+    let mut attempt = scope(chat)?;
+    attempt.extend(doc! {"kind":"model_attempt","active":true});
+    let user = &chat.user_id;
+    let key = &chat.api_key_id;
+    let pipeline = [
+        doc! {"$match":input},
+        doc! {"$limit":1},
+        doc! {"$project":{"_id":1}},
+        doc! {"$lookup":{"from":COLLECTION,"pipeline":[{"$match":attempt},{"$limit":1},{"$project":{"_id":1}}],"as":"attempt"}},
+        doc! {"$match":{"attempt.0":{"$exists":true}}},
+        doc! {"$lookup":{"from":"assistant_conversations","pipeline":[{"$match":{
+        "_id":&chat.conversation_id,"user_id":user,"agent_id":&chat.agent_id,
+        "credential_api_key_id":key,"active_turn.turn_id":&chat.turn_id,
+        "$or":[{"agent_owner_id":null},{"agent_owner_id":user}]}}],"as":"thread"}},
+        doc! {"$unwind":"$thread"},
+        doc! {"$lookup":{"from":"assistant_agents","pipeline":[{"$match":{
+        "_id":&chat.agent_id,"user_id":user,"destroyed_at":null}}],"as":"agent"}},
+        doc! {"$unwind":"$agent"},
+        doc! {"$lookup":{"from":"user_services","pipeline":[{"$match":{
+        "_id":id,"user_id":user,"is_active":true}}],"as":"service"}},
+        doc! {"$unwind":"$service"},
+        doc! {"$lookup":{"from":"agent_service_bindings","pipeline":[{"$match":{
+        "api_key_id":key,"user_service_id":id,"user_id":user}},{"$limit":1},{"$project":{"_id":1}}],"as":"overrides"}},
+        doc! {"$match":{"overrides.0":{"$exists":false},"$expr":{"$lt":[{"$bsonSize":"$$ROOT"},16*1024*1024]}}},
+    ];
+    let Some(row) = db
+        .collection::<Document>(COLLECTION)
+        .aggregate(pipeline)
+        .with_type::<ActiveRoute>()
+        .await?
+        .try_next()
+        .await?
+    else {
+        return Ok(None);
+    };
+    if row.thread.guest_turn != chat.guest
+        || super::super::assistant_nyxagent::live_turn(&row.thread, Utc::now())
+            .is_none_or(|turn| turn.stop_requested)
+    {
+        return Err(AppError::AssistantTurnRequired);
+    }
+    Ok((row
+        .thread
+        .agent_owner_id
+        .as_ref()
+        .is_none_or(|owner| owner == user)
+        && crate::services::platform_key_service::binding(&row.service) == "platform")
+        .then_some(row))
+}
+
 /// Only normal owner model admission establishes a route. Each thread retains
 /// its exact owner-established route; matching agent profiles also establish
 /// the shared default for new threads. Guests never learn from their callback.
@@ -196,37 +287,63 @@ pub(super) async fn remember_owner(
     target: &crate::services::proxy_service::ProxyTarget,
     operation: &Value,
 ) -> AppResult<()> {
-    if !owner_model_route_allowed(chat)
-        || !chat.turn_live
-        || chat.turn_stopped
-        || input(db, chat).await?.is_none()
-    {
+    if !owner_model_route_allowed(chat) || !chat.turn_live || chat.turn_stopped {
         return Ok(());
     }
-    // Ordinary raw inference and tool calls outside the engine's model attempt
-    // retain their behavior but cannot establish the agent's runtime route.
-    let mut attempt = scope(chat)?;
-    attempt.extend(doc! {"kind":"model_attempt","active":true});
-    if db
-        .collection::<Document>(COLLECTION)
-        .find_one(attempt)
-        .await?
-        .is_none()
+    let joined = if let Some(id) = connection
+        && super::authority::personal_reader(chat)
+        && crate::services::proxy_service::uses_server_held_master(target)
     {
-        return Ok(());
-    }
-    let row = conversation(db, chat).await?;
-    let agent_filter = doc! {"_id":&chat.agent_id,"user_id":row.agent_owner_id.as_deref().unwrap_or(&chat.user_id),"destroyed_at":null};
-    let Some(agent) = db
-        .collection::<AssistantAgent>("assistant_agents")
-        .find_one(agent_filter.clone())
-        .await?
-    else {
-        return Ok(());
+        Box::pin(active_route(db, chat, id)).await?
+    } else {
+        None
     };
-    // Preserve deliberate per-thread profiles and legacy channel defaults.
-    // A different profile establishes only this thread's route, not the agent's.
-    let bound = route(db, chat, &row.model, connection, target, operation).await?;
+    let (row, agent, bound) = if let Some(ActiveRoute {
+        thread,
+        agent,
+        service,
+    }) = joined
+    {
+        let authority = Box::pin(crate::services::proxy_service::direct_route_metadata(
+            db,
+            &chat.user_id,
+            service,
+        ))
+        .await?;
+        let credential = credential_identity(&authority, None);
+        let bound = bound_route(&thread.model, connection, target, operation, credential);
+        (thread, agent, bound)
+    } else {
+        if input(db, chat).await?.is_none() {
+            return Ok(());
+        }
+        // Ordinary raw inference and tool calls outside the engine's model attempt
+        // retain their behavior but cannot establish the agent's runtime route.
+        let mut attempt = scope(chat)?;
+        attempt.extend(doc! {"kind":"model_attempt","active":true});
+        if db
+            .collection::<Document>(COLLECTION)
+            .find_one(attempt)
+            .await?
+            .is_none()
+        {
+            return Ok(());
+        }
+        let row = conversation(db, chat).await?;
+        let agent_filter = doc! {"_id":&chat.agent_id,"user_id":row.agent_owner_id.as_deref().unwrap_or(&chat.user_id),"destroyed_at":null};
+        let Some(agent) = db
+            .collection::<AssistantAgent>("assistant_agents")
+            .find_one(agent_filter.clone())
+            .await?
+        else {
+            return Ok(());
+        };
+        // Preserve deliberate per-thread profiles and legacy channel defaults.
+        // A different profile establishes only this thread's route, not the agent's.
+        let bound = route(db, chat, &row.model, connection, target, operation).await?;
+        (row, agent, bound)
+    };
+    let agent_filter = doc! {"_id":&chat.agent_id,"user_id":row.agent_owner_id.as_deref().unwrap_or(&chat.user_id),"destroyed_at":null};
     if row.owner_model_route.as_deref() == Some(&bound)
         && (agent.model != row.model || agent.owner_model_route.as_deref() == Some(&bound))
     {
@@ -255,4 +372,45 @@ pub(super) async fn remember_owner(
             Ok(())
         })
     }).await
+}
+
+#[tokio::test]
+async fn active_route_excludes_chat_overrides_and_destroyed_agents() {
+    use crate::services::assistant_authority_tests::{connected, orchestrator_fixture};
+    let f = orchestrator_fixture("active_route_guards").await;
+    let db = &f.state.db;
+    let id = connected(db, &f.owner, "model", "https://example.com").await;
+    db.collection::<Document>("user_services")
+        .update_one(
+            doc! {"_id":&id},
+            doc! {"$set":{"credential_binding":"platform"}},
+        )
+        .await
+        .unwrap();
+    begin_model_attempt(db, &f.row).await.unwrap();
+    let eligible = async || active_route(db, &f.chat, &id).await.unwrap().is_some();
+    assert!(eligible().await);
+    let overrides = db.collection::<Document>("agent_service_bindings");
+    let inserted = overrides.insert_one(doc!{
+        "_id":uuid::Uuid::new_v4().to_string(),"api_key_id":&f.chat.api_key_id,
+        "user_id":&f.owner,"user_service_id":&id,"user_api_key_id":uuid::Uuid::new_v4().to_string(),
+        "created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
+    }).await.unwrap();
+    assert!(!eligible().await);
+    overrides
+        .delete_one(doc! {"_id":inserted.inserted_id})
+        .await
+        .unwrap();
+    assert!(eligible().await);
+    let update = db
+        .collection::<Document>("assistant_agents")
+        .update_one(
+            doc! {"_id":&f.chat.agent_id},
+            doc! {"$set":{"destroyed_at":bson::DateTime::now()}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(update.modified_count, 1);
+    assert!(!eligible().await);
+    db.drop().await.unwrap();
 }
