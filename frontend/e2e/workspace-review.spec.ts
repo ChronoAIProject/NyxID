@@ -45,7 +45,7 @@ function newWorkspace() {
 async function setup(page: Page) {
   const writes: unknown[] = [];
   const state = {
-    signedIn: true, missing: false, error: 0, closes: 0, registered: true,
+    signedIn: true, readError: 0, error: 0, closes: 0, registered: true,
     request: { ...request(), return_to: undefined as string | undefined },
     plan: plan(), team: undefined as ReturnType<typeof newWorkspace> | undefined, writes, reads: [] as string[],
   };
@@ -63,10 +63,6 @@ async function setup(page: Page) {
       return route.fulfill({ status: 204 });
     }
     if (!path.startsWith(base)) return route.fulfill({ json: {} });
-    if (state.missing) {
-      state.reads.push(path);
-      return route.fulfill({ status: 404, json: {} });
-    }
     const isPlan = path.startsWith(base + "proposals/");
     if (route.request().method() === "POST") {
       writes.push({ path, body: route.request().postDataJSON() });
@@ -82,6 +78,7 @@ async function setup(page: Page) {
       }
     } else {
       state.reads.push(path);
+      if (state.readError) return route.fulfill({ status: state.readError, json: {} });
     }
     return route.fulfill({ json: isPlan ? state.team ?? state.plan :
       { ...state.request, return_to: state.registered ? state.request.return_to : undefined } });
@@ -196,6 +193,29 @@ test("a private preview lets the owner switch specialists before approval", asyn
   await expect.poll(() => state.closes).toBe(1);
   expect(state.writes).toEqual([{ decision: "preview", agent_id: "one" },
     { decision: "preview", agent_id: "two" }, { decision: "approve", digest: "two" }]);
+});
+
+test("a picked specialist with unverified sharing details triggers a warning", async ({ page }) => {
+  const state = await setup(page);
+  const share = specialistRequest("shareSpecialist");
+  const choices = [{ id: share.agent_id, name: share.agent_name }];
+  Object.assign(state.request, { digest: undefined, requests: [{
+    operation: share.operation, workspace_id: share.workspace_id, workspace_name: share.workspace_name,
+    body: share.body, choices,
+  }] });
+  await page.route("**/requests/*/decide", route => route.fulfill({
+    json: { ...state.request, requests: [{ ...share, choices }] },
+  }));
+  await page.goto(path("requests"));
+  const picker = page.getByRole("combobox");
+  await expect(picker).toHaveValue("");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await picker.selectOption(share.agent_id);
+  await expect(page.getByRole("heading", { name: "editor · Design" })).toBeVisible();
+  await expect(page.getByRole("alert")).toContainText("Couldn’t verify the sharing details");
+  await expect(page.getByRole("button", { name: "Approve" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Reload" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Decline" })).toBeVisible();
 });
 
 test("declining in a second window shows the saved decision without closing", async ({ page }) => {
@@ -343,7 +363,7 @@ test.describe("phone review", () => {
 for (const kind of ["requests", "plans"]) {
   test(kind + " hides another account’s card", async ({ page }) => {
     const state = await setup(page);
-    state.missing = true;
+    state.readError = 404;
     await page.goto(path(kind));
     await expect(page.getByRole("heading", { name: "Page not found" })).toBeVisible();
     expect(state.reads).toEqual([base + (kind === "plans" ? "proposals/" : "requests/") + id]);
@@ -793,6 +813,36 @@ test("two windows keep the saved writer visible when the editor window also appr
   expect(editor.isClosed()).toBe(false);
 });
 
+test("focus returns to a changed setup computer before a fresh approval", async ({ page }) => {
+  const state = await setup(page);
+  const connection = {
+    operation: "putConnection", status: "not_sent", workspace_id: "team", runtime_id: { external_id: "desk" },
+    runtime: { source: "owned", id: "one", name: "Studio" }, body: { scopes: ["workspace_read"] },
+  };
+  Object.assign(state.request, { requests: [connection, ...state.request.requests] });
+  await page.setViewportSize({ width: 360, height: 640 });
+  await page.goto(path("requests") + "?popup=1");
+  const actions = page.locator("[data-review-actions]");
+  const approve = page.getByRole("button", { name: "Approve" });
+  await actions.scrollIntoViewIfNeeded();
+  await expect(approve).toBeEnabled();
+  await expect(page.getByText("Studio", { exact: true })).not.toBeInViewport();
+  connection.runtime = { source: "owned", id: "two", name: "Workshop" };
+  state.request.digest = "second";
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByText("Workshop", { exact: true })).toBeVisible();
+  await expect(page.getByRole("alert")).toContainText("The review has changed");
+  await expect(page.getByText("Workshop", { exact: true })).toBeInViewport();
+  await expect(approve).toBeDisabled();
+  await actions.scrollIntoViewIfNeeded();
+  await expect(approve).toBeEnabled();
+  expect(state.writes).toEqual([]);
+  await approve.click();
+  await expect.poll(() => state.writes).toEqual([
+    { path: base + "requests/" + id + "/decide", body: { decision: "approve", digest: "second" } },
+  ]);
+});
+
 test("focus keeps unchanged details in place but returns to a changed model", async ({ page }) => {
   const state = await setup(page);
   const share = specialistRequest("changeSpecialistTools");
@@ -941,6 +991,34 @@ test("a fast clock keeps checking every 30 seconds until the server expires the 
   expect(state.reads).toHaveLength(4);
   expect(state.writes).toEqual([]);
 });
+
+for (const status of [404, 503]) {
+  test(`a failed deadline check (${status}) stops polling and focus checks until reload`, async ({ page }) => {
+    const state = await setup(page);
+    state.request.expires_at = new Date(Date.now() - 60_000).toISOString();
+    await page.clock.install();
+    await page.goto(path("requests"));
+    await expect.poll(() => state.reads.length).toBe(2);
+    await expect(page.getByRole("button", { name: "Approve" })).toBeEnabled();
+    state.readError = status;
+    await page.clock.fastForward(30_000);
+    const reload = page.getByRole("button", { name: "Reload" });
+    await expect(status === 404 ? page.getByRole("heading", { name: "Page not found" }) : reload).toBeVisible();
+    await page.clock.fastForward(30_000);
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event("focus"));
+      document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+    });
+    await page.clock.fastForward(30_000);
+    expect(state.reads).toHaveLength(3);
+    state.readError = 0;
+    state.request.status = "expired";
+    if (status === 404) await page.reload();
+    else await reload.click();
+    await expect(page.getByText("Expired", { exact: true })).toBeVisible();
+    expect(state.reads).toHaveLength(4);
+  });
+}
 
 test("a fast clock still allows one approval after the server confirms waiting", async ({ page }) => {
   const state = await setup(page);
