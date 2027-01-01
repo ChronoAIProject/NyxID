@@ -612,6 +612,11 @@ async fn distinguishes_transport_unreachable_from_transport_unknown() {
     assert_eq!(outcome_u["connection_id"], unreachable_conn);
     let activity_u = last_active_activity_json(&f_unreachable).await;
     assert_eq!(&activity_u["service_outcome"], outcome_u);
+    let unsent = program_call(&f_unreachable, &auth_u, "cma__get_api_v1_agents", "{}").await;
+    assert!(matches!(unsent.disposition, program::Disposition::NotSent));
+    let inner = last_active_activity_json(&f_unreachable).await;
+    assert_ne!(inner["id"], activity_u["id"]);
+    assert_eq!(&inner["service_outcome"], outcome_u);
 
     // 2. Post-dispatch unknown (accepts TCP, reads HTTP request, drops before sending status line)
     let drop_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3100,6 +3105,16 @@ pub(crate) mod programs_tests {
     }
 
     pub(crate) async fn caught_refusal(f: &Fixture, key: &str, name: &str, input: Value) -> Value {
+        check_refusal(f, key, name, input, None).await
+    }
+
+    pub(crate) async fn check_refusal(
+        f: &Fixture,
+        key: &str,
+        name: &str,
+        input: Value,
+        unsent: Option<(&str, &str)>,
+    ) -> Value {
         let (_, single) = Box::pin(invoke_via_call_tool(
             f,
             &chat_auth(f).await,
@@ -3111,6 +3126,8 @@ pub(crate) mod programs_tests {
         assert_eq!(single["isError"], true, "{single}");
         let reason = single["content"][0]["text"].as_str().unwrap();
         assert!(!reason.is_empty());
+        let ordinary = last_active_activity_json(f).await;
+        assert!(ordinary["service_outcome"]["stage"].is_string());
         let args = json!({"code":format!(
             "try {{ return await nyx.call('{name}',{input}) }} catch(e) {{ return [e.code,e.message] }}"
         )});
@@ -3121,6 +3138,16 @@ pub(crate) mod programs_tests {
             "{refused}"
         );
         assert_eq!(refused["changes"], 0);
+        let inner = last_active_activity_json(f).await;
+        assert_ne!(inner["id"], ordinary["id"]);
+        let mut expected = ordinary["service_outcome"].clone();
+        if let Some((stage, code)) = unsent {
+            assert_eq!(expected["stage"], "transport_unknown");
+            assert_eq!(expected["error_code"], "execution_failed");
+            expected["stage"] = json!(stage);
+            expected["error_code"] = json!(code);
+        }
+        assert_eq!(inner["service_outcome"], expected);
         args
     }
 
@@ -3352,7 +3379,14 @@ pub(crate) mod programs_tests {
             .expect(2)
             .mount(&fx.server)
             .await;
-        let args = caught_refusal(f, &key, "cma__update", json!({})).await;
+        let args = check_refusal(
+            f,
+            &key,
+            "cma__update",
+            json!({}),
+            Some(("connection_unavailable", "channel_platform_error")),
+        )
+        .await;
         assert_eq!(fx.server.received_requests().await.unwrap().len(), 2);
         fx.server.verify().await;
         fx.server.reset().await;

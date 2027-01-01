@@ -993,7 +993,7 @@ async fn lark_base_write_upload_busy_codes_have_three_bounded_retries_and_a_succ
 
 mod program_writes {
     use super::super::service_tool_outcome_tests::programs_tests::{
-        caught_refusal, chat_key, enable, run,
+        caught_refusal, chat_key, check_refusal, enable, run,
     };
     use super::*;
     use crate::models::lark_base_write::WriteState;
@@ -1027,6 +1027,30 @@ mod program_writes {
             .expect(times)
             .mount(&u.server)
             .await;
+    }
+
+    #[tokio::test]
+    async fn program_attachment_conflict_is_recorded_as_unsent() {
+        let _guard = uploads::byte_budget::test_guard().await;
+        let u = setup("program_attachment_conflict").await;
+        enable(&u.f).await;
+        let key = chat_key(&u.f).await;
+        let auth = authenticate(&u.f).await;
+        let mut input = args(&u.attachment_id);
+        let first = call(&u, &auth, false, input.clone()).await;
+        assert_eq!(payload(&first)["record_id"], "rec_receipt");
+        let sent = requests(&u).await.len();
+        input["fields"]["Amount"] = json!(42.34);
+        Box::pin(check_refusal(
+            &u.f,
+            &key,
+            "receipts__bitable_record_create_with_attachments",
+            input,
+            Some(("invalid_request", "conflict")),
+        ))
+        .await;
+        assert_eq!(requests(&u).await.len(), sent);
+        cleanup(u).await;
     }
 
     #[tokio::test]

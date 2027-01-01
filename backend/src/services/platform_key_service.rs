@@ -497,7 +497,14 @@ pub async fn effective_auth(
         .collection::<ServiceProviderRequirement>(REQUIREMENTS)
         .find_one(crate::services::provider_link_service::primary_requirement_filter(service))
         .await?;
-    let auth = super::unified_key_service::derive_effective_auth(service, requirement.as_ref());
+    auth_from_requirement(service, requirement.as_ref())
+}
+
+pub(super) fn auth_from_requirement(
+    service: &DownstreamService,
+    requirement: Option<&ServiceProviderRequirement>,
+) -> AppResult<(String, String)> {
+    let auth = super::unified_key_service::derive_effective_auth(service, requirement);
     if auth.0 == "none" {
         return Err(AppError::ValidationError(
             "A platform key requires a credential injection method".to_string(),
