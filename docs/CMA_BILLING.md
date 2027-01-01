@@ -611,7 +611,7 @@ the epoch at the fact's original start or the pinned epoch for a correction.
 | `namespace_mismatch` | Verify the selected epoch's producer namespace against the validated stream. |
 | `evidence_unproven` | Verify the stream fence's sequence and digest, and the completeness evidence. |
 | `lineage_invalid` | Check for partial or conflicting application rows for the current fact revision or a correction whose source references differ from the original application's. Verify predecessor heads and applications, their epoch, and the original price and provider references. |
-| `fleet_unready` | Restore strict fleet readiness and activation. |
+| `fleet_unready` | Restore the [fleet check](SECURITY_ROLLOUT_READINESS.md#entry-points-and-what-requires-a-clean-roster): v5 on every live server, activation, and separate server names or the complete declaration. |
 | `provider_unproven` | Check provider availability, the wallet and subscription binding, provider prices, and tax proof. |
 | `fact_over_buffer` | Review allocation evidence, pinned prices, tax, arithmetic bounds and buffer sizing. This hold gives no authority to pause. |
 | `debit_ineligible` | Check rollout, entitlement, wallet standing, and available credits. |
@@ -1103,10 +1103,12 @@ after writing these units does not make rollback to old readers safe.
 
 Before enabling raw Sandbox debit, include all serving API processes, standing,
 delivery and reconciliation workers and all provider balance writers
-sharing the database in the declared, drained fleet. Each process advertises
-`billing:sandbox-raw-finance-v5`. Keep debit disabled through drain and until
-fresh observations match the complete v5 roster and the capability is durably
-activated. A v4 server blocks readiness. A stored v4 activation grants no v5
+sharing the database in the rollout. Each process advertises
+`billing:sandbox-raw-finance-v5`. Keep debit disabled until every old server has
+stopped, every live server supports v5 and the capability is durably activated.
+A fleet needs no roster. Without one, two live servers with one name hold the
+work. If any server declares a roster or a drain, the complete declaration must
+match. A live v4 server blocks readiness. A stored v4 activation grants no v5
 authority. Existing meter rows, receipts and periods remain readable.
 Cursor rotation, shadow settlement, delivery and balance publication
 for marked wallets require this fleet evidence. Settlement checks readiness
@@ -1134,14 +1136,19 @@ epoch for each account and service must take effect at least ten minutes
 after durable v5 activation. A missing activation or an earlier first epoch
 pauses debit at startup, even if a later epoch uses a new producer namespace.
 
-1. Deploy v5 everywhere with debit off. Wait for the complete fleet to be
-   ready and for `billing:sandbox-raw-finance-v5` to show `activated=true`
-   in [security readiness](SECURITY_ROLLOUT_READINESS.md#reading-the-report).
+1. Deploy v5 everywhere with debit off. In
+   [security readiness](SECURITY_ROLLOUT_READINESS.md#reading-the-report), wait for
+   `billing:sandbox-raw-finance-v5` to show `serving_ready=true` without a
+   `missing_or_duplicate_replica` warning. A fleet with a declaration waits for
+   `ready=true` and `activated=true`. Nobody records the activation by hand.
 2. Only then [publish the first policy](#publishing-a-usage-policy), which
    selects the first payer. Set its effective time at or after v5 `active_since` plus ten minutes.
    Round up to a whole second if needed.
-3. Wait until the epoch is effective. With the payer selected and the low
-   limit covering the prepaid buffer, enable debit on every server.
+3. Wait until the epoch is effective. Confirm in the deployment's list of
+   servers that every one runs a version with v5, because an old server that
+   publishes nothing does not appear in the report. Repeat this after every
+   rollback. With the payer selected and the low limit covering the prepaid
+   buffer, enable debit on every server.
 4. Set the standing receiver only once debit is active everywhere.
 
 The first raw financial transaction writes the permanent
@@ -1152,7 +1159,8 @@ below the financial floor.
 Raw activation requires verified enforcement by the reviewed release controller.
 The controller must run the primary, majority-read
 `scripts/mongodb/check-sandbox-usage-rollback.js` preflight before replacing
-any image with a candidate that lacks v5, including v4. This
+any image with a candidate that lacks v5, including v4. Disable debit on every
+server first. This
 includes automatic rollback and manual recovery. The controller uses reviewed
 candidate-build capability evidence and serializes this decision with raw
 financial activation. The preflight refuses on any durable financial floor, raw

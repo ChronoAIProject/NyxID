@@ -499,7 +499,8 @@ async fn publish_observation(
 
 #[derive(Debug, Serialize)]
 pub struct Readiness {
-    /// Legacy clean-roster diagnostic and immediate-recording signal; never an admission gate.
+    /// Legacy clean-roster diagnostic and immediate-recording signal. Only raw
+    /// Sandbox finance in a fleet that declares itself uses it as a gate.
     pub ready: bool,
     pub serving_ready: bool,
     pub serving_with_roster_warnings: bool,
@@ -515,6 +516,10 @@ pub struct Readiness {
     pub platform_policy_required: bool,
     pub catalog_missing_policy: u64,
     pub catalog_explicit_empty_policy: u64,
+    #[serde(skip)]
+    declared: bool,
+    #[serde(skip)]
+    shared_name: bool,
 }
 
 /// Classify at construction, never by parsing the public diagnostic strings.
@@ -578,6 +583,18 @@ impl Blocker {
 }
 
 impl Readiness {
+    /// Money moves with recorded activation and support on every live server.
+    /// A fleet that declares itself must also match its declaration in full.
+    /// Any other fleet needs a separate name for each live server.
+    pub(crate) fn raw_finance_ready(&self) -> bool {
+        self.serving_ready
+            && if self.declared {
+                self.ready
+            } else {
+                !self.shared_name
+            }
+    }
+
     fn block(&mut self, blocker: Blocker) {
         let code = blocker.code();
         if blocker.roster_warning() {
@@ -603,6 +620,18 @@ impl Readiness {
         self.roster_warnings.sort();
         self
     }
+}
+
+/// One nonempty roster or drain assertion on any server declares the fleet.
+fn declares_fleet<'a>(
+    local: &Runtime,
+    rows: impl IntoIterator<Item = &'a SecurityReplica>,
+) -> bool {
+    !local.config.expected_replicas.is_empty()
+        || local.config.drained
+        || rows
+            .into_iter()
+            .any(|row| !row.expected_replicas.is_empty() || row.drained)
 }
 
 fn assess(
@@ -658,6 +687,19 @@ fn assess(
             blockers.insert(Blocker::UnsupportedReplica(row.instance_name.clone()));
         }
     }
+    let declared = declares_fleet(local, live.iter().copied());
+    let mut shared_name = false;
+    if !declared && capability == super::billing::sandbox_usage::fleet::CAPABILITY {
+        let mut names = BTreeSet::new();
+        for row in &live {
+            if !names.insert(&row.instance_name) {
+                shared_name = true;
+                blockers.insert(Blocker::MissingOrDuplicateReplica(
+                    row.instance_name.clone(),
+                ));
+            }
+        }
+    }
     let platform_policy_required = cutover_required
         || local.platform_policy_required
         || live.iter().any(|r| r.platform_policy_required);
@@ -690,6 +732,8 @@ fn assess(
         platform_policy_required,
         catalog_missing_policy: 0,
         catalog_explicit_empty_policy: 0,
+        declared,
+        shared_name,
     };
     for blocker in blockers {
         report.block(blocker);
@@ -886,13 +930,7 @@ impl FleetEvidence {
     ) -> AppResult<Readiness> {
         let report = self.report(db, local, capability).await?;
         // An entirely undeclared fleet is a supported default.
-        let declared = !local.config.expected_replicas.is_empty()
-            || local.config.drained
-            || self
-                .replicas
-                .iter()
-                .any(|row| !row.expected_replicas.is_empty() || row.drained);
-        if declared
+        if declares_fleet(local, &self.replicas)
             && report.serving_with_roster_warnings
             && OBSERVATIONAL.try_with(|_| ()).is_err()
         {

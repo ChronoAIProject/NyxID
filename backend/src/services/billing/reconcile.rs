@@ -913,6 +913,7 @@ impl BillingReconciler {
         let mut subscriptions: BTreeMap<String, Option<super::usage_delivery::UsageTarget>> =
             BTreeMap::new();
         let mut failures = super::recovery_batch::Failures::default();
+        let mut raw_waits = false;
         for raw in rows {
             if !continue_reconcile() {
                 break;
@@ -920,6 +921,9 @@ impl BillingReconciler {
             failures
                 .unit(async {
                     let row: UsageMeterRow = super::recovery_batch::decode(&raw)?;
+                    if raw_waits && delivery::is_raw_origin(&row) {
+                        return Ok(());
+                    }
                     if row.funding.as_ref().is_some_and(|funding| {
                         funding.settled
                             && !delivery::is_raw_origin(&row)
@@ -1022,10 +1026,17 @@ impl BillingReconciler {
                     let event = super::usage_delivery::event(&receipt);
                     let attempt =
                         delivery::is_raw_origin(&row).then(|| uuid::Uuid::new_v4().to_string());
-                    if let Some(token) = &attempt
-                        && !delivery::start(&self.db, &raw, &row, &receipt, token).await?
-                    {
-                        return Ok(());
+                    if let Some(token) = &attempt {
+                        match delivery::start(&self.db, &raw, &row, &receipt, token).await {
+                            Ok(true) => {}
+                            Ok(false) => return Ok(()),
+                            Err(error @ AppError::SecurityReadinessUnavailable) => {
+                                tracing::warn!(%error, "Raw Sandbox delivery waits for fleet readiness");
+                                raw_waits = true;
+                                return Ok(());
+                            }
+                            Err(error) => return Err(error),
+                        }
                     }
                     let result = lago.record_event(&event).await;
                     if let (Some(token), Err(error)) = (&attempt, &result) {

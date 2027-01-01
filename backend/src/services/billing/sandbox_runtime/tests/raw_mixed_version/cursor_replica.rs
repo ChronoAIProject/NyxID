@@ -27,7 +27,7 @@ pub(super) fn add_sibling(event: &mut Value) {
     event["facts"].as_array_mut().unwrap().push(sibling);
 }
 
-fn identity(name: &str) -> ReplicaIdentity {
+pub(super) fn identity(name: &str) -> ReplicaIdentity {
     ReplicaIdentity {
         instance_name: name.into(),
         generation_id: Uuid::new_v4().to_string(),
