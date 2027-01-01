@@ -183,12 +183,46 @@ it("uses the erased flag for missing history and refuses verification for a chan
   expect(screen.queryByText("null")).toBeNull();
   fireEvent.click(button("Verify history"));
   expect(await screen.findByText("The history does not match.")).toBeVisible();
+  const problem = screen.getByText("Hash differs");
+  expect(problem.closest("details")).toHaveAttribute("open");
+  expect(problem).toBeVisible();
   fireEvent.click(button("Verify history"));
   expect(await screen.findByText("The run changed. Verify it again.")).toBeVisible();
   current.graph.run!.head++;
   rerender(ui());
   expect(screen.getByRole("alert")).toHaveTextContent("Reload");
   expect(screen.queryByText("Verify history")).toBeNull();
+});
+
+it("summarizes a matching history and lets the reader expand the checked entries", async () => {
+  const rows = sample();
+  const current = rows.runs[1]!;
+  current.info.head.number = current.graph.run!.head = 18;
+  const entries = Array.from({ length: 18 }, (_, i) => ({ number: i + 1, result: "follows" }));
+  const source = { ...service(), data: { ...rows, current, recent: [] },
+    verify: async () => ({ ok: true, head: current.info.head, entries }) };
+  render(<WorkflowPages {...props} page={{ run: current.info.work_item_id }} service={source} />);
+  await userEvent.click(button("Verify history"));
+  const summary = screen.getByText("The history matches. 18 entries checked.");
+  expect(screen.getByText("#18 · Matches")).not.toBeVisible();
+  await userEvent.click(summary);
+  expect(screen.getByText("#18 · Matches")).toBeVisible();
+});
+
+it.each([
+  ["en", "1 order · 1 awaiting an answer"],
+  ["zh-CN", "已执行 1 条指令 · 1 条等待答复"],
+  ["zh-TW", "已執行 1 道指令 · 1 道等待答覆"],
+] as const)("counts a single order in %s", async (locale, line) => {
+  await appI18n.changeLanguage(locale);
+  try {
+    const rows = sample();
+    const current = rows.runs[0]!;
+    current.info.steps.ordered = 1;
+    render(<WorkflowPages {...props} page={{ run: current.info.work_item_id }}
+      service={{ ...service(), data: { ...rows, current, recent: [] } }} />);
+    expect(screen.getByText(line, { exact: false })).toBeVisible();
+  } finally { await appI18n.changeLanguage("en"); }
 });
 
 it("marks each promise separately when the version mixes proof and author statements", () => {
@@ -301,7 +335,7 @@ it("requires verification coverage from entry one through the current head, with
   for (const list of [[], [1, 2], [1, 1, 3], [1, 2, 4], [1, 2, 3]]) {
     numbers = list;
     await userEvent.click(button("Verify history"));
-    expect(!!screen.queryByText("The history matches.")).toBe(list.length === 3 && list.join() === "1,2,3");
+    expect(!!screen.queryByText(/^The history matches\./)).toBe(list.length === 3 && list.join() === "1,2,3");
   }
 });
 
