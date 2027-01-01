@@ -958,10 +958,12 @@ describe("workspace setup requests", () => {
       ...(limit && { limit_refused: true }),
     }, { operation: "createTrigger", status: "not_sent", body: {} }];
     await open(path);
-    expect(await screen.findByText(/earlier requests took effect/i)).toBeVisible();
-    expect(screen.getByText(/later requests were not sent/i)).toBeVisible();
-    expect(screen.getByText(/app can send a new list/i)).toBeVisible();
-    expect(!!screen.queryByText(/workspace settings/i)).toBe(limit);
+    const notice = await screen.findByText(/earlier requests took effect/i);
+    expect(notice).toBeVisible();
+    expect(notice).toHaveTextContent(/later requests were not sent/i);
+    expect(notice).toHaveTextContent(/app can send a new list/i);
+    if (limit) expect(notice).toHaveTextContent(/can’t raise or remove a limit.*workspace settings/i);
+    else expect(notice).not.toHaveTextContent(/workspace settings/i);
     expect(screen.queryByText("On")).toBeNull();
   });
 
