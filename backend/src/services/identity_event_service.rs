@@ -251,8 +251,10 @@ fn invalid() -> AppError {
 pub(crate) async fn revoke_consents(
     db: &Database,
     tx: &mut ClientSession,
-    filter: Document,
+    client_id: &str,
 ) -> AppResult<()> {
+    super::key_service::client_keys::withdraw(db, tx, None, Some(client_id)).await?;
+    let filter = doc! {"client_id":client_id};
     let targets = receivers(db, tx).await?;
     removed_rows(
         db,
@@ -267,6 +269,8 @@ pub(crate) async fn revoke_consents(
 // Acceptance is the authority change. Physical cleanup can take place
 // later and must not need to reconstruct revocations from erased records.
 pub(crate) async fn erasure(db: &Database, tx: &mut ClientSession, user_id: &str) -> AppResult<()> {
+    // The ordinary key revocation already emits an event for these rows.
+    super::key_service::client_keys::withdraw(db, tx, Some(user_id), None).await?;
     let targets = receivers(db, tx).await?;
     removed_rows(
         db,

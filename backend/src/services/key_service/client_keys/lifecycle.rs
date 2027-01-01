@@ -1,0 +1,108 @@
+use super::*;
+
+pub(crate) async fn first_use(db: &Database, observed: &ApiKey) -> AppResult<()> {
+    transaction_service::run_db_only(db, &(db, observed), |tx, (db, observed)| {
+        Box::pin(async move {
+            let denied = || AppError::Unauthorized("Invalid API key".into());
+            let at = now();
+            let current = latest(db, tx, &ownership(observed)?.slot)
+                .await?
+                .ok_or_else(denied)?;
+            if current.id != observed.id
+                || !current.is_active
+                || current.expires_at.is_none_or(|t| t <= at)
+            {
+                return Err(denied());
+            }
+            let app = ownership(&current)?;
+            if app.confirmed_at.is_some() {
+                return Ok(());
+            }
+            // This is a use of an already issued key. The switch gates issuance.
+            // Serialize with withdrawal even if no predecessor exists.
+            let result = db
+                .collection::<Consent>(CONSENTS)
+                .update_one(
+                    doc! {"user_id":&current.user_id,"client_id":&app.client_id},
+                    doc! {"$set":{"issuance_fence":Uuid::new_v4().to_string()}},
+                )
+                .session(&mut *tx)
+                .await?;
+            if result.matched_count != 1 {
+                return Err(denied());
+            }
+            confirm(db, tx, &current, at).await?;
+            if let Some(id) = &app.predecessor_id {
+                let old = predecessor(db, tx, &current, id).await?;
+                let deadline = at + Duration::minutes(10);
+                if old.is_active && old.expires_at.is_none_or(|t| t > deadline) {
+                    key_mutations::update_one(
+                        db,
+                        doc! {"_id":id,"is_active":true},
+                        doc! {"$set":{"expires_at":bson::DateTime::from_chrono(deadline)}},
+                        Some(&mut *tx),
+                    )
+                    .await?;
+                }
+            }
+            audit(db, tx, &current, "client_key_first_used", None).await
+        })
+    })
+    .await
+}
+
+/// Expiry itself is enforced by credential validation. Only retire rows
+/// with a confirmed successor. Sleeping keys remain renewable after expiry.
+pub(crate) async fn expire_overlaps(db: &Database) -> AppResult<()> {
+    let mut cursor=db.collection::<ApiKey>(API_KEYS).aggregate(vec![
+        doc!{"$match":{"is_active":true,"client_ownership.client_id":{"$type":"string"},"expires_at":{"$lte":bson::DateTime::now()}}},
+        doc!{"$project":{"_id":1}},
+        doc!{"$lookup":{"from":API_KEYS,"localField":"_id","foreignField":"client_ownership.slot",
+          "pipeline":[{"$match":{"client_ownership.slot":{"$type":"string"},"client_ownership.confirmed_at":{"$ne":null}}},{"$project":{"_id":1}}],"as":"confirmed"}},
+        doc!{"$match":{"confirmed.0":{"$exists":true}}},doc!{"$limit":64}
+    ]).await?;
+    while let Some(row) = cursor.try_next().await? {
+        let id = row.get_str("_id").map_err(|_| inconsistent())?;
+        transaction_service::run_db_only(db,&(db,id),|tx,(db,id)|Box::pin(async move{
+            if let Some(key)=db.collection::<ApiKey>(API_KEYS).find_one(doc!{"_id":*id,"is_active":true,"expires_at":{"$lte":bson::DateTime::now()}}).session(&mut *tx).await?
+                && let Some(last)=latest(db,tx,id).await?
+                && ownership(&last)?.confirmed_at.is_some(){
+                end(db,tx,&key).await?;
+            }
+            Ok(())
+        })).await?;
+    }
+    Ok(())
+}
+
+/// The caller owns the revocation transaction. The active set shrinks on
+/// each pass, including when ending a key also retires a pending attempt.
+pub(crate) async fn withdraw(
+    db: &Database,
+    tx: &mut ClientSession,
+    user: Option<&str>,
+    client: Option<&str>,
+) -> AppResult<()> {
+    if user.is_none() && client.is_none() {
+        return Err(inconsistent());
+    }
+    let mut filter = doc! {"is_active":true,"client_ownership.client_id":{"$type":"string"}};
+    if let Some(id) = client {
+        filter.insert("client_ownership.client_id", id);
+    }
+    if let Some(id) = user {
+        filter.insert("user_id", id);
+    }
+    while let Some(key) = db
+        .collection::<ApiKey>(API_KEYS)
+        .find_one(filter.clone())
+        .session(&mut *tx)
+        .await?
+    {
+        if ownership(&key)?.ended_at.is_some() {
+            return Err(inconsistent());
+        }
+        end(db, tx, &key).await?;
+    }
+    Ok(())
+}

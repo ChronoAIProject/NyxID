@@ -408,3 +408,132 @@ async fn workers_with_same_attempt_then_two_and_three_serialize() {
     f.active(2).await;
     f.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn observe_does_not_confirm_and_first_use_keeps_old_for_nine_but_not_eleven_minutes() {
+    let f = Fixture::new().await;
+    let (id, secret) = issued(f.renew(1).await);
+    observe_api_key(&f.db, &secret).await.unwrap();
+    assert!(ownership(&f.row(&id).await).unwrap().confirmed_at.is_none());
+    validate_api_key(&f.db, &secret).await.unwrap();
+    let at = ownership(&f.row(&id).await).unwrap().confirmed_at.unwrap();
+    let expiry = f.row(&f.old.id).await.expires_at.unwrap();
+    assert_eq!(expiry, at + Duration::minutes(10));
+    validate_api_key(&f.db, &secret).await.unwrap();
+    assert_eq!(f.row(&f.old.id).await.expires_at, Some(expiry));
+    assert!(matches!(f.renew(2).await, Reply::AlreadyConfirmed { .. }));
+    // Shift the stored deadline relative to the real validation clock.
+    for elapsed in [9, 11] {
+        let remaining = expiry - (at + Duration::minutes(elapsed));
+        key_mutations::update_one(
+            &f.db,
+            doc! {"_id":&f.old.id},
+            doc! {"$set":{"expires_at":bson::DateTime::from_chrono(now()+remaining)}},
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            validate_api_key(&f.db, &f.old.full_key).await.is_ok(),
+            elapsed == 9
+        );
+    }
+    expire_overlaps(&f.db).await.unwrap();
+    assert!(!f.row(&f.old.id).await.is_active);
+    f.active(1).await;
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn first_use_never_extends_expiry_and_explicit_confirmation_ends_overlap() {
+    let f = Fixture::new().await;
+    let (id, secret) = issued(f.renew(1).await);
+    let expiry = now() + Duration::minutes(2);
+    key_mutations::update_one(
+        &f.db,
+        doc! {"_id":&f.old.id},
+        doc! {"$set":{"expires_at":bson::DateTime::from_chrono(expiry)}},
+        None,
+    )
+    .await
+    .unwrap();
+    validate_api_key(&f.db, &secret).await.unwrap();
+    assert_eq!(f.row(&f.old.id).await.expires_at, Some(expiry));
+    assert!(matches!(
+        f.call(Operation::Confirm(id)).await,
+        Reply::Confirmed
+    ));
+    assert!(validate_api_key(&f.db, &f.old.full_key).await.is_err());
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn first_use_and_replacement_cannot_both_win() {
+    let f = Fixture::new().await;
+    let (id, secret) = issued(f.renew(1).await);
+    let (used, renewed) = tokio::join!(validate_api_key(&f.db, &secret), f.renew(2));
+    match renewed {
+        Reply::AlreadyConfirmed { id: actual, .. } => {
+            assert!(used.is_ok());
+            assert_eq!(id, actual);
+        }
+        Reply::Issued { .. } => {
+            assert!(matches!(used, Err(AppError::Unauthorized(_))));
+            assert!(!f.row(&id).await.is_active);
+        }
+        _ => panic!("expected confirmation or replacement"),
+    }
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn withdrawal_and_renewal_leave_no_client_or_child_key() {
+    let f = Fixture::new().await;
+    let child_id = Uuid::new_v4().to_string();
+    let secret = api_key_credential_service::generate_secret();
+    let mut tx = transaction_service::begin_journaled(&f.db).await.unwrap();
+    api_key_credential_service::issue(
+        &f.db,
+        &f.row(&f.old.id).await,
+        &child_id,
+        &Uuid::new_v4().to_string(),
+        "child",
+        now() + Duration::days(1),
+        &secret,
+        &mut tx,
+    )
+    .await
+    .unwrap();
+    transaction_service::commit(&mut tx).await.unwrap();
+    let (renewed, revoked) = tokio::join!(
+        f.renew(1),
+        consent_service::revoke_consent(&f.db, &f.user, &f.client.id)
+    );
+    revoked.unwrap();
+    assert!(matches!(renewed, Reply::Issued { .. } | Reply::KeyEnded));
+    f.active(0).await;
+    let child =
+        f.db.collection::<ApiKeyCredential>(API_KEY_CREDENTIALS)
+            .find_one(doc! {"_id":child_id})
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        child.revoked_reason,
+        Some(CredentialRevokedReason::ParentRevoked)
+    );
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn bulk_withdrawal_does_not_depend_on_an_event_receiver() {
+    let f = Fixture::new().await;
+    issued(f.renew(1).await);
+    let mut tx = transaction_service::begin_journaled(&f.db).await.unwrap();
+    crate::services::identity_event_service::revoke_consents(&f.db, &mut tx, &f.client.id)
+        .await
+        .unwrap();
+    transaction_service::commit(&mut tx).await.unwrap();
+    f.active(0).await;
+    f.db.drop().await.unwrap();
+}

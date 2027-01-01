@@ -1361,12 +1361,8 @@ async fn apply_client_update(
                         .and_then(|set| set.get_bool("is_active").ok())
                         == Some(false)
                     {
-                        super::identity_event_service::revoke_consents(
-                            db,
-                            session,
-                            doc! {"client_id":&client_id},
-                        )
-                        .await?;
+                        super::identity_event_service::revoke_consents(db, session, &client_id)
+                            .await?;
                         for collection in [CONSENTS, REFRESH_TOKENS, AUTH_CODES] {
                             db.collection::<bson::Document>(collection)
                                 .delete_many(doc! {"client_id":&client_id})

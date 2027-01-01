@@ -251,7 +251,7 @@ impl Request<'_> {
                 })
             }
             Operation::Confirm(_) => {
-                confirm(db, tx, &key).await?;
+                confirm(db, tx, &key, now()).await?;
                 if let Some(old_id) = &own.predecessor_id {
                     let old = predecessor(db, tx, &key, old_id).await?;
                     end(db, tx, &old).await?;
@@ -411,12 +411,17 @@ async fn predecessor(
         .session(tx).await?.ok_or_else(inconsistent)
 }
 
-async fn confirm(db: &Database, tx: &mut ClientSession, key: &ApiKey) -> AppResult<()> {
+async fn confirm(
+    db: &Database,
+    tx: &mut ClientSession,
+    key: &ApiKey,
+    at: DateTime<Utc>,
+) -> AppResult<()> {
     if ownership(key)?.confirmed_at.is_none() {
         let changed = key_mutations::update_one(
             db,
             doc! {"_id":&key.id,"is_active":true,"client_ownership.confirmed_at":null},
-            doc! {"$set":{"client_ownership.confirmed_at":bson::DateTime::now()}},
+            doc! {"$set":{"client_ownership.confirmed_at":bson::DateTime::from_chrono(at)}},
             Some(tx),
         )
         .await?;
@@ -515,6 +520,10 @@ async fn audit(
         &audit_service::AuditActor{user_id:key.user_id.clone(),ip_address:None,user_agent:None,api_key_id:None,api_key_name:None},
         event,json!({"client_id":own.client_id,"token_client_id":token_client,"key_id":key.id,"predecessor_id":own.predecessor_id,"attempt":own.attempt})).await
 }
+
+mod lifecycle;
+pub(super) use lifecycle::first_use;
+pub(crate) use lifecycle::{expire_overlaps, withdraw};
 
 #[cfg(test)]
 pub(crate) mod tests;

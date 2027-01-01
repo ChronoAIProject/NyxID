@@ -1949,6 +1949,12 @@ async fn server_run(cli: Cli) {
             {
                 tracing::warn!("Approval expiry task error: {e}");
             }
+            if services::key_service::client_keys::expire_overlaps(&db_for_expiry)
+                .await
+                .is_err()
+            {
+                tracing::warn!("Client key overlap cleanup will retry");
+            }
         }
     });
 

@@ -893,6 +893,7 @@ async fn revoke_consent_in_session(
     if deleted.deleted_count == 0 {
         return Err(AppError::ConsentNotFound);
     }
+    super::key_service::client_keys::withdraw(db, session, Some(user_id), Some(client_id)).await?;
     identity::emit(
         db,
         session,

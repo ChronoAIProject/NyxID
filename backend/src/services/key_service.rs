@@ -1918,6 +1918,13 @@ pub(crate) async fn validate_api_key_for_channel(
 ) -> AppResult<(String, ApiKey, Option<String>)> {
     let (user_id, key, credential_id) =
         observe_api_key_for_channel(db, raw_key, exact_channel_reply).await?;
+    if key
+        .client_ownership
+        .as_ref()
+        .is_some_and(|app| app.confirmed_at.is_none())
+    {
+        client_keys::first_use(db, &key).await?;
+    }
     // Update last_used_at
     let now = Utc::now();
     key_mutations::update_one(
