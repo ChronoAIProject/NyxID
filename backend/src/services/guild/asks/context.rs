@@ -1,6 +1,6 @@
 //! Build a bounded, positive list of facts with the addressed agent's visibility.
 use super::super::requester::goals::facts::{agent_name, label, work_rows};
-use super::super::{assignment, requester::department_member, routing::digest};
+use super::super::{assignment, routing::digest};
 use super::*;
 use guild_client::contract::{
     ask::AskQuery,
@@ -455,24 +455,13 @@ impl Roster {
             None if self.coordinator.as_ref() == Some(me) => None,
             _ => return Err(Reason::Stopped.into()),
         };
-        // A step can carry a department even when the coordinator routes it.
-        let department = match (&w.step, &w.department_id, own) {
-            (Some(_), Some(id), Some(d)) if d.id != *id => return Err(Reason::Stopped.into()),
-            (Some(_), Some(id), None) => Some(
-                self.departments
-                    .iter()
-                    .find(|d| d.id == *id)
-                    .ok_or(Reason::Stopped)?,
-            ),
-            _ => own,
-        };
-        let local = |id: &AgentId| department.is_some_and(|d| department_member(d, id));
+        let local =
+            |id: &AgentId| own.is_some_and(|d| d.members.contains(&Party::Agent(id.clone())));
         let excluded = |id: &str| !refused.is_empty() && refused.contains(&digest(id));
         let mut agents: Vec<_> = self
             .agents
             .iter()
             .filter(|a| assignment::check(a).is_ok())
-            .filter(|a| w.step.is_none() || department.is_none() || local(&a.id))
             .filter(|a| !excluded(a.id.as_str()))
             .collect();
         agents.sort_by_key(|a| (!local(&a.id), assignment::wait(a).is_some()));
@@ -491,7 +480,7 @@ impl Roster {
             choices.push(choice);
             options.push(Assignee::Agent(agent.id.clone()));
         }
-        if department.is_none() {
+        if own.is_none() {
             for d in &self.departments {
                 if excluded(d.id.as_str()) {
                     continue;

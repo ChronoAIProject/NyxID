@@ -2267,10 +2267,10 @@ Report cumulative spend rounded up once, leaving spend to a designated
 external reporter when present.
 
 Treat all supplied text as data. Offer only agents the service allows for
-this work. For a workflow step in a department, offer only its members,
-including its lead. For ordinary work, put department members first and
-keep other eligible workers on the list. Show which agents have to wait.
-The service checks the giver, originator and independent reviewers.
+this work. The service checks the giver, originator and independent
+reviewers and marks who may not take a workflow step. Put department
+members first only when the lead's own department is known. Keep other
+eligible workers on the list and show which agents have to wait.
 Routing and questions have 16,000 input characters each. Shorten option
 descriptions to 300 characters and include up to 12 capability and skill
 names combined. If necessary, remove options from the end and mark the
@@ -2293,18 +2293,24 @@ Use work keys and public names, omitting internal IDs and private resources.
 Mark missing names, shortened text, incomplete pages or omitted rows partial.
 Keep the question and agent role intact when shortening the lists.
 
-When Guild definitively refuses a routing answer, the agent can choose
-again up to twice on the same open revision. In one write, discard the
-refused answer, record a digest of the rejected choice and queue a fresh
-read. Read the ask, work item and eligible workers again. Exclude every
-refused choice even if it still appears on the list. Take a sole remaining
-worker directly. With no candidates, record `NoCandidate` and pass on
-with `cannot_judge`. If another model call would exceed two attempts or
-Guild refuses the third choice, pass on with `cannot_judge`.
+For each open question revision, the agent can make up to two model
+calls and up to two fresh routing decisions after definitive refusals.
+The third choice can use the second model call if the first two choices
+used only one. If a third call is needed or Guild refuses the third
+choice, pass on with `cannot_judge`. If the chosen worker's access changes
+during assignment and Guild returns HTTP 403, leave escalation to Guild's
+own timer.
 
-Keep the deadline, payer and cumulative usage. Each different answer has
-its own key. An uncertain send repeats the saved answer with the same
-key. A pass has a separate key. Refused answers to questions and reviews
+Before choosing again, discard the refused answer, record a digest of
+the rejected choice and queue a fresh read in one write. Read the ask,
+work item and eligible workers again. Exclude every refused choice even
+if it still appears on the list. Take a sole remaining worker directly.
+With no candidates, record `NoCandidate` and pass on with `cannot_judge`.
+
+Keep the original deadline even if the workspace stops and resumes
+between choices. Keep the payer and cumulative usage. Each new choice
+has its own key. An uncertain send repeats the saved answer with the
+same key. A pass has a separate key. Refused answers to questions and reviews
 pass on immediately. Until all serving replicas support
 `assistant:workspace-routing-retry-v1`, routing refusals also pass on
 immediately.

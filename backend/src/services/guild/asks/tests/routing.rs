@@ -169,23 +169,63 @@ async fn refused_only_worker_leaves_no_candidate() {
 }
 
 #[tokio::test]
-async fn only_workflow_steps_are_limited_to_department_members() {
-    scenario(async |mut c| {
-        for n in 1..=2 {
-            c.event["revision"] = json!(n);
-            c.routing(3, false);
-            if n == 2 {
-                step(&c, n);
+async fn step_offers_the_child_role_holder_and_excludes_unapproved_parent_members() {
+    scenario(async |c| {
+        c.routing(3, false);
+        step(&c, 1);
+        let holder = format!("agt_{:026}", 3);
+        {
+            let mut data = c.stub.ask_data.lock().unwrap();
+            let agents = data
+                .get_mut(&format!("/v1/workspaces/{}/agents", id("wsp")))
+                .unwrap();
+            // Only Worker 3, in a child department, holds the role for this step.
+            for agent in agents["items"].as_array_mut().unwrap() {
+                if agent["id"] == holder {
+                    agent["department_ids"] = json!([format!("dep_{:026}", 2)]);
+                    agent["department_count"] = json!(1);
+                } else {
+                    agent["may_start"] =
+                        json!({"allowed":false,"obstacles":["not_approved_for_step"]});
+                }
             }
-            c.push(n).await;
-            c.run().await;
         }
+        c.push(1).await;
+        c.run().await;
+        assert_eq!(*c.stub.start_queries.lock().unwrap(), [id("wrk")]);
         let calls = generated();
-        assert_eq!(calls[0]["options"].as_array().unwrap().len(), 3);
-        let offers = calls[1]["options"].as_array().unwrap();
+        let offers = calls[0]["options"].as_array().unwrap();
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0]["agent"], "Worker 3");
+        assert_eq!(offers[0]["own_department"], false);
+        assert_eq!(sent(&c)[0]["answer"]["assignee"]["id"], holder);
+        c.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn coordinator_routes_a_returned_step_after_its_department_is_archived() {
+    scenario(async |c| {
+        c.routing(2, true);
+        step(&c, 1);
+        {
+            let path = format!("/v1/workspaces/{}", id("wsp"));
+            let mut data = c.stub.ask_data.lock().unwrap();
+            data.get_mut(&format!("{path}/work-items/{}", id("wrk")))
+                .unwrap()["department_id"] = json!(id("dep"));
+            data.get_mut(&format!("{path}/departments")).unwrap()["items"][0]["state"] =
+                json!("archived");
+        }
+        c.push(1).await;
+        c.run().await;
+        let calls = generated();
+        let offers = calls[0]["options"].as_array().unwrap();
         assert_eq!(offers.len(), 2);
         assert_eq!(offers[0]["agent"], "Worker 2");
         assert_eq!(offers[1]["agent"], "Worker 1");
+        assert!(offers.iter().all(|a| a["own_department"] == false));
+        assert_eq!(sent(&c)[0]["answer"]["assignee"]["id"], other());
         c.close().await;
     })
     .await;
@@ -216,7 +256,7 @@ async fn refused_questions_and_reviews_pass_immediately() {
         assert_eq!(generated().len(), 2);
         let writes = sent(&c);
         assert_eq!(writes.len(), 4);
-        for pair in writes.chunks_exact(2) {
+        for pair in writes.as_chunks::<2>().0 {
             assert!(pair[0].get("answer").is_some());
             assert_eq!(pair[1]["reason"], "cannot_judge");
             assert_ne!(pair[0]["key"], pair[1]["key"]);
