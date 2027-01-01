@@ -84,6 +84,10 @@ function section(missing: Missing, ...queries: Result[]) {
 }
 export type Section = ReturnType<typeof section>;
 
+export type ListAction =
+  | { kind: "load" | "search"; load: () => void }
+  | { kind: "loading" | "searching"; load?: never };
+
 export type WorkflowService = {
   board?: Board;
   member?: string | null;
@@ -96,7 +100,9 @@ export type WorkflowService = {
   directory?: Section;
   versions?: Section;
   library?: Section;
-  pages?: { load: () => void; loading?: boolean; search?: boolean }[];
+  directoryMore?: ListAction;
+  recentMore?: ListAction;
+  pages?: { load: () => void; loading: boolean }[];
   data?: WorkflowData;
   error?: WorkflowError;
   retry: () => void;
@@ -113,20 +119,23 @@ export type ListQuery<T> = Pick<ReturnType<typeof useWorkspacePages<T>>,
 // A cursor can lead to an empty page or a page of ordinary tasks. Look ahead
 // for a matching row, but never scan a whole workspace in the background.
 export function useWorkflowList<T>(query: ListQuery<T>, enabled: boolean, matches?: (row: T) => boolean) {
-  const [shown, show] = useState(1);
+  const [searchFrom, setSearchFrom] = useState(0);
   const pages = (query.data?.pages ?? []).map(p => matches ? p.items.filter(matches) : p.items);
-  const visible = Math.max(shown, pages.findIndex(rows => rows.length > 0) + 1);
+  const match = pages.findIndex((rows, index) => index >= searchFrom && rows.length > 0);
+  const visible = Math.max(1, searchFrom, match + 1);
   const next = pages.findIndex((rows, index) => index >= visible && rows.length > 0);
   const { fetchNextPage, isFetching } = query;
-  const lookAhead = enabled && next < 0 && query.hasNextPage && !query.isError;
-  const search = lookAhead && pages.length >= visible + 5;
+  const active = enabled && !query.isError;
+  const lookAhead = active && next < 0 && query.hasNextPage;
+  const paused = lookAhead && pages.length >= visible + 5;
   useEffect(() => {
-    if (lookAhead && !search && !isFetching) void fetchNextPage({ cancelRefetch: false });
-  }, [lookAhead, search, isFetching, pages.length, fetchNextPage]);
-  return {
-    rows: pages.slice(0, visible).flat(),
-    more: enabled && !query.isError && (next >= 0 || search) ? [{ load: () => show(search ? pages.length : next + 1), search }] : [],
-  };
+    if (lookAhead && !paused && !isFetching) void fetchNextPage({ cancelRefetch: false });
+  }, [lookAhead, paused, isFetching, pages.length, fetchNextPage]);
+  let more: ListAction | undefined;
+  if (active && next >= 0) more = { kind: "load", load: () => setSearchFrom(next) };
+  else if (paused) more = { kind: "search", load: () => setSearchFrom(pages.length) };
+  else if (lookAhead && match < 0) more = { kind: searchFrom ? "searching" : "loading" };
+  return { rows: pages.slice(0, visible).flat(), more };
 }
 
 function candidates(members: z.infer<typeof member>[], agents: z.infer<typeof agent>[],
@@ -228,7 +237,7 @@ export function useWorkflows(board: Board, page: Page, work: Item[], organizatio
     (runId && title.isSuccess && title.data.id !== runId);
   const authorityGuard = guard(board, true);
   return {
-    pages: [...directory.more, ...pages], board, questions: section("unavailable", waits),
+    pages, directoryMore: directory.more, board, questions: section("unavailable", waits),
     directory: section("unavailable", contracts), library: section("unavailable", library),
     versions: section("workflow", versions), roster: section("unavailable", agents, members, departments),
     history: section("run", history), title: section("run", title), runVersion: runVersion.state,

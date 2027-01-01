@@ -8,7 +8,7 @@ import { useUiTranslation, translateUi as t } from "@/i18n/use-ui-translation";
 import { retryWorkspaceRead, useWorkspaceRead, useWorkspaceStream, type Board, type LiveState, type WorkspacePages } from "@/hooks/use-assistant-workspaces";
 import { ApiError } from "@/lib/api-error";
 import type { Item } from "@/schemas/assistant_workspaces";
-import { fromLibrary, retryable, workflowError, workflowMessage, useWorkflowList, useWorkflows, type ListQuery, type Page, type Recent, type WorkflowAction, type WorkflowData, type WorkflowService } from "@/hooks/use-workflows";
+import { fromLibrary, retryable, workflowError, workflowMessage, useWorkflowList, useWorkflows, type ListAction, type ListQuery, type Page, type Recent, type WorkflowAction, type WorkflowData, type WorkflowService } from "@/hooks/use-workflows";
 import { version as versionSchema, approved, hasProof, provenPromises, knownStep, knownInput, supported, type Candidate, type Version, type Workflow } from "@/schemas/workspace-contracts";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { NativeSelect } from "@/components/ui/native-select";
@@ -26,11 +26,27 @@ const row = `${ASSISTANT_ROW_PRESS} flex w-full items-center gap-3 p-4 text-left
 const hint = "type-secondary text-muted-foreground";
 const versionName = (number: number) => t("Version {{number}}", { number });
 
-function RecentRuns({ runs, open, state, from }: { from?: Page; runs: Recent[]; open: Open; state: WorkflowService["recent"] }) {
+function ListFooter({ list, empty, more }: { list: "workflows" | "runs"; empty: boolean; more?: ListAction }) {
+  if (!more) return empty && <p className={list === "runs" ? hint : ASSISTANT_QUIET_BOX}>
+    {list === "runs" ? t("No recent runs.") : t("No workflows in this workspace yet.")}
+  </p>;
+  if (more.kind === "loading") return <p role="status" className={hint}>{t("Loading…")}</p>;
+  return <>
+    {empty && more.kind === "search" && <p role="status" className={hint}>
+      {list === "runs" ? t("No runs found so far. There are more pages to check.")
+        : t("No workflows found so far. There are more pages to check.")}
+    </p>}
+    <Button variant="quiet" isLoading={more.kind === "searching"} onClick={more.load}>
+      {more.kind === "load" ? t("Load more") : t("Check for more results")}
+    </Button>
+  </>;
+}
+
+function RecentRuns({ runs, open, state, more, from }: { from?: Page; runs: Recent[]; open: Open; state: WorkflowService["recent"]; more?: ListAction }) {
   return <section className="min-w-0 space-y-3">
     <h3 className="type-assistant-row-title">{t("Recent runs")}</h3>
     <SectionState section={state} label={t("Recent runs")} />
-    {runs.length ? <div className={ASSISTANT_LIST}>
+    {!!runs.length && <div className={ASSISTANT_LIST}>
       {runs.map(r => <button type="button" className={row} key={r.work_item_id} data-workflow-row={r.work_item_id}
         onClick={() => open({ ...from, run: r.work_item_id })}>
         <span className="min-w-0 flex-1">
@@ -39,7 +55,8 @@ function RecentRuns({ runs, open, state, from }: { from?: Page; runs: Recent[]; 
         </span>
         <ChevronRight className="size-4 shrink-0 text-faint" />
       </button>)}
-    </div> : !state && <p className={hint}>{t("No recent runs.")}</p>}
+    </div>}
+    {!state && <ListFooter list="runs" empty={!runs.length} more={more} />}
   </section>;
 }
 
@@ -245,7 +262,7 @@ function Detail({ service, version: v, contract: c, access, open, page, drafts, 
       </div>
       <div className="min-w-0 space-y-4">
         <Promises template={template} version={v} people={people} />
-        {c && <RecentRuns from={{ ...page, version: v.number }} state={service.recent} runs={recent.filter(r => r.contract_id === c.id)} open={open} />}
+        {c && <RecentRuns from={{ ...page, version: v.number }} state={service.recent} more={service.recentMore} runs={recent.filter(r => r.contract_id === c.id)} open={open} />}
         <Rules template={template} version={v} people={people} valid={valid} />
       </div>
     </div>
@@ -366,7 +383,7 @@ function WorkflowContent({ service, page, open, access, workspace, live }: PageP
     </div>
     {!!service.pages?.length && <Button variant="quiet" isLoading={service.pages.some(q => q.loading)}
       onClick={() => service.pages?.forEach(q => q.load())}>
-      {service.pages.every(q => q.search) ? t("Check for more results") : t("Load more")}
+      {t("Load more")}
     </Button>}
     {page.run ? current && current.info.work_item_id === page.run
       ? <RunPage key={page.run} step={page.step} onStep={step => open({ ...page, step })} service={service} current={current} workspace={workspace} people={data.people} /> : unavailable
@@ -378,10 +395,10 @@ function WorkflowContent({ service, page, open, access, workspace, live }: PageP
           <div className="min-w-0 space-y-4">
             <p className="type-body text-muted-foreground">{t("See how work moves from one step to the next before you start.")}</p>
             <SectionState section={service.directory} label={t("Workflows")} />
-            {!service.directory && !contracts.length && <p className={ASSISTANT_QUIET_BOX}>{t("No workflows in this workspace yet.")}</p>}
             {!!contracts.length && <div className={ASSISTANT_LIST}>
               {contracts.map(c => <WorkflowRow library={library} key={c.id} workflow={c} versions={versions} open={open} board={service.board} />)}
             </div>}
+            {!service.directory && <ListFooter list="workflows" empty={!contracts.length} more={service.directoryMore} />}
             <SectionState section={service.library} label={t("Templates you can add")} />
             {!!library.length && <section className="space-y-3 pt-2">
               <h3 className="type-assistant-row-title">{t("Templates you can add")}</h3>
@@ -394,7 +411,7 @@ function WorkflowContent({ service, page, open, access, workspace, live }: PageP
               </div>
             </section>}
           </div>
-          <RecentRuns state={service.recent} runs={recent} open={open} />
+          <RecentRuns state={service.recent} more={service.recentMore} runs={recent} open={open} />
         </div>
       </>}
   </section>;
@@ -439,10 +456,9 @@ export default function Workflows({ board, role, member, writable, work, initial
     if (!step) target.focus();
   });
   if (live === "refused") return <p role="alert">{t("You don’t have access to this workspace or action.")}</p>;
-  const pages = [...(service.pages ?? []), ...runs.more];
   const manage = writable && (role === "owner" || role === "admin");
   const recent = work.isPending || work.isError
     ? { loading: work.isPending, error: workflowError(work.error), retry: () => retryWorkspaceRead(work) } : undefined;
-  return <div ref={top}><WorkflowPages live={live} workspace={board.workspace} service={{ ...service, member, pages, recent }} page={page} open={open}
+  return <div ref={top}><WorkflowPages live={live} workspace={board.workspace} service={{ ...service, member, recentMore: runs.more, recent }} page={page} open={open}
     access={{ manage, write: manage || (writable && role === "member") }} /></div>;
 }

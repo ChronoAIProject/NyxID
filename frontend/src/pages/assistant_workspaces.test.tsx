@@ -2101,16 +2101,21 @@ it("keeps a paused workflow search separate from more runs and reports an empty 
 
 it("keeps a failed task list cursor out of Workflows", async () => {
   enableWorkflows();
+  let cursor = "more-work";
   mapResponses((view, params) => {
-    if (view === "work") return params.has("cursor") ? Response.json({}, { status: 503 })
-      : { items: [entry], as_of: position, next_cursor: "more-work" };
+    if (view !== "work") return;
+    if (params.get("cursor") === "more-work") return Response.json({}, { status: 503 });
+    if (params.get("cursor") === "older-runs") return { items: [] };
+    return { items: [entry], as_of: position, next_cursor: cursor };
   });
   const app = show();
   await userEvent.click(await screen.findByRole("button", { name: "Load more" }));
   await screen.findByRole("button", { name: "Retry" }, { timeout: 3000 });
+  cursor = "older-runs";
   location.workflows = 1;
   app.rerender(<QueryClientProvider client={client}><WorkspacesPage /></QueryClientProvider>);
   expect(await screen.findByText("No recent runs.")).toBeVisible();
+  expect(seen.some(path => path.includes("cursor=older-runs"))).toBe(true);
   expect(screen.queryByRole("alert")).toBeNull();
 });
 

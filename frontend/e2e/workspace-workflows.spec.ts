@@ -152,7 +152,7 @@ for (const [width, height] of [[320, 285], [390, 300], [390, 340], [390, 640]] a
     else await dialog.getByRole("button", { name: "Stop", exact: true }).tap();
     if (height === 640) {
       const question = dialog.getByRole("region", { name: "Question" });
-      expect(await question.evaluate(el => el.clientHeight / window.innerHeight)).toBeGreaterThanOrEqual(0.6);
+      await expect.poll(() => question.evaluate(el => el.clientHeight / window.innerHeight)).toBeGreaterThanOrEqual(0.6);
     }
     for (const button of [back, answer]) {
       await expect(button).toBeInViewport({ ratio: 1 });

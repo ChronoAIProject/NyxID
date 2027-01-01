@@ -873,8 +873,11 @@ runs come from the newest work, including closed items. Their cursor and
 retry state are separate from the task list. For workflows and recent runs,
 **Load more** appears once a later page contains a row for the current list.
 An older page can contain ordinary tasks or runs of another workflow.
-After five more pages without a match, **Check for more results** continues
-the search if there is still a cursor. The workspace owner, role, state
+Each list pauses after five more pages without a match if there is still
+a cursor. If the list has no rows yet, it says more pages remain.
+**Check for more results** searches only that list, shows progress and
+displays the next matching page as soon as it arrives. The list reports
+that it is empty only after the last page. The workspace owner, role, state
 and stop notice remain visible on this tab. The list,
 version and run share the board’s live update status, including reconnection
 and automatic retries at the stream limit.
@@ -974,9 +977,12 @@ The list distinguishes sequence, ordering and use of a
 result even where the graph summarizes a long list of connections. Unknown
 step, state, wait and evidence kinds show their label without enabling actions for them.
 
-Question dialogs give long Markdown text at least 60% of the viewport
-height. The text scrolls independently of the choices and confirmation
-buttons. Short landscape windows place the controls beside the question.
+Question dialogs normally give long Markdown text at least 60% of the
+viewport height. The text scrolls independently of the answer controls.
+On short, narrow screens, including when the keyboard opens, the text
+area shrinks first. The dialog can scroll to keep the choices, text field
+and buttons reachable. Short landscape windows place the controls beside
+the question.
 When a question repeats the work goal exactly, the work page
 shows the text once with the question and keeps any acceptance criteria.
 A closed question offers exact choices as buttons followed by confirmation.

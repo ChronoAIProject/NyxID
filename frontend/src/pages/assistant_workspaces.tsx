@@ -52,6 +52,7 @@ import { Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Textarea } from "@/components/ui/textarea";
 import { useAppForm } from "@/components/ui/form";
+import { useVisualViewportBounds } from "@/lib/form-viewport";
 import { choiceLabel, words } from "@/components/assistant/workspace-workflows/words";
 import { useDecisionRelease } from "@/hooks/use-workflows";
 import { useFeature } from "@/hooks/use-feature-flag";
@@ -1353,6 +1354,7 @@ function Change({ board, kind, item, target = "", picker: directory, choices = [
   const navigate = useNavigate();
   const [localOpen, toggle] = useState(initialOpen ?? false);
   const open = dialog?.open ?? localOpen;
+  const bounds = useVisualViewportBounds(open && !!question);
   const [revision, capture] = useState(item?.revision);
   const setOpen = (value: boolean) => {
     if (value) capture(item?.revision);
@@ -1430,8 +1432,8 @@ function Change({ board, kind, item, target = "", picker: directory, choices = [
   return <>
     <Button variant={variant} onClick={() => setOpen(true)}>{kind === "create" && <Plus />}{title}</Button>
     <Dialog open={open} onOpenChange={(next) => { if (!submit.isPending) setOpen(next); }}>
-      <DialogContent scrollMode={question ? "body" : "content"}
-        className={question ? "workspace-question md:max-h-[96dvh] md:max-w-3xl md:pb-0 [&>div]:gap-3" : undefined}>
+      <DialogContent scrollMode={question ? "body" : "content"} style={bounds}
+        className={question ? "workspace-question md:max-h-[96dvh] md:max-w-3xl md:pb-0 [&>div]:min-h-0 [&>div]:gap-3" : undefined}>
         <DialogHeader className={question ? "shrink-0 pr-10" : undefined}>
           <DialogTitle>{title}</DialogTitle>
           <DialogDescription className={question ? "sr-only" : undefined}>{kind === "cancel" ? translateUi("This also cancels unfinished plan parts.") :
