@@ -1777,6 +1777,25 @@ async fn organization_setup() -> (
 }
 
 #[test]
+fn workspace_role_instructions_are_private_multiline_plan_text() {
+    let mut team = plan("agent");
+    let baseline: Plan = serde_json::from_value(team.clone()).unwrap();
+    let before = json!(baseline);
+    assert!(before["agents"][1].get("instructions").is_none());
+    team["agents"][1]["instructions"] = json!("Check facts.\nList sources.");
+    let with_text: Plan = serde_json::from_value(team).unwrap();
+    with_text.validate(false).unwrap();
+    assert_eq!(
+        json!(with_text)["agents"][1]["instructions"],
+        "Check facts.\nList sources."
+    );
+    assert_ne!(
+        crate::services::assistant_continuation::canonical_digest(&before),
+        crate::services::assistant_continuation::canonical_digest(&json!(with_text))
+    );
+}
+
+#[test]
 fn a_new_plan_shows_all_its_text_and_an_approved_one_keeps_its_rule() {
     let check = |field: &str, text: &str, human: bool| {
         let mut team = plan("agent");
