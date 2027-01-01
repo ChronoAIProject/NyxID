@@ -67,7 +67,7 @@ pub(crate) async fn decide(
                 updated.payload = None;
                 updated.payload_context_version = None;
             }
-            row.status=if input.approved{"approved"}else{"rejected"}.into();row.decided_at=Some(now);row.decision_channel=Some("web".into());row.decision_idempotency_key=Some(input.idempotency_key.clone());row.execution_proposal=Some(ExecutionProposal{version:2,v1:None,v2:Some(updated),v3:None,v4:None});
+            row.status=if input.approved{"approved"}else{"rejected"}.into();row.decided_at=Some(now);row.decision_channel=Some("web".into());row.decision_idempotency_key=Some(input.idempotency_key.clone());row.execution_proposal=Some(ExecutionProposal{version:2,program_result:None,v1:None,v2:Some(updated),v3:None,v4:None});
             if collection.replace_one(doc!{"_id":&row.id,"status":"pending","execution_proposal.v2.revision":p.revision},&row).session(&mut *session).await?.matched_count!=1{return Err(conflict());}
             // Wakeups are durable row state, never a process-local send. Voice uses
             // its original isolated task's event admission; watches own their lease.

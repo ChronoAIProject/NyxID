@@ -270,7 +270,7 @@ async fn migrate_retained_rows(bundle: &mut Document) {
             .iter()
             .filter(|f| f.collection == "approval_requests")
             .collect();
-        assert_eq!(outcomes.len(), 8);
+        assert_eq!(outcomes.len(), 9);
         for f in outcomes {
             let present = match phase {
                 "pending" => f.field.ends_with(".payload"),
@@ -384,7 +384,7 @@ async fn approval_proposal_field_outcomes_require_one_well_formed_arm() {
                 .iter()
                 .filter(|f| f.collection == "approval_requests")
                 .collect();
-            assert_eq!(fields.len(), 8);
+            assert_eq!(fields.len(), 9);
             assert_eq!(report.unresolved, blocked);
             for field in fields {
                 assert_eq!(
@@ -623,5 +623,58 @@ async fn approval_proposal_rotation_verifies_both_fields_before_either_is_writte
     record::verify(&rotated, &winner).await.unwrap();
     assert!(!record::migrate(&db, &rotated, &winner).await.unwrap());
     assert!(record::verify(&keys, &winner).await.is_err());
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn program_result_alone_requires_rotation_before_key_retirement() {
+    use crate::crypto::record_field::RecordContext;
+    let db = test_utils::connect_transaction_test_database("approval_program_rotation").await;
+    let keys = test_utils::test_encryption_keys();
+    let mut config = test_utils::test_app_config();
+    config.encryption_key_previous = config.encryption_key.replace("33".repeat(32));
+    let rotated = EncryptionKeys::from_config(&config);
+    let rows = db.collection::<Document>("approval_requests");
+    let bundle = Box::pin(lifecycle(2, true)).await;
+    let mut row = bundle.get_document("cleared").unwrap().clone();
+    let id = row.get_str("_id").unwrap().to_owned();
+    let user = row.get_str("user_id").unwrap().to_owned();
+    let context = RecordContext::new(
+        "approval_requests",
+        &id,
+        &user,
+        &["execution_proposal", "program_result"],
+    )
+    .unwrap();
+    let raw = serde_json::to_vec(
+        &json!({"status":200,"headers":[],"body":"a".repeat(300_000),"partial":false}),
+    )
+    .unwrap();
+    let original = keys.encrypt_record(&raw, &context).await.unwrap();
+    row.get_document_mut("execution_proposal").unwrap().insert(
+        "program_result",
+        bson::Binary {
+            subtype: bson::spec::BinarySubtype::Generic,
+            bytes: original,
+        },
+    );
+    rows.insert_one(&row).await.unwrap();
+    assert!(record::verify(&rotated, &row).await.is_err());
+    assert!(record::migrate(&db, &rotated, &row).await.unwrap());
+    let after = rows.find_one(doc! {"_id":&id}).await.unwrap().unwrap();
+    record::verify(&rotated, &after).await.unwrap();
+    let bytes = after
+        .get_document("execution_proposal")
+        .unwrap()
+        .get_binary_generic("program_result")
+        .unwrap();
+    assert_eq!(
+        rotated
+            .decrypt_record(bytes, &context)
+            .await
+            .unwrap()
+            .as_slice(),
+        raw.as_slice()
+    );
     db.drop().await.unwrap();
 }

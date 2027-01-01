@@ -984,6 +984,44 @@ async fn lark_base_write_upload_busy_codes_have_three_bounded_retries_and_a_succ
 }
 
 #[tokio::test]
+async fn program_base_schema_refusal_allows_one_repaired_write() {
+    use super::service_tool_outcome_tests::programs_tests::{
+        caught_refusal, chat_key, enable, run,
+    };
+    let _budget_guard = uploads::byte_budget::test_guard().await;
+    let u = setup("program_base_schema").await;
+    enable(&u.f).await;
+    let key = chat_key(&u.f).await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"code":99991672})))
+        .with_priority(1)
+        .up_to_n_times(2)
+        .mount(&u.server)
+        .await;
+    let mut program = Box::pin(caught_refusal(
+        &u.f,
+        &key,
+        "receipts__bitable_record_create_with_attachments",
+        args(&u.attachment_id),
+    ))
+    .await;
+    assert_eq!(requests(&u).await.len(), 2);
+    assert_no_create(&u).await;
+    program["run"] = json!("new");
+    let result = Box::pin(run(&u.f, &key, program, false)).await;
+    assert_eq!(result["value"]["record_id"], "rec_receipt", "{result}");
+    assert_eq!(
+        requests(&u)
+            .await
+            .iter()
+            .filter(|r| r.url.path().ends_with("/records"))
+            .count(),
+        1
+    );
+    cleanup(u).await;
+}
+
+#[tokio::test]
 async fn lark_base_write_field_read_permission_error_identifies_outbound_service_and_connection_without_provider_prose()
  {
     let _budget_guard = crate::services::assistant_upload_service::byte_budget::test_guard().await;

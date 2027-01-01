@@ -1237,7 +1237,7 @@ The app starts a verifier-bound sign-in at `GET /api/v1/auth/social/{provider}/m
 
 NyxID records the provider, API callback origin, destination, Apple nonce hash when applicable, and required challenge for ten minutes. A provider callback consumes that attempt once. If a state cookie accompanies the callback, it must match. A pending legacy attempt without a challenge receives the update-required redirect.
 
-A successful code-mode callback carries `status=success`, `provider`, and `code`. The app checks its active attempt and posts `{"code":"…","code_verifier":"…"}` to `POST /api/v1/auth/social/mobile-code/redeem` on its original API origin. The code expires after 60 seconds. Redemption creates the session and its refresh record in the same transaction that consumes the code. One matching exchange receives `access_token`, `refresh_token`, and `expires_in` in a non-cacheable JSON response. An invalid, expired, or used code receives HTTP 400. Handle MFA fragments and cancellation through the existing app flow. For a code-mode attempt, require the code on success and discard the verifier on completion or cancellation.
+A successful authorization-code callback carries `status=success`, `provider`, and `code`. The app checks its active attempt and posts `{"code":"…","code_verifier":"…"}` to `POST /api/v1/auth/social/mobile-code/redeem` on its original API origin. The code expires after 60 seconds. Redemption creates the session and its refresh record in the same transaction that consumes the code. One matching exchange receives `access_token`, `refresh_token`, and `expires_in` in a non-cacheable JSON response. An invalid, expired, or used code receives HTTP 400. Handle MFA fragments and cancellation through the existing app flow. For an authorization-code attempt, require the code on success and discard the verifier on completion or cancellation.
 
 #### GET /api/v1/auth/social/{provider}/callback
 
@@ -2658,7 +2658,7 @@ Contract guarantees for `contract_version: "1.0"`:
 - Only currently executable operations are in `services`. Credential-unavailable services are counted in diagnostics but omitted. Service and node scope restrictions are applied before publication.
 - `service_scope_restricted` and `node_scope_restricted` report that caller scope is active. `node_scope_exclusions_present` may explain an omission only after service authorization has established that the service is caller-visible; it is a boolean and never enumerates excluded nodes or services. Diagnostics never include excluded-resource counts, IDs, node topology, credential material, tokens, or internal routing details.
 - REST `/mcp/config` and stateless MCP `tools/list` use the same scoped catalog loader, including auto-connected service expansion. Assistant chat keys discover services before acknowledgement on both surfaces; platform grants and account acknowledgement gate execution, not discovery. MCP adds its protocol-specific account/meta-tools separately. Stateful MCP sessions may show only the subset activated for that session.
-- Service selection applies authority before same-slug collision resolution. Organization specialist catalogs contain only connections from the bound organization that the live member ACL permits; an ungranted row may be listed with `chat_access: acknowledgement_required` and is then handled by the existing service gate. `nyx__list_connected_services` rows for user services include `owner_kind` (`personal` or `organization`), and `nyx__search_tools` accepts an exact connection ID query and includes `service_id` in each service match.
+- Service selection applies authority before same-slug collision resolution. Organization specialist catalogs contain only connections from the bound organization that the live member ACL permits; an ungranted row may be listed with `chat_access: acknowledgement_required` and is then handled by the existing service gate. `nyx__list_connected_services` rows for user services include `owner_kind` (`personal` or `organization`), and `nyx__search_tools` accepts an exact connection ID query and includes `service_id` in each full service match.
 
 `catalog_digest` is the source revision for the normalized descriptor. It is `sha256:<lowercase-hex>` over compact UTF-8 JSON containing exactly `{"contract_version":"1.0","services":[...]}`. Services are sorted by `service_id`, endpoints by `endpoint_id`, and every JSON object key recursively in lexicographic order. `user_id`, `proxy_base_url`, diagnostics, counts, and observation time are excluded. Consumers must not substitute fetch time or a local counter for this digest.
 
@@ -2746,6 +2746,22 @@ If the caller has no visible connections, `services` is empty, counts are `0`, a
 curl http://localhost:3001/api/v1/mcp/config \
   -H "Authorization: Bearer <access_token>"
 ```
+
+Eligible callers can run inline programs through `nyx__run_code` directly or through `nyx__call_tool`. The [request](NYX_PROGRAMS.md#1-request-and-answer) supplies `code` and optionally `run`. Inner calls keep the original caller's permissions, approvals and prices.
+
+#### Tool search detail
+
+`nyx__search_tools` takes a nonempty `query`. When [Nyx Programs](NYX_PROGRAMS.md#11-switch-readiness-and-rollback) is ready and enabled for the caller, `tools/list` offers an optional `detail` argument.
+
+- `names` lists the matching tool names as objects with a `name` field.
+- `signatures` adds a [TypeScript argument type](NYX_PROGRAMS.md#6-discovery-and-signatures) in `signature`, including the callable spelling for program tools, and the first sentence or line of `description` (up to 160 characters). A separate `hint` on published image tools preserves the approval requirement or upload limit.
+- `full` is the default. It includes the input schema and connection details without a signature.
+
+Other values give an error that lists the three choices. The `mcp:programs` flag defaults off. Serving replicas must support the capability. When unavailable, `tools/list` omits `detail` and search ignores it. Channel guests keep the existing full results within their grants.
+
+Both short levels explain how to pass `tool_name` and `arguments_json` to `nyx__call_tool` and how to get one tool's schema by searching its exact name with `detail: "full"`. They retain calling restrictions, including `executable: false`, `chat_access: acknowledgement_required`, `owner_kind: organization` and shared connection consent. Chat includes `chat_access_hint` when a returned row has restricted chat access, belongs to an organization or uses a shared connection.
+
+All levels use the same [matches and order](API_DISCOVERY.md#tool-search-semantics). The limit of 25 matches alone sets no `truncated` mark. Chat sets `truncated` when the 10,000-byte limit cuts the encoded result. Shorter rows can fit more matches. `count` reports the number returned.
 
 ---
 

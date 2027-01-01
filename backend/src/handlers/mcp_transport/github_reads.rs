@@ -307,7 +307,7 @@ async fn read(
     };
     let mut ctx = mcp_exec_context(auth);
     ctx.response_body_limit = Some(256 * 1024);
-    let response = mcp_service::execute_tool_response(
+    let response = super::program::helper_read(mcp_service::execute_tool_response(
         &state.http_client,
         &state.db,
         &state.encryption_keys,
@@ -325,7 +325,7 @@ async fn read(
         &state.cloud_response_cache,
         &ctx,
         permit,
-    )
+    ))
     .await
     .ok()?;
     if response.status != 200

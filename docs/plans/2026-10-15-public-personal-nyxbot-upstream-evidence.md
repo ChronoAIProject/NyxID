@@ -11,7 +11,7 @@ does not satisfy acceptance A1, A9, A13 or A15.
 
 | Boundary | Source observation |
 | --- | --- |
-| Native tool configuration | `src/runtime.rs:507` disables shell, unified exec, apply patch, code mode, JavaScript REPL, multi-agent, plugins, hooks and memory; skips host skill discovery and supplies an empty MCP-server map. A fresh temporary home and workspace are created per turn. |
+| Native tool configuration | `src/runtime.rs:507` disables shell, unified exec, apply patch, program execution, JavaScript REPL, multi-agent, plugins, hooks and memory; skips host skill discovery and supplies an empty MCP-server map. A fresh temporary home and workspace are created per turn. |
 | Tool declarations and invocation | The model bridge at `src/runtime.rs:367` retains only the six NyxID wrapper tools plus profile-enabled provider web search. Runtime RPC dispatch at line 560 permits only known dynamic tool calls and refuses other requests. NyxID must still restrict wrapper discovery and invocation for public keys. |
 | Model credentials | `Bridge::new` at `src/runtime.rs:303` uses the incoming caller credential for `source: nyxid`. Both `/responses` and `/responses/compact` traverse that bridge, which pins the configured model and refuses redirects. `source: direct` instead uses a runtime environment credential, so public policy must exclude it. |
 | Time and tool limits | `src/responses.rs:526` enforces the policy's overall turn deadline; `src/runtime/tool_calls.rs:194` enforces its tool-call count. These are global policy values, not a public-purpose request contract. |

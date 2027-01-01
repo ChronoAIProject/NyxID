@@ -568,6 +568,8 @@ pub(super) async fn create(
         choices.push(v3::choice(&contract)?);
     }
     let p = Proposal {
+        program: crate::services::service_tool_outcome::program_active(),
+        program_accepted: false,
         owner_continuation: None,
         revision: 1,
         gap_key: gap_key.clone(),
@@ -610,6 +612,7 @@ pub(super) async fn create(
         resume_turn_id: None,
         claimed_at: None,
         result: None,
+        http_status: None,
         result_context_version: None,
         failure_code: None,
     };
@@ -687,6 +690,7 @@ pub(super) async fn create(
             if let Some(existing)=collection.find_one(assistant_selector(doc!{"execution_proposal.v1.gap_key":&p.gap_key})).sort(doc!{"created_at":-1}).session(&mut *session).await? {
                 // Denial is task-bound. A pending or dispatched effect is never queued twice.
                 let activity = bind_proposal_activity(db, chat, &existing.id, session).await?;
+                crate::services::mcp_programs::dispatching();
                 return Ok((existing, activity));
             }
             if collection.count_documents(assistant_selector(doc!{"user_id":&chat.user_id,"execution_proposal.v1.task.task":bson::to_bson(&p.task.task).map_err(encoding)?})).session(&mut *session).await?>=32 {return Err(AppError::Forbidden("Too many permission requests for this task".into()));}
@@ -700,6 +704,9 @@ pub(super) async fn create(
             // Settlement must see the recovery evidence with the refusal, even
             // when the callback is cancelled immediately after commit.
             let activity = bind_proposal_activity(db, chat, &request.id, session).await?;
+            // Once this transaction can commit, the independent dispatcher
+            // can carry out the effect even if the program future times out.
+            crate::services::mcp_programs::dispatching();
             Ok(((*request).clone(), activity))
         }.await;
         super::super::api_key_mutation_service::transaction_result(result)
@@ -755,6 +762,22 @@ async fn bind_proposal_activity(
         ));
     }
     Ok(binding)
+}
+
+/// Called only for a bound lookup or after the proposal transaction commits.
+/// A rejected proposal has no independent sender that can take ownership.
+pub(super) fn observe_replay(context: &RequestContext, row: &ApprovalRequest) {
+    if let Ok(p) = proposal(row) {
+        context.observation.replay(&row.status, &p.state);
+        if row.status == "rejected" && p.state == "denied" {
+            use crate::services::service_tool_outcome::{Disposition, PROGRAM_CALL, StopReason};
+            let _ = PROGRAM_CALL.try_with(|slot| {
+                let mut call = slot.borrow_mut();
+                call.result.disposition = Disposition::NotSent;
+                call.result.stop_reason = Some(StopReason::Denied);
+            });
+        }
+    }
 }
 
 pub(crate) fn proposal(row: &ApprovalRequest) -> AppResult<&Proposal> {
@@ -1244,9 +1267,7 @@ pub(super) async fn existing_effect(
         existing = marked;
     }
     if let Some(row) = existing {
-        if let Ok(p) = proposal(&row) {
-            context.observation.replay(&row.status, &p.state);
-        }
+        observe_replay(context, &row);
         return Err(if row.status == "pending" && row.expires_at > Utc::now() {
             AppError::ApprovalRequired { request_id: row.id }
         } else {
@@ -1400,6 +1421,49 @@ fn existing_permissions(grants: &[ApprovalGrant], gaps: &[contract::Gap]) -> Str
     format!("{} Missing coverage: {reasons}. Saved permissions are not enlarged; this decision adds the exact displayed scope.",if grants.is_empty(){"No saved execution permission for this agent and account.".into()}else{format!("Saved permissions ({} total): {scopes}.",grants.len())}).chars().take(4096).collect()
 }
 
+/// A local deadline is not proof that another server did not just win
+/// approval. Read back the winner if either pending fence has changed.
+pub(crate) async fn expire_program_pending(
+    db: &Database,
+    row: ApprovalRequest,
+) -> AppResult<ApprovalRequest> {
+    if row.status != "pending" || row.expires_at > Utc::now() {
+        return Ok(row);
+    }
+    let (slot, version) = match Arm::of(&row) {
+        Ok(Arm::Assistant(version, p)) if p.state == "pending" => {
+            (Slot::Assistant(version), version.number())
+        }
+        Ok(Arm::V2(p)) if p.state == "pending" => (Slot::V2, 2),
+        _ => return Ok(row),
+    };
+    let filter = v3::rebase(
+        doc! {
+            "_id": &row.id, "user_id": &row.user_id, "status":"pending",
+            "execution_proposal.version": version as i32, "execution_proposal.v1.state":"pending",
+            "expires_at":bson::DateTime::from_chrono(row.expires_at), "$expr":{"$lte":["$expires_at","$$NOW"]}
+        },
+        version,
+    );
+    let update = v3::rebase(
+        doc! {
+            "$set":{"status":"expired","execution_proposal.v1.state":"expired",
+                "execution_proposal.v1.failure_code":"source_expired"},
+            "$unset":slot.unset(&[Field::Payload])
+        },
+        version,
+    );
+    if let Some(expired) = db
+        .collection::<ApprovalRequest>(REQUESTS)
+        .find_one_and_update(filter, update)
+        .return_document(mongodb::options::ReturnDocument::After)
+        .await?
+    {
+        return Ok(expired);
+    }
+    crate::services::approval_service::get_request(db, &row.id).await
+}
+
 async fn expire_pending(
     db: &Database,
     version: AssistantVersion,
@@ -1438,6 +1502,63 @@ pub(crate) async fn fence_verified_actor(
 ) -> AppResult<()> {
     let hash = local::credential_hash(row, credential)?;
     local::fence_actor(db, session, row, &hash).await
+}
+
+pub(crate) enum ProgramReceipt {
+    Private(crate::models::execution_proposal::ExecutionResult),
+    Restricted,
+    Unavailable,
+}
+
+/// Read the receipt for the bound assistant audience. The private encrypted
+/// result is never projected into a group, channel or shared conversation.
+pub(crate) async fn program_receipt(
+    state: &crate::AppState,
+    row: &ApprovalRequest,
+    chat: &crate::services::assistant_acknowledgement_service::ChatAuthority,
+) -> AppResult<Option<ProgramReceipt>> {
+    let p = proposal(row)?;
+    if row.user_id != chat.user_id
+        || p.key_id != chat.api_key_id
+        || p.conversation_id != chat.conversation_id
+        || p.invocation_id != chat.invocation_id
+        || !crate::services::service_tool_outcome::program_proposal_settled(
+            &p.state,
+            p.http_status,
+            row.activity_outcome.as_deref(),
+            p.failure_code.as_deref(),
+            AssistantVersion::of(row)? == AssistantVersion::V5,
+            p.program_accepted,
+        )
+        || !chat
+            .execution_task
+            .as_ref()
+            .is_some_and(|t| crate::services::supervisor_write::same_task(t, &p.task))
+    {
+        return Ok(None);
+    }
+    if p.delivery_abandoned {
+        return Ok(Some(ProgramReceipt::Unavailable));
+    }
+    if chat.collaboration_thread
+        || chat.execution_group_id.is_some()
+        || chat
+            .org_agent_access
+            .as_ref()
+            .is_some_and(|a| a.shared().is_some())
+        || !matches!(&p.task.audience, crate::models::execution_permission::Audience::Private { user_id } if user_id == &chat.user_id)
+    {
+        return Ok(Some(ProgramReceipt::Restricted));
+    }
+    let result = if p.program && row.created_at >= Utc::now() - Duration::days(1) {
+        record::open_program(&state.encryption_keys, row).await?
+    } else {
+        None
+    };
+    Ok(Some(result.map_or(
+        ProgramReceipt::Unavailable,
+        ProgramReceipt::Private,
+    )))
 }
 
 #[cfg(test)]

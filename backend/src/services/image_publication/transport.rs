@@ -174,6 +174,13 @@ impl Transport<'_> {
         .await;
         let mut response = match response {
             Ok(response) => response,
+            Err(
+                proxy::ForwardRequestError::Preparation(error)
+                | proxy::ForwardRequestError::TokenExchangeRejected(error),
+            ) if super::super::service_tool_outcome::program_active() => {
+                self.evidence.not_sent();
+                return Err(ApiFailure::NotSent(error));
+            }
             Err(proxy::ForwardRequestError::PreDispatchRejected(error)) => {
                 self.evidence.not_sent();
                 return Err(ApiFailure::NotSent(error));
