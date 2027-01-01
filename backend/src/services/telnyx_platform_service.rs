@@ -710,6 +710,7 @@ mod tests {
         let mut service = crate::models::downstream_service::test_helpers::dummy_service();
         service.billing = Some(fixture_billing());
         let target = ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: Some(service.slug.clone()),

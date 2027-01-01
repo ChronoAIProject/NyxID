@@ -70,6 +70,9 @@ impl ProxyBody {
 
 /// Result of resolving a proxy target.
 pub struct ProxyTarget {
+    /// Reader hint from the resolved UserService. Catalog-only targets
+    /// have no connection binding. Never used to authorize credentials.
+    pub(crate) platform_binding: bool,
     pub(crate) apex_binding: Option<super::apex_oauth_service::ApexBinding>,
     /// Server-resolved catalog identity; absent only for custom endpoints.
     /// A missing catalog row or failed lookup must fail resolution.
@@ -1516,6 +1519,7 @@ pub async fn resolve_admin_proxy_target(
 
     if service.auth_method == "none" {
         return Ok(ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
             catalog_slug: Some(service.slug.clone()),
@@ -1547,6 +1551,7 @@ pub async fn resolve_admin_proxy_target(
     let credential = decrypt_master_credential_string(encryption_keys, &authorized).await?;
 
     Ok(ProxyTarget {
+        platform_binding: false,
         apex_binding: None,
         catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
         catalog_slug: Some(service.slug.clone()),
@@ -1644,6 +1649,7 @@ pub async fn resolve_curation_proxy_target(
     };
     Ok((
         ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
             catalog_slug: Some(service.slug.clone()),
@@ -1765,6 +1771,7 @@ pub async fn resolve_proxy_target(
         let catalog_default_headers = CatalogHeaders::load(Some(encryption_keys), &service).await?;
         let ws_frame_injections = service.ws_frame_injections.clone();
         return Ok(ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
             catalog_slug: Some(service.slug.clone()),
@@ -1821,6 +1828,7 @@ pub async fn resolve_proxy_target(
     let catalog_default_headers = CatalogHeaders::load(Some(encryption_keys), &service).await?;
     let ws_frame_injections = service.ws_frame_injections.clone();
     Ok(ProxyTarget {
+        platform_binding: false,
         apex_binding: None,
         catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
         catalog_slug: Some(service.slug.clone()),
@@ -1855,6 +1863,7 @@ pub(crate) async fn resolve_catalog_platform_target(
     if super::platform_key_service::no_auth_platform_service(&service) {
         super::platform_key_service::require(db, &service, owner_id).await?;
         return Ok(ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
             catalog_slug: Some(service.slug.clone()),
@@ -1886,6 +1895,7 @@ pub(crate) async fn resolve_catalog_platform_target(
     service.auth_key_name = auth_key_name.clone();
     service.requires_user_credential = false;
     Ok(ProxyTarget {
+        platform_binding: false,
         apex_binding: None,
         catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
         catalog_slug: Some(service.slug.clone()),
@@ -1994,6 +2004,7 @@ pub async fn resolve_proxy_target_lenient(
         let ws_frame_injections = service.ws_frame_injections.clone();
         return Ok((
             ProxyTarget {
+                platform_binding: false,
                 apex_binding: None,
                 catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(
                     &service,
@@ -2074,6 +2085,7 @@ pub async fn resolve_proxy_target_lenient(
     let ws_frame_injections = service.ws_frame_injections.clone();
     Ok((
         ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
             catalog_slug: Some(service.slug.clone()),
@@ -3505,6 +3517,53 @@ fn box_resolution_future<F: std::future::Future>(
     Box::pin(make())
 }
 
+/// Keep the common platform route's catalog, endpoint and absence of
+/// provider overrides in one fresh read. An explicit requirement still goes
+/// through primary_requirement_filter, including its selection semantics.
+#[derive(serde::Deserialize)]
+struct PlatformRoute {
+    catalog: DownstreamService,
+    endpoint: UserEndpoint,
+}
+
+async fn platform_route(
+    db: &mongodb::Database,
+    service: &UserService,
+    owner: &str,
+) -> AppResult<Option<PlatformRoute>> {
+    let Some(id) = service.catalog_service_id.as_deref() else {
+        return Ok(None);
+    };
+    if super::platform_key_service::binding(service) != "platform"
+        || service.source.as_deref() != Some(AUTO_PROVISION_SOURCE)
+    {
+        return Ok(None);
+    }
+    let pipeline = [
+        doc! {"$match":{"_id":id,"platform_key":{"$ne":null}}},
+        doc! {"$replaceWith":{"catalog":"$$ROOT"}},
+        doc! {"$lookup":{"from":crate::models::service_provider_requirement::COLLECTION_NAME,
+        "pipeline":[{"$match":{"service_id":id}},{"$limit":1},{"$project":{"_id":1}}],"as":"requirements"}},
+        doc! {"$match":{"requirements.0":{"$exists":false}}},
+        doc! {"$lookup":{"from":USER_ENDPOINTS,"pipeline":[{"$match":{"_id":&service.endpoint_id}}],"as":"endpoint"}},
+        doc! {"$unwind":"$endpoint"},
+        doc! {"$match":{"$expr":{"$lt":[{"$bsonSize":"$$ROOT"},16*1024*1024]}}},
+    ];
+    let route = db
+        .collection::<mongodb::bson::Document>(DOWNSTREAM_SERVICES)
+        .aggregate(pipeline)
+        .with_type::<PlatformRoute>()
+        .await?
+        .try_next()
+        .await?;
+    if let Some(row) = &route {
+        // Same eligibility as eligible_auto_catalog. The later actor checks
+        // and credential materialization still run for this exact revision.
+        super::platform_key_service::require(db, &row.catalog, owner).await?;
+    }
+    Ok(route)
+}
+
 async fn finish_resolution(
     db: &mongodb::Database,
     encryption_keys: Option<&EncryptionKeys>,
@@ -3518,6 +3577,7 @@ async fn finish_resolution(
     // several of these futures when revalidating delegated execution.
     let resolve_header_values = credential_resolution.resolve_header_values;
     let header_source = user_service.default_request_headers.clone();
+    let platform_binding = super::platform_key_service::binding(&user_service) == "platform";
     let header_record = user_service.id.clone();
     let header_owner = user_service.user_id.clone();
     let defer_org = if let Some(chat) = credential_resolution.assistant_chat {
@@ -3527,28 +3587,33 @@ async fn finish_resolution(
     };
     // Use the exact catalog revision that passed auto-provision checks.
     // Each revalidation loads it anew, before any credential materialization.
-    let catalog = async {
-        match eligible_auto_catalog(db, &user_service, effective_owner_id).await? {
-            Some(catalog) => Ok(Some(catalog)),
-            None => load_linked_catalog(db, &user_service).await,
-        }
-    };
-    let endpoint = async {
-        crate::services::service_history::collection::<UserEndpoint>(db, USER_ENDPOINTS)
-            .find_one(doc! { "_id": &user_service.endpoint_id })
-            .await?
-            .ok_or_else(|| {
-                tracing::error!(
-                    endpoint_id = %user_service.endpoint_id,
-                    "UserService references missing endpoint"
-                );
-                AppError::Internal("Data integrity error: endpoint not found".to_string())
-            })
-    };
     // Keep eligibility refusals ahead of endpoint errors.
-    let (catalog, endpoint) = tokio::join!(Box::pin(catalog), endpoint);
-    let catalog = catalog?;
-    let mut endpoint = endpoint?;
+    let (catalog, mut endpoint, no_requirement) = if let Some(route) =
+        Box::pin(platform_route(db, &user_service, effective_owner_id)).await?
+    {
+        (Some(route.catalog), route.endpoint, true)
+    } else {
+        let catalog = async {
+            match eligible_auto_catalog(db, &user_service, effective_owner_id).await? {
+                Some(catalog) => Ok(Some(catalog)),
+                None => load_linked_catalog(db, &user_service).await,
+            }
+        };
+        let endpoint = async {
+            crate::services::service_history::collection::<UserEndpoint>(db, USER_ENDPOINTS)
+                .find_one(doc! { "_id": &user_service.endpoint_id })
+                .await?
+                .ok_or_else(|| {
+                    tracing::error!(
+                        endpoint_id = %user_service.endpoint_id,
+                        "UserService references missing endpoint"
+                    );
+                    AppError::Internal("Data integrity error: endpoint not found".to_string())
+                })
+        };
+        let (catalog, endpoint) = tokio::join!(Box::pin(catalog), endpoint);
+        (catalog?, endpoint?, false)
+    };
     let apex_catalog = catalog.as_ref();
     let mut resolution = box_resolution_future(|| async move {
     let materialize_credentials = credential_resolution.materialize_credentials && !defer_org;
@@ -3611,8 +3676,10 @@ async fn finish_resolution(
         }
         let (auth_method, auth_key_name) = if no_auth {
             ("none".into(), String::new())
-        } else {
-            box_resolution_future(|| super::platform_key_service::effective_auth(db, catalog_service)).await?
+        } else if no_requirement {
+                super::platform_key_service::auth_from_requirement(catalog_service,None)?
+            } else {
+                box_resolution_future(|| super::platform_key_service::effective_auth(db, catalog_service)).await?
         };
         // Catalog material belongs to the exact connection owner. Sharing adds
         // the recipient's audience ceiling; neither principal can lend the
@@ -3678,6 +3745,7 @@ async fn finish_resolution(
         };
         return Ok(UserServiceResolution {
             target: ProxyTarget {
+            platform_binding,
             apex_binding: None,
             catalog_is_public: catalog_proxy_authorization.catalog_is_public,
             catalog_slug: catalog_service_slug.clone(),
@@ -3728,6 +3796,7 @@ async fn finish_resolution(
 
         return Ok(UserServiceResolution {
             target: ProxyTarget {
+            platform_binding,
             apex_binding: None,
             catalog_is_public: catalog_proxy_authorization.catalog_is_public,
             catalog_slug: catalog_service_slug.clone(),
@@ -3867,6 +3936,7 @@ async fn finish_resolution(
 
         return Ok(UserServiceResolution {
             target: ProxyTarget {
+            platform_binding,
             apex_binding: None,
             catalog_is_public: catalog_proxy_authorization.catalog_is_public,
             catalog_slug: catalog_service_slug.clone(),
@@ -3940,6 +4010,7 @@ async fn finish_resolution(
 
     Ok(UserServiceResolution {
         target: ProxyTarget {
+            platform_binding,
             apex_binding,
             catalog_is_public: catalog_proxy_authorization.catalog_is_public,
             catalog_slug: catalog_service_slug.clone(),
@@ -5792,6 +5863,37 @@ fn inject_credential_into_json_body(
     })?;
 
     Ok(bytes::Bytes::from_owner(bytes))
+}
+
+/// The owner-route lookup already selected an active direct connection.
+/// Keep the normal catalog, readiness, audience, and credential checks.
+pub(super) async fn direct_route_metadata(
+    db: &mongodb::Database,
+    actor: &str,
+    service: UserService,
+) -> AppResult<UserServiceResolution> {
+    if service.user_id != actor
+        || !service.is_active
+        || !matches!(
+            super::org_service::resolve_owner_access(db, actor, &service.user_id).await?,
+            super::org_service::OwnerAccess::Direct
+        )
+    {
+        return Err(AppError::GuestModelRouteRequired);
+    }
+    Box::pin(finish_resolution(
+        db,
+        None,
+        actor,
+        service,
+        None,
+        None,
+        ProxyCredentialResolution {
+            resolve_header_values: false,
+            ..ProxyCredentialResolution::read_only_snapshot()
+        },
+    ))
+    .await
 }
 
 /// Reuse the exact execution resolver's live ACL, destination and credential
@@ -8598,6 +8700,7 @@ mod tests {
     fn make_proxy_target(base_url: String) -> ProxyTarget {
         let now = Utc::now();
         ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -10376,6 +10479,7 @@ mod tests {
     fn make_lark_proxy_target(base_url: String) -> ProxyTarget {
         let now = Utc::now();
         ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -10857,6 +10961,7 @@ mod tests {
     fn make_body_auth_target(base_url: String) -> ProxyTarget {
         let now = Utc::now();
         ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -11113,6 +11218,7 @@ mod tests {
     ) -> ProxyTarget {
         let now = Utc::now();
         ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -11682,6 +11788,7 @@ mod tests {
     #[test]
     fn credential_header_name_bearer_returns_authorization() {
         let target = ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -11709,6 +11816,7 @@ mod tests {
     #[test]
     fn credential_header_name_header_with_custom_name() {
         let target = ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -11736,6 +11844,7 @@ mod tests {
     #[test]
     fn credential_header_name_header_with_empty_key() {
         let target = ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -11760,6 +11869,7 @@ mod tests {
     #[test]
     fn credential_header_name_none_method() {
         let target = ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -11784,6 +11894,7 @@ mod tests {
     #[test]
     fn credential_header_name_query_method() {
         let target = ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -11808,6 +11919,7 @@ mod tests {
     #[test]
     fn credential_header_name_aws_sigv4() {
         let target = ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -11866,6 +11978,7 @@ mod tests {
     #[test]
     fn extend_with_path_credential_skips_non_path() {
         let target = ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -11892,6 +12005,7 @@ mod tests {
     #[test]
     fn extend_with_path_credential_appends_for_path() {
         let target = ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -12121,6 +12235,7 @@ mod tests {
         let mut ds = test_minimal_downstream();
         ds.token_exchange_config = None;
         ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,

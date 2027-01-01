@@ -70,6 +70,7 @@ pub struct BillingReconciler {
     lago: Option<Arc<dyn LagoApi>>,
     config: Arc<AppConfig>,
     stripe: Option<super::stripe::Stripe>,
+    sandbox_debit_retry: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -192,12 +193,24 @@ impl BillingReconciler {
             lago,
             config,
             stripe: None,
+            sandbox_debit_retry: Arc::default(),
         }
     }
 
-    pub(super) fn with_stripe(mut self, stripe: Option<super::stripe::Stripe>) -> Self {
-        self.stripe = stripe;
+    pub(super) fn with_runtime(mut self, billing: &super::BillingService) -> Self {
+        self.stripe = billing.stripe.clone();
+        self.sandbox_debit_retry = billing.sandbox_debit_retry.clone();
         self
+    }
+
+    #[cfg(test)]
+    pub(super) async fn run_application_for_test(&self) -> AppResult<ReconcileStats> {
+        Box::pin(self.run_leased(
+            cluster_lease_runtime(),
+            &crate::services::shutdown::process(),
+            true,
+        ))
+        .await
     }
 
     #[cfg(test)]
@@ -322,14 +335,19 @@ impl BillingReconciler {
         if !self.config.billing_enabled || !self.config.sandbox_usage.debit_enabled() {
             return Ok(stats);
         }
+        let mut billing = super::BillingService::new(self.db.clone(), self.config.clone());
+        billing.lago = self.lago.clone();
+        billing.sandbox_debit_retry = self.sandbox_debit_retry.clone();
+        // A failed startup check must not select, hold or advance any event.
+        if !billing.sandbox_debit_ready().await {
+            return Ok(stats);
+        }
         if !report.observe(
             "exact_readiness",
             super::exact_migration::ready(&self.db).await,
         )? {
             return Ok(stats);
         }
-        let mut billing = super::BillingService::new(self.db.clone(), self.config.clone());
-        billing.lago = self.lago.clone();
         let mut deferred = false;
         let mut worked = false;
         let mut pass = super::sandbox_usage::ApplicationPass::default();
@@ -826,7 +844,9 @@ impl BillingReconciler {
         }
         let cutoff = Utc::now() - Duration::seconds(PUSH_GRACE_SECS);
         let mut allow_raw = false;
-        if self.config.sandbox_usage.debit_enabled() {
+        if self.config.sandbox_usage.debit_enabled()
+            && self.sandbox_debit_retry.lock().unwrap().is_none()
+        {
             match fleet::require_raw_financial_fleet(&self.db).await {
                 Ok(()) => allow_raw = true,
                 Err(error) => {
@@ -893,6 +913,7 @@ impl BillingReconciler {
         let mut subscriptions: BTreeMap<String, Option<super::usage_delivery::UsageTarget>> =
             BTreeMap::new();
         let mut failures = super::recovery_batch::Failures::default();
+        let mut raw_waits = false;
         for raw in rows {
             if !continue_reconcile() {
                 break;
@@ -900,6 +921,9 @@ impl BillingReconciler {
             failures
                 .unit(async {
                     let row: UsageMeterRow = super::recovery_batch::decode(&raw)?;
+                    if raw_waits && delivery::is_raw_origin(&row) {
+                        return Ok(());
+                    }
                     if row.funding.as_ref().is_some_and(|funding| {
                         funding.settled
                             && !delivery::is_raw_origin(&row)
@@ -1002,10 +1026,17 @@ impl BillingReconciler {
                     let event = super::usage_delivery::event(&receipt);
                     let attempt =
                         delivery::is_raw_origin(&row).then(|| uuid::Uuid::new_v4().to_string());
-                    if let Some(token) = &attempt
-                        && !delivery::start(&self.db, &raw, &row, &receipt, token).await?
-                    {
-                        return Ok(());
+                    if let Some(token) = &attempt {
+                        match delivery::start(&self.db, &raw, &row, &receipt, token).await {
+                            Ok(true) => {}
+                            Ok(false) => return Ok(()),
+                            Err(error @ AppError::SecurityReadinessUnavailable) => {
+                                tracing::warn!(%error, "Raw Sandbox delivery waits for fleet readiness");
+                                raw_waits = true;
+                                return Ok(());
+                            }
+                            Err(error) => return Err(error),
+                        }
                     }
                     let result = lago.record_event(&event).await;
                     if let (Some(token), Err(error)) = (&attempt, &result) {

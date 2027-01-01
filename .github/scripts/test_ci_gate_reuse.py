@@ -395,7 +395,11 @@ class GateReuseTests(unittest.TestCase):
         step = next(s for s in jobs["changes"]["steps"] if s.get("id") == "filter")
         filters = strict_load_workflow(step["with"]["filters"])
         for path in ("crates/nyxid-programs/src/rules/mod.rs", "scripts/verify-programs.sh",
-                     "scripts/check_programs_proofs.py", "Cargo.lock"):
+                     "scripts/check_programs_proofs.py", "scripts/prove", "scripts/rules",
+                     "scripts/openchrono.py", "scripts/crate-boundaries.json",
+                     "scripts/check-rci-backend-boundary.sh", "backend/src/main.rs",
+                     "nyxid-core/src/lib.rs", "backend/Cargo.toml",
+                     "nyxid-core/Cargo.toml", "Cargo.lock"):
             self.assertTrue(any(fnmatch.fnmatchcase(path, p) for p in filters["programs"]))
         gate = next(job for job in jobs.values() if job.get("name") == "CI Pipeline")
         self.assertIn("programs-proofs", gate["needs"])

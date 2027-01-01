@@ -104,12 +104,11 @@ reject them and replacing settings can drop them.
 Require raw ingest and exact accounting. Rerun the one-shot raw usage
 migration before activation, even on a database that already accepts receipts.
 It indexes recent validated arrivals, watched wallets and hourly spend and
-records index readiness separately from ingest. With raw debit enabled, the
-service must have a selected payer and a valid prepaid policy. The selection
-function currently selects nobody in production. Leave debit off until policy
-administration is available. A missing selection or insufficient low limit
-makes standing unavailable and prevents debit. With a valid selection, other
-people receive `normal/not_billed`.
+records index readiness separately from ingest. An admin
+[publishes a policy](#publishing-a-usage-policy) to select the payer.
+With raw debit enabled, a missing selection or insufficient low limit
+makes standing unavailable and prevents new charges. With a valid
+selection, other people receive `normal/not_billed`.
 
 Set the standing receiver only after raw debit is active on every server
 for the selected person, and clear it before the first server disables debit.
@@ -347,7 +346,8 @@ matching write-off. An increase uses current eligible gifts. Keep the
 original price, tax, provider target and the immutable service prepaid policy
 effective at the original epoch cutoff. Drift or ambiguous cutoffs hold work.
 The first revision and any correction that increases a segment require
-the current payer selection and a low limit that covers the pinned buffer.
+the current payer selection and a low limit that covers both the pinned
+buffer and the currently effective buffer.
 Other corrections use the original policy even after deselection or a lower
 standing limit. An unchanged charge advances the evidence revision without
 a new delivery so the next correction can use it as its predecessor.
@@ -436,13 +436,92 @@ tax-inclusive cost per Sandbox minute for R. Dmax covers one maximum fact
 with tax rounded up per segment. Round reporting and processing lag L and
 measured stop time T including a retried pause up separately to minutes.
 Include in-flight work. Recalculate on changes to prices, tax, allocations,
-quota or timing. Preview must show the minimum and publication must refuse
-a smaller buffer or a low limit below the proposed buffer.
+quota or timing. Preview shows the minimum and publication refuses a smaller
+buffer or a low limit below the proposed buffer.
 
-Debit-enabled startup checks the [first epoch cutoff](#rollout-and-remaining-launch-work)
-on the selected payer's service timeline. It checks provider readiness using
-the latest effective epoch for that service and producer namespace. Each fact
-still establishes its own account, epoch and stream authority at settlement.
+### Publishing a usage policy
+
+Platform admins use **Sandbox usage policy** on the CMA service edit page
+to read history, preview changes and publish the next version. Operators
+can read history and preview through the [API](API.md#sandbox-usage-policies)
+only. All three operations require a person signed in directly to NyxID.
+Publishing never turns a switch on.
+
+One publication writes three things and its chained audit entry in one
+transaction. It adds an epoch for the person, a prepaid policy for the service
+with the same start and version, and selects that version on
+`sandbox_billing_settings`. The settings row names the version, and the payer is
+the account of its epoch. Earlier records are never changed. Debit starts only
+through its own switch.
+
+The preview takes the person and the sizing values. NyxID reads the prices and
+the tax itself and uses the highest cost among the present and every scheduled
+rate card. The admin enters the concurrent quota N, the largest allocation, the
+reporting lag L and the stop time T, each as measured. The audit entry keeps
+them. The preview returns the latest published version, the earliest and
+latest allowed starts and the minimum buffer. It writes nothing.
+
+The preview lists up to 1,000 validated allocated streams for the person,
+current producer account and namespace. The most recently accepted usage
+comes first. Each stream includes its validated position. When the page
+reports a shortened list, no admin endpoint returns the sequence and digest
+for the omitted streams. Publication can include an older stream only if
+you already know its ID, validated sequence and digest. NyxID checks each
+position and accepts at most 1,000 streams per publication.
+
+Publication gives a separate reason for each refusal.
+
+- an older `expected_version`, so a lost reply or a stale page adds nothing
+- a start that is not a whole second, less than 301 seconds or more than
+  31 days ahead, at or before the latest version, or less than ten minutes
+  after durable v5 activation
+- a person who is inactive or outside either rollout, or who has no wallet
+- **a second person, or another person in place of the first**, also when the
+  settings row lost its selection. This gate stays until the restriction history
+  on the wallet is bounded.
+- an empty or oversized list, a duplicate or unknown stream, a stream outside
+  the eligible set, or a position that does not match validated evidence
+- a buffer below the minimum, or a low limit below the buffer
+
+To change the buffer or to add streams, publish the next version with the whole
+list. Compare the preview with the latest version after adding Sandboxes.
+The audit entry counts all omitted eligible streams, including those outside
+the preview. Listing a stream later never bills its earlier usage. Settings
+reject a new low limit below the buffer of the version in effect or of a
+scheduled version. Clearing the receiver and the low limit together always
+works. Credit standing is off then, and debit stays on hold until a limit
+covers the buffer again. After a smaller buffer takes
+effect, wait for late usage to settle before lowering the low limit because
+earlier usage still needs the larger buffer and stays on hold until the
+limit covers it.
+
+Upgrade every server before the first publication. **Turn debit off on every
+server before going back to an older version.** Follow the
+[rollback preflight](#rollout-and-remaining-launch-work) and respect the
+permanent compatibility floor. Older servers can drop the selection when
+saving settings. To recover, upgrade every server, restore a low limit that
+covers the effective and every scheduled buffer, and publish the next version
+for the same person with the full stream list if the selection was lost.
+
+With debit enabled, invalid local settings prevent startup. Enable ingest
+and billing, set the producer namespace and a positive reconciliation
+interval, configure a Lago client and keep `BILLING_FAIL_CLOSED=false`.
+
+If a database or provider check fails, the server starts with Sandbox debit
+paused on that server. It logs the reason once. The application worker repeats
+the full check 30 seconds after each failed one.
+It verifies the usage schema, exact accounting migration, active CMA catalog
+entry, payer selection, fleet activation and [first epoch cutoff](#rollout-and-remaining-launch-work).
+It also checks the synced rate card and plan, the prepaid policy for the
+latest effective epoch in this producer namespace, the wallet and provider
+prices. Both payer reads must succeed and the low limit must cover both the
+effective buffer and the buffer at that epoch.
+
+During the pause the worker leaves usage events untouched and sends no
+Sandbox charges. When all checks pass, the server logs recovery once and
+the worker starts processing usage in that same pass. Each charge still
+requires its own checks. If the selection disappears later, affected usage
+goes on hold and retries automatically.
 
 Both raw usage switches default off. Before opting in, run the one-shot
 `nyxid-server migrate-sandbox-usage` command. It installs the versioned indexes
@@ -532,7 +611,7 @@ the epoch at the fact's original start or the pinned epoch for a correction.
 | `namespace_mismatch` | Verify the selected epoch's producer namespace against the validated stream. |
 | `evidence_unproven` | Verify the stream fence's sequence and digest, and the completeness evidence. |
 | `lineage_invalid` | Check for partial or conflicting application rows for the current fact revision or a correction whose source references differ from the original application's. Verify predecessor heads and applications, their epoch, and the original price and provider references. |
-| `fleet_unready` | Restore strict fleet readiness and activation. |
+| `fleet_unready` | Restore the [fleet check](SECURITY_ROLLOUT_READINESS.md#entry-points-and-what-requires-a-clean-roster): v5 on every live server, activation, and separate server names or the complete declaration. |
 | `provider_unproven` | Check provider availability, the wallet and subscription binding, provider prices, and tax proof. |
 | `fact_over_buffer` | Review allocation evidence, pinned prices, tax, arithmetic bounds and buffer sizing. This hold gives no authority to pause. |
 | `debit_ineligible` | Check rollout, entitlement, wallet standing, and available credits. |
@@ -1007,8 +1086,9 @@ charge paths always read the persisted effective version.
 
 ## Rollout and remaining launch work
 
-**Before a downgrade, stop enforcement, clear the standing receiver and
-let pending hints drain.** Preserve the wallet history.
+**Before a downgrade, stop enforcement, clear the standing receiver, let
+pending hints drain and turn debit off on every server.** Preserve the
+wallet history.
 
 Finance's rollout condition ([PR #2204](https://github.com/ChronoAIProject/NyxID/pull/2204#issuecomment-6651534655))
 allows merging/deploying and an internal-team pilot with the current card.
@@ -1023,10 +1103,12 @@ after writing these units does not make rollback to old readers safe.
 
 Before enabling raw Sandbox debit, include all serving API processes, standing,
 delivery and reconciliation workers and all provider balance writers
-sharing the database in the declared, drained fleet. Each process advertises
-`billing:sandbox-raw-finance-v5`. Keep debit disabled through drain and until
-fresh observations match the complete v5 roster and the capability is durably
-activated. A v4 server blocks readiness. A stored v4 activation grants no v5
+sharing the database in the rollout. Each process advertises
+`billing:sandbox-raw-finance-v5`. Keep debit disabled until every old server has
+stopped, every live server supports v5 and the capability is durably activated.
+A fleet needs no roster. Without one, two live servers with one name hold the
+work. If any server declares a roster or a drain, the complete declaration must
+match. A live v4 server blocks readiness. A stored v4 activation grants no v5
 authority. Existing meter rows, receipts and periods remain readable.
 Cursor rotation, shadow settlement, delivery and balance publication
 for marked wallets require this fleet evidence. Settlement checks readiness
@@ -1051,17 +1133,22 @@ alone leaves the revision and hint count unchanged.
 
 A stop that ended before activation leaves no period. The first pricing
 epoch for each account and service must take effect at least ten minutes
-after durable v5 activation. Debit-enabled startup refuses a missing activation
-or an earlier first epoch, even if a later epoch uses a new producer namespace.
+after durable v5 activation. A missing activation or an earlier first epoch
+pauses debit at startup, even if a later epoch uses a new producer namespace.
 
-1. Deploy v5 everywhere with debit off. Wait for the complete fleet to be
-   ready and for `billing:sandbox-raw-finance-v5` to show `activated=true`
-   in [security readiness](SECURITY_ROLLOUT_READINESS.md#reading-the-report).
-2. Only then select the first payer and publish the first priced epoch.
-   Set its effective time at or after v5 `active_since` plus ten minutes.
+1. Deploy v5 everywhere with debit off. In
+   [security readiness](SECURITY_ROLLOUT_READINESS.md#reading-the-report), wait for
+   `billing:sandbox-raw-finance-v5` to show `serving_ready=true` without a
+   `missing_or_duplicate_replica` warning. A fleet with a declaration waits for
+   `ready=true` and `activated=true`. Nobody records the activation by hand.
+2. Only then [publish the first policy](#publishing-a-usage-policy), which
+   selects the first payer. Set its effective time at or after v5 `active_since` plus ten minutes.
    Round up to a whole second if needed.
-3. Wait until the epoch is effective. With the payer selected and the low
-   limit covering the prepaid buffer, enable debit on every server.
+3. Wait until the epoch is effective. Confirm in the deployment's list of
+   servers that every one runs a version with v5, because an old server that
+   publishes nothing does not appear in the report. Repeat this after every
+   rollback. With the payer selected and the low limit covering the prepaid
+   buffer, enable debit on every server.
 4. Set the standing receiver only once debit is active everywhere.
 
 The first raw financial transaction writes the permanent
@@ -1072,7 +1159,8 @@ below the financial floor.
 Raw activation requires verified enforcement by the reviewed release controller.
 The controller must run the primary, majority-read
 `scripts/mongodb/check-sandbox-usage-rollback.js` preflight before replacing
-any image with a candidate that lacks v5, including v4. This
+any image with a candidate that lacks v5, including v4. Disable debit on every
+server first. This
 includes automatic rollback and manual recovery. The controller uses reviewed
 candidate-build capability evidence and serializes this decision with raw
 financial activation. The preflight refuses on any durable financial floor, raw

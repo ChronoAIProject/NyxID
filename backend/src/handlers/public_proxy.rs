@@ -177,6 +177,7 @@ pub(super) fn public_proxy_target(mut service: DownstreamService) -> proxy_servi
     service.inject_delegation_token = false;
 
     proxy_service::ProxyTarget {
+        platform_binding: false,
         apex_binding: None,
         catalog_is_public: crate::services::catalog_service::is_public_unowned_discovery_entry(
             &service,

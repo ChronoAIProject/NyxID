@@ -364,6 +364,7 @@ pub async fn submitted(
         }
         Ok(
             McpToolExecutionOutcome::ProviderUnreachable(_)
+            | McpToolExecutionOutcome::ProgramPreDispatchError(_)
             | McpToolExecutionOutcome::ProviderResponseBodyError { .. },
         )
         | Err(_) => None,

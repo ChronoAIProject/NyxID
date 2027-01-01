@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 
 mod cursor_replica;
 mod fleet_assertions;
+mod undeclared_fleet;
 use fleet_assertions::{assert_held, make_fact_due, wallet_document};
 
 async fn activate_test_fleet(db: &Database) {

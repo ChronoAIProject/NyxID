@@ -685,15 +685,16 @@ pub async fn redeem_request(
                 receipt: None,
                 failure_code: Some(safe_execution_failure_code(&error).to_string()),
             },
-            Ok(mcp_service::McpToolExecutionOutcome::ProviderUnreachable(_)) => {
-                ExactServiceApprovalRedemption {
-                    status: ExactServiceRedemptionStatus::Failed,
-                    admitted_at: now,
-                    completed_at: Some(completed_at),
-                    receipt: None,
-                    failure_code: Some("provider_unreachable".to_string()),
-                }
-            }
+            Ok(
+                mcp_service::McpToolExecutionOutcome::ProviderUnreachable(_)
+                | mcp_service::McpToolExecutionOutcome::ProgramPreDispatchError(_),
+            ) => ExactServiceApprovalRedemption {
+                status: ExactServiceRedemptionStatus::Failed,
+                admitted_at: now,
+                completed_at: Some(completed_at),
+                receipt: None,
+                failure_code: Some("provider_unreachable".to_string()),
+            },
             Err(error) => ExactServiceApprovalRedemption {
                 status: ExactServiceRedemptionStatus::Failed,
                 admitted_at: now,
