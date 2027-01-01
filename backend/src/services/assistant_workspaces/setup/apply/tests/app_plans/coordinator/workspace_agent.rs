@@ -44,28 +44,38 @@ fn only_the_coordinator_in_an_existing_workspace_can_be_a_workspace_agent() {
     }
     for (field, value) in [
         ("access", Value::Null),
+        ("tools", Value::Null),
         ("services", json!([])),
         ("machine_ids", json!([])),
         ("skill_ids", json!([])),
     ] {
         let mut edit = json!({"version":1,"digest":"digest","plan":valid});
         edit["plan"]["agents"][0][field] = value;
-        if field != "access" {
-            let problem = invalid_shape("draft_workspace", &json!({"plan":edit["plan"]}));
-            assert_eq!(problem["path"], "agents[0]");
-            assert_eq!(
-                problem["expected"]["allowed_fields"],
-                json!(["ref", "kind", "id", "job"])
-            );
-        }
         let raw = RawValue::from_string(edit.to_string()).unwrap();
-        assert!(matches!(Edit::parse(&raw), Err(Error::Plan {path,..}) if path == "agents[0]"));
+        let Err(Error::Plan { path, reason, hint }) = Edit::parse(&raw) else {
+            panic!("accepted {field}");
+        };
+        let problem = plan_failure("edit", &path, reason, hint);
+        assert_eq!(problem["path"], "agents[0]");
+        assert!(problem["fix"].is_string());
+        assert_eq!(
+            problem["expected"]["allowed_fields"],
+            json!(["ref", "kind", "id", "job"])
+        );
+        assert_eq!(
+            invalid_shape("draft_workspace", &json!({"plan":edit["plan"]})),
+            problem
+        );
     }
     let mut new = body()["plan"].take();
     new["agents"] = valid["agents"].clone();
     new["coordinator"] = json!("chief");
     for bad in [new, json!({"workspace_id":WS,"agents":valid["agents"]})] {
-        assert!(matches!(check(bad), Err(Error::Plan {path,..}) if path == "agents[0].kind"));
+        let Err(Error::Plan { path, reason, hint }) = check(bad) else {
+            panic!("accepted a workspace agent outside an existing coordinator role");
+        };
+        assert_eq!(path, "agents[0].kind");
+        assert!(plan_failure("edit", &path, reason, hint)["fix"].is_string());
     }
 }
 
