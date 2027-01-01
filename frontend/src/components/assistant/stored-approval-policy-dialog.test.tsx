@@ -23,6 +23,7 @@ vi.mock("@/hooks/use-approvals", () => ({
     data: { personal_rules: state.ready },
   }),
 }));
+import { agentKey } from "@/test-utils/api-key";
 import { StoredApprovalPolicyDialog } from "./stored-approval-policy-dialog";
 const config: ServiceApprovalConfigItem = {
   service_id: "legacy",
@@ -315,4 +316,23 @@ it("preserves a scoped draft and disables save if readiness drops", async () => 
   state.ready = true;
   rerender(dialog());
   expect(screen.getByRole("button", { name: "Save Rules" })).toBeEnabled();
+});
+
+it("counts an overlapping pair once at the 20-key limit and saves both IDs", async () => {
+  const keys = Array.from({ length: 20 }, (_, i) => agentKey({ id: String(i), name: `Agent ${i}` }));
+  const ids = keys.map((key) => key.id);
+  keys.push(agentKey({
+    id: "next", name: "Replacement",
+    created_by_app: { name: "Tools", client_id: "app", predecessor_id: ids[0] },
+  }), agentKey({ id: "extra", name: "Unrelated" }));
+  const rule = { ...config.rules[1]!, api_key_ids: ids };
+  render(<StoredApprovalPolicyDialog config={{ ...config, rules: [rule] }} apiKeys={keys} onClose={vi.fn()} />);
+  const extra = screen.getByRole("checkbox", { name: "Unrelated" });
+  expect(extra).toBeDisabled();
+  await userEvent.click(screen.getByRole("checkbox", { name: "Replacement" }));
+  expect(extra).toBeDisabled();
+  await userEvent.click(screen.getByRole("button", { name: "Save Rules" }));
+  expect(state.save).toHaveBeenCalledWith(expect.objectContaining({
+    rules: [{ ...rule, api_key_ids: [...ids, "next"] }],
+  }));
 });

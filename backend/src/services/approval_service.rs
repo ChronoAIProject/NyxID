@@ -3532,11 +3532,39 @@ pub(crate) async fn rotate_personal_rule_memberships_in_session(
     successor: &str,
     session: &mut ClientSession,
 ) -> AppResult<()> {
+    edit_personal_memberships(
+        db,
+        owner,
+        actor,
+        predecessor,
+        Membership::Rotate(successor),
+        session,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Membership<'a> {
+    Rotate(&'a str),
+    Overlap(&'a str),
+    End,
+}
+
+// Client operations audit their membership changes with the key lifecycle.
+// A key-specific rule with no members would match *every* key.
+pub(super) async fn edit_personal_memberships(
+    db: &Database,
+    owner: &str,
+    actor: &str,
+    predecessor: &str,
+    change: Membership<'_>,
+    session: &mut ClientSession,
+) -> AppResult<()> {
     let configs = db.collection::<Document>(SERVICE_APPROVAL_CONFIGS);
     let filter = doc! {"user_id": owner, "rules.api_key_ids": predecessor};
     let mut cursor = configs
         .find(filter.clone())
-        .projection(doc! {"_id": 1, "service_id": 1, "rules": 1})
+        .projection(doc! {"_id": 1, "service_id": 1, "rules": 1, "default_effect": 1})
         .sort(doc! {"_id": 1})
         .session(&mut *session)
         .await?;
@@ -3565,7 +3593,8 @@ pub(crate) async fn rotate_personal_rule_memberships_in_session(
             .get_array("rules")
             .map_err(|_| AppError::Internal("Invalid approval rules".into()))?
             .clone();
-        for rule in &mut rules {
+        for index in (0..rules.len()).rev() {
+            let rule = &mut rules[index];
             let rule = rule
                 .as_document_mut()
                 .ok_or_else(|| AppError::Internal("Invalid approval rule".into()))?;
@@ -3578,6 +3607,22 @@ pub(crate) async fn rotate_personal_rule_memberships_in_session(
             {
                 continue;
             }
+            let successor = match change {
+                Membership::End => {
+                    members.retain(|member| member.as_str() != Some(predecessor));
+                    if members.is_empty() {
+                        rules.remove(index);
+                    }
+                    continue;
+                }
+                Membership::Overlap(id) => {
+                    if !members.iter().any(|m| m.as_str() == Some(id)) {
+                        members.push(id.into());
+                    }
+                    continue;
+                }
+                Membership::Rotate(id) => id,
+            };
             let mut successor_seen = false;
             members.retain_mut(|member| {
                 if member.as_str() == Some(predecessor) {
@@ -3589,11 +3634,14 @@ pub(crate) async fn rotate_personal_rule_memberships_in_session(
                 true
             });
         }
+        let disable =
+            rules.is_empty() && matches!(row.get("default_effect"), None | Some(bson::Bson::Null));
+        let mut fields = doc! {"rules": rules, "updated_at": bson::DateTime::now()};
+        if disable {
+            fields.insert("disabled", true);
+        }
         let result = configs
-            .update_one(
-                doc! {"_id": *id, "user_id": owner},
-                doc! {"$set": {"rules": rules, "updated_at": bson::DateTime::now()}},
-            )
+            .update_one(doc! {"_id": *id, "user_id": owner}, doc! {"$set": fields})
             .session(&mut *session)
             .await?;
         if result.matched_count != 1 {
@@ -3602,6 +3650,9 @@ pub(crate) async fn rotate_personal_rule_memberships_in_session(
             ));
         }
     }
+    let Membership::Rotate(successor) = change else {
+        return Ok(());
+    };
     let mut metadata = required::identifier_pairs("policies", ["policy_id", "service_id"], &ids);
     metadata.insert("policy_count".into(), ids.len().into());
     for (field, id) in [
@@ -3635,10 +3686,15 @@ async fn fence_rule_memberships_in_session(
     db: &Database,
     owner: &str,
     service_id: &str,
-    ids: &[&str],
+    rules: &[ApprovalRule],
     session: &mut ClientSession,
     #[cfg(test)] collision_hook: Option<&super::api_key_mutation_service::TransactionCollisionHook>,
 ) -> AppResult<()> {
+    let ids: HashSet<&str> = rules
+        .iter()
+        .flat_map(|rule| rule.api_key_ids.iter().map(String::as_str))
+        .collect();
+    let ids: Vec<&str> = ids.into_iter().collect();
     if ids.is_empty() {
         return Ok(());
     }
@@ -3658,7 +3714,7 @@ async fn fence_rule_memberships_in_session(
     super::erasure_admission::fence_in_session(db, owner, session).await?;
     let keys = db.collection::<Document>(crate::models::api_key::COLLECTION_NAME);
     if keys
-        .find_one(doc! {"user_id": owner, "rotation_predecessor_id": {"$in": ids}})
+        .find_one(doc! {"user_id": owner, "rotation_predecessor_id": {"$in": &ids}})
         .session(&mut *session)
         .await?
         .is_some()
@@ -3666,6 +3722,30 @@ async fn fence_rule_memberships_in_session(
         return Err(AppError::Conflict(
             "An approval rule API key was rotated; reload before saving".into(),
         ));
+    }
+    if rules
+        .iter()
+        .any(|rule| rule.api_key_ids.len() > approval_policy::MAX_RULE_API_KEYS)
+    {
+        let mut parents = std::collections::HashMap::new();
+        let mut cursor = keys
+            .find(doc! {
+                "_id":{"$in":&ids}, "user_id":owner, "is_active":true,
+                "client_ownership.predecessor_id":{"$type":"string"},
+            })
+            .projection(doc! {"client_ownership.predecessor_id":1})
+            .session(&mut *session)
+            .await?;
+        while let Some(row) = cursor.next(session).await.transpose()? {
+            let invalid = |_| AppError::Internal("Invalid approval key lineage".into());
+            let id = row.get_str("_id").map_err(invalid)?;
+            let old = row
+                .get_document("client_ownership")
+                .and_then(|own| own.get_str("predecessor_id"))
+                .map_err(invalid)?;
+            parents.insert(id.to_owned(), old.to_owned());
+        }
+        approval_policy::validate_key_limit(rules, &parents).map_err(AppError::ValidationError)?;
     }
     let previous: HashSet<&str> = current
         .iter()
@@ -3678,15 +3758,19 @@ async fn fence_rule_memberships_in_session(
         .filter(|id| !previous.contains(id))
         .collect();
     if !new_ids.is_empty() {
-        let count = keys
-            .count_documents(
+        let mut cursor = keys
+            .find(
                 doc! {"_id": {"$in": &new_ids}, "user_id": owner, "is_active": true,
                 "purpose": {"$nin": ["public_nyxbot", "shared_entry_transport"]},
                 "$or": [{"expires_at": null}, {"expires_at": {"$gt": bson::DateTime::now()}}]},
             )
+            .projection(doc! {"user_id":1,"client_ownership.client_id":1})
             .session(&mut *session)
             .await?;
-        if count != new_ids.len() as u64 {
+        let mut selected = crate::db::read_documents(&mut cursor, session).await?;
+        crate::services::key_service::client_keys::retain_current(db, &mut selected, Some(session))
+            .await?;
+        if selected.len() != new_ids.len() {
             return Err(AppError::ValidationError(
                 "Approval rules can only be limited to your own active API keys".into(),
             ));
@@ -3825,11 +3909,6 @@ pub(crate) async fn set_config_with_options(
         set.extend(newer);
     }
     let update = doc! { "$set": set, "$setOnInsert": set_on_insert };
-    let ids: HashSet<&str> = rules
-        .iter()
-        .flat_map(|rule| rule.api_key_ids.iter().map(String::as_str))
-        .collect();
-    let ids: Vec<&str> = ids.into_iter().collect();
     let mut write_filter = filter.clone();
     // Two audited creators that observed absence must contend for the unique
     // owner/service key even if a transaction body is retried after a conflict.
@@ -3869,7 +3948,7 @@ pub(crate) async fn set_config_with_options(
             legacy,
             user_id,
             service_id,
-            &ids,
+            &rules,
             &options,
         );
         let result = super::service_history::transaction::run_send(
@@ -3886,7 +3965,7 @@ pub(crate) async fn set_config_with_options(
                 legacy,
                 owner,
                 service_id,
-                ids,
+                rules,
                 _options,
             )| {
                 Box::pin(async move {
@@ -3895,7 +3974,7 @@ pub(crate) async fn set_config_with_options(
                             source_db,
                             owner,
                             service_id,
-                            ids,
+                            rules,
                             session,
                             #[cfg(test)]
                             _options.collision_hook.as_ref(),

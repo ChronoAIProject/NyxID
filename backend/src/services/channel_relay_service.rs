@@ -1300,6 +1300,11 @@ pub(crate) async fn fence_reply_token_owners(
         .session(&mut *tx)
         .await?
         .ok_or_else(|| AppError::Unauthorized("Relay agent key is unavailable".into()))?;
+    if !crate::services::key_service::client_keys::allowed(db, &key, Some(&mut *tx)).await? {
+        return Err(AppError::Unauthorized(
+            "Relay agent key is unavailable".into(),
+        ));
+    }
     super::erasure_admission::fence_in_session(db, owner_id, tx).await?;
     if key.user_id != owner_id {
         super::erasure_admission::fence_in_session(db, &key.user_id, tx).await?;

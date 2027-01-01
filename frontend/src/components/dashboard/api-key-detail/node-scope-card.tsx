@@ -33,12 +33,14 @@ function canScopeNodeToApiKey(
 
 export function NodeScopeCard({
   keyId,
+  exactOnly = false,
   allowAllNodes,
   allowedNodeIds,
   allowedNodes,
   apiKeySource,
 }: {
   readonly keyId: string;
+  readonly exactOnly?: boolean;
   readonly allowAllNodes: boolean;
   readonly allowedNodeIds: readonly string[];
   readonly allowedNodes: readonly {
@@ -106,14 +108,16 @@ export function NodeScopeCard({
       <CardContent className="space-y-3">
         {editing ? (
           <div className="space-y-3">
-            <div className="flex items-center gap-2">
-              <Checkbox
-                id="allow-all-nodes"
-                checked={allowAll}
-                onCheckedChange={(checked) => setAllowAll(checked === true)}
-              />
-              <Label htmlFor="allow-all-nodes">{translateUi("Allow all nodes")}</Label>
-            </div>
+            {!exactOnly && (
+              <div className="flex items-center gap-2">
+                <Checkbox
+                  id="allow-all-nodes"
+                  checked={allowAll}
+                  onCheckedChange={(checked) => setAllowAll(checked === true)}
+                />
+                <Label htmlFor="allow-all-nodes">{translateUi("Allow all nodes")}</Label>
+              </div>
+            )}
 
             {!allowAll && (
               <div className="space-y-2 rounded-lg border border-border p-3">

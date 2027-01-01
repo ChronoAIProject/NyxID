@@ -216,6 +216,11 @@ async fn create_binding_in_session(
         .await?
         .ok_or_else(|| AppError::NotFound("API key not found".to_string()))?;
 
+    if !crate::services::key_service::client_keys::allowed(db, &api_key, Some(&mut *session))
+        .await?
+    {
+        return Err(AppError::NotFound("API key not found".into()));
+    }
     super::key_service::require_ordinary_purpose(api_key.purpose)?;
     if api_key.purpose == crate::models::api_key::ApiKeyPurpose::PermissionBound {
         return Err(AppError::Forbidden(
@@ -345,11 +350,12 @@ pub async fn list_bindings(
     api_key_id: &str,
 ) -> AppResult<Vec<AgentServiceBinding>> {
     // Verify key ownership
-    let _key = db
+    let key = db
         .collection::<ApiKey>(API_KEYS)
         .find_one(doc! { "_id": api_key_id, "user_id": user_id, "is_active": true, "purpose": {"$ne": "public_nyxbot"} })
         .await?
         .ok_or_else(|| AppError::NotFound("API key not found".to_string()))?;
+    crate::services::key_service::client_keys::require_current(db, &key).await?;
 
     let bindings: Vec<AgentServiceBinding> = db
         .collection::<AgentServiceBinding>(AGENT_BINDINGS)
@@ -546,6 +552,11 @@ async fn delete_binding_in_session(
         .session(&mut *session)
         .await?
         .ok_or_else(|| AppError::NotFound("API key not found".to_string()))?;
+    if !crate::services::key_service::client_keys::allowed(db, &api_key, Some(&mut *session))
+        .await?
+    {
+        return Err(AppError::NotFound("API key not found".into()));
+    }
     super::key_service::require_ordinary_purpose(api_key.purpose)?;
     let binding = db
         .collection::<AgentServiceBinding>(AGENT_BINDINGS)
@@ -796,6 +807,7 @@ mod tests {
             is_active: true,
             created_at: Utc::now(),
             rotation_predecessor_id: None,
+            client_ownership: None,
             machine_external_grants_present: false,
             state_version: 1,
             updated_at: Some(Utc::now()),

@@ -488,6 +488,64 @@ async fn proxy_uuid_and_slug_covered_have_no_prompts_and_one_attempt_each() {
     f.cleanup().await;
 }
 
+async fn enrolled_app_key(renew: bool) -> Fixture {
+    let mut f = Fixture::new("execution_app_key").await;
+    f.enroll(true).await;
+    let db = &f.state.db;
+    (f.key, f.raw) = crate::services::key_service::client_keys::tests::issue_for_service(
+        db,
+        &f.owner,
+        &f.connection,
+        renew,
+    )
+    .await;
+    f.store(&f.grant().await).await;
+    let key = db
+        .collection::<ApiKey>("api_keys")
+        .find_one(doc! {"_id":&f.key})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(key.client_ownership.unwrap().confirmed_at.is_none());
+    f
+}
+
+#[tokio::test]
+async fn proxy_first_use_of_created_app_key() {
+    let f = enrolled_app_key(false).await;
+    let (status, _) = f.call("/proxy/s/execution-fixture/status").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn proxy_first_use_of_renewed_app_key() {
+    let f = enrolled_app_key(true).await;
+    let (status, _) = f.call("/proxy/s/execution-fixture/status").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn concurrent_proxy_requests_confirm_an_app_key_once() {
+    let f = enrolled_app_key(false).await;
+    let path = "/proxy/s/execution-fixture/status";
+    let (a, b) = tokio::join!(Box::pin(f.call(path)), Box::pin(f.call(path)));
+    assert_eq!((a.0, b.0), (StatusCode::OK, StatusCode::OK));
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 2);
+    let confirmations = f
+        .state
+        .db
+        .collection::<Document>(crate::models::audit_log::COLLECTION_NAME)
+        .count_documents(doc! {"event_type":"client_key_first_used","event_data.key_id":&f.key})
+        .await
+        .unwrap();
+    assert_eq!(confirmations, 1);
+    f.cleanup().await;
+}
+
 #[tokio::test]
 async fn revoked_and_explicit_deny_are_prohibited_before_cards_or_provider_effects() {
     let f = Fixture::new("execution_proxy_prohibited").await;
@@ -513,6 +571,51 @@ async fn revoked_and_explicit_deny_are_prohibited_before_cards_or_provider_effec
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert!(f.server.received_requests().await.unwrap().is_empty());
     f.no_prompts().await;
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn held_request_checks_consent_when_released() {
+    use crate::services::{consent_service, key_service::client_keys};
+    let f = Fixture::new("execution_client_key").await;
+    let db = &f.state.db;
+    let client =
+        client_keys::tests::bind_client(db, &f.owner, &f.key, vec![f.connection.clone()]).await;
+    f.enroll(true).await;
+    f.store(&f.grant().await).await;
+    let target = f.target().await;
+    let context = RequestContext::enrolled(Some(1), &f.owner, &f.key, None).unwrap();
+    let permit = f.prepare(&context, &target).await;
+    permit.revalidate(&target).await.unwrap();
+    permit.reserve().await.unwrap();
+    consent_service::revoke_consent(db, &f.owner, &client)
+        .await
+        .unwrap();
+    for cleanup in [false, true] {
+        if cleanup {
+            client_keys::clean_withdrawn(db, &mut String::new())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            db.collection::<ApiKey>("api_keys")
+                .find_one(doc! {"_id":&f.key})
+                .await
+                .unwrap()
+                .unwrap()
+                .is_active,
+            !cleanup
+        );
+        let mut session = db.client().start_session().await.unwrap();
+        session.start_transaction().await.unwrap();
+        assert!(matches!(
+            permit.claim_in_session(&mut session, true).await,
+            Err(AppError::Forbidden(_))
+        ));
+        session.abort_transaction().await.unwrap();
+        assert!(permit.before_send(&target).await.is_err());
+    }
+    assert!(f.server.received_requests().await.unwrap().is_empty());
     f.cleanup().await;
 }
 

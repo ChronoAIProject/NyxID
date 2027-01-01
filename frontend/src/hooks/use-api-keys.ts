@@ -7,8 +7,13 @@ import type {
   ApiKeyUsage,
   ApiKeyUsageListResponse,
 } from "@/types/api";
-import type { CreateApiKeyFormData } from "@/schemas/api-keys";
+import { apiKeyRenewalSchema, type CreateApiKeyFormData } from "@/schemas/api-keys";
 import { useOrgs } from "./use-orgs";
+
+function readApiKey(key: ApiKey): ApiKey {
+  if (key.created_by_app === undefined && key.renewable_until === undefined) return key;
+  return { ...key, ...apiKeyRenewalSchema.parse(key) };
+}
 
 interface UseApiKeysParams {
   readonly enabled?: boolean;
@@ -34,7 +39,7 @@ export function useApiKeys(params: UseApiKeysParams = {}) {
         ? `/api-keys?org_id=${encodeURIComponent(orgId)}`
         : "/api-keys";
       const res = await api.get<{ readonly keys: readonly ApiKey[] }>(path);
-      return res.keys;
+      return res.keys.map(readApiKey);
     },
   });
 }
@@ -70,7 +75,7 @@ export function useAllAdminedApiKeys() {
         const res = await api.get<{ readonly keys: readonly ApiKey[] }>(
           `/api-keys?org_id=${encodeURIComponent(orgId)}`,
         );
-        return res.keys;
+        return res.keys.map(readApiKey);
       },
     })),
   });
@@ -107,7 +112,7 @@ export function useApiKey(keyId: string) {
   return useQuery({
     queryKey: ["api-keys", keyId],
     queryFn: async (): Promise<ApiKey> => {
-      return api.get<ApiKey>(`/api-keys/${keyId}`);
+      return readApiKey(await api.get<ApiKey>(`/api-keys/${keyId}`));
     },
     enabled: Boolean(keyId),
   });
