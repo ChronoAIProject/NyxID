@@ -12440,6 +12440,7 @@ mod tests {
 
     pub(super) fn make_target(base_url: &str) -> proxy_service::ProxyTarget {
         proxy_service::ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,

@@ -70,6 +70,9 @@ impl ProxyBody {
 
 /// Result of resolving a proxy target.
 pub struct ProxyTarget {
+    /// Reader hint from the resolved UserService. Catalog-only targets
+    /// have no connection binding. Never used to authorize credentials.
+    pub(crate) platform_binding: bool,
     pub(crate) apex_binding: Option<super::apex_oauth_service::ApexBinding>,
     /// Server-resolved catalog identity; absent only for custom endpoints.
     /// A missing catalog row or failed lookup must fail resolution.
@@ -1516,6 +1519,7 @@ pub async fn resolve_admin_proxy_target(
 
     if service.auth_method == "none" {
         return Ok(ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
             catalog_slug: Some(service.slug.clone()),
@@ -1547,6 +1551,7 @@ pub async fn resolve_admin_proxy_target(
     let credential = decrypt_master_credential_string(encryption_keys, &authorized).await?;
 
     Ok(ProxyTarget {
+        platform_binding: false,
         apex_binding: None,
         catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
         catalog_slug: Some(service.slug.clone()),
@@ -1644,6 +1649,7 @@ pub async fn resolve_curation_proxy_target(
     };
     Ok((
         ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
             catalog_slug: Some(service.slug.clone()),
@@ -1765,6 +1771,7 @@ pub async fn resolve_proxy_target(
         let catalog_default_headers = CatalogHeaders::load(Some(encryption_keys), &service).await?;
         let ws_frame_injections = service.ws_frame_injections.clone();
         return Ok(ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
             catalog_slug: Some(service.slug.clone()),
@@ -1821,6 +1828,7 @@ pub async fn resolve_proxy_target(
     let catalog_default_headers = CatalogHeaders::load(Some(encryption_keys), &service).await?;
     let ws_frame_injections = service.ws_frame_injections.clone();
     Ok(ProxyTarget {
+        platform_binding: false,
         apex_binding: None,
         catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
         catalog_slug: Some(service.slug.clone()),
@@ -1855,6 +1863,7 @@ pub(crate) async fn resolve_catalog_platform_target(
     if super::platform_key_service::no_auth_platform_service(&service) {
         super::platform_key_service::require(db, &service, owner_id).await?;
         return Ok(ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
             catalog_slug: Some(service.slug.clone()),
@@ -1886,6 +1895,7 @@ pub(crate) async fn resolve_catalog_platform_target(
     service.auth_key_name = auth_key_name.clone();
     service.requires_user_credential = false;
     Ok(ProxyTarget {
+        platform_binding: false,
         apex_binding: None,
         catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
         catalog_slug: Some(service.slug.clone()),
@@ -1994,6 +2004,7 @@ pub async fn resolve_proxy_target_lenient(
         let ws_frame_injections = service.ws_frame_injections.clone();
         return Ok((
             ProxyTarget {
+                platform_binding: false,
                 apex_binding: None,
                 catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(
                     &service,
@@ -2074,6 +2085,7 @@ pub async fn resolve_proxy_target_lenient(
     let ws_frame_injections = service.ws_frame_injections.clone();
     Ok((
         ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
             catalog_slug: Some(service.slug.clone()),
@@ -3565,6 +3577,7 @@ async fn finish_resolution(
     // several of these futures when revalidating delegated execution.
     let resolve_header_values = credential_resolution.resolve_header_values;
     let header_source = user_service.default_request_headers.clone();
+    let platform_binding = super::platform_key_service::binding(&user_service) == "platform";
     let header_record = user_service.id.clone();
     let header_owner = user_service.user_id.clone();
     let defer_org = if let Some(chat) = credential_resolution.assistant_chat {
@@ -3732,6 +3745,7 @@ async fn finish_resolution(
         };
         return Ok(UserServiceResolution {
             target: ProxyTarget {
+            platform_binding,
             apex_binding: None,
             catalog_is_public: catalog_proxy_authorization.catalog_is_public,
             catalog_slug: catalog_service_slug.clone(),
@@ -3782,6 +3796,7 @@ async fn finish_resolution(
 
         return Ok(UserServiceResolution {
             target: ProxyTarget {
+            platform_binding,
             apex_binding: None,
             catalog_is_public: catalog_proxy_authorization.catalog_is_public,
             catalog_slug: catalog_service_slug.clone(),
@@ -3921,6 +3936,7 @@ async fn finish_resolution(
 
         return Ok(UserServiceResolution {
             target: ProxyTarget {
+            platform_binding,
             apex_binding: None,
             catalog_is_public: catalog_proxy_authorization.catalog_is_public,
             catalog_slug: catalog_service_slug.clone(),
@@ -3994,6 +4010,7 @@ async fn finish_resolution(
 
     Ok(UserServiceResolution {
         target: ProxyTarget {
+            platform_binding,
             apex_binding,
             catalog_is_public: catalog_proxy_authorization.catalog_is_public,
             catalog_slug: catalog_service_slug.clone(),
@@ -8645,6 +8662,7 @@ mod tests {
     fn make_proxy_target(base_url: String) -> ProxyTarget {
         let now = Utc::now();
         ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -10423,6 +10441,7 @@ mod tests {
     fn make_lark_proxy_target(base_url: String) -> ProxyTarget {
         let now = Utc::now();
         ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -10904,6 +10923,7 @@ mod tests {
     fn make_body_auth_target(base_url: String) -> ProxyTarget {
         let now = Utc::now();
         ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -11160,6 +11180,7 @@ mod tests {
     ) -> ProxyTarget {
         let now = Utc::now();
         ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -11729,6 +11750,7 @@ mod tests {
     #[test]
     fn credential_header_name_bearer_returns_authorization() {
         let target = ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -11756,6 +11778,7 @@ mod tests {
     #[test]
     fn credential_header_name_header_with_custom_name() {
         let target = ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -11783,6 +11806,7 @@ mod tests {
     #[test]
     fn credential_header_name_header_with_empty_key() {
         let target = ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -11807,6 +11831,7 @@ mod tests {
     #[test]
     fn credential_header_name_none_method() {
         let target = ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -11831,6 +11856,7 @@ mod tests {
     #[test]
     fn credential_header_name_query_method() {
         let target = ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -11855,6 +11881,7 @@ mod tests {
     #[test]
     fn credential_header_name_aws_sigv4() {
         let target = ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -11913,6 +11940,7 @@ mod tests {
     #[test]
     fn extend_with_path_credential_skips_non_path() {
         let target = ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -11939,6 +11967,7 @@ mod tests {
     #[test]
     fn extend_with_path_credential_appends_for_path() {
         let target = ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -12168,6 +12197,7 @@ mod tests {
         let mut ds = test_minimal_downstream();
         ds.token_exchange_config = None;
         ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,

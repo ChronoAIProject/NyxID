@@ -1544,10 +1544,84 @@ async fn joined_execution_checks_current_user_credential_and_stored_consent() {
     let observed_db = mongodb::Client::with_options(options)
         .unwrap()
         .database(db.name());
-    authority::model_resolution_digest(&observed_db, &id, &f.chat, false)
+    // Exercise both comparisons around real resolution and the independent
+    // admission check. The catalog default disagrees with each connection.
+    let verify_reader = async |connection_id: &str, expected_joins: usize| {
+        let held = Box::pin(target(&f, connection_id)).await;
+        assert_eq!(held.service.requires_user_credential, expected_joins == 1);
+        assert_eq!(held.auth_method, "bearer");
+        let operation = json!({"kind":"raw_inference","method":"POST","path":"/v1/chat/completions",
+            "provider":held.service.id,"model":"m","input_admission":"original"});
+        let decision = check(
+            db,
+            &f.state.node_ws_manager,
+            &f.chat,
+            connection_id,
+            &f.owner,
+            &operation,
+            acks::ActionFacts::of(acks::OwnerActionClass::Read),
+            None,
+            "Model use",
+            false,
+            Some(&held),
+            false,
+            None,
+        )
         .await
         .unwrap();
-    assert_eq!(*counts.lock().unwrap(), [1, 1, 0, 0, 1]);
+        let admission = decision.admission.unwrap();
+        *counts.lock().unwrap() = [0; 5];
+        Box::pin(super::super::http::verify_resolved_projected_inner(
+            &observed_db,
+            &f.state.encryption_keys,
+            &f.chat,
+            connection_id,
+            &held,
+            "POST",
+            "/v1/chat/completions",
+            &HttpProjection::default(),
+            true,
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(counts.lock().unwrap()[3], 2 * expected_joins);
+        *counts.lock().unwrap() = [0; 5];
+        admission
+            .revalidate(&observed_db, connection_id, Some(&held))
+            .await
+            .unwrap();
+        let observed = *counts.lock().unwrap();
+        assert_eq!(observed[3], expected_joins);
+        assert_eq!(observed[4], 1 - expected_joins);
+    };
+    Box::pin(verify_reader(&id, 0)).await;
+
+    let mut model = test_utils::test_auto_connected_catalog_service();
+    model.slug = "platform-model".into();
+    model.requires_user_credential = true;
+    model.auth_method = "bearer".into();
+    model.platform_key =
+        Some(serde_json::from_value(json!({"enabled":true,"audience":"public"})).unwrap());
+    crate::handlers::credential_record_fixtures::set_catalog_credential(
+        &f.state.encryption_keys,
+        &mut model,
+        b"test-platform-key",
+    )
+    .await;
+    db.collection::<crate::models::downstream_service::DownstreamService>("downstream_services")
+        .insert_one(&model)
+        .await
+        .unwrap();
+    let platform = connection(&f, &f.owner, "platform-model", Some(&model.id)).await;
+    db.collection::<Document>("user_services")
+        .update_one(
+            doc! {"_id":&platform},
+            doc! {"$set":{"credential_binding":"platform","auth_method":"bearer"}},
+        )
+        .await
+        .unwrap();
+    Box::pin(verify_reader(&platform, 1)).await;
     *counts.lock().unwrap() = [0; 5];
     assert!(
         authority::model_bindings_match(&observed_db, &id, &f.chat, &[&stored])
