@@ -239,6 +239,14 @@ fn preview(mut meta: Value, key: &str, text: &str, bytes: u64, audience: Audienc
 
 fn set_failure(body: &mut Value, code: &str) {
     let (public, message) = match code {
+        "invalid_result" => (
+            code,
+            "Return only JSON values. Use strings, finite numbers, booleans, null, arrays and plain objects. Remove NaN, Infinity, functions, symbols, big integers, getters and cycles.",
+        ),
+        "invalid_arguments" => (
+            code,
+            "Pass one JSON object matching the tool's arguments. Use strings, finite numbers, booleans, null, arrays and plain objects. Remove NaN, Infinity, functions, symbols, big integers, getters and cycles.",
+        ),
         "owner_running_limit" => (
             "capacity_limit",
             "This owner has reached the limit of running programs.",
@@ -376,7 +384,7 @@ fn fault(id: &str, c: Counts, f: &Fault, history: &[Entry], audience: Audience) 
         Fault::Steps => "fuel_limit",
         Fault::Memory | Fault::Depth => "memory_limit",
     };
-    m["error"] = json!(code);
+    set_failure(&mut m, code);
     encode(&m, None)
 }
 

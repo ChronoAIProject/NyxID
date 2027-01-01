@@ -27,7 +27,7 @@ function body of at most 32 KiB. Accept JavaScript and TypeScript whose
 types can be erased. These examples use the same request shape.
 
 ```json
-{"code":"const rows = await nyx.task_board.list_items({state:'open'}); return rows.map(row => row.id);"}
+{"code":"const rows = await nyx.task_board.list_items({state:'open', after:undefined}); const ids = rows.map(row => row.id); return {ids, count:ids.length, note:ids.length ? undefined : 'No items'};"}
 ```
 
 ```json
@@ -36,15 +36,20 @@ types can be erased. These examples use the same request shape.
 
 Each tool takes one JSON object and returns a promise. Use `{}` for no
 arguments and `Promise.all` for independent reads. The program returns a
-JSON value. Falling off the end returns `null`. Cycles, nonfinite numbers,
-functions, symbols and big integers fail with `invalid_result`.
+JSON value. Falling off the end or returning `undefined` yields `null`.
+In results, tool arguments and log entries, `undefined` omits an object
+field and becomes `null` in an array. Functions, symbols, big integers,
+nonfinite numbers, getters and cycles cause `invalid_result` in a return
+value or `invalid_arguments` in a tool request. Both errors carry a fixed
+message that never includes the rejected value. Include `call` only for
+a known request position.
 
 The first MCP text block contains one JSON object. These examples show
 a result, a decision pending before a change, a lost answer to that change
-and two program errors.
+and four program errors.
 
 ```json
-{"status":"done","run":"0bc26209-0282-4a02-ad74-7625bd7862f8","value":[12,19],"log":[],"calls":1,"changes":0,"fuel":58240,"repeated":false}
+{"status":"done","run":"0bc26209-0282-4a02-ad74-7625bd7862f8","value":{"ids":[12,19],"count":2},"log":[],"calls":1,"changes":0,"fuel":58240,"repeated":false}
 ```
 
 ```json
@@ -63,6 +68,14 @@ and two program errors.
 {"status":"error","run":"10e7f6d2-a4c3-4f28-b39a-53cab21b4171","error":"syntax_error","message":"Unexpected token","line":1,"column":12,"calls":0,"changes":0,"fuel":0,"repeated":false}
 ```
 
+```json
+{"status":"error","run":"4d6e0265-8f6d-4067-a482-4a76adc1173a","error":"invalid_result","message":"Return only JSON values. Use strings, finite numbers, booleans, null, arrays and plain objects. Remove NaN, Infinity, functions, symbols, big integers, getters and cycles.","calls":1,"changes":0,"fuel":81805,"repeated":false}
+```
+
+```json
+{"status":"error","run":"0607d2bc-6013-417c-acac-ed2b035888cb","error":"invalid_arguments","message":"Pass one JSON object matching the tool's arguments. Use strings, finite numbers, booleans, null, arrays and plain objects. Remove NaN, Infinity, functions, symbols, big integers, getters and cycles.","calls":0,"changes":0,"fuel":56140,"repeated":false}
+```
+
 `calls` counts distinct requests issued by the program, including pending
 ones. `call` is a 1-based request position. `changes` counts changing
 requests known or conservatively assumed to have been sent, once per
@@ -76,7 +89,7 @@ without a partial result or log. Both `waiting` and `done` have
 `done` with `truncated: true` and `full_bytes` as defined in section 9.
 Errors use `isError: true`. Before admission return `status` and `error`
 plus any applicable validation or source diagnostics. After admission
-include the run ID, counters, `repeated` and, for a failed request, `call`.
+include the run ID, counters, `repeated` and, for a numbered failed request, `call`.
 Both `syntax_error` and `uncaught` include `message` (the first 500 UTF-8
 bytes ending on a character boundary) and 1-based `line` and `column` in
 the original source. Report an unhandled tool rejection as `tool_error`
@@ -871,8 +884,10 @@ only. Erasure stops admissions, invalidates leases and removes personal
 payloads, references and quota rows. Audit and financial records follow
 their own retention rules.
 
-Record the outer activity once per request and ordinary activity once per
-real inner invocation. A replay uses the original progress evidence.
+Record the outer activity once per request with the label `nyx__run_code`,
+including requests wrapped in `nyx__call_tool`. Preserve service outcomes
+on retry refusals. Record ordinary activity once per real inner invocation,
+including its own label and any refusal. A replay uses the original progress evidence.
 A completed activity requires `ToolOutcome::Completed` and HTTP success.
 A linked decision describes a wait separately.
 

@@ -39,7 +39,7 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::{assert_access_change, shared_quota_access};
 
-const ENGINE_REVISION: &str = "728e75fcd54bf0cd296639cbe7c2337bccb6e870";
+const ENGINE_REVISION: &str = "a97cb20a0bac81224a3ffb53968be21c48101b5a";
 const MAX_BSON: usize = 12_582_912;
 const MAX_CALLS: usize = nyxid_programs::limits::CALLS;
 const LEASE_MS: i64 = 30_000;

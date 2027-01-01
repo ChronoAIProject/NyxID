@@ -1,7 +1,23 @@
 import { describe, expect, it } from "vitest";
+import { appI18n } from "@/i18n";
 import { describeToolActivity } from "./tool-activity-text";
 
 describe("describeToolActivity", () => {
+  it.each([
+    ["en", "Running a program", "Ran a program", "Couldn't run a program"],
+    ["zh-CN", "正在运行程序", "已运行程序", "无法运行程序"],
+    ["zh-TW", "正在執行程式", "已執行程式", "無法執行程式"],
+  ])("describes each program state in %s", async (language, running, done, error) => {
+    try {
+      await appI18n.changeLanguage(language);
+      expect(describeToolActivity("nyx__run_code", "running")).toBe(running);
+      expect(describeToolActivity("nyx__run_code", "done")).toBe(done);
+      expect(describeToolActivity("nyx__run_code", "error")).toBe(error);
+    } finally {
+      await appI18n.changeLanguage("en");
+    }
+  });
+
   it("phrases a service operation for each status", () => {
     expect(describeToolActivity("api-github-4__get_issue", "running")).toBe("Reading issue on GitHub");
     expect(describeToolActivity("api-github-4__get_file_contents", "done")).toBe("Read file contents on GitHub");

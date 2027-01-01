@@ -1,3 +1,4 @@
+import { translateUi } from "@/i18n/use-ui-translation";
 import { getProviderBrand } from "@/lib/provider-branding";
 
 export type ToolActivityStatus = "running" | "done" | "error" | "unknown" | "skipped";
@@ -113,6 +114,12 @@ function forms(label: string): Forms | null {
  * Unrecognized identifiers are returned unchanged.
  */
 export function describeToolActivity(label: string, status: ToolActivityStatus): string {
+  if (label === "nyx__run_code") {
+    if (status === "running") return translateUi("Running a program");
+    if (status === "done") return translateUi("Ran a program");
+    if (status === "error") return translateUi("Couldn't run a program");
+    return label;
+  }
   const phrase = forms(label);
   if (!phrase || status === "unknown" || status === "skipped") return label;
   if (status === "running") return phrase[0];
