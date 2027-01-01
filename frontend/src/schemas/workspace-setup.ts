@@ -72,6 +72,11 @@ export const inventory = resources.extend({
 const resolved = availability.extend({
   open: z.boolean().optional(), ref, kind, organization, name: id.nullable(), job: id, id: id.nullable(), existing: access, added: access,
   cma_preset: z.enum(["guarded","autonomous"]).nullable().optional(),
+  owner: z.discriminatedUnion("type", [
+    z.object({ type: z.literal("you") }),
+    z.object({ type: z.literal("member"), name: id.optional() }),
+    z.object({ type: z.literal("workspace") }),
+  ]).optional(),
   appointment: z.object({ replaces: id.nullable(), replaces_unnamed: z.literal(true).optional() }).optional(),
   department: named.optional(), assigners: z.array(ref), payer: id, access: assignment.optional(),
   sharing: z.object({ description: z.string(), show_model: z.boolean(), show_skills: z.boolean(), tools: tools.optional() }).optional(),

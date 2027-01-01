@@ -154,7 +154,16 @@ export function TeamAccess({ card, owner }: { card: Proposal; owner: string }) {
       const { kind } = agent;
       const assigners = assignerNames(card, agent);
       return <li key={agent.ref} className="space-y-2 py-4">
-        <h3 className="type-assistant-row-title text-foreground"><bdi>{agent.name}</bdi> · {kindName(kind)}</h3>
+        <h3 className="type-assistant-row-title text-foreground">
+          <bdi>{agent.name}</bdi>
+          {kind === "workspace_agent" && agent.id !== agent.name && <> · <bdi>{agent.id}</bdi></>}
+          {" · "}{kindName(kind)}
+        </h3>
+        {kind === "workspace_agent" && agent.owner && <p>
+          {t("Agent owner")} · {agent.owner.type === "you" ? t("You")
+            : agent.owner.type === "workspace" ? t("The workspace")
+            : agent.owner.name ? t("Another member ({{name}})", { name: agent.owner.name }) : t("Another member")}
+        </p>}
         <AgentDetails agent={agent} />
         {agent.appointment && <>
           <p className="type-body-strong text-foreground">{agent.appointment.replaces
@@ -164,7 +173,8 @@ export function TeamAccess({ card, owner }: { card: Proposal; owner: string }) {
             : agent.appointment.replaces_unnamed
               ? t("{{name}} replaces the current coordinator and can read all work in this workspace.", { name: agent.name })
               : t("{{name}} will coordinate the team and can read all work in this workspace.", { name: agent.name })}</p>
-          {kind !== "workspace_agent" && <p>{t("The coordinator can create work and give it to other agents.")}</p>}
+          <p>{kind === "workspace_agent" ? t("The coordinator can give out, move and stop work.")
+            : t("The coordinator can create work and give it to other agents.")}</p>
         </>}
         {agent.department && <p>{t("Department")} · <bdi>{agent.department.name}</bdi></p>}
         {kind === "nyxbot" && <p>{t("NyxBot can use your account and give work to other agents.")}</p>}

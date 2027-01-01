@@ -1573,7 +1573,8 @@ In a private NyxBot chat a plan with `workspace_id` may name one
 plan. Only an owner or administrator who has entered the workspace can
 review and confirm the appointment. The card shows who will coordinate,
 who pays and that the coordinator can read all work. If the incumbent's
-name is unavailable the card still makes the replacement explicit.
+name is unavailable or unsafe to display, the card still makes the
+replacement explicit.
 
 For a new or existing personal specialist, use `new_specialist` with a name
 or `specialist` with the person's inventory ID. The review includes the
@@ -1583,11 +1584,15 @@ pins its generation and remote ID. Personal settings stay unchanged.
 
 For an agent already in this workspace, use only `ref`, `kind` set to
 `workspace_agent`, the exact `id` from `nyxid__guild_list_agents` and
-`job`. The job appears only on the card. The agent must be active, enabled
-and different from the incumbent. Seal its ID, owner, runtime, external ID
-and name. Show the name only if it is safe to display. This appointment
-leaves the agent, its shares and its grants unchanged. A connected app
-can propose only department hires here.
+`job`. The card shows the job. Recording the appointment also fills a
+matching [template coordinator role](#workspace-templates) with the same
+`ref` and `job`. The agent must be active, enabled and different from the
+incumbent. Seal its ID, owner, runtime, external ID and name. Show its
+workspace agent ID and owner on the card. Use only safe display names.
+The coordinator can give out, move and stop work. This appointment leaves
+the agent, its shares and its grants unchanged. If the candidate becomes
+disabled or archived, the person can decline the draft but cannot confirm
+it. A connected app can propose only department hires here.
 
 The signed-in person confirms the team and appointment together. Pin the
 workspace revision, incumbent ID and any displayed name in the sealed
@@ -1903,13 +1908,15 @@ roles with their duties, needs, department names and leadership positions.
 The setup card records the vacancies at creation. For the current list,
 inspect the workspace for hiring or request `open_roles` with the workspace
 ID. A completed hire closes a single-department member vacancy with the
-same role reference, duty and department ID. A personal coordinator appointment
-closes the matching non-computer coordinator vacancy with the same reference
-and duty when the worker records the appointment. This receipt updates
-the existing vacancy even while the template library is hidden. Template
-access still requires the flag and serving support. A later failure in
-another step leaves the vacancy filled. Computer roles, vacant leads and roles across several
-departments need separate setup.
+same role reference, duty and department ID. When the worker records the
+appointment of a personal specialist or an existing workspace agent, it
+fills the open coordinator role with the same reference and job. The role
+must allow a specialist, need no computer and have no departments.
+The receipt updates the vacancy even while the template library is
+hidden. Template access still requires the flag and serving support.
+A later failure in another step leaves the vacancy filled. Computer
+roles, vacant leads and roles across several departments need separate
+setup.
 
 ### Development team
 

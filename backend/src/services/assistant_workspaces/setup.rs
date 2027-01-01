@@ -706,6 +706,29 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
     for key in ["agents", "payer", "audience"] {
         card[key] = resolved[key].clone();
     }
+    if plan.appoints()
+        && let Some(agent) = card["agents"]
+            .as_array_mut()
+            .and_then(|rows| rows.iter_mut().find(|row| row["ref"] == plan.coordinator))
+    {
+        if agent["appointment"]["replaces"]
+            .as_str()
+            .is_some_and(|name| !schema::visible_name(name, 100))
+        {
+            agent["appointment"] = json!({"replaces":null,"replaces_unnamed":true});
+        }
+        if agent["kind"] == "workspace_agent"
+            && let Actor::Human(person) = actor
+        {
+            let viewer = (head.creation.is_none() && changed_agents.is_empty()).then_some(person);
+            agent["owner"] = super::operations::provision::hire::agent_owner(
+                state,
+                viewer,
+                &resolved["membership"],
+            )
+            .await?;
+        }
+    }
     card["can_choose_department"] =
         json!(crate::services::guild::requester::live(&state.db).await?);
     card["can_choose_access"] =
@@ -1128,6 +1151,7 @@ async fn propose(
     }
     let mut plan: Plan =
         serde_json::from_value(args["plan"].clone()).map_err(|_| Error::Invalid)?;
+    plan.check_workspace_agent_fields(&args["plan"])?;
     if plan.appoints()
         && let Some(index) = plan
             .agents

@@ -277,15 +277,21 @@ pub(in crate::services::assistant_workspaces) fn issue(
 
 pub(super) const WORKSPACE_AGENT_FIELDS: [&str; 4] = ["ref", "kind", "id", "job"];
 
-fn extra_workspace_agent_fields(plan: &Value) -> Option<String> {
-    let i = plan["agents"].as_array()?.iter().position(|row| {
-        row["kind"] == "workspace_agent"
-            && row.as_object().is_some_and(|fields| {
-                fields
-                    .keys()
-                    .any(|k| !WORKSPACE_AGENT_FIELDS.contains(&k.as_str()))
-            })
-    })?;
+fn workspace_agent_fields(row: &Value) -> bool {
+    row["kind"] == "workspace_agent"
+        && row.as_object().is_some_and(|fields| {
+            fields.len() == WORKSPACE_AGENT_FIELDS.len()
+                && WORKSPACE_AGENT_FIELDS
+                    .iter()
+                    .all(|key| fields.contains_key(*key))
+        })
+}
+
+fn invalid_workspace_agent_fields(plan: &Value) -> Option<String> {
+    let i = plan["agents"]
+        .as_array()?
+        .iter()
+        .position(|row| row["kind"] == "workspace_agent" && !workspace_agent_fields(row))?;
     Some(format!("agents[{i}]"))
 }
 
@@ -301,7 +307,7 @@ pub(crate) fn invalid_shape(name: &str, args: &Value) -> Value {
     }
     let spec = if matches!(name, "draft_workspace" | "revise_workspace") {
         let hire = args["plan"].get("workspace_id").is_some();
-        if hire && let Some(path) = extra_workspace_agent_fields(&args["plan"]) {
+        if hire && let Some(path) = invalid_workspace_agent_fields(&args["plan"]) {
             return diagnostic(name, &path, "workspace_agent_fields");
         }
         plan_spec(name, hire)
@@ -309,25 +315,34 @@ pub(crate) fn invalid_shape(name: &str, args: &Value) -> Value {
         tool_schema(name)
     };
     let (path, reason) = shape_error(args, &spec);
-    diagnostic(name, &path, reason)
+    describe_issue(name, &path, reason, Some(spec))
 }
 
 // Return only server-owned paths and schema constraints. In particular
 // never put a rejected value or an unexpected property name in the reply.
 pub(super) fn diagnostic(name: &str, path: &str, reason: &str) -> Value {
+    describe_issue(name, path, reason, None)
+}
+
+fn describe_issue(name: &str, path: &str, reason: &str, spec: Option<Value>) -> Value {
     let mut reply = json!({"error":"invalid","path":path,"reason":reason});
     let workspace_agent = matches!(
         reason,
-        "existing_workspace_agent" | "workspace_agent_id" | "workspace_agent_fields"
+        "existing_workspace_agent"
+            | "workspace_agent_id"
+            | "workspace_agent_fields"
+            | "already_coordinator"
     );
     if !workspace_agent && !matches!(name, "draft_workspace" | "revise_workspace") {
         return reply;
     }
-    let hire = workspace_agent
-        || path.contains("department_id")
-        || path == "workspace_id"
-        || path.ends_with(".tools");
-    let schema = plan_spec(name, hire);
+    let schema = spec.unwrap_or_else(|| {
+        let hire = workspace_agent
+            || path.contains("department_id")
+            || path == "workspace_id"
+            || path.ends_with(".tools");
+        plan_spec(name, hire)
+    });
     let mut item = &schema;
     if !path.is_empty() && !path.starts_with("plan.") && schema["properties"].get(path).is_none() {
         item = &item["properties"]["plan"];
@@ -398,6 +413,9 @@ pub(super) fn diagnostic(name: &str, path: &str, reason: &str) -> Value {
         }
         "computer_unavailable" => {
             "Computer setup is unavailable. Keep this computer in the plan and tell the owner setup must wait."
+        }
+        "already_coordinator" => {
+            "This agent already coordinates this workspace. Choose a different agent or omit the appointment."
         }
         "already_granted" => "Omit this existing permission. Request additions only.",
         "name_taken" => "Choose an unused handle or use the existing specialist ID.",
@@ -529,7 +547,9 @@ impl Edit {
             Ok(edit) if edit.plan.workspace_agent().is_none() => return Ok(edit),
             _ => serde_json::from_str::<Value>(raw.get()).unwrap_or_default(),
         };
-        if let Some(path) = extra_workspace_agent_fields(&value["plan"]) {
+        if let Ok(edit) = &edit {
+            edit.plan.check_workspace_agent_fields(&value["plan"])?;
+        } else if let Some(path) = invalid_workspace_agent_fields(&value["plan"]) {
             return Err(issue(path, "workspace_agent_fields"));
         }
         edit.map_err(|_| {
@@ -638,6 +658,15 @@ impl Plan {
 
     pub(in crate::services::assistant_workspaces) fn workspace_agent(&self) -> Option<&Agent> {
         self.agents.iter().find(|a| a.kind == Kind::WorkspaceAgent)
+    }
+
+    pub(super) fn check_workspace_agent_fields(&self, raw: &Value) -> Result<()> {
+        for (i, agent) in self.agents.iter().enumerate() {
+            if agent.kind == Kind::WorkspaceAgent && !workspace_agent_fields(&raw["agents"][i]) {
+                return Err(issue(format!("agents[{i}]"), "workspace_agent_fields"));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn has_hire_access(&self) -> bool {

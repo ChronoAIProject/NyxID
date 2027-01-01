@@ -3,7 +3,7 @@
 use super::*;
 use crate::services::assistant_workspaces::setup::{
     Actor as Reviewer, plans,
-    schema::{Kind, Plan},
+    schema::{Kind, Plan, visible_name},
 };
 
 // The app has no personal workspace session. The service directory can only
@@ -261,6 +261,36 @@ pub(super) fn agent_pin(row: &Value, expected: &str) -> Result<Value> {
     Ok(
         json!({"id":expected,"owner":owner,"runtime_id":runtime,"external_id":row["external_id"],"name":row["name"]}),
     )
+}
+
+pub(in crate::services::assistant_workspaces) async fn agent_owner(
+    state: &AppState,
+    viewer: Option<Person>,
+    membership: &Value,
+) -> Result<Value> {
+    let owner: AgentOwner = id(&membership["workspace_agent"]["owner"])?;
+    let AgentOwner::Member(member) = owner else {
+        return Ok(json!({"type":"workspace"}));
+    };
+    if membership["member"] == member.as_str() {
+        return Ok(json!({"type":"you"}));
+    }
+    let mut label = json!({"type":"member"});
+    if let Some(person) = viewer {
+        let ws = id(&membership["id"])?;
+        if let Ok(rows) = person_pages(state, person, "listMembers", Some(&ws)).await {
+            let mut matches = rows.iter().filter(|row| row["id"] == member.as_str());
+            if let Some(row) = matches.next()
+                && matches.next().is_none()
+                && row["active"] == true
+                && let Some(name) = row["display_name"].as_str()
+                && visible_name(name, 100)
+            {
+                label["name"] = json!(name);
+            }
+        }
+    }
+    Ok(label)
 }
 
 pub(in crate::services::assistant_workspaces) async fn target(

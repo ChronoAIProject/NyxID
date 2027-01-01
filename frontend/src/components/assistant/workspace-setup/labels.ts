@@ -31,10 +31,13 @@ export function reasonText(reason: ResolvedAgent["reason"]) {
   }
 }
 
-export function payerName(card: Proposal, owner: string, agent: Pick<ResolvedAgent, "kind" | "payer">) {
+export function payerName(card: Proposal, owner: string, agent: Pick<ResolvedAgent, "kind" | "payer" | "owner">) {
   // A connected agent runs in the person's own program, outside NyxID's credits.
   if (agent.kind === "connected") return t("Own AI plan");
-  if (agent.kind === "workspace_agent") return agent.payer === owner ? t("You") : t("Its owner");
+  if (agent.kind === "workspace_agent") {
+    if (agent.owner?.type === "workspace") return t("Workspace owner");
+    return agent.payer === owner ? t("You") : t("Its owner");
+  }
   const id = agent.payer;
   if (id === owner) return t("You · Personal credits");
   return id === card.plan.organization_id ? card.audience.name : t("Unknown");
@@ -83,6 +86,7 @@ export function failure(error: Error) {
       case "unmatched_operation": case "unsupported_operation": return t("This operation can't be limited. Uncheck it or choose another operation.");
       case "operation_limit": return t("Choose up to 256 operations per service.");
       case "scopes_disabled": return t("Operation selection is unavailable for this account.");
+      case "already_coordinator": return t("This agent already coordinates this workspace.");
       case "already_granted": return t("The agent already has this access. Remove the addition.");
       case "invalid_goal": return t("Enter a goal of up to 2,000 characters.");
       case "invalid_job": return t("Enter a one-line job of up to 2,000 characters.");

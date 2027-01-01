@@ -1218,7 +1218,7 @@ async fn resolve_inner(
                     || revision["coordinator_share"].is_string()
                         && revision["coordinator_share"] == target["coordinator"]
                 {
-                    return Err(schema::issue("coordinator", "already_granted"));
+                    return Err(schema::issue("coordinator", "already_coordinator"));
                 }
                 resolved["appointment"] = json!({"replaces":target["coordinator_name"]});
                 if target["coordinator"].is_string() && target["coordinator_name"].is_null() {

@@ -666,7 +666,7 @@ pub(super) async fn draft_share(
                 path: field.into(),
                 reason: "organization_agents_only",
                 hint: Some(
-                    "Leave this out for a personal agent. Its owner chooses it in the sharing dialog. A coordinator gets the right to create work when it is appointed."
+                    "Leave this out for a personal agent. Its owner chooses it in the sharing dialog."
                         .into(),
                 ),
             });

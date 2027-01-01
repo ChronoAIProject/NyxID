@@ -108,7 +108,8 @@ export function Progress({ card, scope, onStopped, refresh }: { card: Proposal; 
     const checkCoordinator = uncertain || (stopped && (coordinator_missing || coordinator_unavailable));
     const tools = { off: t("Receive work only"), read: t("Read work and agents"), read_and_create: t("Read and create work") };
     const title = {
-      running: card.plan.coordinator && !appointed ? t("Appointing coordinator…") : t("Adding specialists…"),
+      running: card.plan.coordinator && !appointed ? t("Appointing coordinator…")
+        : appointed && card.plan.agents.length === 1 ? t("Checking the coordinator appointment…") : t("Adding specialists…"),
       complete: card.plan.coordinator ? t("Coordinator appointed") : t("You can assign work now."),
       paused: t("Setup needs your attention"), stopped: t("Setup stopped"),
     }[status];

@@ -11185,10 +11185,17 @@ with a personal inventory `id`. The resolved row includes
 
 For an active, enabled agent already in that workspace, send only
 `{ref, kind: "workspace_agent", id, job}`. Use the exact workspace agent ID
-from `nyxid__guild_list_agents`. The job is for review only. The row has no
-`sharing` or `access` change. Its `payer` is the person's ID for their own
-agent and `agent_owner` otherwise. A name that cannot be displayed safely
-is null. The `workspace_agent` step verifies the existing registration.
+from `nyxid__guild_list_agents`. The card shows `job` without changing the
+agent's description. Recording the appointment also fills an open
+[template coordinator role](chat/14-guild.md#workspace-templates) when
+`ref` and `job` match exactly. The row has no `sharing` or `access` change.
+Its `payer` is the person's ID for their own agent and `agent_owner`
+otherwise. On a signed card, `owner.type` identifies `you`, another
+`member` or the `workspace`. A member's display name, when available, is
+in `owner.name`. The card omits unsafe owner names and uses null for an
+unsafe agent name. The `workspace_agent` step verifies the existing
+registration. An archived or disabled candidate sets `needs_review` and
+prevents confirmation. The person can still decline.
 
 In both cases `appointment.replaces` gives the previous name or null.
 When there is an incumbent but no readable name,
