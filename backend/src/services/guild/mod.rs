@@ -25,6 +25,11 @@ pub(crate) mod requester;
 mod routing;
 pub(crate) mod sharing;
 mod sync;
+#[cfg(test)]
+pub(crate) use sync::{
+    replay,
+    tests::{Stub, serve},
+};
 pub(crate) mod worker;
 
 pub use config::Config;
@@ -132,6 +137,7 @@ pub const REPLAY_READINESS: &str = "assistant:workspace-replay-v1";
 pub const CARD_READINESS: &str = "assistant:workspace-agent-card-v1";
 pub const READINESS: &str = "assistant:guild-v1";
 pub const ANSWERS_READINESS: &str = "assistant:guild-answers-v1";
+pub const ROUTING_RETRY_READINESS: &str = "assistant:workspace-routing-retry-v1";
 pub const ARGUMENTS_READINESS: &str = "assistant:guild-action-arguments-v1";
 pub const MODES_READINESS: &str = "assistant:guild-modes-v1";
 pub const PERSON_QUESTION_READINESS: &str = "assistant:guild-person-question-v1";

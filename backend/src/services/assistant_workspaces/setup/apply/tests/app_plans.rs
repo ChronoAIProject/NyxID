@@ -1525,6 +1525,16 @@ async fn hire_tools_require_a_current_page_and_support_before_sharing() {
         send(&f, &auth, "new", &request).await,
         Err(Error::Unavailable)
     );
+    assert_eq!(
+        Box::pin(propose(
+            &f.state,
+            &f.chat,
+            "draft_workspace",
+            &json!({"plan":request["plan"]})
+        ))
+        .await,
+        Err(Error::Unavailable)
+    );
     assert!(send(&f, &auth, "legacy", &hire()).await.is_ok());
     assert_eq!(
         plans::get(&f.state, &auth, id).await.unwrap()["status"],
@@ -1662,6 +1672,130 @@ async fn hire_two_specialists_in_one_click_keeps_the_persons_access_choices_priv
 }
 
 #[tokio::test]
+async fn private_nyxbot_hire_access_keeps_the_draft_read_budget() {
+    use mongodb::event::{EventHandler, command::CommandEvent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    studio(&f, &records);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let database = f.state.db.name().to_owned();
+    let observed = crate::test_utils::connect_transaction_test_database_with_command_handler(
+        "hire_reads",
+        EventHandler::callback(move |event| {
+            if let CommandEvent::Started(e) = event
+                && e.db == database
+                && matches!(
+                    e.command_name.as_str(),
+                    "find" | "aggregate" | "getMore" | "count" | "distinct"
+                )
+            {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        }),
+    )
+    .await;
+    f.state.db = observed.client().database(f.state.db.name());
+    let mut totals = Vec::new();
+    let mut card_reads = Vec::new();
+    for choices in [
+        json!({}),
+        json!({"access":"owner"}),
+        json!({"tools":"read"}),
+        json!({"access":"department","tools":"read_and_create"}),
+    ] {
+        let mut args = json!({"plan":hire()["plan"]});
+        args["plan"]["agents"][0]
+            .as_object_mut()
+            .unwrap()
+            .extend(choices.as_object().unwrap().clone());
+        reads.store(0, Ordering::Relaxed);
+        let (reply, error) = Box::pin(crate::handlers::assistant_team::execute_tool(
+            &f.state,
+            &f.chat,
+            "nyxid__draft_workspace",
+            &args,
+        ))
+        .await;
+        assert!(!error, "{reply}");
+        totals.push(reads.swap(0, Ordering::Relaxed));
+        signed(&f, person, proposal_id(&reply), Request::Read(None))
+            .await
+            .unwrap();
+        card_reads.push(reads.load(Ordering::Relaxed));
+    }
+    println!("Draft reads for defaults, owner, read and department: {totals:?}");
+    println!("Card reads for defaults, owner, read and department: {card_reads:?}");
+    assert!(totals[0] > 0 && totals[1..].iter().all(|count| *count <= totals[0]));
+    assert!(card_reads[0] > 0 && card_reads[1..].iter().all(|count| *count <= card_reads[0]));
+}
+
+#[tokio::test]
+async fn private_nyxbot_hire_saves_the_access_shown_on_the_card() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    studio(&f, &records);
+    guild::ensure_indexes(&f.state.db).await.unwrap();
+    let mut plan = hire()["plan"].take();
+    plan["agents"][0]["access"] = json!("owner");
+    plan["agents"][0]["tools"] = json!("read_and_create");
+    let (reference, error) = Box::pin(crate::handlers::assistant_team::execute_tool(
+        &f.state,
+        &f.chat,
+        "nyxid__draft_workspace",
+        &json!({"plan":plan}),
+    ))
+    .await;
+    assert!(!error, "draft failed {reference}");
+    let id = proposal_id(&reference);
+    let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    let agent = &card["agents"][0];
+    assert_eq!(agent["access"], "owner");
+    assert_eq!(agent["sharing"]["tools"], "read_and_create");
+    assert!(records.lock().unwrap().agents.is_empty());
+    signed(&f, person, id, confirm_hire(&card)).await.unwrap();
+    finish_hire(&f, id).await;
+    let share = f
+        .state
+        .db
+        .collection::<Document>(crate::models::guild_share::COLLECTION_NAME)
+        .find_one(doc! {"workspace_id":WS,"desired":true})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(agent["access"], share.get_str("access").unwrap());
+    assert_eq!(agent["sharing"]["tools"], share.get_str("tools").unwrap());
+}
+
+#[test]
+fn private_nyxbot_hire_checks_each_optional_choice() {
+    use crate::services::assistant_team_tools::validate;
+
+    for (field, allowed) in [
+        ("access", ["owner", "department", "workspace"]),
+        ("tools", ["off", "read", "read_and_create"]),
+    ] {
+        let mut args = json!({"plan":hire()["plan"]});
+        for value in allowed {
+            args["plan"]["agents"][0][field] = json!(value);
+            validate("draft_workspace", &args).unwrap();
+        }
+        let revision =
+            json!({"plan":args["plan"],"proposal_id":Uuid::new_v4(),"version":1,"digest":"draft"});
+        assert!(validate("revise_workspace", &revision).is_err());
+        for value in [json!("unknown"), Value::Null, json!([])] {
+            args["plan"]["agents"][0][field] = value;
+            assert!(validate("draft_workspace", &args).is_err());
+            let error = schema::invalid_shape("draft_workspace", &args);
+            assert_eq!(error["path"], format!("agents[0].{field}"));
+            assert_eq!(error["expected"]["enum"], json!(allowed));
+        }
+    }
+}
+
+#[tokio::test]
 async fn private_nyxbot_hires_with_one_draft_and_one_signed_click() {
     let (mut f, person) = fixture().await;
     let (_server, records) = serve(&mut f).await;
@@ -1690,6 +1824,8 @@ async fn private_nyxbot_hires_with_one_draft_and_one_signed_click() {
     let id = proposal_id(&reference);
     let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
     assert_eq!(card["confirm_team"], true);
+    assert_eq!(card["agents"][0]["access"], "workspace");
+    assert!(card["plan"]["agents"][0].get("tools").is_none());
     assert!(card.get("prepared_by").is_none());
     assert!(records.lock().unwrap().agents.is_empty());
     signed(&f, person, id, click(&card, false)).await.unwrap();

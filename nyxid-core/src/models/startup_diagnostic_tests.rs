@@ -120,6 +120,7 @@ fn integrity_every_diagnostic_producer_requires_explicit_severity() {
         ("services/billing/model_resolution.rs", 1),
         ("services/billing/purchases.rs", 3),
         ("services/billing/reconcile_status.rs", 1),
+        ("services/billing/sandbox_usage/delivery.rs", 1),
         ("services/billing/stuck_requests/inventory.rs", 1),
         ("services/billing/topup_expiry.rs", 1),
         ("services/billing/usage_comparison/diagnostics.rs", 1),

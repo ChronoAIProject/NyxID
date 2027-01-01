@@ -1,6 +1,7 @@
 import { AgentSetup } from "@/components/assistant/workspace-agent-setup";
 import { canContinue } from "@/components/assistant/workspace-board/model";
 import { WorkspaceText } from "@/components/assistant/workspace-text";
+import "@/components/assistant/workspace-pages.css";
 import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
 import { workspaceDraftKey } from "@/lib/assistant/search";
 import { cardText } from "@/lib/assistant/card-text";
@@ -23,7 +24,7 @@ import { WorkspaceStreamStatus } from "@/components/assistant/workspace-stream-s
 import { WorkspaceStop } from "@/components/assistant/workspace-stop";
 import { WorkspaceReply } from "@/components/assistant/workspace-guidance";
 import { WorkReview } from "@/components/assistant/workspace-reviews";
-import { waitPage, personalNeeds, type Need, type Wait } from "@/schemas/workspace-map";
+import { personalNeeds, type Need, type Wait } from "@/schemas/workspace-map";
 import { myAsk, offlineLabel, type WaitViewer } from "@/components/assistant/workspace-map/model";
 import { agentAskLine, agentAsks, passReason, useAskTime, workspaceDate as date, type EscalationContact } from "@/lib/assistant/workspace-question";
 import { WorkspaceEdit } from "@/components/assistant/workspace-edit";
@@ -46,17 +47,18 @@ import { AgentSwitch } from "@/components/assistant/workspace-switch";
 import { PeopleRoles } from "@/components/assistant/workspace-roles";
 import { LeaveWorkspace } from "@/components/assistant/workspace-leave";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Textarea } from "@/components/ui/textarea";
 import { useAppForm } from "@/components/ui/form";
+import { useVisualViewportBounds } from "@/lib/form-viewport";
 import { choiceLabel, words } from "@/components/assistant/workspace-workflows/words";
 import { useDecisionRelease } from "@/hooks/use-workflows";
 import { useFeature } from "@/hooks/use-feature-flag";
 import {
-  retryWorkspaceRead, useItemAgents, useReadRefused, useShareReturn, useWorkspaceChange, useWorkspacePages, useWorkspaceRead, useWorkspaceSnapshot, useWorkspaceStream,
+  retryWorkspaceRead, useItemAgents, useReadRefused, useShareReturn, useWorkspaceChange, useWorkspacePages, useWorkspaceRead, useWorkspaceStream, useWorkspaceWaits,
   type Board, type Session, type WorkspacePages as Pages,
 } from "@/hooks/use-assistant-workspaces";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
@@ -475,7 +477,9 @@ function Workspace({ board, item, recurring }: { board: Board; item?: string; re
       <BoardSwitch workspace={board.workspace} workflows />
       <WorkspaceStop stopped={stopped} />
       <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
-        <Workflows board={board} organization={directory.data?.organizations[info.data.owner.id ?? ""]} work={work} initial={work.data?.pages[0]?.as_of} role={role} writable={info.isSuccess && state === "active" && !stopped} />
+        <Workflows board={board} organization={directory.data?.organizations[info.data.owner.id ?? ""]} work={work}
+          member={canRespond() && identity.isSuccess ? identity.data : null}
+          initial={work.data?.pages[0]?.as_of} role={role} writable={info.isSuccess && state === "active" && !stopped} />
       </Suspense>
     </div> : map ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
       <WorkspaceMap refused={refused} organization={directory.data?.organizations[info.data.owner.id ?? ""]} board={board} mode={map} tree={!!tree} selected={map === "work" ? item : undefined}
@@ -529,12 +533,7 @@ function BoardView({ board, refused, work, item, recurring, initial, workspace, 
   const visible = !q ? work : searchRefused ? undefined : matches;
   const guild = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
   const listWaits = guild && !activity && (!!item || !tasks);
-  const waits = useWorkspaceSnapshot({ ...board, view: "waits" }, waitPage, listWaits);
-  const { fetchNextPage, isFetching, hasNextPage, isError } = waits;
-  const moreWaits = listWaits && hasNextPage && !isFetching && !isError && (waits.data?.pages.length ?? 0) < 5;
-  useEffect(() => {
-    if (moreWaits) void fetchNextPage({ cancelRefetch: false });
-  }, [moreWaits, fetchNextPage]);
+  const waits = useWorkspaceWaits(board, listWaits);
   const active = agents.rows.filter(a => !a.removed);
   const removed = agents.rows.filter(a => a.removed);
   const canChange = guild && workspace.agent_changes && participant;
@@ -547,7 +546,9 @@ function BoardView({ board, refused, work, item, recurring, initial, workspace, 
   }
   const empty = noAgents && !work.rows.length && !work.hasNextPage;
   const [shareFrom, setShareFrom] = useState<HTMLButtonElement | null>(null);
+  const [cma, openCma] = useState(false);
   const setup = (emptyPicker: boolean) => participant && <PersonalWorkspaceAgents board={board} onShare={setShareFrom} workspace={workspace}
+    onCma={emptyPicker ? undefined : () => openCma(true)}
     manage={manage} connections={connections.rows} complete={connections.isSuccess && !connections.hasNextPage}
     connect={connect} empty={noAgents || emptyPicker} />;
   const computer = computers && identity.isSuccess && identity.data && connections.isSuccess &&
@@ -570,7 +571,7 @@ function BoardView({ board, refused, work, item, recurring, initial, workspace, 
   const contact = workspace.escalation_contact;
   const picker: Picker = {
     contact: contact ? { id: contact, name: labels.people.get(contact) } : undefined,
-    workspace, item, onWorkChanged, waits: listWaits ? waits.data?.pages.flatMap(p => p.items) ?? [] : [],
+    workspace, item, onWorkChanged, waits: waits.rows,
     agents, departments, who, labels, labelsFor, setup: setup(true), connections, runtime: workspace.nyxid_runtime, manage,
     computers: new Set([...(workspace.computer_runtimes ?? []), ...connections.rows.filter(c => c.computer).map(c => c.runtime_id)]),
     member, canRespond,
@@ -590,6 +591,9 @@ function BoardView({ board, refused, work, item, recurring, initial, workspace, 
       {identity.isError && <Feedback query={identity} />}
       {participant && shareFrom && <WorkspaceAgentPicker board={board} workspace={workspace} places={places}
         opener={shareFrom} refresh={agents.refetch} close={() => setShareFrom(null)} />}
+      {/* The first agent moves the button from the empty page to the agent list. The open dialog stays. */}
+      {participant && <WorkspaceCmaAgents board={board} name={workspace.name} stopped={!!workspace.stopped}
+        control={{ open: cma, onOpenChange: openCma }} />}
     </>}
     <WorkspaceChatDirectory board={board} showFeedback={!tasks || !!item}>
     {item ? <Detail key={ask ?? item} board={board} id={item} picker={picker} writable={writable} identity={identity} /> : <>
@@ -667,7 +671,7 @@ function BoardView({ board, refused, work, item, recurring, initial, workspace, 
             </section>;
           })}
           {visible && <More query={visible} />}
-          {listWaits && (waits.isError || (waits.hasNextPage && (waits.data?.pages.length ?? 0) >= 5)) &&
+          {listWaits && (waits.isError || waits.hasNextPage) &&
             <section><h2 className="type-section-heading">{translateUi("Questions and reviews")}</h2>
               <Feedback query={waits} /><More query={waits} />
             </section>}
@@ -1092,6 +1096,8 @@ function Detail({ board, id, picker, writable, identity }: { board: Board; id: s
   const itemRefused = useReadRefused(detail);
   if (!detail.data || itemRefused) return <Feedback query={detail} />;
   const item = detail.data;
+  const repeatedGoal = questions.isSuccess && rows.some(q =>
+    (q.body.text ?? q.body.detail ?? q.body.declined_reason) === item.goal);
   const worker = item.guidance && who({ type: "agent", id: item.guidance.agent });
   function messageRow(m: schema.WorkspaceMessage) {
     const recipient = m.recipient ?? (m.to ? { type: "agent", id: m.to } : undefined);
@@ -1198,13 +1204,13 @@ function Detail({ board, id, picker, writable, identity }: { board: Board; id: s
     </header>
     <div className="grid gap-8 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
       <div className="min-w-0 space-y-6">
-        <section className="space-y-2">
+        {(!repeatedGoal || item.acceptance_criteria.length > 0) && <section className="space-y-2">
           <h2 className="type-section-heading">{translateUi("Goal")}</h2>
-          <WorkspaceText text={item.goal} />
+          {!repeatedGoal && <WorkspaceText text={item.goal} />}
           {item.acceptance_criteria.length > 0 && <ul className="list-disc space-y-1 pl-5 text-14">
             {item.acceptance_criteria.map((line, i) => <li key={i}><WorkspaceText text={line} className="text-14" /></li>)}
           </ul>}
-        </section>
+        </section>}
         {(item.result || item.failure) && <section className="space-y-2 rounded-lg bg-overlay p-4">
           <h2 className="type-section-heading">{item.failure?.code === "cannot_complete"
             ? translateUi("The agent couldn’t complete this work") : translateUi("Result")}</h2>
@@ -1264,8 +1270,8 @@ function Ask({ board, question: q, picker, answerable, unknownReview, linked, di
   const previous = q.state === "canceled" && q.to.type === "agent" ? q.to : q.escalated_from;
   const options = q.body.options?.filter((v): v is Decision => !(unknownReview && v === "accept") && ["accept","cancel","continue","reassign"].includes(v));
   useEffect(() => {
-    if (linked && q.body.kind === "review") document.getElementById(q.id)?.focus();
-  }, [linked, q.body.kind, q.id]);
+    if (linked && (!answerable || q.body.kind === "review")) document.getElementById(q.id)?.focus();
+  }, [linked, answerable, q.body.kind, q.id]);
   return <article id={q.id} tabIndex={-1} className="space-y-2 [&>p]:max-w-[80ch] rounded-lg border border-hairline p-4 focus-visible:outline-violet-deep">
     <p className={secondary}>{who(q.from)}{" "}
       {q.from.type === "agent" && <WorkspaceAgentChat id={q.from.id} name={who(q.from)} />}
@@ -1376,6 +1382,7 @@ function Change({ board, kind, trigger, item, target = "", picker: directory, ch
   const navigate = useNavigate();
   const [localOpen, toggle] = useState(initialOpen ?? false);
   const open = dialog?.open ?? localOpen;
+  const bounds = useVisualViewportBounds(open && !!question);
   const [revision, capture] = useState(item?.revision);
   const setOpen = (value: boolean) => {
     if (value) capture(item?.revision);
@@ -1384,6 +1391,7 @@ function Change({ board, kind, trigger, item, target = "", picker: directory, ch
   };
   const [checks, setChecks] = useState(0);
   const submit = useWorkspaceChange(board, { onWorkChanged: directory?.onWorkChanged });
+  const formId = useId();
   const form = useAppForm({ defaultValues: { title: "", text: "", assignee: "", choice: "" } });
   const requested = form.watch("choice");
   const choice = options.find((v) => v === requested);
@@ -1452,20 +1460,25 @@ function Change({ board, kind, trigger, item, target = "", picker: directory, ch
   return <>
     <Button variant={variant} onClick={() => setOpen(true)}>{kind === "create" && <Plus />}{trigger ?? title}</Button>
     <Dialog open={open} onOpenChange={(next) => { if (!submit.isPending) setOpen(next); }}>
-      <DialogContent>
-        <DialogHeader>
+      <DialogContent scrollMode={question ? "body" : "content"} style={bounds}
+        className={question ? "workspace-question md:max-h-[96dvh] md:max-w-3xl md:pb-0 [&>div]:min-h-0 [&>div]:gap-3" : undefined}>
+        <DialogHeader className={question ? "shrink-0 pr-10" : undefined}>
           <DialogTitle>{title}</DialogTitle>
-          <DialogDescription>{kind === "cancel" ? translateUi("This also cancels unfinished plan parts.") :
+          <DialogDescription className={question ? "sr-only" : undefined}>{kind === "cancel" ? translateUi("This also cancels unfinished plan parts.") :
             working ? translateUi("Reassigning stops the current run.") :
             restart ? translateUi("Check what the agent already did. Starting again may repeat those actions.") : translateUi("Review the details before sending.")}</DialogDescription>
         </DialogHeader>
-        {question && <WorkspaceText text={question} className="max-h-48 overflow-auto" />}
+        {question && <DialogBody role="region" tabIndex={0} aria-label={translateUi("Question")}
+          className="max-h-[61dvh] flex-none border-b border-hairline pb-3 pr-2">
+          <WorkspaceText text={question} />
+        </DialogBody>}
         {pick && picker && !agents.length && !departments.length && !picker.agents.hasNextPage &&
-          !picker.agents.isPending && !picker.agents.isError && <div className="space-y-2 rounded-lg bg-overlay p-3">
+          !picker.agents.isPending && !picker.agents.isError && <div className="min-h-0 space-y-2 overflow-y-auto rounded-lg bg-overlay p-3">
             {picker.setup}
             <Feedback query={picker.connections} /><More query={picker.connections} />
           </div>}
-        <form onSubmit={(event) => void confirm(event)} className="space-y-4">
+        <form id={formId} onSubmit={(event) => void confirm(event)}
+          className={question ? "min-h-0 space-y-3 overflow-y-auto overscroll-contain" : "space-y-4"}>
           {kind === "decide" && <Label className="block space-y-2"><span>{translateUi("Decision")}</span>
             <NativeSelect required {...form.register("choice")}>
               <option value="">{translateUi("Choose an option")}</option>
@@ -1521,7 +1534,7 @@ function Change({ board, kind, trigger, item, target = "", picker: directory, ch
               <Label asChild><legend>{field}</legend></Label>
               {release && <p className={secondary}>{translateUi("Continues with {{choice}}", { choice: choiceLabel(release, template) })}</p>}
               <div className="flex flex-wrap gap-2">{choices.map((option, i) =>
-                <Button key={i} type="button" variant={reply === option ? "primary" : "ghost"}
+                <Button key={i} type="button" variant={reply === option ? "primary" : "outline"}
                   className="h-auto whitespace-pre-wrap [overflow-wrap:anywhere]" aria-pressed={reply === option}
                   onClick={() => form.setValue("text", option)}><bdi>{template ? words(option) : option}</bdi></Button>)}</div>
             </fieldset>}
@@ -1530,11 +1543,11 @@ function Change({ board, kind, trigger, item, target = "", picker: directory, ch
             </Label>}
           </>}
           {submit.isError && <p role="alert" className="type-secondary text-destructive">{problem(submit.error, kind)}</p>}
-          <DialogFooter>
-            <Button type="button" variant="ghost" disabled={submit.isPending} onClick={() => setOpen(false)}>{translateUi("Back")}</Button>
-            <Button variant={variant} type="submit" disabled={submit.isPending || blocked}>{title}</Button>
-          </DialogFooter>
         </form>
+        <DialogFooter className={question ? "pt-0 md:shrink-0" : undefined}>
+          <Button type="button" variant="ghost" disabled={submit.isPending} onClick={() => setOpen(false)}>{translateUi("Back")}</Button>
+          <Button form={formId} variant={question ? "primary" : variant} type="submit" disabled={submit.isPending || blocked}>{title}</Button>
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   </>;

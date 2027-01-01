@@ -1532,6 +1532,20 @@ it.each([
   }
 });
 
+it("confirms the access proposed in private chat in one click", async () => {
+  current = hiring("owner", "read_and_create");
+  delete current.prepared_by;
+  const u = mount();
+  expect(await screen.findByText("Only me")).toBeVisible();
+  expect(screen.getByText("Read and create work")).toBeVisible();
+  expect(click("Edit access")).toBeEnabled();
+  expect(writes).toHaveLength(0);
+  await u.click(click("Create and share"));
+  expect(writes).toEqual([{ path: "/" + id + "/create", data: {
+    version: 1, digest: "server-1", confirm_team: true, confirm_coordinator: true, confirm_hire_access: true, start_goal: false,
+  } }]);
+});
+
 it("confirms the revised assignment and tools only after a fresh review", async () => {
   current = hiring("owner", "read");
   current.can_choose_department = true;

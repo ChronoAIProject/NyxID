@@ -319,8 +319,8 @@ async fn probe(
             .map(checks::status)
             .unwrap_or_else(|| checks::skipped("Permission or consent required.")),
         Outcome::ProviderResponseBodyError { status, .. } => checks::status(status),
-        Outcome::ProviderUnreachable(_) | Outcome::ProviderOutcomeUnknown(_) => {
-            checks::unreachable()
-        }
+        Outcome::ProviderUnreachable(_)
+        | Outcome::ProgramPreDispatchError(_)
+        | Outcome::ProviderOutcomeUnknown(_) => checks::unreachable(),
     })
 }

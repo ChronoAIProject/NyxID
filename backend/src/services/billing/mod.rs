@@ -277,6 +277,7 @@ pub async fn startup_diagnostics(
     }
     items.extend(reconcile_status::diagnostics(db).await);
     items.extend(usage_comparison::diagnostics(db).await?);
+    items.extend(sandbox_usage::delivery::diagnostics(db).await?);
     items.extend(topup_expiry::unresolved_diagnostics(db).await?);
     items.extend(purchases::diagnostics(db).await?);
     items.extend(hold_conservation::diagnostics(db).await?);

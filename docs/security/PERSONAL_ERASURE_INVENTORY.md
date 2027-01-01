@@ -377,9 +377,9 @@ Browser SSO stores, crash reports, `billing_wallet_setups`,
 `billing_country_tax_states`, `billing_lago_customer_claims` and
 `saved_login_create_receipts`. It also deletes `gemini_call_signatures` by the
 acting person's `user_id` using the owner-first unique index. Account exports
-exclude private Gemini signatures and Claude tool-loop state as secret material. The effective revision is 20. It includes personal
+exclude private Gemini signatures and Claude tool-loop state as secret material. The effective revision is 21. It includes `mcp_program_runs`, `mcp_program_callers` and personal
 `zoho_lark_transfers` receipts, `workspace_github_hooks`, `workspace_cma_links`, `workspace_proposals`, `workspace_requests`, `workspace_templates`, `guild_answers`, `guild_links`, `guild_shares` and `guild_runs`. Completed jobs below
-revision 20 receive combined local inventory repair under their surviving
+revision 21 receive combined local inventory repair under their surviving
 admission barrier. Removing a Lark transfer receipt leaves the external Drive
 file with its owner.
 
@@ -516,6 +516,13 @@ their respective owners. Retired source threads stay with their original owner.
 The agent's `channel_link_revision` follows the agent's erasure selector.
 A paused destination link retains its ownership generation and gateway release
 proofs, claim, retry schedule, count and fixed failure code under the channel selector.
+
+For [specialist sharing requests](../API.md#workspace-setup-requests),
+erasure removes the sealed proposal, review facts and private selection
+with the owner's `workspace_requests` row. The personal `guild_shares`
+row holds the request ID and deadline until confirmation, refusal,
+replacement or revocation. Registration has seven days to finish.
+The request expires seven days after its final result.
 
 Cleanup uses explicit owner and child-join predicates with bounded domain
 adapters. The table describes their ownership and retention rules. The
@@ -777,6 +784,7 @@ nyxid-core/src/models/machine_runtime_billing.rs: RATE_COLLECTION=machine_runtim
 nyxid-core/src/models/machine_setup.rs: COLLECTION_NAME=machine_setups | owner_id, user_id
 nyxid-core/src/models/machine_update.rs: ATTEMPTS_COLLECTION_NAME=machine_update_attempts, COLLECTION_NAME=machine_updates | user_id
 nyxid-core/src/models/managed_execution.rs: COLLECTION_NAME=managed_executions | actor_user_id, billing_owner_id
+nyxid-core/src/models/mcp_program_run.rs: RUNS=mcp_program_runs, CALLERS=mcp_program_callers | owner_id
 nyxid-core/src/models/mcp_session.rs: MCP_SESSION_COLLECTION=mcp_sessions, MCP_SESSION_SLOT_COLLECTION=mcp_session_slots | user_id
 nyxid-core/src/models/mfa_factor.rs: COLLECTION_NAME=mfa_factors | user_id
 nyxid-core/src/models/node.rs: COLLECTION_NAME=nodes | user_id
@@ -863,6 +871,7 @@ and checks target, bystander and retained rows through job completion.
 | Public probe consents | `actor_user_id` is personal consent; the local inventory erases it. Probe financial evidence retains the organization's sponsor and metering references. |
 | Manager ingress/delivery and public sessions | Restricted replay, admission and recovery bookkeeping retains external platform identifiers. Public-session bindings clear after the fixed lifetime and confirmed remote cleanup; public turns separately expire through their `expires_at` TTL. |
 | Personal platform bindings, link intents and challenges | The platform lifecycle revokes/cancels them first. Local deletion waits for durable platform cleanup and for pending personal Stop effects that reference active, person-owned local nodes, preserving their signing credentials until then. Retained Stop captures do not depend on binding rows. |
+| Nyx Programs | The `owner_id` indexes on `mcp_program_runs` and `mcp_program_callers` cover local erasure. Acceptance blocks admissions and every lease write. Cleanup removes both rows, including encrypted checkpoints, decision references, final answers and unresolved changes. |
 | MCP notifications | Ownership joins through `session_id` to `mcp_sessions`; there is no notification `user_id`. Children are removed before their parent under either storage key. The session row, including its absolute_expires_at deadline and slot_recovery_revision, and its slot are removed by user_id. The shared security_rollouts issuance fence revision contains no person or session identifier and is retained. |
 | Telegram creation requests | `owner_user_id` owns the request; `actor_user_id` is separate attribution. Shared destination snapshots are redacted for the departing actor. Unstarted requests are cancelled under the erasure barrier; started requests remain until confirmed bot cleanup permits retirement. Managed-bot observations retain external bot identifiers and monotonic replay evidence. |
 | Invite codes | Creator-authored notes are removed, usage email snapshots are redacted, and opaque creator/usage identifiers and counters remain. Exports contain only the caller's usage element. |

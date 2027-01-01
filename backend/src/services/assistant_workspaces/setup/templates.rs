@@ -69,24 +69,27 @@ impl PlanRequirements {
         }
     }
 
-    pub(super) async fn check(self, state: &AppState) -> Result<()> {
+    fn capabilities(self) -> Vec<&'static str> {
+        let mut required = Vec::new();
         if self.hire_access {
-            security_readiness_service::require_serving(&state.db, plans::HIRE_ACCESS_READY)
-                .await?;
+            required.push(plans::HIRE_ACCESS_READY);
         }
         if self.department {
-            security_readiness_service::require_serving(
-                &state.db,
-                crate::services::guild::LIVE_READINESS,
-            )
-            .await?;
+            required.push(crate::services::guild::LIVE_READINESS);
         }
         if self.coordinator {
-            security_readiness_service::require_serving(&state.db, plans::COORDINATOR_READY)
-                .await?;
+            required.push(plans::COORDINATOR_READY);
         }
         if self.large_team {
-            security_readiness_service::require_serving(&state.db, READY).await?;
+            required.push(READY);
+        }
+        required
+    }
+
+    pub(super) async fn check(self, state: &AppState) -> Result<()> {
+        let required = self.capabilities();
+        if !required.is_empty() {
+            security_readiness_service::require_serving_all(&state.db, &required).await?;
         }
         Ok(())
     }
@@ -94,6 +97,15 @@ impl PlanRequirements {
 
 pub(super) async fn plan_ready(state: &AppState, plan: &Plan) -> Result<()> {
     PlanRequirements::for_plan(plan).check(state).await
+}
+
+pub(super) async fn review_ready(state: &AppState, plan: &Plan, owner: &str) -> Result<()> {
+    if plan.workspace_id.is_some() {
+        let required = PlanRequirements::for_plan(plan).capabilities();
+        plans::hire_ready_with(state, owner, required).await
+    } else {
+        plan_ready(state, plan).await
+    }
 }
 
 pub(super) async fn restore(

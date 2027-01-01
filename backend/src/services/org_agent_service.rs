@@ -844,6 +844,27 @@ impl RequestAccess {
         }))
     }
 
+    pub(crate) fn program_authority(&self) -> serde_json::Value {
+        let scope = self
+            .acl
+            .service_scope()
+            .map(|ids| ids.iter().collect::<std::collections::BTreeSet<_>>());
+        serde_json::json!([
+            self.actor,
+            self.owner,
+            role(&self.acl),
+            self.eligibility_revision(),
+            self.maintain_revision(),
+            scope,
+            self.shared().map(|s| s.program_authority()),
+            self.channel().map(|c| c.execution())
+        ])
+    }
+
+    pub(crate) fn flag_actor(&self) -> &str {
+        &self.actor
+    }
+
     pub(crate) fn owner(&self) -> &str {
         &self.owner
     }

@@ -123,7 +123,7 @@ Public `/health` remains process health, not a fleet-support signal.
 | `platform_policy_required`, `catalog_missing_policy`, `catalog_explicit_empty_policy` | Existing sticky policy state and catalog inventory diagnostics. |
 
 Use `serving_blockers` to diagnose the shared serving gate. For
-`billing:sandbox-raw-finance-v4`, inspect `ready`, `blockers` and `activated`.
+`billing:sandbox-raw-finance-v5`, inspect `ready`, `blockers` and `activated`.
 Raw financial work requires both strict readiness and activation. A duplicate
 replica name can stop raw finance while `serving_ready=true`. See
 [CMA billing rollout](CMA_BILLING.md#rollout-and-remaining-launch-work).
@@ -222,13 +222,19 @@ and missing declared names can converge after the settle period.
   prerequisites. It uses the same serving gate. Unknown ordinary flag keys remain
   ungated with zero readiness I/O; unknown execution capabilities fail closed.
 - `report`: diagnostics expose both states. The heartbeat alone writes evidence.
-- `billing:sandbox-raw-finance-v4` uses the strict report. Cursor rotation,
+- `billing:sandbox-raw-finance-v5` uses the strict report. Cursor rotation,
   shadow settlement, financial application, delivery and marked-wallet balance
   publication require `ready=true` and `activated=true`, including a clean
   declared roster. All standing readers and balance writers must understand
   pending `cma_crossing` records and the exact `cma_wallet_pair` bound to
-  `balance_synced_at` and `balance_credits`. A v3 replica or duplicate replica
-  name blocks v4 readiness. Keep raw debit disabled through the rollout.
+  `balance_synced_at` and `balance_credits`. All senders and balance writers
+  must preserve local refusals and reconcile acknowledged raw rows.
+  A v4 replica or duplicate replica name blocks v5 readiness. A stored v4
+  activation grants no v5 authority. Keep raw debit disabled through the
+  rollout. Wait for v5 readiness and activation before selecting the first
+  payer. The first priced epoch starts at least ten minutes after v5
+  `active_since`. Every candidate without v5, including v4, requires the
+  rollback preflight.
   The selected payer's standing requires both checks. For other observations,
   durable activation alone gates storage of restriction periods so that
   history continues during live support gaps. A pending crossing, stored
@@ -304,6 +310,7 @@ feature flags requires deployment readiness:
 | `channel:discord-gateway` | Relay socket ownership and gateway transport handoff; every transport writer must wait for relay shutdown before remote setup. The socket worker additionally requires live readiness at acquisition and renewal. |
 | `nyxbot:guest-audience-v1` | Global-only channel guest access with per-bot opt-in, rollout selection, and work revision checks. |
 | `approval:org-service-named-approvers-v1` | Organization service approver authoring. Effective enables, clear-that-enables and every approver-list PUT require activation and support from every live generation. |
+| `mcp:programs-v1` | [Inline execution and search detail](NYX_PROGRAMS.md#11-switch-readiness-and-rollback) require support on every serving replica before enabling `mcp:programs`. |
 | `assistant:skillset-templates-v1` | Native skillset template Start and attachment writes; read-only overviews remain available. |
 | `assistant:model-policy` | Scoped model-policy writes, cohort activation and admitted model choices. See [NyxBot model policy](chat/14-model-policy.md). |
 | `assistant:workspace-plans-v1` | Require all replicas before accepting [connected app plans](API.md#workspace-plans-from-a-connected-app) or writing reviews with department text or an empty goal. Drain active app drafts and jobs before rollback. |
@@ -316,6 +323,8 @@ feature flags requires deployment readiness:
 | `assistant:workspace-plan-hire-access-v1` | Require every serving replica before storing, confirming or applying [department hires with explicit assignment and tools](API.md#workspace-setup-proposals). Hires without these choices keep their previous format. Disable new writes and let affected jobs and retained cards expire before rollback. |
 | `assistant:workspace-create-v1` | Require fleet readiness to prepare creation versions and start or resume workspace creation under the existing setup flag. Drain before rollback. |
 | `assistant:workspace-requests-v1` | Require all serving replicas for [setup requests](API.md#workspace-setup-requests), including enabling `assistant:workspace-requests` or clearing a deny that restores access. Drain waiting and sending requests before rollback. Keep erasure and encrypted-record readers until retained results expire. |
+| `assistant:workspace-share-specialist-v1` | Require every serving replica before accepting, previewing or approving [specialist sharing](API.md#workspace-setup-requests). Deploy readers first. The existing request states and envelope stay readable. A separate deployment digest keeps older handlers from opening a sharing request as a delivery list. No delivery is scheduled. |
+| `assistant:workspace-change-specialist-tools-v1` | Apply the same gate independently to tools-only requests. Keep legacy requests available during overlap. For both kinds, stop writers, drain waiting reviews and saved registrations, and keep readers through the last seven-day purge before rollback. Verify no `guild_shares.pending_request` markers remain. If an older writer ran during the drain, pause registration and reconcile each marker against its sealed request before restarting. Clear stale markers on withdrawn or already confirmed shares and when the share generation differs from the reviewed generation plus one. Preserve the current share, never credit an older writer’s confirmation to the request, and let the receipt check report supersession. |
 | `assistant:workspace-setup-v1` | [Workspace proposals](chat/14-guild.md#workspace-setup-in-chat). Advertise reader support on every replica. Require serving readiness for enabling `assistant:workspace-setup`, clearing a deny that restores it, and all writes. Drain before rollback. |
 | `assistant:workspace-multi-share-v1` | [Personal sharing](chat/14-guild.md#personal-sharing-and-consent). Startup adds a unique `(agent_id, workspace_id)` index. Keep the older unique `agent_id_1` while versions overlap. The first additional workspace requires live serving support and activation before removing that index and checks support again before writing. Earlier binaries require the single index on startup and cannot rebuild it over duplicate agent IDs. Before rollback drain writers, withdraw and finish archiving additional registrations, retire their local rows only after cleanup, verify at most one row per agent including archived records and restore the single unique index. |
 | `assistant:workspace-open-goals-v1` | [Worker leases and input](chat/14-guild.md#worker-leases-and-input). Startup adds the unique active `(agent_id, parked)` index on `guild_runs`. Keep the old active `agent_id_1` index and limit of one during overlap. Once all serving replicas are ready, publish 20 open goals per agent. Before a second reservation, repair waiting and running markers and recheck readiness before dropping the old index. The published number follows readiness alone, so running replicas cannot lower it. To roll back, clear the flag `assistant:guild` for everyone, including role, organization and personal overrides. The minute sweep withdraws the registrations and ends their open goals as interrupted. Wait until no agent has more than one active `guild_runs` row, and until no active row has a `parked` value that starts with `turn:`, then replace the binaries and restore the flag. A binary without parallel goals ignores that marker and can start one more turn beside it. Agents register again with a limit of one. A person can have to resume an interrupted goal. Older binaries need `agent_id_1` at startup and cannot rebuild it over duplicate active agent IDs. |
@@ -339,6 +348,7 @@ feature flags requires deployment readiness:
 | `assistant:guild-goals-v1` | Require serving support for [workspace goals and live facts](chat/14-guild.md#work-and-return-routing) before tool discovery and dispatch. Preserve the existing registration, requester and mode capabilities. Drain in-flight creates and child decisions before reverting. |
 | `assistant:workspace-ask-notices-v1` | [Personal ask notices](chat/14-guild.md#answering-workspace-asks) require serving support for the delegated read profile before discovery or delivery. Older replicas ignore the isolated notice rows and top-level setting. |
 | `assistant:guild-answers-v1` | [Workspace answers](chat/14-guild.md#answering-workspace-asks). Gate agent answers and shared start accounting on fleet support. Drain open answers before reverting to a worker that ignores them. |
+| `assistant:workspace-routing-retry-v1` | Require serving support before requeuing a [refused routing answer](chat/14-guild.md#answering-workspace-asks). Older workers ignore the rejected choices and reuse the first answer key. Drain these retries before rollback. |
 | `assistant:guild-action-arguments-v1` | [Workspace action arguments](chat/14-guild.md#permission-modes-and-waiting-for-a-person). Seal new paused calls only after all serving replicas can restore and clear them. Drain pending decisions before rollback. |
 | `assistant:guild-modes-v1` | [Workspace permission modes](chat/14-guild.md#permission-modes-and-waiting-for-a-person). Require serving readiness before writing authorization checkpoints and resuming work. Drain pending decisions and resumed turns before reverting to earlier workers. |
 | `assistant:guild-person-question-v1` | Require serving support before queuing a [question for the person](chat/14-guild.md#work-and-return-routing) or pausing for it. Drain pending sends, waits and continuations before rollback. |
@@ -829,6 +839,12 @@ generation. Enrollments created before activation stay redeemable for their
 15-minute approval window. After activation, wait for pending hash-format
 enrollments to expire before reintroducing older binaries, or have those
 devices start enrollment again. See [device-code binding](device-code-binding.md).
+
+## Nyx Programs
+
+The personal flag `mcp:programs` defaults off. Enabling it requires
+`mcp:programs-v1` across the serving fleet. Live execution and delivery
+recheck the same capability. See [programs rollout](NYX_PROGRAMS.md#11-switch-readiness-and-rollback).
 
 ## MCP session identifier storage
 

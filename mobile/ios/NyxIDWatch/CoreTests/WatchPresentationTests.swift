@@ -57,6 +57,7 @@ final class ToolActivityTextTests: XCTestCase {
     XCTAssertEqual(ToolActivityText.running("api-google-calendar__list_events"), "Listing events on Google Calendar")
     XCTAssertEqual(ToolActivityText.running("api-github-4__get_issue"), "Reading issue on GitHub")
     XCTAssertEqual(ToolActivityText.running("nyx__search_tools"), "Searching for tools")
+    XCTAssertEqual(ToolActivityText.running("nyx__run_code"), "Running a program")
     XCTAssertEqual(ToolActivityText.running("nyxid__remember"), "Remembering")
     XCTAssertEqual(ToolActivityText.running("api-notion__pages"), "Using pages on Notion")
     // TypeScript shows an unknown identifier as-is; a watch says "Working".

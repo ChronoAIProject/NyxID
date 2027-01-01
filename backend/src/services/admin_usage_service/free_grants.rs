@@ -216,11 +216,12 @@ where
             // Snapshot history can advance before an aggregate or its cursor
             // finishes. Restart the complete snapshot read within the report's
             // original outer deadline; never return a partial or ordinary read.
+            // Each pause is twice as long, so that a burst of writes can end.
             Err(error)
                 if attempt < MAX_READ_ATTEMPTS
                     && matches!(error.kind.as_ref(), mongodb::error::ErrorKind::Command(command) if matches!(command.code, 239 | 246)) =>
             {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(5 << attempt)).await;
             }
             result => return result.map_err(query_error),
         }
@@ -281,12 +282,15 @@ mod tests {
     async fn free_grants_snapshot_read_exhaustion_preserves_the_database_error() {
         for code in [239, 246] {
             let attempts = Cell::new(0);
+            let started = tokio::time::Instant::now();
             let result = retry_snapshot_read(|| {
                 attempts.set(attempts.get() + 1);
                 std::future::ready(Err::<(), _>(command_error(code)))
             })
             .await;
             assert_eq!(attempts.get(), 8);
+            // 10 ms, then twice as long each time.
+            assert_eq!(started.elapsed().as_millis(), 1_270);
             assert!(matches!(result, Err(AppError::DatabaseError(error))
                 if matches!(error.kind.as_ref(), mongodb::error::ErrorKind::Command(command) if command.code == code)));
         }

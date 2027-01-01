@@ -1624,11 +1624,6 @@ fn encode_pool_attempt_error(
     error: crate::services::proxy_service::ForwardRequestError,
 ) -> AppError {
     match error {
-        crate::services::proxy_service::ForwardRequestError::Application(error)
-        | crate::services::proxy_service::ForwardRequestError::PreDispatchRejected(error) => error,
-        crate::services::proxy_service::ForwardRequestError::OutcomeUnknown => AppError::Conflict(
-            "Provider outcome is unknown; check the provider before retrying".into(),
-        ),
         crate::services::proxy_service::ForwardRequestError::Transport(error) => {
             let cause = if error.is_connect() {
                 crate::errors::PoolAttemptTransportKind::Connect
@@ -1639,6 +1634,7 @@ fn encode_pool_attempt_error(
             };
             AppError::PoolAttemptTransport(cause)
         }
+        other => other.into_app_error(),
     }
 }
 
@@ -12440,6 +12436,7 @@ mod tests {
 
     pub(super) fn make_target(base_url: &str) -> proxy_service::ProxyTarget {
         proxy_service::ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,

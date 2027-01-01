@@ -101,7 +101,7 @@ async fn debit_start_requires_activation_and_checks_the_first_epoch_across_produ
     ));
     assert_eq!(f.provider.wallet_checks.load(Ordering::SeqCst), 0);
 
-    // The same timeline passes at equality. Removing only the v4 record
+    // The same timeline passes at equality. Removing only the v5 record
     // must refuse the next start before a second provider check.
     set_activation_lead(&f, 600_000).await;
     billing.prepare_sandbox_usage_debit().await.unwrap();

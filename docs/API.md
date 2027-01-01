@@ -1237,7 +1237,7 @@ The app starts a verifier-bound sign-in at `GET /api/v1/auth/social/{provider}/m
 
 NyxID records the provider, API callback origin, destination, Apple nonce hash when applicable, and required challenge for ten minutes. A provider callback consumes that attempt once. If a state cookie accompanies the callback, it must match. A pending legacy attempt without a challenge receives the update-required redirect.
 
-A successful code-mode callback carries `status=success`, `provider`, and `code`. The app checks its active attempt and posts `{"code":"…","code_verifier":"…"}` to `POST /api/v1/auth/social/mobile-code/redeem` on its original API origin. The code expires after 60 seconds. Redemption creates the session and its refresh record in the same transaction that consumes the code. One matching exchange receives `access_token`, `refresh_token`, and `expires_in` in a non-cacheable JSON response. An invalid, expired, or used code receives HTTP 400. Handle MFA fragments and cancellation through the existing app flow. For a code-mode attempt, require the code on success and discard the verifier on completion or cancellation.
+A successful authorization-code callback carries `status=success`, `provider`, and `code`. The app checks its active attempt and posts `{"code":"…","code_verifier":"…"}` to `POST /api/v1/auth/social/mobile-code/redeem` on its original API origin. The code expires after 60 seconds. Redemption creates the session and its refresh record in the same transaction that consumes the code. One matching exchange receives `access_token`, `refresh_token`, and `expires_in` in a non-cacheable JSON response. An invalid, expired, or used code receives HTTP 400. Handle MFA fragments and cancellation through the existing app flow. For an authorization-code attempt, require the code on success and discard the verifier on completion or cancellation.
 
 #### GET /api/v1/auth/social/{provider}/callback
 
@@ -2658,7 +2658,7 @@ Contract guarantees for `contract_version: "1.0"`:
 - Only currently executable operations are in `services`. Credential-unavailable services are counted in diagnostics but omitted. Service and node scope restrictions are applied before publication.
 - `service_scope_restricted` and `node_scope_restricted` report that caller scope is active. `node_scope_exclusions_present` may explain an omission only after service authorization has established that the service is caller-visible; it is a boolean and never enumerates excluded nodes or services. Diagnostics never include excluded-resource counts, IDs, node topology, credential material, tokens, or internal routing details.
 - REST `/mcp/config` and stateless MCP `tools/list` use the same scoped catalog loader, including auto-connected service expansion. Assistant chat keys discover services before acknowledgement on both surfaces; platform grants and account acknowledgement gate execution, not discovery. MCP adds its protocol-specific account/meta-tools separately. Stateful MCP sessions may show only the subset activated for that session.
-- Service selection applies authority before same-slug collision resolution. Organization specialist catalogs contain only connections from the bound organization that the live member ACL permits; an ungranted row may be listed with `chat_access: acknowledgement_required` and is then handled by the existing service gate. `nyx__list_connected_services` rows for user services include `owner_kind` (`personal` or `organization`), and `nyx__search_tools` accepts an exact connection ID query and includes `service_id` in each service match.
+- Service selection applies authority before same-slug collision resolution. Organization specialist catalogs contain only connections from the bound organization that the live member ACL permits; an ungranted row may be listed with `chat_access: acknowledgement_required` and is then handled by the existing service gate. `nyx__list_connected_services` rows for user services include `owner_kind` (`personal` or `organization`), and `nyx__search_tools` accepts an exact connection ID query and includes `service_id` in each full service match.
 
 `catalog_digest` is the source revision for the normalized descriptor. It is `sha256:<lowercase-hex>` over compact UTF-8 JSON containing exactly `{"contract_version":"1.0","services":[...]}`. Services are sorted by `service_id`, endpoints by `endpoint_id`, and every JSON object key recursively in lexicographic order. `user_id`, `proxy_base_url`, diagnostics, counts, and observation time are excluded. Consumers must not substitute fetch time or a local counter for this digest.
 
@@ -2746,6 +2746,22 @@ If the caller has no visible connections, `services` is empty, counts are `0`, a
 curl http://localhost:3001/api/v1/mcp/config \
   -H "Authorization: Bearer <access_token>"
 ```
+
+Eligible callers can run inline programs through `nyx__run_code` directly or through `nyx__call_tool`. The [request](NYX_PROGRAMS.md#1-request-and-answer) supplies `code` and optionally `run`. Inner calls keep the original caller's permissions, approvals and prices.
+
+#### Tool search detail
+
+`nyx__search_tools` takes a nonempty `query`. When [Nyx Programs](NYX_PROGRAMS.md#11-switch-readiness-and-rollback) is ready and enabled for the caller, `tools/list` offers an optional `detail` argument.
+
+- `names` lists the matching tool names as objects with a `name` field.
+- `signatures` adds a [TypeScript argument type](NYX_PROGRAMS.md#6-discovery-and-signatures) in `signature`, including the callable spelling for program tools, and the first sentence or line of `description` (up to 160 characters). A separate `hint` on published image tools preserves the approval requirement or upload limit.
+- `full` is the default. It includes the input schema and connection details without a signature.
+
+Other values give an error that lists the three choices. The `mcp:programs` flag defaults off. Serving replicas must support the capability. When unavailable, `tools/list` omits `detail` and search ignores it. Channel guests keep the existing full results within their grants.
+
+Both short levels explain how to pass `tool_name` and `arguments_json` to `nyx__call_tool` and how to get one tool's schema by searching its exact name with `detail: "full"`. They retain calling restrictions, including `executable: false`, `chat_access: acknowledgement_required`, `owner_kind: organization` and shared connection consent. Chat includes `chat_access_hint` when a returned row has restricted chat access, belongs to an organization or uses a shared connection.
+
+All levels use the same [matches and order](API_DISCOVERY.md#tool-search-semantics). The limit of 25 matches alone sets no `truncated` mark. Chat sets `truncated` when the 10,000-byte limit cuts the encoded result. The `names` and `signatures` levels drop whole trailing rows. In `full`, chat reserves space for [previews of related tools](chat/09-nyxbot-orchestrator.md#7-native-tools) and reports how many ranked matches it left out in `omitted`. `count` includes every returned row.
 
 ---
 
@@ -10841,8 +10857,20 @@ the owner can return to the app with the registered `return_to` where
 supported, or use browser Back. The server checks the exact address again
 on return.
 
-The popup tries to close after the server saves approval or decline.
-Closing it early decides nothing. It sends no messages. The browser can
+The popup tries to close after the server saves its decision. If another
+window already approved a specialist, the popup stays open and shows who
+was saved. The ordinary request link and the popup both require a fresh
+press after the decision area is fully visible and has stopped moving.
+While waiting, the page checks again on focus and at the review deadline.
+If the server still reports `waiting` at the local deadline, the page
+checks every 30 seconds until the status changes. If a check fails,
+automatic checks stop until the owner reloads. Only the server determines
+expiry. When a refresh changes any review details, the page warns
+the owner, returns to the details and requires a fresh press.
+The specialist’s name appears beside Approve. If NyxID cannot verify
+sharing for the selected specialist, the page explains the problem and
+offers Reload and Decline.
+Closing the popup early decides nothing. It sends no messages. The browser can
 report a closed window while the review is still open. Read the authenticated
 result endpoint on focus and with increasing delays. Use one reader per ID
 because a setup request result can include a one-time secret.
@@ -10884,7 +10912,67 @@ so the review page can display them exactly.
 | `createDepartment` | `workspace_id` |
 | `updateDepartment` | `workspace_id`, `department_id`, `revision` for If-Match |
 
-A list can update a department only once, even with different revisions.
+A connected app can instead submit **one specialist operation** with the
+person’s OAuth access token and `proxy`. Send the same key and optional
+registered `return_to` as above. The hourly and waiting limits include all
+request kinds. The app can attempt 30 specialist submissions per person
+per minute, including invalid IDs (429). A server without support returns
+400 or 503.
+
+```json
+{"requests":[{"operation":"shareSpecialist","workspace_id":"wsp_00000000000000000000000000","agent_id":"…","body":{"tools":"read_and_create","access":"owner"}}]}
+```
+
+```json
+{"requests":[{"operation":"changeSpecialistTools","workspace_id":"wsp_00000000000000000000000000","agent_id":"…","body":{"tools":"read"}}]}
+```
+
+Use the specialist’s NyxID ID, the workspace agent’s `external_id`.
+It must appear in that workspace and belong to the person. Unknown,
+foreign and unlisted IDs return the same 404. Only `shareSpecialist`
+allows omission of `agent_id`. The owner then chooses privately in the
+[review window](#connected-app-review-window). The owner can preview a
+different specialist until approval. Each selection requires a fresh
+review and press. If a private choice becomes unavailable, NyxID clears
+the preview and offers the remaining choices. A specialist whose model
+is unavailable appears disabled with the reason. When the workspace
+pauses a specialist, the picker disables that choice until NyxID processes
+the pause event and removes it from the list. A temporary workspace stop
+or a pause of the specialist named by the app leaves the review open.
+Losing membership or deleting the named specialist ends the request.
+Supply `tools` as `off` (receive work only), `read` or `read_and_create`.
+Sharing requires `access` of `owner` (Only me), `department` or `workspace`.
+A tools change requires a live share, rejects `access` and preserves the
+[other choices](#personal-agent-choice).
+
+For these two operations, GET returns one result with just `operation`
+and the same `status` as the receipt. The app receives no selection,
+inventory, service response or credential. Poll while `waiting` or `saved`.
+Only `active` confirms the new rights. Terminal results stay fixed for
+seven days.
+
+| Status | Meaning and top-level `reason_code` |
+|---|---|
+| `waiting` | The person has up to 24 hours to decide. |
+| `declined` | The person declined (`decision_declined`). |
+| `expired` | The review ended without a decision (`review_expired`). |
+| `saved` | NyxID saved the choice. Registration can still fail. |
+| `active` | The workspace confirmed this registration and NyxID enabled these tools. |
+| `failed` | The selection became unavailable (`selection_unavailable`), another save replaced it (`superseded`), registration was refused (`registration_refused`) or confirmation was still missing after seven days (`outcome_unknown`). |
+
+For an existing share, NyxID keeps the narrower tool and assignment
+choices independently if registration is refused or times out. If either
+choice had widened, NyxID withdraws that increase, reports
+`registration_refused` and retries the remaining choice as an ordinary
+save. A change that only restricts access stays `saved` through refusals.
+After seven days without confirmation its result is `outcome_unknown`.
+The restrictions remain in place and registration continues without
+changing that result. NyxID withdraws a new share and reports
+`registration_refused` on refusal or after seven days without confirmation.
+Compatible work and questions wait for registration before resuming.
+
+The following delivery rules apply to the five setup operations in the
+table above. A list can update a department only once, even with different revisions.
 A repeat returns 400 at the later entry’s `requests[i].department_id`.
 
 Only `putConnection` also accepts `{"external_id":"…"}` as `runtime_id`.
@@ -10894,7 +10982,7 @@ runtime leaves the request waiting until the person can review it.
 IDs, `principal`, `spend_reporter` and the delivery URL are one line with
 a visible character.
 
-The 201 receipt contains `id`, `url`, `status`, `expires_at` and optional
+For all operations, the 201 receipt contains `id`, `url`, `status`, `expires_at` and optional
 [`window_url`](#connected-app-review-window). A request waits up to 24 hours.
 During delivery, `expires_at` is the deadline for the first unresolved entry.
 Each entry must start less
@@ -10904,7 +10992,7 @@ either deadline. If delivery times out, retention starts at the missed deadline.
 NyxID keeps the result for seven days from completion, decline or the
 last answer that arrived.
 `GET /api/v1/workspace-requests/{id}` adds `results` in submission order.
-Each has `operation`, `status`, `answer` (the full service
+Each setup delivery has `operation`, `status`, `answer` (the full service
 response or null) and `error` (the refusal code or null). Each GET checks
 the original caller’s current access and `proxy` scope for the same owner.
 
@@ -10917,7 +11005,7 @@ new `rotateRuntimeSecret` request for that computer. The person must approve
 the rotation again. A repeated POST never consumes a secret. The result
 route rejects HEAD with 405 so a metadata check cannot consume a secret.
 
-Request status is `waiting`, `sending`, `sent`, `declined`, `expired` or
+Setup delivery status is `waiting`, `sending`, `sent`, `declined`, `expired` or
 `failed`. Entries progress from `not_sent` to `in_progress` and then
 `sent`, `refused` or `outcome_unknown`. On failure, `reason_code` is
 `request_refused`, `revision_changed`, `approval_expired` (no time to start
@@ -10956,6 +11044,18 @@ Only a first-party human session can use these private, uncached routes.
   the owner’s sign-in. A name change invalidates the digest. A verified
   department revision mismatch at review or approval ends the request as
   `failed` with `revision_changed`. Unknown and other owners’ IDs return 404.
+
+For a specialist operation the same owner routes show the current and
+proposed tools, assignment access and payer. If the app omitted the ID,
+send `{"decision":"preview","agent_id":"…"}` to `/decide` to review a
+choice. A preview grants nothing. Approval requires a complete review.
+Only the owner response that commits approval includes `approved_digest`.
+Later decisions return the saved specialist without that acknowledgement.
+On a refused increase, `retained` shows the tools and assignment kept for
+an existing share. These fields never appear in the app receipt.
+On 412, fetch the review again and ask for a new press on the updated
+details. The [sharing decision](chat/14-guild.md#personal-sharing-and-consent)
+is saved locally and the registration worker confirms it.
 
 ## Workspace templates
 
@@ -11160,6 +11260,10 @@ the same closed `reason` as the draft tools. This includes `draft_limit` at
 `plan` and `version_limit` at `version`. No submitted text is echoed.
 
 ## Personal workspace sharing
+
+Use a [specialist request](#workspace-setup-requests) for an app to
+propose a change and read its outcome. A manual edit or a visit to a
+return address never gives the app a receipt.
 
 ### Open the sharing choice from another product
 

@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, atomic::Ordering::SeqCst};
 use tokio::time::Instant;
 
+mod routing;
+
 struct Request {
     prompt: String,
     input: Value,
@@ -2061,4 +2063,50 @@ async fn workspace_ask_accepts_both_published_limits_during_overlap() {
     server.abort();
     readiness::stop_test_replica(db).await;
     db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn specialist_request_keeps_an_open_question_for_the_same_specialist() {
+    for confirmed in [true, false] {
+        registration::TEST_READY
+            .scope(
+                (),
+                Box::pin(async {
+                    let s = crate::services::assistant_workspaces::setup::requests::Sharing::live()
+                        .await;
+                    let state = s.state();
+                    let db = &state.db;
+                    let event = json!({
+                        "id":id("ask"), "revision":1, "kind":"routing", "from":{"type":"system"},
+                        "to":party(), "state":"open", "work_item_id":id("wrk")
+                    });
+                    push(state, 1, "ask.created", event).await;
+                    let job = store::acquire(db, &state.guild.as_ref().unwrap().runtime_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let access = Access::connect(state, &job).await.unwrap();
+                    let current = async || {
+                        store::jobs(db)
+                            .find_one(doc! {"_id":&job.id})
+                            .await
+                            .unwrap()
+                            .unwrap()
+                    };
+                    assert!(access.profile(db, &job, false).await.unwrap().is_some());
+                    let request = s.propose_wider_access().await;
+                    assert!(access.profile(db, &current().await, false).await.is_err());
+                    s.register(&request, confirmed).await;
+                    assert!(
+                        access
+                            .profile(db, &current().await, false)
+                            .await
+                            .unwrap()
+                            .is_some()
+                    );
+                    db.drop().await.unwrap();
+                }),
+            )
+            .await;
+    }
 }

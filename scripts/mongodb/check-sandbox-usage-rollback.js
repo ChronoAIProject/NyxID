@@ -1,4 +1,4 @@
-// Run for any candidate that lacks billing:sandbox-raw-finance-v4, including v3.
+// Run for any candidate that lacks billing:sandbox-raw-finance-v5, including v4.
 // The release controller serializes preflight with raw financial activation
 // and keeps raw debit disabled throughout a clean downgrade.
 function present(collection, filter) {

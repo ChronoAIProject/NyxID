@@ -82,7 +82,7 @@ fn again() -> bson::Document {
     doc! {"$currentDate":{"due_at":true}, "$inc":{"sync_revision":1_i64}}
 }
 
-async fn replay(db: &Database, runtime: &str) -> AppResult<()> {
+pub(crate) async fn replay(db: &Database, runtime: &str) -> AppResult<()> {
     db.collection::<Share>(COLLECTION_NAME)
         .update_many(
             doc! {"runtime_id":runtime,"$or":[{"desired":true},{"may_be_live":true}]},
@@ -195,6 +195,13 @@ async fn local_card(db: &Database, row: &Share) -> AppResult<Option<Card>> {
 
 async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryError> {
     let db = transaction_service::durable_database(&state.db);
+    if row
+        .pending_request
+        .as_ref()
+        .is_some_and(|r| r.deadline <= bson::DateTime::now())
+    {
+        return Err(DirectoryError::Refused);
+    }
     let card = local_card(&db, row).await.map_err(|_| Unavailable)?;
     let values = registration::capability_ready(&db, super::VALUES_READINESS)
         .await
@@ -261,6 +268,9 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
         // A missed leave can leave a cleanup duty against a former member.
         // DELETE targets only this runtime's external agent. Never PUT a
         // new member on the strength of the previous member's consent.
+        if row.pending_request.is_some() {
+            return Ok(inactive);
+        }
         if !row.desired || row.organization.is_some() {
             if db
                 .collection::<Share>(COLLECTION_NAME)
@@ -375,7 +385,7 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
             .is_some_and(|id| id.as_str() == remote),
         status: if local_card(&db, row).await.map_err(|_| Unavailable)? != card {
             Status::Pending
-        } else if enabled && registered != guild_client::contract::runtime::AgentState::Archived {
+        } else if enabled && registered == guild_client::contract::runtime::AgentState::Active {
             Status::Active
         } else {
             Status::Disabled
@@ -388,12 +398,19 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
 }
 
 async fn settle(
+    state: &AppState,
     db: &Database,
     row: &Share,
     result: Result<Outcome, DirectoryError>,
 ) -> AppResult<()> {
     let mut set = doc! {"lease_id":null, "lease_until":null, "due_at":null};
     let mut coordinates = None;
+    let retry_at = bson::DateTime::from_chrono(Utc::now() + limits::SYNC_RETRY);
+    let decision = match &result {
+        Ok(outcome) if outcome.status != Status::Pending => Some(outcome.status == Status::Active),
+        Err(DirectoryError::Refused) => Some(false),
+        _ => None,
+    };
     match result {
         Ok(outcome) => {
             if row.organization.is_none() && outcome.status != Status::Pending {
@@ -431,22 +448,35 @@ async fn settle(
         }
         Err(_) => {
             set.insert("status", "retrying");
-            set.insert(
-                "due_at",
-                bson::DateTime::from_chrono(Utc::now() + limits::SYNC_RETRY),
-            );
+            set.insert("due_at", retry_at);
         }
     }
     let shares = db.collection::<Share>(COLLECTION_NAME);
-    let written = shares
-        .update_one(
-            fence(row),
-            doc! {"$set":set,"$currentDate":{"updated_at":true}},
-        )
-        .await?;
-    if written.matched_count == 1
-        && let Some(appointed) = coordinates
+    let written = if row.pending_request.is_some()
+        && let Some(active) = decision
     {
+        Box::pin(
+            crate::services::assistant_workspaces::setup::requests::sharing::settle(
+                state,
+                row,
+                fence(row),
+                set,
+                active,
+                retry_at,
+            ),
+        )
+        .await?
+    } else {
+        shares
+            .update_one(
+                fence(row),
+                doc! {"$set":set,"$currentDate":{"updated_at":true}},
+            )
+            .await?
+            .matched_count
+            == 1
+    };
+    if written && let Some(appointed) = coordinates {
         registration::coordinator_hint(
             db,
             &row.user_id,
@@ -456,7 +486,7 @@ async fn settle(
         )
         .await?;
     }
-    if written.matched_count == 0 {
+    if !written {
         // A newer choice won. Release only our own slot and keep the
         // pre-send obligation. The next claim compensates immediately.
         shares
@@ -480,7 +510,7 @@ pub(super) async fn one(state: &AppState, runtime: &str) -> AppResult<bool> {
     if result.is_err() {
         tracing::warn!("Guild registration deferred");
     }
-    settle(&db, &row, result).await?;
+    settle(state, &db, &row, result).await?;
     Ok(true)
 }
 

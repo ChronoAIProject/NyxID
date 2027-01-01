@@ -126,6 +126,12 @@ metadata is included. Organization invites belong to the org; their issuer's
 attribution does not grant access. The redeemer can export their own redemption
 metadata, without the issuer's identity or the invitation token.
 
+The `owner_id` indexes on `mcp_program_runs` and `mcp_program_callers` support
+personal ownership. Export includes only run times, state and counters for
+the retention period. `steps` counts total fuel and `fuel` counts the last
+replay. The export excludes caller slots, lookup digests, unresolved
+claims, leases, source, inputs, requests, decisions, answers and logs.
+
 ### Complete subsection map
 
 Every declared registry export view has one subsection; a source collection may have multiple explicitly scoped views. The following table is the version-1 field contract; fields containing dates use RFC3339 strings, Decimal128 values use decimal strings, and binary values are omitted. Per-collection allowlists include the visible authored fields for that source: conversation `title`; agent `name`, `description`, `display_name`, `persona`, `voice_instructions`, and the requesting person's own `memory.text`; private-note `notes.text`; feedback `comment`; trigger labels, schedules, and assistant instructions; endpoint labels and URLs; connection labels and metadata; node names; channel-bot labels; OAuth client names, redirect URIs and scopes; and service-account names and descriptions. Shared/team memory, system-injected instructions, and group messages whose `author_user_id` is another person are excluded.
@@ -184,6 +190,7 @@ Every declared registry export view has one subsection; a source collection may 
 | `account_activity` | `feature_flag_overrides` | `created_at`, `updated_at` |
 | `account_activity` | `invite_codes` | `usages.user_id`, `usages.used_at`, `created_at`, `updated_at` |
 | `account_activity` | `invocation_diagnostics` | `actor_user_id`, `state`, `created_at`, `completed_at`, `expires_at` |
+| `account_activity` | `mcp_program_runs` | `created_at`, `updated_at`, `finished_at`, `state`, `calls`, `changes`, `steps`, `fuel` |
 | `account_activity` | `mcp_session_notifications` | `created_at`, `expires_at` |
 | `account_activity` | `openclaw_channel_mappings` | `nyxid_user_id`, `channel`, `channel_user_id`, `created_at`, `updated_at` |
 | `account_activity` | `org_channel_link_challenges` | `user_id`, `org_id`, `state`, `created_at`, `expires_at` |

@@ -444,13 +444,14 @@ pub(in crate::services::guild) async fn share(
 // A single read distinguishes a refresh from withdrawal even if sync
 // completes during the check. Only share() grants authority for new work.
 pub(super) async fn observed(db: &Database, row: &Run) -> AppResult<Option<Share>> {
-    let mut filter = share_filter(row);
+    let mut filter = choice(row);
     filter.insert("status", doc! {"$in":["active","pending","retrying"]});
     filter.insert("ended_generation", doc! {"$ne":row.generation});
     let binding = db
         .collection::<Share>(guild_share::COLLECTION_NAME)
         .find_one(filter)
-        .await?;
+        .await?
+        .filter(Share::continues_registration);
     if let Some(share) = binding.as_ref()
         && !super::super::organization::eligible(db, share).await?
     {

@@ -9,7 +9,7 @@ import { useOverlayLayer } from "@/lib/overlay-layer";
 import { restorePanelFocus } from "@/lib/assistant/panel-focus";
 import type { Sharing } from "@/schemas/workspace-setup";
 import { GuildAgentDialog } from "./guild-agent-dialog";
-import { WorkspaceCmaAgents } from "./workspace-cma-agents";
+import { CmaAgentsButton, WorkspaceCmaAgents } from "./workspace-cma-agents";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { accountKey, guard, type useWorkspaceChange, type Board } from "@/hooks/use-assistant-workspaces";
 import { translateUi as t } from "@/i18n/use-ui-translation";
@@ -22,6 +22,8 @@ import type * as schema from "@/schemas/assistant_workspaces";
 type Props = {
   board: Board;
   onShare: (opener: HTMLButtonElement) => void;
+  // Set when the page itself holds the CMA dialog.
+  onCma?: () => void;
   workspace: ReturnType<typeof schema.workspace.parse>;
   manage: boolean;
   connections: ReturnType<typeof schema.connection.parse>[];
@@ -37,7 +39,7 @@ function sharingStatus(workspace: Props["workspace"], connections: Props["connec
   return { connection, ready };
 }
 
-export function PersonalWorkspaceAgents({ board, onShare, workspace, manage, connections, complete, connect, empty }: Props) {
+export function PersonalWorkspaceAgents({ board, onShare, onCma, workspace, manage, connections, complete, connect, empty }: Props) {
   const enabled = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
   const engine = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
   const team = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_ORG_AGENTS) && workspace.owner?.type === "organization";
@@ -46,9 +48,10 @@ export function PersonalWorkspaceAgents({ board, onShare, workspace, manage, con
   const cma = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_CMA_AGENTS);
   const { connection, ready } = sharingStatus(workspace, connections);
   // Keep the same dialog mounted when the picker takes over its trigger.
+  const hideTrigger = !disabled && (!!workspace.stopped || !!ready);
   const withCma = (controls: ReactNode) => <>
-    <WorkspaceCmaAgents board={board} name={workspace.name} stopped={!!workspace.stopped}
-      hideTrigger={!disabled && (!!workspace.stopped || !!ready)} />
+    {!onCma ? <WorkspaceCmaAgents board={board} name={workspace.name} stopped={!!workspace.stopped} hideTrigger={hideTrigger} />
+      : cma && !hideTrigger && <CmaAgentsButton data-workspace-cma="" aria-haspopup="dialog" onClick={onCma} />}
     {controls}
   </>;
   if (workspace.stopped) return withCma(!disabled && <Button className="mb-3" size="sm" data-workspace-share=""
@@ -76,7 +79,7 @@ export function PersonalWorkspaceAgents({ board, onShare, workspace, manage, con
 
 // The sharing address opens the same picker without a button press. Keep the
 // return link in the active surface, including the full-screen phone dialog.
-export function WorkspaceShareActions({ board, places, returnLink, more, ...props }: Omit<Props, "empty" | "onShare"> & {
+export function WorkspaceShareActions({ board, places, returnLink, more, ...props }: Omit<Props, "empty" | "onShare" | "onCma"> & {
   places: schema.Membership[];
   returnLink: ReactNode;
   more: ReactNode;

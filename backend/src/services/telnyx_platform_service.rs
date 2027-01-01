@@ -467,6 +467,7 @@ pub(crate) fn execute<'a>(
         }
         let worker =
             crate::services::shutdown::process().spawn_cleanup(worker::run(worker::Exchange {
+                program: super::service_tool_outcome::program_active(),
                 db: db.clone(),
                 billing,
                 target,
@@ -709,6 +710,7 @@ mod tests {
         let mut service = crate::models::downstream_service::test_helpers::dummy_service();
         service.billing = Some(fixture_billing());
         let target = ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: Some(service.slug.clone()),
@@ -748,7 +750,7 @@ mod tests {
         assert!(matches!(
             result,
             Err(
-                super::super::proxy_service::ForwardRequestError::Application(
+                super::super::proxy_service::ForwardRequestError::Preparation(
                     AppError::BillingProviderUnavailable(_)
                 )
             )

@@ -255,6 +255,7 @@
   "Couldn't reply {{object}}": "無法回覆{{object}}",
   "Couldn't reply {{object}} on {{service}}": "無法透過 {{service}} 回覆{{object}}",
   "Couldn't run": "無法運行",
+  "Couldn't run a program": "無法執行程式",
   "Couldn't run an SSH command": "無法運行 SSH 命令",
   "Couldn't run on {{service}}": "無法在 {{service}} 上運行",
   "Couldn't run {{object}}": "無法運行{{object}}",

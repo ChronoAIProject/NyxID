@@ -1,6 +1,6 @@
 import { workspaceDate } from "@/lib/assistant/workspace-question";
 import { cn } from "@/lib/utils";
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { CheckCircle2, Circle, CircleAlert, Clock3, FileCheck2, List, Network, RotateCcw } from "lucide-react";
 import { Link } from "@tanstack/react-router";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -11,6 +11,7 @@ import { MapViewport, card, focus } from "../workspace-map/canvas";
 import { choiceLabel, isolate, other, nameOf, status, waiting, words } from "./words";
 
 type Props = { graph: Graph; template?: boolean; version?: Version; people: Candidate[]; workspace?: string;
+  questions?: ReadonlyMap<string, ReactNode>;
   step?: string; onStep?: (step?: string) => void };
 
 function outcome(step: Step) {
@@ -120,7 +121,7 @@ function repeatOf(graph: Graph, step: Step) {
       n.name === step.name && n.kind === step.kind && n.role === step.role));
 }
 
-function Details({ step, graph, version, people, workspace, dialog, template: library }: Omit<Props, "step"> & { step: Step; dialog?: boolean }) {
+function Details({ step, graph, version, people, workspace, questions, dialog, template: library }: Omit<Props, "step"> & { step: Step; dialog?: boolean }) {
   const template = currentTemplate(graph, step, library);
   const result = outcome(step);
   const release = releaseFor(graph, step, version);
@@ -141,7 +142,7 @@ function Details({ step, graph, version, people, workspace, dialog, template: li
     {!!parallel.length && <p>{t("In parallel with {{steps}}", { steps: parallel.map(s => ref(s.id)).join(", ") })}</p>}
     {repeat && <p>{t("Repeat of step {{number}}", { number: repeat.number })}</p>}
     {graph.run && <p><bdi>{nameOf(people, step.who)}</bdi></p>}
-    {step.waits_for && <p className="text-ask">{waiting(step.waits_for)}</p>}
+    {questions?.get(step.id) ?? (step.waits_for && <p className="text-ask">{waiting(step.waits_for)}</p>)}
     {!knownStep(step.kind) && !["start", "end"].includes(step.kind) && <p>{other(step.kind)}</p>}
     {before.map((e, i) => {
       const steps = ref(e.from);
@@ -159,7 +160,7 @@ function Details({ step, graph, version, people, workspace, dialog, template: li
       {step.subject.digest && <code className="block">{step.subject.digest}</code>}</p>}
     {graph.run && <Evidence template={template} dialog={dialog} step={step} people={people} />}
     {workspace && knownNode(step) && step.work_item_id && <Link className="type-action-link text-violet-deep" to="/assistant/workspaces"
-      search={{ workspace, item: step.work_item_id, ask: step.ask_id }}>{step.key || t("Open work")}</Link>}
+      search={{ workspace, item: step.work_item_id, ask: questions?.has(step.id) ? undefined : step.ask_id }}>{step.key || t("Open work")}</Link>}
   </div>;
 }
 
@@ -173,7 +174,7 @@ function Arrows({ graph, waves }: { graph: Graph; waves: Map<string, number> }) 
     const root = svg.current?.parentElement;
     if (!root) return;
     const container = root;
-    const cards = new Map(Array.from(root.querySelectorAll<HTMLButtonElement>("button[data-step]"), el => [el.dataset.step!, el]));
+    const cards = new Map(Array.from(root.querySelectorAll<HTMLElement>("[data-step]"), el => [el.dataset.step!, el]));
     function measure() {
       const right = container.offsetWidth - 8;
       setPaths(graph.edges.flatMap(edge => {
@@ -204,9 +205,8 @@ function Arrows({ graph, waves }: { graph: Graph; waves: Map<string, number> }) 
   </svg>;
 }
 
-function Waves({ graph, version, rows, columns, select, people, template }: {
-  template?: boolean;
-  graph: Graph; version?: Version; people: Candidate[]; rows: Step[][]; columns: number; select: (node: Step) => void;
+function Waves({ graph, version, rows, columns, select, people, template, questions }: Props & {
+  rows: Step[][]; columns: number; select: (node: Step) => void;
 }) {
   const waves = new Map(rows.flatMap((row, i) => row.map(s => [s.id, i] as const)));
   return <div className="relative mx-auto flex flex-col gap-10 py-3" style={{ width: columns * 272 + 24, paddingInline: 20 }}>
@@ -221,19 +221,23 @@ function Waves({ graph, version, rows, columns, select, people, template }: {
         const release = releaseFor(graph, step, version);
         const note = targets.length > 6 ? t("To step {{number}} and {{more}} more", { number: targets.slice(0, 6).join(", "), more: targets.length - 6 }) :
           targets.length ? t("To step {{number}}", { number: targets.join(", ") }) : null;
-        return <button key={step.id} data-step={step.id} type="button" onClick={() => select(step)}
-          style={{ width: 256, minHeight: 88 }}
-          className={cn("assistant-ui", card, focus, "flex flex-col justify-center gap-1 overflow-hidden px-3 py-2 text-left [overflow-wrap:anywhere] hover:bg-overlay",
-            (step.waits_for || step.state === "waiting") && "border-ask")}>
-          <span className="flex w-full items-center gap-2 type-assistant-row-title">{mark(step)}<bdi>{stepName(graph, step, template)}</bdi></span>
-          <span className="max-w-full type-secondary text-muted-foreground">{caption(step, local)}</span>
-          {step.replaced_by && <span className="max-w-full type-secondary text-muted-foreground">{replacement(graph, step, template)}</span>}
-          {step.who && <bdi className="max-w-full type-secondary text-muted-foreground">{nameOf(people, step.who)}</bdi>}
-          {row.length > columns && <span className="type-secondary text-muted-foreground">{t("Parallel steps · {{numbers}}", { numbers: row.map(n => n.number).join(", ") })}</span>}
-          {release && <span className="max-w-full type-secondary text-violet-deep">{t("Continues with {{choice}}", { choice: choiceLabel(release, local) })}</span>}
-          {repeat && <span className="type-secondary text-violet-deep"><RotateCcw className="mr-1 inline size-3" />{t("Repeat of step {{number}}", { number: repeat.number })}</span>}
-          {note && <span className="max-w-full type-secondary text-violet-deep">{note}</span>}
-        </button>;
+        const question = questions?.get(step.id);
+        return <div key={step.id} data-step={step.id} className="flex flex-col" style={{ width: 256 }}>
+          <button type="button" onClick={() => select(step)} style={{ minHeight: 88 }}
+            className={cn("assistant-ui", card, focus, "flex grow flex-col justify-center gap-1 overflow-hidden px-3 py-2 text-left [overflow-wrap:anywhere] hover:bg-overlay",
+              question && "rounded-b-none border-b-0 shadow-none",
+              (step.waits_for || step.state === "waiting") && "border-ask")}>
+            <span className="flex w-full items-center gap-2 type-assistant-row-title">{mark(step)}<bdi>{stepName(graph, step, template)}</bdi></span>
+            {!question && <span className="max-w-full type-secondary text-muted-foreground">{caption(step, local)}</span>}
+            {step.replaced_by && <span className="max-w-full type-secondary text-muted-foreground">{replacement(graph, step, template)}</span>}
+            {step.who && <bdi className="max-w-full type-secondary text-muted-foreground">{nameOf(people, step.who)}</bdi>}
+            {row.length > columns && <span className="type-secondary text-muted-foreground">{t("Parallel steps · {{numbers}}", { numbers: row.map(n => n.number).join(", ") })}</span>}
+            {release && <span className="max-w-full type-secondary text-violet-deep">{t("Continues with {{choice}}", { choice: choiceLabel(release, local) })}</span>}
+            {repeat && <span className="type-secondary text-violet-deep"><RotateCcw className="mr-1 inline size-3" />{t("Repeat of step {{number}}", { number: repeat.number })}</span>}
+            {note && <span className="max-w-full type-secondary text-violet-deep">{note}</span>}
+          </button>
+          {question && <div className="space-y-1 rounded-b-[14px] border border-t-0 border-ask bg-box px-3 pb-2">{question}</div>}
+        </div>;
       })}
     </div>)}
   </div>;
@@ -270,14 +274,14 @@ export function WorkflowGraph(props: Props) {
           <h4 className="mb-2 type-assistant-row-title"><bdi>{stepName(graph, step, props.template)}</bdi></h4>
           <Details {...props} step={step} />
         </li>)}</ol>
-        : <Waves template={props.template} graph={graph} version={props.version} rows={rows} people={props.people} columns={columns} select={s => select(s.id)} />}
+        : <Waves {...props} rows={rows} columns={columns} select={s => select(s.id)} />}
     </MapViewport>
     <Dialog open={!!node} onOpenChange={open => { if (!open) select(undefined); }}>
       <DialogContent className="bg-panel md:max-h-[85dvh] [overflow-wrap:anywhere]" aria-describedby={undefined}
         onCloseAutoFocus={event => {
           event.preventDefault();
-          const buttons = root.current?.querySelectorAll<HTMLButtonElement>("button[data-step]");
-          if (buttons) Array.from(buttons).find(b => b.dataset.step === last.current)?.focus();
+          const cards = root.current?.querySelectorAll<HTMLElement>("[data-step]");
+          if (cards) Array.from(cards).find(b => b.dataset.step === last.current)?.querySelector("button")?.focus();
         }}>
         <DialogHeader><DialogTitle><bdi>{node && stepName(graph, node, props.template)}</bdi></DialogTitle></DialogHeader>
         <div className="pb-[max(1.25rem,env(safe-area-inset-bottom))] md:pb-0">

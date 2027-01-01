@@ -1,6 +1,6 @@
 //! Build a bounded, positive list of facts with the addressed agent's visibility.
-use super::super::assignment;
 use super::super::requester::goals::facts::{agent_name, label, work_rows};
+use super::super::{assignment, routing::digest};
 use super::*;
 use guild_client::contract::{
     ask::AskQuery,
@@ -343,7 +343,9 @@ async fn facts(db: &Database, row: &Job, a: &Access, ask: &Ask) -> Facts<Plan> {
     let w = a.item(item.as_str()).await?;
     let root = Some(w.root_id.to_string());
     match &ask.body {
-        AskBody::Routing { .. } if w.status == Status::Queued => Box::pin(route(a, &w)).await,
+        AskBody::Routing { .. } if w.status == Status::Queued => {
+            Box::pin(route(a, &w, &row.refused_routes)).await
+        }
         AskBody::Review { run_id, .. } if w.status == Status::InReview => {
             if matches!(
                 w.review,
@@ -440,7 +442,7 @@ struct Roster {
 }
 
 impl Roster {
-    fn choose(&self, me: &AgentId, w: &WorkItem) -> Facts<Plan> {
+    fn choose(&self, me: &AgentId, w: &WorkItem, refused: &[String]) -> Facts<Plan> {
         let own = match &w.assignee {
             Some(Assignee::Department { id, .. }) => Some(
                 self.departments
@@ -455,15 +457,14 @@ impl Roster {
         };
         let local =
             |id: &AgentId| own.is_some_and(|d| d.members.contains(&Party::Agent(id.clone())));
+        let excluded = |id: &str| !refused.is_empty() && refused.contains(&digest(id));
         let mut agents: Vec<_> = self
             .agents
             .iter()
             .filter(|a| assignment::check(a).is_ok())
+            .filter(|a| !excluded(a.id.as_str()))
             .collect();
         agents.sort_by_key(|a| (!local(&a.id), assignment::wait(a).is_some()));
-        if own.is_some() && agents.len() == 1 && agents[0].id == *me {
-            return Ok(Plan::Direct(me.clone()));
-        }
         let mut options = Vec::new();
         let mut choices = Vec::new();
         for agent in agents {
@@ -479,8 +480,11 @@ impl Roster {
             choices.push(choice);
             options.push(Assignee::Agent(agent.id.clone()));
         }
-        if own.is_none() {
+        if own.is_none() && w.step.is_none() {
             for d in &self.departments {
+                if excluded(d.id.as_str()) {
+                    continue;
+                }
                 choices.push(
                     json!({"index":options.len(),"department":short(&d.name,100),"description":short(&d.description,DESCRIPTION_CHARS)}),
                 );
@@ -489,6 +493,11 @@ impl Roster {
         }
         if options.is_empty() {
             return Err(Reason::NoCandidate.into());
+        }
+        if let [Assignee::Agent(id)] = options.as_slice()
+            && (!refused.is_empty() || (own.is_some() && id == me))
+        {
+            return Ok(Plan::Direct(id.clone()));
         }
         let mut item = work(w);
         // Keep room for choices even for unusually long goals or criteria.
@@ -521,7 +530,7 @@ impl Roster {
     }
 }
 
-async fn route(a: &Access, w: &WorkItem) -> Facts<Plan> {
+async fn route(a: &Access, w: &WorkItem, refused: &[String]) -> Facts<Plan> {
     // The service checks all reviewer exclusions, including ancestors.
     let work = StartFor::WorkItem(w.id.clone());
     let agents = assignment::agents(
@@ -571,7 +580,7 @@ async fn route(a: &Access, w: &WorkItem) -> Facts<Plan> {
                 departments,
                 coordinator,
             }
-            .choose(&a.agent, w);
+            .choose(&a.agent, w, refused);
         }
     }
     Err(Reason::CannotJudge.into())

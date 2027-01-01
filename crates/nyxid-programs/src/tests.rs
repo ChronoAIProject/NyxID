@@ -1,0 +1,1355 @@
+use super::*;
+use answer::{Audience, Output};
+use async_trait::async_trait;
+use program_engine::{CodeId, Data, Entry, Outcome, Program, Request};
+use serde_json::{Value, json};
+use std::{
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    time::Duration,
+};
+
+#[derive(Default)]
+struct Stored {
+    history: History,
+    terminal: Option<String>,
+    sent: Vec<u32>,
+    finished: Vec<u32>,
+    writes: usize,
+    crash: usize,
+    replies: Vec<Reply>,
+    wait: Option<Wait>,
+    decision: Option<rules::Decision>,
+    receipt: Option<Reply>,
+    polls: usize,
+    disable_at_mark: bool,
+    advance_at_mark: u64,
+    advance_at_prepare: u64,
+    advance_at_admission: u64,
+    permits: usize,
+    now: u64,
+}
+
+#[derive(Default)]
+struct Script {
+    row: Mutex<Stored>,
+    caller: std::sync::OnceLock<String>,
+    running: AtomicUsize,
+    peak: AtomicUsize,
+    barrier: Option<tokio::sync::Barrier>,
+    slow_second: bool,
+    held_connection: Option<tokio::sync::Notify>,
+}
+
+impl Script {
+    // Drop the response immediately after any successful durable mutation.
+    fn write(&self, update: impl FnOnce(&mut Stored)) -> Result<()> {
+        let mut s = self.row.lock().unwrap();
+        update(&mut s);
+        s.writes += 1;
+        if s.writes == s.crash {
+            Err(Failure("storage_unavailable"))
+        } else {
+            Ok(())
+        }
+    }
+    async fn execute(&self, source: &str) -> Value {
+        let input = run::parse(&json!({"code":source})).ok().unwrap();
+        let names = Catalog::new(["task-board__read".into(), "task-board__edit".into()]);
+        let runner = run::Runner {
+            journal: self,
+            tools: self,
+            clock: self,
+            audience: Audience::Chat,
+        };
+        fn send<F: Future + Send>(future: F) -> F {
+            future
+        }
+        let output = send(runner.execute(input, names)).await;
+        assert!(output.result().to_string().len() <= limits::CHAT);
+        serde_json::from_str(&output.text).unwrap()
+    }
+}
+
+impl Clock for Script {
+    fn now_ms(&self) -> u64 {
+        self.row.lock().unwrap().now
+    }
+}
+
+#[async_trait]
+impl Journal for Script {
+    type Lease = ();
+    fn caller(&self) -> &str {
+        self.caller.get_or_init(|| format!("{:p}", self))
+    }
+    async fn admit(&self, _: &Program, _: &Data, _: Selector) -> Result<Selection<()>> {
+        self.write(|_| {})?;
+        if let Some(wait) = &self.row.lock().unwrap().wait {
+            return Ok(Selection::Waiting(wait.clone()));
+        }
+        if let Some(text) = &self.row.lock().unwrap().terminal {
+            return Ok(Selection::Closed(Output::from_stored(
+                text.clone(),
+                Audience::Chat,
+            )));
+        }
+        Ok(Selection::Acquired(Selected {
+            id: "run".into(),
+            lease: (),
+        }))
+    }
+    async fn park(&self, _: &(), w: &Wait, progress: &Progress) -> Result<Wait> {
+        self.write(|s| {
+            if !w.read {
+                assert_eq!(s.history.dispatching.take(), Some(w.position));
+                s.history.counts.changes -= 1;
+            }
+            assert!(s.wait.replace(w.clone()).is_none());
+            s.history.progress = progress.clone();
+        })?;
+        Ok(w.clone())
+    }
+    async fn resume(&self, _: &Program, _: &Data, w: &Wait) -> Result<Selected<()>> {
+        self.write(|s| {
+            assert!(s.wait.take().is_some());
+            let p = &mut s.history.prepared[w.position as usize - 1];
+            if w.pending.receipt_only() && !w.read {
+                s.history.dispatching = Some(w.position);
+                s.history.counts.changes += 1;
+            } else {
+                p.attempt += 1;
+                p.continuation = Some(w.pending.clone());
+            }
+        })?;
+        Ok(Selected {
+            id: w.id.clone(),
+            lease: (),
+        })
+    }
+    async fn stop(&self, _: &Program, _: &Data, _: &Wait, out: &Output) -> Result<()> {
+        self.write(|s| {
+            assert!(s.wait.take().is_some());
+            s.terminal = Some(out.text.clone());
+        })
+    }
+    async fn renew(&self, _: &()) -> Result<()> {
+        std::future::pending().await
+    }
+    async fn history(&self, _: &(), _: &Program, _: &Data) -> Result<History> {
+        Ok(self.row.lock().unwrap().history.clone())
+    }
+    async fn checkpoint(
+        &self,
+        _: &(),
+        id: &CodeId,
+        turn: &Turn,
+        progress: &Progress,
+    ) -> Result<()> {
+        self.write(|s| {
+            let h = &mut s.history;
+            h.progress = progress.clone();
+            h.counts.fuel = turn.as_ref().map_or(id.limits.fuel, |r| r.steps);
+            h.fuel_used += h.counts.fuel;
+            if let Ok(replay) = turn {
+                h.counts.calls = replay.issued;
+                h.boundaries.push(Boundary {
+                    after_entries: h.entries.len(),
+                    identity: id.clone(),
+                    replay: replay.clone(),
+                });
+            }
+        })
+    }
+    async fn charge_check(&self, _: &(), fuel: u64) -> Result<()> {
+        self.write(|s| s.history.fuel_used += fuel)
+    }
+    async fn prepare(&self, _: &(), p: &Prepared) -> Result<()> {
+        self.write(|s| {
+            s.history.entries.push(Entry::Ask(p.request.clone()));
+            s.history.prepared.push(p.clone());
+        })
+    }
+    async fn progress(&self, _: &(), p: &Progress) -> Result<()> {
+        if let Some(release) = &self.held_connection
+            && p.ready.len() == 1
+        {
+            tokio::time::timeout(Duration::from_secs(1), release.notified())
+                .await
+                .expect("read must release its connection during a sibling write");
+        }
+        self.write(|s| s.history.progress = p.clone())
+    }
+    async fn mark(&self, _: &(), p: &Prepared) -> Result<()> {
+        self.write(|s| {
+            assert!(s.history.dispatching.replace(p.request.n).is_none());
+            s.history.counts.changes += 1;
+            s.now += s.advance_at_mark;
+        })
+    }
+    async fn stop_unsent(&self, _: &(), n: u32, out: &Output) -> Result<()> {
+        self.write(|s| {
+            assert_eq!(s.history.dispatching.take(), Some(n));
+            s.history.counts.changes -= 1;
+            s.terminal = Some(out.text.clone());
+        })
+    }
+    async fn refuse(&self, _: &(), n: u32, msg: &Data) -> Result<()> {
+        self.write(|s| {
+            assert_eq!(s.history.dispatching.take(), Some(n));
+            s.history.counts.changes -= 1;
+            s.history.entries.push(Entry::Answer(n, Err(msg.clone())));
+        })
+    }
+    async fn unknown(&self, _: &(), n: u32) -> Result<()> {
+        if self.row.lock().unwrap().history.dispatching != Some(n) {
+            return Err(Failure("storage_unavailable"));
+        }
+        self.write(|s| {
+            assert_eq!(s.history.dispatching, Some(n));
+            s.terminal = Some(
+                answer::failure("run", s.history.counts, Failure("outcome_unknown"), Some(n)).text,
+            );
+        })
+    }
+    async fn answer(&self, _: &(), n: u32, answer: &Answer) -> Result<()> {
+        self.write(|s| {
+            if !s.history.prepared[n as usize - 1].binding.read {
+                assert_eq!(s.history.dispatching.take(), Some(n));
+            }
+            s.history.entries.push(Entry::Answer(n, answer.clone()))
+        })
+    }
+    async fn finish(&self, _: &(), out: &Output) -> Result<()> {
+        self.write(|s| assert!(s.terminal.replace(out.text.clone()).is_none()))
+    }
+}
+
+#[async_trait]
+impl Tools<()> for Script {
+    async fn live(&self) -> Result<()> {
+        let row = self.row.lock().unwrap();
+        if row.disable_at_mark && row.history.dispatching.is_some() {
+            return Err(Failure("programs_unavailable"));
+        }
+        Ok(())
+    }
+    async fn admit_call(&self) -> Result<()> {
+        let mut row = self.row.lock().unwrap();
+        row.permits += 1;
+        row.now += row.advance_at_admission;
+        Ok(())
+    }
+    async fn prepare(&self, req: &Request) -> Result<Binding> {
+        let mut row = self.row.lock().unwrap();
+        let elapsed = row.advance_at_prepare;
+        row.now += elapsed;
+        Ok(Binding {
+            connection: "fixture".into(),
+            destination: "test".into(),
+            operation: req.name.clone(),
+            generations: Value::Null,
+            read: req.name == "task-board__read",
+        })
+    }
+    async fn decision(&self, _: &Pending) -> Result<Resolution> {
+        let mut s = self.row.lock().unwrap();
+        s.polls += 1;
+        Ok(Resolution {
+            decision: s.decision.unwrap_or(rules::Decision::Pending),
+            receipt: s.receipt.clone(),
+        })
+    }
+    async fn call(&self, _: &(), p: &Prepared, active: ActiveTime) -> Reply {
+        assert!(active.elapsed(self.now_ms()) < limits::ACTIVE_MS);
+        let n = p.request.n;
+        if !p.binding.read {
+            assert_eq!(self.running.load(SeqCst), 0);
+            assert_eq!(self.row.lock().unwrap().history.dispatching, Some(n));
+        }
+        self.row.lock().unwrap().sent.push(n);
+        let active = self.running.fetch_add(1, SeqCst) + 1;
+        self.peak.fetch_max(active, SeqCst);
+        if n <= 8
+            && let Some(b) = &self.barrier
+        {
+            tokio::time::timeout(Duration::from_secs(1), b.wait())
+                .await
+                .unwrap();
+        }
+        if n == if self.slow_second { 2 } else { 1 } {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if n == 2
+            && let Some(release) = &self.held_connection
+        {
+            release.notify_one();
+        }
+        self.running.fetch_sub(1, SeqCst);
+        let mut s = self.row.lock().unwrap();
+        s.finished.push(n);
+        if p.continuation.is_some() {
+            assert_eq!(s.decision, Some(rules::Decision::Approved));
+            assert_eq!(p.attempt, 2);
+            return Reply::Known(Ok(Data::new(&json!(n)).unwrap()));
+        }
+        s.replies
+            .get(n as usize - 1)
+            .cloned()
+            .unwrap_or_else(|| Reply::Known(Ok(Data::new(&json!(n)).unwrap())))
+    }
+}
+
+#[test]
+fn journal_encoding_preserves_exact_compact_scalars_and_order() {
+    let raw = r#"{"z":-0,"b":[0.000001,1e-7],"a":true,"$serde_json::private::RawValue":42}"#;
+    let value = Data::parse(raw.as_bytes()).unwrap();
+    let bytes = answer::record_json(&(value, true)).unwrap();
+    assert_eq!(bytes, format!("[{raw},true]").as_bytes());
+}
+
+#[test]
+fn strict_inline_input() {
+    for bad in [
+        json!(null),
+        json!({}),
+        json!({"code":" "}),
+        json!({"code":"a","run":null}),
+        json!({"code":1}),
+        json!({"code":"a","extra":1}),
+        json!({"program":"x"}),
+        json!({"code":"a","run":"bad"}),
+        json!({"code":"é".repeat(16385)}),
+    ] {
+        assert!(run::parse(&bad).is_err());
+    }
+    assert!(run::parse(&json!({"code":"é".repeat(16384),"run":"new"})).is_ok());
+}
+
+#[tokio::test]
+async fn reads_overlap_in_eights_and_feed_in_creation_order() {
+    let s = Script {
+        barrier: Some(tokio::sync::Barrier::new(8)),
+        ..Default::default()
+    };
+    let out=s.execute("const ids: number[] = await Promise.all(Array.from({length:9}, () => nyx.task_board.read({}))); return ids;").await;
+    assert_eq!(out["value"], json!([1, 2, 3, 4, 5, 6, 7, 8, 9]), "{out}");
+    assert_eq!(s.peak.load(SeqCst), 8);
+    let row = s.row.lock().unwrap();
+    assert_ne!(row.finished[0], 1);
+    assert_eq!(row.sent, (1..=9).collect::<Vec<_>>());
+    assert_eq!(row.history.boundaries.len(), 10);
+}
+
+#[tokio::test]
+async fn interleaved_asks_and_caught_failure_survive_restart() {
+    let code = "const a=nyx.task_board.read({}).catch(e=>e.code);const b=nyx.call('task-board__read',{});return [await a,await nyx.task_board.read({}),await b]";
+    let baseline = Script::default();
+    assert_eq!(baseline.execute(code).await["value"], json!([1, 3, 2]));
+    let writes = baseline.row.lock().unwrap().writes;
+    for crash in 1..=writes {
+        let s = Script::default();
+        s.row.lock().unwrap().crash = crash;
+        let _ = s.execute(code).await;
+        let result = s.execute(code).await;
+        assert!(
+            result["status"] == "done" || result["error"] == "call_failed",
+            "{crash} {result}"
+        );
+        let row = s.row.lock().unwrap();
+        for n in 1..=3 {
+            assert!(row.sent.iter().filter(|i| **i == n).count() <= 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn mismatch_in_later_ask_stops_the_batch() {
+    let s = Script::default();
+    let code = "return Promise.all([nyx.task_board.read({}),nyx.task_board.read({})]);";
+    s.row.lock().unwrap().crash = 4;
+    s.execute(code).await;
+    s.row.lock().unwrap().history.prepared[1].request.name = "different".into();
+    assert_eq!(s.execute(code).await["error"], "replay_mismatch");
+    assert!(s.row.lock().unwrap().sent.is_empty());
+}
+
+#[tokio::test]
+async fn fault_locations_and_exact_failure_message() {
+    for (code, err) in [
+        ("\nthrow new Error('missing id')", "uncaught"),
+        ("\nconst = ;", "syntax_error"),
+    ] {
+        let out = Script::default().execute(code).await;
+        assert_eq!(out["error"], err, "{out}");
+        assert_eq!(out["line"], 2);
+        assert!(out["column"].as_u64().is_some_and(|n| n > 0));
+    }
+    let s = Script::default();
+    s.row
+        .lock()
+        .unwrap()
+        .replies
+        .push(Reply::Failed(answer::failed(Some("request failed"))));
+    let out = s.execute("return await nyx.task_board.read({})").await;
+    assert_eq!(out["error"], "call_failed", "{out}");
+    assert_eq!(out["message"], "request failed");
+    assert_eq!(out["call"], 1);
+}
+
+#[tokio::test]
+async fn invalid_json_diagnostics_never_guess_a_request_position() {
+    for (source, error) in [
+        ("return {get secret(){return 1}}", "invalid_result"),
+        (
+            "await nyx.task_board.read({}); return nyx.task_board.read({secret:Infinity})",
+            "invalid_arguments",
+        ),
+    ] {
+        let result = Script::default().execute(source).await;
+        assert_eq!(result["error"], error, "{result}");
+        let message = result["message"].as_str().unwrap();
+        assert!(message.contains("JSON") && !message.contains("secret"));
+        for key in ["call", "line", "column"] {
+            assert!(result.get(key).is_none(), "{result}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn unbound_and_oversized_requests_never_enter_handler() {
+    for code in [
+        "return await request('task-board__read',{})",
+        "return await nyx.task_board.read({q:'a'.repeat(32768)})",
+        "return await nyx.call('nyx__run_code',{})",
+    ] {
+        let s = Script::default();
+        let out = s.execute(code).await;
+        assert_eq!(out["status"], "error", "{out}");
+        assert!(s.row.lock().unwrap().sent.is_empty());
+    }
+}
+
+#[test]
+fn complete_json_domain_and_wire_boundaries() {
+    for raw in ["{\"a\":1,\"a\":2}", "9007199254740992", "  plain\n"] {
+        let Reply::Known(Ok(value)) =
+            answer::business(&[json!({"type":"text","text":raw})], false, None)
+        else {
+            panic!()
+        };
+        assert_eq!(value.to_json(), raw);
+    }
+    for audience in [Audience::Chat, Audience::External] {
+        let text = "🦀\n\t\"".repeat(60000);
+        let value = json!(text).to_string();
+        let replay = program_engine::Replay {
+            outcome: Outcome::Cut {
+                prefix: value[..value.floor_char_boundary(262144)].to_owned(),
+                full_bytes: value.len() as u64,
+            },
+            steps: 1,
+            issued: 0,
+            open: vec![],
+            log: vec!["x".into()],
+        };
+        let out = answer::terminal("id", Default::default(), &replay, &[], audience);
+        let body: Value = serde_json::from_str(&out.text).unwrap();
+        assert_eq!(body["full_bytes"], value.len());
+        assert_eq!(body["truncated"], true);
+        assert_eq!(body["log"], json!(["[truncated]"]));
+        assert!(value.starts_with(body["value"].as_str().unwrap()));
+        assert!(
+            (audience.budget() - 5..=audience.budget()).contains(&out.result().to_string().len())
+        );
+    }
+}
+
+#[test]
+fn compact_limits_include_the_entire_rejection() {
+    for (prior, bytes, valid) in [
+        (0, limits::ANSWER, true),
+        (0, limits::ANSWER + 1, false),
+        (limits::ANSWERS - 123, 123, true),
+        (limits::ANSWERS - 122, 123, false),
+    ] {
+        assert_eq!(
+            rules::charge_answer(prior as u64, bytes as u64).is_some(),
+            valid
+        );
+    }
+    let Reply::Known(Err(msg)) = answer::business(
+        &[json!({"type":"text","text":"data"})],
+        true,
+        Some("message"),
+    ) else {
+        panic!()
+    };
+    assert_eq!(
+        msg.to_json(),
+        json!({"code":"tool_error","message":"message","value":"data"})
+    );
+    assert_eq!(msg.len(), msg.as_str().len());
+    assert_eq!(rules::charge_fuel(limits::FUEL - 1, 1), Some(limits::FUEL));
+    assert_eq!(rules::charge_fuel(limits::FUEL, 1), None);
+    assert_eq!(rules::charge_fuel(u64::MAX, 1), None);
+}
+
+#[tokio::test]
+async fn missing_and_oversized_change_answers_are_catchable() {
+    for response in [
+        answer::unavailable(true),
+        answer::business(
+            &[json!({"type":"text","text":"x".repeat(limits::ANSWER - 1)})],
+            false,
+            None,
+        ),
+    ] {
+        let s = Script::default();
+        s.row.lock().unwrap().replies.push(response);
+        let out = s.execute("try { await nyx.task_board.edit({}) } catch(e) { return [e.code,e.max_bytes,e.message] }").await;
+        assert_eq!(out["value"][0], "answer_too_large", "{out}");
+        assert_eq!(out["value"][1], limits::ANSWER);
+        assert!(
+            out["value"][2]
+                .as_str()
+                .unwrap()
+                .contains("change was made")
+        );
+        assert_eq!(out["changes"], 1);
+    }
+}
+
+#[tokio::test]
+async fn oversized_answer_fails_before_replay() {
+    let s = Script::default();
+    s.row
+        .lock()
+        .unwrap()
+        .replies
+        .push(Reply::Known(Ok(Data::new(&json!(
+            "x".repeat(limits::ANSWER - 1)
+        ))
+        .unwrap())));
+    let result = s.execute("return await nyx.task_board.read({})").await;
+    assert_eq!(result["error"], "answer_too_large");
+    assert_eq!(result["max_bytes"], limits::ANSWER);
+    assert_eq!(s.row.lock().unwrap().history.boundaries.len(), 1);
+}
+
+#[tokio::test]
+async fn limits_and_caught_read_failure() {
+    let s = Script::default();
+    s.row
+        .lock()
+        .unwrap()
+        .replies
+        .push(Reply::Failed(answer::failed(None)));
+    let output=s.execute("try {return await nyx.task_board.read({})} catch(e){return [e.code,await nyx.task_board.read({})]}").await;
+    assert_eq!(output["value"], json!(["call_failed", 2]));
+    assert_eq!(s.row.lock().unwrap().sent, [1, 2]);
+    let s = Script::default();
+    let output = s
+        .execute("return Promise.all(Array.from({length:51},()=>nyx.task_board.read({})))")
+        .await;
+    assert_eq!(output["error"], "call_limit", "{output}");
+    assert!(s.row.lock().unwrap().sent.is_empty());
+}
+
+#[tokio::test]
+async fn change_is_a_barrier_and_repetition_returns_the_committed_answer() {
+    let s = Script::default();
+    let code = "return Promise.all([nyx.task_board.read({}),nyx.task_board.read({}),nyx.task_board.edit({}),nyx.task_board.read({})])";
+    let first = s.execute(code).await;
+    assert_eq!(first["value"], json!([1, 2, 3, 4]), "{first}");
+    assert_eq!(first["changes"], 1);
+    assert_eq!(s.execute(code).await["value"], first["value"]);
+    let row = s.row.lock().unwrap();
+    assert_eq!(row.sent, [1, 2, 3, 4]);
+    assert_eq!(row.finished, [2, 1, 3, 4]);
+}
+
+#[tokio::test]
+async fn failed_change_cannot_be_caught_or_replaced() {
+    let s = Script::default();
+    s.row
+        .lock()
+        .unwrap()
+        .replies
+        .push(Reply::Failed(answer::failed(None)));
+    let code = "try {await nyx.task_board.edit({})} catch {} return await nyx.task_board.read({});";
+    for _ in 0..2 {
+        let out = s.execute(code).await;
+        assert_eq!(out["error"], "outcome_unknown", "{out}");
+        assert_eq!(out["changes"], 1);
+        assert_eq!(out["call"], 1);
+    }
+    assert_eq!(s.row.lock().unwrap().sent, [1]);
+}
+
+#[tokio::test]
+async fn crash_after_every_change_transition_never_sends_twice() {
+    let code = "await nyx.task_board.edit({x:1});return await nyx.task_board.edit({x:2})";
+    let baseline = Script::default();
+    assert_eq!(baseline.execute(code).await["value"], 2);
+    let steps = baseline.row.lock().unwrap().writes;
+    for crash in 1..=steps {
+        let s = Script::default();
+        s.row.lock().unwrap().crash = crash;
+        let _ = s.execute(code).await;
+        let result = s.execute(code).await;
+        let row = s.row.lock().unwrap();
+        assert!(matches!(row.sent.as_slice(), [] | [1] | [1, 2]), "{crash}");
+        if row.history.dispatching.is_some() {
+            assert_eq!(result["error"], "outcome_unknown", "{crash} {result}");
+            assert!(row.sent.len() < 2);
+        } else {
+            assert_eq!(result["value"], 2, "{crash} {result}");
+            assert_eq!(result["changes"], 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn known_change_rejections_and_refusals_are_distinct() {
+    for (reply, count, err) in [
+        (
+            Reply::Refused(answer::failed(Some("stopped"))),
+            0,
+            "call_failed",
+        ),
+        (
+            answer::business(
+                &[json!({"type":"text","text":"conflict"})],
+                true,
+                Some("conflict"),
+            ),
+            1,
+            "tool_error",
+        ),
+    ] {
+        let s = Script::default();
+        s.row.lock().unwrap().replies.push(reply);
+        let out = s.execute("return await nyx.task_board.edit({})").await;
+        assert_eq!(out["changes"], count);
+        assert_eq!(out["error"], err);
+        assert_eq!(s.row.lock().unwrap().history.dispatching, None);
+    }
+}
+
+#[tokio::test]
+async fn replay_checks_fuel_and_prefix_length_before_send() {
+    let code = "return await nyx.task_board.edit({})";
+    for corrupt in [false, true] {
+        let s = Script::default();
+        s.row.lock().unwrap().crash = 3;
+        s.execute(code).await;
+        {
+            let mut row = s.row.lock().unwrap();
+            let b = &mut row.history.boundaries[0];
+            if corrupt {
+                b.replay.steps += 1;
+            } else {
+                b.after_entries = 1;
+            }
+        }
+        assert_eq!(s.execute(code).await["error"], "replay_mismatch");
+        assert!(s.row.lock().unwrap().sent.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn argument_key_order_does_not_change_the_request() {
+    let code = "return await nyx.task_board.edit({x:1,y:2})";
+    let s = Script::default();
+    s.row.lock().unwrap().crash = 3;
+    s.execute(code).await;
+    s.row.lock().unwrap().history.prepared[0].request.args =
+        Data::parse(br#"{"y":2,"x":1}"#).unwrap();
+    assert_eq!(s.execute(code).await["value"], 1);
+    assert_eq!(s.row.lock().unwrap().sent, [1]);
+}
+
+fn pending(background: bool) -> Reply {
+    Reply::Wait(Pending {
+        reference: "private-decision".into(),
+        reason: Reason::AcknowledgementRequired,
+        expires_ms: SystemClock.now_ms() + 60_000,
+        background,
+        assistant_proposal: false,
+    })
+}
+
+#[tokio::test]
+async fn wait_is_stable_and_non_approvals_stop_the_run() {
+    use rules::Decision::*;
+    let code = "await nyx.task_board.edit({});return await nyx.task_board.read({})";
+    for (decision, err) in [
+        (Denied, "denied"),
+        (Cancelled, "cancelled"),
+        (Revoked, "authority_changed"),
+        (Expired, "expired"),
+    ] {
+        let s = Script::default();
+        s.row.lock().unwrap().replies.push(pending(false));
+        let wait = s.execute(code).await;
+        assert_eq!(wait["status"], "waiting", "{wait}");
+        assert_eq!(wait["changes"], 0);
+        assert_eq!(wait["call"], 1);
+        assert!(!wait.to_string().contains("private-decision"));
+        assert_eq!(wait, s.execute(code).await);
+        s.row.lock().unwrap().decision = Some(decision);
+        let out = s.execute(code).await;
+        assert_eq!(out["error"], err, "{out}");
+        assert_eq!(s.row.lock().unwrap().sent, [1]);
+    }
+    assert_eq!(rules::resume(Approved, 500, 500), Expired);
+}
+
+#[tokio::test]
+async fn approved_once_across_every_commit_boundary() {
+    let code = "return await nyx.task_board.edit({})";
+    for crash in 0..32 {
+        let s = Script::default();
+        {
+            let mut row = s.row.lock().unwrap();
+            row.replies.push(pending(false));
+            row.crash = crash;
+        }
+        let mut out = s.execute(code).await;
+        s.row.lock().unwrap().decision = Some(rules::Decision::Approved);
+        for _ in 0..4 {
+            if out["status"] == "done" || out["error"] == "outcome_unknown" {
+                break;
+            }
+            out = s.execute(code).await;
+        }
+        let row = s.row.lock().unwrap();
+        assert!(
+            matches!(row.sent.as_slice(), [] | [1] | [1, 1]),
+            "{crash} {out}"
+        );
+        if out["error"] == "outcome_unknown" {
+            assert!(row.history.dispatching.is_some());
+        } else {
+            assert_eq!(out["value"], 1, "{crash} {out}");
+            assert_eq!(out["changes"], 1);
+            assert_eq!(row.sent, [1, 1]);
+        }
+        if crash > row.writes {
+            return;
+        }
+    }
+    panic!("transition count exceeded fixture");
+}
+
+#[tokio::test]
+async fn buffered_read_decisions_keep_position_and_approved_occurrence() {
+    let s = Script::default();
+    s.row.lock().unwrap().replies = vec![
+        Reply::Known(Ok(Data::parse(b"1").unwrap())),
+        pending(false),
+        pending(false),
+    ];
+    let code = "return Promise.all([nyx.task_board.read({}),nyx.task_board.read({}),nyx.task_board.read({}),nyx.task_board.edit({})])";
+    let wait = s.execute(code).await;
+    assert_eq!(wait["call"], 2, "{wait}");
+    s.row.lock().unwrap().decision = Some(rules::Decision::Approved);
+    let next = s.execute(code).await;
+    assert_eq!(next["call"], 3, "{next}");
+    let out = s.execute(code).await;
+    assert_eq!(out["value"], json!([1, 2, 3, 4]), "{out}");
+    assert_eq!(s.row.lock().unwrap().sent, [1, 2, 3, 2, 3, 4]);
+}
+
+#[tokio::test]
+async fn approved_read_counts_later_buffered_answers_before_replay() {
+    let s = Script::default();
+    let full = Reply::Known(Ok(
+        Data::new(&json!("x".repeat(limits::ANSWER - 2))).unwrap()
+    ));
+    s.row.lock().unwrap().replies = vec![
+        pending(false),
+        full.clone(),
+        full.clone(),
+        full.clone(),
+        full,
+    ];
+    let source = "return Promise.all(Array.from({length:5},()=>nyx.task_board.read({})))";
+    assert_eq!(s.execute(source).await["status"], "waiting");
+    s.row.lock().unwrap().decision = Some(rules::Decision::Approved);
+    let out = s.execute(source).await;
+    assert_eq!(out["error"], "answers_too_large", "{out}");
+    assert_eq!(out["call"], 5);
+    let row = s.row.lock().unwrap();
+    assert_eq!(row.sent, [1, 2, 3, 4, 5, 1]);
+    assert_eq!(row.history.boundaries.len(), 1);
+    assert!(
+        row.history
+            .entries
+            .iter()
+            .all(|e| matches!(e, Entry::Ask(_)))
+    );
+}
+
+#[tokio::test]
+async fn lost_background_read_receipt_rejects_without_reentry() {
+    let s = Script::default();
+    let source = "return nyx.task_board.read({}).catch(e=>e.code)";
+    s.row.lock().unwrap().replies.push(pending(true));
+    assert_eq!(s.execute(source).await["status"], "waiting");
+    {
+        let mut row = s.row.lock().unwrap();
+        row.decision = Some(rules::Decision::Approved);
+        row.receipt = Some(Reply::Known(Ok(Data::parse(b"123").unwrap())));
+        row.crash = row.writes + 2; // The resume committed before receipt settlement.
+    }
+    assert_eq!(s.execute(source).await["error"], "storage_unavailable");
+    let out = s.execute(source).await;
+    assert_eq!(out["value"], "call_failed", "{out}");
+    assert_eq!(s.row.lock().unwrap().sent, [1]);
+}
+
+#[tokio::test]
+async fn background_owner_is_never_dispatched_again() {
+    let code = "return await nyx.task_board.edit({})";
+    for success in [true, false] {
+        let s = Script::default();
+        s.row.lock().unwrap().replies.push(pending(true));
+        let wait = s.execute(code).await;
+        assert_eq!(wait, s.execute(code).await);
+        {
+            let mut row = s.row.lock().unwrap();
+            row.decision = Some(rules::Decision::Approved);
+            if success {
+                row.receipt = Some(Reply::Known(Ok(Data::parse(b"123").unwrap())));
+            }
+        }
+        let out = s.execute(code).await;
+        if success {
+            assert_eq!(out["value"], 123, "{out}");
+        } else {
+            assert_eq!(out["error"], "outcome_unknown", "{out}");
+        }
+        assert_eq!(out["changes"], 1);
+        assert_eq!(s.row.lock().unwrap().sent, [1]);
+    }
+}
+
+#[tokio::test]
+async fn connected_refusals_stop_even_when_javascript_catches_errors() {
+    for stop in [
+        Stop::Denied,
+        Stop::Expired,
+        Stop::Cancelled,
+        Stop::Revoked,
+        Stop::WaitingLimit,
+        Stop::TimeLimit,
+        Stop::WorkspaceBusy,
+    ] {
+        let s = Script::default();
+        let error = stop.failure().0;
+        s.row.lock().unwrap().replies.push(Reply::Stopped(stop));
+        let out = s
+            .execute(
+                "try{await nyx.task_board.edit({})}catch{} return await nyx.task_board.edit({})",
+            )
+            .await;
+        assert_eq!(out["error"], error, "{out}");
+        if error == "waiting_limit" {
+            assert_eq!(out["waiting_runs"], json!([]));
+            let aggregate = answer::Output::error("owner_waiting_limit");
+            let body: Value = serde_json::from_str(&aggregate.text).unwrap();
+            assert_eq!(body["error"], error);
+            assert!(body.get("waiting_runs").is_none());
+        }
+        assert_eq!(out["changes"], 0);
+        assert_eq!(s.row.lock().unwrap().sent, [1]);
+    }
+}
+
+#[test]
+fn typed_signatures_use_the_complete_scoped_catalog() {
+    let schema = json!({"type":"object","required":["state"],"properties":{
+        "state":{"enum":["open","closed"]},"limit":{"type":"integer"},
+        "q\"uote":{"type":"array","items":{"type":"object","properties":{"id":{"type":"number"}}}},
+        "z":{"$ref":"#/unresolved"}
+    }});
+    let name = "task-board__list_items";
+    let visible = Catalog::new([name.to_string()]);
+    let signature = visible.signature(name, &schema).unwrap();
+    assert_eq!(
+        signature,
+        r#"nyx.task_board.list_items(args: { limit?: number; "q\"uote"?: { id?: number }[]; state: "open" | "closed"; z?: unknown }): Promise<unknown>"#
+    );
+    let all = Catalog::new([
+        name.into(),
+        "task_board__other".into(),
+        "é__class".into(),
+        "a__call".into(),
+        "x__a.b".into(),
+        "x__a_b".into(),
+        "7**__foo".into(),
+        "a__then".into(),
+    ]);
+    for n in [
+        name,
+        "task_board__other",
+        "a__call",
+        "x__a.b",
+        "x__a_b",
+        "a__then",
+    ] {
+        assert!(
+            all.signature(n, &schema)
+                .unwrap()
+                .starts_with(&format!("nyx.call({}, ", json!(n)))
+        );
+    }
+    assert!(
+        all.signature("é__class", &schema)
+            .unwrap()
+            .starts_with("nyx.é.class(")
+    );
+    assert!(
+        all.signature("7**__foo", &schema)
+            .unwrap()
+            .starts_with("nyx.___.foo(")
+    );
+    assert!(visible.signature("task_board__other", &schema).is_none());
+    for schema in [
+        json!({"type":"array","items":{"type":"array","items":{"type":"array","items":{"type":"array","items":{"type":"string"}}}}}),
+        json!({"type":"object","properties":{"x":{"enum":["x".repeat(512)]}}}),
+    ] {
+        assert!(
+            visible
+                .signature(name, &schema)
+                .unwrap()
+                .contains("Record<string, unknown>")
+        );
+    }
+    assert!(discovery::schema().to_string().len() + discovery::DESCRIPTION.len() < 4500);
+}
+
+#[test]
+fn only_referenced_bindings_reach_the_prelude() {
+    let catalog = Catalog::new(["a__read", "a__then", "b__echo", "c__ignored"].map(str::to_string));
+    let p = catalog
+        .bind(
+            "if(false){await nyx.a.read({})} // nyx.c.ignored({})\n return nyx.call('a__then',{});"
+                .into(),
+        )
+        .unwrap();
+    assert_eq!(
+        p.bindings.to_json(),
+        json!([["a__read", "a", "read"], ["a__then", null, null]])
+    );
+    assert!(!p.prelude.contains("a__then"));
+}
+
+#[tokio::test]
+async fn switch_and_time_are_checked_again_after_the_marker() {
+    for switched_off in [true, false] {
+        let s = Script::default();
+        {
+            let mut row = s.row.lock().unwrap();
+            row.disable_at_mark = switched_off;
+            row.advance_at_mark = if switched_off { 0 } else { limits::ACTIVE_MS };
+        }
+        let result = s.execute("return await nyx.task_board.edit({})").await;
+        let error = if switched_off {
+            "programs_unavailable"
+        } else {
+            "time_limit"
+        };
+        assert_eq!(result["error"], error);
+        assert_eq!(result["changes"], 0);
+        let row = s.row.lock().unwrap();
+        assert!(row.sent.is_empty());
+        assert_eq!(row.history.dispatching, None);
+    }
+}
+
+#[tokio::test]
+async fn time_spent_in_preparation_prevents_a_late_read() {
+    let s = Script::default();
+    s.row.lock().unwrap().advance_at_prepare = limits::ACTIVE_MS / 2;
+    let result = s.execute("return await nyx.task_board.read({})").await;
+    assert_eq!(result["error"], "time_limit", "{result}");
+    assert!(s.row.lock().unwrap().sent.is_empty());
+}
+
+#[tokio::test]
+async fn approval_expires_at_equality_without_polling_or_extending() {
+    let s = Script::default();
+    let code = "return await nyx.task_board.edit({})";
+    s.row.lock().unwrap().replies.push(pending(false));
+    let wait = s.execute(code).await;
+    assert_eq!(wait["status"], "waiting");
+    {
+        let mut row = s.row.lock().unwrap();
+        row.now = row.wait.as_ref().unwrap().pending.expires_ms;
+        row.decision = Some(rules::Decision::Approved);
+    }
+    let out = s.execute(code).await;
+    assert_eq!(out["error"], "expired");
+    let row = s.row.lock().unwrap();
+    assert_eq!(row.polls, 0);
+    assert_eq!(row.sent, [1]);
+}
+
+#[tokio::test]
+async fn approval_expiring_during_the_marker_stops_before_handler_entry() {
+    let s = Script::default();
+    let code = "return await nyx.task_board.edit({})";
+    let Reply::Wait(mut card) = pending(false) else {
+        unreachable!()
+    };
+    card.expires_ms = 100;
+    s.row.lock().unwrap().replies.push(Reply::Wait(card));
+    assert_eq!(s.execute(code).await["status"], "waiting");
+    {
+        let mut row = s.row.lock().unwrap();
+        row.decision = Some(rules::Decision::Approved);
+        row.now = 99;
+        row.advance_at_mark = 1;
+    }
+    let out = s.execute(code).await;
+    assert_eq!(out["error"], "expired");
+    assert_eq!(out["changes"], 0);
+    let row = s.row.lock().unwrap();
+    assert_eq!(row.sent, [1]);
+    assert!(row.history.dispatching.is_none());
+}
+
+#[tokio::test]
+async fn active_time_survives_approval_without_charging_the_human_wait() {
+    // The scripted handler delays its first response for 5 ms of real time.
+    let remaining = 1_000;
+    for cost in [1, remaining] {
+        let s = Script::default();
+        let code = "return await nyx.task_board.edit({})";
+        {
+            let mut row = s.row.lock().unwrap();
+            row.replies.push(pending(false));
+            row.advance_at_mark = limits::ACTIVE_MS - remaining;
+        }
+        assert_eq!(s.execute(code).await["status"], "waiting");
+        {
+            let mut row = s.row.lock().unwrap();
+            assert_eq!(
+                row.history.progress.active_ms,
+                limits::ACTIVE_MS - remaining
+            );
+            row.now += 600_000;
+            row.decision = Some(rules::Decision::Approved);
+            row.advance_at_mark = cost;
+        }
+        let out = s.execute(code).await;
+        if cost < remaining {
+            assert_eq!(out["status"], "done", "{out}");
+            assert_eq!(s.row.lock().unwrap().sent, [1, 1]);
+        } else {
+            assert_eq!(out["error"], "time_limit", "{out}");
+            assert_eq!(s.row.lock().unwrap().sent, [1]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn background_refusal_releases_only_the_unsent_operation() {
+    let s = Script::default();
+    let code = "return await nyx.task_board.edit({})";
+    s.row.lock().unwrap().replies.push(pending(true));
+    assert_eq!(s.execute(code).await["status"], "waiting");
+    {
+        let mut row = s.row.lock().unwrap();
+        row.decision = Some(rules::Decision::Approved);
+        row.receipt = Some(Reply::Refused(answer::failed(None)));
+    }
+    let out = s.execute(code).await;
+    assert_eq!(out["error"], "call_failed");
+    assert_eq!(out["changes"], 0);
+    assert_eq!(s.row.lock().unwrap().sent, [1]);
+}
+
+#[tokio::test]
+async fn a_different_engine_may_change_only_the_fuel() {
+    let code = "return await nyx.task_board.edit({})";
+    for change_result in [false, true] {
+        let s = Script::default();
+        s.row.lock().unwrap().crash = 3;
+        s.execute(code).await;
+        {
+            let mut row = s.row.lock().unwrap();
+            let boundary = &mut row.history.boundaries[0];
+            boundary.identity.engine.runtime.push_str("-previous");
+            boundary.replay.steps += 1;
+            if change_result {
+                boundary.replay.open.clear();
+            }
+        }
+        let out = s.execute(code).await;
+        if change_result {
+            assert_eq!(out["error"], "replay_mismatch", "{out}");
+            assert!(s.row.lock().unwrap().sent.is_empty());
+        } else {
+            assert_eq!(out["value"], 1, "{out}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn fiftieth_request_is_admitted() {
+    let s = Script::default();
+    let out = s.execute("return (await Promise.all(Array.from({length:50}, () => nyx.task_board.read({})))).length").await;
+    assert_eq!(out["value"], 50, "{out}");
+    assert_eq!(out["calls"], 50);
+    assert_eq!(s.row.lock().unwrap().sent.len(), 50);
+}
+
+#[test]
+fn sealed_progress_preserves_order_and_compact_data_without_double_escaping() {
+    let text = r#"{"z":"\\\\","a":-0}"#;
+    let value = Data::parse(text.as_bytes()).unwrap();
+    let mut p = Progress::default();
+    p.ready.push((1, Reply::Known(Ok(value.clone()))));
+    let saved = serde_json::to_vec(&p).unwrap();
+    let restored: Progress = serde_json::from_slice(&saved).unwrap();
+    let Reply::Known(Ok(actual)) = &restored.ready[0].1 else {
+        panic!()
+    };
+    assert_eq!(actual, &value);
+    assert!(saved.len() < text.len() + 100);
+}
+
+#[tokio::test]
+async fn crash_after_first_read_issues_third_preserves_later_settlement() {
+    let s = Script {
+        slow_second: true,
+        ..Default::default()
+    };
+    let code = "return Promise.all([nyx.task_board.read({}).then(x=>nyx.task_board.read({x})), nyx.task_board.read({})])";
+    s.row.lock().unwrap().crash = 10; // C prepared after feeding A.
+    assert_eq!(s.execute(code).await["error"], "storage_unavailable");
+    {
+        let row = s.row.lock().unwrap();
+        assert_eq!(row.finished, [1, 2]);
+        assert!(matches!(
+            row.history.entries.as_slice(),
+            [
+                Entry::Ask(_),
+                Entry::Ask(_),
+                Entry::Answer(1, _),
+                Entry::Ask(_)
+            ]
+        ));
+        assert!(matches!(
+            row.history.progress.ready.as_slice(),
+            [(2, Reply::Known(Ok(_)))]
+        ));
+    }
+    let out = s.execute(code).await;
+    assert_eq!(out["value"], json!([3, 2]), "{out}");
+    assert_eq!(s.row.lock().unwrap().sent, [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn second_read_is_durable_while_first_is_still_in_flight() {
+    let s = Script::default();
+    let code = "return Promise.all([nyx.task_board.read({}).catch(e=>e.code),nyx.task_board.read({}).then(x=>nyx.task_board.read({x}))])";
+    s.row.lock().unwrap().crash = 6; // B stored while A has no disposition.
+    assert_eq!(s.execute(code).await["error"], "storage_unavailable");
+    assert_eq!(s.row.lock().unwrap().finished, [2]);
+    let out = s.execute(code).await;
+    assert_eq!(out["value"], json!(["call_failed", 3]), "{out}");
+    assert_eq!(s.row.lock().unwrap().sent, [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn second_read_issues_third_after_first_is_approved() {
+    let s = Script::default();
+    let code = "return Promise.all([nyx.task_board.read({}), nyx.task_board.read({}).then(x=>nyx.task_board.read({x}))])";
+    s.row.lock().unwrap().replies.push(pending(false));
+    assert_eq!(s.execute(code).await["call"], 1);
+    {
+        let mut row = s.row.lock().unwrap();
+        assert_eq!(row.finished, [2, 1]);
+        assert_eq!(row.history.entries.len(), 2);
+        row.decision = Some(rules::Decision::Approved);
+    }
+    let out = s.execute(code).await;
+    assert_eq!(out["value"], json!([1, 3]), "{out}");
+    let row = s.row.lock().unwrap();
+    assert_eq!(row.sent, [1, 2, 1, 3]);
+    assert!(matches!(
+        row.history.entries[2..],
+        [
+            Entry::Answer(1, _),
+            Entry::Answer(2, _),
+            Entry::Ask(_),
+            Entry::Answer(3, _)
+        ]
+    ));
+}
+
+#[tokio::test]
+async fn aggregate_crossing_uses_position_even_when_first_finishes_last() {
+    let s = Script::default();
+    s.row.lock().unwrap().replies = vec![
+        Reply::Known(Ok(Data::new(&json!(
+            "x".repeat(limits::ANSWER - 2)
+        ))
+        .unwrap()));
+        5
+    ];
+    let out = s
+        .execute("return Promise.all(Array.from({length:5},()=>nyx.task_board.read({})))")
+        .await;
+    assert_eq!(out["error"], "answers_too_large", "{out}");
+    assert_eq!(out["call"], 5);
+    let row = s.row.lock().unwrap();
+    assert_eq!(row.finished.last(), Some(&1));
+    assert_eq!(row.history.entries.len(), 5);
+}
+
+#[test]
+fn eight_reverse_results_keep_only_deliverable_bytes_and_the_first_excess_position() {
+    let full = Reply::Known(Ok(
+        Data::new(&json!("x".repeat(limits::ANSWER - 2))).unwrap()
+    ));
+    let mut ready = Vec::new();
+    for n in (1..=8).rev() {
+        ready.push((n, full.clone()));
+        run::bound_buffer(limits::ANSWER as u64 * 3, &mut ready);
+        assert_eq!(
+            ready
+                .iter()
+                .filter(|(_, v)| matches!(v, Reply::Known(_)))
+                .count(),
+            1
+        );
+    }
+    assert!(matches!(ready[0], (1, Reply::Known(_))));
+    assert!(matches!(
+        ready[1],
+        (2, Reply::Stopped(Stop::AnswersTooLarge))
+    ));
+}
+
+#[test]
+fn reserved_property_is_ordinary_data_through_terminal_storage_and_delivery() {
+    use std::collections::BTreeMap;
+    for raw in [
+        r#"{"$serde_json::private::RawValue":"7"}"#,
+        r#"{"$serde_json::private::RawValue":"ordinary text"}"#,
+        r#"{"$serde_json::private::RawValue":true}"#,
+    ] {
+        let output = Output {
+            text: format!(r#"{{"status":"done","run":"r","value":{raw}}}"#),
+            error: false,
+        };
+        let bytes = answer::record_json(&output).unwrap();
+        let mut fields: BTreeMap<String, Data> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(fields["value"].as_str(), raw);
+        fields.insert("repeated".into(), Data::parse(b"true").unwrap());
+        let text = String::from_utf8(answer::record_json(&fields).unwrap()).unwrap();
+        let out = Output::from_stored(text, Audience::External);
+        assert_eq!(out.run_id().unwrap().as_deref(), Some("r"));
+        assert!(!out.error);
+        assert!(out.text.contains(raw));
+    }
+}
+
+#[tokio::test]
+async fn receipt_precedes_expiry_for_background_and_assistant_work() {
+    let code = "return await nyx.task_board.edit({})";
+    for background in [true, false] {
+        for decision in [
+            rules::Decision::Approved,
+            rules::Decision::Denied,
+            rules::Decision::Expired,
+        ] {
+            let s = Script::default();
+            let Reply::Wait(mut card) = pending(background) else {
+                unreachable!()
+            };
+            card.assistant_proposal = !background;
+            s.row.lock().unwrap().replies.push(Reply::Wait(card));
+            assert_eq!(s.execute(code).await["status"], "waiting");
+            {
+                let mut row = s.row.lock().unwrap();
+                row.now = row.wait.as_ref().unwrap().pending.expires_ms + 1;
+                row.decision = Some(decision);
+                row.receipt = Some(Reply::Known(Ok(Data::parse(b"87").unwrap())));
+            }
+            let out = s.execute(code).await;
+            match decision {
+                rules::Decision::Approved => assert_eq!(out["value"], 87, "{out}"),
+                rules::Decision::Denied => assert_eq!(out["error"], "denied", "{out}"),
+                _ => assert_eq!(out["error"], "expired", "{out}"),
+            }
+            let row = s.row.lock().unwrap();
+            assert_eq!(row.polls, 1);
+            assert_eq!(row.sent, [1]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn connected_waits_pause_once_and_timeouts_distinguish_unsent_changes() {
+    let active = ActiveTime::new(0);
+    assert_eq!(active.wait_budget_ms(0), 85_000);
+    assert_eq!(active.wait_budget_ms(75_001), 9_999);
+    let a = active.for_call();
+    let b = active.for_call();
+    let start = tokio::time::Instant::now();
+    let pauses = (a.pause(), b.pause());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(pauses);
+    let now = start.elapsed().as_millis() as u64 + 15;
+    assert!((14..=17).contains(&active.elapsed(now)));
+    assert!(matches!(
+        a.timed(1, std::future::pending()).await,
+        Reply::Stopped(Stop::TimeLimit)
+    ));
+    b.dispatching();
+    assert!(matches!(
+        b.timed(1, std::future::pending()).await,
+        Reply::Failed(_)
+    ));
+}
+
+#[tokio::test]
+async fn admission_before_preparation_and_only_once_per_call() {
+    let source = "return await Promise.all([nyx.task_board.read({}),nyx.task_board.read({})])";
+    let s = Script::default();
+    s.row.lock().unwrap().advance_at_admission = limits::ACTIVE_MS;
+    let out = s.execute(source).await;
+    assert_eq!(out["error"], "time_limit", "{out}");
+    {
+        let row = s.row.lock().unwrap();
+        assert!(row.history.prepared.is_empty());
+        assert!(row.sent.is_empty());
+        assert_eq!(row.permits, 1);
+    }
+    let s = Script::default();
+    let out = s.execute(source).await;
+    assert_eq!(out["status"], "done", "{out}");
+    assert_eq!(s.row.lock().unwrap().permits, 2);
+}
+
+#[tokio::test]
+async fn pending_reads_keep_running_during_a_journal_write() {
+    let s = Script {
+        slow_second: true,
+        held_connection: Some(tokio::sync::Notify::new()),
+        ..Default::default()
+    };
+    let out = s
+        .execute("return await Promise.all([nyx.task_board.read({}),nyx.task_board.read({})])")
+        .await;
+    assert_eq!(out["value"], json!([1, 2]), "{out}");
+}

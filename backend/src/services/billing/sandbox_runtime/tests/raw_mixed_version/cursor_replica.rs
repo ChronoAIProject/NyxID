@@ -1,17 +1,18 @@
 use tracing::instrument::WithSubscriber;
 
+use super::super::{raw_readiness::set_activation_lead, standing};
 use super::*;
 use crate::{
     models::security_replica::SecurityReplica,
     services::{
-        billing::sandbox_usage::hold::with_test_warnings,
+        billing::{sandbox_standing::Worker, sandbox_usage::hold::with_test_warnings},
         node_owner_service::ReplicaIdentity,
         security_readiness_service::{RolloutConfig, Runtime, TEST_REPORT_RUNTIME, observe},
     },
 };
 
-const V3: &str = "billing:sandbox-raw-finance-v3";
 const V4: &str = "billing:sandbox-raw-finance-v4";
+const V5: &str = "billing:sandbox-raw-finance-v5";
 
 pub(super) fn add_sibling(event: &mut Value) {
     let first = &mut event["facts"][0];
@@ -49,14 +50,14 @@ async fn toggle_peer(f: &Fixture, peer: &ReplicaIdentity, from: &str, to: &str) 
 }
 
 #[tokio::test]
-async fn unconfirmed_debit_replica_blocks_v4() {
+async fn debit_delivery_and_restriction_history_require_v5_despite_v4_activation() {
     let f = fixture("sandbox_mixed_cursor_replica").await;
     let (producer, billing) = raw_billing(&f).await;
     let (event, _, _) = custody_with_optional_sibling(&f, &producer, true).await;
     let event_id = event["event_id"].as_str().unwrap();
-    let local = identity("settlement-v4");
+    let local = identity("settlement-v5");
     let peer = identity("settlement-peer");
-    let config = RolloutConfig::parse("settlement-v4,settlement-peer", true).unwrap();
+    let config = RolloutConfig::parse("settlement-v5,settlement-peer", true).unwrap();
     observe(&f.db, &local, &config, false).await.unwrap();
     observe(&f.db, &peer, &config, false).await.unwrap();
     let replicas = f.db.collection::<SecurityReplica>(REPLICAS);
@@ -67,42 +68,42 @@ async fn unconfirmed_debit_replica_blocks_v4() {
             .unwrap()
             .unwrap();
         assert!(
-            row.capabilities.iter().any(|capability| capability == V4),
-            "ready replica must advertise {V4}"
+            row.capabilities.iter().any(|capability| capability == V5),
+            "ready replica must advertise {V5}"
         );
         assert!(
-            row.capabilities.iter().all(|capability| capability != V3),
-            "ready replica must omit {V3}"
+            row.capabilities.iter().all(|capability| capability != V4),
+            "ready replica must omit {V4}"
         );
     }
 
     TEST_REPORT_RUNTIME
-        .scope(Runtime::new(local, config, false), async {
+        .scope(Runtime::new(local.clone(), config.clone(), false), async {
             let rollout = f.db.collection::<Document>("security_rollouts");
-            let activation_key = doc! {"capability":V4};
-            let supported = report(&f.db, V4).await.unwrap();
+            let activation_key = doc! {"capability":V5};
+            let supported = report(&f.db, V5).await.unwrap();
             assert!(supported.ready && supported.activated, "{supported:?}");
             let initial = wallet_document(&f).await;
 
-            toggle_peer(&f, &peer, V4, V3).await;
-            let blocked = report(&f.db, V4).await.unwrap();
+            toggle_peer(&f, &peer, V5, V4).await;
+            let blocked = report(&f.db, V5).await.unwrap();
             assert!(blocked.activated);
             assert_eq!(blocked.blockers, ["unsupported_replica:settlement-peer"]);
 
             let logs = super::super::raw_finance::hold_trace::HoldTrace::default();
-            with_test_warnings(assert_held(&f, &billing, event_id, &initial, "v3 replica"))
+            with_test_warnings(assert_held(&f, &billing, event_id, &initial, "v4 replica"))
                 .with_subscriber(logs.subscriber())
                 .await;
             logs.assert_attempts(&[(None, "fleet_unready")]);
 
-            toggle_peer(&f, &peer, V3, V4).await;
+            toggle_peer(&f, &peer, V4, V5).await;
             let activation = rollout
                 .find_one_and_delete(activation_key)
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(report(&f.db, V4).await.unwrap().ready);
-            assert_held(&f, &billing, event_id, &initial, "v4 activation missing").await;
+            assert!(report(&f.db, V5).await.unwrap().ready);
+            assert_held(&f, &billing, event_id, &initial, "v5 activation missing").await;
             rollout.insert_one(activation).await.unwrap();
             make_fact_due(&f, event_id).await;
             assert!(billing.apply_sandbox_usage().await.unwrap());
@@ -127,12 +128,71 @@ async fn unconfirmed_debit_replica_blocks_v4() {
                 3
             );
 
-            toggle_peer(&f, &peer, V4, V3).await;
+            // Carry the existing deliveries and floor into a rollout with
+            // only the previous activation. Exercise standing with debit off.
+            set_activation_lead(&f, 600_000).await;
+            rollout
+                .update_one(doc! {"capability":V5}, doc! {"$set":{"capability":V4}})
+                .await
+                .unwrap();
+            toggle_peer(&f, &peer, V5, V4).await;
+            observe(&f.db, &local, &config, false).await.unwrap();
+            let mixed = report(&f.db, V5).await.unwrap();
+            assert!(!mixed.ready && !mixed.activated && mixed.active_since.is_none());
+            assert_eq!(mixed.blockers, ["unsupported_replica:settlement-peer"]);
+            assert!(report(&f.db, V4).await.unwrap().activated);
+            assert!(matches!(
+                billing.prepare_sandbox_usage_debit().await,
+                Err(sandbox_usage::Error::Unavailable)
+            ));
+
+            standing::enable(&f).await;
+            select_payer(&f).await;
+            f.db.collection::<Document>(WALLETS)
+                .update_one(
+                    doc! {"owner_id":&f.owner},
+                    doc! {"$set":{"balance_credits":Credits::ZERO}},
+                )
+                .await
+                .unwrap();
+            let mut observer = billing.clone();
+            Arc::make_mut(&mut observer.config).sandbox_usage.debit = false;
+            let mut worker = Worker::default();
+            worker.pass(&observer).await.unwrap();
+            let before = wallet_document(&f).await;
+            assert_eq!(
+                before
+                    .get_document("cma_standing")
+                    .unwrap()
+                    .get_str("reason")
+                    .unwrap(),
+                "credits_exhausted"
+            );
+            assert!(!before.contains_key("cma_restrictions"));
+
             age_deliveries(&f).await;
             let reconciler = billing.reconciler();
             assert_eq!(reconciler.push_usage_for_test().await.unwrap().pushed, 0);
             assert_eq!(f.provider.attempts.load(Ordering::SeqCst), 0);
-            toggle_peer(&f, &peer, V3, V4).await;
+            observe(&f.db, &peer, &config, false).await.unwrap();
+            let upgraded = report(&f.db, V5).await.unwrap();
+            assert!(upgraded.ready && upgraded.activated);
+            // Only the v4 timestamp meets the cutoff until the v5 lead is set.
+            assert!(matches!(
+                billing.prepare_sandbox_usage_debit().await,
+                Err(sandbox_usage::Error::Unavailable)
+            ));
+            set_activation_lead(&f, 600_000).await;
+            billing.prepare_sandbox_usage_debit().await.unwrap();
+            worker.pass(&observer).await.unwrap();
+            assert_eq!(
+                wallet_document(&f)
+                    .await
+                    .get_array("cma_restrictions")
+                    .unwrap()
+                    .len(),
+                1
+            );
             assert_eq!(reconciler.push_usage_for_test().await.unwrap().pushed, 2);
             assert_eq!(
                 f.db.collection::<Document>(USAGE)
@@ -148,7 +208,7 @@ async fn unconfirmed_debit_replica_blocks_v4() {
             let effective = webhook::provider_effective_balance(f.provider.as_ref(), &snapshot)
                 .await
                 .unwrap();
-            toggle_peer(&f, &peer, V4, V3).await;
+            toggle_peer(&f, &peer, V5, V4).await;
             assert!(
                 webhook::refresh_wallet_balance(&f.db, &snapshot, effective)
                     .await
@@ -156,7 +216,7 @@ async fn unconfirmed_debit_replica_blocks_v4() {
                     .is_none()
             );
             assert_eq!(wallet_document(&f).await, exposure);
-            toggle_peer(&f, &peer, V3, V4).await;
+            toggle_peer(&f, &peer, V4, V5).await;
             assert!(
                 webhook::refresh_wallet_balance(&f.db, &snapshot, effective)
                     .await

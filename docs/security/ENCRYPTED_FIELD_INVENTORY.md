@@ -16,7 +16,7 @@ must retain their established dimensions during rewrap.
 
 ## Registered fields
 
-The registry has 59 entries for 57 collections, with 59 implemented adapters
+The registry has 60 entries for 58 collections, with 60 implemented adapters
 and 0 Pending entries. Each row lists the exact BSON paths for one adapter.
 A collection may use separate adapters for different fields.
 
@@ -70,7 +70,7 @@ A collection may use separate adapters for different fields.
 | `nyxbot_gateway_responses` | `payload_ciphertext` | [Gateway replay storage](../../backend/src/services/nyxbot_response_recovery/storage.rs) | Implemented |
 | `channel_whatsapp_native` | `native_verify_token_encrypted` | [token_record.rs](../../backend/src/services/whatsapp_native/token_record.rs) | Implemented |
 | `assistant_conversations` | `active_turn.restart_admission.window.input` | [Reattach window storage](../../backend/src/services/assistant_reattach_window_record.rs) | Implemented |
-| `approval_requests` | `execution_proposal.v1.payload`, `execution_proposal.v1.result`, `execution_proposal.v2.payload`, `execution_proposal.v2.result`, `execution_proposal.v3.payload`, `execution_proposal.v3.result`, `execution_proposal.v4.payload`, `execution_proposal.v4.result` | [Approval proposal storage](../../backend/src/services/execution_permission_dispatch/proposals/record.rs) | Implemented |
+| `approval_requests` | `execution_proposal.v1.payload`, `execution_proposal.v1.result`, `execution_proposal.v2.payload`, `execution_proposal.v2.result`, `execution_proposal.v3.payload`, `execution_proposal.v3.result`, `execution_proposal.v4.payload`, `execution_proposal.v4.result`, `execution_proposal.program_result` | [Approval proposal storage](../../backend/src/services/execution_permission_dispatch/proposals/record.rs) | Implemented |
 | `channel_meta_oauth_sessions` | `assets_encrypted` | [Meta OAuth consent assets](../../backend/src/services/channel_meta_service/asset_record.rs) | Implemented |
 | `channel_messages` | `thread_id` | [Discord guest reply handle](../../backend/src/services/channel_guest_access/relay.rs) | Implemented |
 | `gemini_call_signatures` | `signature_encrypted` | [Gemini and Claude function-call storage](../../backend/src/services/platform_model_execution/signatures.rs) | Implemented |
@@ -81,6 +81,7 @@ A collection may use separate adapters for different fields.
 | `guild_reviews` | `sealed` | [Organization workspace actions](../chat/14-guild.md#organization-ownership) | Implemented |
 | `workspace_templates` | `sealed` | [Workspace templates](../chat/14-guild.md#workspace-templates) | Implemented |
 | `workspace_requests` | `sealed` | [Workspace setup requests](../chat/14-guild.md#workspace-setup-requests) | Implemented |
+| `mcp_program_runs` | `program.ciphertext`, `input.ciphertext`, `checkpoint.ciphertext`, `replays[].ciphertext`, `journal[].payload.ciphertext`, `final_answer.ciphertext` | [Program journal](../NYX_PROGRAMS.md#10-storage-activity-and-audit) | Implemented |
 
 The workspace worker binds each envelope to the row, owner (the organization ID for an organization agent), share generation and purpose. On a running or settled run, `question_pending` identifies a sealed question to the person who gave the goal. Once the ask is confirmed the sealed pause replaces the question. The worker clears the envelope on consumption or termination.
 
@@ -232,6 +233,25 @@ the stored marker. Marker 3 requires authenticated v3. An absent marker permits
 the historical decoder only while legacy reads are enabled. BSON decoding,
 version-map validation and exact-source migration stay in services.
 [Crypto API](../../backend/src/crypto/record_field.rs) · [Storage orchestration](../../backend/src/services/record_field_service.rs)
+
+[Nyx Programs](../NYX_PROGRAMS.md#10-storage-activity-and-audit) requires
+contextual writes. Both `mcp_program_runs` and `mcp_program_callers` have an
+`owner_id` index. The caller row holds quota metadata and keyed digests.
+Run fields `program`, `input`, `checkpoint`, `replays[]`, `journal[].payload`
+and `final_answer`
+each store a revision and binary ciphertext bound to the run, owner, field,
+position and revision. They cover source, input, name mappings, arguments,
+decisions, answers, logs and results. These transient fields have no legacy
+format. Migration verifies and rewraps each envelope against the exact source
+snapshot. The retirement census observes every retained envelope, including
+expired rows awaiting cleanup. A non-surviving key blocks retirement.
+Top-level fields use position zero. Replay and journal positions start at one.
+
+A private answer retained alongside a permission receipt uses
+`approval_requests.execution_proposal.program_result`. This optional
+contextual envelope binds the approval ID, owner and field path. It has
+no legacy format. Migration, the retirement census and the one-day
+result cleanup include it independently of the human receipt.
 
 The dedicated connector store owns `oauth_states.pending_callback.encrypted_code` and its `context_version` marker under the [browser callback storage contract](../BROWSER_SSO_OPERATIONS.md#prepare-the-browser-origins). This transient field is outside the generic OAuth-state migration adapter’s registered paths. Retirement evidence includes retained callback payloads, including expired rows awaiting purge.
 

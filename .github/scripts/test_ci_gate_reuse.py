@@ -333,6 +333,7 @@ class GateReuseTests(unittest.TestCase):
                               "Rust Features (aws-and-gcp-kms)"),
             "cli-test": ("CLI Test",),
             "permissions-test": ("Google Permissions",),
+            "programs-proofs": ("Nyx Programs Proofs",),
             "rust-client-test": ("Rust Client",),
             "coverage-cli": ("Coverage (CLI)",),
             "claude-plugin-validate": ("Claude Plugin Validate",),
@@ -387,6 +388,22 @@ class GateReuseTests(unittest.TestCase):
                 self.assertEqual(names.count(f"{label} / Test shard {shard}"), 1)
         self.assertIn("Backend Test / Billing route coverage smoke",
                       analysis.reusable["backend-test"].exact_names)
+
+    def test_programs_proofs_are_selected_and_required(self):
+        workflows, _ = _load_workflow_bundle(Path("."), ".github/workflows/ci.yml")
+        jobs = workflows[".github/workflows/ci.yml"]["jobs"]
+        step = next(s for s in jobs["changes"]["steps"] if s.get("id") == "filter")
+        filters = strict_load_workflow(step["with"]["filters"])
+        for path in ("crates/nyxid-programs/src/rules/mod.rs", "scripts/verify-programs.sh",
+                     "scripts/check_programs_proofs.py", "scripts/prove", "scripts/rules",
+                     "scripts/openchrono.py", "scripts/crate-boundaries.json",
+                     "scripts/check-rci-backend-boundary.sh", "backend/src/main.rs",
+                     "nyxid-core/src/lib.rs", "backend/Cargo.toml",
+                     "nyxid-core/Cargo.toml", "Cargo.lock"):
+            self.assertTrue(any(fnmatch.fnmatchcase(path, p) for p in filters["programs"]))
+        gate = next(job for job in jobs.values() if job.get("name") == "CI Pipeline")
+        self.assertIn("programs-proofs", gate["needs"])
+        self.assertIn("needs.programs-proofs.result", gate["steps"][-1]["env"]["RESULTS"])
 
     def test_management_api_paths_and_reuse_require_the_ordinary_check(self):
         workflows, _ = _load_workflow_bundle(Path("."), ".github/workflows/ci.yml")

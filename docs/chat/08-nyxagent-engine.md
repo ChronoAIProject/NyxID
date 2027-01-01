@@ -888,8 +888,10 @@ JSON-RPC errors (which NyxAgent would flatten to opaque 502s):
 }
 ```
 
-Chat-key `nyx__search_tools` and `nyx__list_connected_services` results also carry
-a top-level `chat_access_hint` that spells out the three values, and the server
+Full chat-key `nyx__search_tools` results and `nyx__list_connected_services`
+carry a top-level `chat_access_hint`. The `names` and `signatures` levels
+include it when at least one returned row has access other than `granted`,
+has `owner_kind: organization` or carries `shared_connection`. The server
 prompt tells the model that `acknowledgement_required` tools are callable and that
 the card, not settings, is how access is granted. Without this the model read the
 flag as "no permission" and never made the call that creates the card.
@@ -2503,6 +2505,9 @@ Action summaries follow the turn status, retain recovered failures with warning
 copy, and show the total count separately from the retained latest 40 entries.
 Activity labels come from compiled native definitions or an authorized published
 operation resolved immediately before dispatch; stale-turn writes are no-ops.
+Direct and wrapped [programs](../NYX_PROGRAMS.md#10-storage-activity-and-audit)
+use `nyx__run_code` for the outer activity. Web and phone chat show a localized
+action for that identifier. Admin feedback retains the identifier itself.
 At a continuation boundary, the held tail is flushed with the same two-newline
 separator used in persisted text, preventing a contiguous cross-response secret.
 

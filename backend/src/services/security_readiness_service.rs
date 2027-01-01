@@ -157,7 +157,9 @@ use crate::{
 };
 
 pub const PLATFORM_POLICY: &str = "platform:operation-policy";
+pub(crate) const MCP_PROGRAMS: &str = "mcp:programs-v1";
 pub const CAPABILITIES: &[&str] = &[
+    MCP_PROGRAMS,
     super::catalog_spec_sync::GITHUB_FILE_WRITE,
     super::catalog_spec_sync::GITHUB_PR_WRITE,
     super::catalog_spec_sync::GITHUB_ACTIONS_WRITE,
@@ -187,6 +189,8 @@ pub const CAPABILITIES: &[&str] = &[
     super::assistant_workspaces::setup::COMPUTER_READY,
     super::assistant_workspaces::setup::plans::READY,
     super::assistant_workspaces::setup::requests::READY,
+    super::assistant_workspaces::setup::requests::sharing::SHARE_READY,
+    super::assistant_workspaces::setup::requests::sharing::TOOLS_READY,
     super::assistant_workspaces::setup::plans::AGENT_NAMES_READY,
     super::assistant_workspaces::setup::plans::HIRE_READY,
     super::assistant_workspaces::setup::plans::HIRE_ACCESS_READY,
@@ -208,6 +212,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::guild::MODES_READINESS,
     super::guild::ARGUMENTS_READINESS,
     super::guild::ANSWERS_READINESS,
+    super::guild::ROUTING_RETRY_READINESS,
     super::guild::notices::READINESS,
     super::guild::GOALS_READINESS,
     super::guild::LIVE_READINESS,
@@ -800,9 +805,8 @@ async fn read_rollout_state(
 }
 
 async fn report_for(db: &Database, local: &Runtime, capability: &str) -> AppResult<Readiness> {
-    Ok(report_with_declarations(db, local, capability, None)
-        .await?
-        .0)
+    let evidence = FleetEvidence::read(db, &[capability], None).await?;
+    evidence.report(db, local, capability).await
 }
 
 /// Restriction periods survive changes in live fleet membership.
@@ -830,46 +834,72 @@ pub(crate) async fn sandbox_finance_report_in_session(
     session: &mut ClientSession,
 ) -> AppResult<Readiness> {
     let capability = super::billing::sandbox_usage::fleet::CAPABILITY;
+    let evidence = FleetEvidence::read(db, &[capability], Some(session)).await?;
     #[cfg(test)]
     if let Ok(local) = TEST_REPORT_RUNTIME.try_with(Runtime::clone) {
-        return Ok(
-            report_with_declarations(db, &local, capability, Some(session))
-                .await?
-                .0,
-        );
+        return evidence.report(db, &local, capability).await;
     }
-    Ok(
-        report_with_declarations(db, runtime()?, capability, Some(session))
-            .await?
-            .0,
-    )
+    evidence.report(db, runtime()?, capability).await
 }
 
-async fn report_with_declarations(
-    db: &Database,
-    local: &Runtime,
-    capability: &str,
-    mut session: Option<&mut ClientSession>,
-) -> AppResult<(Readiness, bool)> {
-    let rows = read_rows(db, session.as_deref_mut()).await?;
-    // False is the historical default and cannot distinguish an explicit false
-    // from an unset env. Only a roster or a positive drain assertion declares
-    // something to compare; an entirely undeclared fleet is a supported default.
-    let declared = !local.config.expected_replicas.is_empty()
-        || local.config.drained
-        || rows
-            .iter()
-            .any(|row| !row.expected_replicas.is_empty() || row.drained);
-    let (cutover, activations) = read_rollout_state(db, &[capability], session).await?;
-    let mut report = assess(&rows, local, capability, cutover, Utc::now());
-    inventory(db, capability, &mut report).await?;
-    if report.serving_blockers.is_empty() && !activations.contains_key(capability) {
-        report.activation_pending_seconds = local.pending_seconds(capability, Instant::now());
+struct FleetEvidence {
+    replicas: Vec<SecurityReplica>,
+    cutover: bool,
+    activations: BTreeMap<String, DateTime<Utc>>,
+}
+
+impl FleetEvidence {
+    async fn read(
+        db: &Database,
+        capabilities: &[&str],
+        mut session: Option<&mut ClientSession>,
+    ) -> AppResult<Self> {
+        let replicas = read_rows(db, session.as_deref_mut()).await?;
+        let (cutover, activations) = read_rollout_state(db, capabilities, session).await?;
+        Ok(Self {
+            replicas,
+            cutover,
+            activations,
+        })
     }
-    Ok((
-        report.with_activation(activations.get(capability).copied()),
-        declared,
-    ))
+
+    async fn report(
+        &self,
+        db: &Database,
+        local: &Runtime,
+        capability: &str,
+    ) -> AppResult<Readiness> {
+        let mut report = assess(&self.replicas, local, capability, self.cutover, Utc::now());
+        inventory(db, capability, &mut report).await?;
+        let active = self.activations.get(capability).copied();
+        if report.serving_blockers.is_empty() && active.is_none() {
+            report.activation_pending_seconds = local.pending_seconds(capability, Instant::now());
+        }
+        Ok(report.with_activation(active))
+    }
+
+    async fn serving_report(
+        &self,
+        db: &Database,
+        local: &Runtime,
+        capability: &str,
+    ) -> AppResult<Readiness> {
+        let report = self.report(db, local, capability).await?;
+        // An entirely undeclared fleet is a supported default.
+        let declared = !local.config.expected_replicas.is_empty()
+            || local.config.drained
+            || self
+                .replicas
+                .iter()
+                .any(|row| !row.expected_replicas.is_empty() || row.drained);
+        if declared
+            && report.serving_with_roster_warnings
+            && OBSERVATIONAL.try_with(|_| ()).is_err()
+        {
+            diagnostics::warn(db, capability, &report);
+        }
+        Ok(report)
+    }
 }
 
 async fn inventory(db: &Database, capability: &str, report: &mut Readiness) -> AppResult<()> {
@@ -1131,11 +1161,8 @@ async fn serving_report_for(
     local: &Runtime,
     capability: &str,
 ) -> AppResult<Readiness> {
-    let (report, declared) = report_with_declarations(db, local, capability, None).await?;
-    if declared && report.serving_with_roster_warnings && OBSERVATIONAL.try_with(|_| ()).is_err() {
-        diagnostics::warn(db, capability, &report);
-    }
-    Ok(report)
+    let evidence = FleetEvidence::read(db, &[capability], None).await?;
+    evidence.serving_report(db, local, capability).await
 }
 
 fn known_capability(capability: &str) -> bool {
@@ -1149,11 +1176,25 @@ fn known_capability(capability: &str) -> bool {
 /// Execution requires a known capability; unknown contracts fail closed.
 /// Flag enables have the deliberate asymmetry documented in require_flag_enable.
 pub async fn require_serving(db: &Database, capability: &str) -> AppResult<()> {
-    if !known_capability(capability) {
+    require_serving_all(db, &[capability]).await
+}
+
+/// Share the two fleet reads only within one decision. Later checks must
+/// observe replicas that joined since the previous decision.
+pub(crate) async fn require_serving_all(db: &Database, capabilities: &[&str]) -> AppResult<()> {
+    if capabilities.is_empty() || capabilities.iter().any(|key| !known_capability(key)) {
         return Err(AppError::SecurityReadinessUnavailable);
     }
-    if !serving_report(db, capability).await?.serving_ready {
-        return Err(AppError::SecurityReadinessUnavailable);
+    let local = runtime()?;
+    let evidence = FleetEvidence::read(db, capabilities, None).await?;
+    for capability in capabilities {
+        if !evidence
+            .serving_report(db, local, capability)
+            .await?
+            .serving_ready
+        {
+            return Err(AppError::SecurityReadinessUnavailable);
+        }
     }
     Ok(())
 }
@@ -1191,6 +1232,8 @@ pub async fn require_flag_enable(db: &Database, key: &str) -> AppResult<()> {
             return Err(AppError::SecurityReadinessUnavailable);
         }
         &model_capabilities[..]
+    } else if key == super::feature_flag_service::MCP_PROGRAMS_FLAG_KEY {
+        &[MCP_PROGRAMS][..]
     } else if key == super::feature_flag_service::TURN_HANDOFF_FLAG_KEY {
         &[TURN_HANDOFF][..]
     } else if key == super::feature_flag_service::WORKSPACE_ORG_AGENTS_FLAG_KEY {
@@ -1239,6 +1282,18 @@ mod diagnostics;
 #[cfg(test)]
 pub(crate) async fn ready_test_replica(db: &Database) {
     drop(ready_test_replica_inner(db, false, None).await);
+}
+
+#[cfg(test)]
+pub(crate) async fn ready_programs_test_replica(db: &Database) {
+    db.collection::<SecurityReplica>(COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":"test-process"},
+            doc! {"$addToSet":{"capabilities": MCP_PROGRAMS}},
+        )
+        .await
+        .unwrap();
+    insert_activation(db, MCP_PROGRAMS).await.unwrap();
 }
 
 #[cfg(test)]

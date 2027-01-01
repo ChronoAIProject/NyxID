@@ -115,6 +115,12 @@ export function knownNode(step: Step) {
     step.evidence?.kind !== "unknown";
 }
 
+export function canHaveQuestion(step: Step): step is Step & { work_item_id: string } {
+  if (!step.work_item_id || !knownNode(step) || !["waiting", "pending", "queued", "working", "in_review"].includes(step.state)) return false;
+  return step.waits_for ? ["person", "decision", "unrouted"].includes(step.waits_for)
+    : step.state === "waiting" || step.state === "in_review" || !!step.ask_id;
+}
+
 export function supported(v: Version) {
   return v.outline.steps.every(s => knownStep(s.kind)) &&
     v.examples.every(e => e.graph.nodes.every(knownNode));

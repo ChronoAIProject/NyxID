@@ -1,6 +1,7 @@
 import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { z } from "zod";
 import { accountKey, useWorkspaceChange, useWorkspacePages } from "@/hooks/use-assistant-workspaces";
@@ -10,7 +11,7 @@ import { getAssistantIdentityRevision, transitionAssistantIdentity } from "@/lib
 import { connection } from "@/schemas/assistant_workspaces";
 import { useAuthStore } from "@/stores/auth-store";
 import { PersonalWorkspaceAgents } from "./workspace-agents";
-import { WorkspaceCmaAgents } from "./workspace-cma-agents";
+import { CmaAgentsButton, WorkspaceCmaAgents } from "./workspace-cma-agents";
 import { catalog, type places, type Progress, type Review } from "./workspace-cma-creation";
 
 const base = "/assistant/nyxagent/workspaces/cma-creations";
@@ -44,6 +45,16 @@ let post: () => Response;
 const button = (name: string) => screen.getByRole("button", { name });
 const create = () => button("Create and link agent");
 const radio = (name: RegExp) => screen.getByRole("radio", { name });
+
+/** As on the workspace page: the button is elsewhere and only sets the state of the dialog. */
+function FromPage() {
+  const [open, onOpenChange] = useState(false);
+  return <>
+    <CmaAgentsButton onClick={() => onOpenChange(true)} />
+    <WorkspaceCmaAgents board={{ user: "owner", revision: getAssistantIdentityRevision(), workspace }} name="Studio" stopped={false}
+      control={{ open, onOpenChange }} />
+  </>;
+}
 
 function show(trigger = "CMA agent", queryClient = client) {
   render(<QueryClientProvider client={queryClient}>
@@ -389,13 +400,18 @@ it("keeps focus on Cancel through a step change and moves it to the sign-in titl
   expect(await screen.findByRole("heading", { name: "Sign in to CMA" })).toHaveFocus();
 });
 
-it("polls at the observed delay, pauses on Escape and resumes through sign-in to ready", async () => {
+it.each(["its own button", "the button of the page"])("polls at the observed delay, pauses on Escape and resumes through sign-in to ready, opened by %s", async opener => {
   const user = userEvent.setup();
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   const tick = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
   const polls = () => reads.filter(p => p === base + "/job").length;
   const open = vi.spyOn(window, "open").mockReturnValue(null);
-  await fill();
+  if (opener === "its own button") show();
+  else {
+    render(<QueryClientProvider client={client}><FromPage /></QueryClientProvider>);
+    fireEvent.click(button("CMA agent"));
+  }
+  await fillFields();
   fireEvent.click(radio(/New Sandbox/));
   fireEvent.click(create());
   expect(await screen.findByText(/Time elapsed · 18 s/)).toBeVisible();

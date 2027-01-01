@@ -657,6 +657,26 @@ pub(crate) fn validate_field_response(status: u16, text: &str) -> AppResult<()> 
     Ok(())
 }
 
+/// Only a complete, uncontradicted refusal proves that an upload failed.
+/// Match the Drive Upload All permission responses and the missing-scope
+/// response. Unknown codes and mismatched statuses remain ambiguous.
+pub(super) fn upload_refused(status: u16, body: &Value) -> bool {
+    let status_matches = match body["code"].as_i64() {
+        Some(99991672) => matches!(status, 200 | 400 | 403),
+        Some(1061002 | 1061041 | 1061044) => matches!(status, 200 | 400),
+        Some(1061003) => matches!(status, 200 | 404),
+        Some(1061004 | 1061073 | 1061500) => matches!(status, 200 | 403),
+        _ => false,
+    };
+    status_matches && no_upload_receipt(body)
+}
+
+pub(super) fn no_upload_receipt(body: &Value) -> bool {
+    let data = &body["data"];
+    data.is_null()
+        || (data.is_object() && data.get("file_token").is_none() && data.get("code").is_none())
+}
+
 pub fn validate_response(endpoint: &McpToolEndpoint, status: u16, text: &str) -> AppResult<()> {
     use diagnostics::{self as diagnostic, Reason as Failure};
     let body: Value = serde_json::from_str(text).map_err(|_| {

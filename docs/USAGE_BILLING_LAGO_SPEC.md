@@ -664,6 +664,14 @@ a crash after local commit is ready even if setup cleanup is still pending.
 - `billable_metric_not_found` / subscription / closed-period (422) → `DeadLetter` + alert.
 - `429` → backoff + retry. `5xx`/timeout → retry; row stays `lago_acked=false`.
 
+[Raw Sandbox delivery recovery](CMA_BILLING.md#ledger-and-provider-recovery)
+treats HTTP 4xx responses other than 408 and duplicates as definite refusals,
+independently of ordinary retry classification. A 408 leaves the attempt open.
+Every raw duplicate requires transaction-specific evidence, including on
+the first send. Closed periods await review. Other refused rows leave both
+normal queues and become eligible for a separate ten-row batch every minute
+after five minutes.
+
 **Reconcile sweep** (`reconcile.rs`, spawned like the OAuth sweep `main.rs:732`):
 
 1. Re-push `lago_acked=false AND updated_at < now-grace` rows.

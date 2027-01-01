@@ -40,6 +40,7 @@ impl AssistantVersion {
             Self::V4 | Self::V5 => (None, None, Some(p)),
         };
         ExecutionProposal {
+            program_result: None,
             v4,
             version: self.number(),
             v1,

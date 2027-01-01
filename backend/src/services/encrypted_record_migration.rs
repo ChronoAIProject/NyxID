@@ -78,6 +78,7 @@ enum Adapter {
     ChannelGuestReplyHandle,
     GeminiCallSignature,
     GuildRun,
+    McpProgramRun,
 }
 
 struct Entry {
@@ -389,6 +390,7 @@ const REGISTRY: &[Entry] = &[
             "execution_proposal.v3.result",
             "execution_proposal.v4.payload",
             "execution_proposal.v4.result",
+            "execution_proposal.program_result",
         ],
     },
     Entry {
@@ -440,6 +442,11 @@ const REGISTRY: &[Entry] = &[
         collection: "workspace_requests",
         adapter: Adapter::GuildRun,
         fields: &["sealed"],
+    },
+    Entry {
+        collection: "mcp_program_runs",
+        adapter: Adapter::McpProgramRun,
+        fields: super::mcp_programs::record::FIELDS,
     },
 ];
 
@@ -637,13 +644,20 @@ pub async fn status(db: &Database, keys: &EncryptionKeys) -> AppResult<Option<Re
     }
     let mode: Mode =
         bson::from_bson(row.get("mode").cloned().ok_or_else(invalid)?).map_err(|_| invalid())?;
+    let before_program_result = |entry: &Entry| {
+        if entry.collection == "approval_requests" {
+            &entry.fields[..8]
+        } else {
+            entry.fields
+        }
+    };
     let before_arguments = |entry: &Entry| {
         (
             entry.collection,
             if entry.collection == "guild_runs" {
                 &entry.fields[..1]
             } else {
-                entry.fields
+                before_program_result(entry)
             },
         )
     };
@@ -651,7 +665,7 @@ pub async fn status(db: &Database, keys: &EncryptionKeys) -> AppResult<Option<Re
         if entry.collection == "oauth_clients" {
             &entry.fields[..2]
         } else {
-            entry.fields
+            before_program_result(entry)
         }
     };
     let previous_fields = |entry: &Entry| {
@@ -668,26 +682,39 @@ pub async fn status(db: &Database, keys: &EncryptionKeys) -> AppResult<Option<Re
                 .iter()
                 .map(|entry| (entry.collection, entry.fields)),
         )?,
+        Some("e524936d30ab4c1be414f55c0982647f4947f67938b0da7445b1cd7e1bffce25") => project_labels(
+            &row,
+            REGISTRY
+                .iter()
+                .map(|entry| (entry.collection, before_program_result(entry))),
+        )?,
+        Some("7bd787901a75413c9e977b24de985a910c4ccc48c65768bf33c9f25b980b5b4f") => project_labels(
+            &row,
+            REGISTRY
+                .iter()
+                .take_while(|entry| !matches!(entry.adapter, Adapter::McpProgramRun))
+                .map(|entry| (entry.collection, before_program_result(entry))),
+        )?,
         Some("5439cda004eda8391af25d41e83f7c8245c8a3e0b31e913e522d3c9f241baa3c") => project_labels(
             &row,
             REGISTRY
                 .iter()
                 .take_while(|entry| entry.collection != "workspace_requests")
-                .map(|entry| (entry.collection, entry.fields)),
+                .map(|entry| (entry.collection, before_program_result(entry))),
         )?,
         Some("dcc2a75436d424c622aadd30d202e8dfeb5df1186f98e89d04f5d7f4bf63927d") => project_labels(
             &row,
             REGISTRY
                 .iter()
                 .take_while(|entry| entry.collection != "workspace_templates")
-                .map(|entry| (entry.collection, entry.fields)),
+                .map(|entry| (entry.collection, before_program_result(entry))),
         )?,
         Some("8cc61850ad26587694563b6293e8d9ed05a502ba8b4908d587fca75bb3f73a2a") => project_labels(
             &row,
             REGISTRY
                 .iter()
                 .take_while(|entry| entry.collection != "guild_reviews")
-                .map(|entry| (entry.collection, entry.fields)),
+                .map(|entry| (entry.collection, before_program_result(entry))),
         )?,
         Some("354c526c20c231aef4c64c2047ad3e6ba8a53f4b4e01039b135e63c261e050d2") => project_labels(
             &row,
@@ -722,7 +749,7 @@ pub async fn status(db: &Database, keys: &EncryptionKeys) -> AppResult<Option<Re
             REGISTRY
                 .iter()
                 .take_while(|entry| !matches!(entry.adapter, Adapter::GuildRun))
-                .map(|entry| (entry.collection, entry.fields)),
+                .map(|entry| (entry.collection, before_program_result(entry))),
         )?,
         Some("3e52e42149349fe4f6963bbff6e37496a114eace77b0d8cb2da78d12cae5069a") => project_labels(
             &row,
@@ -1072,6 +1099,7 @@ async fn verify(
         Adapter::MetaConsentAssets => {
             Box::pin(super::channel_meta_service::asset_record::verify(keys, row)).await
         }
+        Adapter::McpProgramRun => Box::pin(super::mcp_programs::record::verify(keys, row)).await,
         Adapter::GuildRun => {
             Box::pin(super::guild::record::verify(entry.collection, keys, row)).await
         }
@@ -1279,6 +1307,9 @@ async fn migrate(
             ))
             .await
         }
+        Adapter::McpProgramRun => {
+            Box::pin(super::mcp_programs::record::rewrap(db, keys, row)).await
+        }
         Adapter::GuildRun => {
             Box::pin(super::guild::record::rewrap(
                 entry.collection,
@@ -1310,6 +1341,10 @@ fn path<'a>(row: &'a Document, field: &str) -> Option<&'a Bson> {
     Some(value)
 }
 fn field_has_material(entry: &Entry, row: &Document, field: &str) -> bool {
+    if matches!(entry.adapter, Adapter::McpProgramRun) {
+        return !super::mcp_programs::record::envelopes(row, field)
+            .is_ok_and(|items| items.is_empty());
+    }
     if matches!(entry.adapter, Adapter::ChannelGuestReplyHandle) {
         return row.get_str(field).is_ok_and(|thread| {
             thread.starts_with(super::channel_guest_access::relay::REPLY_HANDLE_PREFIX)
@@ -1503,7 +1538,10 @@ pub async fn lookup_finding(
     }
     let large = matches!(
         entry.adapter,
-        Adapter::GeneratedArtifact | Adapter::Attachment | Adapter::ToolResult
+        Adapter::GeneratedArtifact
+            | Adapter::Attachment
+            | Adapter::ToolResult
+            | Adapter::McpProgramRun
     );
     let _artifact_budget = if large {
         Some(
@@ -1685,7 +1723,10 @@ pub async fn advance(db: &Database, keys: &EncryptionKeys, generation: &str) -> 
     }
     let large = matches!(
         entry.adapter,
-        Adapter::GeneratedArtifact | Adapter::Attachment | Adapter::ToolResult
+        Adapter::GeneratedArtifact
+            | Adapter::Attachment
+            | Adapter::ToolResult
+            | Adapter::McpProgramRun
     );
     let _artifact_budget = if large {
         Some(

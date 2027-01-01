@@ -869,9 +869,16 @@ explains the access denial without offering a retry. A 404 for a workflow,
 version or run identifies the missing record. These rules also apply to
 history verification. A temporary error loading more rows leaves the
 earlier pages visible beside a retry for the same cursor. Recent
-runs come from the loaded pages of newest work, including closed items.
-Their cursor and retry state are separate from the task list. The workspace
-owner, role, state and stop notice remain visible on this tab. The list,
+runs come from the newest work, including closed items. Their cursor and
+retry state are separate from the task list. For workflows and recent runs,
+**Load more** appears once a later page contains a row for the current list.
+An older page can contain ordinary tasks or runs of another workflow.
+Each list pauses after five more pages without a match if there is still
+a cursor. If the list has no rows yet, it says more pages remain.
+**Check for more results** searches only that list, shows progress and
+displays the next matching page as soon as it arrives. The list reports
+that it is empty only after the last page. The workspace owner, role, state
+and stop notice remain visible on this tab. The list,
 version and run share the board’s live update status, including reconnection
 and automatic retries at the stream limit.
 Links retain `workspace` and `workflows=1`. Use `run` with a work item ID,
@@ -944,13 +951,20 @@ in the list and in the dialog. Exit code 124 alone is an ordinary failure.
 A check ordered for a specific commit also needs a matching ending commit
 to pass.
 
+For an open run, the graph, step dialog and step list match each step to
+the Board's open questions by work item and, when present, question ID.
+They name the person and action and link to the question. Only a recipient
+who can respond sees **Waiting for your decision**.
+
 Run details explain [order counts and run states](14-guild.md#assistant-workspaces).
 History distinguishes workspace stops and resumptions from the end of a run,
 keeps unfamiliar event names as text and shows the object or marks it erased
 when the service sets `erased`.
 **Verify history** reloads the run and graph first. A match requires the current head
 and one result per entry from one through that head, each following the
-chain or erased. A finished step gets a green mark only for a successful
+chain or erased. A match shows the number of entries checked. The individual
+results open on request and expand automatically for a mismatch.
+A finished step gets a green mark only for a successful
 known outcome. Contradictory evidence overrides a successful outcome.
 A failed state or outcome also takes precedence over positive check or
 review evidence, including in the evidence line itself.
@@ -963,6 +977,14 @@ The list distinguishes sequence, ordering and use of a
 result even where the graph summarizes a long list of connections. Unknown
 step, state, wait and evidence kinds show their label without enabling actions for them.
 
+Question dialogs normally give long Markdown text at least 60% of the
+viewport height. The text scrolls independently of the answer controls.
+On short, narrow screens, including when the keyboard opens, the text
+area shrinks first. The dialog can scroll to keep the choices, text field
+and buttons reachable. Short landscape windows place the controls beside
+the question.
+When a question repeats the work goal exactly, the work page
+shows the text once with the question and keeps any acceptance criteria.
 A closed question offers exact choices as buttons followed by confirmation.
 Other questions allow free text even when suggestions are present. The graph
 and the decision show which answer continues the work when the version and
@@ -1342,8 +1364,10 @@ and refresh the board on success or a stale revision.
 ### Personal CMA links
 
 Keep an open **CMA agent** dialog, its draft and any running creation in
-place as workspace connections load. When **Add an agent** replaces the
-standalone button, return focus to **Add an agent** on close.
+place as workspace connections load and when the first agent joins. On
+close, return focus to the **CMA agent** button, or to **Add an agent**
+when that replaces it. Progress names the step that CMA is working on, so
+say “Preparing the Sandbox.” until the next step starts.
 
 The [new agent form](14-guild.md#personal-cma-agents) asks for a name, system
 prompt, explicit rules and 1, 7, 14 or 30 days. Trim the name and check for

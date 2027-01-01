@@ -242,6 +242,7 @@ fn workspace_tool_contract_is_closed_and_records_communication_writes() {
         );
         assert!(!tools::description(name).contains("Guild"));
     }
+    assert!(tools::description(CREATE).contains("For review, set reviewer on the same item."));
     let base = json!({"workspace":"a".repeat(64),"title":"One","goal":"A goal"});
     tools::validate(CREATE, &base).unwrap();
     let mut ask = json!({"workspace":base["workspace"],"text":"Which branch?"});
@@ -1315,6 +1316,61 @@ async fn an_endless_history_says_that_older_work_was_left_out() {
         assert_eq!(asked, 5);
     })
     .await
+}
+
+#[tokio::test]
+async fn private_workspace_search_finds_everyday_requests() {
+    scenario_with("What can I do in my workspace?", async |c| {
+        reconnect::directory(c).await;
+        let services = [crate::handlers::mcp_transport::personal_catalog(&c.state, &c.chat).await];
+        let create = "nyxid__guild_create_work";
+        let draft = "nyxid__draft_workspace";
+        let mut misses = Vec::new();
+        for (query, expected) in [
+            ("hand work to", create),
+            ("give work to", create),
+            ("assign", create),
+            ("delegate", create),
+            ("ask an agent to do", create),
+            ("new task", create),
+            ("new goal", create),
+            ("new work", create),
+            ("issue", create),
+            ("ticket", create),
+            ("start a new goal", create),
+            ("start a goal", create),
+            ("start workspace work", create),
+            (
+                "Which tools can you use to hand work to an agent in a workspace?",
+                create,
+            ),
+            ("who is working on what", "nyxid__guild_list_open_work"),
+            ("what is waiting for me", "nyxid__workspace_answer"),
+            ("what needs me", "nyxid__workspace_answer"),
+            ("what do you need from me", "nyxid__workspace_answer"),
+            ("list workspaces", "nyxid__guild_list_workspaces"),
+            ("list agents", "nyxid__guild_list_agents"),
+            ("add an agent", draft),
+            ("add a department", draft),
+            ("change the coordinator", draft),
+            ("make a schedule", "nyxid__workspace_recurring"),
+        ] {
+            let found = mcp_service::search_all_tools(&services, query);
+            let top: Vec<_> = found
+                .matches
+                .iter()
+                .take(3)
+                .map(|t| t.name.as_str())
+                .collect();
+            if !top.contains(&expected) {
+                misses.push(format!("{query:?} expected {expected}, got {top:?}"));
+            }
+        }
+        assert!(misses.is_empty(), "{}", misses.join("\n"));
+        let personal = mcp_service::search_all_tools(&services, "create an agent");
+        assert_eq!(personal.matches[0].name, "nyxid__spawn_subagent");
+    })
+    .await;
 }
 
 #[tokio::test]

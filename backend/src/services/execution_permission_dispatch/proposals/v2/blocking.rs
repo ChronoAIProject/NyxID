@@ -91,6 +91,7 @@ pub(crate) async fn wait(
         return Err(refused());
     }
     let guard = context.wait_guard.get().cloned().ok_or_else(refused)?;
+    let _pause = crate::services::mcp_programs::connected_wait().await?;
     let token = context.cancellation.get().cloned().unwrap_or_default();
     loop {
         if token.is_cancelled() {

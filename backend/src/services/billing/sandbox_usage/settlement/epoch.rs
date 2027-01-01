@@ -175,7 +175,7 @@ pub(super) async fn readiness_sample(
         security_readiness_service::sandbox_finance_active_since(db, None).await?
     else {
         tracing::error!(
-            "Sandbox debit startup refused because raw finance v4 activation is missing"
+            "Sandbox debit startup refused because raw finance v5 activation is missing"
         );
         return Err(Error::Unavailable);
     };
@@ -192,7 +192,7 @@ pub(super) async fn readiness_sample(
         active_since.timestamp_millis() + chrono::Duration::minutes(10).num_milliseconds();
     if first.effective_at_ms < earliest_ms {
         tracing::error!(
-            "Sandbox debit startup refused because the first epoch precedes the ten-minute cutoff after raw finance v4 activation"
+            "Sandbox debit startup refused because the first epoch precedes the ten-minute cutoff after raw finance v5 activation"
         );
         return Err(Error::Unavailable);
     }
