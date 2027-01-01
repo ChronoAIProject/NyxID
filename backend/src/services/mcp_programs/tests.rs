@@ -2228,7 +2228,6 @@ async fn bounded_cleanup_of_settled_records() {
 
 #[tokio::test]
 async fn bounded_cleanup_of_settled_records_batches() {
-    use sweep::Batch;
     let (one, _) = servers().await;
     let a = Store::new(&one);
     let (_, lease) = overdue_proposal(&a, Some("dispatched")).await;
@@ -2250,25 +2249,6 @@ async fn bounded_cleanup_of_settled_records_batches() {
     runs.insert_many(records).await.unwrap();
     let expired = new_run(&a).await;
     set(&a, &expired.id, doc! {"lease_expires_at":"$$NOW"}).await;
-    for batch in [Batch::Expiry, Batch::Receipts] {
-        let explain =
-            a.db.run_command(doc! {"explain":{
-                "find":RUNS,"filter":batch.filter(),"sort":batch.order(),"hint":batch.order(),
-                "projection":{"owner_id":1,"caller":1},"limit":100},"verbosity":"executionStats"
-            })
-            .await
-            .unwrap();
-        let plan = explain
-            .get_document("queryPlanner")
-            .unwrap()
-            .get_document("winningPlan")
-            .unwrap();
-        let json = serde_json::to_string(plan).unwrap();
-        assert!(
-            json.contains("IXSCAN") && !json.contains("\"SORT\"") && !json.contains("COLLSCAN"),
-            "{plan}"
-        );
-    }
     assert_eq!(a.sweep().await.unwrap(), 1);
     assert_eq!(row(&a, &expired.id).await.state, RunState::Interrupted);
     let count = |delay| runs.count_documents(doc! {"state":"unknown","reconcile_delay_ms":delay});
@@ -2297,4 +2277,159 @@ async fn bounded_cleanup_of_settled_records_batches() {
     .unwrap();
     a.sweep().await.unwrap();
     assert_eq!(count(3_600_000).await.unwrap(), 100);
+}
+
+#[tokio::test]
+async fn bounded_cleanup_of_settled_records_ranges() {
+    use sweep::Batch;
+    let (one, _) = servers().await;
+    let a = Store::new(&one);
+    let now = a.sweep_time().await.unwrap();
+    let later = DateTime::from_millis(now.timestamp_millis() + DAY_MS);
+    let mut rows = Vec::new();
+    for _ in 0..512 {
+        rows.extend([
+            doc! {"state":"running","expires_at":later,"lease_expires_at":later},
+            doc! {"state":"waiting","expires_at":later,"wait_expires_at":later},
+            doc! {"state":"waiting","expires_at":later,"wait_expires_at":now,"next_reconcile_at":later},
+            doc! {"state":"interrupted","expires_at":later},
+            doc! {"state":"unknown","finished_at":now,"journal":[{"payload":{}}],"next_reconcile_at":later},
+            doc! {"state":"done","answer_expires_at":later},
+        ]);
+    }
+    a.db.collection::<Document>(RUNS)
+        .insert_many(rows)
+        .await
+        .unwrap();
+    let mut queries = Vec::new();
+    for batch in [Batch::Expiry, Batch::Receipts] {
+        for range in batch.ranges(now) {
+            let mut query = doc! {"find":RUNS,"filter":range,
+            "projection":sweep::projection(),"limit":sweep::BATCH_SIZE as i64};
+            if matches!(batch, Batch::Receipts) {
+                query.insert("hint", batch.order());
+                query.insert("sort", batch.order());
+            }
+            queries.push(query);
+        }
+    }
+    for range in [sweep::expired_answers(now), sweep::past_retention(now)] {
+        queries.push(doc! {"find":RUNS,"filter":range});
+    }
+    for query in queries {
+        let explain =
+            a.db.run_command(doc! {"explain":&query,"verbosity":"executionStats"})
+                .await
+                .unwrap();
+        let stats = explain.get_document("executionStats").unwrap();
+        let count = |field| {
+            stats
+                .get_i64(field)
+                .unwrap_or_else(|_| i64::from(stats.get_i32(field).unwrap()))
+        };
+        let (docs, keys) = (count("totalDocsExamined"), count("totalKeysExamined"));
+        eprintln!("bounded clean-up of settled records {docs} documents, {keys} keys");
+        assert_eq!(count("nReturned"), 0);
+        assert!(docs <= 2 && keys <= 4, "{query} {stats}");
+        let plan = explain
+            .get_document("queryPlanner")
+            .unwrap()
+            .get_document("winningPlan")
+            .unwrap();
+        let json = serde_json::to_string(plan).unwrap();
+        assert!(
+            json.contains("IXSCAN") && !json.contains("\"SORT\"") && !json.contains("COLLSCAN"),
+            "{plan}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bounded_cleanup_of_settled_records_two_servers() {
+    let (one, two) = servers().await;
+    let (a, b) = (Store::new(&one), Store::new(&two));
+    let mut expected = Vec::new();
+    let interrupted = new_run(&a).await;
+    set(&a, &interrupted.id, doc! {"lease_expires_at":"$$NOW"}).await;
+    for op in ["first", "scheduled"] {
+        let mut change = request(Effect::Change);
+        change.operation = op.into();
+        let (_, lease) = overdue_for(&a, &caller(&a), change, Some("dispatched")).await;
+        set(&a, &lease.id, doc! {"expires_at":"$$NOW"}).await;
+        expected.push((lease.id, RunState::Error));
+    }
+    assert_eq!(a.sweep().await.unwrap(), 3);
+    assert_eq!(row(&a, &interrupted.id).await.state, RunState::Interrupted);
+    for (id, _) in &expected {
+        assert_eq!(row(&a, id).await.state, RunState::Unknown);
+        a.db.collection::<Document>("approval_requests")
+            .update_one(
+                doc! {"_id":id},
+                doc! {"$set":{"execution_proposal.v2.state":"completed"}},
+            )
+            .await
+            .unwrap();
+    }
+    a.db.collection::<Document>(RUNS)
+        .update_one(
+            doc! {"_id":&expected[0].0},
+            doc! {"$unset":{"next_reconcile_at":""}},
+        )
+        .await
+        .unwrap();
+    set(&a, &expected[1].0, doc! {"next_reconcile_at":"$$NOW"}).await;
+    set(&a, &interrupted.id, doc! {"expires_at":"$$NOW"}).await;
+    expected.push((interrupted.id, RunState::Expired));
+
+    // A run deadline wins over a later scheduled check or live lease.
+    for fields in [
+        doc! {"wait_expires_at":"$$NOW"},
+        doc! {"wait_expires_at":"$$NOW","next_reconcile_at":"$$NOW"},
+        doc! {"expires_at":"$$NOW","next_reconcile_at":deadline()},
+        doc! {"wait_expires_at":"$$NOW","expires_at":"$$NOW"},
+    ] {
+        let lease = new_run(&a).await;
+        a.record_prepared(&lease, 1, &request(Effect::Read))
+            .await
+            .unwrap();
+        a.record_waiting(&lease, 1, &decision(), deadline())
+            .await
+            .unwrap();
+        set(&a, &lease.id, fields).await;
+        expected.push((lease.id, RunState::Expired));
+    }
+    let run = new_run(&a).await;
+    set(&a, &run.id, doc! {"expires_at":"$$NOW"}).await;
+    expected.push((run.id, RunState::Expired));
+    let stale = new_run(&a).await;
+    set(&a, &stale.id, doc! {"lease_expires_at":"$$NOW"}).await;
+    expected.push((stale.id, RunState::Interrupted));
+
+    let now = a.sweep_time().await.unwrap();
+    let runs = a.db.collection::<Document>(RUNS);
+    let mut ids = std::collections::HashSet::new();
+    for batch in [sweep::Batch::Expiry, sweep::Batch::Receipts] {
+        for range in batch.ranges(now) {
+            let mut cursor = runs
+                .find(range)
+                .projection(sweep::projection())
+                .await
+                .unwrap();
+            while cursor.advance().await.unwrap() {
+                let candidate = cursor.deserialize_current().unwrap();
+                assert_eq!(candidate.len(), 4);
+                assert!(ids.insert(candidate.get_str("_id").unwrap().to_owned()));
+            }
+        }
+    }
+    assert_eq!(ids.len(), expected.len());
+    let (left, right) = tokio::join!(a.sweep(), b.sweep());
+    assert_eq!(left.unwrap() + right.unwrap(), expected.len());
+    for (id, state) in expected {
+        assert!(ids.contains(&id));
+        let run = row(&b, &id).await;
+        assert_eq!(run.state, state);
+        assert!(run.operation_digest.is_none());
+    }
+    assert_eq!(a.sweep().await.unwrap(), 0);
 }

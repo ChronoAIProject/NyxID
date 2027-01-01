@@ -388,6 +388,7 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
         .create_indexes([
             owner,
             ttl,
+            // Older replicas still hint this index during rolling upgrades.
             sweep::Batch::Expiry.index(),
             sweep::Batch::Receipts.index(),
             IndexModel::builder()
@@ -398,6 +399,12 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
                 .build(),
             IndexModel::builder()
                 .keys(doc! {"state":1,"wait_expires_at":1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"state":1,"next_reconcile_at":1,"wait_expires_at":1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"state":1,"finished_at":1})
                 .build(),
             IndexModel::builder()
                 .keys(doc! {"state":1,"expires_at":1})

@@ -1,6 +1,22 @@
 use super::*;
 use crate::services::job_health::mongo::DbJob;
 use futures::TryStreamExt;
+use mongodb::options::Hint;
+
+pub(super) const BATCH_SIZE: usize = 100;
+
+#[derive(Deserialize)]
+struct Candidate {
+    #[serde(rename = "_id")]
+    id: String,
+    owner_id: String,
+    caller: String,
+    updated_at: DateTime,
+}
+
+pub(super) fn projection() -> Document {
+    doc! {"_id":1,"owner_id":1,"caller":1,"updated_at":1}
+}
 
 pub fn spawn_sweep(state: crate::AppState) {
     state
@@ -31,10 +47,40 @@ impl Batch {
         }
     }
 
-    pub(super) fn filter(self) -> Document {
+    // Bounded clean-up of settled records. Each state gets its own query.
+    // MongoDB can use a different deadline index for each arm of an OR,
+    // and returns a run once even if both its deadlines have passed.
+    pub(super) fn ranges(self, now: DateTime) -> Vec<Document> {
+        let due = doc! {"$lte":now};
+        match self {
+            Self::Expiry => vec![
+                doc! {"$or":[
+                    {"state":"running","lease_expires_at":&due},
+                    {"state":"running","expires_at":&due}
+                ]},
+                doc! {"$or":[
+                    {"state":"waiting","wait_expires_at":&due,"next_reconcile_at":null},
+                    {"state":"waiting","wait_expires_at":&due,"next_reconcile_at":&due},
+                    {"state":"waiting","expires_at":&due}
+                ]},
+                doc! {"state":"interrupted","expires_at":&due},
+            ],
+            Self::Receipts => {
+                // Null also matches a missing schedule. The date range only
+                // matches dates, so older receipts go first and occur once.
+                let mut first = self.scope();
+                first.insert("next_reconcile_at", bson::Bson::Null);
+                let mut scheduled = self.scope();
+                scheduled.insert("next_reconcile_at", due);
+                vec![first, scheduled]
+            }
+        }
+    }
+
+    fn current(self) -> Document {
         let mut filter = self.scope();
-        // Both scans use database time. Older records without a scheduled
-        // check are due immediately.
+        // The candidate list is advisory. Recheck the deadline on the
+        // current row with the transaction's database clock.
         let due = doc! {"$lte":[{"$ifNull":["$next_reconcile_at", "$$NOW"]}, "$$NOW"]};
         match self {
             Self::Expiry => filter.insert("$expr", doc! {"$or":[
@@ -64,6 +110,15 @@ impl Batch {
             )
             .build()
     }
+}
+
+pub(super) fn expired_answers(now: DateTime) -> Document {
+    doc! {"answer_expires_at":{"$lte":now}}
+}
+
+pub(super) fn past_retention(now: DateTime) -> Document {
+    let cutoff = DateTime::from_millis(now.timestamp_millis() - RETENTION_MS);
+    doc! {"state":"unknown","finished_at":{"$lte":cutoff}}
 }
 
 pub(super) fn schedule() -> Vec<Document> {
@@ -131,44 +186,66 @@ impl Store<'_> {
             == 1)
     }
 
-    pub(super) async fn sweep(&self) -> Result<usize> {
-        let runs = self.db.collection::<Document>(RUNS);
-        runs.update_many(doc! {"answer_expires_at":{"$type":"date"},"$expr":{"$lte":["$answer_expires_at","$$NOW"]}},
-            doc! {"$unset":{"final_answer":"","answer_expires_at":""}}).await?;
-        runs.update_many(doc! {"state":"unknown","finished_at":{"$type":"date"},"$expr":{"$lte":[{"$add":["$finished_at",RETENTION_MS]},"$$NOW"]}},
-            vec![doc! {"$project":{"owner_id":1,"caller":1,"operation_digest":1,"state":1}}]).await?;
-        let expired = self.sweep_batch(Batch::Expiry).await?;
-        Ok(expired + self.sweep_batch(Batch::Receipts).await?)
+    pub(super) async fn sweep_time(&self) -> Result<DateTime> {
+        self.db
+            .run_command(doc! {"hello":1})
+            .await?
+            .get_datetime("localTime")
+            .copied()
+            .map_err(|_| Error::StorageUnavailable)
     }
 
-    async fn sweep_batch(&self, batch: Batch) -> Result<usize> {
+    pub(super) async fn sweep(&self) -> Result<usize> {
+        let now = self.sweep_time().await?;
         let runs = self.db.collection::<Document>(RUNS);
-        let candidates: Vec<Document> = runs
-            .find(batch.filter())
-            .projection(doc! {"owner_id":1,"caller":1})
-            .sort(batch.order())
-            .hint(mongodb::options::Hint::Keys(batch.order()))
-            .limit(100)
-            .await?
-            .try_collect()
-            .await?;
+        runs.update_many(
+            expired_answers(now),
+            doc! {"$unset":{"final_answer":"","answer_expires_at":""}},
+        )
+        .await?;
+        runs.update_many(
+            past_retention(now),
+            vec![doc! {"$project":{"owner_id":1,"caller":1,"operation_digest":1,"state":1}}],
+        )
+        .await?;
+        let expired = self.sweep_batch(Batch::Expiry, now).await?;
+        Ok(expired + self.sweep_batch(Batch::Receipts, now).await?)
+    }
+
+    async fn sweep_batch(&self, batch: Batch, now: DateTime) -> Result<usize> {
+        let runs = self.db.collection::<Candidate>(RUNS);
+        let mut candidates = Vec::new();
+        for range in batch.ranges(now) {
+            let query = runs.find(range).projection(projection());
+            let query = match batch {
+                Batch::Expiry => query.limit(BATCH_SIZE as i64),
+                Batch::Receipts if candidates.len() == BATCH_SIZE => break,
+                Batch::Receipts => query
+                    .sort(batch.order())
+                    .hint(Hint::Keys(batch.order()))
+                    .limit((BATCH_SIZE - candidates.len()) as i64),
+            };
+            candidates.extend(query.await?.try_collect::<Vec<_>>().await?);
+        }
+        if matches!(batch, Batch::Expiry) {
+            // Share the settlement budget across states, retaining the
+            // oldest updates first. A concurrent state change can overlap.
+            candidates.sort_by(|a, b| (a.updated_at, &a.id).cmp(&(b.updated_at, &b.id)));
+            let mut seen = std::collections::HashSet::new();
+            candidates.retain(|row| seen.insert(row.id.clone()));
+            candidates.truncate(BATCH_SIZE);
+        }
         let mut repaired = 0;
         for row in candidates {
             let caller = Caller {
-                owner_id: row
-                    .get_str("owner_id")
-                    .map_err(|_| Error::StorageUnavailable)?
-                    .to_owned(),
-                key: row
-                    .get_str("caller")
-                    .map_err(|_| Error::StorageUnavailable)?
-                    .to_owned(),
+                owner_id: row.owner_id,
+                key: row.caller,
             };
-            let id = row.get_str("_id").map_err(|_| Error::StorageUnavailable)?;
+            let id = row.id.as_str();
             let result = self
                 .transact(&caller, (&caller, id), |store, tx, &(caller, id)| {
                     Box::pin(async move {
-                        let mut filter = batch.filter();
+                        let mut filter = batch.current();
                         filter.insert("_id", id);
                         filter.insert("caller", &caller.key);
                         let Some(mut run) = store
@@ -235,7 +312,7 @@ impl Store<'_> {
                 Err(Error::UnreadableRecord) => {
                     tracing::warn!(run_id = id, "Skipping unreadable program run");
                     // Rotate this candidate without changing its claim, lease or deadline.
-                    let mut filter = batch.filter();
+                    let mut filter = batch.current();
                     filter.insert("_id", id);
                     runs.update_one(filter, schedule()).await?;
                 }

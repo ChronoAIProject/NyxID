@@ -832,8 +832,13 @@ covers all sealed fields. Migration rewraps their exact snapshot. Key
 retirement requires the census to account for retained payloads.
 
 Use BSON dates and a TTL index on `purge_at`. Readers enforce deadlines
-even before deletion. Every 30 seconds sweep at most 100 expired leases
-or waits per replica and repair slots conditionally. Empty quota rows
+even before deletion. Every 30 seconds each replica samples MongoDB time
+once for bounded clean-up of settled records. Separate indexed ranges
+select up to 100 candidates per active state by lease, wait or run deadline.
+Settle at most 100 of those candidates in total and check up to 100
+receipts separately, unscheduled receipts first. Read only identifiers,
+caller, owner and update time until the transaction rechecks the deadline
+against MongoDB time. Repair slots conditionally. Empty quota rows
 expire after 86,400 seconds, including those created by a lookup that
 assigns no run. An unresolved change keeps its opaque claim
 and state until reconciliation or owner erasure. Exclude it from automatic
