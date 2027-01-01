@@ -1,3 +1,5 @@
+import * as assistantClient from "@/lib/assistant/assistant-http";
+import { useAuthStore } from "@/stores/auth-store";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import type { ReactNode } from "react";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -50,6 +52,30 @@ describe("CMA submission card", () => {
     phase: "sandbox_ready",
     setup_requirement: { kind: "cma_credentials", login_url: login },
   };
+
+  it("reviews the accepted Sandbox in place and only approves that generation", async () => {
+    vi.useRealTimers();
+    const original = useAuthStore.getState().user;
+    useAuthStore.setState({ user: { id: "owner" } as never });
+    const send = vi.spyOn(assistantClient, "assistantJson").mockResolvedValueOnce({
+      client_name: "CMA", scopes: "proxy", review: "approved-selection",
+      services: [{ id: "one", name: "Model service", slug: "model" }],
+    }).mockResolvedValueOnce(undefined);
+    try {
+      render(<CmaOperationCard operation={cmaOperationSchema.parse({ ...waiting,
+        setup_requirement: { kind: "cma_consent", sandbox_id: "box", generation: 4 },
+      })} />);
+      await screen.findByText("Model service");
+      expect(screen.queryByText("Sign in to CMA")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+      await screen.findByText(/Access granted/);
+      expect(send).toHaveBeenLastCalledWith("/assistant/nyxagent/sandboxes/box/consent",
+        expect.objectContaining({ method: "POST", body: { generation: 4, review: "approved-selection" } }));
+    } finally {
+      send.mockRestore();
+      useAuthStore.setState({ user: original });
+    }
+  });
 
   it("offers a single sign-in until the same request resumes", () => {
     const { rerender } = render(

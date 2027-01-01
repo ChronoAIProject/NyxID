@@ -1200,3 +1200,36 @@ it("returns to the same uncertain job after a lost confirmation response", async
   expect(create()).toBeDisabled();
   expect(writes).toHaveLength(1);
 });
+
+const consent = {
+  client_name: "CMA", scopes: "proxy", review: "signed",
+  services: [{ id: "first", name: "Model connection", slug: "model" },
+             { id: "second", name: "Storage", slug: "disk" }],
+};
+
+it("shows both services for the selected place and sends only its signed proof", async () => {
+  choices = [{ ...place("Tools"), consent }];
+  await fill();
+  fireEvent.click(radio(/Build/));
+  await screen.findByText("Model connection");
+  expect(screen.getByText("Storage")).toBeInTheDocument();
+  expect(screen.getByText(/renew its access/)).toBeInTheDocument();
+  fireEvent.click(create());
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]?.body).toMatchObject({ review: "use-Tools", consent_review: "signed" });
+  expect(writes[0]?.body).not.toHaveProperty("services");
+});
+
+it("allows access on the waiting job without a CMA link or a second creation", async () => {
+  current = { ...running, status: "waiting", action: "allow", consent, poll_after_seconds: null };
+  await fill();
+  fireEvent.click(radio(/New Sandbox/));
+  fireEvent.click(create());
+  await screen.findByText("Model connection");
+  expect(screen.queryByRole("link", { name: "Sign in to CMA" })).toBeNull();
+  current = ready;
+  fireEvent.click(button("Allow"));
+  await screen.findByText("Your agent is ready to take work.");
+  expect(writes.map(w => w.path)).toEqual([base, base + "/job/consent"]);
+  expect(writes[1]?.body).toEqual({ review: "signed" });
+});

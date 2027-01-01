@@ -1,3 +1,4 @@
+import { WaitingSandbox } from "./cma-consent";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
@@ -171,7 +172,7 @@ export function CmaOperationCard({
   const [collapsed, setCollapsed] = useState(false);
   const detailsId = useId();
   const scrollBody = useRef<HTMLDivElement>(null);
-  const cmaUrl = setupLogin(operation) ? undefined : safeCmaUrl(operation.cma_url);
+  const cmaUrl = setupRequirement(operation) ? undefined : safeCmaUrl(operation.cma_url);
   if (!["cma_response", "cma_agent", "cma_provisioning"].includes(operation.kind))
     return <p className="text-13 text-muted-foreground">{translateUi("Activity details unavailable in this app version.")}</p>;
   const title =
@@ -289,14 +290,14 @@ function CmaInitialTaskProgress({
   return <CmaRecordedProgress operation={operation} animate={animate} outcome={outcome} />;
 }
 
-function setupLogin(operation: CmaOperation) {
+function setupRequirement(operation: CmaOperation) {
   if (
     operation.kind !== "cma_provisioning" ||
     !((operation.state === "waiting" && !operation.reason) || operation.reason === "timeout") ||
     operation.status !== "waiting_for_connection" ||
     operation.agent_id
   ) return;
-  return operation.setup_requirement?.login_url;
+  return operation.setup_requirement;
 }
 
 function CmaRecordedProgress({
@@ -324,7 +325,9 @@ function CmaRecordedProgress({
       window.clearInterval(timer);
     };
   }, [running]);
-  const login = setupLogin(operation);
+  const requirement = setupRequirement(operation);
+  if (requirement?.kind === "cma_consent") return <WaitingSandbox {...requirement} />;
+  const login = requirement?.login_url;
   if (login) {
     return (
       <>

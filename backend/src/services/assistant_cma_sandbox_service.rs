@@ -1025,6 +1025,7 @@ pub enum SandboxOrigin {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SandboxSetupRequirement {
     CmaCredentials { login_url: String },
+    CmaConsent { sandbox_id: String, generation: i64 },
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1177,6 +1178,7 @@ fn project_creation(
     row: &AssistantCmaSandbox,
     hints: Option<&CreationHints>,
     deployment: Option<&(String, String)>,
+    inside: bool,
 ) -> SandboxDto {
     let mut dto = SandboxDto::from(row);
     if let Some(hints) = hints {
@@ -1188,8 +1190,15 @@ fn project_creation(
             && let Some((fingerprint, login_url)) = deployment
             && *fingerprint == hints.deployment_fingerprint
         {
-            dto.setup_requirement = Some(SandboxSetupRequirement::CmaCredentials {
-                login_url: login_url.clone(),
+            dto.setup_requirement = Some(if inside {
+                SandboxSetupRequirement::CmaConsent {
+                    sandbox_id: row.id.clone(),
+                    generation: row.generation,
+                }
+            } else {
+                SandboxSetupRequirement::CmaCredentials {
+                    login_url: login_url.clone(),
+                }
             });
         }
     }
@@ -1230,7 +1239,12 @@ pub(crate) async fn dto_with_creation(
     } else {
         None
     };
-    project_creation(row, Some(&hints), deployment.as_ref())
+    let inside = deployment.is_some()
+        && !matches!(
+            super::oauth_app_consent::cma::registration(db, &row.cma_service_id).await,
+            Ok(None)
+        );
+    project_creation(row, Some(&hints), deployment.as_ref(), inside)
 }
 
 /// One local journal projection per page, without keys or recovery material.
@@ -1269,10 +1283,17 @@ async fn owner_dtos(db: &Database, rows: &[AssistantCmaSandbox]) -> AppResult<Ve
         None
     };
     let hints: BTreeMap<_, _> = creations.iter().map(|c| (&c.sandbox_ref_id, c)).collect();
-    Ok(rows
-        .iter()
-        .map(|row| project_creation(row, hints.get(&row.id).copied(), deployment.as_ref()))
-        .collect())
+    let mut result = Vec::with_capacity(rows.len());
+    for row in rows {
+        let hint = hints.get(&row.id).copied();
+        let inside = hint.is_some_and(|h| h.waiting_for_cma_credentials)
+            && deployment.is_some()
+            && super::oauth_app_consent::cma::registration(db, &row.cma_service_id)
+                .await?
+                .is_some();
+        result.push(project_creation(row, hint, deployment.as_ref(), inside));
+    }
+    Ok(result)
 }
 
 pub(crate) async fn owner_dto(db: &Database, row: &AssistantCmaSandbox) -> AppResult<SandboxDto> {

@@ -279,8 +279,7 @@ impl<'a> Links<'a> {
                 None,
             )
             .await?
-            .1["sandboxes"]
-            .take())
+            .1)
     }
 
     pub(crate) async fn sandboxes(&self, cursor: Option<&str>) -> Result<Value> {

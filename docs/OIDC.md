@@ -554,6 +554,10 @@ returns to the originating NyxID screen when the browser supplies a known
 local referrer. Otherwise the page shows completion in place. It never
 redirects to the app or issues an authorization code or token.
 
+[Workspace creation](chat/14-guild.md#personal-cma-agents) and the
+[NyxBot creation card](API.md#cma-creation-consent) use this same explicit
+consent. Review and withdrawal are available under Authorized Applications.
+
 ## Client keys
 
 A confidential app can create an Agent Key for a person and renew keys it

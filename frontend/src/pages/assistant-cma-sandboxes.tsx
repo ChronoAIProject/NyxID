@@ -1,3 +1,4 @@
+import { WaitingSandbox } from "@/components/assistant/cma-consent";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
@@ -217,9 +218,10 @@ export function CmaSandboxCard({
     sandbox.occupies_account_slot &&
     !sandbox.retire_requested_at &&
     !retired;
-  const loginUrl = recoveryAvailable && status === "creating"
-    ? sandbox.setup_requirement?.login_url
-    : undefined;
+  const requirement = recoveryAvailable && status === "creating" ? sandbox.setup_requirement : undefined;
+  const loginUrl = requirement?.kind === "cma_credentials" ? requirement.login_url : undefined;
+  const pendingConsent = requirement?.kind === "cma_consent" && requirement.sandbox_id === sandbox.id
+    && requirement.generation === sandbox.generation ? requirement : undefined;
   const retirementRetry =
     !linked &&
     Boolean(sandbox.cma_sandbox_id && sandbox.retire_requested_at) &&
@@ -297,7 +299,7 @@ export function CmaSandboxCard({
         {(pending || unknown) && (
           <div className="mx-5 mb-5 sm:mx-6">
             <Notice>
-              {loginUrl ? (
+              {pendingConsent ? <WaitingSandbox {...pendingConsent} /> : loginUrl ? (
                 <>
                   <a
                     href={loginUrl}
@@ -475,7 +477,7 @@ function SandboxActionDialog({
             : action === "retire"
               ? await retire.mutateAsync(identity)
               : await command.mutateAsync({ ...identity, command: action });
-        if (result.pending && result.sandbox.setup_requirement) {
+        if (result.pending && result.sandbox.setup_requirement?.kind === "cma_credentials") {
           toast.info(translateUi("Sign in required"));
         } else {
           toast.success(

@@ -221,6 +221,25 @@ async fn cma_signin_tracks_only_the_exact_credential_wait_across_recovery_reads(
             assert!(!value.to_string().contains(private));
         }
     }
+    // The same accepted operation switches to the NyxID review without
+    // exposing a login URL or changing the reservation.
+    let apps =
+        f.db.collection::<Document>(crate::models::oauth_client::COLLECTION_NAME);
+    apps.insert_one(doc! {"_id":"app","is_active":true,"caller_service_id":&c.cma_service_id})
+        .await
+        .unwrap();
+    let held = parent(&f, &c).await;
+    let saved = f.saved(&c.id).await;
+    for dto in [
+        sandboxes::owner_dto(&f.db, &held).await.unwrap(),
+        sandboxes::dto_with_creation(&f.db, &held, &saved).await,
+    ] {
+        assert_eq!(
+            json!(dto)["setup_requirement"],
+            json!({"kind":"cma_consent","sandbox_id":held.id,"generation":held.generation})
+        );
+    }
+    apps.delete_one(doc! {"_id":"app"}).await.unwrap();
     let observe = async |value: &Value| {
         record_creation_observation(&f.db, &gateway, &f.owner, &c.cma_service_id, "op_1", value)
             .await
@@ -861,7 +880,11 @@ async fn covered_reply(f: &Fixture, c: &AssistantCmaCreation, result: Value) {
             "fingerprint": {"algorithm": "nyxid-wire-v1", "digest": c.request_hash}
         })))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(creation_outcome::fixture_response(c, &deployment, result)),
+            ResponseTemplate::new(200).set_body_json(creation_outcome::fixture_response(
+                c,
+                &deployment,
+                result,
+            )),
         )
         .mount(&f.server)
         .await;
@@ -1766,12 +1789,7 @@ async fn covered_first_admission_survives_interruption_without_owner_replay() {
     assert_eq!(creation.submission_state, "pending");
     assert!(creation.first_dispatched_at.is_none());
     let before = parent(&f, &creation).await;
-    covered_reply(
-        &f,
-        &creation,
-        never_received(&f, &creation),
-    )
-    .await;
+    covered_reply(&f, &creation, never_received(&f, &creation)).await;
     assert_eq!(
         recovery::recover_one(&f.db, &f.gateway(), &before)
             .await

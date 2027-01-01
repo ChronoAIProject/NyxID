@@ -124,6 +124,9 @@ pub(crate) async fn timeout_notice(db: &Database, w: &Watch) -> Option<String> {
         Some(SandboxSetupRequirement::CmaCredentials { login_url }) => format!(
             "The Sandbox is waiting for sign-in. Tell the user to open {login_url}, sign in to CMA once, then ask NyxBot for the result here."
         ),
+        Some(SandboxSetupRequirement::CmaConsent { .. }) => {
+            "Ask the owner to review the named services on the Sandbox card in NyxID.".to_owned()
+        }
         None => "Tell the user to ask NyxBot for the result here.".to_owned(),
     };
     let operation = super::identifier(w.operation_id.as_deref(), None)?;

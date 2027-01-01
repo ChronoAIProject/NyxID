@@ -341,3 +341,24 @@ async fn only_a_first_party_cookie_and_frontend_fetch_can_decide() {
     assert!(browser(&state, &auth, &headers).is_err());
     assert!(browser(&state, &auth, &HeaderMap::new()).is_err());
 }
+
+#[tokio::test]
+async fn an_unrestricted_grant_cannot_be_silently_reused_or_shrunk() {
+    let f = Fixture::new().await;
+    assert_eq!(
+        f.post(ALLOW, f.decision().await).await.0,
+        StatusCode::NO_CONTENT
+    );
+    f.state
+        .db
+        .collection::<Document>(consent::COLLECTION_NAME)
+        .update_one(
+            doc! {"client_id":&f.client},
+            doc! {"$set":{"allow_all_services":true},"$unset":{"allowed_service_ids":1}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.post(PREPARE, f.request()).await.0, StatusCode::CONFLICT);
+    assert!(f.grant().await.unwrap().allow_all_services);
+    f.state.db.drop().await.unwrap();
+}

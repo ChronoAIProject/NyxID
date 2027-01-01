@@ -3144,6 +3144,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
                 .delete(handlers::assistant_cma_sandboxes::retire),
         )
         .route(
+            "/nyxagent/sandboxes/{id}/consent",
+            post(handlers::assistant_cma_sandboxes::consent).layer(DefaultBodyLimit::max(65536)),
+        )
+        .route(
             "/nyxagent/sandboxes/{id}/commands",
             post(handlers::assistant_cma_sandboxes::commands),
         )
@@ -3529,6 +3533,11 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::assistant_workspaces::creation_get),
         )
         .route(
+            "/nyxagent/workspaces/cma-creations/{id}/consent",
+            post(handlers::assistant_workspaces::creation_allow)
+                .layer(DefaultBodyLimit::max(65536)),
+        )
+        .route(
             "/nyxagent/workspaces/cma-creations/{id}/cancel",
             post(handlers::assistant_workspaces::creation_cancel).layer(DefaultBodyLimit::max(64)),
         )
@@ -3830,6 +3839,11 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/nyxagent/channels/{id}/chats/{chat_id}",
             patch(handlers::nyxbot::update_channel_chat),
+        )
+        .route(
+            "/nyxagent/conversations/{id}/acknowledgements/{ack_id}/cma-consent",
+            post(handlers::assistant_nyxagent::creation_consent)
+                .layer(DefaultBodyLimit::max(65536)),
         )
         .route(
             "/nyxagent/conversations/{id}/acknowledgements/{ack_id}",

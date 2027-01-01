@@ -412,7 +412,7 @@ pub async fn retire_full_access_confirmations(
         "continuation_receipt_id": bson::Bson::Null,
         "confirmation.reason": {"$nin":["org_connection","delegation"]},
         "tool_name": {"$ne": super::zoho_lark_transfer::chat::TOOL},
-        "confirmation.mandatory": {"$ne": bson::to_bson(&crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive).expect("closed confirmation kind")},
+        "confirmation.mandatory": bson::Bson::Null,
     };
     let mut filter = ordinary.clone();
     filter.insert("created_at", doc! {"$lte": sweep_time});
@@ -1438,8 +1438,10 @@ async fn confirm_action_inner(
         Some(
             crate::models::assistant_acknowledgement::ActionConfirmation {
                 presentation: Some(Box::new(card_text)),
-                mandatory: (tool == super::zoho_lark_transfer::chat::TOOL)
-                    .then_some(crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive),
+                mandatory: if tool=="nyxid.service_execution" && args["cma_creation"].is_string() {
+                    Some(crate::models::assistant_acknowledgement::MandatoryConfirmation::CmaCreation)
+                }else{(tool == super::zoho_lark_transfer::chat::TOOL)
+                    .then_some(crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive)},
                 key_request: super::assistant_key_request::card(tool, args),
                 workspace_label,
                 workspace_request: super::guild::requester::goals::request_review(tool, args)?,
@@ -5075,7 +5077,7 @@ pub(crate) async fn decide_in_session(
         decider,
         reason,
         voice,
-        false,
+        DecisionSource::Ordinary,
     )
     .await
 }
@@ -5099,7 +5101,7 @@ pub(crate) async fn claim_workspace_card(
         Decider::User,
         None,
         None,
-        true,
+        DecisionSource::Workspace,
     ))
     .await?;
     if row.arguments_digest.as_deref() != Some(expected) || row.status != "allowed" {
@@ -5119,6 +5121,45 @@ pub(crate) async fn claim_workspace_card(
     Ok(())
 }
 
+enum DecisionSource {
+    Ordinary,
+    Workspace,
+    CmaCreation,
+}
+
+pub(crate) async fn approve_cma_creation(
+    db: &Database,
+    actor: &super::audit_service::AuditActor,
+    conversation: &str,
+    id: &str,
+    approval: &super::oauth_app_consent::Approval,
+) -> AppResult<AssistantAcknowledgement> {
+    super::transaction_service::run_db_only(
+        db,
+        &(db, actor, conversation, id, approval),
+        |tx, &(db, actor, conversation, id, approval)| {
+            Box::pin(async move {
+                let row = Box::pin(decide_inner(
+                    db,
+                    tx,
+                    &actor.user_id,
+                    Some(conversation),
+                    id,
+                    true,
+                    Decider::User,
+                    None,
+                    None,
+                    DecisionSource::CmaCreation,
+                ))
+                .await?;
+                approval.commit(db, tx, actor).await?;
+                Ok(row)
+            })
+        },
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn decide_inner(
     db: &Database,
@@ -5130,7 +5171,7 @@ async fn decide_inner(
     decider: Decider,
     reason: Option<&str>,
     voice: Option<&super::voice::confirmation::DecisionFence>,
-    signed_card: bool,
+    source: DecisionSource,
 ) -> AppResult<AssistantAcknowledgement> {
     let by_nyxbot = decider != Decider::User;
     let allow_operation_widening = matches!(decider, Decider::User | Decider::NyxbotOwnerConfirmed);
@@ -5149,16 +5190,27 @@ async fn decide_inner(
         .await?
         .ok_or_else(not_found)?;
     if allow
-        && signed_card
+        && matches!(source, DecisionSource::Workspace)
             != super::assistant_workspaces::setup::signed_card_tool(row.tool_name.as_deref())
     {
         return Err(AppError::Forbidden(
             "Review this action on the workspace card".into(),
         ));
     }
+    if allow
+        && matches!(source, DecisionSource::CmaCreation)
+            != (mandatory_confirmation(&row)
+                == Some(
+                    crate::models::assistant_acknowledgement::MandatoryConfirmation::CmaCreation,
+                ))
+    {
+        return Err(AppError::Forbidden(
+            "Review CMA access on the creation card".into(),
+        ));
+    }
     if mandatory_confirmation(&row).is_some() && (voice.is_some() || by_nyxbot) {
         return Err(AppError::Forbidden(
-            "Review the complete archive request on its owner card".into(),
+            "Review the complete request on its owner card".into(),
         ));
     }
     if row.machine_context.is_some() && (voice.is_some() || by_nyxbot) {

@@ -516,6 +516,20 @@ The read contract was checked against CMA commit
 (retention and durable-ledger distinction), `agents.rs` (lifecycle reads by ID),
 and `sandboxes.rs` (Sandbox detail/list and mutation routes).
 
+### Owner approval for CMA creation
+
+When the CMA catalog service has [caller bindings](../OIDC.md#caller-binding-settings)
+enabled, the owner's private NyxBot turn requires a creation card even in
+Full access. Check the running user turn, owner, conversation and credential
+before issuing the card. A background task, schedule, webhook, guest or shared
+thread cannot offer this grant. Bind the card to the deployment, connection,
+method, path and body digest, including the requested parent. Use the same
+[quota and connection checks](14-guild.md#personal-cma-agents) as the form.
+The owner can [approve in the browser](../API.md#cma-creation-consent) after
+the originating turn ends. The single-use action and explicit consent commit
+together. An ordinary reply, voice decision or automatic approval cannot
+authorize these permissions.
+
 ### Sandbox creation refusals
 
 A slot-allocating proxy request requires a JSON media type. The server checks the
@@ -681,7 +695,14 @@ that no Sandbox exists. Hold the place until confirmed and report
 `cma_sandbox_slot_held` on the job and choice.
 A confirmed Sandbox instead uses `cma_sandbox_account_slot_occupied`.
 
-When the exact Agent creation operation reports `waiting_for_connection`
+With caller bindings enabled the owner list, detail and waiting chat card
+show [Allow](../API.md#cma-creation-consent) for the exact credential wait.
+The setup requirement has `kind: "cma_consent"`, `sandbox_id` and `generation`.
+The review checks the held reservation, creation journal, operation and
+deployment, then uses the current quota list. Approval grants access only.
+Polling and timeout rules stay in force. No app URL is sent.
+
+With caller bindings off, when the exact Agent creation operation reports `waiting_for_connection`
 and `connection.services` includes `cma-credentials`, the held, still-creating
 Sandbox includes `setup_requirement: { "kind": "cma_credentials", "login_url": "https://cma.example/auth/login" }`
 in the owner list, detail and pending `recover_creation` result (`sandbox`).

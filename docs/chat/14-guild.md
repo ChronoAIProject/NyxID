@@ -801,6 +801,25 @@ records the setup without opening or starting a NyxBot turn. The form uses the
 personal CMA links and `assistant:workspace-cma-agent-create-v1`. A new Sandbox
 also requires the personal Sandboxes switch.
 
+With [caller bindings](../OIDC.md#caller-binding-settings) enabled for the
+CMA catalog service, **Create and link agent** also grants the registered app
+access to the displayed connections. Exactly one active client must match.
+Read sorted `sandbox_creation_services` from the owner's CMA quota for every
+parent, including existing Sandboxes. Match exact IDs, personal and organization
+slugs, then unique catalog aliases. Unknown, disabled, inaccessible or missing
+requirements block approval. Sign the app, owner session, deployment, parent,
+mapping, sorted connection IDs and grant version. Read them again on press.
+A change requires another review. The explicit union preserves earlier grants
+and their expiry. This is separate from the timed workspace permission.
+
+Commit consent, activity, job and receipt together. Only the mapping digest
+survives on the job. An idempotent replay returns that job without granting
+again. Before submitting, recheck the mapping and live consent. For a missing
+grant or credential wait, show **Allow** in NyxID using the same requirements.
+The [waiting decision](../API.md#cma-creation-consent) keeps the parent, job,
+deadline, operation and creation key. Continue polling accepted operations.
+The sign-in link below applies when caller bindings are off.
+
 The existing leased job uses a distinct `cma_create` pointer. It seals the
 person, workspace and membership, connection decision, deployment and runtime,
 name, exact prompt, rules, duration, owner access, payer, place, creation bytes,

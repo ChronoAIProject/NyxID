@@ -30,7 +30,11 @@ pub(crate) struct Decision {
     review: String,
 }
 
-fn browser(state: &AppState, auth: &AuthUser, headers: &HeaderMap) -> AppResult<Browser> {
+pub(crate) fn browser(
+    state: &AppState,
+    auth: &AuthUser,
+    headers: &HeaderMap,
+) -> AppResult<Browser> {
     let mut origins = headers.get_all(header::ORIGIN).iter();
     if !origins
         .next()

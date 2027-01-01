@@ -240,6 +240,12 @@ pub(super) async fn create(
         .operation
         .as_deref()
         .or_else(|| row.as_ref()?.operation_id.as_deref());
+    // Poll accepted operations as before. No creation bytes go out while
+    // consent is missing, withdrawn or bound to a different service set.
+    if op.is_none() && c.agent.is_none() && !consent::dispatchable(state, p, &links, c).await? {
+        set.extend(doc! {"cma.action":"sign_in","creation.steps.1.reason":SIGN_IN});
+        return Ok(None);
+    }
     // Mutable details can require a new permission review, but they cannot
     // change the identity, bytes or key of an already dispatched creation.
     let (status, value) = if let Some(id) = &c.agent {
@@ -265,14 +271,26 @@ pub(super) async fn create(
         if connects || !reviewed(c, &facts, &payload["facts"]) {
             return Err(Error::Changed);
         }
-        let choice = current_choice(state, p, &ctx, &facts, form, Some(key)).await?;
+        let (choice, _) = current_choice(state, p, &ctx, &facts, form, Some(key)).await?;
         if choice["review"] != c.reviewed_choice.as_deref().unwrap_or(&form.review) {
             return Err(Error::Changed);
         }
         Box::pin(ctx.links.submit(key, wire, &ticket)).await?
     };
     let earlier_unknown = ticket.earlier_creation_uncertain;
-    let (operation, agent) = match receipt(&value, op, status) {
+    let outcome = if c.consent_stamp.is_some()
+        && status == 409
+        && op.is_none()
+        && (value["code"] == "consent_required" || value["error"] == "consent_required")
+        && ["id", "operation_id", "agent_id", "sandbox_id"]
+            .iter()
+            .all(|&field| value[field].is_null())
+    {
+        Err(failed(SIGN_IN))
+    } else {
+        receipt(&value, op, status)
+    };
+    let (operation, agent) = match outcome {
         Err(Error::Reason(_, SIGN_IN)) => {
             set.extend(
                 doc! {"cma.action":"sign_in","creation.steps.1.reason":SIGN_IN,

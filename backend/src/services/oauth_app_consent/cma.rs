@@ -1,0 +1,312 @@
+//! CMA owns the creation requirements. Resolve the same list for every
+//! surface; never infer a grant from a connection error or caller input.
+use super::*;
+use crate::services::{
+    assistant_cma_admission::valid_access_services,
+    assistant_continuation::canonical_digest,
+    catalog_service,
+    user_service_service::{self, CredentialSource},
+};
+use futures::TryStreamExt;
+use serde_json::{Value, json};
+
+pub(crate) async fn registration(db: &Database, catalog: &str) -> AppResult<Option<String>> {
+    let rows: Vec<Document> = db
+        .collection(oauth_client::COLLECTION_NAME)
+        .find(doc! {"caller_service_id":catalog,"is_active":true})
+        .projection(doc! {"_id":1})
+        .limit(2)
+        .await?
+        .try_collect()
+        .await?;
+    match rows.as_slice() {
+        [] => Ok(None),
+        [app] => Ok(Some(
+            app.get_str("_id").map_err(|_| grant_changed())?.into(),
+        )),
+        _ => Err(grant_changed()),
+    }
+}
+
+pub(crate) struct Plan {
+    client: String,
+    catalog: String,
+    ids: Vec<String>,
+    pub stamp: String,
+}
+
+impl Plan {
+    pub(crate) async fn resolve(
+        db: &Database,
+        owner: &str,
+        catalog: String,
+        client: String,
+        deployment: &str,
+        quota: &Value,
+    ) -> AppResult<Self> {
+        let slugs: Vec<String> = serde_json::from_value(quota["sandbox_creation_services"].clone())
+            .map_err(|_| grant_changed())?;
+        if !valid_access_services(&slugs) || !slugs.is_sorted() {
+            return Err(grant_changed());
+        }
+        let memberships =
+            crate::services::org_service::list_memberships_for_member(db, owner, false).await?;
+        // Inactive matches are negative evidence only. A direct inactive
+        // connection blocks alias fallback and cannot enter the review.
+        let rows = user_service_service::list_user_services_with_sources_and_memberships(
+            db,
+            owner,
+            false,
+            true,
+            &memberships,
+        )
+        .await?;
+        let mut ids = Vec::new();
+        for slug in &slugs {
+            // Same precedence as CMA: exact ID, personal slug, organization
+            // slug, then an unambiguous catalog alias. Never skip a disabled
+            // direct match to pick a different connection.
+            let direct = rows
+                .iter()
+                .find(|r| r.service.id == *slug)
+                .or_else(|| {
+                    rows.iter()
+                        .find(|r| r.service.slug == *slug && r.service.user_id == owner)
+                })
+                .or_else(|| rows.iter().find(|r| r.service.slug == *slug));
+            let row = if let Some(row) = direct {
+                row
+            } else {
+                let service = catalog_service::get_downstream_service_by_slug(db, slug, owner)
+                    .await
+                    .map_err(|e| match e {
+                        AppError::NotFound(_) => grant_changed(),
+                        other => other,
+                    })?;
+                let mut matches = rows
+                    .iter()
+                    .filter(|r| r.service.catalog_service_id.as_ref() == Some(&service.id));
+                let row = matches.next().ok_or_else(grant_changed)?;
+                if matches.next().is_some() {
+                    return Err(grant_changed());
+                }
+                row
+            };
+            if !row.service.is_active
+                || matches!(&row.source, CredentialSource::Org { allowed: false, .. })
+            {
+                return Err(grant_changed());
+            }
+            ids.push(row.service.id.clone());
+        }
+        // Include the mapping as well as the sorted set: two slugs may
+        // exchange connections without changing the set of IDs.
+        let stamp = canonical_digest(&json!([
+            "cma-creation",
+            owner,
+            catalog,
+            client,
+            deployment,
+            slugs,
+            ids
+        ]));
+        Ok(Self {
+            client,
+            catalog,
+            ids: consent_service::normalize_service_ids(&ids),
+            stamp,
+        })
+    }
+
+    fn purpose(&self, parent: &str) -> String {
+        canonical_digest(&json!(["cma-consent", self.stamp, parent]))
+    }
+
+    // One snapshot for the entire page. Only the purpose changes between parents.
+    pub(crate) async fn offer(
+        &self,
+        state: &AppState,
+        browser: Browser,
+        choices: &mut [Value],
+    ) -> AppResult<()> {
+        let selection = read_selection(state, browser, &self.client, &self.ids).await?;
+        if selection.caller_service_id != self.catalog {
+            return Err(grant_changed());
+        }
+        for choice in choices {
+            if let Some(parent) = choice["review"].as_str() {
+                let review = sign(state, browser, &self.purpose(parent), selection.clone())?;
+                choice["consent"] = json!(review);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn review(
+        &self,
+        state: &AppState,
+        browser: Browser,
+        parent: &str,
+    ) -> AppResult<Review> {
+        prepare(
+            state,
+            browser,
+            &self.client,
+            &self.ids,
+            &self.purpose(parent),
+        )
+        .await
+    }
+
+    pub(crate) fn verify(
+        &self,
+        state: &AppState,
+        browser: Browser,
+        parent: &str,
+        token: &str,
+    ) -> AppResult<Approval> {
+        let mut approval = verify(state, browser, &self.purpose(parent), token)?;
+        approval.require_unchanged_grant = true;
+        let reviewed = &approval.claims.selection;
+        if reviewed.client_id != self.client
+            || reviewed.caller_service_id != self.catalog
+            || !reviewed.services.iter().map(|s| &s.id).eq(&self.ids)
+        {
+            return Err(grant_changed());
+        }
+        Ok(approval)
+    }
+
+    pub(crate) async fn covered(&self, db: &Database, owner: &str) -> AppResult<bool> {
+        use crate::models::consent;
+        let grant = db
+            .collection::<consent::Consent>(consent::COLLECTION_NAME)
+            .find_one(doc! {"user_id":owner,"client_id":&self.client})
+            .await?;
+        Ok(grant.is_some_and(|g| {
+            !g.allow_all_services
+                && g.expires_at.is_none_or(|e| e > Utc::now())
+                && g.scopes.split_whitespace().any(|s| s == "proxy")
+                && g.allowed_service_ids
+                    .is_some_and(|ids| self.ids.iter().all(|id| ids.contains(id)))
+        }))
+    }
+}
+
+use crate::{
+    models::{assistant_cma_creation as journal, assistant_cma_sandbox as sandbox},
+    services::{
+        assistant_cma_gateway::{CatalogCmaGateway, workspace},
+        assistant_cma_sandbox_service as sandboxes,
+    },
+};
+
+/// The same accepted operation is visible on the Sandbox page and in chat.
+/// This decision only grants access. Existing lifecycle observers keep polling.
+pub(crate) struct Waiting {
+    plan: Plan,
+    purpose: String,
+    parent: Document,
+    creation: Document,
+}
+
+impl Waiting {
+    pub(crate) async fn load(
+        state: &AppState,
+        browser: Browser,
+        id: &str,
+        generation: i64,
+    ) -> AppResult<Self> {
+        let db = &state.db;
+        let owner = browser.user.to_string();
+        let row = sandboxes::get_owned(db, &owner, id).await?;
+        sandboxes::require_generation(&row, generation)?;
+        let catalog = &row.cma_service_id;
+        let client = registration(db, catalog).await?.ok_or_else(grant_changed)?;
+        let op = row.operation_id.as_deref().ok_or_else(grant_changed)?;
+        let gateway = CatalogCmaGateway::for_service(state, catalog);
+        let deployment = workspace::deployment(&gateway, &owner)
+            .await
+            .map_err(|_| grant_changed())?;
+        let mut creation = doc! {"user_id":&owner,"cma_service_id":catalog,"deployment_fingerprint":&deployment,
+        "sandbox_ref_id":id,"sandbox_generation":generation,"creates_sandbox":true,
+        "method":"POST","path":"/api/v1/agents","operation_id":op,"idempotency_key":&row.idempotency_key,
+        "waiting_for_cma_credentials":true,"cma_agent_id":null,"cma_sandbox_id":null,
+        "submission_state":{"$nin":["confirmed","confirmed_not_created"]}};
+        let job = db
+            .collection::<journal::AssistantCmaCreation>(journal::COLLECTION_NAME)
+            .find_one(creation.clone())
+            .projection(doc! {"request_ciphertext":0,"covered_key":0})
+            .await?
+            .ok_or_else(grant_changed)?;
+        if row.retire_requested_at.is_some()
+            || !matches!(
+                sandboxes::dto_with_creation(db, &row, &job)
+                    .await
+                    .setup_requirement,
+                Some(sandboxes::SandboxSetupRequirement::CmaConsent { .. })
+            )
+        {
+            return Err(grant_changed());
+        }
+        creation.insert("_id", &job.id);
+        let mut parent = sandboxes::observation_filter(&row);
+        parent.insert("operation_id", op);
+        let purpose = canonical_digest(&json!([
+            "sandbox-wait",
+            id,
+            generation,
+            op,
+            job.id,
+            job.request_hash
+        ]));
+        let quota = gateway.creation_quota(&owner).await?;
+        let plan = Plan::resolve(db, &owner, catalog.clone(), client, &deployment, &quota).await?;
+        Ok(Self {
+            plan,
+            purpose,
+            parent,
+            creation,
+        })
+    }
+
+    pub(crate) async fn review(&self, state: &AppState, browser: Browser) -> AppResult<Review> {
+        self.plan.review(state, browser, &self.purpose).await
+    }
+
+    pub(crate) async fn allow(
+        &self,
+        state: &AppState,
+        browser: Browser,
+        proof: &str,
+        actor: &AuditActor,
+    ) -> AppResult<()> {
+        let approval = self.plan.verify(state, browser, &self.purpose, proof)?;
+        let db = &state.db;
+        transaction_service::run_db_only(
+            db,
+            &(db, self, &approval, actor),
+            |tx, &(db, waiting, approval, actor)| {
+                Box::pin(async move {
+                    for (collection, filter) in [
+                        (sandbox::COLLECTION_NAME, &waiting.parent),
+                        (journal::COLLECTION_NAME, &waiting.creation),
+                    ] {
+                        if db
+                            .collection::<Document>(collection)
+                            .find_one(filter.clone())
+                            .projection(doc! {"_id":1})
+                            .session(&mut *tx)
+                            .await?
+                            .is_none()
+                        {
+                            return Err(grant_changed());
+                        }
+                    }
+                    approval.commit(db, tx, actor).await
+                })
+            },
+        )
+        .await
+    }
+}

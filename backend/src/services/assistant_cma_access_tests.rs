@@ -430,3 +430,221 @@ async fn decision(mode: AccessMode, name: &str) {
     }
     db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn creating_from_chat_requires_the_live_first_party_turn_not_just_chat_fields() {
+    use crate::services::oauth_app_consent::card;
+    let f = owner("creation_origin").await;
+    let db = &f.state.db;
+    assert!(card::origin(db, &f.chat).await.is_ok());
+    let mut guest = f.chat.clone();
+    guest.guest = true;
+    assert!(card::origin(db, &guest).await.is_err());
+    let rows =
+        db.collection::<bson::Document>(crate::models::assistant_conversation::COLLECTION_NAME);
+    for update in [
+        doc! {"active_turn.first_party_owner":false},
+        doc! {"active_turn.first_party_owner":true,"active_turn.trigger_run_id":"timer"},
+        doc! {"active_turn.trigger_run_id":null,"active_turn.origin":"event"},
+    ] {
+        rows.update_one(doc! {"_id":&f.row.id}, doc! {"$set":update})
+            .await
+            .unwrap();
+        assert!(card::origin(db, &f.chat).await.is_err());
+    }
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn creation_in_full_access_needs_the_browser_card_and_the_exact_current_services() {
+    use crate::{
+        models::{
+            assistant_acknowledgement::MandatoryConfirmation, consent, oauth_client, user_service,
+        },
+        services::{
+            assistant_service_execution as execution,
+            audit_service::AuditActor,
+            oauth_app_consent::{Browser, card},
+            oauth_client_service,
+            proxy_service::ProxyTarget,
+            token_service,
+        },
+    };
+    crate::test_utils::init_test_audit_chain_hmac_key();
+    let f = owner("creation_card").await;
+    set_mode(&f, AccessMode::Autopilot).await;
+    let db = &f.state.db;
+    let server = MockServer::start().await;
+    let mut catalog = crate::test_utils::test_auto_connected_catalog_service();
+    catalog.slug = "cma".into();
+    catalog.base_url = server.uri();
+    catalog.identity_propagation_mode = "jwt".into();
+    catalog.identity_include_principal = true;
+    db.collection("downstream_services")
+        .insert_one(&catalog)
+        .await
+        .unwrap();
+    let connection = connected(db, &f.owner, "cma", &server.uri()).await;
+    db.collection::<bson::Document>(user_service::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&connection},
+            doc! {"$set":{"catalog_service_id":&catalog.id}},
+        )
+        .await
+        .unwrap();
+    let model = connected(db, &f.owner, "model", &server.uri()).await;
+    connected(db, &f.owner, "tools", &server.uri()).await;
+    db.collection::<bson::Document>("api_keys")
+        .update_one(
+            doc! {"_id":&f.chat.api_key_id},
+            doc! {"$set":{"allow_all_services":true}},
+        )
+        .await
+        .unwrap();
+    let target = ProxyTarget {
+        platform_binding: false,
+        apex_binding: None,
+        catalog_is_public: true,
+        catalog_slug: Some("cma".into()),
+        execution_request: None,
+        execution_permission: None,
+        credential_deferred: false,
+        workspace_destinations_pending: false,
+        target_id: None,
+        base_url: server.uri(),
+        auth_method: "none".into(),
+        auth_key_name: String::new(),
+        credential: Default::default(),
+        service: catalog.clone(),
+        catalog_default_headers: Default::default(),
+        user_service_default_headers: vec![],
+        ws_frame_injections: vec![],
+        connection_id: Some(connection.clone()),
+    };
+    let op = execution::http_operation(&target, "POST", "/api/v1/agents", None, b"{}");
+    assert!(
+        card::marker(db, &f.chat, Some(&target), &f.owner, Some(&catalog.id), &op)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (client, _) = oauth_client_service::create_client(
+        db,
+        "CMA",
+        &[],
+        "confidential",
+        &f.owner,
+        "",
+        "openid proxy",
+        oauth_client::ScopeProvenance::Explicit,
+        false,
+        None,
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    db.collection::<bson::Document>(oauth_client::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&client.id},
+            doc! {"$set":{"caller_service_id":&catalog.id}},
+        )
+        .await
+        .unwrap();
+    let services = std::sync::Arc::new(std::sync::Mutex::new(json!(["model"])));
+    let current = services.clone();
+    Mock::given(method("GET"))
+        .and(path("/api/v1/account/quota"))
+        .respond_with(move |_: &wiremock::Request| {
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"sandbox_creation_services":current.lock().unwrap().clone()}))
+        })
+        .mount(&server)
+        .await;
+    let prompt = execution::check(
+        db,
+        &f.state.node_ws_manager,
+        &f.chat,
+        &connection,
+        &f.owner,
+        &op,
+        acks::ActionFacts::of(acks::OwnerActionClass::Change),
+        None,
+        "Create Agent",
+        false,
+        Some(&target),
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    let refusal = prompt.refusal.unwrap();
+    let id = refusal["acknowledgement_id"].as_str().unwrap();
+    let rows = cards(&f).await;
+    assert_eq!(
+        acks::mandatory_confirmation(&rows[0]),
+        Some(MandatoryConfirmation::CmaCreation)
+    );
+    assert!(
+        acks::decide(db, &f.owner, &f.row.id, id, true)
+            .await
+            .is_err()
+    );
+    let login = token_service::create_session(db, &f.owner, None, None)
+        .await
+        .unwrap();
+    let browser = Browser {
+        user: f.owner.parse().unwrap(),
+        sid: login.session_id.parse().unwrap(),
+    };
+    let actor = AuditActor::from_auth_user(&crate::test_utils::test_auth_user(&f.owner));
+    let view = json!(
+        card::prepare_card(&f.state, browser, &f.row.id, id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(view["services"][0]["id"], model);
+    let proof = view["review"].as_str().unwrap();
+    *services.lock().unwrap() = json!(["model", "tools"]);
+    assert!(
+        Box::pin(card::allow_card(
+            &f.state, browser, &f.row.id, id, proof, &actor
+        ))
+        .await
+        .is_err()
+    );
+    assert_eq!(cards(&f).await[0].status, "pending");
+    let grants = db.collection::<consent::Consent>(consent::COLLECTION_NAME);
+    assert_eq!(
+        grants
+            .count_documents(doc! {"client_id":&client.id})
+            .await
+            .unwrap(),
+        0
+    );
+    *services.lock().unwrap() = json!(["model"]);
+    let allowed = Box::pin(card::allow_card(
+        &f.state, browser, &f.row.id, id, proof, &actor,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(allowed.status, "allowed");
+    assert_eq!(
+        grants
+            .find_one(doc! {"client_id":client.id})
+            .await
+            .unwrap()
+            .unwrap()
+            .allowed_service_ids,
+        Some(vec![model])
+    );
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.method.as_str() == "GET")
+    );
+    db.drop().await.unwrap();
+}

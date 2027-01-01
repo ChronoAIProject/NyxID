@@ -194,7 +194,7 @@ pub(crate) async fn review(
             other => other?,
         };
         let choice = if run.steps[1].attempted_at.is_none() && c.operation.is_none() {
-            let choice =
+            let (choice, _) =
                 current_choice(state, p, &ctx, &facts, &form, Some(&run.steps[1].key)).await?;
             view["place"] = choice["label"].clone();
             Some(choice["review"].as_str().ok_or(Error::Changed)?.to_owned())

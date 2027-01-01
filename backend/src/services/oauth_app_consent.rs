@@ -21,6 +21,9 @@ use crate::{
     mw::auth::{AuthMethod, AuthUser, require_first_party_human},
 };
 
+pub(crate) mod card;
+pub(crate) mod cma;
+
 const AUDIENCE: &str = "nyxid/app-consent";
 const TTL: i64 = 15 * 60;
 
@@ -74,14 +77,14 @@ fn denied() -> AppError {
     AppError::Forbidden("Sign in with your personal browser session to review access".into())
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Service {
     id: String,
     name: String,
     slug: String,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Selection {
     client_id: String,
     client_name: String,
@@ -175,7 +178,13 @@ async fn selection(
         .find_one(doc! {"user_id":&owner,"client_id":client_id})
         .session(&mut *tx)
         .await?
-        .filter(|grant| grant.expires_at.is_none_or(|at| at > Utc::now()))
+        .filter(|grant| grant.expires_at.is_none_or(|at| at > Utc::now()));
+    // A union with unrestricted authority could never produce an explicit
+    // list without narrowing the prior grant. Require a separate withdrawal.
+    if grant.as_ref().is_some_and(|g| g.allow_all_services) {
+        return Err(grant_changed());
+    }
+    let grant = grant
         .as_ref()
         .map(consent_service::fingerprint)
         .transpose()?;
@@ -197,6 +206,16 @@ pub(crate) async fn prepare(
     ids: &[String],
     purpose: &str,
 ) -> AppResult<Review> {
+    let selection = read_selection(state, browser, client, ids).await?;
+    sign(state, browser, purpose, selection)
+}
+
+async fn read_selection(
+    state: &AppState,
+    browser: Browser,
+    client: &str,
+    ids: &[String],
+) -> AppResult<Selection> {
     if client.is_empty()
         || client.len() > 128
         || ids.is_empty()
@@ -216,6 +235,15 @@ pub(crate) async fn prepare(
         .await?;
     let selection = selection(&state.db, &mut tx, browser, client, &ids).await?;
     tx.abort_transaction().await?;
+    Ok(selection)
+}
+
+fn sign(
+    state: &AppState,
+    browser: Browser,
+    purpose: &str,
+    selection: Selection,
+) -> AppResult<Review> {
     let claims = Claims {
         iss: state.config.jwt_issuer.clone(),
         aud: AUDIENCE.into(),
@@ -243,7 +271,10 @@ pub(crate) async fn prepare(
     })
 }
 
-pub(crate) struct Approval(Claims);
+pub(crate) struct Approval {
+    claims: Claims,
+    require_unchanged_grant: bool,
+}
 
 pub(crate) fn verify(
     state: &AppState,
@@ -271,7 +302,10 @@ pub(crate) fn verify(
     {
         return Err(grant_changed());
     }
-    Ok(Approval(claims))
+    Ok(Approval {
+        claims,
+        require_unchanged_grant: false,
+    })
 }
 
 impl Approval {
@@ -281,7 +315,7 @@ impl Approval {
         tx: &mut ClientSession,
         actor: &AuditActor,
     ) -> AppResult<()> {
-        let claims = &self.0;
+        let claims = &self.claims;
         let reviewed = &claims.selection;
         let owner = &claims.sub;
         if actor.user_id != *owner || claims.exp <= Utc::now().timestamp() {
@@ -330,7 +364,9 @@ impl Approval {
         .await?;
         // A simultaneous or repeated approval may already cover the whole
         // selection. Any further change needs a review of the live grant.
-        if changed && grant_changed_since_review {
+        // Creation also authorizes a separate action. A changed grant
+        // always needs a new look before starting a new job or action.
+        if (changed || self.require_unchanged_grant) && grant_changed_since_review {
             return Err(grant_changed());
         }
         if changed {

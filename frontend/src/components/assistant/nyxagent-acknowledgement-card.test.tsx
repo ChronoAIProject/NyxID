@@ -1,3 +1,4 @@
+import { useAuthStore } from "@/stores/auth-store";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { NyxAgentAcknowledgementCard } from "./nyxagent-acknowledgement-card";
@@ -808,4 +809,28 @@ it("keeps a workspace request closed until the person opens the full review and 
   expect(screen.getByText("operation-id")).toBeVisible();
   expect(screen.getByText(/"sort": "created"/)).toBeVisible();
   expect(screen.getByText(/9007199254740993/)).toBeVisible();
+});
+
+it("requires the current CMA review even in Full access", async () => {
+  const decide = vi.fn();
+  const original = useAuthStore.getState().user;
+  useAuthStore.setState({ user: { id: "owner" } as never });
+  const read = vi.spyOn(assistantClient, "assistantJson").mockResolvedValueOnce({}).mockResolvedValueOnce({
+    client_name: "CMA", scopes: "proxy", review: "signed",
+    services: [{ id: "selected", name: "My model", slug: "model" }],
+  });
+  try {
+    render(<NyxAgentAcknowledgementCard conversationId="chat" deciding={false} accessMode="autopilot"
+      onDecision={decide} acknowledgement={{ ...acknowledgement, kind: "action",
+        tool_name: "nyxid.service_execution", confirmation: { mandatory: "cma_creation", risk: "change", reason: "delegation" } }} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Refresh" }));
+    expect(screen.getByRole("button", { name: "Allow" })).toBeDisabled();
+    expect(await screen.findByText("My model")).toBeInTheDocument();
+    expect(screen.getByText(/renew its access/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    expect(decide).toHaveBeenCalledWith("allow", undefined, "signed");
+  } finally {
+    read.mockRestore();
+    useAuthStore.setState({ user: original });
+  }
 });

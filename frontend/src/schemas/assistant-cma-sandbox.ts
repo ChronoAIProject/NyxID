@@ -10,11 +10,17 @@ export const cmaSandboxSchema = z.object({
   occupies_account_slot: z.boolean(),
   created_via: z.enum(["nyxid", "cma"]).optional().default("nyxid"),
   cancel_creation_available: z.boolean().optional().default(false),
-  setup_requirement: z
-    .object({
+  setup_requirement: z.discriminatedUnion("kind", [
+    z.object({
       kind: z.literal("cma_credentials"),
       login_url: z.string().refine((url) => safeCmaUrl(url)?.endsWith("/auth/login")),
-    })
+    }),
+    z.strictObject({
+      kind: z.literal("cma_consent"),
+      sandbox_id: z.string().regex(/^[a-zA-Z0-9_-]+$/),
+      generation: z.number().int().positive(),
+    }),
+  ])
     .optional()
     .catch(undefined),
   admission_state: z.enum([
