@@ -433,6 +433,43 @@ async fn invalid_json_diagnostics_never_guess_a_request_position() {
 }
 
 #[tokio::test]
+async fn only_reserved_tool_names_direct_the_caller_outside_the_program() {
+    let direct =
+        "Programs reach only connected service tools, so call nyx__ and nyxid__ tools directly.";
+    assert!(discovery::DESCRIPTION.contains(direct));
+    for (name, expected) in [
+        ("nyx__search_tools", direct),
+        ("nyxid__guild_get_work", direct),
+        ("other__missing", "Unknown tool: other__missing"),
+    ] {
+        let s = Script::default();
+        let out = s.execute(&format!(
+            "try {{ await nyx.call('{name}', {{q:'private input'}}) }} catch(e) {{ return e.message }}"
+        )).await;
+        assert_eq!(out["value"], expected);
+        assert!(s.row.lock().unwrap().sent.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_waiting_run_keeps_the_prelude_it_started_with() {
+    let s = Script::default();
+    {
+        let mut row = s.row.lock().unwrap();
+        row.history.prelude =
+            Some(include_str!("prelude.js").replace("Unknown tool: ", "Previous message: "));
+        row.replies.push(pending(false));
+    }
+    let source = "await nyx.task_board.read({}); try { await nyx.call('other__missing', {}) } catch(e) { return e.message }";
+    assert_eq!(s.execute(source).await["status"], "waiting");
+    s.row.lock().unwrap().decision = Some(rules::Decision::Approved);
+    assert_eq!(
+        s.execute(source).await["value"],
+        "Previous message: other__missing"
+    );
+}
+
+#[tokio::test]
 async fn unbound_and_oversized_requests_never_enter_handler() {
     for code in [
         "return await request('task-board__read',{})",

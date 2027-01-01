@@ -56,7 +56,7 @@ pub struct Runner<'a, J, T, C> {
 
 struct Execution<'a, L> {
     selected: &'a Selected<L>,
-    program: &'a Program,
+    program: Program,
     input: &'a Data,
     history: History,
     calls: Vec<Call>,
@@ -370,7 +370,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
         let start = self.clock.now_ms();
         let mut run = Execution {
             selected: &selected,
-            program: &program,
+            program,
             input: &data,
             history: History::default(),
             calls: vec![],
@@ -416,7 +416,10 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
     }
 
     async fn restore(&self, r: &mut Execution<'_, J::Lease>) -> Result<Option<Replay>> {
-        r.history = self.journal.history(r.lease(), r.program, r.input).await?;
+        r.history = self.journal.history(r.lease(), &r.program, r.input).await?;
+        if let Some(prelude) = r.history.prelude.take() {
+            r.program.prelude = prelude;
+        }
         if let Some(n) = r.history.dispatching {
             for call in &r.history.prepared {
                 let mut step = Call {
@@ -468,7 +471,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
             check_limits.fuel = check_limits.fuel.min(limits::FUEL - r.history.fuel_used);
             let (id, result) = engine::replay(
                 self.journal.caller(),
-                r.program,
+                &r.program,
                 r.input,
                 entries,
                 check_limits,
@@ -554,7 +557,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
         }
         let (id, result) = engine::replay(
             self.journal.caller(),
-            r.program,
+            &r.program,
             r.input,
             &r.history.entries,
             limits,

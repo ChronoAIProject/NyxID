@@ -1398,7 +1398,12 @@ pub fn validate_against(name: &str, args: &Value, schema: &Value) -> AppResult<(
             return ScopeReason::ArgumentsInvalid
                 .invalid(ScopeReason::ArgumentsInvalid.to_string());
         }
-        AppError::ValidationError(format!("Invalid arguments for nyxid__{name}"))
+        let mut message = format!("Invalid arguments for nyxid__{name}");
+        if let Some(issue) = argument_issue(args, schema) {
+            message.push_str(": ");
+            message.push_str(&issue);
+        }
+        AppError::ValidationError(message)
     };
     let object = args.as_object().ok_or_else(invalid)?;
     let properties = schema["properties"].as_object().ok_or_else(invalid)?;
@@ -1465,6 +1470,94 @@ pub fn validate_against(name: &str, args: &Value, schema: &Value) -> AppResult<(
         }
     }
     Ok(())
+}
+
+// Explain only a unique schema failure. Never interpolate a submitted value
+// or decoder error. An unknown property name is itself untrusted.
+fn argument_issue(args: &Value, schema: &Value) -> Option<String> {
+    let object = args.as_object()?;
+    let properties = schema["properties"].as_object()?;
+    let missing = schema["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|key| !object.contains_key(*key));
+    let wrong = object
+        .iter()
+        .filter(|(key, value)| {
+            !properties
+                .get(*key)
+                .is_some_and(|spec| matches_spec(value, spec))
+        })
+        .map(|(key, _)| key.as_str());
+    let mut issues = missing.chain(wrong);
+    let field = issues.next()?;
+    if issues.next().is_some() {
+        return None;
+    }
+    let Some(value) = object.get(field) else {
+        return Some(format!("{field}: required"));
+    };
+    let Some(spec) = properties.get(field) else {
+        if schema
+            .get("additionalProperties")
+            .is_some_and(|rule| rule != false)
+        {
+            return None;
+        }
+        return (field.len() <= 64
+            && !field.is_empty()
+            && field
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            && !super::assistant_skill_authoring::credential_shaped(field))
+        .then(|| format!("{field}: unknown field"));
+    };
+    if spec.get("oneOf").is_some() || spec.get("const").is_some() {
+        return None;
+    }
+    let rule = match spec["type"].as_str()? {
+        "integer" if value.is_i64() => {
+            let n = value.as_i64()?;
+            if let Some(max) = spec["maximum"].as_i64().filter(|max| n > *max) {
+                format!("at most {max}")
+            } else {
+                format!(
+                    "at least {}",
+                    spec["minimum"].as_i64().filter(|min| n < *min)?
+                )
+            }
+        }
+        "string" if value.is_string() => {
+            let len = value.as_str()?.chars().count() as u64;
+            if let Some(choices) = spec["enum"].as_array().filter(|v| !v.contains(value)) {
+                let names = choices
+                    .iter()
+                    .map(Value::as_str)
+                    .collect::<Option<Vec<_>>>()?;
+                format!("one of {}", names.join(", "))
+            } else if let Some(max) = spec["maxLength"].as_u64().filter(|max| len > *max) {
+                format!("at most {max} characters")
+            } else if let Some(min) = spec["minLength"].as_u64().filter(|min| len < *min) {
+                format!("at least {min} characters")
+            } else {
+                format!("must match {}", spec["pattern"].as_str()?)
+            }
+        }
+        "array" if value.is_array() => {
+            let max = spec["maxItems"].as_u64()?;
+            if value.as_array()?.len() as u64 <= max {
+                return None;
+            }
+            format!("at most {max} items")
+        }
+        "object" if value.is_object() => {
+            return argument_issue(value, spec).map(|nested| format!("{field}.{nested}"));
+        }
+        kind => format!("expected {kind}"),
+    };
+    Some(format!("{field}: {rule}"))
 }
 
 /// Validate the shape of the advertised per-operation input dictionary before
@@ -2136,6 +2229,57 @@ mod tests {
         );
         assert!(validate("settings_link", &json!({"area": "security"})).is_ok());
         assert!(validate("settings_link", &json!({"area": "root_shell"})).is_err());
+    }
+
+    #[test]
+    fn native_argument_errors_explain_only_one_field_without_its_value() {
+        let workspace = "a".repeat(64);
+        for (name, args, detail) in [
+            (
+                "guild_list_agents",
+                json!({"workspace": workspace, "limit": 50}),
+                ": limit: at most 25",
+            ),
+            (
+                "guild_get_work",
+                json!({"workspace": workspace}),
+                ": item: required",
+            ),
+            (
+                "guild_list_agents",
+                json!({"workspace": workspace, "view": "private"}),
+                ": view: one of departments",
+            ),
+            (
+                "guild_list_agents",
+                json!({"workspace": workspace, "extra": "private"}),
+                ": extra: unknown field",
+            ),
+            (
+                "guild_list_agents",
+                json!({"workspace": workspace, "limit": 50, "view": "private"}),
+                "",
+            ),
+            ("guild_list_agents", json!({"view": "private"}), ""),
+            (
+                "guild_list_agents",
+                json!({"workspace":workspace, "unsafe\nfield": "private"}),
+                "",
+            ),
+            (
+                "list_schedules",
+                json!({"limit": "private"}),
+                ": limit: expected integer",
+            ),
+        ] {
+            let AppError::ValidationError(message) = validate(name, &args).unwrap_err() else {
+                panic!("expected a public validation error")
+            };
+            assert_eq!(
+                message,
+                format!("Invalid arguments for nyxid__{name}{detail}")
+            );
+        }
     }
 
     #[test]

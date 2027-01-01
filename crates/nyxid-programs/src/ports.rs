@@ -270,6 +270,8 @@ impl ActiveTime {
 
 #[derive(Default, Clone)]
 pub struct History {
+    /// The host prelude sealed at admission, including across deployments.
+    pub prelude: Option<String>,
     pub boundaries: Vec<Boundary>,
     pub entries: Vec<Entry>,
     pub prepared: Vec<Prepared>,
