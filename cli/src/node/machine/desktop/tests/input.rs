@@ -96,17 +96,21 @@ async fn chunked_owner_binary_input_applies_strictly_in_order_and_redacts_full_p
 async fn owner_binary_input_refusals_emit_metadata_only_errors_without_leaking_text() {
     let fail_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
     let fail_flag = fail_mode.clone();
-    let mut fixture = TestDesktopFixture::new(Arc::new(move |tool, _args| {
-        if tool == "press_key" {
-            std::thread::sleep(Duration::from_millis(100));
-        }
+    let enter_handled = Arc::new(tokio::sync::Notify::new());
+    let notify_enter = enter_handled.clone();
+    let mut fixture = TestDesktopFixture::new(Arc::new(move |tool, args| {
         match fail_flag.load(std::sync::atomic::Ordering::Acquire) {
             1 => bail!("simulated driver failure with secret-value-do-not-leak"),
             2 => Err(super::super::native_input::NativeInputError::not_started(
                 DesktopInputFailure::PasteNotAccepted,
             )
             .into()),
-            _ => Ok(()),
+            _ => {
+                if tool == "press_key" && args["key"] == "ENTER" {
+                    notify_enter.notify_one();
+                }
+                Ok(())
+            }
         }
     }))
     .await;
@@ -182,26 +186,22 @@ async fn owner_binary_input_refusals_emit_metadata_only_errors_without_leaking_t
     let f6 =
         fixture.binary_input_frame(6, 1, "press_key", json!({"key": "ENTER"}), &fixture.secret);
     fixture.runtime.binary(&f6).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if fixture
-                .runtime
-                .desktop
-                .session
-                .lock()
-                .await
-                .as_ref()
-                .unwrap()
-                .owner_field
-                .is_empty()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("enter flushed owner field");
+    tokio::time::timeout(Duration::from_secs(5), enter_handled.notified())
+        .await
+        .expect("driver handled Enter");
+    assert!(
+        fixture
+            .runtime
+            .desktop
+            .session
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .owner_field
+            .is_empty(),
+        "Enter must flush the owner field"
+    );
 
     fail_mode.store(2, std::sync::atomic::Ordering::Release);
     let f7 =
