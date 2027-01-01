@@ -11151,6 +11151,7 @@ mod tests {
         });
 
         let mut target = proxy_service::ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
@@ -17900,6 +17901,7 @@ mod tests {
         let service = crate::models::downstream_service::test_helpers::dummy_service();
         proxy_service::UserServiceResolution {
             target: proxy_service::ProxyTarget {
+                platform_binding: false,
                 apex_binding: None,
                 catalog_is_public: false,
                 catalog_slug: None,
