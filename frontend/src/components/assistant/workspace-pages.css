@@ -19,9 +19,13 @@
   );
 }
 
-@media (width < 28rem) {
+/* Below 48rem the window follows the visible height, which the keyboard shortens. */
+@media (width < 48rem) {
   .workspace-question {
     container: question / size;
+  }
+  .workspace-question > div > [role="region"] {
+    max-height: min(61dvh, 64cqh);
   }
 }
 
@@ -68,5 +72,12 @@
     grid-area: 4 / 2;
     margin-inline: 0;
     padding-inline: 0;
+  }
+}
+
+/* With the keyboard open in landscape the form keeps its height and the window scrolls. */
+@container question (max-height: 42rem) {
+  .workspace-question > div {
+    grid-template-rows: auto minmax(0, auto) minmax(min-content, 1fr) auto;
   }
 }

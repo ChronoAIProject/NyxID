@@ -122,11 +122,13 @@ async function open(page: Page, theme: string, language = "en", target?: string,
   }, { workspace, scenario });
 }
 
-for (const [width, height] of [[320, 285], [390, 300], [390, 340], [390, 640]] as const) test.describe(`answer at ${width}x${height}`, () => {
-  test.use({ isMobile: true, hasTouch: true, viewport: { width, height: 844 } });
+for (const [width, height, full, top, bottom] of [
+  [320, 285, 844, 47, 34], [390, 300, 844, 47, 34], [390, 340, 844, 47, 34], [390, 640, 844, 47, 34], [667, 170, 375, 0, 21], [744, 739, 1059, 24, 20],
+] as const) test.describe(`answer at ${width}x${height}`, () => {
+  test.use({ isMobile: true, hasTouch: true, viewport: { width, height: full } });
   for (const mode of ["choices", "text"] as const) test(`can go back and submit with ${mode}`, async ({ page }) => {
     await open(page, "light", "en", undefined, mode);
-    await page.addStyleTag({ content: ":root { --sat: 47px; --sab: 34px; }" });
+    await page.addStyleTag({ content: `:root { --sat: ${top}px; --sab: ${bottom}px; }` });
     await page.getByRole("button", { name: /Reading room guide/ }).tap();
     await page.getByRole("link", { name: "Waiting for your decision" }).tap();
     const dialog = page.getByRole("dialog", { name: "Answer" });
@@ -143,20 +145,20 @@ for (const [width, height] of [[320, 285], [390, 300], [390, 340], [390, 640]] a
         Object.defineProperty(viewport, "height", { value: height, configurable: true });
         viewport.dispatchEvent(new Event("resize"));
       }, height);
-      await expect.poll(() => answer.evaluate(el => el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(height - 34);
+      await expect.poll(() => answer.evaluate(el => el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(height - bottom);
       await expect(field).toBeInViewport({ ratio: 1 });
     }
     await page.setViewportSize({ width, height });
     await expect(mode === "text" ? field : approve).toBeInViewport({ ratio: 1 });
     if (mode === "text") await expect(field).toBeFocused();
     else await dialog.getByRole("button", { name: "Stop", exact: true }).tap();
-    if (height === 640) {
+    if (height > 600) {
       const question = dialog.getByRole("region", { name: "Question" });
       await expect.poll(() => question.evaluate(el => el.clientHeight / window.innerHeight)).toBeGreaterThanOrEqual(0.6);
     }
     for (const button of [back, answer]) {
       await expect(button).toBeInViewport({ ratio: 1 });
-      expect(await button.evaluate(el => el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(height - 34);
+      expect(await button.evaluate(el => el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(height - bottom);
     }
     await back.tap();
     await expect(dialog).toBeHidden();
