@@ -190,22 +190,9 @@ impl Request<'_> {
         {
             return Ok(Reply::KeyEnded);
         }
-        let live = match api_key_scope_service::validate_renewal_resources(
-            db,
-            &key.user_id,
-            &key.allowed_service_ids,
-            &key.allowed_node_ids,
-            tx,
-        )
-        .await
+        if let Some(refusal) =
+            authorize(db, tx, client_id, &key.user_id, Access::Existing(&key)).await?
         {
-            Ok(services) => services,
-            Err(AppError::ValidationError(_) | AppError::Forbidden(_) | AppError::NotFound(_)) => {
-                return Ok(Reply::KeyEnded);
-            }
-            Err(e) => return Err(e),
-        };
-        if let Some(refusal) = authorize(db, tx, client_id, &key.user_id, &live, None).await? {
             return Ok(refusal);
         }
         match &self.op {
@@ -318,13 +305,17 @@ pub(super) async fn live_resources(
     }
 }
 
+enum Access<'a> {
+    Creation(&'a Creation),
+    Existing(&'a ApiKey),
+}
+
 async fn authorize(
     db: &Database,
     tx: &mut ClientSession,
     client: &str,
     user: &str,
-    services: &[String],
-    token: Option<&crate::mw::auth::AuthUser>,
+    access: Access<'_>,
 ) -> AppResult<Option<Reply>> {
     let users = db.collection::<User>(USERS);
     let filter = doc! {"_id":user,"is_active":true,"platform_personal_deleting":{"$ne":true}};
@@ -336,6 +327,32 @@ async fn authorize(
     {
         return Ok(Some(Reply::Inactive));
     }
+    // A disabled person may regain access. Check that before treating a
+    // missing membership on a live resource as a permanent refusal.
+    let live;
+    let (services, token) = match access {
+        Access::Creation(input) => (input.selection.services.as_slice(), Some(&input.auth)),
+        Access::Existing(key) => {
+            live = match api_key_scope_service::validate_renewal_resources(
+                db,
+                &key.user_id,
+                &key.allowed_service_ids,
+                &key.allowed_node_ids,
+                tx,
+            )
+            .await
+            {
+                Ok(services) => services,
+                Err(
+                    AppError::ValidationError(_) | AppError::Forbidden(_) | AppError::NotFound(_),
+                ) => {
+                    return Ok(Some(Reply::KeyEnded));
+                }
+                Err(e) => return Err(e),
+            };
+            (live.as_slice(), None)
+        }
+    };
     let consents = db.collection::<Consent>(CONSENTS);
     let consent = consents
         .find_one(doc! {"user_id":user,"client_id":client})

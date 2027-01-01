@@ -282,9 +282,7 @@ async fn consent_required_409_lists_uncovered_services() {
     f.db.drop().await.unwrap();
 }
 
-#[tokio::test]
-async fn key_ended_409_after_loss_of_service_access_or_owner_delete() {
-    let f = Fixture::new().await;
+async fn lose_membership_after_renewal(f: &Fixture) -> String {
     use crate::models::org_membership::{COLLECTION_NAME as MEMBERS, OrgMembership, OrgRole};
     let org = Uuid::new_v4().to_string();
     f.db.collection::<User>(USERS)
@@ -300,7 +298,7 @@ async fn key_ended_409_after_loss_of_service_access_or_owner_delete() {
         .insert_one(&membership)
         .await
         .unwrap();
-    issued(f.renew(1).await);
+    let (id, _) = issued(f.renew(1).await);
     f.db.collection::<OrgMembership>(MEMBERS)
         .update_one(
             doc! {"_id":&membership.id},
@@ -308,6 +306,36 @@ async fn key_ended_409_after_loss_of_service_access_or_owner_delete() {
         )
         .await
         .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn account_inactive_409_before_lost_membership_for_renew_and_confirm() {
+    let f = Fixture::new().await;
+    let id = lose_membership_after_renewal(&f).await;
+    f.db.collection::<User>(USERS)
+        .update_one(doc! {"_id":&f.user}, doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    assert!(matches!(f.renew(1).await, Reply::Used));
+    assert!(matches!(f.renew(2).await, Reply::Inactive));
+    assert!(matches!(
+        f.call(Operation::Confirm(id.clone())).await,
+        Reply::Inactive
+    ));
+    assert!(ownership(&f.row(&id).await).unwrap().confirmed_at.is_none());
+    f.active(2).await;
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn key_ended_409_after_loss_of_service_access_or_owner_delete() {
+    let f = Fixture::new().await;
+    let id = lose_membership_after_renewal(&f).await;
+    assert!(matches!(
+        f.call(Operation::Confirm(id)).await,
+        Reply::KeyEnded
+    ));
     let before = f.row(&f.old.id).await.state_version;
     assert!(matches!(f.renew(2).await, Reply::KeyEnded));
     assert_eq!(f.row(&f.old.id).await.state_version, before);

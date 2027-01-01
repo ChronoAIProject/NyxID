@@ -48,8 +48,7 @@ impl Creation {
                 return Ok(answer);
             }
         }
-        if let Some(refusal) = authorize(db, tx, client, &user, &input.services, Some(auth)).await?
-        {
+        if let Some(refusal) = authorize(db, tx, client, &user, Access::Creation(self)).await? {
             return Ok(refusal);
         }
         if !fence_token(db, tx, &user, auth).await? {
