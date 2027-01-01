@@ -117,10 +117,11 @@ impl Sources {
         item: &WorkItem,
         row: &Value,
         items: &[WorkItem],
-        complete: bool,
+        complete: &[Status],
+        snapshot: bool,
         now: i64,
     ) -> Option<&'static str> {
-        if !complete || !self.asks_complete || !row["local_wait"].is_null() {
+        if !complete.contains(&item.status) || !self.asks_complete || !row["local_wait"].is_null() {
             return None;
         }
         let running = (item.status == Status::Working && !children(item, row))
@@ -146,7 +147,8 @@ impl Sources {
                 .filter(|t| now - t >= 3_600_000)
                 .map(|_| "holder_offline");
         }
-        if item.status == Status::Waiting
+        if snapshot
+            && item.status == Status::Waiting
             && children(item, row)
             && self.ask(item).is_none()
             && row["service_wait"].is_null()
@@ -189,31 +191,33 @@ impl Sources {
         &self,
         page: &mut Value,
         items: &[WorkItem],
-        complete: bool,
-        unranked: Option<&HashSet<AgentId>>,
+        complete: &[Status],
+        same_position: bool,
+        unranked: &HashSet<AgentId>,
         visible: std::ops::Range<usize>,
     ) {
         let now = chrono::Utc::now().timestamp_millis();
+        let snapshot = same_position && complete == OPEN;
         let mut stuck_keys = vec![];
         let rows = page["items"].as_array_mut().unwrap();
         for (i, item) in items.iter().enumerate() {
             if work_over(item) {
                 continue;
             }
-            let stuck = self.stuck(item, &rows[i], items, complete, now);
+            let stuck = self.stuck(item, &rows[i], items, complete, snapshot, now);
             if stuck.is_some() {
                 stuck_keys.push(text(&item.key, 80));
             }
             if !visible.contains(&i) {
                 continue;
             }
-            let j = if complete { bottom(i, items, rows) } else { i };
+            let j = if snapshot { bottom(i, items, rows) } else { i };
             let source = &items[j];
             let row = &rows[j];
             let cause = if i == j {
                 stuck
             } else {
-                self.stuck(source, row, items, complete, now)
+                self.stuck(source, row, items, complete, snapshot, now)
             };
             let ask = self.ask(source).filter(|_| cause != Some("service_wait"));
             let service = row["service_wait"]["since"].as_str();
@@ -321,7 +325,7 @@ impl Sources {
                     wait["busy"] = json!(text(&work.key, 80));
                 }
             }
-            if let Some(unranked) = unranked
+            if complete.contains(&Status::Queued)
                 && wait["busy"].is_string()
                 && source.status == Status::Queued
                 && source.holds == [Hold::Capacity]
@@ -347,9 +351,14 @@ impl Sources {
                 });
             if can_assign
                 && (stuck.is_some()
-                    || scheduled(item, now)
-                    || (item.status == Status::Waiting
-                        && matches!(item.waiting_for, Some(WaitFor::Time { .. }))))
+                    || operations::continuation(
+                        item.status,
+                        matches!(item.waiting_for, Some(WaitFor::Time { .. })),
+                        item.paused_run_id.as_ref(),
+                        item.not_before,
+                        now,
+                    )
+                    .is_some())
             {
                 wait["action"] = json!(if stuck.is_some() {
                     "assign"

@@ -70,7 +70,13 @@ export function sorted(column: Column, items: Item[]) {
     : instant(b) - instant(a) || (a.id < b.id ? 1 : -1));
 }
 
-type Completeness = Record<"open" | "queued" | "asks" | "team" | "agents", boolean>;
+type Completeness = {
+  statuses: ReadonlySet<string>;
+  snapshot: boolean;
+  asks: boolean;
+  team: boolean;
+  agents: boolean;
+};
 type Stuck = "no_open_parts" | "service_wait" | "holder_offline" | "agent_unavailable" | "department_unavailable";
 export const waitGroups = ["people", "stuck", "work", "time"] as const;
 export type WaitFacts = {
@@ -99,9 +105,11 @@ const children = (item: Item) => item.waiting_for?.type === "children" || !!item
 const assigned = (item: Item) => item.assignee?.type === "agent" ? item.assignee.id : undefined;
 const capacity = (item: Item) => item.status === "queued" && item.holds.length === 1 && item.holds[0] === "capacity";
 
+const scheduled = (item: Item, now: number) => item.status === "queued" && Date.parse(item.not_before ?? "") > now;
+
 export function canContinue(item: Item, now: number) {
-  return !item.closed_at && (item.status === "waiting" && item.waiting_for?.type === "time" ||
-    item.status === "queued" && Date.parse(item.not_before ?? "") > now);
+  return item.can_continue_now === true && !item.closed_at &&
+    (item.status === "waiting" && item.waiting_for?.type === "time" || scheduled(item, now));
 }
 
 function waitReason(item: Item, scheduled: boolean) {
@@ -132,7 +140,7 @@ export function waitFacts(items: Item[], asks: Wait[], pages: Team[], agents: Ag
   const departments = new Map(pages.flatMap(p => p.departments).map(d => [d.id, d]));
   const queues = new Map<string, Item[]>();
   const positions = new Map<string, number>();
-  if (complete.queued) for (const row of open) {
+  if (complete.statuses.has("queued")) for (const row of open) {
     const agent = assigned(row);
     if (!agent || !capacity(row)) continue;
     const queue = queues.get(agent) ?? [];
@@ -147,7 +155,7 @@ export function waitFacts(items: Item[], asks: Wait[], pages: Team[], agents: Ag
   }
 
   function bottom(start: Item) {
-    if (!complete.open) return start;
+    if (!complete.snapshot) return start;
     const seen = new Set<string>();
     let item = start;
     while (!seen.has(item.id)) {
@@ -175,7 +183,7 @@ export function waitFacts(items: Item[], asks: Wait[], pages: Team[], agents: Ag
 
   const age = (at?: string | null) => now - Date.parse(at ?? "");
   function evidence(item: Item): Stuck | null {
-    if (!complete.open || !complete.asks || item.local_wait) return null;
+    if (!complete.statuses.has(item.status) || !complete.asks || item.local_wait) return null;
     const running = item.status === "working" && !children(item) || item.local_working;
     if (running && age(item.service_wait?.since) > 3_600_000) return "service_wait";
     if (running) {
@@ -185,10 +193,10 @@ export function waitFacts(items: Item[], asks: Wait[], pages: Team[], agents: Ag
         .filter((s): s is string => !!s);
       return seen.length && seen.every(at => age(at) >= 3_600_000) ? "holder_offline" : null;
     }
-    if (item.status === "waiting" && children(item) && !parts.has(item.id) && !questions.has(item.id) &&
+    if (complete.snapshot && item.status === "waiting" && children(item) && !parts.has(item.id) && !questions.has(item.id) &&
         !item.holds.length && !item.approval_review && !item.approval_owner && !item.service_wait &&
         (!item.waiting_for || item.waiting_for.type === "children") && !item.waiting_for?.until && !item.not_before && age(item.updated_at) > 300_000) return "no_open_parts";
-    if (item.status !== "queued" || canContinue(item, now) || item.waiting_for || questions.has(item.id) ||
+    if (item.status !== "queued" || scheduled(item, now) || item.waiting_for || questions.has(item.id) ||
         item.holds.some(hold => hold !== "capacity")) return null;
     const agent = assigned(item);
     if (agent && unavailable(agent)) return "agent_unavailable";
@@ -206,7 +214,7 @@ export function waitFacts(items: Item[], asks: Wait[], pages: Team[], agents: Ag
     const stuck = evidence(item);
     const cause = source === item ? stuck : evidence(source);
     const ask = cause === "service_wait" ? undefined : questions.get(source.id)?.slice().sort((a, b) => age(b.created_at) - age(a.created_at))[0];
-    const schedule = source.status === "queued" && canContinue(source, now);
+    const schedule = scheduled(source, now);
     const until = schedule ? source.not_before : source.waiting_for?.until;
     const reason = ask ? "answer" : waitReason(source, schedule);
     const group = stuck ? "stuck" : source !== item ? "work" :

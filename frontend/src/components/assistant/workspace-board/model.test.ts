@@ -1,12 +1,12 @@
 import { expect, it } from "vitest";
 import { workItem } from "@/schemas/assistant_workspaces";
-import { latest, waitFacts } from "./model";
+import { latest, openStatuses, waitFacts } from "./model";
 import cases from "./waits.json";
 
 const agent = "agt_00000000000000000000000001";
 const now = Date.parse("2026-01-01T12:00:00Z");
 const assignee = { type: "agent", id: agent };
-const complete = { open: true, queued: true, asks: true, team: true, agents: true };
+const complete = { statuses: new Set<string>(openStatuses), snapshot: true, asks: true, team: true, agents: true };
 function item(fields: object, index = 0) {
   return workItem.parse({
     id: "wrk_" + String(index + 1).padStart(26, "0"), key: "T-" + (index + 1),
@@ -23,7 +23,7 @@ it.each(cases)("$name", test => {
   const asks = test.question ? [{ item: test.question, kind: "question", to: assignee, created_at: "2020-01-03T00:00:00Z" }] : [];
   const departments = test.department ? [test.department] : [];
   const facts = waitFacts(rows, asks, [{ agents, departments, partial: false, as_of: "1" }], [], {
-    ...complete, open: !test.partial && !("working_as_of" in test), asks: !test.more_asks,
+    ...complete, snapshot: !test.partial && !("working_as_of" in test), asks: !test.more_asks,
   }, now);
   const actual = facts.get(rows[0]!.id)!;
   for (const [key, value] of Object.entries(test.expected)) {
@@ -61,7 +61,7 @@ it("counts a person and unknown memberships before declaring a department unavai
 
 it("does not rank a partial queue and excludes a short wait or an outstanding question", () => {
   const queued = item({ status: "queued", holds: ["capacity"] });
-  const partial = waitFacts([queued], [], [], [], { ...complete, queued: false }, now);
+  const partial = waitFacts([queued], [], [], [], { ...complete, statuses: new Set<string>(), snapshot: false }, now);
   expect(partial.get(queued.id)?.position).toBeUndefined();
   const waiting = item({ status: "waiting", waiting_for: { type: "children" } });
   const recent = { ...waiting, updated_at: new Date(now - 300_000).toISOString() };

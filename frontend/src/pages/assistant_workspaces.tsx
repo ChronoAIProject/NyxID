@@ -633,10 +633,10 @@ function BoardView({ board, refused, work, item, recurring, initial, workspace, 
           board={board} workspace={workspace} organization={organization} work={work} agents={agents}
           members={members} departments={departments} me={picker.member} problem={problem} />
       </Suspense> : tasks ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
-        <WorkspaceBoard refused={boardRefused} viewer={{ member, people: labels.people, canRespond }}
+        <WorkspaceBoard stopped={!!workspace.stopped} refused={boardRefused} viewer={{ member, people: labels.people, canRespond }}
           board={board} work={work} agents={agents} departments={departments} who={who} label={label} problem={problem}
           reason={(entry) => [waitFor(entry, picker), offlineAssignee(entry, picker)].filter(Boolean).join(" · ")}
-          repair={(entry, action) => writable && canAssign(entry) && planner(entry, picker) && entry.revision
+          repair={(entry, action) => writable && canManageWork(entry) && planner(entry, picker) && entry.revision
             ? action === "assign" ? <Change board={board} kind="assign" item={entry} target={entry.id} current={entry.assignee}
                 picker={picker} working={entry.status === "working"} trigger={translateUi("Give it to somebody else")} />
               : <ContinueNow board={board} item={entry.id} revision={entry.revision} picker={picker} />
@@ -869,8 +869,9 @@ function offlineAssignee(item: Item, picker: Picker) {
   }
 }
 
-function OfflineWork({ label, until }: { label: string; until?: string | null }) {
-  const deadline = until && date(until);
+function OfflineWork({ label, item, picker }: { label: string; item: Item; picker: Picker }) {
+  if (picker.workspace.stopped || !canAssign(item)) return <p className={secondary}>{label}</p>;
+  const deadline = item.unclaimed_until && date(item.unclaimed_until);
   return <div className={secondary}>
     <p>{label}</p>
     <p>{deadline ? translateUi("If this is still unclaimed at {{time}}, the department lead or coordinator chooses who takes it. If neither can, the person who started the work decides.", { time: deadline })
@@ -893,7 +894,7 @@ function ItemLink({ board, item, picker, writable }: { board: Board; item: Item;
         <p className={secondary}>{[picker.who(item.assignee), waitFor(item, picker)].filter(Boolean).join(" · ")}</p>
         <WorkFailure item={item} />
         <WorkTime item={item} />
-        {away && <OfflineWork label={away} until={item.unclaimed_until} />}
+        {away && <OfflineWork label={away} item={item} picker={picker} />}
         {canAssign(item) && !item.assignee && ["backlog", "queued"].includes(item.status) && <Unassigned />}
         {!item.approval_review && <Capacity wait={item.local_wait} />}
       </div><ChevronRight className="size-4 shrink-0 text-text-tertiary" />
@@ -906,6 +907,10 @@ function ItemLink({ board, item, picker, writable }: { board: Board; item: Item;
 }
 
 function canAssign(item: Item) {
+  return canManageWork(item) && !(item.step && item.assignee);
+}
+
+function canManageWork(item: Item) {
   return item.status !== "in_review" && !item.contract && (!item.step || ["work", "review"].includes(item.step.kind));
 }
 
@@ -1187,19 +1192,19 @@ function Detail({ board, id, picker, writable, identity }: { board: Board; id: s
       {canAssign(item) && !item.assignee && ["backlog", "queued"].includes(item.status) && <Unassigned />}
       <ServiceWait job={item.service_wait} />
       {!item.approval_review && <Capacity wait={item.local_wait} />}
-      {away && <OfflineWork label={away} until={item.unclaimed_until} />}
+      {away && <OfflineWork label={away} item={item} picker={picker} />}
       {writable && !open && item.revision && <div className="mt-3"><CopyWork board={board} item={item} member={member} /></div>}
       <div className="mt-3 flex flex-wrap gap-2 empty:hidden">
         <WorkspaceEdit board={board} item={item} problem={problem}
           notice={!picker.manage && identity.isError ? <Feedback query={identity} /> : detail.isError && <Feedback query={detail} />}
           allowed={canPlan && open && item.status !== "archived" && !!item.revision && !!item.edit_work} />
-        {canPlan && canAssign(item) && item.revision && canContinue(item, now) &&
+        {canPlan && canManageWork(item) && item.revision && canContinue(item, now) &&
           <ContinueNow board={board} item={item.id} revision={item.revision} picker={picker} />}
         {canPlan && canStart && <Change board={board} kind="start" item={item} target={id} restart={item.status === "failed"} picker={picker} current={item.assignee} />}
         {canPlan && canAssign(item) && ["queued", "backlog", "working"].includes(item.status) &&
           <Change board={board} kind="assign" item={item} target={id} picker={picker} current={item.assignee} working={item.status === "working"} />}
       </div>
-      {writable && canAssign(item) && item.status === "waiting" && item.waiting_for?.type === "authorization" && item.resume_run &&
+      {writable && canManageWork(item) && item.status === "waiting" && item.waiting_for?.type === "authorization" && item.resume_run &&
         <ResumeWork key={item.resume_run} board={board} picker={picker} item={item} run={item.resume_run} />}
     </header>
     <div className="grid gap-8 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">

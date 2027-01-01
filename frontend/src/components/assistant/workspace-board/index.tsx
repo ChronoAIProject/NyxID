@@ -37,6 +37,7 @@ function complete(q: ListState) {
 
 type Props = {
   board: Board;
+  stopped: boolean;
   refused: RefusedRead[];
   work: WorkspacePages & { rows: Item[] };
   agents: ListState & { rows: Agent[] };
@@ -90,7 +91,7 @@ function Filter({ title, all, choices, value, change }: {
   </NativeSelect>;
 }
 
-export default function WorkspaceBoard({ board, refused, work, agents, departments, viewer, who, label, reason, repair, approves, problem }: Props) {
+export default function WorkspaceBoard({ board, stopped, refused, work, agents, departments, viewer, who, label, reason, repair, approves, problem }: Props) {
   const [grouped, setGrouped] = useState(false);
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -156,7 +157,8 @@ export default function WorkspaceBoard({ board, refused, work, agents, departmen
   const position = open[0]?.data?.pages[0]?.as_of;
   const samePosition = !!position && open.every(q => q.data?.pages.every(page => page.as_of === position));
   const facts = waitFacts(every, questions, teams, agents.rows, {
-    open: samePosition && open.every(complete), queued: complete(queued), asks: complete(waits),
+    statuses: new Set(open.filter(complete).map(q => q.workStatus)),
+    snapshot: samePosition && open.every(complete), asks: complete(waits),
     team: complete(groups) && !teams.some(p => p.partial), agents: complete(agents),
   }, now);
   const visible = every.filter(item =>
@@ -255,7 +257,8 @@ export default function WorkspaceBoard({ board, refused, work, agents, departmen
     const lines = !fact ? [] : [...new Set([unfamiliar && label("unknown"), explanation(fact), answers, ...(answers ? topics : [])].filter(Boolean))];
     const age = fact && elapsed(fact);
     if (fact?.basis === "ask" && age) lines.push(age);
-    const action = fact?.action && repair(item, fact.action);
+    const action = !stopped && fact?.action;
+    const control = action && repair(item, action);
     const ended = column === "done" && item.status !== "completed";
     const time = item.closed_at ?? item.updated_at;
     return <li key={item.id} className={`${card} min-w-0 space-y-2 p-3`}>
@@ -279,7 +282,7 @@ export default function WorkspaceBoard({ board, refused, work, agents, departmen
       {!!lines.length && <p className={`type-secondary ${column === "you" ? "text-warning" : "text-text-secondary"}`}>{lines.join(" · ")}</p>}
       {column !== "done" && <>{!item.approval_review && <Capacity wait={item.local_wait} />}<ServiceWait job={item.service_wait} /></>}
       {age && fact?.basis !== "ask" && <p className={secondary}>{age}</p>}
-      {action ? <div className="relative w-fit max-w-full">{action}</div> : fact?.action === "assign" &&
+      {control ? <div className="relative w-fit max-w-full">{control}</div> : action === "assign" &&
         <p className={secondary}>{t("Ask the person who started this work, a lead or an administrator to reassign it.")}</p>}
       {column === "you" && <WorkReview key={item.approval_review?.card} board={board} item={item.id}
         approval={item.approval_review} ask={myAsk(questions, viewer.member, item.unknown_review)} fromBoard />}

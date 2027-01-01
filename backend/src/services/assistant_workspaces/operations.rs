@@ -845,6 +845,8 @@ struct Item {
     run_id: Option<RunId>,
     #[serde(skip_serializing)]
     paused_run_id: Option<RunId>,
+    #[serde(skip_deserializing)]
+    can_continue_now: bool,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     guidance: Option<guidance::Target>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
@@ -860,6 +862,42 @@ struct Item {
     acceptance_criteria: Vec<String>,
     result: Option<Submission>,
     failure: Option<Failure>,
+}
+
+pub(crate) enum Continuation<'a> {
+    Resume(&'a RunId),
+    ClearStart,
+}
+
+pub(crate) fn continuation(
+    status: Status,
+    time_pause: bool,
+    paused_run: Option<&RunId>,
+    not_before: Option<Timestamp>,
+    now: i64,
+) -> Option<Continuation<'_>> {
+    match status {
+        Status::Waiting if time_pause => paused_run.map(Continuation::Resume),
+        Status::Queued if not_before.is_some_and(|at| at.0.as_millisecond() > now) => {
+            Some(Continuation::ClearStart)
+        }
+        _ => None,
+    }
+}
+
+impl Item {
+    fn continuation(&self) -> Option<Continuation<'_>> {
+        if self.revision.is_none() || self.closed_at.is_some() {
+            return None;
+        }
+        continuation(
+            self.status,
+            self.waiting_for.as_ref().is_some_and(|w| w.kind == "time"),
+            self.paused_run_id.as_ref(),
+            self.not_before,
+            chrono::Utc::now().timestamp_millis(),
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -2212,7 +2250,13 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         View::Departments => page::<Department>(&bytes),
         View::Members => page::<Member>(&bytes),
         View::Connections => Box::pin(computer::connections(state, person, &bytes)).await,
-        View::Work | View::Parts => page::<Item>(&bytes),
+        View::Work | View::Parts => {
+            let mut page = checked_page::<Item>(&bytes)?;
+            for item in &mut page.items {
+                item.can_continue_now = item.continuation().is_some();
+            }
+            value(page)
+        }
         View::Item => {
             let mut detail = detail(
                 state,
@@ -2272,6 +2316,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
                 .await
                 .ok();
             }
+            detail.can_continue_now = detail.continuation().is_some();
             let mut row = value(&detail)?;
             row["edit_work"] = json!(edit_work);
             if contract::available(state).await {
@@ -2977,55 +3022,42 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             if current.id != item {
                 return Err(Error::Unavailable);
             }
-            if current.revision != Some(revision) || current.closed_at.is_some() {
+            if current.revision != Some(revision) {
                 return Err(Error::Changed);
             }
-            let (mut request, body) = match current.status {
-                Status::Waiting
-                    if current
-                        .waiting_for
-                        .as_ref()
-                        .is_some_and(|w| w.kind == "time") =>
-                {
-                    (
-                        call(
-                            state,
-                            "resumeWorkItem",
-                            Some(ws),
-                            Some(Resource::Item(&item)),
-                        )?,
-                        value(Resume {
-                            run_id: Some(current.paused_run_id.ok_or(Error::Changed)?),
-                            note: String::new(),
-                        })?,
-                    )
-                }
-                Status::Queued
-                    if current.not_before.is_some_and(|at| {
-                        at.0.as_millisecond() > chrono::Utc::now().timestamp_millis()
-                    }) =>
-                {
-                    (
-                        call(
-                            state,
-                            "updateWorkItem",
-                            Some(ws),
-                            Some(Resource::Item(&item)),
-                        )?
-                        .at_revision(revision)?,
-                        json!({"not_before":null}),
-                    )
-                }
-                _ => return Err(Error::Changed),
+            let (mut request, body) = match current.continuation().ok_or(Error::Changed)? {
+                Continuation::Resume(run) => (
+                    call(
+                        state,
+                        "resumeWorkItem",
+                        Some(ws),
+                        Some(Resource::Item(&item)),
+                    )?,
+                    value(Resume {
+                        run_id: Some(run.clone()),
+                        note: String::new(),
+                    })?,
+                ),
+                Continuation::ClearStart => (
+                    call(
+                        state,
+                        "updateWorkItem",
+                        Some(ws),
+                        Some(Resource::Item(&item)),
+                    )?
+                    .at_revision(revision)?,
+                    json!({"not_before":null}),
+                ),
             };
             request.request = request
                 .request
                 .header("Idempotency-Key", key.to_string())
                 .json(&body);
-            let updated: Item = parse(&request.send(state, person).await?)?;
+            let mut updated: Item = parse(&request.send(state, person).await?)?;
             if updated.id != item {
                 return Err(Error::Unavailable);
             }
+            updated.can_continue_now = updated.continuation().is_some();
             return Ok(json!({"ok":true,"item":updated}));
         }
         Action::Resume {

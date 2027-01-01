@@ -147,6 +147,7 @@ export const workItem = z.object({
   revision: z.number().int().positive().optional(),
   due_at: z.string().nullish(),
   not_before: z.string().nullish(),
+  can_continue_now: z.boolean().optional(),
   priority: z.string().optional(),
   created_at: z.string().nullish(),
   updated_at: z.string().nullish(),

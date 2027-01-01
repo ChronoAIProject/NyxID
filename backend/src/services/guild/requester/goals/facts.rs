@@ -1177,8 +1177,9 @@ pub(super) async fn read(
             sources.annotate(
                 &mut page,
                 &items,
-                visible && !more && as_of.is_some(),
-                (visible && pos.state > 1).then_some(&unranked),
+                if visible { &OPEN[..pos.state] } else { &[] },
+                as_of.is_some(),
+                &unranked,
                 offset..end,
             );
             if whole_workspace {

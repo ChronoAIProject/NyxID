@@ -270,9 +270,13 @@ consumed. The person's click sends `edit_work` with `restart: true` and
 the original workspace, text fields, revision and request key.
 
 For **Continue now**, the originator, lead or administrator sends the item
-and displayed revision. Read the current item and reject a mismatch, closed
-work or any other wait with 412 `changed`. For a time pause, send the
-current `paused_run_id` as `run_id` to `resumeWorkItem` without `If-Match`.
+and displayed revision. Work lists and item details report `can_continue_now`
+for open work with a revision and either a future queued start or a time
+pause with a paused run. The tool applies the same test. Read the current
+item again before the write. Reject a revision mismatch, closed work,
+a missing paused run on a time pause or any other wait with 412 `changed`.
+For a time pause, send the current `paused_run_id` as `run_id` to
+`resumeWorkItem` without `If-Match`.
 For queued work with a future `not_before`, send only `{"not_before":null}`
 to `updateWorkItem` with the revision in `If-Match`. A hold by itself
 can be a short service delay. Return the item from the successful write.
@@ -4195,10 +4199,10 @@ future start or review. A local wait rules out a stuck mark. Check direct
 department membership only when the assignment has no role and the
 department has no roles. A role can reach departments below it.
 
-Follow dependencies only when every open page has the same known
-`as_of` position. Stuck marks require that same complete snapshot and a
-complete question list. For missing parts, apply the time and hold checks in the
-[Board](05-frontend-ui.md#board).
+A stuck mark requires a complete list for the item's status and a complete
+question list. Only the missing-parts mark and dependency chains require
+every open page at the same known `as_of` position. For missing parts,
+apply the time and hold checks in the [Board](05-frontend-ui.md#board).
 
 Each open row's `wait` reports the group, reason and oldest dependency at
 the bottom of the chain (`waiting_on`). Compare full creation timestamps,
@@ -4219,6 +4223,8 @@ and query. Accept unknown priorities while validating the other fields
 as usual. Keep the rows and the current work key. The row can also include an agent and the
 earliest possible start time (`until`). `stuck` names the evidence or
 is null. Omit `action` and `by` on stopped workspaces, work in review,
-contracts and non-assignable steps. No workflow step gets a reassignment
-action or advice. Otherwise these fields describe what a planner can do.
+contracts and non-assignable steps. For a workflow step with a named
+assignee, the tool, board, list and item page omit reassignment controls
+and advice. Unassigned steps keep their usual routing options.
+Otherwise these fields describe what a planner can do.
 The read grants no right to wake or reassign work.

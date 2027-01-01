@@ -1303,8 +1303,11 @@ A member can choose themselves unless already reviewing. **No review** is
 available only before a result awaits review. See [Review rounds](14-guild.md#review-rounds).
 
 Translate the reason a question moved and keep any agent note in its original
-words. Show a queued offline assignment's reported deadline in local
-time, or the approximate default if absent. Use `closed_at` or the map's
+words. For a queued offline assignment that can be reassigned, show the
+reported deadline in local time or the approximate default if absent.
+On the list and item page, keep the offline status but omit **Reassign work**
+and reassignment advice for any workflow step with a named assignee.
+Unassigned steps keep their usual routing options. Use `closed_at` or the map's
 `closed` flag for an unfamiliar work status. Start and assignment still
 require their specific statuses. When the count is available, **Search comments** searches the discussion.
 **Open at this comment** opens a link starting at that comment without the
@@ -1872,17 +1875,22 @@ Use the question or service start for elapsed time. The last edit gives a
 lower bound for queued or waiting work. For a working goal marked
 `waits_for_parts`, it can date the claim. Without a separate wait time
 show neither a duration nor a missing-parts warning. On the board and item
-page, a future queued start or time pause offers **Continue now** to a
-planner. A scheduled time is the earliest possible start. Other holds may
+page, offer **Continue now** to a planner only when the server returns
+`can_continue_now: true` for a future queued start or a time pause with
+a paused run. Hide the button if the field is absent.
+A scheduled time is the earliest possible start. Other holds may
 still apply. A scheduled hold without a start time keeps the short label.
 Show a refusal above the cards so it survives a refresh.
 
-Mark **Stuck** only with complete open lists at one known position, a
-complete question list and the evidence below. A partial list cannot prove
-absence. For example, the first 30 agents can omit a removed assignee.
-A local wait keeps its own reason and never gets a mark. Offer **Give it
-to somebody else** through the assignment dialog only for assignable work
-outside review. Omit both the button and reassignment advice on workflow steps.
+Mark **Stuck** only with a complete list for the item's status, a complete
+question list and the evidence below. Only **No open parts remain** requires
+all open lists at one known position. When a live change leaves the lists at
+different positions, that mark waits for the next full refresh. Other marks
+can still appear. A local wait keeps its own reason and never gets a mark.
+Offer **Give it to somebody else** through the assignment dialog only for
+assignable work outside review. Omit reassignment controls and advice on
+workflow steps. A stopped workspace shows no **Continue now** or
+**Give it to somebody else** button and no reassignment advice.
 
 - A waiting item has waited for parts for over five minutes since its last
   edit, with no open parts, hold, scheduled time or question.
