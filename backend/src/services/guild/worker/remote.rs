@@ -962,7 +962,7 @@ async fn send_finish(state: &AppState, db: &Database, row: &Run, first: bool) ->
                     db,
                     row,
                     doc! {"phase":"settled","sealed":null,
-                    "open_children":null,"delivery_wait_at":null,"finish_attempt":i64::from(row.finish_attempt)+1,
+                    "open_children":null,"child_ends":[],"delivery_wait_at":null,"finish_attempt":i64::from(row.finish_attempt)+1,
                     "deadline":DateTime::from_chrono(Utc::now()+limits::CHILD_WAIT)},
                 )
                 .await?;
@@ -1032,7 +1032,14 @@ pub(super) async fn children_closed(
         return Ok(false);
     }
     let ids = if let Some(ids) = &row.open_children {
-        ids.clone()
+        let mut tracked = ids.clone();
+        // Older workers may have removed ids from the wait after an end.
+        for (id, _) in &row.child_ends {
+            if !tracked.contains(id) {
+                tracked.push(id.clone());
+            }
+        }
+        tracked
     } else {
         let parent = WorkItemId::try_from(row.item.clone()).map_err(|_| invalid())?;
         let Some(ids) = tokio::time::timeout(
@@ -1045,7 +1052,7 @@ pub(super) async fn children_closed(
             turn::latch(db, row, "child_unavailable").await?;
             return Ok(false);
         };
-        change(db, row, doc! {"open_children":&ids}).await?;
+        change(db, row, doc! {"open_children":&ids,"child_ends":[]}).await?;
         ids
     };
     if ids.is_empty() {
@@ -1057,26 +1064,34 @@ pub(super) async fn children_closed(
         .aggregate([
             doc! {"$match":{"runtime_id":&row.runtime_id,"workspace_id":&row.workspace_id,
             "route.item":{"$in":&ids},"event_type":"work_item.moved"}},
-            doc! {"$sort":{"route.item":1,"sequence":1}},
-            doc! {"$group":{"_id":"$route.item","status":{"$last":"$route.status"}}},
+            doc! {"$sort":{"route.item":1,"route.revision":1,"sequence":1}},
+            doc! {"$group":{"_id":"$route.item","status":{"$last":"$route.status"},
+                "revision":{"$last":{"$ifNull":["$route.revision","$sequence"]}}}},
             doc! {"$match":{"status":{"$in":["completed","failed","canceled","rejected","closed"]}}},
         ])
         .await?
         .try_collect()
         .await?;
     if !row.owner_kind.is_person() && !closed.is_empty() {
-        // Persist the remaining set so the same receipt cannot restart the clock.
-        let remaining: Vec<_> = ids
-            .iter()
-            .filter(|id| !closed.iter().any(|v| v.get_str("_id") == Ok(id.as_str())))
-            .collect();
-        if remaining.len() < ids.len() {
-            change(
-                db,
-                row,
-                doc! {"open_children":remaining,"delivery_wait_at":null},
-            )
-            .await?;
+        // Each distinct end advances the delivery window at most once.
+        // Reopening a part does not erase its previous progress.
+        let mut ends = if row.open_children.is_none() {
+            Vec::new()
+        } else {
+            row.child_ends.clone()
+        };
+        for part in &closed {
+            let id = part.get_str("_id").map_err(|_| invalid())?;
+            let revision = part.get_i64("revision").map_err(|_| invalid())?;
+            if let Some((_, prior)) = ends.iter_mut().find(|(item, _)| item == id) {
+                *prior = (*prior).max(revision);
+            } else {
+                ends.push((id.to_owned(), revision));
+            }
+        }
+        if ends != row.child_ends {
+            let counted = bson::to_bson(&ends).map_err(|_| invalid())?;
+            change(db, row, doc! {"child_ends":counted,"delivery_wait_at":null}).await?;
         }
     }
     Ok(closed.len() == ids.len())

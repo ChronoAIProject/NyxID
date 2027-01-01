@@ -225,13 +225,12 @@ pub(in crate::services::guild) async fn resume(
             continue;
         }
         let w = a.read(&child).await?;
+        let revision = i64::try_from(w.revision.0).map_err(|_| deferred())?;
+        if revision < child.revision {
+            return Ok(false);
+        }
         if !crate::services::guild::work_over(&w) {
-            // A person can start an ended part again while this goal waits.
-            // Wait for its next end, which can already be there.
-            store::reopen(db, &child, true).await?;
-            if crate::services::guild::work_over(&a.read(&child).await?) {
-                store::reopen(db, &child, false).await?;
-            }
+            store::recheck(db, &child, revision).await?;
             return Ok(false);
         }
         let mut outcome = render::outcome(&a, &w).await?;
@@ -305,6 +304,7 @@ pub(in crate::services::guild) async fn resume(
             share_generation: run.generation,
             owner_kind: run.owner_kind,
         },
+        communication_revision: run.communication_revision,
         children: batches,
         directed: vec![],
         guidance,

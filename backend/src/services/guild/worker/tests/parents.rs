@@ -1,3 +1,4 @@
+mod restarted;
 use super::super::parents::{Keeper, Step, Wait};
 use super::*;
 use crate::models::guild_link::{self, Link};
@@ -735,32 +736,26 @@ async fn workspace_goal_waits_for_an_ended_part_that_was_started_again() {
                 let ended = link().await;
                 assert!(ended.terminal);
 
-                moved(12, 4, "queued").await;
                 let Step::Start(ready) = wait.check(&state, db).await.unwrap() else {
                     panic!("the part had ended");
                 };
+                moved(12, 4, "queued").await;
+                let open = link().await;
+                assert!(!open.terminal);
+                assert!(ended.consumed.iter().all(|id| !open.consumed.contains(id)));
                 assert!(
                     !Box::pin(requester::resume(&state, db, &ready, &driver, None))
                         .await
                         .unwrap()
                 );
-                let open = link().await;
-                assert!(!open.terminal);
                 let mut wait = Wait::new(&ready, Some(session));
                 assert!(matches!(wait.check(&state, db).await.unwrap(), Step::Sleep));
                 assert_eq!(driver.starts.load(SeqCst), 1);
 
-                // The next end can come before the mark is gone.
-                requester::reopen(db, &open, false).await.unwrap();
-                let again = link().await;
-                assert!(again.terminal);
-                assert_eq!(again.consumed.len(), ended.consumed.len());
-                requester::reopen(db, &again, true).await.unwrap();
-
                 moved(13, 5, "completed").await;
                 let pending = link().await;
-                requester::reopen(db, &pending, false).await.unwrap();
-                assert!(!link().await.terminal, "its event already counts");
+                assert!(!pending.terminal);
+                assert!(!ended.consumed.contains(&pending.pending[0].receipt));
                 step().await;
                 let Step::Start(ready) = wait.check(&state, db).await.unwrap() else {
                     panic!("the part ended again");

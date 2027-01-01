@@ -732,7 +732,23 @@ pub(super) async fn process(
         finish(db, row, d, false).await?;
         return Ok(None);
     }
-    let Some(update) = Box::pin(render::update(&a, row, d)).await? else {
+    let update = if child && row.communication.is_none() && d.kind == "terminal" {
+        let w = a.read(row).await?;
+        let revision = i64::try_from(w.revision.0).map_err(|_| deferred())?;
+        if revision < row.revision || Some(revision) < d.revision {
+            return Err(deferred());
+        }
+        if d.status.is_none() || Some(revision) > d.revision {
+            // A newer snapshot supersedes the leased end. Never steer
+            // with the old event as proof of a different outcome.
+            store::reconcile(db, row, d, revision, super::super::work_over(&w)).await?;
+            return Ok(None);
+        }
+        Box::pin(render::work_update(&a, row, d, w)).await?
+    } else {
+        Box::pin(render::update(&a, row, d)).await?
+    };
+    let Some(update) = update else {
         if d.kind == "terminal" {
             // A contradictory snapshot cannot spend the single terminal slot.
             // Reconcile the saved reference on the next authorized read.

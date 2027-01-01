@@ -75,6 +75,10 @@ pub(crate) async fn admit(
             .session(&mut *tx)
             .await?
             .ok_or_else(invalid)?;
+        // A part from a prior round may have rejoined after the batch read.
+        if prior.communication_revision != claim.communication_revision {
+            return Err(AppError::AssistantTurnActive);
+        }
         let marker = store::admit_synthesis(db, tx, &prior).await?;
         if let Some(results) = &m.service_results {
             if prior.service_jobs.is_empty() || !prior.owner_kind.is_person() {

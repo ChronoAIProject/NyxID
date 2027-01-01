@@ -325,7 +325,15 @@ pub(super) async fn update(a: &Access, row: &Link, d: &Delivery) -> AppResult<Op
             Box::pin(answers::result(a, row)).await?,
         )));
     }
-    let w = a.read(row).await?;
+    work_update(a, row, d, a.read(row).await?).await
+}
+
+pub(super) async fn work_update(
+    a: &Access,
+    row: &Link,
+    d: &Delivery,
+    w: WorkItem,
+) -> AppResult<Option<Update>> {
     let data = if let Some(id) = &d.guidance {
         message(a, &w, id).await?
     } else if let Some(id) = &d.ask {

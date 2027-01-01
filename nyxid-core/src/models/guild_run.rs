@@ -128,6 +128,9 @@ pub struct Run {
     pub restart_pause: bool,
     #[serde(default)]
     pub open_children: Option<Vec<String>>,
+    /// Last end revision counted toward delivery progress for each tracked part.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_ends: Vec<(String, i64)>,
     #[serde(default)]
     pub delivered: Vec<String>,
     /// Directed messages presented with a synthesis round, awaiting response.created.

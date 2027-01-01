@@ -3585,12 +3585,24 @@ On drain release the local leases. After a crash the usual lease expiry
 allows a new epoch to confirm the same remote claim. Never restart a
 turn or reconstruct a submission from this wait.
 
-A person can start an ended part again while its parent still waits. Its
-earlier end is then no result. When the parent is about to continue and
-reads such a part as open, take back the mark on the local link together
-with its receipt and wait for the next end. Never fail the parent for it.
-A submission that waits for open parts uses the last move of each part in
-the same way.
+A person can start a failed part again. A higher-revision move to an
+open state retires the earlier end and its receipt in the signed event
+transaction. The part can receive messages again and appears in contacts
+under the usual checks. A later end has its own revision and supersedes
+an earlier pending or leased end even if it arrives before the restart.
+An earlier or repeated move cannot close the part again.
+
+The part rejoins the current round of a waiting parent, even if an interim
+turn has already seen the failure. A running parent with a synthesis round
+left waits for the new result when its turn settles. A restart leaves a
+sealed submission or an ended run alone. If a waiting parent reads a
+marked part as open, it schedules one durable delivery to check the part
+again. Delivery keeps the part open or records its new end.
+
+After an open-parts refusal, submission waits on the latest move of every
+tracked part. An organization records the last end revision that advanced
+its delivery window for each part separately from the set it tracks.
+
 A new worker schedules parents waiting for parts and later rounds
 (from round two) on `synthesis_due_at`, clearing `due_at` atomically.
 Workers that understand `synthesis_due_at` but predate the shared loop

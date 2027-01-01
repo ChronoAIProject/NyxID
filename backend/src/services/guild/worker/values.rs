@@ -294,6 +294,7 @@ pub(super) async fn start(
         checkpoint: None,
         decision: None,
         arguments: None,
+        communication_revision: row.communication_revision,
         children: vec![],
         directed: vec![],
         guidance: row.delivered.clone(),
