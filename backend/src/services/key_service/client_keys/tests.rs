@@ -53,6 +53,41 @@ async fn test_client(db: &Database, user: &str, services: Vec<String>) -> (Oauth
     (client, secret.unwrap())
 }
 
+pub(crate) async fn issue_for_service(
+    db: &Database,
+    user: &str,
+    service: &str,
+    renew: bool,
+) -> (String, String) {
+    let services = vec![service.to_owned()];
+    let (client, _) = test_client(db, user, services.clone()).await;
+    let create = Operation::Create(Box::new(Creation {
+        auth: crate::test_utils::test_auth_user(user),
+        selection: Selection {
+            name: "Tools".into(),
+            description: None,
+            scopes: "proxy read".into(),
+            services,
+            nodes: vec![],
+            platform: None,
+            rate_limit_per_second: None,
+            rate_limit_burst: None,
+        },
+        attempt: 1,
+        hash: hash_token("create"),
+    }));
+    let created = issued(execute(db, &client, create).await.unwrap());
+    if !renew {
+        return created;
+    }
+    let op = Operation::Renew {
+        id: created.0,
+        attempt: 1,
+        hash: hash_token("renew"),
+    };
+    issued(execute(db, &client, op).await.unwrap())
+}
+
 async fn attach_client(db: &Database, key: &str, client: &OauthClient) {
     let ownership = ClientOwnership {
         client_id: client.id.clone(),

@@ -1,6 +1,6 @@
 use super::*;
 
-pub(crate) async fn first_use(db: &Database, observed: &ApiKey) -> AppResult<()> {
+pub(crate) async fn first_use(db: &Database, observed: &ApiKey) -> AppResult<ApiKey> {
     transaction_service::run_db_only(db, &(db, observed), |tx, (db, observed)| {
         Box::pin(async move {
             let denied = || AppError::Unauthorized("Invalid API key".into());
@@ -17,9 +17,14 @@ pub(crate) async fn first_use(db: &Database, observed: &ApiKey) -> AppResult<()>
             let app = ownership(&current)?;
             fence_use(db, &current, tx).await?;
             if app.confirmed_at.is_some() {
-                return Ok(());
+                return Ok(current);
             }
-            confirm_use(db, tx, &current, at).await
+            confirm_use(db, tx, &current, at).await?;
+            db.collection::<ApiKey>(API_KEYS)
+                .find_one(doc! {"_id":&current.id})
+                .session(tx)
+                .await?
+                .ok_or_else(inconsistent)
         })
     })
     .await

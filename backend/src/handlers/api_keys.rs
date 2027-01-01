@@ -836,7 +836,7 @@ async fn enrich_api_keys_batch(
                 last_used_at: key.last_used_at.map(|dt| dt.to_rfc3339()),
                 expires_at: key.expires_at.map(|dt| dt.to_rfc3339()),
                 is_active: key.is_active,
-                created_at: key.created_at.to_rfc3339(),
+                created_at: key.issued_at().to_rfc3339(),
                 rotation_predecessor_id: key.rotation_predecessor_id.clone(),
                 state_version: key.state_version,
                 updated_at: key.updated_at.map(|value| value.to_rfc3339()),
@@ -2826,6 +2826,57 @@ mod tests {
                 .expect("insert api keys");
 
             (actor_id, org_id, personal_key_id, org_key_id)
+        }
+
+        #[tokio::test]
+        async fn list_and_detail_use_the_issue_time_of_app_keys() {
+            let f = key_service::client_keys::tests::Fixture::new().await;
+            let now = BsonDateTime::now().to_chrono();
+            let issued = now - chrono::Duration::hours(1);
+            let earlier = issued - chrono::Duration::hours(1);
+            let mut before = fixture_api_key("before", &f.user, "before");
+            before.created_at = earlier;
+            let mut after = fixture_api_key("after", &f.user, "after");
+            after.created_at = now;
+            f.db.collection::<ApiKey>(API_KEYS)
+                .insert_many([before, after])
+                .await
+                .unwrap();
+            crate::services::api_key_mutation_service::update_one(
+                &f.db,
+                doc! {"_id":&f.old.id},
+                doc! {"$set":{
+                    "created_at":BsonDateTime::from_chrono(now + chrono::Duration::days(1)),
+                    "client_ownership.issued_at":BsonDateTime::from_chrono(issued)
+                }},
+                None,
+            )
+            .await
+            .unwrap();
+            let state = test_app_state(f.db.clone());
+            let Json(list) = list_keys(
+                State(state.clone()),
+                test_auth_user(&f.user),
+                Query(ApiKeyListQuery::default()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                list.keys
+                    .into_iter()
+                    .map(|key| (key.id, key.created_at))
+                    .collect::<Vec<_>>(),
+                [
+                    ("after".to_owned(), now.to_rfc3339()),
+                    (f.old.id.clone(), issued.to_rfc3339()),
+                    ("before".to_owned(), earlier.to_rfc3339()),
+                ]
+            );
+            let Json(detail) = get_key(State(state), test_auth_user(&f.user), Path(f.old.id))
+                .await
+                .unwrap();
+            assert_eq!(detail.created_at, issued.to_rfc3339());
+            f.db.drop().await.unwrap();
         }
 
         #[tokio::test]

@@ -832,6 +832,9 @@ pub async fn list_api_keys(db: &mongodb::Database, user_id: &str) -> AppResult<V
         .await?;
 
     client_keys::retain_current(db, &mut keys, None).await?;
+    if keys.iter().any(|key| key.issued_at() != key.created_at) {
+        keys.sort_by_key(|key| std::cmp::Reverse(key.issued_at()));
+    }
     Ok(keys)
 }
 
@@ -1968,14 +1971,14 @@ pub(crate) async fn validate_api_key_for_channel(
     raw_key: &str,
     exact_channel_reply: bool,
 ) -> AppResult<(String, ApiKey, Option<String>)> {
-    let (user_id, key, credential_id) =
+    let (user_id, mut key, credential_id) =
         load_api_key_for_channel(db, raw_key, exact_channel_reply).await?;
     if key
         .client_ownership
         .as_ref()
         .is_some_and(|app| app.confirmed_at.is_none())
     {
-        client_keys::first_use(db, &key).await?;
+        key = client_keys::first_use(db, &key).await?;
     } else {
         client_keys::require_current(db, &key).await?;
     }
