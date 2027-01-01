@@ -148,21 +148,26 @@ fn peak_per_minute(
         (BillingMetric::SandboxDiskGibSeconds, sizing.disk_gib),
     ];
     let mut peak = Credits::ZERO;
+    let too_large = || invalid("The Sandbox size is too large to price for one minute");
     for card in cards {
         let mut minute = Credits::ZERO;
         for (metric, amount) in amounts {
-            let quantity = amount
-                .checked_mul(MINUTE_SECONDS)
-                .filter(|quantity| *quantity > 0)
-                .ok_or_else(|| invalid("The Sandbox size must be positive"))?;
+            if amount <= 0 {
+                return Err(invalid("The Sandbox size must be positive"));
+            }
+            let quantity = amount.checked_mul(MINUTE_SECONDS).ok_or_else(too_large)?;
             let price = card
                 .prices
                 .iter()
                 .find(|price| price.metric == metric)
                 .ok_or_else(super::pricing::invalid_price)?;
             let tax = taxes::snapshot(profile, &price.lago_metric_code)?.rate_percent;
-            let base = price.credits_per_unit.checked_mul(quantity)?;
-            minute = minute.checked_add(taxes::gross_ceiling(base, tax)?)?;
+            let base = price
+                .credits_per_unit
+                .checked_mul(quantity)
+                .map_err(|_| too_large())?;
+            let gross = taxes::gross_ceiling(base, tax).map_err(|_| too_large())?;
+            minute = minute.checked_add(gross).map_err(|_| too_large())?;
         }
         peak = peak.max(minute);
     }
@@ -173,7 +178,8 @@ fn peak_per_minute(
 /// seconds, and each part rounds the tax of each resource on its own.
 fn largest_fact(peak: Credits) -> AppResult<Credits> {
     let roundings = i128::from(MINUTE_SECONDS) * METRICS.len() as i128;
-    Ok(peak.checked_add(Credits::from_pico(roundings)?)?)
+    peak.checked_add(Credits::from_pico(roundings)?)
+        .map_err(|_| invalid("The prepaid buffer is too large"))
 }
 
 impl PublishPolicy {

@@ -200,8 +200,7 @@ impl Policies {
 
 #[tokio::test]
 async fn a_published_policy_selects_the_person_and_passes_the_unchanged_proof() {
-    let p = Policies::new("sandbox_policy_proof").await;
-    let db = &p.f.db;
+    let mut p = Policies::new("sandbox_policy_proof").await;
     let input = p.input().await;
     assert_eq!(
         input.streams,
@@ -227,43 +226,20 @@ async fn a_published_policy_selects_the_person_and_passes_the_unchanged_proof() 
     assert_eq!(history[0].buffer_credits, input.buffer_credits);
 
     // Usage from before the start has no effect, also when it arrives later.
-    let event = allocated_v2(&p.f.owner, &p.stream, digest(&p.opening));
-    let bytes = serde_json::to_vec(&event).unwrap();
-    p.accept(&bytes).await;
-    let statement = serde_json::to_vec(&completeness_statement(&event, &bytes)).unwrap();
-    sandbox_usage::completeness::accept(db, &p.producer, &statement)
-        .await
-        .unwrap();
-    p.validate().await;
+    let id = p.submit_usage().await;
+    let db = &p.f.db;
     let before = wallet(&p.f).await;
     assert!(p.billing.apply_sandbox_usage().await.is_err());
     let events = db.collection::<EventRecord>(EVENTS);
-    let id = event["event_id"].as_str().unwrap();
-    let row = events
-        .find_one(doc! {"event_id":id})
-        .await
-        .unwrap()
-        .unwrap();
+    let row = raw_event_status(&events, &id).await;
     assert_eq!(row.financial_status, FinancialStatus::Held);
     let applications = db.collection::<Document>(APPLICATIONS);
     assert_eq!(applications.count_documents(doc! {}).await.unwrap(), 0);
 
     // Let the start pass: move only the time of both records and of the price.
     // The reader then takes them exactly as they were published.
-    for collection in [POLICY_EPOCHS, PREPAID_POLICIES] {
-        db.collection::<Document>(collection)
-            .update_one(doc! {}, doc! {"$set":{"effective_at_ms":1000_i64}})
-            .await
-            .unwrap();
-    }
-    db.collection::<Document>(crate::models::sandbox_rate_card::COLLECTION_NAME)
-        .update_one(
-            doc! {"version":1},
-            doc! {"$set":{"effective_from":bson::DateTime::from_millis(0)}},
-        )
-        .await
-        .unwrap();
-    retry_raw_event(&p.f, id).await;
+    p.set_start(1, 1000).await;
+    retry_raw_event(&p.f, &id).await;
     assert!(p.billing.apply_sandbox_usage().await.unwrap());
     assert_eq!(applications.count_documents(doc! {}).await.unwrap(), 3);
     // Two seconds of usage, one of them before the start: 1256 units at 1e-8.
@@ -271,6 +247,51 @@ async fn a_published_policy_selects_the_person_and_passes_the_unchanged_proof() 
         wallet(&p.f).await.pending_lago_debits.pico() - before.pending_lago_debits.pico(),
         12_560_000
     );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn listing_a_stream_later_never_bills_its_earlier_usage() {
+    let mut p = Policies::new("sandbox_policy_late_stream").await;
+    let listed = Uuid::new_v4().to_string();
+    let mut opening = opening_event(&p.f.owner, &listed);
+    opening["sandbox_id"] = serde_json::json!("other-sandbox");
+    p.accept(&serde_json::to_vec(&opening).unwrap()).await;
+    let mut one = p.input().await;
+    assert_eq!(one.streams.len(), 2);
+    let omitted = one
+        .streams
+        .iter()
+        .find(|s| s.stream_id == p.stream)
+        .unwrap()
+        .clone();
+    one.streams.retain(|s| s.stream_id == listed);
+    p.publish(&one).await.unwrap();
+    p.set_start(1, 1000).await;
+    let id = p.submit_usage().await;
+    let db = &p.f.db;
+    let before = wallet(&p.f).await.pending_lago_debits;
+    let events = db.collection::<EventRecord>(EVENTS);
+    let applications = db.collection::<Document>(APPLICATIONS);
+    let assert_held = || async {
+        assert!(p.billing.apply_sandbox_usage().await.is_err());
+        let held = raw_event_status(&events, &id).await;
+        assert_eq!(held.financial_status, FinancialStatus::Held);
+        assert_eq!(held.hold_reason.as_deref(), Some("stream_missing"));
+        assert_eq!(applications.count_documents(doc! {}).await.unwrap(), 0);
+        assert_eq!(wallet(&p.f).await.pending_lago_debits, before);
+    };
+    assert_held().await;
+
+    // Keep the fence at the opening. The usage is after that position but
+    // ends at 2,000 ms, before the version that first includes this stream.
+    let mut two = p.input().await;
+    two.streams = one.streams;
+    two.streams.push(omitted);
+    assert_eq!(p.publish(&two).await.unwrap().version, 2);
+    p.set_start(2, 3000).await;
+    retry_raw_event(&p.f, &id).await;
+    assert_held().await;
     db.drop().await.unwrap();
 }
 
@@ -365,7 +386,7 @@ async fn each_unfit_publication_is_refused_with_its_own_reason_and_saves_nothing
     let minimum = good.buffer_credits;
     type Change = Box<dyn Fn(&mut PublishPolicy)>;
     let own = good.streams[0].clone();
-    let cases: [(&str, Change); 12] = [
+    let cases: [(&str, Change); 14] = [
         ("at least one", Box::new(|i| i.streams.clear())),
         (
             "or later",
@@ -409,6 +430,18 @@ async fn each_unfit_publication_is_refused_with_its_own_reason_and_saves_nothing
         ),
         ("history changed", Box::new(|i| i.expected_version = 1)),
         ("must be positive", Box::new(|i| i.sizing.disk_gib = 0)),
+        (
+            "size is too large",
+            Box::new(|i| i.sizing.cpu_millis = i64::MAX),
+        ),
+        (
+            "buffer is too large",
+            Box::new(|i| {
+                i.sizing.concurrent_sandboxes = u32::MAX;
+                i.sizing.reporting_lag_ms = u64::MAX;
+                i.sizing.memory_mib = 1_000_000;
+            }),
+        ),
     ];
     for (reason, change) in cases {
         let mut input = p.input().await;
@@ -429,6 +462,47 @@ async fn each_unfit_publication_is_refused_with_its_own_reason_and_saves_nothing
     assert_eq!(p.publish(&next).await.unwrap().version, 2);
     assert_eq!(p.records().await, [2, 2, 2]);
     p.f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn publication_requires_an_active_person_a_wallet_and_billable_usage() {
+    let p = Policies::new("sandbox_policy_eligibility").await;
+    let mut input = p.input().await;
+    let db = &p.f.db;
+    let mut measured = input.streams[0].clone();
+    measured.stream_id = Uuid::new_v4().to_string();
+    let mut event = opening_event(&p.f.owner, &measured.stream_id);
+    event["basis"] = serde_json::json!("measured");
+    event["metric_definition_version"] = serde_json::json!("measured-v1");
+    event["algorithm_version"] = serde_json::json!("binding-integral-half-even-v1");
+    event["source_refs"][0]["kind"] = serde_json::json!("measured_manifest");
+    event["opening"]["first_source"]["kind"] = serde_json::json!("measured_manifest");
+    event["opening"]["complete_lifecycle"] = serde_json::json!(false);
+    let bytes = serde_json::to_vec(&event).unwrap();
+    p.accept(&bytes).await;
+    measured.digest = digest(&bytes);
+    assert_eq!(p.preview().await.unwrap().streams, input.streams);
+    input.streams.push(measured);
+    p.refuses(&input, "does not carry billable usage").await;
+    input.streams.pop();
+
+    let users = db.collection::<Document>("users");
+    users
+        .update_one(doc! {"_id":&p.f.owner}, doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    p.refuses(&input, "active person").await;
+    users
+        .update_one(doc! {"_id":&p.f.owner}, doc! {"$set":{"is_active":true}})
+        .await
+        .unwrap();
+    db.collection::<Document>(WALLETS)
+        .delete_one(doc! {"owner_id":&p.f.owner})
+        .await
+        .unwrap();
+    p.refuses(&input, "no billing wallet").await;
+    assert_eq!(p.records().await, [0, 0, 0]);
+    db.drop().await.unwrap();
 }
 
 #[tokio::test]

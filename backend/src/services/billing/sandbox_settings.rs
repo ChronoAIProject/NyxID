@@ -273,12 +273,13 @@ pub fn minimum_prepaid_buffer(
         ));
     }
     let minutes = lag_ms.div_ceil(60_000) + stop_ms.div_ceil(60_000);
-    let minutes = i64::try_from(minutes).map_err(|_| crate::models::credits::CreditsError)?;
-    Ok(max_fact.max(
-        peak_per_minute
-            .checked_mul(i64::from(quota))?
-            .checked_mul(minutes)?,
-    ))
+    let too_large = || AppError::ValidationError("The prepaid buffer is too large".into());
+    let minutes = i64::try_from(minutes).map_err(|_| too_large())?;
+    let exposure = peak_per_minute
+        .checked_mul(i64::from(quota))
+        .and_then(|peak| peak.checked_mul(minutes))
+        .map_err(|_| too_large())?;
+    Ok(max_fact.max(exposure))
 }
 
 #[cfg(test)]
