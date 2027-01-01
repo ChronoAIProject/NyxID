@@ -649,7 +649,8 @@ impl WorkspaceFacts<'_> {
     }
 
     pub(crate) async fn team(&self) -> Result<Team> {
-        self.page("getTeam", &[("limit", 200)]).await
+        self.page("getTeam", &[("limit", "200"), ("may_start_for", "new")])
+            .await
     }
     // The team page limit includes departments. Fetch further pages only
     // for this display label, without widening the delegated GET scope.

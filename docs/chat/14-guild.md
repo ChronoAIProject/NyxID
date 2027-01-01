@@ -275,8 +275,9 @@ work or any other wait with 412 `changed`. For a time pause, send the
 current `paused_run_id` as `run_id` to `resumeWorkItem` without `If-Match`.
 For queued work with a future `not_before`, send only `{"not_before":null}`
 to `updateWorkItem` with the revision in `If-Match`. A hold by itself
-can be a short service delay. Read and return the item after success.
-It may still be queued behind another hold.
+can be a short service delay. Return the item from the successful write.
+It may still be queued behind another hold. A 409 `stale_fence` becomes
+412 `changed` so the page can refresh the item.
 
 Assignment, start, resume and cancellation take the revision shown when
 the person opens the action. On a compatible build send that revision
@@ -3364,9 +3365,10 @@ field reports what happened after the save.
 - `told` means the service accepted the message. Only `taken` confirms pickup.
   A receipt may add `effect`. The service woke the paused agent (`woken`),
   sent the message to a running agent (`told`), started it again
-  (`restarted`) or stored the message for the next start (`next_start`).
-  Omit other values. A new claim supplies the latest goal and pending
-  messages even when it continues a previous conversation.
+  (`restarted`) or saved the text without confirming a start (`next_start`).
+  The last effect can also follow a restart that left work held, waiting for
+  a decision or failed. Omit other values. A new claim supplies the latest
+  goal and pending messages even when it continues a previous conversation.
 - `not_told` means delivery is unconfirmed. Without a reason, a retry
   repeats the exact edit with the same key, revision and restart choice.
   When the active agent takes no messages and the person chose to continue,
@@ -4073,18 +4075,34 @@ Deleting the conversation removes its links without canceling external work.
 
 ### Wait facts
 
-`stuck_keys` covers the full workspace scan, including work beyond the
-displayed rows. A workspace-wide read scans up to five pages of 200 items
-and pages the displayed rows within that scan. A partial scan, search or
-restricted view cannot prove absence. Follow `next_cursor` for more. Each open
-row's `wait` reports the group, reason and any oldest dependency at the
-bottom of the chain (`waiting_on`). If the dependency is stuck,
-`waiting_on_stuck` gives its evidence without marking the parent.
-The row can include an agent, the current
-work key (`busy`), queue position and start time (`until`). The [Board](05-frontend-ui.md#board)
-uses the same rules for evidence and incomplete lists.
-`since` uses the ask or service start, or the last edit as a lower bound
-(`basis` is `ask`, `service`, `minimum` or `queue`).
-`stuck` names the evidence or is null. `action` and `by` describe what
-a planner can do on this item. The coordinator gains no right to wake
-or reassign work from this read.
+`stuck_keys` covers the workspace scan, including work beyond the displayed
+rows. A workspace-wide read scans up to five pages of 200 items and pages
+the displayed rows within that scan. A partial scan, search or restricted
+view cannot prove absence. Follow `next_cursor` for more. To fit the response
+budget, shorten `stuck_keys` before removing row details. Omit `wait` and
+`availability` last among those details. Report omissions with `partial`
+and `details_incomplete`.
+
+The private member view requests `may_start_for=new` on team and roster
+reads. An organization-owned coordinator omits that question. Unavailability
+can block pickup only for queued work awaiting its assignee. It never
+overrides a time pause, question, future start or review.
+
+Each open row's `wait` reports the group, reason and oldest dependency at
+the bottom of the chain (`waiting_on`). Compare full creation timestamps,
+then IDs. Unfamiliar waits and holds use `unknown`. If the dependency is
+stuck, `waiting_on_stuck` gives its evidence without marking the parent.
+A stuck service takes precedence over a question on that part for both
+reason and duration. `since` uses the ask or service start, or the last edit
+as a lower bound for waiting or queued work (`basis` is `ask`, `service`,
+`minimum` or `queue`). A working goal with `waits_for_parts` can still show
+the claim time. That timestamp proves neither elapsed wait nor missing parts.
+
+Only a capacity wait for an active agent holding other work (`busy`) can
+include a queue position. Count the complete agent queue held solely for
+capacity by descending priority, then creation time and ID. See the
+[Board](05-frontend-ui.md#board) for the evidence rules. The row can also
+include an agent and start time (`until`). `stuck` names the evidence or
+is null. Omit `action` and `by` on stopped workspaces, work in review,
+contracts and non-assignable steps. Otherwise they describe what a planner
+can do. The read grants no right to wake or reassign work.

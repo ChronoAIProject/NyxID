@@ -7401,7 +7401,9 @@ it("shows a goal as waiting while its agent only waits for the open parts", asyn
   await showBoard(true);
   expect(await lane("Waiting").findByRole("link", { name: "Task 1" })).toBeVisible();
   expect(await lane("Waiting").findByText(/^Waits for PR-2 .*in the queue/)).toBeVisible();
-  expect(within(lane("Waiting").getByRole("link", { name: "Task 7" }).closest("li")!).getByText(/No open parts/)).toBeVisible();
+  const goal = within(lane("Waiting").getByRole("link", { name: "Task 7" }).closest("li")!);
+  expect(goal.getByText("Waiting for plan parts")).toBeVisible();
+  expect(goal.queryByText(/No open parts|Paused for at least|Stuck/)).toBeNull();
   expect(lane("In progress").getByRole("link", { name: "Task 8" })).toBeVisible();
   expect(lane("In progress").queryByRole("link", { name: "Task 1" })).toBeNull();
 

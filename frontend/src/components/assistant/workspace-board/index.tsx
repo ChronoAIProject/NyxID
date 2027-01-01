@@ -218,11 +218,11 @@ export default function WorkspaceBoard({ board, refused, work, agents, departmen
       if (part) return fact.reason === "scheduled"
         ? t("Waits for {{part}}, which starts {{time}}", { part, time })
         : t("Waits for {{part}}, which waits until {{time}}", { part, time });
-      return fact.reason === "scheduled" ? t("Starts {{time}}", { time }) : t("Waits until {{time}}", { time });
+      return fact.reason === "scheduled" ? t("Work starts {{time}}", { time }) : t("Waits until {{time}}", { time });
     }
-    if (fact.reason === "capacity" && name) {
+    if (fact.reason === "capacity" && name && busy) {
       const line = position ? t("Number {{position}} in line at {{name}}", { position, name }) : t("In line at {{name}}", { name });
-      const queue = busy ? t("{{line}}, who is working on {{key}}", { line, key: busy }) : line;
+      const queue = t("{{line}}, who is working on {{key}}", { line, key: busy });
       return key ? t("Waits for {{key}} · {{reason}}", { key, reason: queue }) : queue;
     }
     if (!part) return fact.reason === "answer" ? "" : reason(source);

@@ -10,13 +10,15 @@ import { useWorkspaceChange, type Board } from "@/hooks/use-assistant-workspaces
 import { useUiTranslation, translateUi } from "@/i18n/use-ui-translation";
 import { ApiError } from "@/lib/api-error";
 import type { Action, Item } from "@/schemas/assistant_workspaces";
+import { isClosed } from "./workspace-board/model";
 
-export function deliveryText(result: string | undefined, t = translateUi) {
+export function deliveryText(result: string | undefined, t = translateUi, item?: Item) {
+  if (item && (isClosed(item) || item.waiting_for?.type === "decision")) return;
   switch (result) {
     case "effect:woken": return t("The agent can continue now with the new text.");
     case "effect:told": return t("The agent was sent the new text.");
     case "effect:restarted": return t("The agent started again with the new text.");
-    case "effect:next_start": return t("The agent will get the new text when it next starts.");
+    case "effect:next_start": return t("The new text was saved.");
   }
 }
 
@@ -108,7 +110,7 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
     setRecovery(undefined);
     setStart(item);
   }
-  const delivered = deliveryText(submit.data, t);
+  const delivered = deliveryText(submit.data, t, item);
   return <Dialog open={open} onOpenChange={next => {
     if (submit.isPending) return;
     if (!next && cannotHear) return close();

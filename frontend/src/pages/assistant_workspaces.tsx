@@ -1,4 +1,5 @@
 import { AgentSetup } from "@/components/assistant/workspace-agent-setup";
+import { canContinue } from "@/components/assistant/workspace-board/model";
 import { WorkspaceText } from "@/components/assistant/workspace-text";
 import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
 import { workspaceDraftKey } from "@/lib/assistant/search";
@@ -539,7 +540,8 @@ function BoardView({ board, refused, work, item, recurring, initial, workspace, 
   const canChange = guild && workspace.agent_changes && participant;
   const noAgents = agents.isSuccess && !agents.hasNextPage && !active.length;
   const [changed, setChanged] = useState("");
-  function onWorkChanged(current?: Item) {
+  function onWorkChanged(current?: Item | ApiError) {
+    if (current instanceof ApiError) return setChanged(problem(current));
     setChanged(current ? translateUi("This work has changed and its current status is {{state}}.", { state: label(workStatus(current)) })
       : translateUi("This work changed, but its current status couldn’t be loaded."));
   }
@@ -844,7 +846,7 @@ function waitFor(item: Item, picker: Picker) {
   const parts = workStatus(item) === "waiting" && item.waits_for_parts && !wait && label("children");
   const scheduled = item.status === "queued" && item.not_before && Date.parse(item.not_before) > Date.now() ? item.not_before : null;
   return [parts, wait && label(wait.type), wait?.reason && stopReason(wait.reason), wait?.until && date(wait.until),
-    scheduled && translateUi("Starts {{time}}", { time: date(scheduled) }),
+    scheduled && translateUi("Work starts {{time}}", { time: date(scheduled) }),
     ...item.holds.filter(h => h !== "not_before" || !scheduled).map(label)].filter(Boolean).join(" · ");
 }
 
@@ -900,7 +902,7 @@ function ItemLink({ board, item, picker, writable }: { board: Board; item: Item;
 }
 
 function canAssign(item: Item) {
-  return !item.contract && (!item.step || ["work", "review"].includes(item.step.kind));
+  return item.status !== "in_review" && !item.contract && (!item.step || ["work", "review"].includes(item.step.kind));
 }
 
 function Section({ title, query, empty, children, recent }: {
@@ -921,7 +923,8 @@ function ContinueNow({ board, item, revision, picker }: { board: Board; item: st
     <Button disabled={submit.isPending} onClick={() => submit.mutate({ kind: "continue_now", item, revision })}>
       {translateUi("Continue now")}
     </Button>
-    {submit.isError && <p role="alert" className={secondary}>{problem(submit.error)}</p>}
+    {submit.isError && !(submit.error instanceof ApiError && [403, 409, 412].includes(submit.error.status)) &&
+      <p role="alert" className={secondary}>{problem(submit.error)}</p>}
   </>;
 }
 
@@ -953,7 +956,7 @@ function ResumeWork({ board, item, run, picker }: { board: Board; item: Item; ru
 
 type Picker = {
   item?: string;
-  onWorkChanged: (item?: Item) => void;
+  onWorkChanged: (item?: Item | ApiError) => void;
   contact?: EscalationContact;
   waits: Wait[];
   workspace: WorkspaceInfo;
@@ -1081,7 +1084,7 @@ function Detail({ board, id, picker, writable, identity }: { board: Board; id: s
   const decision = useDecisionRelease(board, detail.isSuccess ? detail.data : undefined, workflows);
   const linked = selected.rows.find(q => q.id === ask);
   const rows = linked ? [linked, ...questions.rows.filter(q => q.id !== ask)] : questions.rows;
-  const now = useAskTime(rows.filter(q => q.state === "open" && q.to.type === "agent"));
+  const now = useAskTime(rows.filter(q => q.state === "open" && q.to.type === "agent"), detail.data?.not_before);
   const parts = useWorkspacePages({ ...request, view: "parts" }, schema.workItem);
   const runs = useWorkspacePages({ ...request, view: "runs" }, schema.run);
   const messages = useWorkspacePages({ ...request, view: "messages" }, schema.message);
@@ -1184,6 +1187,8 @@ function Detail({ board, id, picker, writable, identity }: { board: Board; id: s
         <WorkspaceEdit board={board} item={item} problem={problem}
           notice={!picker.manage && identity.isError ? <Feedback query={identity} /> : detail.isError && <Feedback query={detail} />}
           allowed={canPlan && open && item.status !== "archived" && !!item.revision && !!item.edit_work} />
+        {canPlan && canAssign(item) && item.revision && canContinue(item, now) &&
+          <ContinueNow board={board} item={item.id} revision={item.revision} picker={picker} />}
         {canPlan && canStart && <Change board={board} kind="start" item={item} target={id} restart={item.status === "failed"} picker={picker} current={item.assignee} />}
         {canPlan && canAssign(item) && ["queued", "backlog", "working"].includes(item.status) &&
           <Change board={board} kind="assign" item={item} target={id} picker={picker} current={item.assignee} working={item.status === "working"} />}

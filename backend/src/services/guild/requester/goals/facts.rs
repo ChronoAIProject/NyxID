@@ -1150,10 +1150,18 @@ pub(super) async fn read(
     Ok(data)
 }
 
-// Preserve item identity, status, assignee and pagination. The detail read
+// Preserve item identity, status and pagination. The detail read
 // can recover omitted notes without losing rows between page requests.
 fn fit(data: &mut Value) -> AppResult<()> {
     const BUDGET: usize = MAX_BYTES - 256;
+    if data.to_string().len() <= BUDGET {
+        return Ok(());
+    }
+    data["details_incomplete"] = json!(true);
+    data["partial"] = json!(true);
+    if let Some(keys) = data.get_mut("stuck_keys").and_then(Value::as_array_mut) {
+        keys.truncate(25);
+    }
     for keys in [
         &[
             "description",
@@ -1167,12 +1175,11 @@ fn fit(data: &mut Value) -> AppResult<()> {
         &["title", "asks", "dependencies", "waiting_for"][..],
         &["assigned_to", "not_before", "review"][..],
         &["belongs_to", "limits_reached"][..],
+        &["wait", "availability"][..],
     ] {
         if data.to_string().len() <= BUDGET {
             return Ok(());
         }
-        data["details_incomplete"] = json!(true);
-        data["partial"] = json!(true);
         for group in ["agents", "items"] {
             if let Some(rows) = data.get_mut(group).and_then(Value::as_array_mut) {
                 for row in rows {
@@ -1184,11 +1191,6 @@ fn fit(data: &mut Value) -> AppResult<()> {
                 }
             }
         }
-    }
-    if data.to_string().len() > BUDGET
-        && let Some(keys) = data.get_mut("stuck_keys").and_then(Value::as_array_mut)
-    {
-        keys.truncate(25);
     }
     // Keep at least the most urgent action even when its work is on another page.
     while data.to_string().len() > BUDGET {
@@ -1387,10 +1389,14 @@ async fn describe(
         limit: Some(200),
         ..Default::default()
     };
+    let check_start = match view {
+        View::Member(..) => true,
+        View::Agent(a) => {
+            a.giver != AgentOwner::Workspace && !detail && !closed && view.involves().is_none()
+        }
+    };
     let page = AgentQuery {
-        may_start_for: (matches!(view, View::Member(..))
-            || (!detail && !closed && view.involves().is_none()))
-        .then_some(StartFor::New),
+        may_start_for: check_start.then_some(StartFor::New),
         limit: Some(200),
         ..Default::default()
     };
@@ -1589,6 +1595,7 @@ async fn describe(
     Ok((
         data,
         waits::Sources {
+            stopped: view.info().stopped.is_some(),
             team,
             agents,
             asks: asks.items,

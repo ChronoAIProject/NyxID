@@ -1,9 +1,13 @@
 use super::*;
 use crate::services::guild::work_over;
-use guild_client::contract::runtime::StartObstacle;
+use guild_client::contract::{
+    runtime::{AgentState, StartObstacle},
+    work::Priority,
+};
 
 #[derive(Default)]
 pub(super) struct Sources {
+    pub stopped: bool,
     pub team: Option<Team>,
     pub agents: Option<Page<Agent>>,
     pub asks: Vec<Ask>,
@@ -47,6 +51,16 @@ fn bottom(start: usize, items: &[WorkItem], rows: &[Value]) -> usize {
 
 fn scheduled(item: &WorkItem, now: i64) -> bool {
     item.status == Status::Queued && item.not_before.is_some_and(|t| t.0.as_millisecond() > now)
+}
+
+fn queue_order(item: &WorkItem) -> (u8, guild_client::contract::common::Timestamp, &str) {
+    let rank = match item.priority {
+        Priority::Urgent => 0,
+        Priority::High => 1,
+        Priority::Normal => 2,
+        Priority::Low => 3,
+    };
+    (rank, item.created_at, item.id.as_str())
 }
 
 impl Sources {
@@ -132,7 +146,8 @@ impl Sources {
                 .filter(|t| now - t >= 3_600_000)
                 .map(|_| "holder_offline");
         }
-        if children(item, row)
+        if item.status == Status::Waiting
+            && children(item, row)
             && complete
             && self.asks_complete
             && self.ask(item).is_none()
@@ -147,6 +162,14 @@ impl Sources {
                 .any(|w| w.parent_id.as_ref() == Some(&item.id) && !work_over(w))
         {
             return Some("no_open_parts");
+        }
+        if item.status != Status::Queued
+            || scheduled(item, now)
+            || item.waiting_for.is_some()
+            || self.ask(item).is_some()
+            || item.holds.iter().any(|h| *h != Hold::Capacity)
+        {
+            return None;
         }
         match &item.assignee {
             Some(Assignee::Agent(id)) if self.availability(id).0 => Some("agent_unavailable"),
@@ -181,7 +204,7 @@ impl Sources {
             }
             let stuck = self.stuck(item, &rows[i], items, complete, now);
             if stuck.is_some() {
-                stuck_keys.push(&item.key);
+                stuck_keys.push(text(&item.key, 80));
             }
             if !visible.contains(&i) {
                 continue;
@@ -189,9 +212,14 @@ impl Sources {
             let j = if complete { bottom(i, items, rows) } else { i };
             let source = &items[j];
             let row = &rows[j];
-            let ask = self.ask(source);
+            let cause = if i == j {
+                stuck
+            } else {
+                self.stuck(source, row, items, complete, now)
+            };
+            let ask = self.ask(source).filter(|_| cause != Some("service_wait"));
             let service = row["service_wait"]["since"].as_str();
-            let reason = if ask.is_some() && stuck != Some("service_wait") {
+            let reason = if ask.is_some() {
                 "answer"
             } else if service.is_some() {
                 "service"
@@ -241,7 +269,7 @@ impl Sources {
                         .and_then(chrono::DateTime::from_timestamp_millis)
                 );
             }
-            if let Some(ask) = ask.filter(|_| stuck != Some("service_wait")) {
+            if let Some(ask) = ask {
                 if j != i {
                     wait["needs"] = json!(if matches!(ask.to, Party::Agent(_)) {
                         "agent"
@@ -254,9 +282,7 @@ impl Sources {
             } else if let Some(since) = service {
                 wait["since"] = json!(since);
                 wait["basis"] = json!("service");
-            } else if matches!(item.status, Status::Queued | Status::Waiting)
-                || children(item, &rows[i])
-            {
+            } else if matches!(item.status, Status::Queued | Status::Waiting) {
                 wait["since"] = json!(item.updated_at);
                 wait["basis"] = json!(if item.status == Status::Queued {
                     "queue"
@@ -265,8 +291,8 @@ impl Sources {
                 });
             }
             if j != i {
-                wait["waiting_on"] = json!(source.key);
-                if let Some(cause) = self.stuck(source, row, items, complete, now) {
+                wait["waiting_on"] = json!(text(&source.key, 80));
+                if let Some(cause) = cause {
                     wait["waiting_on_stuck"] = json!(cause);
                 }
             }
@@ -285,16 +311,20 @@ impl Sources {
                     wait["agent"] = json!(text(&member.name, 80));
                 }
                 if reason == "capacity"
+                    && cause.is_none()
+                    && member.state == AgentState::Active
+                    && member.enabled
                     && let Some(work) = member
                         .works_on
                         .iter()
                         .flatten()
                         .find(|w| w.work_item_id != source.id)
                 {
-                    wait["busy"] = json!(work.key);
+                    wait["busy"] = json!(text(&work.key, 80));
                 }
             }
             if queued
+                && wait["busy"].is_string()
                 && source.status == Status::Queued
                 && source.holds == [Hold::Capacity]
                 && assigned(source).is_some()
@@ -306,16 +336,22 @@ impl Sources {
                             && w.holds == [Hold::Capacity]
                             && assigned(w) == assigned(source)
                             && !work_over(w)
-                            && (w.created_at, w.id.as_str())
-                                < (source.created_at, source.id.as_str())
+                            && queue_order(w) < queue_order(source)
                     })
                     .count();
                 wait["position"] = json!(ahead + 1);
             }
-            if stuck.is_some()
-                || scheduled(item, now)
-                || (item.status == Status::Waiting
-                    && matches!(item.waiting_for, Some(WaitFor::Time { .. })))
+            let can_assign = !self.stopped
+                && item.status != Status::InReview
+                && item.contract.is_none()
+                && item.step.as_ref().is_none_or(|step| {
+                    matches!(json!(step.kind).as_str(), Some("work" | "review"))
+                });
+            if can_assign
+                && (stuck.is_some()
+                    || scheduled(item, now)
+                    || (item.status == Status::Waiting
+                        && matches!(item.waiting_for, Some(WaitFor::Time { .. }))))
             {
                 wait["action"] = json!(if stuck.is_some() {
                     "assign"

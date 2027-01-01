@@ -275,7 +275,7 @@ type LeaveReview = { workspace: string; organization: boolean };
 
 export function useWorkspaceChange(board: Session & { workspace?: string }, { leave, onGuidance, onConfirmed, onWorkChanged, editKey }: {
   editKey?: string;
-  onWorkChanged?: (current?: Item) => void;
+  onWorkChanged?: (current?: Item | ApiError) => void;
   leave?: LeaveReview;
   onGuidance?: (row: WorkspaceMessage) => void;
   onConfirmed?: (value: string | undefined) => void;
@@ -393,6 +393,9 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
     },
     onError: (error, action) => {
       if (action.kind === "leave") return;
+      if (action.kind === "continue_now" && error instanceof ApiError && [403, 409].includes(error.status)) {
+        onWorkChanged?.(error);
+      }
       if (onWorkChanged && error instanceof ApiError && error.status === 412 &&
         (action.kind === "start" || action.kind === "assign" || action.kind === "cancel" || action.kind === "resume" || action.kind === "continue_now")) {
         const request = { ...board, item: action.item, view: "item" as const };

@@ -201,6 +201,7 @@ impl Error {
             (422, "range_too_large") if matches!(context, Some(ResponseContext::WorkStats)) => {
                 "range_too_large"
             }
+            (409, "stale_fence") => return Self::Changed,
             (409, "already_answered") => "already_answered",
             (409, "open_children") => "open_children",
             (409, "invalid_state")
@@ -796,6 +797,8 @@ struct Item {
     due_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     not_before: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priority: Option<guild_client::contract::work::Priority>,
     #[serde(skip_serializing_if = "Option::is_none")]
     created_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2926,17 +2929,13 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
         }
         Action::ContinueNow { item, revision } => {
             let ws = ws.ok_or(Error::Invalid)?;
-            let read_item = async || {
-                let bytes = call(state, "getWorkItem", Some(ws), Some(Resource::Item(&item)))?
-                    .send(state, person)
-                    .await?;
-                let current: Item = parse(&bytes)?;
-                if current.id != item {
-                    return Err(Error::Unavailable);
-                }
-                Ok(current)
-            };
-            let current = read_item().await?;
+            let bytes = call(state, "getWorkItem", Some(ws), Some(Resource::Item(&item)))?
+                .send(state, person)
+                .await?;
+            let current: Item = parse(&bytes)?;
+            if current.id != item {
+                return Err(Error::Unavailable);
+            }
             if current.revision != Some(revision) || current.closed_at.is_some() {
                 return Err(Error::Changed);
             }
@@ -2982,8 +2981,11 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 .request
                 .header("Idempotency-Key", key.to_string())
                 .json(&body);
-            request.send(state, person).await?;
-            return Ok(json!({"ok":true,"item":read_item().await?}));
+            let updated: Item = parse(&request.send(state, person).await?)?;
+            if updated.id != item {
+                return Err(Error::Unavailable);
+            }
+            return Ok(json!({"ok":true,"item":updated}));
         }
         Action::Resume {
             item,

@@ -1230,8 +1230,10 @@ to tell the agent. When the page cannot confirm that the agent accepts
 messages, it explains that the next run gets the text if the agent cannot
 receive it now. Offer no new start when a person holds the run.
 The item and chat card show whether the service woke, notified or restarted
-the agent, or saved the message for its next start. An absent or unfamiliar
-`effect` keeps the usual save result.
+the agent. For `next_start`, they confirm only that the new text was saved.
+The work can still be held, need a decision or have failed. A refresh that
+shows closed work or a pending decision clears the delivery notice.
+An absent or unfamiliar `effect` keeps the usual save result.
 A live update with unchanged text advances the revision without a review.
 A 412 always shows the latest text beside the draft and ends any retry.
 
@@ -1828,26 +1830,39 @@ separates work that needs somebody, is stuck, waits for other work or
 waits for a time.
 
 Before filtering, follow the oldest open part or blocker to its own reason.
-Stop at a cycle or incomplete list. Backlog counts as open. Use the existing
-work, question, agent and team reads. Count only the agent’s queued items
-held solely for capacity, in creation order, once that list is complete.
-Name the work the team says the agent holds. Use the question or service
-start for elapsed time. The last edit gives only a minimum time paused or
-in the queue. A future start or time pause offers **Continue now** to a
+Compare creation times at full precision and break ties by work ID. Stop at
+a cycle or incomplete list. Backlog counts as open. An unfamiliar wait or
+hold reads **Unknown**. A part stuck on a service explains its parent's wait
+and supplies the service start time even if the part also has an open question.
+
+Use the existing work, question, agent and team reads. The board and private
+member view request `may_start_for=new` for offline evidence. Only a capacity
+wait for an active agent who holds other work gets a queue number. Count
+work held solely for that agent's capacity, highest priority first, then
+creation time and ID. Omit the number when the queue or priority is unknown.
+Show the current work key when available.
+
+Use the question or service start for elapsed time. The last edit gives a
+lower bound for queued or waiting work. For a working goal marked
+`waits_for_parts`, it can date the claim. Without a separate wait time
+show neither a duration nor a missing-parts warning. On the board and item
+page, a future queued start or time pause offers **Continue now** to a
 planner. A scheduled hold without a start time keeps the short label.
+Show a refusal above the cards so it survives a refresh.
 
-Mark **Stuck** in any open column only with the evidence below. A partial
-list cannot prove absence. Offer **Give it to somebody else** through the
-assignment dialog and tell other readers who can act.
+Mark **Stuck** only with the evidence below. A partial list cannot prove
+absence. For example, the first 30 agents can omit a removed assignee.
+The page stays silent without evidence. Offer **Give it to somebody else**
+through the assignment dialog only for assignable work outside review.
 
-- A wait for parts has no open parts, hold, scheduled time or question
-  and the last edit was over five minutes ago.
+- A waiting item has waited for parts for over five minutes since its last
+  edit, with no open parts, hold, scheduled time or question.
 - A service has waited over an hour, or a running agent has an explicit
   offline obstacle and was last seen at least an hour ago. Last seen alone
   never establishes absence.
-- The assigned agent was removed, switched off or explicitly offline,
-  or every agent in the department is unavailable for those reasons
-  and no person belongs to the department.
+- Queued work awaits pickup by a removed, switched-off or explicitly offline
+  agent, or by a department with no person and no available agent. A future
+  start, question or other wait keeps its own reason.
 
 A work change refreshes the current status list and the working list.
 A move also refreshes the previous status list. When the last part closes,

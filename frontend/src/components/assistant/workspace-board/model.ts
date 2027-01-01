@@ -18,8 +18,12 @@ export function latest(rows: Item[]) {
   return items;
 }
 
+export function isClosed(item: Item) {
+  return !!item.closed_at || closed.has(item.status);
+}
+
 export function columnOf(item: Item, needsMe: boolean): Column {
-  if (item.closed_at || closed.has(item.status)) return "done";
+  if (isClosed(item)) return "done";
   if (needsMe) return "you";
   if (item.local_working) return "working";
   switch (item.status) {
@@ -84,21 +88,39 @@ export type WaitFacts = {
   action: "continue_now" | "assign" | null;
 };
 
+const fraction = (time?: string | null) => Number("0." + (time?.match(/\.(\d+)/)?.[1] ?? "0"));
+
 function created(a: Item, b: Item) {
-  return Date.parse(a.created_at ?? "") - Date.parse(b.created_at ?? "") || a.id.localeCompare(b.id);
+  return Date.parse(a.created_at ?? "") - Date.parse(b.created_at ?? "") ||
+    fraction(a.created_at) - fraction(b.created_at) || a.id.localeCompare(b.id);
 }
 
 const children = (item: Item) => item.waiting_for?.type === "children" || !!item.waits_for_parts;
 const assigned = (item: Item) => item.assignee?.type === "agent" ? item.assignee.id : undefined;
 const capacity = (item: Item) => item.status === "queued" && item.holds.length === 1 && item.holds[0] === "capacity";
 
-function canContinue(item: Item, now: number) {
+export function canContinue(item: Item, now: number) {
   return !item.closed_at && (item.status === "waiting" && item.waiting_for?.type === "time" ||
     item.status === "queued" && Date.parse(item.not_before ?? "") > now);
 }
 
+function waitReason(item: Item, scheduled: boolean) {
+  if (item.service_wait) return "service";
+  if (scheduled) return "scheduled";
+  if (children(item)) return "children";
+  if (item.waiting_for) {
+    const kind = item.waiting_for.type;
+    return ["time", "asks", "authorization", "decision"].includes(kind) ? kind : "unknown";
+  }
+  if (item.holds.includes("blocked")) return "blocked";
+  if (item.holds.includes("not_before")) return "scheduled";
+  const hold = item.holds[0];
+  if (hold === undefined) return item.status;
+  return ["capacity", "unrouted", "limit"].includes(hold) ? hold : "unknown";
+}
+
 export function waitFacts(items: Item[], asks: Wait[], pages: Team[], agents: Agent[], complete: Completeness, now: number) {
-  const open = items.filter(i => !i.closed_at && !closed.has(i.status)).sort(created);
+  const open = items.filter(i => !isClosed(i)).sort(created);
   const rows = new Map(open.map(i => [i.id, i]));
   const parts = new Map<string, Item>();
   for (const row of open) if (row.parent_id && !parts.has(row.parent_id)) parts.set(row.parent_id, row);
@@ -108,14 +130,20 @@ export function waitFacts(items: Item[], asks: Wait[], pages: Team[], agents: Ag
   const directory = new Map(agents.map(a => [a.id, a]));
   const held = claims(pages);
   const departments = new Map(pages.flatMap(p => p.departments).map(d => [d.id, d]));
-  const queues = new Map<string, number>();
+  const queues = new Map<string, Item[]>();
   const positions = new Map<string, number>();
   if (complete.queued) for (const row of open) {
     const agent = assigned(row);
     if (!agent || !capacity(row)) continue;
-    const position = (queues.get(agent) ?? 0) + 1;
-    queues.set(agent, position);
-    positions.set(row.id, position);
+    const queue = queues.get(agent) ?? [];
+    queue.push(row);
+    queues.set(agent, queue);
+  }
+  const priorities = ["urgent", "high", "normal", "low"];
+  const rank = (row: Item) => priorities.indexOf(row.priority ?? "");
+  for (const queue of queues.values()) {
+    if (queue.some(row => rank(row) < 0)) continue;
+    queue.sort((a, b) => rank(a) - rank(b)).forEach((row, i) => positions.set(row.id, i + 1));
   }
 
   function bottom(start: Item) {
@@ -156,9 +184,11 @@ export function waitFacts(items: Item[], asks: Wait[], pages: Team[], agents: Ag
         .filter((s): s is string => !!s);
       return seen.length && seen.every(at => age(at) >= 3_600_000) ? "holder_offline" : null;
     }
-    if (children(item) && complete.open && complete.asks && !parts.has(item.id) && !questions.has(item.id) &&
+    if (item.status === "waiting" && children(item) && complete.open && complete.asks && !parts.has(item.id) && !questions.has(item.id) &&
         !item.holds.length && !item.local_wait && !item.approval_review && !item.approval_owner && !item.service_wait &&
         (!item.waiting_for || item.waiting_for.type === "children") && !item.waiting_for?.until && !item.not_before && age(item.updated_at) > 300_000) return "no_open_parts";
+    if (item.status !== "queued" || canContinue(item, now) || item.waiting_for || questions.has(item.id) ||
+        item.holds.some(hold => hold !== "capacity")) return null;
     const agent = assigned(item);
     if (agent && unavailable(agent)) return "agent_unavailable";
     if (item.assignee?.type === "department" && complete.team) {
@@ -172,24 +202,25 @@ export function waitFacts(items: Item[], asks: Wait[], pages: Team[], agents: Ag
   const facts = new Map<string, WaitFacts>();
   for (const item of open) {
     const source = bottom(item);
-    const ask = questions.get(source.id)?.slice().sort((a, b) => age(b.created_at) - age(a.created_at))[0];
+    const stuck = evidence(item);
+    const cause = source === item ? stuck : evidence(source);
+    const ask = cause === "service_wait" ? undefined : questions.get(source.id)?.slice().sort((a, b) => age(b.created_at) - age(a.created_at))[0];
     const schedule = source.status === "queued" && canContinue(source, now);
     const until = schedule ? source.not_before : source.waiting_for?.until;
-    const stuck = evidence(item);
-    const reason = ask && stuck !== "service_wait" ? "answer" : source.service_wait ? "service" : schedule ? "scheduled" :
-      children(source) ? "children" : source.waiting_for?.type ?? (source.holds.includes("blocked") ? "blocked" :
-      source.holds.includes("not_before") ? "scheduled" : source.holds[0] ?? source.status);
+    const reason = ask ? "answer" : waitReason(source, schedule);
     const group = stuck ? "stuck" : source !== item ? "work" :
       reason === "time" || reason === "scheduled" ? "time" :
       ["answer", "asks", "authorization", "decision", "in_review", "unrouted"].includes(reason) ? "people" : "work";
-    const timed = ask?.created_at && stuck !== "service_wait" ? { since: ask.created_at, basis: "ask" as const } :
+    const timed = ask?.created_at ? { since: ask.created_at, basis: "ask" as const } :
       source.service_wait ? { since: source.service_wait.since, basis: "service" as const } :
       item.status === "queued" ? { since: item.updated_at, basis: "queue" as const } :
-      item.status === "waiting" || children(item) ? { since: item.updated_at, basis: "minimum" as const } : {};
-    const busy = reason === "capacity" ? team.get(assigned(source) ?? "")?.work?.find(w => w.id !== source.id)?.key : undefined;
+      item.status === "waiting" ? { since: item.updated_at, basis: "minimum" as const } : {};
+    const member = team.get(assigned(source) ?? "");
+    const busy = reason === "capacity" && !cause && member?.state === "active" && member.enabled
+      ? member.work?.find(w => w.id !== source.id)?.key : undefined;
     facts.set(item.id, { group, reason, source, waiting_on: source === item ? null : source.key, until: until ?? null,
-      waiting_on_stuck: source === item ? null : evidence(source),
-      ...timed, position: positions.get(source.id), busy, stuck,
+      waiting_on_stuck: source === item ? null : cause,
+      ...timed, position: busy ? positions.get(source.id) : undefined, busy, stuck,
       action: stuck ? "assign" : canContinue(item, now) ? "continue_now" : null });
   }
   return facts;

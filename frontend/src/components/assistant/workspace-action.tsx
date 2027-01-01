@@ -252,6 +252,13 @@ export function WorkspaceLifecycle({ board, workspace }: { board: Board; workspa
     operation={workspace.state === "archived" ? "restore" : "archive"} />;
 }
 
+function EditNotice({ board, item, result }: { board: Board; item: string; result: string }) {
+  const { t } = useCardTranslation();
+  const current = useWorkspaceRead({ ...board, view: "item", item }, workItem, { enabled: false });
+  const message = deliveryText(result, t, current.data);
+  return message ? <p role="status">{message}</p> : null;
+}
+
 function EditDelivery({ board, edit, editKey, result }: {
   board: Board; edit: NonNullable<Review["edit"]>; editKey: string; result: "cannot_hear" | "not_told";
 }) {
@@ -263,8 +270,7 @@ function EditDelivery({ board, edit, editKey, result }: {
     else if (outcome === "told" || outcome === "none") toast.dismiss(editKey);
   } });
   const outcome = retry.data ?? result;
-  const notice = deliveryText(outcome, t);
-  if (notice) return <p role="status">{notice}</p>;
+  if (outcome.startsWith("effect:")) return <EditNotice board={board} item={edit.item} result={outcome} />;
   if (outcome === "told" || outcome === "none") return null;
   if (retry.error instanceof ApiError && retry.error.status === 412) return <Outcome error={retry.error} />;
   const restart = edit.restart || outcome === "cannot_hear" || (retry.variables?.kind === "edit_work" && retry.variables.restart);
@@ -283,9 +289,10 @@ function EditDelivery({ board, edit, editKey, result }: {
 function Done({ row, session, editKey, result }: { row: z.infer<typeof preview>; session: Session; editKey?: string; result?: string }) {
   const { t } = useCardTranslation();
   if (row.operation === "edit_work" && row.edit) {
-    const notice = deliveryText(result, t);
-    return <>{notice && <p>{notice}</p>}{editKey && (result === "cannot_hear" || result === "not_told") &&
-      <EditDelivery board={{ ...session, workspace: row.workspace }} edit={row.edit} editKey={editKey} result={result} />}
+    const board = { ...session, workspace: row.workspace };
+    return <>{result?.startsWith("effect:") && <EditNotice board={board} item={row.edit.item} result={result} />}
+      {editKey && (result === "cannot_hear" || result === "not_told") &&
+      <EditDelivery board={board} edit={row.edit} editKey={editKey} result={result} />}
       <Link to="/assistant/workspaces" search={{ workspace: row.workspace, item: row.edit.item }}>{t("Open work")}</Link>
     </>;
   }
