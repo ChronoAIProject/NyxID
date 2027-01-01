@@ -136,9 +136,10 @@ pub(super) async fn execution_result(
         return;
     }
     match execution {
-        Ok(mcp_service::McpToolExecutionOutcome::ProviderUnreachable(_)) => {
-            finish(Disposition::NotSent)
-        }
+        Ok(
+            mcp_service::McpToolExecutionOutcome::ProviderUnreachable(_)
+            | mcp_service::McpToolExecutionOutcome::ProgramPreDispatchError(_),
+        ) => finish(Disposition::NotSent),
         Err(error)
             if CALL
                 .with(|slot| matches!(slot.borrow().result.disposition, Disposition::NotSent)) =>

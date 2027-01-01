@@ -43,6 +43,53 @@ fn required_provider_connection_outcomes_are_typed_and_pre_dispatch() {
 }
 
 #[test]
+fn proven_program_refusal_clears_only_its_own_workspace_change() {
+    use ServiceToolStage::*;
+    for (error, stage, code) in [
+        (
+            AppError::ChannelPlatformError("private".into()),
+            ConnectionUnavailable,
+            "channel_platform_error",
+        ),
+        (
+            AppError::Conflict("private".into()),
+            InvalidRequest,
+            "conflict",
+        ),
+        (
+            AppError::AssistantModelAuthorityChanged,
+            PolicyRefusal,
+            "authority_changed",
+        ),
+        (AppError::MachineTurnStopped, PolicyRefusal, "turn_stopped"),
+        (
+            AppError::Internal("private".into()),
+            TransportUnreachable,
+            "execution_failed",
+        ),
+        (
+            AppError::NodeProxyTimeout,
+            TransportUnreachable,
+            "node_proxy_timeout",
+        ),
+        (
+            AppError::PoolAttemptTransport(PoolAttemptTransportKind::Timeout),
+            TransportUnreachable,
+            "execution_failed",
+        ),
+    ] {
+        let (ordinary, _) = classify_app_error(&error);
+        assert!(!workspace_action_settled(
+            false,
+            Some(&build(ordinary, None, None, None, None))
+        ));
+        assert_eq!(classify_program_pre_dispatch(&error), (stage, code));
+        let outcome = build(stage, None, Some(code), None, None);
+        assert!(workspace_action_settled(false, Some(&outcome)));
+    }
+}
+
+#[test]
 fn workspace_action_needs_a_confirmed_result_or_an_unsent_request() {
     use ServiceToolStage::*;
     assert!(workspace_action_settled(true, None));

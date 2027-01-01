@@ -6603,6 +6603,9 @@ pub enum McpToolExecutionOutcome {
     },
     ProviderOutcomeUnknown(AppError),
     ProviderUnreachable(AppError),
+    /// Proven unsent for the program journal. Keep the ordinary application
+    /// error for activity classification, even after entering forwarding.
+    ProgramPreDispatchError(AppError),
 }
 
 impl McpToolExecutionOutcome {
@@ -6611,7 +6614,8 @@ impl McpToolExecutionOutcome {
             Self::Response(response) => Ok(response),
             Self::ProviderResponseBodyError { error, .. }
             | Self::ProviderOutcomeUnknown(error)
-            | Self::ProviderUnreachable(error) => Err(error),
+            | Self::ProviderUnreachable(error)
+            | Self::ProgramPreDispatchError(error) => Err(error),
         }
     }
 }
@@ -7128,7 +7132,7 @@ where
 /// transport has excluded dispatch for every attempt, including fallbacks.
 fn pre_dispatch_error(error: AppError) -> AppResult<McpToolExecutionOutcome> {
     if super::service_tool_outcome::program_active() {
-        Ok(McpToolExecutionOutcome::ProviderUnreachable(error))
+        Ok(McpToolExecutionOutcome::ProgramPreDispatchError(error))
     } else {
         Err(error)
     }

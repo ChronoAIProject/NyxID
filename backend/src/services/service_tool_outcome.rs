@@ -500,6 +500,31 @@ pub fn unknown_error_code(error: &AppError) -> &'static str {
     }
 }
 
+/// Only for a sender-confirmed program refusal. A stop or an unknown outcome
+/// would leave the workspace change open despite proof of non-dispatch.
+pub(crate) fn classify_program_pre_dispatch(error: &AppError) -> (ServiceToolStage, &'static str) {
+    use ServiceToolStage::*;
+    match error {
+        AppError::InvocationDiagnostic { source, .. }
+        | AppError::BillingRecoveryWaiting { source }
+        | AppError::BillingRecoveryFailed { source, .. }
+        | AppError::RefreshRefused { source, .. } => classify_program_pre_dispatch(source),
+        AppError::Conflict(_) => (InvalidRequest, "conflict"),
+        AppError::ChannelPlatformError(_) => (ConnectionUnavailable, "channel_platform_error"),
+        _ => match classify_app_error(error) {
+            known @ (
+                PolicyRefusal | InvalidRequest | ConnectionUnavailable | TransportUnreachable,
+                _,
+            ) => known,
+            (TurnStopped, code) => (PolicyRefusal, code),
+            (TransportUnknown, "provider_outcome_unknown") | (Downstream | ResponseBody, _) => {
+                (TransportUnreachable, "execution_failed")
+            }
+            (TransportUnknown, code) => (TransportUnreachable, code),
+        },
+    }
+}
+
 /// Classify a non-transport `AppError` returned while resolving, admitting, or
 /// dispatching a service tool call.
 pub fn classify_app_error(error: &AppError) -> (ServiceToolStage, &'static str) {
