@@ -356,6 +356,8 @@ approval.
 * For a v2 background proposal the handler reads the original credential's
   receipt and projects the ordinary tool content, including verified media.
   Assistant proposals (v1, v3, v4 and v5) use the bound chat receipt.
+  Concurrent polls can read the same receipt, but only the poll that
+  acquires the resume lease can attach its image to the turn.
   Private programs consume the complete business body through the same
   content conversion as a direct call. The separate human sentence remains
   on the card. A fully received HTTP 202 answers the program with the

@@ -24,6 +24,7 @@ struct Stored {
     decision: Option<rules::Decision>,
     receipt: Option<Reply>,
     polls: usize,
+    projections: usize,
     disable_at_mark: bool,
     advance_at_mark: u64,
     advance_at_prepare: u64,
@@ -113,6 +114,12 @@ impl Journal for Script {
         Ok(w.clone())
     }
     async fn resume(&self, _: &Program, _: &Data, w: &Wait) -> Result<Selected<()>> {
+        // Both polls have read the same decision. Only one obtains the lease.
+        if let Some(barrier) = &self.barrier
+            && !barrier.wait().await.is_leader()
+        {
+            return Err(Failure("run_busy"));
+        }
         self.write(|s| {
             assert!(s.wait.take().is_some());
             let p = &mut s.history.prepared[w.position as usize - 1];
@@ -254,12 +261,19 @@ impl Tools<()> for Script {
             read: req.name == "task-board__read",
         })
     }
-    async fn decision(&self, _: &Pending) -> Result<Resolution> {
+    async fn decision(&self, _: &Pending) -> Result<Resolution<'_>> {
+        use futures::FutureExt;
         let mut s = self.row.lock().unwrap();
         s.polls += 1;
         Ok(Resolution {
             decision: s.decision.unwrap_or(rules::Decision::Pending),
-            receipt: s.receipt.clone(),
+            receipt: s.receipt.clone().map(|value| {
+                async move {
+                    self.row.lock().unwrap().projections += 1;
+                    value
+                }
+                .boxed()
+            }),
         })
     }
     async fn call(&self, _: &(), p: &Prepared, active: ActiveTime) -> Reply {
@@ -792,6 +806,39 @@ async fn approved_read_counts_later_buffered_answers_before_replay() {
             .iter()
             .all(|e| matches!(e, Entry::Ask(_)))
     );
+}
+
+#[tokio::test]
+async fn only_the_resuming_poll_projects_the_kept_image() {
+    let mut s = Script::default();
+    let source = "return await nyx.task_board.read({})";
+    s.row.lock().unwrap().replies.push(pending(true));
+    assert_eq!(s.execute(source).await["status"], "waiting");
+    {
+        let mut row = s.row.lock().unwrap();
+        row.decision = Some(rules::Decision::Approved);
+        row.receipt = Some(Reply::Known(Ok(
+            Data::new(&json!("image attached")).unwrap()
+        )));
+    }
+    s.barrier = Some(tokio::sync::Barrier::new(2));
+    let (a, b) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(s.execute(source), s.execute(source))
+    })
+    .await
+    .unwrap();
+    let (winner, loser) = if a["error"] == "run_busy" {
+        (b, a)
+    } else {
+        (a, b)
+    };
+    assert_eq!(loser["error"], "run_busy");
+    assert_eq!(winner["value"], "image attached");
+    assert_eq!(s.execute(source).await["value"], winner["value"]);
+    let row = s.row.lock().unwrap();
+    assert_eq!(row.sent, [1]);
+    assert_eq!(row.polls, 2);
+    assert_eq!(row.projections, 1);
 }
 
 #[tokio::test]

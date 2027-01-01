@@ -305,9 +305,10 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                         self.tools.live().await?;
                         let s = self.journal.resume(&program, &data, &wait).await?;
                         if state == State::Receipt {
-                            let receipt = resolution
-                                .receipt
-                                .unwrap_or_else(|| Reply::Failed(answer::failed(None)));
+                            let receipt = match resolution.receipt {
+                                Some(project) => project.await,
+                                None => Reply::Failed(answer::failed(None)),
+                            };
                             let mut counts = wait.counts;
                             counts.changes += u32::from(!wait.read);
                             let position = wait.position;
