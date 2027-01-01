@@ -47,8 +47,8 @@ once into a private directory. It runs [Verus](../scripts/verify-programs.sh) wi
 compares the source inventory with the whole-module report. Each control
 changes executable code inside one function. Both sides of the edit exclude
 attributes, contracts, comments, specification functions and proof blocks.
-The new text adds no import, attribute, item, variable, early exit or macro
-other than `matches!`. A repeated key in the control file is refused.
+The new text adds no import, attribute, item, further `let`, early exit or
+macro other than `matches!`. A repeated key in the control file is refused.
 OpenChrono runs one named control at a time on the snapshot. The check
 compares the verified IDs with the private list before printing the summary.
 Verus must report the expected
@@ -101,6 +101,9 @@ commands also require shasum and unzip. `rules` requires Bash and ripgrep.
    the executable body. Use `replace` to introduce a mistake such as rejecting
    an exact fit. Leave the contract intact. Set `expect_output` to the Verus
    diagnostic, for example `postcondition not satisfied`.
+   These text rules cannot tell a harmless rewrite from a mistake. The
+   reviewer of a new or changed control confirms that the edited code gives a
+   wrong result for at least one input.
 4. For a lemma, change executable code in the same file and name the unchanged
    lemma as `function`. Run `scripts/prove` and check the rejected IDs and
    unchallenged names. Run `scripts/rules` to check the dependency boundaries.

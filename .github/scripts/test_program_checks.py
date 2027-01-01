@@ -142,6 +142,21 @@ class ProgramChecks(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(SystemExit, f"Duplicate key in {path.name}: {key}"):
                 proofs.read_controls(path)
 
+    def test_both_readers_of_the_control_list_refuse_a_repeated_key(self):
+        text = '{"proof_controls": [{"id": "a"}], "proof_controls": []}'
+        for crate in ("list/crate", CRATE):
+            (self.work / crate / "src").mkdir(parents=True)
+            (self.work / crate / "proof-controls.json").write_text(text)
+        (self.work / "copy").mkdir()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.work)
+        prove = runpy.run_path(str(SCRIPTS / "prove"))["prove"]
+        for name, read in [("challenge", lambda: proofs.challenge(self.work / "list")),
+                           ("prove", lambda: prove(self.work / "copy/openchrono"))]:
+            with self.subTest(name=name), patch("subprocess.run", side_effect=AssertionError("ran a tool")), \
+                    self.assertRaisesRegex(SystemExit, "Duplicate key in proof-controls.json: proof_controls"):
+                read()
+
     def test_equal_count_wrong_name_is_rejected(self):
         with self.assertRaisesRegex(SystemExit, "different"):
             self.prove(incorrect_id=True)
