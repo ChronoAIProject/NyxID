@@ -389,6 +389,12 @@ async fn mount_spec(t: &Test, url: &str) {
 }
 
 async fn program_image(t: &Test, input: &Value) -> Value {
+    let out = program_image_result(t, input).await;
+    assert_eq!(out["status"], "done", "{out}");
+    out["value"].clone()
+}
+
+async fn program_image_result(t: &Test, input: &Value) -> Value {
     use super::service_tool_outcome_tests::programs_tests::{chat_key, enable, run};
     enable(&t.f).await;
     let key = chat_key(&t.f).await;
@@ -420,13 +426,37 @@ async fn program_image(t: &Test, input: &Value) -> Value {
         args["run"] = out["run"].clone();
         out = invoke(args.clone()).await;
     }
-    assert_eq!(out["status"], "done", "{out}");
-    if out["changes"] == 1 {
+    if out["error"] == "outcome_unknown" {
+        // The draft is no longer ready. A fresh call can only read its receipt.
+        args["run"] = json!("new");
+        let blocked = invoke(args).await;
+        assert_eq!(blocked["error"], "call_failed", "{blocked}");
+        assert_eq!(blocked["changes"], 0);
+    } else if out["changes"] == 1 {
         let replay = invoke(args).await;
         assert_eq!(replay["repeated"], true, "{replay}");
         assert_eq!(replay["value"], out["value"]);
     }
-    out["value"].clone()
+    out
+}
+
+#[tokio::test]
+async fn program_ambiguous_publication_keeps_the_claim() {
+    for status in [409, 423] {
+        let t = setup("program_image_unknown", true, status, None).await;
+        let draft = call(&t, t.input.clone(), true).await;
+        let input = publish_input(&t, &draft);
+        let out = Box::pin(program_image_result(&t, &input)).await;
+        assert_eq!(out["error"], "outcome_unknown", "{out}");
+        assert_eq!(out["changes"], 1);
+        let runs =
+            t.f.state
+                .db
+                .collection::<bson::Document>(crate::models::mcp_program_run::RUNS);
+        assert_eq!(runs.count_documents(doc! {
+            "_id":out["run"].as_str().unwrap(),"state":"unknown","operation_digest":{"$type":"string"}
+        }).await.unwrap(), 1);
+    }
 }
 
 async fn ready_image(action: &str) {

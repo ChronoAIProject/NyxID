@@ -955,7 +955,7 @@ async fn service_tool_content(
     bool,
     Option<crate::models::assistant_conversation::ToolFailure>,
 ) {
-    if response.is_policy_refusal() {
+    if response.is_policy_refusal() || response.is_lark_refusal() {
         return (
             vec![serde_json::json!({ "type": "text", "text": response.text })],
             true,

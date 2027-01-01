@@ -79,6 +79,8 @@ impl Store<'_> {
             Some(2) => "v2",
             Some(3) => "v3",
             Some(4 | 5) => "v4",
+            // A newer replica can still settle an unfamiliar proposal.
+            Some(v) if u32::try_from(v).is_ok() => return Ok(Verdict::Pending),
             _ => return Ok(Verdict::Unknown),
         };
         let Ok(p) = e.get_document(name) else {

@@ -6208,17 +6208,9 @@ pub(crate) fn execute_tool_response_with_outcome<'a>(
             McpToolExecutionOutcome::Response(response) => {
                 if super::lark_attachment_tool::is_upload(endpoint)
                     && matches!(response.origin, ToolResponseOrigin::Downstream)
-                    && let Err(error) = super::lark_attachment_tool::validate_response(
-                        endpoint,
-                        response.status,
-                        &response.text,
-                    )
+                    && let Some(failure) = upload_failure(endpoint, &response)
                 {
-                    return Ok(McpToolExecutionOutcome::ProviderResponseBodyError {
-                        status: response.wire_downstream_status().unwrap_or(response.status),
-                        error_code: "response_validation_failed",
-                        error,
-                    });
+                    return Ok(failure);
                 }
                 Ok(McpToolExecutionOutcome::Response(response))
             }
@@ -6287,10 +6279,48 @@ enum ToolResponseBodyError {
 enum ToolResponseOrigin {
     Downstream,
     PublicationReceipt,
+    PublicationUnconfirmed,
+    LarkRefusal,
     AssistantPolicy,
 }
 
+fn upload_failure(
+    endpoint: &McpToolEndpoint,
+    response: &ToolResponse,
+) -> Option<McpToolExecutionOutcome> {
+    let error =
+        super::lark_attachment_tool::validate_response(endpoint, response.status, &response.text)
+            .err()?;
+    let status = response.wire_downstream_status().unwrap_or(response.status);
+    if super::service_tool_outcome::program_active()
+        && response.response_body_error_code().is_none()
+        && let Ok(body) = serde_json::from_str(&response.text)
+        && super::lark_attachment_tool::upload_refused(status, &body)
+    {
+        return Some(ToolResponse::lark_refusal(status, error));
+    }
+    Some(McpToolExecutionOutcome::ProviderResponseBodyError {
+        status,
+        error_code: "response_validation_failed",
+        error,
+    })
+}
+
 impl ToolResponse {
+    fn lark_refusal(status: u16, error: AppError) -> McpToolExecutionOutcome {
+        McpToolExecutionOutcome::Response(Self {
+            origin: ToolResponseOrigin::LarkRefusal,
+            ..Self::execution_receipt(
+                status,
+                format!("Tool execution failed: {}", error.public_message()),
+            )
+        })
+    }
+
+    pub(crate) fn is_lark_refusal(&self) -> bool {
+        matches!(self.origin, ToolResponseOrigin::LarkRefusal)
+    }
+
     pub(crate) fn execution_receipt(status: u16, text: String) -> Self {
         Self {
             provider_detail: None,
@@ -6351,6 +6381,9 @@ impl ToolResponse {
     }
 
     pub(crate) fn program_settled(&self) -> bool {
+        if matches!(self.origin, ToolResponseOrigin::PublicationUnconfirmed) {
+            return false;
+        }
         matches!(self.origin, ToolResponseOrigin::PublicationReceipt)
             || super::service_tool_outcome::program_response_settled(
                 self.wire_downstream_status(),
@@ -8147,7 +8180,11 @@ async fn execute_tool_resolved_inner(
                 // A local receipt and a confirmed creation are authoritative
                 // even if the last wire response was a failed verification GET.
                 response.raw_downstream_status = evidence.status();
-                if !provider_effect || value["state"] == "created" {
+                if publication.action == "publish"
+                    && matches!(value["state"].as_str(), Some("unknown" | "dispatching"))
+                {
+                    response.origin = ToolResponseOrigin::PublicationUnconfirmed;
+                } else if !provider_effect || value["state"] == "created" {
                     response.origin = ToolResponseOrigin::PublicationReceipt;
                 }
                 Ok(McpToolExecutionOutcome::Response(response))
@@ -8170,13 +8207,17 @@ async fn execute_tool_resolved_inner(
                 Ok(value)=>(200,serde_json::to_string(&value).map_err(|_|AppError::Internal("Invalid Base result".into()))?),
                 Err(failure)=>{
                     use super::lark_base_writes::RunError;
-                    let (RunError::BeforeWrite(error) | RunError::NotSent(error) | RunError::Other(error)) = &failure;
+                    let (RunError::BeforeWrite(error) | RunError::NotSent(error) | RunError::Refused(_, error) | RunError::Other(error)) = &failure;
                     super::lark_attachment_tool::diagnostics::error(error);
                     let settlement = billing.settle(&metered,mcp_platform_usage_for_path(&[],request_len,&target.service,&path,409),None,None).await;
                     return match failure {
                         RunError::BeforeWrite(error) => {
                             before_send!(settlement);
                             pre_dispatch_error(error)
+                        }
+                        RunError::Refused(status, error) => {
+                            settlement?;
+                            Ok(ToolResponse::lark_refusal(status, error))
                         }
                         RunError::NotSent(error) | RunError::Other(error) => {
                             settlement?;
@@ -8971,13 +9012,9 @@ async fn execute_tool_resolved_inner(
         }
         if attachment_binding.is_some()
             && super::lark_attachment_tool::is_upload(endpoint)
-            && let Err(error) = super::lark_attachment_tool::validate_response(endpoint,status, &response.text)
+            && let Some(failure) = upload_failure(endpoint, &response)
         {
-            return Ok(McpToolExecutionOutcome::ProviderResponseBodyError {
-                status,
-                error_code: "response_validation_failed",
-                error,
-            });
+            return Ok(failure);
         }
         request_audit.response(status).await;
         if (200..300).contains(&status)
