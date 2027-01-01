@@ -17,6 +17,88 @@ fn idempotency_hash(headers: &HeaderMap) -> Option<String> {
     Some(crate::crypto::token::hash_token(value))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateRequest {
+    token: String,
+    attempt: i64,
+    name: String,
+    scopes: String,
+    allowed_service_ids: Vec<String>,
+    #[serde(default)]
+    allowed_node_ids: Vec<String>,
+    description: Option<String>,
+    platform: Option<String>,
+    rate_limit_per_second: Option<u32>,
+    rate_limit_burst: Option<u32>,
+}
+
+pub(crate) async fn create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<CreateRequest>, JsonRejection>,
+) -> Response {
+    let result = async {
+        let client = caller(&state, &headers).await?;
+        if !client.client_key_renewal_enabled {
+            return Ok(answer(Reply::Forbidden));
+        }
+        let Json(input) = body.map_err(|_| answer(Reply::InvalidRequest))?;
+        let hash = idempotency_hash(&headers)
+            .filter(|_| input.attempt > 0)
+            .ok_or_else(|| answer(Reply::InvalidRequest))?;
+        let token = Zeroizing::new(input.token);
+        let auth = AuthUser::personal_key_token(&state, &token)
+            .await
+            .map_err(|err| {
+                if is_unanswered(&err) {
+                    unavailable()
+                } else {
+                    answer(Reply::InvalidToken)
+                }
+            })?;
+        let selection = keys::Selection {
+            name: input.name,
+            description: input.description,
+            scopes: input.scopes,
+            services: input.allowed_service_ids,
+            nodes: input.allowed_node_ids,
+            platform: input.platform,
+            rate_limit_per_second: input.rate_limit_per_second,
+            rate_limit_burst: input.rate_limit_burst,
+        };
+        let op = Operation::Create(Box::new(keys::Creation {
+            auth,
+            selection,
+            attempt: input.attempt,
+            hash,
+        }));
+        dispatch(&state, &client, op).await
+    }
+    .await;
+    no_store(result.unwrap_or_else(|response| response))
+}
+
+async fn caller(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<crate::models::oauth_client::OauthClient, Response> {
+    let client = confidential_client(state, headers).await?;
+    limit_client(state, &client.id, "oauth_client_keys").await?;
+    Ok(client)
+}
+
+async fn dispatch(
+    state: &AppState,
+    client: &crate::models::oauth_client::OauthClient,
+    op: Operation,
+) -> Result<Response, Response> {
+    keys::execute(&state.db, client, op)
+        .await
+        .map(answer)
+        .map_err(|_| unavailable())
+}
+
 pub(crate) async fn renew(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -54,13 +136,9 @@ pub(crate) async fn end(
 
 async fn handle(state: &AppState, headers: &HeaderMap, op: Option<Operation>) -> Response {
     let response = async {
-        let client = confidential_client(state, headers).await?;
-        limit_client(state, &client.id, "oauth_client_keys").await?;
-        let op = op.ok_or_else(|| error(StatusCode::BAD_REQUEST, "invalid_request"))?;
-        let reply = keys::execute(&state.db, &client, op)
-            .await
-            .map_err(|_| unavailable())?;
-        Ok::<_, Response>(answer(reply))
+        let client = caller(state, headers).await?;
+        let op = op.ok_or_else(|| answer(Reply::InvalidRequest))?;
+        dispatch(state, &client, op).await
     }
     .await;
     no_store(response.unwrap_or_else(|response| response))
@@ -68,20 +146,42 @@ async fn handle(state: &AppState, headers: &HeaderMap, op: Option<Operation>) ->
 
 fn answer(reply: Reply) -> Response {
     use StatusCode as S;
+    let conflict = |body| (S::CONFLICT, Json(body)).into_response();
     match reply {
-        Reply::Issued{id,secret,expiry,attempt} => (S::CREATED,Json(json!({"key_id":id,"key":secret,"expires_at":expiry,"attempt":attempt}))).into_response(),
+        Reply::Issued {
+            id,
+            secret,
+            expiry,
+            attempt,
+        } => {
+            let body = json!({"key_id":id,"key":secret,"expires_at":expiry,"attempt":attempt});
+            (S::CREATED, Json(body)).into_response()
+        }
         Reply::Confirmed => Json(json!({})).into_response(),
         Reply::Ended(at) => Json(json!({"ended_at":at})).into_response(),
-        Reply::AlreadyConfirmed{id,expiry,attempt} => (S::CONFLICT,Json(json!({"error":"renewal_confirmed","key_id":id,"expires_at":expiry,"attempt":attempt}))).into_response(),
-        Reply::Used => error(S::CONFLICT,"attempt_used"),
-        Reply::Superseded(n) => (S::CONFLICT,Json(json!({"error":"attempt_superseded","last_attempt":n}))).into_response(),
-        Reply::Mismatch => error(S::CONFLICT,"idempotency_key_mismatch"),
-        Reply::Consent(services) => (S::CONFLICT,Json(json!({"error":"consent_required","services":services}))).into_response(),
-        Reply::KeyEnded => error(S::CONFLICT,"key_ended"),
-        Reply::Inactive => error(S::CONFLICT,"account_inactive"),
-        Reply::WindowOver => error(S::GONE,"renewal_window_over"),
-        Reply::Forbidden => error(S::FORBIDDEN,"renewal_not_allowed"),
-        Reply::Missing => error(S::NOT_FOUND,"key_not_found"),
+        Reply::AlreadyConfirmed {
+            id,
+            expiry,
+            attempt,
+        } => conflict(json!({
+            "error":"renewal_confirmed", "key_id":id, "expires_at":expiry, "attempt":attempt,
+        })),
+        Reply::Used => error(S::CONFLICT, "attempt_used"),
+        Reply::Superseded(n) => conflict(json!({"error":"attempt_superseded","last_attempt":n})),
+        Reply::Mismatch => error(S::CONFLICT, "idempotency_key_mismatch"),
+        Reply::Consent(services) => {
+            conflict(json!({"error":"consent_required","services":services}))
+        }
+        Reply::KeyEnded => error(S::CONFLICT, "key_ended"),
+        Reply::Inactive => error(S::CONFLICT, "account_inactive"),
+        Reply::WindowOver => error(S::GONE, "renewal_window_over"),
+        Reply::Forbidden => error(S::FORBIDDEN, "renewal_not_allowed"),
+        Reply::Missing => error(S::NOT_FOUND, "key_not_found"),
         Reply::InvalidClient => invalid_client(),
+        Reply::InvalidRequest => error(S::BAD_REQUEST, "invalid_request"),
+        Reply::InvalidToken => error(S::UNAUTHORIZED, "invalid_token"),
     }
 }
+
+#[cfg(test)]
+mod tests;

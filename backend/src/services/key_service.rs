@@ -307,6 +307,7 @@ pub async fn create_api_key_with_scope_authorization(
         false,
         Default::default(),
         None,
+        None,
     )
     .await
 }
@@ -359,6 +360,7 @@ pub async fn create_api_key_with_scope_authorization_and_id(
         false,
         Default::default(),
         None,
+        None,
     )
     .await
 }
@@ -408,6 +410,7 @@ pub async fn create_api_key_with_security_class(
         scheduled_write_enabled,
         Default::default(),
         None,
+        None,
     )
     .await
 }
@@ -445,6 +448,7 @@ pub async fn create_login_api_key(
         ApiKeyPurpose::General,
         false,
         Default::default(),
+        None,
         Some(session),
     )
     .await
@@ -539,7 +543,8 @@ pub(crate) async fn create_api_key_with_security_class_and_id(
     purpose: ApiKeyPurpose,
     scheduled_write_enabled: bool,
     initial_scopes: crate::models::agent_operation_scope::OperationScopes,
-    session: Option<&mut mongodb::ClientSession>,
+    client_ownership: Option<crate::models::api_key::ClientOwnership>,
+    mut session: Option<&mut mongodb::ClientSession>,
 ) -> AppResult<CreatedApiKey> {
     require_ordinary_purpose(purpose)?;
     if name.is_empty() || name.len() > 200 {
@@ -611,7 +616,22 @@ pub(crate) async fn create_api_key_with_security_class_and_id(
         .await?;
     }
 
-    // Validate service/node IDs if restricted
+    if client_ownership.is_some() {
+        let tx = session
+            .as_deref_mut()
+            .ok_or_else(|| AppError::Internal("Client key needs a transaction".into()))?;
+        if all_svcs
+            || all_nodes
+            || allow_auto_connected_services == Some(true)
+            || scope_actor_user_id != Some(user_id)
+            || !client_keys::exact_scopes(scopes)
+            || !client_keys::live_resources(db, tx, user_id, &svc_ids, &node_ids).await?
+        {
+            return Err(AppError::ValidationError("Invalid client key scope".into()));
+        }
+    }
+    // Keep ordinary inventory visibility (including catalog retirement) in
+    // addition to checking exact membership in the issuance snapshot.
     if !all_svcs {
         api_key_scope_service::validate_service_ids(
             db,
@@ -630,7 +650,6 @@ pub(crate) async fn create_api_key_with_security_class_and_id(
         )
         .await?;
     }
-
     let scoped = is_scoped_key(all_svcs, all_nodes);
     let (prefix, full_key, key_hash) = if scoped {
         generate_scoped_api_key()
@@ -647,7 +666,12 @@ pub(crate) async fn create_api_key_with_security_class_and_id(
         None => Uuid::new_v4().to_string(),
     };
     let now = Utc::now();
-    let expires_at = expires_at.into().resolve_for_storage(now)?;
+    let expiry = if client_ownership.is_some() {
+        NewKeyExpiry::At(now + client_keys::LIFETIME)
+    } else {
+        expires_at.into()
+    };
+    let expires_at = expiry.resolve_for_storage(now)?;
 
     let new_key = ApiKey {
         permission_policy_id: None,
@@ -662,7 +686,7 @@ pub(crate) async fn create_api_key_with_security_class_and_id(
         is_active: true,
         created_at: now,
         rotation_predecessor_id: None,
-        client_ownership: None,
+        client_ownership,
         machine_external_grants_present: false,
         state_version: 1,
         updated_at: Some(now),

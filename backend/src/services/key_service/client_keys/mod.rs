@@ -16,9 +16,13 @@ use mongodb::{ClientSession, Database};
 use serde_json::json;
 
 pub(crate) const WINDOW: Duration = Duration::days(90);
-const LIFETIME: Duration = Duration::days(30);
+pub(super) const LIFETIME: Duration = Duration::days(30);
+
+mod create;
+pub(crate) use create::{Creation, Selection};
 
 pub(crate) enum Operation {
+    Create(Box<Creation>),
     Renew {
         id: String,
         attempt: i64,
@@ -52,6 +56,8 @@ pub(crate) enum Reply {
     Forbidden,
     Missing,
     InvalidClient,
+    InvalidRequest,
+    InvalidToken,
 }
 
 fn inconsistent() -> AppError {
@@ -130,6 +136,7 @@ impl Request<'_> {
             return Ok(Reply::Forbidden);
         }
         let id = match &self.op {
+            Operation::Create(input) => return input.issue(db, tx, client_id).await,
             Operation::Renew { id, .. } | Operation::Confirm(id) | Operation::End(id) => id,
         };
         let Some(key) = db
@@ -174,7 +181,7 @@ impl Request<'_> {
                 }
                 None
             }
-            Operation::End(_) => unreachable!(),
+            Operation::Create(_) | Operation::End(_) => unreachable!(),
         };
         if key.allow_all_services
             || key.allow_auto_connected_services
@@ -191,8 +198,15 @@ impl Request<'_> {
         {
             return Ok(Reply::KeyEnded);
         }
-        if let Some(refusal) =
-            authorize(db, tx, client_id, &key.user_id, &key.allowed_service_ids).await?
+        if let Some(refusal) = authorize(
+            db,
+            tx,
+            client_id,
+            &key.user_id,
+            &key.allowed_service_ids,
+            None,
+        )
+        .await?
         {
             return Ok(refusal);
         }
@@ -259,7 +273,7 @@ impl Request<'_> {
                 audit(db, tx, &key, "client_key_confirmed", None).await?;
                 Ok(Reply::Confirmed)
             }
-            Operation::End(_) => unreachable!(),
+            Operation::Create(_) | Operation::End(_) => unreachable!(),
         }
     }
 }
@@ -271,7 +285,7 @@ pub(super) fn exact_scopes(scopes: &str) -> bool {
             .all(|s| matches!(s, "proxy" | "read"))
 }
 
-async fn live_resources(
+pub(super) async fn live_resources(
     db: &Database,
     tx: &mut ClientSession,
     user: &str,
@@ -312,6 +326,7 @@ async fn authorize(
     client: &str,
     user: &str,
     services: &[String],
+    token: Option<&crate::mw::auth::AuthUser>,
 ) -> AppResult<Option<Reply>> {
     let users = db.collection::<User>(USERS);
     let filter = doc! {"_id":user,"is_active":true,"platform_personal_deleting":{"$ne":true}};
@@ -331,20 +346,22 @@ async fn authorize(
     let Some(consent) = consent.filter(|c| c.expires_at.is_none_or(|t| t > now())) else {
         return Ok(Some(Reply::Consent(services.to_vec())));
     };
-    if !consent.allow_all_services {
-        let missing: Vec<_> = services
-            .iter()
-            .filter(|s| {
-                !consent
+    let missing: Vec<_> = services
+        .iter()
+        .filter(|s| {
+            (!consent.allow_all_services
+                && !consent
                     .allowed_service_ids
                     .as_ref()
-                    .is_some_and(|ids| ids.contains(s))
-            })
-            .cloned()
-            .collect();
-        if !missing.is_empty() {
-            return Ok(Some(Reply::Consent(missing)));
-        }
+                    .is_some_and(|ids| ids.contains(s)))
+                || token.is_some_and(|auth| {
+                    !auth.allow_all_services && !auth.allowed_service_ids.contains(s)
+                })
+        })
+        .cloned()
+        .collect();
+    if !missing.is_empty() {
+        return Ok(Some(Reply::Consent(missing)));
     }
     // Also serialize with disabling the account or the client's switch.
     let fence = doc! {"$set":{"oauth_issuance_fence":Uuid::new_v4().to_string()}};
@@ -516,9 +533,22 @@ async fn audit(
     token_client: Option<&str>,
 ) -> AppResult<()> {
     let own = ownership(key)?;
-    audit_service::log_actor_event_in_session(db,tx,audit_service::audit_chain_hmac_key().ok_or_else(inconsistent)?,
-        &audit_service::AuditActor{user_id:key.user_id.clone(),ip_address:None,user_agent:None,api_key_id:None,api_key_name:None},
-        event,json!({"client_id":own.client_id,"token_client_id":token_client,"key_id":key.id,"predecessor_id":own.predecessor_id,"attempt":own.attempt})).await
+    let actor = audit_service::AuditActor {
+        user_id: key.user_id.clone(),
+        ip_address: None,
+        user_agent: None,
+        api_key_id: None,
+        api_key_name: None,
+    };
+    let data = json!({
+        "client_id":own.client_id,
+        "token_client_id":token_client,
+        "key_id":key.id,
+        "predecessor_id":own.predecessor_id,
+        "attempt":own.attempt,
+    });
+    let signing_key = audit_service::audit_chain_hmac_key().ok_or_else(inconsistent)?;
+    audit_service::log_actor_event_in_session(db, tx, signing_key, &actor, event, data).await
 }
 
 mod lifecycle;

@@ -285,16 +285,35 @@ async fn consent_required_409_lists_uncovered_services() {
 #[tokio::test]
 async fn key_ended_409_after_loss_of_service_access_or_owner_delete() {
     let f = Fixture::new().await;
+    use crate::models::org_membership::{COLLECTION_NAME as MEMBERS, OrgMembership, OrgRole};
+    let org = Uuid::new_v4().to_string();
+    f.db.collection::<User>(USERS)
+        .insert_one(test_user(&org, UserType::Org))
+        .await
+        .unwrap();
     f.db.collection::<UserService>(SERVICES)
+        .update_one(doc! {"_id":&f.service}, doc! {"$set":{"user_id":&org}})
+        .await
+        .unwrap();
+    let membership = crate::test_utils::test_membership(&org, &f.user, OrgRole::Admin, None);
+    f.db.collection::<OrgMembership>(MEMBERS)
+        .insert_one(&membership)
+        .await
+        .unwrap();
+    issued(f.renew(1).await);
+    f.db.collection::<OrgMembership>(MEMBERS)
         .update_one(
-            doc! {"_id":&f.service},
-            doc! {"$set":{"user_id":Uuid::new_v4().to_string()}},
+            doc! {"_id":&membership.id},
+            doc! {"$set":{"revoked_at":bson::DateTime::now()}},
         )
         .await
         .unwrap();
-    assert!(matches!(f.renew(1).await, Reply::KeyEnded));
-    f.active(1).await;
+    let before = f.row(&f.old.id).await.state_version;
+    assert!(matches!(f.renew(2).await, Reply::KeyEnded));
+    assert_eq!(f.row(&f.old.id).await.state_version, before);
+    f.active(2).await;
     delete_api_key(&f.db, &f.user, &f.old.id).await.unwrap();
+    f.active(0).await;
     assert!(matches!(f.renew(1).await, Reply::KeyEnded));
     f.db.drop().await.unwrap();
 }

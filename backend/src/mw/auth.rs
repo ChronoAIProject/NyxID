@@ -916,6 +916,9 @@ pub(crate) struct OAuthConsentRoute;
 #[derive(Clone, Copy)]
 struct ServiceAccountsExcluded;
 
+#[derive(Clone, Copy)]
+struct PersonalAccessTokenOnly;
+
 fn relay_execution_route(method: &Method, path: &str) -> bool {
     if path_matches_prefix(path, "/api/v1/proxy") || path_matches_prefix(path, "/api/v1/llm") {
         return true;
@@ -1505,6 +1508,32 @@ impl FromRequestParts<AppState> for AuthUser {
 }
 
 impl AuthUser {
+    /// Use the normal personal key route's token checks. No cookies, headers
+    /// from the calling app, or Agent Key fallback belong to the body token.
+    pub(crate) async fn personal_key_token(state: &AppState, token: &str) -> AppResult<Self> {
+        let mut request = axum::http::Request::post("/api/v1/api-keys")
+            .extension(AccountManagementRoute)
+            .extension(ServiceAccountsExcluded)
+            .extension(PersonalAccessTokenOnly)
+            .body(())
+            .map_err(|_| AppError::Internal("Could not prepare token check".into()))?;
+        let mut authorization = header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| AppError::Unauthorized("Invalid access token".into()))?;
+        authorization.set_sensitive(true);
+        request
+            .headers_mut()
+            .insert(header::AUTHORIZATION, authorization);
+        let (mut parts, _) = request.into_parts();
+        let auth = Box::pin(Self::from_request_parts(&mut parts, state)).await?;
+        if auth.auth_method != AuthMethod::AccessToken {
+            return Err(AppError::Unauthorized(
+                "Personal access token required".into(),
+            ));
+        }
+        auth.ensure_write_scope()?;
+        Ok(auth)
+    }
+
     async fn authenticate(
         parts: &mut Parts,
         state: &AppState,
@@ -1526,7 +1555,8 @@ impl AuthUser {
                 })?;
 
                 if let Some((scheme, token)) = AccessScheme::parse(auth_str) {
-                    let allow_api_key_fallback = scheme == AccessScheme::Bearer;
+                    let personal_token = parts.extensions.get::<PersonalAccessTokenOnly>().is_some();
+                    let allow_api_key_fallback = scheme == AccessScheme::Bearer && !personal_token;
                     // Try JWT verification first. If it fails for a reason
                     // other than expiry, fall back to API-key validation so
                     // that OpenAI-compatible clients (which send API keys as
@@ -1579,6 +1609,9 @@ impl AuthUser {
                     // authoritative classifier below.
                     ensure_delegated_claim_consistency(&claims)?;
 
+                    if personal_token && (claims.act.is_some() || claims.relay == Some(true) || claims.sa == Some(true)) {
+                        return Err(AppError::Unauthorized("Personal access token required".into()));
+                    }
                     if claims.token_type != "access" {
                         return Err(AppError::Unauthorized("Expected access token".to_string()));
                     }

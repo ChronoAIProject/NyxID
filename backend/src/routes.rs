@@ -1948,6 +1948,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             post(handlers::oauth::organization_memberships)
                 .layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
         )
+        .route("/client-keys", post(handlers::oauth::client_keys::create))
         .route(
             "/client-keys/{key_id}/renew",
             post(handlers::oauth::client_keys::renew),
