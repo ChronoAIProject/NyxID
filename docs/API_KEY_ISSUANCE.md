@@ -90,6 +90,13 @@ returned expiry; an absent field from an older server is shown as unavailable.
 Rotation preserves the stored lifetime; the shared wizard and terminal rotation
 summaries currently omit it. Read the rotated key's details to review its expiry.
 
+For [keys created by an app](OIDC.md#client-keys), the Agent Keys list and
+detail page show the app's name. After expiry they show a future renewal
+deadline only while the app has renewal enabled. Rotate is unavailable
+after expiry. Revoke remains available and ends renewal for that key.
+The editor offers `proxy`, `read` or both and lets the person select
+individual services and nodes.
+
 Web device approval for a new Agent Key starts with requested scopes and
 disclosed dependencies. With no scope or service requirements, the approver
 explicitly chooses access, including the built-in read-only option. Resource

@@ -3871,3 +3871,37 @@ async fn node_stop_wait_escalates_and_admin_node_delete_then_operator_retry_comp
     assert_stop_completed(db, &id, false).await;
     db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn client_key_ends_at_acceptance_and_is_removed_with_person() {
+    let f = crate::services::key_service::client_keys::tests::Fixture::new().await;
+    ensure_indexes(&f.db).await.unwrap();
+    let state = test_app_state(f.db.clone());
+    accept(
+        &f.db,
+        &f.user,
+        &f.user,
+        Some("machine-data-provider-revocation-v2"),
+    )
+    .await
+    .unwrap();
+    assert!(
+        crate::services::key_service::validate_api_key(&f.db, &f.old.full_key)
+            .await
+            .is_err()
+    );
+    until_source_removed(&state, &f.user).await;
+    for name in [
+        crate::models::api_key::COLLECTION_NAME,
+        crate::models::consent::COLLECTION_NAME,
+    ] {
+        assert_eq!(
+            f.db.collection::<Document>(name)
+                .count_documents(doc! {"user_id":&f.user})
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    f.db.drop().await.unwrap();
+}

@@ -570,10 +570,13 @@ impl AurinkoAdapter {
             .collection::<crate::models::api_key::ApiKey>(crate::models::api_key::COLLECTION_NAME)
             .find_one(doc! { "_id": key_id, "user_id": &bot.user_id, "is_active": true })
             .await?;
-        if current.is_none()
-            || route.is_none()
-            || key.is_none_or(|key| key.expires_at.is_some_and(|expiry| expiry <= Utc::now()))
-        {
+        let active = match key {
+            Some(key) if key.expires_at.is_none_or(|expiry| expiry > Utc::now()) => {
+                crate::services::key_service::client_keys::allowed(db, &key, None).await?
+            }
+            _ => false,
+        };
+        if current.is_none() || route.is_none() || !active {
             return Err(AppError::Forbidden(
                 "Aurinko reply routing authority changed".into(),
             ));

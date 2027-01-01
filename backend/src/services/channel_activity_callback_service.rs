@@ -50,7 +50,12 @@ pub async fn status(
         .collection::<ApiKey>(KEYS)
         .find_one(doc! {"_id": &route.agent_api_key_id})
         .await?;
-    let declaration = key.as_ref().and_then(|key| valid(route, key));
+    let declaration = match &key {
+        Some(key) if crate::services::key_service::client_keys::allowed(db, key, None).await? => {
+            valid(route, key)
+        }
+        _ => None,
+    };
     Ok(CallbackSupport {
         declared: declaration.is_some(),
         enabled: declaration.is_some_and(|value| value.enabled),
@@ -85,6 +90,7 @@ pub async fn declare(
         .find_one(doc! {"_id": agent_id})
         .await?
         .ok_or(AppError::Unauthorized("Agent unavailable".into()))?;
+    crate::services::key_service::client_keys::require_current(db, &key).await?;
     super::channel_routing_service::ensure_route_agent(&key, owner)?;
     let declaration = ActivityCallback {
         version: 1,
@@ -134,6 +140,7 @@ pub async fn set_enabled(
             .ok_or_else(|| {
                 AppError::ValidationError("Agent must declare activity support first".into())
             })?;
+        crate::services::key_service::client_keys::require_current(db, &key).await?;
         let declaration = valid(route, &key).ok_or_else(|| {
             AppError::ValidationError(
                 "Agent must declare activity support for its current callback first".into(),

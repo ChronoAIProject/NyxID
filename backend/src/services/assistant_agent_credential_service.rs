@@ -998,6 +998,7 @@ pub async fn load_or_provision_in_session(
         ApiKeyPurpose::General,
         false,
         Default::default(),
+        None,
         Some(&mut *session),
     )
     .await?;

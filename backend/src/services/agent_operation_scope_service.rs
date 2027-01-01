@@ -1915,6 +1915,7 @@ async fn accessible_key(
             "you do not have permission to change operations on this API key".into(),
         ));
     }
+    crate::services::key_service::client_keys::require_current(db, &key).await?;
     ensure_scopable_key(&key)?;
     Ok((key, access))
 }

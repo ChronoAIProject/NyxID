@@ -2,7 +2,8 @@
 
 mod support;
 
-use nyxid_client::{Accepted, Caller, Check, Error, Holder, Refusal, Role};
+use nyxid_client::{Accepted, Caller, Check, Error, Holder, Identity, NyxId, Refusal, Role};
+use serde_json::{Value, json};
 use support::*;
 
 fn accepted() -> Accepted {
@@ -13,17 +14,18 @@ fn accepted() -> Accepted {
     accepted
 }
 
+async fn read_identity(nyxid: &NyxId, claims: Value) -> Identity {
+    nyxid
+        .identity(&[service()], &Key::first().sign(&claims))
+        .await
+        .unwrap()
+        .repeatable()
+}
+
 #[tokio::test]
 async fn it_reads_every_identity() {
     let nyxid = StandIn::start().await.nyxid();
-    let read = async |name: &str| {
-        let token = Key::first().sign(&example(&format!("/identity/{name}")));
-        nyxid
-            .identity(&[service()], &token)
-            .await
-            .unwrap()
-            .repeatable()
-    };
+    let read = |name: &str| read_identity(&nyxid, example(&format!("/identity/{name}")));
     let person = read("person").await;
     assert_eq!(
         (person.person(), &person.caller),
@@ -34,6 +36,7 @@ async fn it_reads_every_identity() {
         (Some("A Person"), Some("person@example.com"))
     );
     assert_eq!(person.service, "service");
+    assert_eq!(person.app, None);
     assert_eq!(read("service_account").await.caller, Caller::ServiceAccount);
     assert_eq!(read("unstated").await.caller, Caller::Unstated);
 
@@ -54,6 +57,38 @@ async fn it_reads_every_identity() {
 
     for name in ["service_account", "agent", "agent_without_key", "unstated"] {
         assert_eq!(read(name).await.person(), None, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_persons_identity_names_the_app_that_received_the_token() {
+    let nyxid = StandIn::start().await.nyxid();
+    let person = read_identity(&nyxid, example("/identity/person_with_app")).await;
+    assert_eq!(person.person(), Some(PERSON));
+    assert_eq!(person.app.as_deref(), Some("app"));
+}
+
+#[tokio::test]
+async fn other_callers_ignore_the_client_id() {
+    let nyxid = StandIn::start().await.nyxid();
+    for name in ["service_account", "agent", "agent_without_key", "unstated"] {
+        let path = format!("/identity/{name}");
+        let original = read_identity(&nyxid, example(&path)).await;
+        let claims = changed(&path, &json!({ "client_id": "app" }));
+        let identity = read_identity(&nyxid, claims).await;
+        assert_eq!(identity.app, None, "{name}");
+        assert_eq!(identity.caller, original.caller, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_client_id_without_text_leaves_the_app_unknown() {
+    let nyxid = StandIn::start().await.nyxid();
+    for id in [json!(42), json!(""), json!("  ")] {
+        let claims = changed("/identity/person", &json!({ "client_id": id }));
+        let identity = read_identity(&nyxid, claims).await;
+        assert_eq!(identity.person(), Some(PERSON));
+        assert_eq!(identity.app, None, "{id}");
     }
 }
 
@@ -232,7 +267,6 @@ async fn a_delegation_names_the_actor_origin_and_receiving_client() {
 
 #[tokio::test]
 async fn introspection_and_userinfo_keep_rights_and_reject_wrong_types() {
-    use serde_json::json;
     let server = StandIn::start().await;
     let nyxid = server.nyxid();
     let signed = Key::first().sign(&example("/access/person"));

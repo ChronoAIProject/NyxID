@@ -61,6 +61,32 @@ describe("useApiKeys", () => {
     expect(result.current.data).toEqual([{ id: "k1" }]);
   });
 
+  it("reads the optional creator and deadline on both list and detail responses", async () => {
+    const key = {
+      id: "app-key",
+      created_by_app: { client_id: "client", name: "Example app" },
+      renewable_until: "2027-07-01T12:00:00.123+00:00",
+    };
+    mockGet.mockImplementation(async (path: string) =>
+      path === "/api-keys" ? { keys: [key, { id: "old" }] } : key,
+    );
+    const { result } = renderHook(() => ({ list: useApiKeys(), detail: useApiKey(key.id) }), {
+      wrapper: wrapperFactory(),
+    });
+    await waitFor(() => {
+      expect(result.current.list.data).toEqual([key, { id: "old" }]);
+      expect(result.current.detail.data).toEqual(key);
+    });
+  });
+
+  it("keeps the key and its creator when the renewal deadline is invalid", async () => {
+    const creator = { client_id: "client", name: "Example app" };
+    mockGet.mockResolvedValue({ id: "key", created_by_app: creator, renewable_until: "invalid" });
+    const { result } = renderHook(() => useApiKey("key"), { wrapper: wrapperFactory() });
+    await waitFor(() => expect(result.current.data?.created_by_app).toEqual(creator));
+    expect(result.current.data?.renewable_until).toBeUndefined();
+  });
+
   it("appends an url-encoded org_id when listing org keys", async () => {
     mockGet.mockResolvedValue({ keys: [] });
     const { result } = renderHook(() => useApiKeys({ orgId: "org/1" }), {

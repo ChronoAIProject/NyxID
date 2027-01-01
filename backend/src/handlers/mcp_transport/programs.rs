@@ -170,10 +170,16 @@ async fn key_fence(state: &AppState, auth: &McpAuthContext) -> runner::Result<Op
         .collection::<bson::Document>(crate::models::api_key::COLLECTION_NAME)
         .find_one(doc! {"_id":id,"user_id":&auth.user_id,"is_active":true,
         "$or":[{"expires_at":null},{"$expr":{"$gt":["$expires_at","$$NOW"]}}]})
-        .projection(doc! {"machine_external_fence":1})
+        .projection(doc! {"machine_external_fence":1,"user_id":1,"client_ownership.client_id":1})
         .await
         .map_err(|_| Failure("storage_unavailable"))?
         .ok_or(CHANGED)?;
+    if !crate::services::key_service::client_keys::allowed(&state.db, &row, None)
+        .await
+        .map_err(|_| Failure("storage_unavailable"))?
+    {
+        return Err(CHANGED);
+    }
     crate::services::machine_external_source_service::source_fence(&row)
         .map(Some)
         .map_err(|_| CHANGED)
