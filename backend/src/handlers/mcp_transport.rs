@@ -3262,9 +3262,7 @@ async fn handle_tools_list(
     };
     let enabled = available && programs::eligible(auth);
     if enabled && let Some(search) = tool_defs.iter_mut().find(|t| t.name == "nyx__search_tools") {
-        search
-            .description
-            .push_str(nyxid_programs::discovery::SEARCH_HINT);
+        search.description.push_str(programs::SEARCH_HINT);
     }
     let mut tools_json: Vec<serde_json::Value> = tool_defs
         .iter()
@@ -4390,11 +4388,7 @@ fn guest_native_tool<'a>(
                         && let Ok(tools) = guest_tools::definitions(&state.db, chat, &owner).await
                         && let Some(tool) = tools.iter().find(|t| t.name == tool_name)
                         && let Some(message) =
-                            crate::services::assistant_team_tools::argument_message(
-                                "Invalid personal record arguments",
-                                arguments,
-                                &tool.input_schema,
-                            )
+                            personal_records::argument_message(arguments, &tool.input_schema)
                     {
                         reply["message"] = message.into();
                     }
@@ -8502,7 +8496,7 @@ async fn handle_meta_search(
             });
             if let Some((service, endpoint)) = mcp_service::resolve_tool_call(&tool.name, &services) {
                 let schema = attachment_schemas.get(&tool.name).unwrap_or(&tool.input_schema);
-                if let Some(signature) = names.as_ref().and_then(|n| n.signature(&tool.name, schema)) {
+                if let Some(signature) = names.as_ref().and_then(|n| n.signature(&tool.name, schema, endpoint.result_type.as_ref())) {
                     value["signature"] = serde_json::json!(signature);
                 }
                 if detail == SearchDetail::Signatures {

@@ -504,8 +504,8 @@ charges, duplicate log lines or repeated effects.
 complete scoped catalog before query filtering, ranking, activation or
 pagination. Compute aliases there before selecting the names used in
 source. When programs are available, `nyx__search_tools` accepts an optional
-`detail` argument. `names` lists tool names. `signatures` adds the argument
-type in `signature` and the first sentence or line of the description, up
+`detail` argument. `names` lists tool names. `signatures` shows argument and
+result types in `signature` and the first sentence or line of the description, up
 to 160 characters. A separate `hint` explains that publishing an image
 always requires human approval, even with Full access. For Lark and Feishu
 image uploads, the hint gives the 10 MiB limit. `full` is the default and
@@ -513,8 +513,10 @@ returns the existing schemas and connection details without a signature.
 For native `nyxid__` tools with a maximum on `limit`, the signatures hint
 includes that maximum from the input schema. Only tools offered to the
 caller give field guidance. A native argument error identifies a single
-invalid field or array element and its schema rule when possible. It omits
-submitted values and internal errors. Multiple invalid fields or elements
+invalid field or array element and its schema rule when possible. For a
+`oneOf` item, the message names the nested field when the supplied keys
+or discriminator identify one form. Otherwise it names the item position.
+It omits submitted values and internal errors. Multiple invalid fields or elements
 keep the general message. Within 300 characters, a long list of choices
 shows whole values and points to the tool schema for the rest.
 The appendix defines program rows and their precedence. Preserve
@@ -553,13 +555,23 @@ nyx.call("task_board__list_items", { limit?: number; state: "open" | "closed" })
 
 The model supplies concrete values in JavaScript or TypeScript, for example
 `await nyx.call("task-board__list_items", {state:"open"})`. Signatures are
-display text. Derive them from `McpToolDefinition.input_schema`. Required
+display text. The argument type comes from `McpToolDefinition.input_schema`.
+A service call shows `Promise<T>` when the [loaded operation](API_DISCOVERY.md#hosted-catalog-overlay-specs)
+has a known success schema. Otherwise it shows `Promise<unknown>`.
+For example, a response with a required array of string IDs gives
+`Promise<{ ids: string[] }>`. The result type is guidance only. The runner
+does no runtime validation against it. A program must handle missing fields.
+
+The same rendering and quoting rules apply to both types. Required
 properties stay required, other keys get `?`, strings use JSON quoting, enums
 use literal unions, integers and numbers map to `number`, arrays to `T[]`
 and nested objects to object types. Sort keys by UTF-8 bytes. Unsupported
-or recursive fragments and unverified results use `unknown`. At depth 4
-or above 512 bytes use `Record<string, unknown>` for the argument object.
-The limit applies to the whole argument. Never drop individual fields to fit.
+or recursive fragments use `unknown`. Each type has a separate limit of
+512 UTF-8 bytes and four levels. At depth 4 or above the byte limit the
+whole argument becomes `Record<string, unknown>`. For a result that exceeds
+either bound, the renderer replaces deeper types with `unknown` until all
+outer fields fit. If even the outer fields exceed the limit the result is
+`unknown`. It never drops individual fields to fit.
 
 - An empty schema (`{}` or `true`) means `Record<string, unknown>` for the
   whole argument and `unknown` inside it. For example, an array with
@@ -570,7 +582,7 @@ The limit applies to the whole argument. Never drop individual fields to fit.
   deprecation annotations also leave it intact. A reference, `allOf`,
   a standalone `not`, a condition, `patternProperties`, a schema for
   `additionalProperties` or an array of types makes that part `unknown`.
-- Only the outer argument implies an object when `properties` or `required`
+- Only the outer schema implies an object when `properties` or `required`
   appears without `type`. Nested schemas of that form accept other values
   too and render as `unknown`.
 - In an object, each `oneOf` or `anyOf` choice may contain a `required` list,
@@ -595,7 +607,7 @@ no catalog code, generated declarations or tool descriptions to the engine.
 
 Advertise `nyx__run_code` with `readOnlyHint: false`, `destructiveHint: true`,
 `idempotentHint: false` and `openWorldHint: true`. The
-[description and input schema](../crates/nyxid-programs/src/discovery.rs)
+[description and input schema](../backend/src/handlers/mcp_transport/programs.rs)
 are published together. Both the runner and search keep their description
 and schema below 4,500 UTF-8 bytes each. The system prompt is unchanged.
 
@@ -622,6 +634,26 @@ NyxID pins one commit of `crates/program-engine` in
 or NyxID dependency. It owns the interpreter, fixed prelude, deterministic
 execution, limits and public error locations. Hosts own tool policy,
 dispatch, history, storage and delivery.
+
+### Another host
+
+Another host pins `nyxid-programs` and its direct `program-engine` dependency
+to the same engine revision. It supplies [Journal, Tools and Clock](../crates/nyxid-programs/src/ports.rs),
+the caller's authority, the runner name and discovery text. It builds a
+[Host](../crates/nyxid-programs/src/names.rs) with one or more named objects,
+a scoped catalog per object and optional guidance for direct calls. Each
+object has a distinct JavaScript identifier outside the reserved words and
+runtime names. Each exact tool name belongs to one object. The host keeps
+these bindings and its limits stable for the life of a run.
+
+The host can lower the [defaults](../crates/nyxid-programs/src/limits.rs).
+Limits are positive and each wire budget reserves at least 512 bytes for
+the envelope. Only service and active time can increase, up to 120 and
+600 seconds respectively. Service time cannot exceed active time. The
+connected wait reserve is service time plus five seconds. The adapters
+enforce retention, quotas, rate and wait admission. The engine profile,
+[verified bounds](NYX_PROGRAMS_PROOFS.md), replay checks and order of
+effects stay fixed.
 
 ### Interface and limits
 

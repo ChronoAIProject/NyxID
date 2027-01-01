@@ -2,7 +2,7 @@ use super::*;
 use crate::test_utils::{
     connect_transaction_test_database, selected_test_database_uri, test_app_state,
 };
-use program_engine::{Engine, Fault, Language, Outcome};
+use program_engine::{Engine, Fault, Language, Limits, Outcome};
 
 fn data(value: Value) -> Data {
     Data::new(&value).unwrap()
@@ -2076,8 +2076,8 @@ fn second_approval_uses_remaining_header_and_its_own_timeout() {
             seconds: 300,
         },
         || {
-            let allowance =
-                nyxid_programs::limits::ACTIVE_MS - nyxid_programs::limits::WAIT_RESERVE_MS;
+            let allowance = nyxid_programs::limits::DEFAULT.active_ms
+                - nyxid_programs::limits::DEFAULT.wait_reserve_ms();
             let second = adapter::call_wait_budget(after(80), allowance);
             CONNECTED_WAIT_BUDGET.sync_scope(second, || {
                 assert_eq!(connected_budget_deadline(60), Some(after(140)));

@@ -1,29 +1,117 @@
-//! Limits shared by execution, discovery and the storage adapter.
+//! Host policy. The coordinator checks execution bounds. Journal and Tools
+//! enforce the durable admission, retention and owner rate bounds.
 use crate::rules;
-use program_engine::Limits;
 
-pub const SOURCE: usize = Limits::CODE.program as usize;
-pub const NAME: usize = 200;
-pub const ARGUMENTS: usize = 32_768;
-pub const CALLS: usize = rules::MAX_CALLS as usize;
-pub const READS: usize = rules::MAX_READS as usize;
-pub const ANSWER: usize = Limits::CODE.answer as usize;
-pub const ANSWERS: usize = rules::MAX_ANSWERS as usize;
-pub const FUEL: u64 = rules::MAX_FUEL;
-pub const ACTIVE_MS: u64 = 120_000;
-pub const SERVICE_MS: u64 = 30_000;
-pub const WAIT_RESERVE_MS: u64 = SERVICE_MS + 5_000;
-pub const MIN_WAIT_SECONDS: i64 = 10;
-pub const RUN_MS: u64 = 86_400_000;
-pub const CHAT: usize = rules::CHAT_BYTES as usize;
-pub const EXTERNAL: usize = rules::CLIENT_BYTES as usize;
-pub const DIAGNOSTIC: usize = 500;
-pub const QUEUE: usize = 32;
-pub const QUEUE_MS: u64 = 5_000;
-pub const REPEAT_MS: u64 = 600_000;
-pub const RUNNING: usize = 4;
-pub const WAITING: usize = 10;
-pub const OWNER_RUNNING: usize = 8;
-pub const OWNER_WAITING: usize = 20;
-pub const OWNER_CALLS_PER_SECOND: u32 = 20;
-pub const OWNER_BURST: u32 = 50;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub source: usize,
+    pub name: usize,
+    pub arguments: usize,
+    pub calls: usize,
+    pub reads: usize,
+    pub answer: usize,
+    pub answers: usize,
+    pub fuel: u64,
+    pub active_ms: u64,
+    pub service_ms: u64,
+    pub min_wait_seconds: i64,
+    pub run_ms: u64,
+    pub chat: usize,
+    pub external: usize,
+    pub diagnostic: usize,
+    pub queue: usize,
+    pub queue_ms: u64,
+    pub repeat_ms: u64,
+    pub running: usize,
+    pub waiting: usize,
+    pub owner_running: usize,
+    pub owner_waiting: usize,
+    pub owner_calls_per_second: u32,
+    pub owner_burst: u32,
+}
+
+pub const DEFAULT: Limits = Limits {
+    source: program_engine::Limits::CODE.program as usize,
+    name: 200,
+    arguments: 32_768,
+    calls: rules::MAX_CALLS as usize,
+    reads: rules::MAX_READS as usize,
+    answer: rules::MAX_ANSWER as usize,
+    answers: rules::MAX_ANSWERS as usize,
+    fuel: rules::MAX_FUEL,
+    active_ms: 120_000,
+    service_ms: 30_000,
+    min_wait_seconds: 10,
+    run_ms: 86_400_000,
+    chat: rules::CHAT_BYTES as usize,
+    external: rules::CLIENT_BYTES as usize,
+    diagnostic: 500,
+    queue: 32,
+    queue_ms: 5_000,
+    repeat_ms: 600_000,
+    running: 4,
+    waiting: 10,
+    owner_running: 8,
+    owner_waiting: 20,
+    owner_calls_per_second: 20,
+    owner_burst: 50,
+};
+
+impl Default for Limits {
+    fn default() -> Self {
+        DEFAULT
+    }
+}
+
+impl Limits {
+    pub const fn wait_reserve_ms(&self) -> u64 {
+        self.service_ms.saturating_add(5_000)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), crate::HostError> {
+        use crate::HostError::InvalidLimit;
+        macro_rules! check {
+            ($($field:ident),*) => {$(
+                if !(1..=DEFAULT.$field).contains(&self.$field) {
+                    return Err(InvalidLimit(stringify!($field)));
+                }
+            )*};
+        }
+        check!(
+            source,
+            name,
+            arguments,
+            calls,
+            reads,
+            answer,
+            answers,
+            fuel,
+            min_wait_seconds,
+            run_ms,
+            diagnostic,
+            queue,
+            queue_ms,
+            repeat_ms,
+            running,
+            waiting,
+            owner_running,
+            owner_waiting,
+            owner_calls_per_second,
+            owner_burst
+        );
+        // Leave room for the fixed envelope, including a waiting decision.
+        if !(512..=DEFAULT.chat).contains(&self.chat) {
+            return Err(InvalidLimit("chat"));
+        }
+        if !(512..=DEFAULT.external).contains(&self.external) {
+            return Err(InvalidLimit("external"));
+        }
+        if !(1..=600_000).contains(&self.active_ms) {
+            return Err(InvalidLimit("active_ms"));
+        }
+        if !(1..=120_000).contains(&self.service_ms) || self.service_ms > self.active_ms {
+            return Err(InvalidLimit("service_ms"));
+        }
+        Ok(())
+    }
+}

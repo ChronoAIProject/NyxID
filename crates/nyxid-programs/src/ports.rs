@@ -170,6 +170,7 @@ impl Pauses {
 /// separately excludes only its own wait from its service timeout.
 #[derive(Clone, Default)]
 pub struct ActiveTime {
+    pub(crate) limits: Arc<crate::Limits>,
     pub(crate) start: u64,
     pub(crate) prior: u64,
     lease: Arc<Mutex<Pauses>>,
@@ -192,8 +193,9 @@ impl Drop for ConnectedPause {
 }
 
 impl ActiveTime {
-    pub(crate) fn new(start: u64) -> Self {
+    pub(crate) fn new(start: u64, limits: Arc<crate::Limits>) -> Self {
         Self {
+            limits,
             start,
             ..Self::default()
         }
@@ -201,6 +203,7 @@ impl ActiveTime {
 
     pub(crate) fn for_call(&self) -> Self {
         Self {
+            limits: self.limits.clone(),
             start: self.start,
             prior: self.prior,
             lease: self.lease.clone(),
@@ -208,9 +211,13 @@ impl ActiveTime {
         }
     }
 
+    pub fn limits(&self) -> &crate::Limits {
+        &self.limits
+    }
+
     pub fn elapsed(&self, now: u64) -> u64 {
         let paused = self.lease.lock().unwrap().elapsed().as_millis() as u64;
-        let limit = crate::limits::ACTIVE_MS;
+        let limit = self.limits.active_ms;
         crate::rules::charge(
             self.prior,
             now.saturating_sub(self.start).saturating_sub(paused),
@@ -220,9 +227,10 @@ impl ActiveTime {
     }
 
     pub fn wait_budget_ms(&self, now: u64) -> u64 {
-        crate::limits::ACTIVE_MS
+        self.limits
+            .active_ms
             .saturating_sub(self.elapsed(now))
-            .saturating_sub(crate::limits::WAIT_RESERVE_MS)
+            .saturating_sub(self.limits.wait_reserve_ms())
     }
 
     pub fn pause(&self) -> ConnectedPause {
@@ -244,9 +252,9 @@ impl ActiveTime {
         remaining: u64,
         future: impl std::future::Future<Output = Reply>,
     ) -> Reply {
-        let service = Duration::from_millis(crate::limits::SERVICE_MS.min(remaining));
+        let service = Duration::from_millis(self.limits.service_ms.min(remaining));
         let maximum =
-            Duration::from_millis(remaining.saturating_sub(crate::limits::WAIT_RESERVE_MS));
+            Duration::from_millis(remaining.saturating_sub(self.limits.wait_reserve_ms()));
         let start = Instant::now();
         tokio::pin!(future);
         loop {

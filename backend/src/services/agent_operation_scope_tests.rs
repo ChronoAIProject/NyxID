@@ -1822,6 +1822,7 @@ fn literal_rule_reveals_matching_templated_spec_endpoint_and_hides_mismatches() 
         request_body_schema: None,
         request_content_type: None,
         request_body_required: false,
+        result_type: None,
         response_description: None,
         response: Default::default(),
     };
@@ -2224,6 +2225,7 @@ fn multiple_applicable_scopes_require_every_scope_to_allow_templated_endpoint() 
         request_body_schema: None,
         request_content_type: None,
         request_body_required: false,
+        result_type: None,
         response_description: None,
         response: Default::default(),
     };

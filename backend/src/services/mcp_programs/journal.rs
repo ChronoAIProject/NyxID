@@ -1,8 +1,8 @@
 use super::*;
 
-const MAX_ANSWER: usize = Limits::CODE.answer as usize;
-const MAX_ANSWERS: i64 = nyxid_programs::limits::ANSWERS as i64;
-const MAX_FUEL: i64 = nyxid_programs::limits::FUEL as i64;
+const MAX_ANSWER: usize = nyxid_programs::limits::DEFAULT.answer;
+const MAX_ANSWERS: i64 = nyxid_programs::limits::DEFAULT.answers as i64;
+const MAX_FUEL: i64 = nyxid_programs::limits::DEFAULT.fuel as i64;
 // Allow a full Data value, a rotated DEK, the answer event and terminal dates.
 pub(super) const RESERVE: usize = MAX_ANSWER + crate::crypto::aes::MAX_WRAPPED_DEK_SIZE + 1024;
 // Markers also leave room for a sealed decision and a replacement lease.

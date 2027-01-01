@@ -1276,7 +1276,9 @@ Native `remember` errors carry content-free `details.reason` and `details.catego
 in the MCP `isError` text. Reasons are `note_too_long`, `note_empty`,
 `secret_detected`, `invalid_note`, `memory_full`, `replace_target_not_found`,
 `memory_conflict`, `memory_unauthorized`, `memory_storage_error`, and
-`memory_internal_error`. The activity projection retains the closed reason in an
+`memory_internal_error`. For `invalid_note`, a field error from the caller's
+schema precedes the guidance on note length and the current replacement ID.
+The activity projection retains the closed reason in an
 optional `failure.reason`; old rows and unknown reasons retain generic copy.
 Only native diagnostics populate it, never downstream tool text. Neither audit
 nor activity stores rejected note contents or secret matches. Storage/internal

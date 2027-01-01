@@ -182,6 +182,7 @@ impl runner::Journal for RunJournal<'_> {
                     )
                     .map_err(|_| Error::StorageUnavailable)?,
                     self.audience,
+                    &runner::limits::DEFAULT,
                 )),
                 Selection::Unknown {
                     id,
@@ -190,6 +191,7 @@ impl runner::Journal for RunJournal<'_> {
                     changes,
                     fuel,
                 } => runner::Selection::Closed(runner::answer::failure(
+                    &runner::limits::DEFAULT,
                     &id,
                     Counts {
                         calls: calls as u32,
@@ -834,7 +836,9 @@ pub(crate) fn require_wait_budget(
     end: chrono::DateTime<chrono::Utc>,
 ) -> crate::errors::AppResult<()> {
     if super::super::service_tool_outcome::program_active()
-        && end < chrono::Utc::now() + chrono::Duration::seconds(runner::limits::MIN_WAIT_SECONDS)
+        && end
+            < chrono::Utc::now()
+                + chrono::Duration::seconds(runner::limits::DEFAULT.min_wait_seconds)
     {
         use super::super::service_tool_outcome::{PROGRAM_CALL, StopReason};
         PROGRAM_CALL

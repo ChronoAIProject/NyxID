@@ -93,7 +93,11 @@ can see that room can see its answer, even when only selected guests may ask.
 
 The first own-record source is the bot's personal records collection. NyxID can
 enforce the verified actor and bot in the database operation that commits a
-change. For the related Discord event workflow, a Sheets grant identifies an
+change. For a personal record tool offered to the guest, a malformed
+`record_id` or `cursor` points to the ID or next cursor from the list.
+The error omits the submitted value.
+
+For the related Discord event workflow, a Sheets grant identifies an
 exact connection, workbook and bounded range to read. Appending a question
 requires a separate append grant for the named tab. Google's values API uses
 the supplied range to locate a table and chooses the insertion position.

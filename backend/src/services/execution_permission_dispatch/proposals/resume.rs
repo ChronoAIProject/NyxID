@@ -1228,7 +1228,7 @@ async fn read_response(
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
         if let Some(bytes) = &mut retained {
-            if bytes.len() + chunk.len() <= nyxid_programs::limits::ANSWER {
+            if bytes.len() + chunk.len() <= nyxid_programs::limits::DEFAULT.answer {
                 bytes.extend_from_slice(&chunk);
             } else {
                 retained = None;

@@ -157,6 +157,28 @@ fn valid_id(id: &str) -> bool {
     })
 }
 
+/// Called only for a bad request with this guest's advertised schema.
+pub(crate) fn argument_message(args: &Value, schema: &Value) -> Option<String> {
+    use crate::services::assistant_team_tools;
+    const GENERAL: &str = "Invalid personal record arguments";
+    if !assistant_team_tools::matches_spec(args, schema) {
+        return assistant_team_tools::argument_message(GENERAL, args, schema);
+    }
+    // The schema sees a string. Use the parser's stricter ID check here,
+    // without changing the meaning of "format" for unrelated tools.
+    for (field, expected) in [
+        ("record_id", "a record ID from the list"),
+        ("cursor", "a next_cursor from the list"),
+    ] {
+        if schema["properties"][field]["format"] == "uuid"
+            && args[field].as_str().is_some_and(|id| !valid_id(id))
+        {
+            return Some(format!("{GENERAL}: {field}: must be {expected}"));
+        }
+    }
+    None
+}
+
 fn valid_text(text: &str, limit: usize, multiline: bool) -> bool {
     text.chars().count() <= limit
         && text

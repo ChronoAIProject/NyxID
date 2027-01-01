@@ -44,6 +44,10 @@ struct Script {
     held_connection: Option<tokio::sync::Notify>,
 }
 
+fn host(names: impl IntoIterator<Item = String>) -> Host {
+    Host::new([("nyx", Catalog::new(names))], Limits::default(), None).unwrap()
+}
+
 impl Script {
     // Drop the response immediately after any successful durable mutation.
     fn write(&self, update: impl FnOnce(&mut Stored)) -> Result<()> {
@@ -57,8 +61,16 @@ impl Script {
         }
     }
     async fn execute(&self, source: &str) -> Value {
+        self.execute_on(
+            source,
+            host(["task-board__read".into(), "task-board__edit".into()]),
+        )
+        .await
+    }
+
+    async fn execute_on(&self, source: &str, names: Host) -> Value {
         let input = run::parse(&json!({"code":source})).ok().unwrap();
-        let names = Catalog::new(["task-board__read".into(), "task-board__edit".into()]);
+        let budget = names.limits().chat;
         let runner = run::Runner {
             journal: self,
             tools: self,
@@ -69,7 +81,7 @@ impl Script {
             future
         }
         let output = send(runner.execute(input, names)).await;
-        assert!(output.result().to_string().len() <= limits::CHAT);
+        assert!(output.result().to_string().len() <= budget);
         serde_json::from_str(&output.text).unwrap()
     }
 }
@@ -93,8 +105,9 @@ impl Journal for Script {
         }
         if let Some(text) = &self.row.lock().unwrap().terminal {
             return Ok(Selection::Closed(Output::from_stored(
-                text.clone(),
+                text.replacen(r#""repeated":false"#, r#""repeated":true"#, 1),
                 Audience::Chat,
+                &limits::DEFAULT,
             )));
         }
         Ok(Selection::Acquired(Selected {
@@ -217,7 +230,14 @@ impl Journal for Script {
         self.write(|s| {
             assert_eq!(s.history.dispatching, Some(n));
             s.terminal = Some(
-                answer::failure("run", s.history.counts, Failure("outcome_unknown"), Some(n)).text,
+                answer::failure(
+                    &limits::DEFAULT,
+                    "run",
+                    s.history.counts,
+                    Failure("outcome_unknown"),
+                    Some(n),
+                )
+                .text,
             );
         })
     }
@@ -277,7 +297,7 @@ impl Tools<()> for Script {
         })
     }
     async fn call(&self, _: &(), p: &Prepared, active: ActiveTime) -> Reply {
-        assert!(active.elapsed(self.now_ms()) < limits::ACTIVE_MS);
+        assert!(active.elapsed(self.now_ms()) < active.limits().active_ms);
         let n = p.request.n;
         if !p.binding.read {
             assert_eq!(self.running.load(SeqCst), 0);
@@ -433,31 +453,17 @@ async fn invalid_json_diagnostics_never_guess_a_request_position() {
 }
 
 #[tokio::test]
-async fn only_reserved_tool_names_direct_the_caller_outside_the_program() {
-    let direct =
-        "Programs reach only connected service tools, so call nyx__ and nyxid__ tools directly.";
-    assert!(discovery::DESCRIPTION.contains(direct));
-    for (name, expected) in [
-        ("nyx__search_tools", direct),
-        ("nyxid__guild_get_work", direct),
-        ("other__missing", "Unknown tool: other__missing"),
-    ] {
-        let s = Script::default();
-        let out = s.execute(&format!(
-            "try {{ await nyx.call('{name}', {{q:'private input'}}) }} catch(e) {{ return e.message }}"
-        )).await;
-        assert_eq!(out["value"], expected);
-        assert!(s.row.lock().unwrap().sent.is_empty());
-    }
-}
-
-#[tokio::test]
 async fn a_waiting_run_keeps_the_prelude_it_started_with() {
     let s = Script::default();
     {
         let mut row = s.row.lock().unwrap();
-        row.history.prelude =
-            Some(include_str!("prelude.js").replace("Unknown tool: ", "Previous message: "));
+        row.history.prelude = Some(
+            host([])
+                .bind(String::new())
+                .unwrap()
+                .prelude
+                .replace("Unknown tool: ", "Previous message: "),
+        );
         row.replies.push(pending(false));
     }
     let source = "await nyx.task_board.read({}); try { await nyx.call('other__missing', {}) } catch(e) { return e.message }";
@@ -486,9 +492,12 @@ async fn unbound_and_oversized_requests_never_enter_handler() {
 #[test]
 fn complete_json_domain_and_wire_boundaries() {
     for raw in ["{\"a\":1,\"a\":2}", "9007199254740992", "  plain\n"] {
-        let Reply::Known(Ok(value)) =
-            answer::business(&[json!({"type":"text","text":raw})], false, None)
-        else {
+        let Reply::Known(Ok(value)) = answer::business(
+            &limits::DEFAULT,
+            &[json!({"type":"text","text":raw})],
+            false,
+            None,
+        ) else {
             panic!()
         };
         assert_eq!(value.to_json(), raw);
@@ -506,14 +515,22 @@ fn complete_json_domain_and_wire_boundaries() {
             open: vec![],
             log: vec!["x".into()],
         };
-        let out = answer::terminal("id", Default::default(), &replay, &[], audience);
+        let out = answer::terminal(
+            &limits::DEFAULT,
+            "id",
+            Default::default(),
+            &replay,
+            &[],
+            audience,
+        );
         let body: Value = serde_json::from_str(&out.text).unwrap();
         assert_eq!(body["full_bytes"], value.len());
         assert_eq!(body["truncated"], true);
         assert_eq!(body["log"], json!(["[truncated]"]));
         assert!(value.starts_with(body["value"].as_str().unwrap()));
         assert!(
-            (audience.budget() - 5..=audience.budget()).contains(&out.result().to_string().len())
+            (audience.budget(&limits::DEFAULT) - 5..=audience.budget(&limits::DEFAULT))
+                .contains(&out.result().to_string().len())
         );
     }
 }
@@ -521,10 +538,10 @@ fn complete_json_domain_and_wire_boundaries() {
 #[test]
 fn compact_limits_include_the_entire_rejection() {
     for (prior, bytes, valid) in [
-        (0, limits::ANSWER, true),
-        (0, limits::ANSWER + 1, false),
-        (limits::ANSWERS - 123, 123, true),
-        (limits::ANSWERS - 122, 123, false),
+        (0, limits::DEFAULT.answer, true),
+        (0, limits::DEFAULT.answer + 1, false),
+        (limits::DEFAULT.answers - 123, 123, true),
+        (limits::DEFAULT.answers - 122, 123, false),
     ] {
         assert_eq!(
             rules::charge_answer(prior as u64, bytes as u64).is_some(),
@@ -532,6 +549,7 @@ fn compact_limits_include_the_entire_rejection() {
         );
     }
     let Reply::Known(Err(msg)) = answer::business(
+        &limits::DEFAULT,
         &[json!({"type":"text","text":"data"})],
         true,
         Some("message"),
@@ -543,17 +561,21 @@ fn compact_limits_include_the_entire_rejection() {
         json!({"code":"tool_error","message":"message","value":"data"})
     );
     assert_eq!(msg.len(), msg.as_str().len());
-    assert_eq!(rules::charge_fuel(limits::FUEL - 1, 1), Some(limits::FUEL));
-    assert_eq!(rules::charge_fuel(limits::FUEL, 1), None);
+    assert_eq!(
+        rules::charge_fuel(limits::DEFAULT.fuel - 1, 1),
+        Some(limits::DEFAULT.fuel)
+    );
+    assert_eq!(rules::charge_fuel(limits::DEFAULT.fuel, 1), None);
     assert_eq!(rules::charge_fuel(u64::MAX, 1), None);
 }
 
 #[tokio::test]
 async fn missing_and_oversized_change_answers_are_catchable() {
     for response in [
-        answer::unavailable(true),
+        answer::unavailable(&limits::DEFAULT, true),
         answer::business(
-            &[json!({"type":"text","text":"x".repeat(limits::ANSWER - 1)})],
+            &limits::DEFAULT,
+            &[json!({"type":"text","text":"x".repeat(limits::DEFAULT.answer - 1)})],
             false,
             None,
         ),
@@ -562,7 +584,7 @@ async fn missing_and_oversized_change_answers_are_catchable() {
         s.row.lock().unwrap().replies.push(response);
         let out = s.execute("try { await nyx.task_board.edit({}) } catch(e) { return [e.code,e.max_bytes,e.message] }").await;
         assert_eq!(out["value"][0], "answer_too_large", "{out}");
-        assert_eq!(out["value"][1], limits::ANSWER);
+        assert_eq!(out["value"][1], limits::DEFAULT.answer);
         assert!(
             out["value"][2]
                 .as_str()
@@ -581,12 +603,12 @@ async fn oversized_answer_fails_before_replay() {
         .unwrap()
         .replies
         .push(Reply::Known(Ok(Data::new(&json!(
-            "x".repeat(limits::ANSWER - 1)
+            "x".repeat(limits::DEFAULT.answer - 1)
         ))
         .unwrap())));
     let result = s.execute("return await nyx.task_board.read({})").await;
     assert_eq!(result["error"], "answer_too_large");
-    assert_eq!(result["max_bytes"], limits::ANSWER);
+    assert_eq!(result["max_bytes"], limits::DEFAULT.answer);
     assert_eq!(s.row.lock().unwrap().history.boundaries.len(), 1);
 }
 
@@ -673,6 +695,7 @@ async fn known_change_rejections_and_refusals_are_distinct() {
         ),
         (
             answer::business(
+                &limits::DEFAULT,
                 &[json!({"type":"text","text":"conflict"})],
                 true,
                 Some("conflict"),
@@ -818,9 +841,10 @@ async fn buffered_read_decisions_keep_position_and_approved_occurrence() {
 #[tokio::test]
 async fn approved_read_counts_later_buffered_answers_before_replay() {
     let s = Script::default();
-    let full = Reply::Known(Ok(
-        Data::new(&json!("x".repeat(limits::ANSWER - 2))).unwrap()
-    ));
+    let full = Reply::Known(Ok(Data::new(&json!(
+        "x".repeat(limits::DEFAULT.answer - 2)
+    ))
+    .unwrap()));
     s.row.lock().unwrap().replies = vec![
         pending(false),
         full.clone(),
@@ -962,13 +986,13 @@ fn typed_signatures_use_the_complete_scoped_catalog() {
         "z":{"$ref":"#/unresolved"}
     }});
     let name = "task-board__list_items";
-    let visible = Catalog::new([name.to_string()]);
-    let signature = visible.signature(name, &schema).unwrap();
+    let visible = host([name.to_string()]);
+    let signature = visible.signature(name, &schema, None).unwrap();
     assert_eq!(
         signature,
         r#"nyx.task_board.list_items(args: { limit?: number; "q\"uote"?: { id?: number }[]; state: "open" | "closed"; z?: unknown }): Promise<unknown>"#
     );
-    let all = Catalog::new([
+    let all = host([
         name.into(),
         "task_board__other".into(),
         "é__class".into(),
@@ -987,39 +1011,42 @@ fn typed_signatures_use_the_complete_scoped_catalog() {
         "a__then",
     ] {
         assert!(
-            all.signature(n, &schema)
+            all.signature(n, &schema, None)
                 .unwrap()
                 .starts_with(&format!("nyx.call({}, ", json!(n)))
         );
     }
     assert!(
-        all.signature("é__class", &schema)
+        all.signature("é__class", &schema, None)
             .unwrap()
             .starts_with("nyx.é.class(")
     );
     assert!(
-        all.signature("7**__foo", &schema)
+        all.signature("7**__foo", &schema, None)
             .unwrap()
             .starts_with("nyx.___.foo(")
     );
-    assert!(visible.signature("task_board__other", &schema).is_none());
+    assert!(
+        visible
+            .signature("task_board__other", &schema, None)
+            .is_none()
+    );
     for schema in [
         json!({"type":"array","items":{"type":"array","items":{"type":"array","items":{"type":"array","items":{"type":"string"}}}}}),
         json!({"type":"object","properties":{"x":{"enum":["x".repeat(512)]}}}),
     ] {
         assert!(
             visible
-                .signature(name, &schema)
+                .signature(name, &schema, None)
                 .unwrap()
                 .contains("Record<string, unknown>")
         );
     }
-    assert!(discovery::schema().to_string().len() + discovery::DESCRIPTION.len() < 4500);
 }
 
 #[test]
 fn only_referenced_bindings_reach_the_prelude() {
-    let catalog = Catalog::new(["a__read", "a__then", "b__echo", "c__ignored"].map(str::to_string));
+    let catalog = host(["a__read", "a__then", "b__echo", "c__ignored"].map(str::to_string));
     let p = catalog
         .bind(
             "if(false){await nyx.a.read({})} // nyx.c.ignored({})\n return nyx.call('a__then',{});"
@@ -1040,7 +1067,11 @@ async fn switch_and_time_are_checked_again_after_the_marker() {
         {
             let mut row = s.row.lock().unwrap();
             row.disable_at_mark = switched_off;
-            row.advance_at_mark = if switched_off { 0 } else { limits::ACTIVE_MS };
+            row.advance_at_mark = if switched_off {
+                0
+            } else {
+                limits::DEFAULT.active_ms
+            };
         }
         let result = s.execute("return await nyx.task_board.edit({})").await;
         let error = if switched_off {
@@ -1059,7 +1090,7 @@ async fn switch_and_time_are_checked_again_after_the_marker() {
 #[tokio::test]
 async fn time_spent_in_preparation_prevents_a_late_read() {
     let s = Script::default();
-    s.row.lock().unwrap().advance_at_prepare = limits::ACTIVE_MS / 2;
+    s.row.lock().unwrap().advance_at_prepare = limits::DEFAULT.active_ms / 2;
     let result = s.execute("return await nyx.task_board.read({})").await;
     assert_eq!(result["error"], "time_limit", "{result}");
     assert!(s.row.lock().unwrap().sent.is_empty());
@@ -1118,14 +1149,14 @@ async fn active_time_survives_approval_without_charging_the_human_wait() {
         {
             let mut row = s.row.lock().unwrap();
             row.replies.push(pending(false));
-            row.advance_at_mark = limits::ACTIVE_MS - remaining;
+            row.advance_at_mark = limits::DEFAULT.active_ms - remaining;
         }
         assert_eq!(s.execute(code).await["status"], "waiting");
         {
             let mut row = s.row.lock().unwrap();
             assert_eq!(
                 row.history.progress.active_ms,
-                limits::ACTIVE_MS - remaining
+                limits::DEFAULT.active_ms - remaining
             );
             row.now += 600_000;
             row.decision = Some(rules::Decision::Approved);
@@ -1284,7 +1315,7 @@ async fn aggregate_crossing_uses_position_even_when_first_finishes_last() {
     let s = Script::default();
     s.row.lock().unwrap().replies = vec![
         Reply::Known(Ok(Data::new(&json!(
-            "x".repeat(limits::ANSWER - 2)
+            "x".repeat(limits::DEFAULT.answer - 2)
         ))
         .unwrap()));
         5
@@ -1301,13 +1332,18 @@ async fn aggregate_crossing_uses_position_even_when_first_finishes_last() {
 
 #[test]
 fn eight_reverse_results_keep_only_deliverable_bytes_and_the_first_excess_position() {
-    let full = Reply::Known(Ok(
-        Data::new(&json!("x".repeat(limits::ANSWER - 2))).unwrap()
-    ));
+    let full = Reply::Known(Ok(Data::new(&json!(
+        "x".repeat(limits::DEFAULT.answer - 2)
+    ))
+    .unwrap()));
     let mut ready = Vec::new();
     for n in (1..=8).rev() {
         ready.push((n, full.clone()));
-        run::bound_buffer(limits::ANSWER as u64 * 3, &mut ready);
+        run::bound_buffer(
+            &limits::DEFAULT,
+            limits::DEFAULT.answer as u64 * 3,
+            &mut ready,
+        );
         assert_eq!(
             ready
                 .iter()
@@ -1340,7 +1376,7 @@ fn reserved_property_is_ordinary_data_through_terminal_storage_and_delivery() {
         assert_eq!(fields["value"].as_str(), raw);
         fields.insert("repeated".into(), Data::parse(b"true").unwrap());
         let text = String::from_utf8(answer::record_json(&fields).unwrap()).unwrap();
-        let out = Output::from_stored(text, Audience::External);
+        let out = Output::from_stored(text, Audience::External, &limits::DEFAULT);
         assert_eq!(out.run_id().unwrap().as_deref(), Some("r"));
         assert!(!out.error);
         assert!(out.text.contains(raw));
@@ -1384,7 +1420,7 @@ async fn receipt_precedes_expiry_for_background_and_assistant_work() {
 
 #[tokio::test]
 async fn connected_waits_pause_once_and_timeouts_distinguish_unsent_changes() {
-    let active = ActiveTime::new(0);
+    let active = ActiveTime::new(0, Default::default());
     assert_eq!(active.wait_budget_ms(0), 85_000);
     assert_eq!(active.wait_budget_ms(75_001), 9_999);
     let a = active.for_call();
@@ -1410,7 +1446,7 @@ async fn connected_waits_pause_once_and_timeouts_distinguish_unsent_changes() {
 async fn admission_before_preparation_and_only_once_per_call() {
     let source = "return await Promise.all([nyx.task_board.read({}),nyx.task_board.read({})])";
     let s = Script::default();
-    s.row.lock().unwrap().advance_at_admission = limits::ACTIVE_MS;
+    s.row.lock().unwrap().advance_at_admission = limits::DEFAULT.active_ms;
     let out = s.execute(source).await;
     assert_eq!(out["error"], "time_limit", "{out}");
     {
@@ -1436,4 +1472,435 @@ async fn pending_reads_keep_running_during_a_journal_write() {
         .execute("return await Promise.all([nyx.task_board.read({}),nyx.task_board.read({})])")
         .await;
     assert_eq!(out["value"], json!([1, 2]), "{out}");
+}
+
+#[tokio::test]
+async fn another_host_waits_resumes_and_repeats_across_objects() {
+    let script = Script::default();
+    let build = || {
+        Host::new(
+            [
+                ("tasks", Catalog::new(["task-board__read".into()])),
+                (
+                    "local",
+                    Catalog::new(["nyx__save".into(), "nyxid__other".into()]),
+                ),
+            ],
+            Limits {
+                reads: 1,
+                calls: 3,
+                chat: 800,
+                source: 512,
+                service_ms: 60_000,
+                active_ms: 180_000,
+                ..Limits::default()
+            },
+            None,
+        )
+        .unwrap()
+    };
+    let source = "const rows = await Promise.all([tasks.task_board.read({}),tasks.call('task-board__read',{})]); return [...rows, await local.call('nyx__save',{rows})]";
+    assert_eq!(build().limits().wait_reserve_ms(), 65_000);
+    assert_eq!(
+        build().signature("nyx__save", &json!({}), None).unwrap(),
+        "local.nyx.save(args: Record<string, unknown>): Promise<unknown>"
+    );
+    script.row.lock().unwrap().replies = vec![
+        Reply::Known(Ok(Data::new(&json!(1)).unwrap())),
+        Reply::Known(Ok(Data::new(&json!(2)).unwrap())),
+        pending(false),
+    ];
+    let waiting = script.execute_on(source, build()).await;
+    assert_eq!(waiting["status"], "waiting", "{waiting}");
+    assert_eq!(waiting["call"], 3);
+    assert_eq!(script.peak.load(SeqCst), 1);
+    script.row.lock().unwrap().decision = Some(rules::Decision::Approved);
+    let mut done = script.execute_on(source, build()).await;
+    assert_eq!(done["value"], json!([1, 2, 3]), "{done}");
+    assert_eq!(done["changes"], 1);
+    done["repeated"] = json!(true);
+    assert_eq!(script.execute_on(source, build()).await, done);
+    assert_eq!(script.row.lock().unwrap().sent, [1, 2, 3, 3]);
+
+    let other = Script::default();
+    let source = "if(false) local.nyx.save({}); return tasks.call('nyx__save',{})";
+    assert_eq!(
+        other.execute_on(source, build()).await["message"],
+        "TypeError: Unknown tool: nyx__save"
+    );
+    assert!(other.row.lock().unwrap().sent.is_empty());
+}
+
+#[test]
+fn host_rejects_ambiguous_or_reserved_names() {
+    use HostError::*;
+    let check = |objects| Host::new(objects, Limits::default(), None).err().unwrap();
+    assert_eq!(check(vec![]), NoObjects);
+    for name in [
+        "",
+        "1bad",
+        "a.b",
+        "a b",
+        "x;",
+        "let",
+        "class",
+        "await",
+        "yield",
+        "this",
+        "null",
+        "arguments",
+        "console",
+        "input",
+        "request",
+        "bindings",
+        "root",
+        "send",
+        "TypeError",
+        "Promise",
+        "Object",
+        "globalThis",
+        "call",
+        "then",
+        "Array",
+        "NaN",
+        "undefined",
+    ] {
+        assert_eq!(
+            check(vec![(name, Catalog::default())]),
+            InvalidIdentifier,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        check(vec![("a", Catalog::default()), ("a", Catalog::default())]),
+        DuplicateObject
+    );
+    let c = || Catalog::new(["a__get".into()]);
+    assert_eq!(check(vec![("a", c()), ("b", c())]), DuplicateTool);
+    assert_eq!(
+        Host::new(
+            [("a", c())],
+            Limits::default(),
+            Some(DirectCalls {
+                prefixes: &["x"],
+                message: &"m".repeat(65536)
+            })
+        )
+        .err(),
+        Some(PreludeTooLarge)
+    );
+}
+
+#[test]
+fn every_limit_is_validated_at_construction() {
+    let check = |limits| Host::new([("$tools", Catalog::default())], limits, None).err();
+    macro_rules! bounds {
+        ($($field:ident),*) => {$(
+            for value in [0, limits::DEFAULT.$field + 1] {
+                assert_eq!(check(Limits { $field: value, ..limits::DEFAULT }), Some(HostError::InvalidLimit(stringify!($field))));
+            }
+        )*};
+    }
+    bounds!(
+        source,
+        name,
+        arguments,
+        calls,
+        reads,
+        answer,
+        answers,
+        fuel,
+        min_wait_seconds,
+        run_ms,
+        chat,
+        external,
+        diagnostic,
+        queue,
+        queue_ms,
+        repeat_ms,
+        running,
+        waiting,
+        owner_running,
+        owner_waiting,
+        owner_calls_per_second,
+        owner_burst
+    );
+    for (service_ms, active_ms, field) in [
+        (0, 1, "service_ms"),
+        (1, 0, "active_ms"),
+        (120_001, 600_000, "service_ms"),
+        (120_000, 600_001, "active_ms"),
+        (11, 10, "service_ms"),
+    ] {
+        assert_eq!(
+            check(Limits {
+                service_ms,
+                active_ms,
+                ..limits::DEFAULT
+            }),
+            Some(HostError::InvalidLimit(field))
+        );
+    }
+    assert_eq!(
+        check(Limits {
+            service_ms: 120_000,
+            active_ms: 600_000,
+            ..limits::DEFAULT
+        }),
+        None
+    );
+    assert_eq!(
+        check(Limits {
+            service_ms: 1,
+            active_ms: 1,
+            ..limits::DEFAULT
+        }),
+        None
+    );
+    for limits in [
+        Limits {
+            chat: 511,
+            ..limits::DEFAULT
+        },
+        Limits {
+            external: 511,
+            ..limits::DEFAULT
+        },
+    ] {
+        assert!(check(limits).is_some());
+    }
+}
+
+#[tokio::test]
+async fn lower_execution_limits_apply_before_delivery() {
+    let read = "return await test.task_board.read({x:1})";
+    for (limits, source, code) in [
+        (
+            Limits {
+                source: 5,
+                ..limits::DEFAULT
+            },
+            read,
+            "invalid_input",
+        ),
+        (
+            Limits {
+                name: 4,
+                ..limits::DEFAULT
+            },
+            read,
+            "invalid_arguments",
+        ),
+        (
+            Limits {
+                arguments: 2,
+                ..limits::DEFAULT
+            },
+            read,
+            "invalid_arguments",
+        ),
+        (
+            Limits {
+                calls: 1,
+                ..limits::DEFAULT
+            },
+            "await test.task_board.read({}); return test.task_board.read({})",
+            "call_limit",
+        ),
+        (
+            Limits {
+                fuel: 1,
+                ..limits::DEFAULT
+            },
+            read,
+            "fuel_limit",
+        ),
+        (
+            Limits {
+                answer: 1,
+                ..limits::DEFAULT
+            },
+            read,
+            "answer_too_large",
+        ),
+        (
+            Limits {
+                answers: 1,
+                ..limits::DEFAULT
+            },
+            read,
+            "answers_too_large",
+        ),
+    ] {
+        let script = Script::default();
+        script
+            .row
+            .lock()
+            .unwrap()
+            .replies
+            .push(Reply::Known(Ok(Data::new(&json!(12)).unwrap())));
+        let host = Host::new(
+            [("test", Catalog::new(["task-board__read".into()]))],
+            limits,
+            None,
+        )
+        .unwrap();
+        let out = script.execute_on(source, host).await;
+        assert_eq!(out["error"], code, "{out}");
+        if code.contains("large") {
+            assert_eq!(out["max_bytes"], 1);
+        }
+    }
+    for source in [
+        "return 'x'.repeat(4096)",
+        "throw new Error('x'.repeat(4096))",
+    ] {
+        let host = Host::new(
+            [("test", Catalog::default())],
+            Limits {
+                chat: 512,
+                ..limits::DEFAULT
+            },
+            None,
+        )
+        .unwrap();
+        let out = Script::default().execute_on(source, host).await;
+        assert_eq!(out["truncated"], true, "{out}");
+    }
+}
+
+#[test]
+fn result_types_are_bounded_quoted_and_display_only() {
+    let h = host(["a__get".to_string()]);
+    let show = |schema| {
+        let result = signatures::ResultType::new(&schema);
+        h.signature("a__get", &json!({}), result.as_ref()).unwrap()
+    };
+    let hostile = json!({"type":"object","properties":{"x\"\n*/\u{2028}\u{2029}":{"enum":["a\"*/","b"]},"items":{"type":"array","items":{"type":"integer"}}},"required":["items"]});
+    assert_eq!(
+        show(hostile),
+        r#"nyx.a.get(args: Record<string, unknown>): Promise<{ items: number[]; "x\"\n*\u002f\u2028\u2029"?: "a\"*\u002f" | "b" }>"#
+    );
+    for large in [
+        json!({"enum":["a".repeat(513)]}),
+        json!({"type":"array","items":{"type":"array","items":{"type":"array","items":{"type":"boolean"}}}}),
+    ] {
+        let text =
+            show(json!({"type":"object","properties":{"nested":large},"required":["nested"]}));
+        assert!(text.contains("nested: unknown"), "{text}");
+        assert!(text.len() < 512);
+    }
+    for fallback in [
+        Value::Null,
+        json!({}),
+        json!({"$ref":"#"}),
+        json!({"type":"object","properties":{("a".repeat(512)):{"type":"string"}}}),
+    ] {
+        assert_eq!(
+            show(fallback),
+            h.signature("a__get", &json!({}), None).unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn interpreter_globals_are_reserved_at_host_construction() {
+    let globals = Script::default()
+        .execute("return Object.getOwnPropertyNames(globalThis)")
+        .await;
+    for name in globals["value"].as_array().unwrap() {
+        assert_eq!(
+            Host::new(
+                [(name.as_str().unwrap(), Catalog::default())],
+                limits::DEFAULT,
+                None
+            )
+            .err(),
+            Some(HostError::InvalidIdentifier),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn configured_service_and_active_deadlines_follow_each_call() {
+    let meter = ActiveTime::new(
+        5,
+        Limits {
+            service_ms: 40_000,
+            active_ms: 150_000,
+            ..limits::DEFAULT
+        }
+        .into(),
+    );
+    assert_eq!(meter.for_call().wait_budget_ms(6), 104_999);
+    assert_eq!(meter.elapsed(u64::MAX), 150_000);
+    let brief = ActiveTime::new(
+        0,
+        Limits {
+            service_ms: 2,
+            ..limits::DEFAULT
+        }
+        .into(),
+    )
+    .for_call();
+    let reply = tokio::time::timeout(
+        Duration::from_secs(1),
+        brief.timed(10_000, std::future::pending()),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(reply, Reply::Stopped(Stop::TimeLimit)));
+
+    let script = Script::default();
+    script.row.lock().unwrap().advance_at_admission = 15;
+    let host = Host::new(
+        [("test", Catalog::new(["task-board__read".into()]))],
+        Limits {
+            service_ms: 10,
+            active_ms: 15,
+            ..limits::DEFAULT
+        },
+        None,
+    )
+    .unwrap();
+    let out = script
+        .execute_on("return test.task_board.read({})", host)
+        .await;
+    assert_eq!(out["error"], "time_limit");
+    assert!(script.row.lock().unwrap().sent.is_empty());
+}
+
+#[test]
+fn object_names_and_alias_collisions_are_scoped_independently() {
+    let host = Host::new(
+        [
+            ("α", Catalog::new(["a-b__read".to_string()])),
+            (
+                "$local",
+                Catalog::new(["a_b__read".to_string(), "ping".to_string()]),
+            ),
+        ],
+        limits::DEFAULT,
+        None,
+    )
+    .unwrap();
+    let program = host
+        .bind("if(false) $local.call('a-b__read',{}); return α.a_b.read({});".into())
+        .unwrap();
+    assert_eq!(
+        program.bindings.to_json(),
+        json!([["a-b__read", "a_b", "read", 1]])
+    );
+    let text = host
+        .signature(
+            "ping",
+            &json!({}),
+            signatures::ResultType::new(&json!({"type":"boolean"})).as_ref(),
+        )
+        .unwrap();
+    assert_eq!(
+        text,
+        r#"$local.call("ping", Record<string, unknown>): Promise<boolean>"#
+    );
 }

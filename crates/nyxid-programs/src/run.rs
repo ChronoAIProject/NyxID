@@ -6,7 +6,7 @@ use crate::{
     *,
 };
 use futures::{StreamExt, stream};
-use program_engine::{Data, Entry, Limits, Outcome, Program, Replay, Request};
+use program_engine::{Data, Entry, Outcome, Program, Replay, Request};
 use serde_json::Value;
 
 const MISMATCH: Failure = Failure("replay_mismatch");
@@ -31,7 +31,7 @@ pub fn parse(args: &Value) -> std::result::Result<Input, Output> {
     }
     let code = args["code"]
         .as_str()
-        .filter(|s| s.len() <= limits::SOURCE && !s.trim().is_empty())
+        .filter(|s| s.len() <= limits::DEFAULT.source && !s.trim().is_empty())
         .ok_or_else(invalid)?;
     let selector = match args.get("run") {
         None => Selector::Latest,
@@ -102,17 +102,18 @@ impl<L> Execution<'_, L> {
                 Reply::Known(answer) => answer::bytes(answer),
                 Reply::Refused(msg) | Reply::Failed(msg) => msg.len() as u64,
             };
-            used = charge_bytes(used, size).inspect_err(|_| self.position = Some(*n))?;
+            used = charge_bytes(&self.active.limits, used, size)
+                .inspect_err(|_| self.position = Some(*n))?;
         }
         Ok(())
     }
     fn charge_time(&mut self, now: u64) -> Result<u64> {
         let used = self.active.elapsed(now);
         self.history.progress.active_ms = used;
-        if used == limits::ACTIVE_MS {
+        if used == self.active.limits.active_ms {
             return Err(TIME);
         }
-        Ok(limits::ACTIVE_MS - used)
+        Ok(self.active.limits.active_ms - used)
     }
 }
 
@@ -120,7 +121,7 @@ impl<L> Execution<'_, L> {
 // is a lower bound. An answer beyond this bound can never be delivered.
 // Keep a small stop at its position. check_group resolves the first error
 // only after every earlier position has a disposition.
-pub(crate) fn bound_buffer(mut used: u64, ready: &mut [(u32, Reply)]) {
+pub(crate) fn bound_buffer(limits: &Limits, mut used: u64, ready: &mut [(u32, Reply)]) {
     ready.sort_unstable_by_key(|(n, _)| *n);
     for (_, reply) in ready {
         let size = match reply {
@@ -128,10 +129,10 @@ pub(crate) fn bound_buffer(mut used: u64, ready: &mut [(u32, Reply)]) {
             Reply::Refused(v) | Reply::Failed(v) => v.len() as u64,
             Reply::Stopped(_) | Reply::Wait(_) => continue,
         };
-        if let Some(total) = rules::charge_answer(used, size) {
+        if let Ok(total) = charge_bytes(limits, used, size) {
             used = total;
         } else {
-            *reply = Reply::Stopped(if size > limits::ANSWER as u64 {
+            *reply = Reply::Stopped(if size > limits.answer as u64 {
                 Stop::AnswerTooLarge
             } else {
                 Stop::AnswersTooLarge
@@ -171,19 +172,16 @@ fn check_ask(request: &Request, stored: &Request) -> Result<()> {
     Ok(())
 }
 
-fn charge_answer(used: u64, answer: &Answer) -> Result<u64> {
-    charge_bytes(used, answer::bytes(answer))
+fn charge_bytes(limits: &Limits, used: u64, bytes: u64) -> Result<u64> {
+    if bytes > limits.answer as u64 {
+        return Err(Failure("answer_too_large"));
+    }
+    rules::charge_answer(used, bytes)
+        .filter(|total| *total <= limits.answers as u64)
+        .ok_or(Failure("answers_too_large"))
 }
 
-fn charge_bytes(used: u64, bytes: u64) -> Result<u64> {
-    rules::charge_answer(used, bytes).ok_or(if bytes > limits::ANSWER as u64 {
-        Failure("answer_too_large")
-    } else {
-        Failure("answers_too_large")
-    })
-}
-
-fn check_prefix(history: &History) -> Result<(u32, u64)> {
+fn check_prefix(limits: &Limits, history: &History) -> Result<(u32, u64)> {
     let mut offset = 0;
     let mut issued = 0;
     let mut fed = 0;
@@ -220,7 +218,7 @@ fn check_prefix(history: &History) -> Result<(u32, u64)> {
                 if !rules::accept_answer(*n, fed + 1) || *n > issued {
                     return Err(MISMATCH);
                 }
-                bytes = charge_answer(bytes, answer)?;
+                bytes = charge_bytes(limits, bytes, answer::bytes(answer))?;
                 offset += 1;
                 fed += 1;
             } else if !last {
@@ -237,16 +235,26 @@ fn check_prefix(history: &History) -> Result<(u32, u64)> {
 }
 
 impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
-    pub async fn execute(&self, input: Input, catalog: Catalog) -> Output {
-        match self.select(input, catalog).await {
+    pub async fn execute(&self, input: Input, host: Host) -> Output {
+        let budget = self.audience.budget(host.limits());
+        let output = match self.select(input, host).await {
             Ok(out) => out,
             Err(e) => Output::error(e.0),
+        };
+        // A host can also supply an already closed result.
+        if output.result().to_string().len() <= budget {
+            output
+        } else {
+            Output::error("storage_unavailable")
         }
     }
-    async fn select(&self, input: Input, catalog: Catalog) -> Result<Output> {
+    async fn select(&self, input: Input, host: Host) -> Result<Output> {
         self.tools.live().await?;
-        let program =
-            engine::blocking(self.journal.caller(), move || catalog.bind(input.source)).await?;
+        let policy = host.limits.clone();
+        let program = engine::blocking(self.journal.caller(), &policy, move || {
+            host.bind(input.source)
+        })
+        .await?;
         let data = Data::parse(b"{}").map_err(|_| INVALID)?;
         self.tools.live().await?;
         let selected = match self.journal.admit(&program, &data, input.selector).await? {
@@ -296,8 +304,13 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                             Decision::Cancelled => Failure("cancelled"),
                             _ => return Err(MISMATCH),
                         };
-                        let out =
-                            answer::failure(&wait.id, wait.counts, failure, Some(wait.position));
+                        let out = answer::failure(
+                            &policy,
+                            &wait.id,
+                            wait.counts,
+                            failure,
+                            Some(wait.position),
+                        );
                         self.journal.stop(&program, &data, &wait, &out).await?;
                         return Ok(out);
                     }
@@ -330,6 +343,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                                 {
                                     if matches!(e.0, "answer_too_large" | "answers_too_large") {
                                         return Ok(answer::failure(
+                                            &policy,
                                             &wait.id,
                                             counts,
                                             e,
@@ -341,6 +355,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                                     }
                                     self.journal.unknown(&s.lease, position).await?;
                                     return Ok(answer::failure(
+                                        &policy,
                                         &wait.id,
                                         counts,
                                         Failure("outcome_unknown"),
@@ -350,6 +365,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                             } else {
                                 self.journal.unknown(&s.lease, position).await?;
                                 return Ok(answer::failure(
+                                    &policy,
                                     &wait.id,
                                     counts,
                                     Failure("outcome_unknown"),
@@ -376,7 +392,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
             calls: vec![],
             fed: 0,
             bytes: 0,
-            active: ActiveTime::new(start),
+            active: ActiveTime::new(start, policy.clone()),
             charged: Default::default(),
             position: None,
             ended: false,
@@ -391,21 +407,28 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
             return result;
         }
         let output = match rules::finish(&run.calls, run.ended) {
-            rules::Finish::AlreadyEnded => result
-                .unwrap_or_else(|err| answer::failure(run.id(), run.counts(), err, run.position)),
+            rules::Finish::AlreadyEnded => result.unwrap_or_else(|err| {
+                answer::failure(&policy, run.id(), run.counts(), err, run.position)
+            }),
             rules::Finish::Unknown(n) => {
                 // Even loss of the conditional settlement cannot release the
                 // claim. The successor sees the durable dispatch marker.
                 // A concurrent or ambiguous settlement can already have
                 // parked or closed this occurrence. Do not contradict it.
                 self.journal.unknown(run.lease(), n).await?;
-                answer::failure(run.id(), run.counts(), Failure("outcome_unknown"), Some(n))
+                answer::failure(
+                    &policy,
+                    run.id(),
+                    run.counts(),
+                    Failure("outcome_unknown"),
+                    Some(n),
+                )
             }
             rules::Finish::End => {
                 let output = match result {
                     Ok(output) => output,
                     Err(err) if err == STORAGE => return Err(err),
-                    Err(err) => answer::failure(run.id(), run.counts(), err, run.position),
+                    Err(err) => answer::failure(&policy, run.id(), run.counts(), err, run.position),
                 };
                 self.journal.finish(run.lease(), &output).await?;
                 output
@@ -435,7 +458,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
             }
             return Err(Failure("outcome_unknown"));
         }
-        if r.history.prepared.len() > limits::CALLS
+        if r.history.prepared.len() > r.active.limits.calls
             || r.history
                 .progress
                 .reads
@@ -456,25 +479,28 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
         }
         let progress = &r.history.progress;
         r.active.prior = progress.active_ms;
-        (r.fed, r.bytes) = check_prefix(&r.history)?;
+        (r.fed, r.bytes) = check_prefix(&r.active.limits, &r.history)?;
         for b in &r.history.boundaries {
-            if r.active.elapsed(self.clock.now_ms()) == limits::ACTIVE_MS {
+            if r.active.elapsed(self.clock.now_ms()) == r.active.limits.active_ms {
                 return Err(TIME);
             }
             let entries = r.history.entries.get(..b.after_entries).ok_or(MISMATCH)?;
             if b.identity.limits.fuel > rules::MAX_REPLAY_FUEL
-                || r.history.fuel_used >= limits::FUEL
+                || r.history.fuel_used >= r.active.limits.fuel
             {
                 return Err(FUEL);
             }
             let mut check_limits = b.identity.limits;
-            check_limits.fuel = check_limits.fuel.min(limits::FUEL - r.history.fuel_used);
+            check_limits.fuel = check_limits
+                .fuel
+                .min(r.active.limits.fuel - r.history.fuel_used);
             let (id, result) = engine::replay(
                 self.journal.caller(),
                 &r.program,
                 r.input,
                 entries,
                 check_limits,
+                &r.active.limits,
             )
             .await?;
             let cost = result.as_ref().map_or(id.limits.fuel, |x| x.steps);
@@ -548,10 +574,16 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
     }
 
     async fn turn(&self, r: &mut Execution<'_, J::Lease>) -> Result<Replay> {
-        let mut limits = Limits::CODE;
-        limits.fuel = limits
-            .fuel
-            .min(limits::FUEL.checked_sub(r.history.fuel_used).ok_or(FUEL)?);
+        let mut limits = program_engine::Limits::CODE;
+        limits.program = r.active.limits.source as u64;
+        limits.answer = r.active.limits.answer as u64;
+        limits.fuel = limits.fuel.min(
+            r.active
+                .limits
+                .fuel
+                .checked_sub(r.history.fuel_used)
+                .ok_or(FUEL)?,
+        );
         if limits.fuel == 0 {
             return Err(FUEL);
         }
@@ -561,6 +593,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
             r.input,
             &r.history.entries,
             limits,
+            &r.active.limits,
         )
         .await?;
         let cost = result.as_ref().map_or(id.limits.fuel, |x| x.steps);
@@ -611,6 +644,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
             r.charge_time(self.clock.now_ms())?;
             let Outcome::Waiting(asks) = &replay.outcome else {
                 return Ok(answer::terminal(
+                    &r.active.limits,
                     r.id(),
                     r.counts(),
                     &replay,
@@ -620,7 +654,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
             };
             for ask in asks {
                 r.position = Some(ask.n);
-                if ask.n == 0 || ask.n as usize > limits::CALLS {
+                if ask.n == 0 || ask.n as usize > r.active.limits.calls {
                     return Err(Failure("call_limit"));
                 }
                 if let Some(p) = r.history.prepared.get(ask.n as usize - 1) {
@@ -630,8 +664,8 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                 if ask.n as usize != r.calls.len() + 1 {
                     return Err(MISMATCH);
                 }
-                if ask.name.len() > limits::NAME
-                    || ask.args.len() > limits::ARGUMENTS
+                if ask.name.len() > r.active.limits.name
+                    || ask.args.len() > r.active.limits.arguments
                     || !ask.args.as_str().starts_with('{')
                 {
                     return Err(Failure("invalid_arguments"));
@@ -689,7 +723,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                             Reply::Stopped(stop) => return Err(stop.failure()),
                             Reply::Failed(msg) | Reply::Refused(msg) => Err(msg),
                         };
-                        r.bytes = charge_answer(r.bytes, &answer)?;
+                        r.bytes = charge_bytes(&r.active.limits, r.bytes, answer::bytes(&answer))?;
                         if r.calls[n as usize - 1].effect == Effect::Read {
                             self.journal.answer(r.lease(), n, &answer).await?;
                         }
@@ -753,11 +787,23 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
             // The adapter has already committed this terminal disposition.
             Err(Failure("run_closed")) => {
                 r.ended = true;
-                return Ok(answer::failure(r.id(), counts, Failure("expired"), Some(n)));
+                return Ok(answer::failure(
+                    &r.active.limits,
+                    r.id(),
+                    counts,
+                    Failure("expired"),
+                    Some(n),
+                ));
             }
             Err(e @ Failure("outcome_unknown")) => {
                 r.ended = true;
-                return Ok(answer::failure(r.id(), r.counts(), e, Some(n)));
+                return Ok(answer::failure(
+                    &r.active.limits,
+                    r.id(),
+                    r.counts(),
+                    e,
+                    Some(n),
+                ));
             }
             other => other?,
         };
@@ -803,7 +849,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
             Err(reason) => {
                 let mut counts = r.counts();
                 counts.changes -= 1;
-                let out = answer::failure(r.id(), counts, reason, Some(n));
+                let out = answer::failure(&r.active.limits, r.id(), counts, reason, Some(n));
                 self.journal.stop_unsent(r.lease(), n, &out).await?;
                 r.ended = true;
                 return Ok(Some(out));
@@ -827,7 +873,8 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
             Reply::Stopped(stop) => {
                 let mut counts = r.counts();
                 counts.changes -= 1;
-                let out = answer::failure(r.id(), counts, stop.failure(), Some(n));
+                let out =
+                    answer::failure(&r.active.limits, r.id(), counts, stop.failure(), Some(n));
                 self.journal.stop_unsent(r.lease(), n, &out).await?;
                 r.ended = true;
                 return Ok(Some(out));
@@ -857,7 +904,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
     }
 
     async fn reads(&self, r: &mut Execution<'_, J::Lease>, first: u32, count: u32) -> Result<()> {
-        let end = first + count - 1;
+        let end = first + count.min(r.active.limits.reads as u32) - 1;
         for n in first..=end {
             self.admit_call(r, n).await?;
             let call = &mut r.calls[n as usize - 1];
@@ -888,7 +935,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                     return Err(Failure("authority_changed"));
                 }
                 self.check_continuation(&p).await?;
-                let time = limits::ACTIVE_MS - active.elapsed(self.clock.now_ms());
+                let time = active.limits.active_ms - active.elapsed(self.clock.now_ms());
                 if time == 0 {
                     return Err(TIME);
                 }
@@ -898,11 +945,11 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                     .await;
                 Ok::<_, Failure>((p.request.n, reply))
             })
-            .buffer_unordered(limits::READS);
+            .buffer_unordered(active.limits.reads);
         // A sibling may hold the database connection needed by the journal.
         // Keep polling it while writing each settlement. The channel holds
         // at most one read group and both futures drop with the lease.
-        let (tx, mut rx) = tokio::sync::mpsc::channel(limits::READS);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(active.limits.reads);
         let drain = async move {
             futures::pin_mut!(calls);
             while let Some(result) = calls.next().await {
@@ -919,7 +966,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                         call.state = rules::step(*call, Event::Settle(disposition(&reply)))
                             .ok_or(MISMATCH)?;
                         r.history.progress.ready.push((n, reply));
-                        bound_buffer(r.bytes, &mut r.history.progress.ready);
+                        bound_buffer(&r.active.limits, r.bytes, &mut r.history.progress.ready);
                         let _ = r.charge_time(self.clock.now_ms());
                         self.journal.progress(lease, &r.history.progress).await?;
                     }

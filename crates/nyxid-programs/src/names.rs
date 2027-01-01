@@ -1,10 +1,10 @@
-use crate::{Failure, Result, limits};
+use crate::{Failure, Limits, Result};
 use program_engine::{Data, Language, Program};
 use regex::Regex;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 use tree_sitter::{Node, ParseOptions, Parser};
@@ -40,8 +40,10 @@ impl Catalog {
     pub fn new(names: impl IntoIterator<Item = String>) -> Self {
         let mut services = BTreeMap::<String, BTreeSet<String>>::new();
         let mut ops = BTreeMap::<(String, String), BTreeSet<String>>::new();
+        let mut map = BTreeMap::new();
         for name in names {
             let Some((service, op)) = name.split_once("__") else {
+                map.insert(name, None);
                 continue;
             };
             let alias = (segment(service), segment(op));
@@ -51,7 +53,6 @@ impl Catalog {
                 .insert(service.into());
             ops.entry(alias).or_default().insert(name);
         }
-        let mut map = BTreeMap::new();
         for ((svc, op), names) in ops {
             let unique =
                 services[&svc].len() == 1 && names.len() == 1 && !reserved(&svc) && !reserved(&op);
@@ -61,22 +62,176 @@ impl Catalog {
         }
         Self(map)
     }
-    pub(crate) fn bind(&self, source: String) -> Result<Program> {
-        let refs = references(&source)?;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HostError {
+    NoObjects,
+    InvalidIdentifier,
+    DuplicateObject,
+    DuplicateTool,
+    PreludeTooLarge,
+    InvalidLimit(&'static str),
+}
+
+impl std::fmt::Display for HostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoObjects => "provide at least one tool object",
+            Self::InvalidIdentifier => "invalid or reserved tool object identifier",
+            Self::DuplicateObject => "duplicate tool object identifier",
+            Self::DuplicateTool => "more than one object owns an exact tool name",
+            Self::PreludeTooLarge => "host prelude exceeds 64 KiB",
+            Self::InvalidLimit(field) => return write!(f, "invalid program limit {field}"),
+        })
+    }
+}
+
+impl std::error::Error for HostError {}
+
+/// Optional guidance for tools that the host exposes only outside programs.
+pub struct DirectCalls<'a> {
+    pub prefixes: &'a [&'a str],
+    pub message: &'a str,
+}
+
+/// Validated configuration for a scoped catalog. Clones share the catalog.
+#[derive(Clone)]
+pub struct Host {
+    pub(crate) objects: Arc<BTreeMap<String, Catalog>>,
+    pub(crate) limits: Arc<Limits>,
+    prelude: String,
+}
+
+fn identifier(name: &str) -> bool {
+    // Strict async JavaScript, the pinned realm, and the prelude's own
+    // bindings. No escapes or normalization when declaring a global.
+    const RESERVED: &str = "
+        await break case catch class const continue debugger default delete do
+        else enum export extends false finally for function if implements import
+        in instanceof interface let new null package private protected public
+        return static super switch this throw true try typeof var void while with
+        yield arguments eval
+        request console input bindings globalThis undefined NaN Infinity
+        Object Array ArrayBuffer BigInt Boolean Date Error EvalError InternalError Function
+        JSON Map Math Number Promise Proxy RangeError ReferenceError Reflect
+        RegExp Set String Symbol SyntaxError TypeError URIError AggregateError
+        WeakMap WeakSet WeakRef FinalizationRegistry SharedArrayBuffer DataView
+        Int8Array Uint8Array Uint8ClampedArray Int16Array Uint16Array Int32Array
+        Uint32Array Float16Array Float32Array Float64Array BigInt64Array BigUint64Array
+        Iterator AsyncIterator Atomics WebAssembly Intl isNaN isFinite parseFloat
+        parseInt decodeURI decodeURIComponent encodeURI encodeURIComponent escape unescape
+        root exact array send name args service operation invoke group row
+    ";
+    !reserved(name)
+        && segment(name) == name
+        && !RESERVED.split_ascii_whitespace().any(|s| s == name)
+}
+
+impl Host {
+    /// Use a complete scoped catalog per object. A request carries only
+    /// its exact name, so ownership must be unique across all objects.
+    pub fn new<'a>(
+        objects: impl IntoIterator<Item = (&'a str, Catalog)>,
+        limits: Limits,
+        direct: Option<DirectCalls<'_>>,
+    ) -> std::result::Result<Self, HostError> {
+        limits.validate()?;
+        let mut roots = BTreeMap::new();
+        for (root, catalog) in objects {
+            if !identifier(root) {
+                return Err(HostError::InvalidIdentifier);
+            }
+            if roots.insert(root.to_owned(), catalog).is_some() {
+                return Err(HostError::DuplicateObject);
+            }
+        }
+        if roots.is_empty() {
+            return Err(HostError::NoObjects);
+        }
+        if roots.len() > 1 {
+            let mut owned = BTreeSet::new();
+            for name in roots.values().flat_map(|catalog| catalog.0.keys()) {
+                if !owned.insert(name) {
+                    return Err(HostError::DuplicateTool);
+                }
+            }
+        }
+        let mut guard = String::new();
+        if let Some(rule) = direct.filter(|r| !r.prefixes.is_empty()) {
+            let condition = rule
+                .prefixes
+                .iter()
+                .map(|prefix| format!("name.startsWith({})", json!(prefix)))
+                .collect::<Vec<_>>()
+                .join(" || ");
+            guard = format!(
+                "        if (typeof name === \"string\" && ({condition}))\n            throw new TypeError({});\n",
+                json!(rule.message)
+            );
+        }
+        let mut prelude = String::new();
+        for (index, root) in roots.keys().enumerate() {
+            // Keep the one-object program and its three-column bindings
+            // byte-identical. For several objects a fourth column selects
+            // the owning root. No tool name is interpolated into source.
+            let bindings = if roots.len() == 1 {
+                "bindings".into()
+            } else {
+                format!("bindings.filter(row => row[3] === {index})")
+            };
+            prelude.push_str(
+                &include_str!("prelude.js")
+                    .replace("__BINDINGS__", &bindings)
+                    .replace("__ROOT__", root)
+                    .replace("/*DIRECT*/", &guard),
+            );
+            if prelude.len() > 64 * 1024 {
+                return Err(HostError::PreludeTooLarge);
+            }
+        }
+        Ok(Self {
+            objects: roots.into(),
+            limits: limits.into(),
+            prelude,
+        })
+    }
+
+    pub fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
+    pub fn bind(&self, source: String) -> Result<Program> {
+        if source.len() > self.limits.source {
+            return Err(Failure("invalid_input"));
+        }
+        let mut refs = self
+            .objects
+            .keys()
+            .map(|name| (name.as_str(), References::default()))
+            .collect();
+        references(&source, &mut refs, self.limits.name)?;
         let mut bindings = Vec::new();
-        for (name, alias) in &self.0 {
-            if !refs.exact.contains(name)
-                && !alias.as_ref().is_some_and(|key| refs.dot.contains(key))
-            {
-                continue;
+        for (index, (root, catalog)) in self.objects.iter().enumerate() {
+            let refs = &refs[root.as_str()];
+            for (name, alias) in &catalog.0 {
+                if !refs.exact.contains(name)
+                    && !alias.as_ref().is_some_and(|key| refs.dot.contains(key))
+                {
+                    continue;
+                }
+                if name.len() > self.limits.name {
+                    return Err(Failure("invalid_arguments"));
+                }
+                let mut row = match alias {
+                    Some((s, o)) => vec![json!(name), json!(s), json!(o)],
+                    None => vec![json!(name), Value::Null, Value::Null],
+                };
+                if self.objects.len() > 1 {
+                    row.push(json!(index));
+                }
+                bindings.push(row);
             }
-            if name.len() > limits::NAME {
-                return Err(Failure("invalid_arguments"));
-            }
-            bindings.push(match alias {
-                Some((s, o)) => json!([name, s, o]),
-                None => json!([name, null, null]),
-            });
         }
         let bindings = Data::new(&json!(bindings)).map_err(|_| Failure("invalid_binding"))?;
         if bindings.len() > program_engine::Limits::CODE.input as usize {
@@ -86,7 +241,7 @@ impl Catalog {
             language: Language::Ts,
             source,
             bindings,
-            prelude: include_str!("prelude.js").into(),
+            prelude: self.prelude.clone(),
         })
     }
 }
@@ -115,7 +270,7 @@ fn literal(node: Node<'_>, source: &str) -> Option<String> {
 
 // Walk syntax nodes iteratively. A reference in an untaken branch still
 // binds its name. Text in comments and string contents does not.
-fn references(source: &str) -> Result<References> {
+fn references(source: &str, roots: &mut BTreeMap<&str, References>, max_name: usize) -> Result<()> {
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
@@ -130,7 +285,6 @@ fn references(source: &str) -> Result<References> {
         )
         .ok_or(Failure("time_limit"))?;
     let mut cursor = tree.walk();
-    let mut refs = References::default();
     loop {
         let n = cursor.node();
         if n.kind() == "member_expression"
@@ -140,13 +294,13 @@ fn references(source: &str) -> Result<References> {
             let name = &source[property.byte_range()];
             if object.kind() == "member_expression"
                 && let Some(root) = object.child_by_field_name("object")
-                && &source[root.byte_range()] == "nyx"
+                && let Some(refs) = roots.get_mut(&source[root.byte_range()])
                 && let Some(group) = object.child_by_field_name("property")
             {
                 refs.dot
                     .insert((source[group.byte_range()].to_owned(), name.to_owned()));
             } else if name == "call"
-                && &source[object.byte_range()] == "nyx"
+                && let Some(refs) = roots.get_mut(&source[object.byte_range()])
                 && let Some(call) = n.parent().filter(|p| p.kind() == "call_expression")
                 && let Some(args) = call.child_by_field_name("arguments")
                 && let Some(value) = args
@@ -154,7 +308,7 @@ fn references(source: &str) -> Result<References> {
                     .find(|c| c.kind() != "comment")
                 && let Some(exact) = literal(value, source)
             {
-                if exact.len() > limits::NAME {
+                if exact.len() > max_name {
                     return Err(Failure("invalid_arguments"));
                 }
                 refs.exact.insert(exact);
@@ -165,7 +319,7 @@ fn references(source: &str) -> Result<References> {
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
-                return Ok(refs);
+                return Ok(());
             }
         }
     }

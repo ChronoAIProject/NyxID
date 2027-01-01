@@ -1,10 +1,79 @@
+use nyxid_programs::signatures::ResultType;
 pub(crate) use nyxid_programs::signatures::signature;
+use serde_json::Value;
+
+/// Use only an unambiguous success type from the document already in memory.
+/// Do not follow references, infer fields from examples or expose binary bodies.
+pub(super) fn result_type(spec: &Value, operation: &Value) -> Option<ResultType> {
+    use super::content_type::{is_text_content_type, schema_is_binary};
+
+    let mut result = None;
+    let mut accept = |schema: &Value| {
+        if schema_is_binary(Some(schema)) {
+            return None;
+        }
+        let next = ResultType::new(schema)?;
+        if result.as_ref().is_some_and(|prior| prior != &next) {
+            return None;
+        }
+        result = Some(next);
+        Some(())
+    };
+    for response in super::openapi_parser::success_responses(operation) {
+        if spec.get("openapi").is_some() {
+            let content = response
+                .get("content")?
+                .as_object()
+                .filter(|c| !c.is_empty())?;
+            for (kind, media) in content {
+                if !is_text_content_type(kind) {
+                    return None;
+                }
+                accept(media.get("schema")?)?;
+            }
+        } else {
+            if let Some(kinds) = operation.get("produces").or_else(|| spec.get("produces"))
+                && !kinds
+                    .as_array()?
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(is_text_content_type))
+            {
+                return None;
+            }
+            accept(response.get("schema")?)?;
+        }
+    }
+    result
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use nyxid_programs::signatures::RECORD;
     use serde_json::json;
+
+    #[test]
+    fn response_display_uses_success_schemas_only() {
+        let api = json!({"openapi":"3.1.0"});
+        let ok = json!({"content":{"application/problem+json":{"schema":{
+            "type":"object","required":["data"],"properties":{"data":{"type":"object","properties":{"id":{"type":"integer"}}}}
+        }}}});
+        let other = json!({"content":{"application/json":{"schema":{"type":"string"}}}});
+        let typed = result_type(&api, &json!({"responses":{"201":ok,"400":other}})).unwrap();
+        assert_eq!(typed.as_str(), "{ data: { id?: number } }");
+        for responses in [
+            json!({"400":ok}),
+            json!({"200":ok,"201":other}),
+            json!({"200":ok,"204":{}}),
+            json!({"200":{"content":{"image/png":{"schema":{"type":"string","format":"binary"}}}}}),
+            json!({"200":{"description":"A string"}}),
+        ] {
+            assert!(result_type(&api, &json!({"responses":responses})).is_none());
+        }
+        let swagger = json!({"swagger":"2.0","produces":["application/json"]});
+        let op = json!({"responses":{"default":{"schema":{"type":"boolean"}}}});
+        assert_eq!(result_type(&swagger, &op).unwrap().as_str(), "boolean");
+    }
 
     #[test]
     fn keys_sort_by_utf8_bytes_regardless_of_required() {

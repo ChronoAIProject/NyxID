@@ -8,6 +8,28 @@ use crate::{
     },
 };
 
+#[test]
+fn record_id_guidance_uses_the_same_canonical_ids_as_the_parser() {
+    let offered = tool_definitions();
+    let read = &offered
+        .iter()
+        .find(|tool| tool.name == READ)
+        .unwrap()
+        .input_schema;
+    let id = Uuid::new_v4();
+    for bad in [id.simple().to_string(), Uuid::nil().to_string()] {
+        let args = json!({"record_id":bad});
+        assert!(parse(READ, &args).is_err());
+        assert_eq!(
+            argument_message(&args, read).as_deref(),
+            Some("Invalid personal record arguments: record_id: must be a record ID from the list")
+        );
+    }
+    let args = json!({"record_id":id.to_string()});
+    assert!(parse(READ, &args).is_ok());
+    assert_eq!(argument_message(&args, read), None);
+}
+
 fn test_policy(bot: &str) -> GuestDataPolicy {
     let policy = serde_json::from_value::<GuestDataPolicy>(json!({
         "_id":bot,
@@ -469,21 +491,40 @@ async fn live_guest_tool_discovery_and_execution_obey_policy_and_approval() {
     assert_eq!(tools.len(), 5);
     let update = tools.iter().find(|tool| tool.name == UPDATE).unwrap();
     assert!(update.input_schema["properties"].get("body").is_none());
-    let missing_id = || async {
+    let rejected = async |name: &str, arguments: Value| {
         let result = mcp_request(
             &router,
             credential.raw_key.as_str(),
             "tools/call",
-            json!({"name":READ,"arguments":{}}),
+            json!({"name":name,"arguments":arguments}),
         )
         .await;
         assert_eq!(result["isError"], true);
         serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
     };
     assert_eq!(
-        missing_id().await["message"],
+        rejected(READ, json!({})).await["message"],
         "Invalid personal record arguments: record_id: required"
     );
+    let bad_ids = [
+        (READ, json!({"record_id":"invalid"})),
+        (UPDATE, json!({"record_id":"invalid","title":"private"})),
+        (DELETE, json!({"record_id":"invalid"})),
+        (LIST, json!({"cursor":"invalid"})),
+    ];
+    for (name, args) in &bad_ids {
+        let failure = rejected(name, args.clone()).await;
+        let detail = if *name == LIST {
+            "cursor: must be a next_cursor from the list"
+        } else {
+            "record_id: must be a record ID from the list"
+        };
+        assert_eq!(
+            failure["message"],
+            format!("Invalid personal record arguments: {detail}")
+        );
+        assert!(!failure.to_string().contains("private"));
+    }
     let result = mcp_request(
         &router,
         credential.raw_key.as_str(),
@@ -539,7 +580,12 @@ async fn live_guest_tool_discovery_and_execution_obey_policy_and_approval() {
         guest_tools::execute(db, &a, &f.owner, DELETE, &arguments).await,
         Err(AppError::Forbidden(_))
     ));
-    assert!(missing_id().await.get("message").is_none());
+    assert!(rejected(READ, json!({})).await.get("message").is_none());
+    for (name, args) in bad_ids {
+        let failure = rejected(name, args).await;
+        assert!(failure.get("message").is_none());
+        assert!(!failure.to_string().contains("record_id"));
+    }
     db.collection::<Document>(notification_channel::COLLECTION_NAME)
         .update_one(
             doc! {"user_id":&f.owner},

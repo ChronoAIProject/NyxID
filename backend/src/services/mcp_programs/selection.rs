@@ -2,10 +2,10 @@ use super::journal::bounded;
 use super::*;
 use futures::TryStreamExt;
 use mongodb::options::ReturnDocument;
-use nyxid_programs::limits::{OWNER_RUNNING, OWNER_WAITING};
+use nyxid_programs::limits::DEFAULT;
 
-const MAX_RUNNING: usize = nyxid_programs::limits::RUNNING;
-pub(super) const MAX_WAITING: usize = nyxid_programs::limits::WAITING;
+const MAX_RUNNING: usize = DEFAULT.running;
+pub(super) const MAX_WAITING: usize = DEFAULT.waiting;
 
 impl Store<'_> {
     pub(super) async fn slots(
@@ -72,7 +72,7 @@ impl Store<'_> {
                 .map_err(|_| Error::StorageUnavailable)?;
         }
         let (running, waiting) = if aggregate {
-            (OWNER_RUNNING, OWNER_WAITING)
+            (DEFAULT.owner_running, DEFAULT.owner_waiting)
         } else {
             (MAX_RUNNING, MAX_WAITING)
         };
@@ -196,7 +196,7 @@ impl Store<'_> {
         aggregate: bool,
     ) -> Result<()> {
         let (running, waiting) = if aggregate {
-            (OWNER_RUNNING, OWNER_WAITING)
+            (DEFAULT.owner_running, DEFAULT.owner_waiting)
         } else {
             (MAX_RUNNING, MAX_WAITING)
         };
