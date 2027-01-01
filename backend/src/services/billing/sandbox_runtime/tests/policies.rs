@@ -432,6 +432,139 @@ async fn each_unfit_publication_is_refused_with_its_own_reason_and_saves_nothing
 }
 
 #[tokio::test]
+async fn a_policy_can_start_at_the_preview_limit_but_not_more_than_31_days_ahead() {
+    let p = Policies::new("sandbox_policy_notice").await;
+    let before = Utc::now();
+    let preview = p.preview().await.unwrap();
+    let latest = preview.latest_effective_from;
+    assert_eq!(latest.timestamp_subsec_nanos(), 0);
+    assert!(latest >= before + Duration::days(31) - Duration::seconds(1));
+    assert!(latest <= Utc::now() + Duration::days(31));
+    let mut input = p.input().await;
+    input.effective_from = latest + Duration::days(1);
+    p.refuses(&input, "more than 31 days").await;
+    input.effective_from = latest;
+    assert_eq!(p.publish(&input).await.unwrap().effective_from, latest);
+    p.f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn changing_the_producer_changes_both_preview_and_publication() {
+    let p = Policies::new("sandbox_policy_producer").await;
+    let input = p.input().await;
+    let db = &p.f.db;
+    let replacement = Uuid::new_v4().to_string();
+    let accounts = db.collection::<Document>("service_accounts");
+    let mut account = accounts
+        .find_one(doc! {"_id":p.f.producer.id()})
+        .await
+        .unwrap()
+        .unwrap();
+    account.insert("_id", &replacement);
+    account.insert("client_id", format!("sa_{}", Uuid::new_v4().simple()));
+    account.insert(
+        "allowed_scopes",
+        format!(
+            "{} {}",
+            sandbox_usage::READ_SCOPE,
+            sandbox_usage::WRITE_SCOPE
+        ),
+    );
+    accounts.insert_one(account).await.unwrap();
+    let actor = AuditActor::from_auth_user(&crate::test_utils::test_auth_user(&p.f.owner));
+    sandbox_settings::update(
+        db,
+        &p.f.service.id,
+        Some(&replacement),
+        1,
+        sandbox_settings::StandingUpdate::default(),
+        &actor,
+        &KEY,
+    )
+    .await
+    .unwrap();
+    assert!(p.preview().await.unwrap().streams.is_empty());
+    p.refuses(&input, "current producer").await;
+    assert_eq!(p.records().await, [0, 0, 0]);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn preview_uses_last_receipt_and_publication_accepts_older_streams_by_id() {
+    let p = Policies::new("sandbox_policy_many").await;
+    let db = &p.f.db;
+    let mut input = p.input().await;
+    let original = input.streams[0].clone();
+    let streams = db.collection::<Document>(STREAMS);
+    let events = db.collection::<Document>(EVENTS);
+    let stream = streams.find_one(doc! {}).await.unwrap().unwrap();
+    let event = events.find_one(doc! {}).await.unwrap().unwrap();
+    events
+        .update_one(
+            doc! {},
+            doc! {"$set":{"accepted_at":bson::DateTime::from_millis(0)}},
+        )
+        .await
+        .unwrap();
+    let mut stream_rows = Vec::new();
+    let mut receipts = Vec::new();
+    let mut ids = Vec::new();
+    for n in 1..=1000 {
+        let id = Uuid::new_v4().to_string();
+        let mut row = stream.clone();
+        row.insert("_id", &id);
+        stream_rows.push(row);
+        let mut receipt = event.clone();
+        receipt.insert("_id", Uuid::new_v4().to_string());
+        receipt.insert("event_id", Uuid::new_v4().to_string());
+        receipt.insert("stream_id", &id);
+        receipt.insert("accepted_at", bson::DateTime::from_millis(n));
+        receipts.push(receipt);
+        ids.push(id);
+    }
+    streams.insert_many(stream_rows).await.unwrap();
+    events.insert_many(receipts).await.unwrap();
+    let preview = p.preview().await.unwrap();
+    assert!(preview.streams_truncated);
+    assert_eq!(preview.streams.len(), 1000);
+    assert!(
+        preview
+            .streams
+            .iter()
+            .map(|s| &s.stream_id)
+            .eq(ids.iter().rev())
+    );
+
+    // An out-of-order arrival changes recency without moving the validated position.
+    let mut later = event;
+    later.insert("_id", Uuid::new_v4().to_string());
+    later.insert("event_id", Uuid::new_v4().to_string());
+    later.insert("sequence", 3_i64);
+    later.insert("accepted_at", bson::DateTime::from_millis(1001));
+    later.insert("validation_status", "pending");
+    events.insert_one(later).await.unwrap();
+    let preview = p.preview().await.unwrap();
+    assert_eq!(preview.streams[0], original);
+    input.streams = preview.streams;
+    assert!(!input.streams.iter().any(|s| s.stream_id == ids[0]));
+    input.streams.push(StreamFence {
+        stream_id: ids[0].clone(),
+        ..original
+    });
+    p.refuses(&input, "at most 1000").await;
+    input.streams.remove(0);
+    assert_eq!(p.publish(&input).await.unwrap().stream_count, 1000);
+    let audit = db
+        .collection::<crate::models::audit_log::AuditLog>(AUDIT_LOG)
+        .find_one(doc! {"event_type":"sandbox_policy_published"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(audit.event_data.unwrap()["omitted_streams"], 1);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn two_editors_and_a_lost_reply_leave_one_record() {
     let p = Policies::new("sandbox_policy_editors").await;
     let one = p.input().await;
@@ -631,6 +764,7 @@ async fn a_preview_shows_the_minimum_and_writes_nothing() {
     let before = state().await;
     let preview = p.preview().await.unwrap();
     assert_eq!(preview.version, 0);
+    assert!(!preview.streams_truncated);
     assert_eq!(preview.low_limit_credits, Credits::from_whole(5));
     // (1000 + 1024 + 10) units for 60 s at 1e-8, 9 % tax on each resource.
     assert_eq!(

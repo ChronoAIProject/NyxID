@@ -21,10 +21,9 @@ use crate::{
         sandbox_billing_settings::{COLLECTION_NAME as SETTINGS, SandboxBillingSettings},
         sandbox_rate_card::{COLLECTION_NAME as RATES, SandboxRateCard},
         sandbox_usage::{
-            event::COLLECTION_NAME as EVENTS,
-            policy_epoch::COLLECTION_NAME as POLICY_EPOCHS,
+            event::COLLECTION_NAME as EVENTS, policy_epoch::COLLECTION_NAME as POLICY_EPOCHS,
             prepaid_policy::COLLECTION_NAME as PREPAID_POLICIES,
-            stream::{COLLECTION_NAME as STREAMS, StreamRecord},
+            stream::COLLECTION_NAME as STREAMS,
         },
         service_billing::BillingMetric,
         user::COLLECTION_NAME as USERS,
@@ -48,6 +47,7 @@ use super::contract::{Basis, uuid, valid_digest};
 pub(super) const ACTIVATION_NOTICE: Duration = Duration::minutes(10);
 /// Keeps one epoch far below the document limit and its checks in one transaction.
 const MAX_STREAMS: usize = 1000;
+const MAX_NOTICE: Duration = Duration::days(31);
 const HISTORY_LIMIT: i64 = 100;
 const MINUTE_SECONDS: i64 = 60;
 
@@ -86,10 +86,12 @@ pub struct PolicyPreview {
     pub version: i64,
     pub account_id: String,
     pub earliest_effective_from: DateTime<Utc>,
+    pub latest_effective_from: DateTime<Utc>,
     pub low_limit_credits: Credits,
     pub peak_credits_per_minute: Credits,
     pub minimum_buffer_credits: Credits,
     pub streams: Vec<StreamFence>,
+    pub streams_truncated: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -108,7 +110,8 @@ struct Snapshot {
     low_limit: Credits,
     version: i64,
     earliest: DateTime<Utc>,
-    streams: Vec<StreamFence>,
+    latest: DateTime<Utc>,
+    stream_filter: Document,
     peak: Credits,
     minimum: Credits,
 }
@@ -216,7 +219,9 @@ impl Subject<'_> {
             .find_one(doc! {"_id":service_id})
             .session(&mut *tx)
             .await?
-            .filter(|settings| settings.authorized_producer_service_account_id.is_some())
+            .ok_or_else(|| invalid("Select the CMA usage producer first"))?;
+        let producer = settings
+            .authorized_producer_service_account_id
             .ok_or_else(|| invalid("Select the CMA usage producer first"))?;
         let low_limit = settings
             .standing_low_limit_credits
@@ -251,7 +256,8 @@ impl Subject<'_> {
             .sort(doc! {"revision":-1})
             .session(&mut *tx)
             .await?;
-        let notice = Utc::now() + Duration::seconds(sandbox_rates::MIN_NOTICE_SECONDS);
+        let now = Utc::now();
+        let notice = now + Duration::seconds(sandbox_rates::MIN_NOTICE_SECONDS);
         let earliest = notice
             .max(activated + ACTIVATION_NOTICE)
             .timestamp_millis()
@@ -260,7 +266,12 @@ impl Subject<'_> {
                     .as_ref()
                     .map_or(0, |latest| latest.effective_at_ms.saturating_add(1000)),
             );
-        let streams = self.validated_streams(tx).await?;
+        // Match the live producer and allocated basis required by settlement.
+        let stream_filter = doc! {
+            "owner_id":self.account_id, "producer_namespace":self.namespace,
+            "producer_id":producer, "basis":Basis::Allocated.as_str(),
+            "validated":{"$gt":0_i64}, "validated_digest":{"$type":"string"},
+        };
         let cards = self.cards(tx).await?;
         let peak = peak_per_minute(&cards, &self.taxes, self.sizing)?;
         let minimum = minimum_prepaid_buffer(
@@ -275,7 +286,9 @@ impl Subject<'_> {
             low_limit,
             version: latest.map_or(0, |latest| latest.revision),
             earliest: whole_second_after(earliest)?,
-            streams,
+            latest: DateTime::from_timestamp((now + MAX_NOTICE).timestamp(), 0)
+                .ok_or_else(|| invalid("The start is out of range"))?,
+            stream_filter,
             peak,
             minimum,
         })
@@ -311,30 +324,46 @@ impl Subject<'_> {
         Ok(())
     }
 
-    async fn validated_streams(&self, tx: &mut ClientSession) -> AppResult<Vec<StreamFence>> {
-        let records: Vec<StreamRecord> = self
+    async fn preview(&self, tx: &mut ClientSession) -> AppResult<PolicyPreview> {
+        let found = self.read(tx).await?;
+        // stream_owner narrows the candidates. stream_accepted gives the most
+        // recent receipt even when sequences arrived out of order.
+        let mut streams: Vec<StreamFence> = self
             .db
-            .collection::<StreamRecord>(STREAMS)
-            .find(doc! {
-                "owner_id":self.account_id,"producer_namespace":self.namespace,
-                "basis":Basis::Allocated.as_str(),"validated":{"$gt":0_i64},
-            })
-            .sort(doc! {"_id":1})
+            .collection::<Document>(STREAMS)
+            .aggregate([
+                doc! {"$match":found.stream_filter},
+                doc! {"$lookup":{
+                    "from":EVENTS, "localField":"_id", "foreignField":"stream_id", "as":"last",
+                    "pipeline":[
+                        {"$sort":{"accepted_at":-1}}, {"$limit":1},
+                        {"$project":{"accepted_at":1,"_id":0}},
+                    ],
+                }},
+                doc! {"$unwind":"$last"},
+                doc! {"$sort":{"last.accepted_at":-1,"_id":1}},
+                doc! {"$limit":(MAX_STREAMS + 1) as i64},
+                doc! {"$project":{"_id":0,"stream_id":"$_id","sequence":"$validated","digest":"$validated_digest"}},
+            ])
+            .with_type::<StreamFence>()
             .session(&mut *tx)
             .await?
             .stream(&mut *tx)
             .try_collect()
             .await?;
-        Ok(records
-            .into_iter()
-            .filter_map(|record| {
-                Some(StreamFence {
-                    stream_id: record.stream_id,
-                    sequence: record.validated,
-                    digest: record.validated_digest?,
-                })
-            })
-            .collect())
+        let streams_truncated = streams.len() > MAX_STREAMS;
+        streams.truncate(MAX_STREAMS);
+        Ok(PolicyPreview {
+            version: found.version,
+            account_id: self.account_id.to_owned(),
+            earliest_effective_from: found.earliest,
+            latest_effective_from: found.latest,
+            low_limit_credits: found.low_limit,
+            peak_credits_per_minute: found.peak,
+            minimum_buffer_credits: found.minimum,
+            streams,
+            streams_truncated,
+        })
     }
 
     async fn cards(&self, tx: &mut ClientSession) -> AppResult<Vec<SandboxRateCard>> {
@@ -361,49 +390,75 @@ impl Subject<'_> {
     async fn require_fences(
         &self,
         tx: &mut ClientSession,
+        mut filter: Document,
         fences: &[StreamFence],
     ) -> AppResult<()> {
+        #[derive(Deserialize)]
+        struct Position {
+            #[serde(rename = "_id")]
+            id: String,
+            validated: i64,
+        }
         let ids: Vec<_> = fences.iter().map(|fence| &fence.stream_id).collect();
-        let known: BTreeMap<String, StreamRecord> = self
+        filter.insert("_id", doc! {"$in":ids});
+        let known: BTreeMap<String, i64> = self
             .db
-            .collection::<StreamRecord>(STREAMS)
-            .find(doc! {"_id":{"$in":ids}})
+            .collection::<Position>(STREAMS)
+            .find(filter)
+            .projection(doc! {"validated":1})
             .session(&mut *tx)
             .await?
             .stream(&mut *tx)
-            .map_ok(|record| (record.stream_id.clone(), record))
+            .map_ok(|record| (record.id, record.validated))
             .try_collect()
             .await?;
         for fence in fences {
             let id = &fence.stream_id;
-            let record = known
-                .get(id)
-                .ok_or_else(|| invalid(format!("Usage stream {id} is unknown")))?;
-            if record.owner_id.as_deref() != Some(self.account_id) {
-                return Err(invalid(format!(
-                    "Usage stream {id} does not belong to this person"
-                )));
-            }
-            if record.producer_namespace != self.namespace
-                || record.basis != Basis::Allocated.as_str()
-            {
+            let Some(validated) = known.get(id) else {
+                let record = self
+                    .db
+                    .collection::<Document>(STREAMS)
+                    .find_one(doc! {"_id":id})
+                    .projection(doc! {"owner_id":1})
+                    .session(&mut *tx)
+                    .await?
+                    .ok_or_else(|| invalid(format!("Usage stream {id} is unknown")))?;
+                if record.get_str("owner_id").ok() != Some(self.account_id) {
+                    return Err(invalid(format!(
+                        "Usage stream {id} does not belong to this person"
+                    )));
+                }
                 return Err(invalid(format!(
                     "Usage stream {id} does not carry billable usage of the current producer"
                 )));
-            }
-            let event = self
-                .db
-                .collection::<Document>(EVENTS)
-                .find_one(doc! {
-                    "stream_id":id,"sequence":fence.sequence,"payload_digest":&fence.digest,
-                    "validation_status":"validated",
-                })
-                .projection(doc! {"_id":1})
-                .session(&mut *tx)
-                .await?;
-            if event.is_none() {
+            };
+            if fence.sequence > *validated {
                 return Err(invalid(format!(
                     "The position of usage stream {id} does not match validated evidence"
+                )));
+            }
+        }
+        // Each branch uses the unique stream_sequence index. Bound both
+        // query size and round trips when publishing the full preview.
+        for batch in fences.chunks(100) {
+            let positions: Vec<_> = batch.iter().map(|fence| doc! {
+                "stream_id":&fence.stream_id,"sequence":fence.sequence,"payload_digest":&fence.digest,
+            }).collect();
+            let validated: BTreeSet<String> = self
+                .db
+                .collection::<Document>(EVENTS)
+                .find(doc! {"validation_status":"validated", "$or":positions})
+                .projection(doc! {"stream_id":1,"_id":0})
+                .session(&mut *tx)
+                .await?
+                .stream(&mut *tx)
+                .map_ok(|row| row.get_str("stream_id").unwrap_or_default().to_owned())
+                .try_collect()
+                .await?;
+            if let Some(fence) = batch.iter().find(|f| !validated.contains(&f.stream_id)) {
+                return Err(invalid(format!(
+                    "The position of usage stream {} does not match validated evidence",
+                    fence.stream_id
                 )));
             }
         }
@@ -432,7 +487,13 @@ impl Subject<'_> {
                 found.earliest.format("%Y-%m-%dT%H:%M:%SZ")
             )));
         }
-        self.require_fences(tx, &input.streams).await?;
+        if input.effective_from > found.latest {
+            return Err(invalid(
+                "The policy cannot start more than 31 days from now",
+            ));
+        }
+        self.require_fences(tx, found.stream_filter.clone(), &input.streams)
+            .await?;
         if input.buffer_credits < found.minimum {
             return Err(invalid(format!(
                 "The prepaid buffer must be at least {} credits",
@@ -498,12 +559,14 @@ impl Subject<'_> {
                 "Sandbox settings changed; reload before publishing".into(),
             ));
         }
-        let listed: BTreeSet<_> = input.streams.iter().map(|s| &s.stream_id).collect();
-        let omitted = found
-            .streams
-            .iter()
-            .filter(|stream| !listed.contains(&stream.stream_id))
-            .count();
+        // The audit count includes eligible streams outside the preview.
+        let eligible = self
+            .db
+            .collection::<Document>(STREAMS)
+            .count_documents(found.stream_filter)
+            .session(&mut *tx)
+            .await?;
+        let omitted = eligible.saturating_sub(input.streams.len() as u64);
         let stream_count = i64::try_from(input.streams.len()).unwrap_or(i64::MAX);
         audit_service::log_actor_event_in_session(
             self.db,
@@ -554,25 +617,11 @@ impl BillingService {
             taxes: self.policy_taxes(&wallet).await?,
         };
         let mut tx = begin_journaled(&self.db).await?;
-        let found = subject.read(&mut tx).await;
+        let preview = subject.preview(&mut tx).await;
         if tx.abort_transaction().await.is_err() {
             tracing::debug!("Sandbox policy preview snapshot was not released");
         }
-        let found = found?;
-        if found.streams.len() > MAX_STREAMS {
-            return Err(invalid(format!(
-                "This person has more than {MAX_STREAMS} usage streams"
-            )));
-        }
-        Ok(PolicyPreview {
-            version: found.version,
-            account_id: account_id.to_owned(),
-            earliest_effective_from: found.earliest,
-            low_limit_credits: found.low_limit,
-            peak_credits_per_minute: found.peak,
-            minimum_buffer_credits: found.minimum,
-            streams: found.streams,
-        })
+        preview
     }
 
     pub async fn publish_sandbox_policy(
