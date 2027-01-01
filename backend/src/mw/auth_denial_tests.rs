@@ -241,6 +241,7 @@ async fn channel_routes_keep_human_success_and_agent_denial() {
         broker_capability_enabled: false,
         first_party_management: false,
         organization_directory_enabled: false,
+        client_key_renewal_enabled: false,
         identity_event_url: None,
         identity_event_secret_encrypted: None,
         identity_event_generation: None,

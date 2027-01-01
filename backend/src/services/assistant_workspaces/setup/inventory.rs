@@ -153,14 +153,20 @@ pub(in crate::services::assistant_workspaces) async fn connected(
     db: &Database,
     owner: &str,
 ) -> Result<BTreeMap<String, PersonalKey>> {
-    let keys:Vec<_>=db.collection::<PersonalKey>(api_key::COLLECTION_NAME)
+    let mut rows:Vec<_>=db.collection::<Document>(api_key::COLLECTION_NAME)
         .find(doc!{"user_id":owner,"is_active":true,"purpose":{"$in":["general",null]},
             "assistant_group_id":null,"assistant_agent_owner_id":null,"permission_policy_id":null,
             "$nor":[{"platform":crate::services::assistant_agent_credential_service::ASSISTANT_PLATFORM,"allow_auto_connected_services":true}],
             "$or":[{"expires_at":null},{"expires_at":{"$gt":bson::DateTime::now()}}]})
-        .projection(doc!{"name":1,"scopes":1,"allow_all_nodes":1,"allow_all_services":1,"allow_auto_connected_services":1,
+        .projection(doc!{"user_id":1,"client_ownership.client_id":1,"name":1,"scopes":1,"allow_all_nodes":1,"allow_all_services":1,"allow_auto_connected_services":1,
             "allowed_node_ids":1,"allowed_service_ids":1,"allowed_platform_service_ids":1,"assistant_operation_scopes":1})
         .await?.try_collect().await?;
+    crate::services::key_service::client_keys::retain_current(db, &mut rows, None).await?;
+    let keys = rows
+        .into_iter()
+        .map(bson::from_document)
+        .collect::<std::result::Result<Vec<PersonalKey>, _>>()
+        .map_err(|_| Error::Unavailable)?;
     let reserved: Vec<_> = db
         .collection::<Document>(assistant_agent_credential::COLLECTION_NAME)
         .find(doc! {"user_id":owner})

@@ -23,6 +23,7 @@ fn an_app_makes_what_it_gets() {
     agent.key = Some(AgentKey::new("key", "owner"));
     let called = Identity::new("person", Caller::Person, "service", 0);
     assert_eq!(called.person(), Some("person"));
+    assert_eq!(called.app, None);
     let called = Identity::new("owner", Caller::Agent(agent.clone()), "service", 0);
     assert_eq!(called.person(), None);
     let mut answer = AgentKeyAnswer::new(agent.clone());
