@@ -108,17 +108,7 @@ export function ApiKeyDetailPage() {
         </p>
       ) : null}
       <div className="grid gap-4 md:grid-cols-2">
-        <DetailsCard
-          name={apiKey.name}
-          description={apiKey.description}
-          keyPrefix={apiKey.key_prefix}
-          scopes={apiKey.scopes}
-          isActive={apiKey.is_active}
-          createdAt={apiKey.created_at}
-          lastUsedAt={apiKey.last_used_at}
-          expiresAt={apiKey.expires_at}
-          keyId={apiKey.id}
-        />
+        <DetailsCard apiKey={apiKey} />
 
         <PlatformCard keyId={apiKey.id} platform={apiKey.platform} />
         <CallbackUrlCard keyId={apiKey.id} callbackUrl={apiKey.callback_url} />

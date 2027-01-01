@@ -5,11 +5,15 @@ vi.mock("@/components/dashboard/api-key-detail/service-scope-card", () => ({
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiKeyDetailPage } from "./api-key-detail";
+import { formatDateTime } from "@/lib/utils";
+import { agentKey } from "@/test-utils/api-key";
+import type { ApiKey } from "@/types/api";
 import type { CredentialSource } from "@/schemas/orgs";
 
 const mocks = vi.hoisted(() => ({
   source: undefined as CredentialSource | undefined,
   revoke: vi.fn(),
+  key: {} as Partial<ApiKey>,
   conversation: undefined as string | undefined,
 }));
 vi.mock("@tanstack/react-router", () => ({
@@ -24,20 +28,13 @@ vi.mock("@/components/layout/dashboard-layout", () => ({
 }));
 vi.mock("@/hooks/use-api-keys", () => ({
   useApiKey: () => ({
-    data: {
-      id: "key",
-      name: "Agent",
-      key_prefix: "nyxid_ag_12345678",
-      is_active: true,
-      state_version: 4,
-      purpose: "general",
-      scopes: "proxy",
-      allowed_service_ids: [],
-      allowed_services: [],
+    data: agentKey({
       credential_source: mocks.source,
       assistant_conversation_id: mocks.conversation,
-    },
+      ...mocks.key,
+    }),
   }),
+  useUpdateApiKey: () => ({ mutate: vi.fn() }),
 }));
 vi.mock("@/hooks/use-agent-key-login", () => ({
   useLoginCredentials: () => ({
@@ -58,9 +55,6 @@ vi.mock("@/hooks/use-agent-key-login", () => ({
     mutateAsync: mocks.revoke,
     reset: vi.fn(),
   }),
-}));
-vi.mock("@/components/dashboard/api-key-detail/details-card", () => ({
-  DetailsCard: () => null,
 }));
 vi.mock("@/components/dashboard/api-key-detail/node-scope-card", () => ({
   NodeScopeCard: () => null,
@@ -93,7 +87,12 @@ vi.mock("@/components/dashboard/api-key-detail/delete-key-dialog", () => ({
   DeleteKeyDialog: () => null,
 }));
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  mocks.source = undefined;
+  mocks.conversation = undefined;
+  mocks.key = {};
+});
 describe("key detail write access", () => {
   it.each([
     undefined,
@@ -144,4 +143,25 @@ it("links the assistant key detail to its owner conversation", () => {
   expect(screen.getByRole("link", { name: "Open chat" }))
     .toHaveAttribute("href", `/assistant?c=${mocks.conversation}`);
   mocks.conversation = undefined;
+});
+
+it("shows the app and the formatted renewal deadline in the key details", () => {
+  const deadline = "2099-04-05T12:00:00Z";
+  mocks.key = {
+    created_by_app: { client_id: "client", name: "Example app" },
+    expires_at: "2020-01-01T00:00:00Z",
+    renewable_until: deadline,
+  };
+  render(<ApiKeyDetailPage />);
+  expect(screen.getByText("Created by Example app")).toBeVisible();
+  expect(screen.getByText(`Expired, Example app can still renew it until ${formatDateTime(deadline)}`))
+    .toBeVisible();
+  expect(screen.queryByText("Expired")).not.toBeInTheDocument();
+});
+
+it("preserves the original expired status for a response without app fields", () => {
+  mocks.key = { expires_at: "2020-01-01T00:00:00Z" };
+  render(<ApiKeyDetailPage />);
+  expect(screen.getByText("Expired")).toBeVisible();
+  expect(screen.queryByText(/Created by|can still renew/)).not.toBeInTheDocument();
 });

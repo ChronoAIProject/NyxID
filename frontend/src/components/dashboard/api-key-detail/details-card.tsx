@@ -1,15 +1,16 @@
-import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { useState } from "react";
+import { useApiKeyRenewal } from "@/hooks/use-api-key-renewal";
+import type { ApiKey } from "@/types/api";
 import { useUpdateApiKey } from "@/hooks/use-api-keys";
 import { ApiError } from "@/lib/api-client";
 import {
   maskApiKey,
   formatDate,
   formatRelativeTime,
-  isPastTimestamp,
+  formatDateTime,
 } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -27,28 +28,19 @@ import { toast } from "sonner";
 
 const AVAILABLE_SCOPES = ["proxy", "read", "write", "admin"];
 
-export function DetailsCard({
-  name,
-  description,
-  keyPrefix,
-  scopes,
-  isActive,
-  createdAt,
-  lastUsedAt,
-  expiresAt,
-  keyId,
-}: {
-  readonly name: string;
-  readonly description: string | null;
-  readonly keyPrefix: string;
-  readonly scopes: string;
-  readonly isActive: boolean;
-  readonly createdAt: string;
-  readonly lastUsedAt: string | null;
-  readonly expiresAt: string | null;
-  readonly keyId: string;
-}) {
-  useUiTranslation();
+export function DetailsCard({ apiKey }: { readonly apiKey: ApiKey }) {
+  const {
+    id: keyId,
+    name,
+    description,
+    key_prefix: keyPrefix,
+    scopes,
+    is_active: isActive,
+    created_at: createdAt,
+    last_used_at: lastUsedAt,
+    expires_at: expiresAt,
+  } = apiKey;
+  const { creator, expired: isExpired, renewal } = useApiKeyRenewal(apiKey);
   const [editingName, setEditingName] = useState(false);
   const [editName, setEditName] = useState(name);
   const [editDesc, setEditDesc] = useState(description ?? "");
@@ -82,7 +74,6 @@ export function DetailsCard({
 
   const scopesList = scopes.trim().split(/\s+/).filter(Boolean);
 
-  const isExpired = isPastTimestamp(expiresAt);
   const effectiveStatus: "active" | "expired" | "inactive" = isExpired
     ? "expired"
     : isActive
@@ -90,10 +81,10 @@ export function DetailsCard({
       : "inactive";
   const statusLabel =
     effectiveStatus === "active"
-      ? "Active"
+      ? (creator ? translateUi("Active") : "Active")
       : effectiveStatus === "expired"
-        ? "Expired"
-        : "Inactive";
+        ? (creator ? translateUi("Expired") : "Expired")
+        : (creator ? translateUi("Inactive") : "Inactive");
   const statusVariant: "success" | "secondary" | "destructive" =
     effectiveStatus === "active"
       ? "success"
@@ -151,8 +142,11 @@ export function DetailsCard({
           </div>
         ) : (
           <div className="flex items-start justify-between">
-            <div>
+            <div className="min-w-0">
               <p className="type-row-title">{name}</p>
+              {creator && (
+                <p className="type-secondary text-text-tertiary [overflow-wrap:anywhere]">{creator}</p>
+              )}
               {description && (
                 <p className="text-13 text-muted-foreground">{description}</p>
               )}
@@ -177,11 +171,15 @@ export function DetailsCard({
           </div>
           <div className="space-y-1">
             <p className="text-muted-foreground">{translateUi("Status")}</p>
-            <div>
-              <Badge variant={statusVariant} className="text-12">
-                {statusLabel}
-              </Badge>
-            </div>
+            {renewal ? (
+              <p className="text-destructive [overflow-wrap:anywhere]">{renewal}</p>
+            ) : (
+              <div>
+                <Badge variant={statusVariant} className="text-12">
+                  {statusLabel}
+                </Badge>
+              </div>
+            )}
           </div>
           <div className="space-y-1">
             <p className="text-muted-foreground">{translateUi("Created")}</p>
@@ -194,7 +192,9 @@ export function DetailsCard({
           {expiresAt && (
             <div className="col-span-2 space-y-1">
               <p className="text-muted-foreground">{translateUi("Expires")}</p>
-              <p className="text-foreground">{new Date(expiresAt).toLocaleString(getFormattingLocale())}</p>
+              <p className="text-foreground">
+                {creator ? formatDateTime(expiresAt) : new Date(expiresAt).toLocaleString(getFormattingLocale())}
+              </p>
             </div>
           )}
         </div>

@@ -8,6 +8,7 @@ import {
   useDeleteApiKey,
   useRotateApiKey,
 } from "@/hooks/use-api-keys";
+import { useApiKeyRenewal } from "@/hooks/use-api-key-renewal";
 import { OrgAvatar } from "@/components/orgs/org-avatar";
 import type { ApiKey } from "@/types/api";
 import { formatDate, formatRelativeTime, copyToClipboard } from "@/lib/utils";
@@ -61,6 +62,16 @@ function servicesSummary(key: ApiKey): string {
 
 function scopeBadgeVariant(scope: string): "info" | "warning" {
   return scope === "write" || scope === "delete" ? "warning" : "info";
+}
+
+function AppKeyInfo({ apiKey }: { readonly apiKey: ApiKey }) {
+  const { creator, expired, renewal } = useApiKeyRenewal(apiKey);
+  return (
+    <div className="mt-0.5 type-secondary whitespace-normal [overflow-wrap:anywhere]">
+      <p className="text-text-tertiary">{creator}</p>
+      {expired && <p className="text-destructive">{renewal ?? translateUi("Expired")}</p>}
+    </div>
+  );
 }
 
 export function ApiKeyTable({
@@ -189,6 +200,7 @@ export function ApiKeyTable({
                     <div className="min-w-0">
                       <p className="truncate type-row-title text-foreground">{key.name}</p>
                       <code className="text-14 font-mono text-muted-foreground">{key.key_prefix}••••••••</code>
+                      {key.created_by_app && <AppKeyInfo apiKey={key} />}
                     </div>
                   </div>
                   <div className="flex flex-wrap gap-1">
@@ -239,6 +251,7 @@ export function ApiKeyTable({
               </div>
               <p className="pr-10 type-card-title text-foreground truncate">{key.name}</p>
               <code className="text-14 font-mono text-muted-foreground">{key.key_prefix}••••••••</code>
+              {key.created_by_app && <AppKeyInfo apiKey={key} />}
               <div className="mt-2 flex flex-wrap gap-1">
                 {key.platform && <Badge variant="secondary">{key.platform}</Badge>}
                 {key.platform === "nyxid-assistant" && (
@@ -305,6 +318,7 @@ export function ApiKeyTable({
                         ownerLabel
                       )}
                     </p>
+                    {key.created_by_app && <AppKeyInfo apiKey={key} />}
                   </TableCell>
 
                   <TableCell>
