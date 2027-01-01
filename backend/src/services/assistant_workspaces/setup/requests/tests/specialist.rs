@@ -825,6 +825,15 @@ async fn replace_private_preview(cause: &str) {
         s.service
             .list_specialist(&s.agent, Assignment::Workspace, "active");
     }
+    if cause == "model" {
+        for review in [&view, &s.c.review(&id).await] {
+            let choices = &review["requests"][0]["choices"];
+            assert_eq!(choices[0]["id"], s.agent);
+            assert_eq!(choices[0]["unavailable"], true);
+            assert_eq!(choices[0]["reason_code"], "model_unavailable");
+            assert!(choices[1].get("unavailable").is_none());
+        }
+    }
     assert!(s.c.review(&id).await.get("digest").is_none());
     assert!(matches!(
         s.approve(&id, &preview).await,

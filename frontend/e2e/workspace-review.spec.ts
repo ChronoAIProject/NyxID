@@ -147,6 +147,7 @@ for (const operation of ["shareSpecialist", "changeSpecialistTools"]) {
       await page.screenshot({ path: test.info().outputPath(`${operation}-${width}.png`), animations: "disabled" });
       await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
       await expect(approve).toBeEnabled();
+      await expect(page.locator("[data-review-actions]")).toContainText("editor");
       await page.screenshot({ path: test.info().outputPath(`${operation}-${width}-decision.png`), animations: "disabled" });
       expect(state.writes).toEqual([]);
       await approve.click();
@@ -713,7 +714,8 @@ for (const registered of [true, false]) {
   });
 }
 
-test("two windows keep the saved writer visible when the editor window also approves", async ({ page, context }) => {
+async function twoWindows(page: Page) {
+  const context = page.context();
   const state = await setup(page);
   const share = specialistRequest("shareSpecialist");
   const choices = [{ id: "a", name: "editor" }, { id: "b", name: "writer" }];
@@ -724,7 +726,8 @@ test("two windows keep the saved writer visible when the editor window also appr
     const body = route.request().postDataJSON();
     if (body.decision === "preview") {
       const choice = choices.find(c => c.id === body.agent_id)!;
-      return route.fulfill({ json: { ...request(), digest: choice.id, requests: [{ ...selected(choice), choices }] } });
+      Object.assign(state.request, { digest: choice.id, requests: [{ ...selected(choice), choices }] });
+      return route.fulfill({ json: state.request });
     }
     approved.push(body.digest);
     Object.assign(state.request, saved);
@@ -737,6 +740,7 @@ test("two windows keep the saved writer visible when the editor window also appr
     const opened = context.waitForEvent("page");
     await page.getByRole("link").click();
     const popup = await opened;
+    await popup.setViewportSize({ width: 360, height: 480 });
     await popup.getByRole("combobox").selectOption(choice.id);
     await expect(popup.getByRole("heading", { name: choice.name + " · Design" })).toBeVisible();
     return popup;
@@ -746,7 +750,34 @@ test("two windows keep the saved writer visible when the editor window also appr
     body: share.body, choices,
   }] });
   const editor = await choose(choices[0]!);
-  const writer = await choose(choices[1]!);
+  await editor.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+  await expect(editor.getByRole("button", { name: "Approve" })).toBeEnabled();
+  return { editor, writer: await choose(choices[1]!), approved };
+}
+
+test("a second window changing the preview sends the first back to the new details", async ({ page }) => {
+  const { editor, writer, approved } = await twoWindows(page);
+  await expect(writer.getByRole("combobox")).toHaveValue("b");
+  await expect(editor.getByRole("combobox")).not.toBeInViewport();
+  await editor.bringToFront();
+  await editor.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(editor.getByRole("combobox")).toHaveValue("b");
+  await expect(editor.getByRole("alert")).toContainText("The review has changed");
+  await expect(editor.getByRole("combobox")).toBeInViewport();
+  const approve = editor.getByRole("button", { name: "Approve" });
+  await expect(approve).toBeDisabled();
+  expect(approved).toEqual([]);
+  const actions = editor.locator("[data-review-actions]");
+  await actions.scrollIntoViewIfNeeded();
+  await expect(actions).toContainText("writer");
+  await expect(approve).toBeEnabled();
+  expect(approved).toEqual([]);
+  await approve.click();
+  await expect.poll(() => approved).toEqual(["b"]);
+});
+
+test("two windows keep the saved writer visible when the editor window also approves", async ({ page }) => {
+  const { editor, writer, approved } = await twoWindows(page);
   const closed = writer.waitForEvent("close");
   await writer.locator("[data-review-actions]").scrollIntoViewIfNeeded();
   await expect(writer.getByRole("button", { name: "Approve" })).toBeEnabled();
@@ -760,6 +791,30 @@ test("two windows keep the saved writer visible when the editor window also appr
   await expect(editor.getByRole("article")).toContainText("writer");
   expect(approved).toEqual(["b", "a"]);
   expect(editor.isClosed()).toBe(false);
+});
+
+test("focus keeps unchanged details in place but returns to a changed model", async ({ page }) => {
+  const state = await setup(page);
+  const share = specialistRequest("changeSpecialistTools");
+  Object.assign(state.request, { requests: [share] });
+  await page.setViewportSize({ width: 360, height: 640 });
+  await page.goto(path("requests"));
+  const actions = page.locator("[data-review-actions]");
+  await actions.scrollIntoViewIfNeeded();
+  const approve = page.getByRole("button", { name: "Approve" });
+  await expect(approve).toBeEnabled();
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect.poll(() => state.reads.length).toBe(2);
+  await expect(approve).toBeEnabled();
+  await expect(actions).toBeInViewport();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  share.model = "Research";
+  state.request.digest = "changed";
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByText("Model · Research")).toBeInViewport();
+  await expect(page.getByRole("alert")).toBeInViewport();
+  await expect(approve).toBeDisabled();
+  expect(state.writes).toEqual([]);
 });
 
 test("the ordinary request link requires a fresh press on settled details after a change", async ({ page }) => {
@@ -827,6 +882,7 @@ test("a paused specialist remains visible but cannot be picked among many choice
   const share = specialistRequest("shareSpecialist");
   const choices = Array.from({ length: 80 }, (_, i) => ({ id: String(i), name: "Editor " + i }));
   Object.assign(choices[0]!, { unavailable: true });
+  Object.assign(choices[1]!, { unavailable: true, reason_code: "model_unavailable" });
   Object.assign(state.request, { digest: undefined, requests: [{
     operation: share.operation, workspace_id: share.workspace_id, workspace_name: share.workspace_name,
     body: share.body, choices,
@@ -834,6 +890,7 @@ test("a paused specialist remains visible but cannot be picked among many choice
   await page.setViewportSize({ width: 360, height: 640 });
   await page.goto(path("requests"));
   await expect(page.getByRole("option", { name: "Editor 0 (not available now)" })).toBeDisabled();
+  await expect(page.getByRole("option", { name: "Editor 1 (model unavailable)" })).toBeDisabled();
   await expect(page.getByRole("option", { name: "Editor 79" })).toBeEnabled();
   await expect(page.getByRole("button", { name: "Approve" })).toHaveCount(0);
   expect(state.writes).toEqual([]);
@@ -863,6 +920,26 @@ test("a waiting review asks once at its deadline and again on focus", async ({ p
   await expect(page.getByText("Active", { exact: true })).toBeVisible();
   expect(state.reads).toHaveLength(3);
   expect(state.closes).toBe(0);
+});
+
+test("a fast clock keeps checking every 30 seconds until the server expires the review", async ({ page }) => {
+  const state = await setup(page);
+  Object.assign(state.request, { expires_at: new Date(Date.now() - 60_000).toISOString(),
+    requests: [specialistRequest("shareSpecialist")] });
+  await page.clock.install();
+  await page.goto(path("requests") + "?popup=1");
+  await expect.poll(() => state.reads.length).toBe(2);
+  await expect(page.getByText("Waiting for your decision")).toBeVisible();
+  await page.clock.fastForward(30_000);
+  await expect.poll(() => state.reads.length).toBe(3);
+  await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+  await expect(page.getByRole("button", { name: "Approve" })).toBeEnabled();
+  Object.assign(state.request, { status: "expired", digest: undefined });
+  await page.clock.fastForward(30_000);
+  await expect(page.getByText("Expired", { exact: true })).toBeVisible();
+  await page.clock.fastForward(60_000);
+  expect(state.reads).toHaveLength(4);
+  expect(state.writes).toEqual([]);
 });
 
 test("a fast clock still allows one approval after the server confirms waiting", async ({ page }) => {
