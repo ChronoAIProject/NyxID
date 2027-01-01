@@ -19,6 +19,10 @@ pub struct SandboxBillingSettings {
         skip_serializing_if = "Option::is_none"
     )]
     pub standing_low_limit_credits: Option<super::credits::Credits>,
+    /// The latest published policy. Its epoch names the one person whose
+    /// usage may be debited, so this row holds no account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_policy_id: Option<String>,
     pub revision: i64,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
     pub updated_at: DateTime<Utc>,

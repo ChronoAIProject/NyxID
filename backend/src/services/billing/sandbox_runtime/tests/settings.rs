@@ -300,6 +300,7 @@ async fn catalog_resolution_rejects_missing_inactive_or_ambiguous_cma() {
             crate::models::sandbox_billing_settings::SandboxBillingSettings {
                 standing_receiver_client_id: None,
                 standing_low_limit_credits: None,
+                selected_policy_id: None,
                 service_id: Uuid::new_v4().to_string(),
                 authorized_producer_service_account_id: Some(f.producer.id.clone()),
                 revision: 1,

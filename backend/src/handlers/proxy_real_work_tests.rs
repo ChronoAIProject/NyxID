@@ -621,6 +621,46 @@ async fn admission_commands_mcp() {
     Box::pin(admission_case(Route::Mcp, 28)).await;
 }
 
+fn verify_permission_reads(observed: &Commands, first: bool) {
+    assert!(observed.sent && observed.pending.is_empty());
+    // This single-price fixture starts at 167 reads, then 155 per repeat.
+    assert!(
+        observed.read_count() <= if first { 159 } else { 147 },
+        "{observed:?}"
+    );
+    let ops = &observed.started;
+    let at = |name: &str| {
+        ops.iter()
+            .position(|(_, cmd)| cmd == name)
+            .unwrap_or_else(|| panic!("missing {name}: {observed:?}"))
+    };
+    let start = at("find service_endpoints") + 1;
+    let end = at("find approval_grants") + 1;
+    let end = end
+        + ops[end..]
+            .iter()
+            .position(|(_, cmd)| cmd == "find assistant_conversations")
+            .unwrap();
+    assert!(end + 1 - start <= 16, "permission admission: {observed:?}");
+    let drain = ops
+        .iter()
+        .rposition(|(_, cmd)| cmd == "aggregate users")
+        .unwrap();
+    assert!(
+        drain > at("update usage_meter") && ops.len() - drain <= 7,
+        "permission drain: {observed:?}"
+    );
+    for block in [&ops[start..end], &ops[drain..]] {
+        for expected in [
+            "find security_replicas",
+            "find security_rollouts",
+            "find feature_flag_overrides",
+        ] {
+            assert!(block.iter().any(|(_, cmd)| cmd == expected), "{observed:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn admission_commands_live_platform_model() {
     Box::pin(platform_model_case(None)).await;
@@ -943,6 +983,10 @@ async fn platform_model_case(change: Option<ModelChange>) {
     db.drop().await.unwrap();
     assert_eq!(status, StatusCode::OK, "{observed:?}");
     assert!(observed.sent && observed.pending.is_empty());
+    verify_route_reads(&observed, true);
+    for repeat in &repeats {
+        verify_route_reads(repeat, false);
+    }
     for required in [
         "aggregate feature_flag_overrides",
         "find approval_grants",
@@ -957,6 +1001,9 @@ async fn platform_model_case(change: Option<ModelChange>) {
                 .any(|(_, command)| command == required),
             "{required}"
         );
+    }
+    for (index, request) in std::iter::once(&observed).chain(&repeats).enumerate() {
+        verify_permission_reads(request, index == 0);
     }
     // Authentication through the final send guards, including both consent
     // and owner route persistence. Pool scheduling can vary the depth.
@@ -1109,4 +1156,47 @@ fn verify_projection_reads(observed: &Commands, first: bool) {
         2
     );
     eprintln!("{observed:?}");
+}
+
+fn verify_route_reads(observed: &Commands, first: bool) {
+    assert!(observed.sent && observed.pending.is_empty());
+    // This single-price fixture starts at 167 reads, then 155 per repeat.
+    assert!(
+        observed.read_count() <= if first { 157 } else { 145 },
+        "{observed:?}"
+    );
+    let ops = &observed.started;
+    let index = |from: usize, name: &str| {
+        from + ops[from..]
+            .iter()
+            .position(|(_, command)| command == name)
+            .unwrap_or_else(|| panic!("missing {name}: {observed:?}"))
+    };
+    assert!(
+        ops.iter()
+            .filter(|(_, cmd)| cmd == "find assistant_agent_credentials")
+            .count()
+            <= 1,
+        "{observed:?}"
+    );
+    let input = index(0, "find assistant_service_execution");
+    let candidates = index(input, "find downstream_services");
+    assert!(
+        candidates + 1 - input <= if first { 13 } else { 12 },
+        "decision: {observed:?}"
+    );
+    let route = index(candidates, "aggregate assistant_service_execution");
+    let ready = index(route, "find security_rollouts");
+    assert!(ready + 1 - route <= 6, "owner route: {observed:?}");
+    let marker = index(route, "update usage_meter");
+    let updates = ops[route..marker]
+        .iter()
+        .filter(|(_, cmd)| {
+            matches!(
+                cmd.as_str(),
+                "update assistant_conversations" | "update assistant_agents"
+            )
+        })
+        .count();
+    assert_eq!(updates, if first { 2 } else { 0 }, "{observed:?}");
 }

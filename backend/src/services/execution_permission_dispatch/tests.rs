@@ -226,12 +226,26 @@ impl Fixture {
         }
     }
     async fn enroll(&self, enabled: bool) {
+        self.set_enrollment(
+            crate::models::feature_flag_override::FlagTargetKind::User,
+            Some(self.owner.clone()),
+            enabled,
+        )
+        .await;
+    }
+
+    async fn set_enrollment(
+        &self,
+        kind: crate::models::feature_flag_override::FlagTargetKind,
+        target_id: Option<String>,
+        enabled: bool,
+    ) {
         super::super::feature_flag_admin_service::mutate(
             &self.state.db,
             super::super::feature_flag_service::EXECUTION_PERMISSIONS_FLAG_KEY,
             super::super::feature_flag_admin_service::Mutation::Override {
-                kind: crate::models::feature_flag_override::FlagTargetKind::User,
-                target_id: Some(self.owner.clone()),
+                kind,
+                target_id,
                 enabled: Some(enabled),
             },
             &super::super::audit_service::AuditActor {
@@ -1847,6 +1861,25 @@ async fn enrollment_disable_fences_even_an_admitted_legacy_gap() {
     assert!(target.execution_permission.is_none());
     let context = target.execution_request.as_ref().unwrap();
     context.check_drain().await.unwrap();
+    use super::super::security_readiness_service as readiness;
+    let other = readiness::overlapping_test_replica(&f.state.db).await;
+    for capability in [
+        READINESS,
+        super::super::feature_flag_service::EXECUTION_PERMISSIONS_FLAG_KEY,
+    ] {
+        readiness::remove_test_replica_capability(&f.state.db, &other, capability).await;
+        assert!(matches!(
+            context.check_drain().await,
+            Err(AppError::SecurityReadinessUnavailable)
+        ));
+        f.state
+            .db
+            .collection::<Document>("security_replicas")
+            .replace_one(doc! {"_id":&other.id}, bson::to_document(&other).unwrap())
+            .await
+            .unwrap();
+        context.check_drain().await.unwrap();
+    }
     f.enroll(false).await;
     assert!(context.check_drain().await.is_err());
     assert!(f.server.received_requests().await.unwrap().is_empty());
@@ -3014,3 +3047,150 @@ mod enrollment_tests;
 mod migration_tests;
 #[path = "proposal_v2_tests.rs"]
 mod proposal_v2_tests;
+
+#[tokio::test]
+async fn covered_permit_rechecks_each_live_capability_before_dispatch() {
+    use super::super::security_readiness_service as readiness;
+    let f = Fixture::new("covered_readiness_loss").await;
+    f.enroll(true).await;
+    f.store(&f.grant().await).await;
+    let target = f.target().await;
+    let context = RequestContext::enrolled(Some(1), &f.owner, &f.key, None).unwrap();
+    let permit = f.prepare(&context, &target).await;
+    let db = &f.state.db;
+    let other = readiness::overlapping_test_replica(db).await;
+    for capability in [
+        READINESS,
+        super::super::feature_flag_service::EXECUTION_PERMISSIONS_FLAG_KEY,
+    ] {
+        permit.revalidate(&target).await.unwrap();
+        readiness::remove_test_replica_capability(db, &other, capability).await;
+        assert!(matches!(
+            permit.before_send(&target).await,
+            Err(AppError::SecurityReadinessUnavailable)
+        ));
+        db.collection::<Document>("security_replicas")
+            .replace_one(doc! {"_id":&other.id}, bson::to_document(&other).unwrap())
+            .await
+            .unwrap();
+    }
+    assert!(f.server.received_requests().await.unwrap().is_empty());
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn execution_requires_exactly_one_activation_per_capability() {
+    use crate::models::security_capability_activation::{COLLECTION_NAME, RECORD_KIND};
+    let f = Fixture::new("execution_activation_pair").await;
+    let db = &f.state.db;
+    let records = db.collection::<Document>(COLLECTION_NAME);
+    require_execution_serving(db).await.unwrap();
+    // Model a legacy database without the activation uniqueness index.
+    records
+        .drop_index("security_capability_activation_unique")
+        .await
+        .unwrap();
+    for capability in [
+        READINESS,
+        super::super::feature_flag_service::EXECUTION_PERMISSIONS_FLAG_KEY,
+    ] {
+        let mut row = records
+            .find_one_and_delete(doc! {"record_kind":RECORD_KIND,"capability":capability})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            require_execution_serving(db).await,
+            Err(AppError::SecurityReadinessUnavailable)
+        ));
+        records.insert_one(&row).await.unwrap();
+        require_execution_serving(db).await.unwrap();
+        let duplicate = Uuid::new_v4().to_string();
+        row.insert("_id", &duplicate);
+        records.insert_one(row).await.unwrap();
+        assert!(matches!(
+            require_execution_serving(db).await,
+            Err(AppError::SecurityReadinessUnavailable)
+        ));
+        records.delete_one(doc! {"_id":duplicate}).await.unwrap();
+    }
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn covered_permit_observes_membership_departure_and_scoped_disables() {
+    use crate::models::{feature_flag_override::FlagTargetKind, org_membership::OrgRole};
+    for change in ["leave", "org", "global"] {
+        let f = Fixture::new("covered_enrollment_change").await;
+        let db = &f.state.db;
+        let org = Uuid::new_v4().to_string();
+        let (kind, target_id) = if change == "global" {
+            (FlagTargetKind::Global, None)
+        } else {
+            db.collection("users")
+                .insert_one(test_utils::test_user(&org, UserType::Org))
+                .await
+                .unwrap();
+            db.collection("org_memberships")
+                .insert_one(test_utils::test_membership(
+                    &org,
+                    &f.owner,
+                    OrgRole::Member,
+                    None,
+                ))
+                .await
+                .unwrap();
+            (FlagTargetKind::Org, Some(org.clone()))
+        };
+        f.set_enrollment(kind, target_id.clone(), true).await;
+        f.store(&f.grant().await).await;
+        let target = f.target().await;
+        let context = RequestContext::enrolled(Some(1), &f.owner, &f.key, None).unwrap();
+        let permit = f.prepare(&context, &target).await;
+        permit.revalidate(&target).await.unwrap();
+        if change == "leave" {
+            let update = db
+                .collection::<Document>("org_memberships")
+                .update_one(
+                    doc! {"member_user_id":&f.owner,"org_user_id":&org},
+                    doc! {"$currentDate":{"revoked_at":true}},
+                )
+                .await
+                .unwrap();
+            assert_eq!(update.modified_count, 1);
+        } else {
+            f.set_enrollment(kind, target_id, false).await;
+        }
+        assert!(
+            matches!(
+                permit.before_send(&target).await,
+                Err(AppError::Forbidden(_))
+            ),
+            "{change}"
+        );
+        assert!(f.server.received_requests().await.unwrap().is_empty());
+        f.cleanup().await;
+    }
+}
+
+#[tokio::test]
+async fn authority_snapshot_refuses_membership_overflow_without_truncating() {
+    use crate::models::org_membership::{OrgMembership, OrgRole};
+    let f = Fixture::new("authority_membership_limit").await;
+    let db = &f.state.db;
+    let membership = || {
+        test_utils::test_membership(&Uuid::new_v4().to_string(), &f.owner, OrgRole::Member, None)
+    };
+    let rows = db.collection::<OrgMembership>("org_memberships");
+    rows.insert_many((0..255).map(|_| membership()).collect::<Vec<_>>())
+        .await
+        .unwrap();
+    let load = || authority::Snapshot::load(db, &f.connection, &f.key, None);
+    let below_limit = load().await.unwrap();
+    rows.insert_one(membership()).await.unwrap();
+    let at_limit = load().await.unwrap();
+    assert!(!at_limit.same(&below_limit));
+    rows.insert_one(membership()).await.unwrap();
+    assert!(matches!(load().await, Err(AppError::Forbidden(_))));
+    f.cleanup().await;
+}

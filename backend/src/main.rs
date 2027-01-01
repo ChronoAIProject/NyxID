@@ -1298,7 +1298,7 @@ async fn server_run(cli: Cli) {
     billing
         .prepare_sandbox_usage_debit()
         .await
-        .expect("Sandbox usage debit prerequisites are not ready");
+        .expect("Invalid Sandbox debit configuration");
     let broker_policy_verified_at = tokio::time::Instant::now();
     let broker_policy = services::platform_settings_service::load_broker_policy(&db, &config)
         .await

@@ -2,7 +2,7 @@
 use chrono::Utc;
 use futures::TryStreamExt;
 use mongodb::{
-    Database,
+    ClientSession, Database,
     bson::{self, Document, doc},
 };
 
@@ -13,6 +13,7 @@ use crate::{
         downstream_service::{COLLECTION_NAME as SERVICES, DownstreamService},
         sandbox_billing::WINDOW_COLLECTION,
         sandbox_billing_settings::{COLLECTION_NAME as SETTINGS, SandboxBillingSettings},
+        sandbox_usage::prepaid_policy::{COLLECTION_NAME as PREPAID_POLICIES, PrepaidPolicy},
         service_account::{COLLECTION_NAME as ACCOUNTS, ServiceAccount, ServiceAccountPurpose},
     },
     services::audit_service::{self, AuditActor},
@@ -67,6 +68,30 @@ pub struct StandingUpdate {
     pub limit: Option<Option<Credits>>,
 }
 
+/// The largest buffer of the version in effect and of every scheduled one.
+/// Publication also writes the settings row, so both see the same versions.
+async fn required_buffer(
+    db: &Database,
+    service_id: &str,
+    session: &mut ClientSession,
+) -> AppResult<Option<Credits>> {
+    let now = Utc::now().timestamp_millis();
+    let mut versions = db
+        .collection::<PrepaidPolicy>(PREPAID_POLICIES)
+        .find(doc! {"service_id":service_id})
+        .sort(doc! {"revision":-1})
+        .session(&mut *session)
+        .await?;
+    let mut required: Option<Credits> = None;
+    while let Some(version) = versions.next(session).await.transpose()? {
+        required = required.max(Some(version.buffer_credits));
+        if version.effective_at_ms <= now {
+            break;
+        }
+    }
+    Ok(required)
+}
+
 pub async fn update(
     db: &Database,
     service_id: &str,
@@ -119,6 +144,15 @@ pub async fn update(
         return Err(AppError::ValidationError(
             "Standing limit must be positive".into(),
         ));
+    }
+    // Without a limit there is no receiver either, so switching off always works.
+    if let Some(value) = limit.filter(|_| limit != old_limit)
+        && let Some(buffer) = required_buffer(db, service_id, &mut session).await?
+        && value < buffer
+    {
+        return Err(AppError::ValidationError(format!(
+            "The low credit limit must cover the prepaid buffer of {buffer} credits"
+        )));
     }
     if let Some(client) = receiver.as_deref() {
         super::sandbox_runtime::uuid(client)?;
@@ -202,6 +236,9 @@ pub async fn update(
         authorized_producer_service_account_id: producer_id.map(str::to_owned),
         standing_receiver_client_id: receiver,
         standing_low_limit_credits: limit,
+        selected_policy_id: current
+            .as_ref()
+            .and_then(|settings| settings.selected_policy_id.clone()),
         revision: revision
             .checked_add(1)
             .ok_or_else(|| AppError::Conflict("Sandbox settings revision exhausted".into()))?,
@@ -235,10 +272,6 @@ pub async fn update(
 /// Shared by policy preview and publication. Both amounts include the maximum
 /// tax and segment rounding. Lag includes reporting, transit and pending work.
 /// Stop time includes a retried pause. Round the two delays up separately.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "policy publication consumes this interface")
-)]
 pub fn minimum_prepaid_buffer(
     quota: u32,
     peak_per_minute: Credits,
@@ -257,12 +290,13 @@ pub fn minimum_prepaid_buffer(
         ));
     }
     let minutes = lag_ms.div_ceil(60_000) + stop_ms.div_ceil(60_000);
-    let minutes = i64::try_from(minutes).map_err(|_| crate::models::credits::CreditsError)?;
-    Ok(max_fact.max(
-        peak_per_minute
-            .checked_mul(i64::from(quota))?
-            .checked_mul(minutes)?,
-    ))
+    let too_large = || AppError::ValidationError("The prepaid buffer is too large".into());
+    let minutes = i64::try_from(minutes).map_err(|_| too_large())?;
+    let exposure = peak_per_minute
+        .checked_mul(i64::from(quota))
+        .and_then(|peak| peak.checked_mul(minutes))
+        .map_err(|_| too_large())?;
+    Ok(max_fact.max(exposure))
 }
 
 #[cfg(test)]

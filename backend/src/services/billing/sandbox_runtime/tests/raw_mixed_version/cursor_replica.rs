@@ -141,10 +141,12 @@ async fn debit_delivery_and_restriction_history_require_v5_despite_v4_activation
             assert!(!mixed.ready && !mixed.activated && mixed.active_since.is_none());
             assert_eq!(mixed.blockers, ["unsupported_replica:settlement-peer"]);
             assert!(report(&f.db, V4).await.unwrap().activated);
-            assert!(matches!(
-                billing.prepare_sandbox_usage_debit().await,
-                Err(sandbox_usage::Error::Unavailable)
-            ));
+            assert_eq!(
+                billing.check_sandbox_usage_debit().await,
+                Err(sandbox_usage::DebitCheck::Retry(
+                    "fleet activation or epoch cutoff"
+                ))
+            );
 
             standing::enable(&f).await;
             select_payer(&f).await;
@@ -178,12 +180,14 @@ async fn debit_delivery_and_restriction_history_require_v5_despite_v4_activation
             let upgraded = report(&f.db, V5).await.unwrap();
             assert!(upgraded.ready && upgraded.activated);
             // Only the v4 timestamp meets the cutoff until the v5 lead is set.
-            assert!(matches!(
-                billing.prepare_sandbox_usage_debit().await,
-                Err(sandbox_usage::Error::Unavailable)
-            ));
+            assert_eq!(
+                billing.check_sandbox_usage_debit().await,
+                Err(sandbox_usage::DebitCheck::Retry(
+                    "fleet activation or epoch cutoff"
+                ))
+            );
             set_activation_lead(&f, 600_000).await;
-            billing.prepare_sandbox_usage_debit().await.unwrap();
+            billing.check_sandbox_usage_debit().await.unwrap();
             worker.pass(&observer).await.unwrap();
             assert_eq!(
                 wallet_document(&f)
