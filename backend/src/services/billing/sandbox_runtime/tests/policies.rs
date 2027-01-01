@@ -175,6 +175,37 @@ impl Policies {
             .unwrap()
     }
 
+    async fn save_standing(
+        &self,
+        receiver: Option<Option<String>>,
+        limit: Option<Option<Credits>>,
+    ) -> AppResult<SandboxBillingSettings> {
+        let saved = self.settings().await;
+        sandbox_settings::update(
+            &self.f.db,
+            &self.f.service.id,
+            saved.authorized_producer_service_account_id.as_deref(),
+            saved.revision,
+            sandbox_settings::StandingUpdate { receiver, limit },
+            &AuditActor::from_auth_user(&crate::test_utils::test_auth_user(&self.f.owner)),
+            &KEY,
+        )
+        .await
+    }
+
+    async fn refuses_limit(
+        &self,
+        receiver: Option<Option<String>>,
+        limit: Option<Option<Credits>>,
+    ) {
+        let before = self.settings().await.revision;
+        let result = self.save_standing(receiver, limit).await;
+        assert!(
+            matches!(result, Err(AppError::ValidationError(m)) if m.contains("must cover the prepaid buffer"))
+        );
+        assert_eq!(self.settings().await.revision, before);
+    }
+
     /// Epochs, policies and audit entries.
     async fn records(&self) -> [u64; 3] {
         let count = |collection: &str, filter: Document| {
@@ -1079,46 +1110,15 @@ async fn saving_the_settings_keeps_the_selected_policy() {
     // A later version with a smaller buffer does not lower the requirement.
     p.publish(&p.input().await).await.unwrap();
     let saved = p.settings().await;
-    let actor = AuditActor::from_auth_user(&crate::test_utils::test_auth_user(&p.f.owner));
+    let limit = |credits| Some(Some(Credits::from_whole(credits)));
     for in_effect in [false, true] {
         if in_effect {
             p.set_start(1, 1000).await;
             p.set_start(2, 3000).await;
         }
-        for limit in [None, Some(Credits::from_whole(4))] {
-            let result = sandbox_settings::update(
-                &p.f.db,
-                &p.f.service.id,
-                saved.authorized_producer_service_account_id.as_deref(),
-                saved.revision,
-                sandbox_settings::StandingUpdate {
-                    receiver: None,
-                    limit: Some(limit),
-                },
-                &actor,
-                &KEY,
-            )
-            .await;
-            assert!(
-                matches!(result, Err(AppError::ValidationError(m)) if m.contains("must cover the prepaid buffer"))
-            );
-            assert_eq!(p.settings().await.revision, saved.revision);
-        }
+        p.refuses_limit(None, limit(4)).await;
     }
-    let next = sandbox_settings::update(
-        &p.f.db,
-        &p.f.service.id,
-        saved.authorized_producer_service_account_id.as_deref(),
-        saved.revision,
-        sandbox_settings::StandingUpdate {
-            receiver: None,
-            limit: Some(Some(Credits::from_whole(7))),
-        },
-        &actor,
-        &KEY,
-    )
-    .await
-    .unwrap();
+    let next = p.save_standing(None, limit(7)).await.unwrap();
     assert_eq!(
         next.standing_low_limit_credits,
         Some(Credits::from_whole(7))
@@ -1127,5 +1127,51 @@ async fn saving_the_settings_keeps_the_selected_policy() {
         p.settings().await.selected_policy_id,
         saved.selected_policy_id
     );
+    p.f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn credit_standing_switches_off_with_a_policy_and_on_only_with_a_limit_that_covers_it() {
+    let p = Policies::new("sandbox_policy_standing_off").await;
+    let mut input = p.input().await;
+    input.buffer_credits = Credits::from_whole(5);
+    p.publish(&input).await.unwrap();
+    let selected = p.settings().await.selected_policy_id;
+    assert!(selected.is_some());
+    let client = Uuid::new_v4().to_string();
+    p.f.db
+        .collection::<Document>("oauth_clients")
+        .insert_one(doc! {"_id":&client,"is_active":true,"identity_event_generation":"current"})
+        .await
+        .unwrap();
+    p.f.db
+        .collection::<Document>("service_accounts")
+        .update_one(
+            doc! {"_id":p.f.producer.id()},
+            doc! {"$set":{"allowed_scopes":"billing:sandbox-usage:read billing:sandbox-usage:write"}},
+        )
+        .await
+        .unwrap();
+    let on = || Some(Some(client.clone()));
+    let limit = |credits| Some(Some(Credits::from_whole(credits)));
+    p.save_standing(on(), None).await.unwrap();
+    assert!(matches!(
+        p.save_standing(None, Some(None)).await,
+        Err(AppError::ValidationError(_))
+    ));
+
+    let off = p.save_standing(Some(None), Some(None)).await.unwrap();
+    assert_eq!(off.standing_receiver_client_id, None);
+    assert_eq!(off.standing_low_limit_credits, None);
+    assert_eq!(p.settings().await.selected_policy_id, selected);
+
+    p.refuses_limit(on(), limit(4)).await;
+    let again = p.save_standing(on(), limit(5)).await.unwrap();
+    assert_eq!(again.standing_receiver_client_id, Some(client));
+    assert_eq!(
+        again.standing_low_limit_credits,
+        Some(Credits::from_whole(5))
+    );
+    assert_eq!(p.settings().await.selected_policy_id, selected);
     p.f.db.drop().await.unwrap();
 }

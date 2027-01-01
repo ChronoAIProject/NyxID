@@ -145,9 +145,10 @@ pub async fn update(
             "Standing limit must be positive".into(),
         ));
     }
-    if limit != old_limit
+    // Without a limit there is no receiver either, so switching off always works.
+    if let Some(value) = limit.filter(|_| limit != old_limit)
         && let Some(buffer) = required_buffer(db, service_id, &mut session).await?
-        && limit.is_none_or(|value| value < buffer)
+        && value < buffer
     {
         return Err(AppError::ValidationError(format!(
             "The low credit limit must cover the prepaid buffer of {buffer} credits"

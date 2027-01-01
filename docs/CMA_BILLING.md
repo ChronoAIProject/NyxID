@@ -487,8 +487,10 @@ To change the buffer or to add streams, publish the next version with the whole
 list. Compare the preview with the latest version after adding Sandboxes.
 The audit entry counts all omitted eligible streams, including those outside
 the preview. Listing a stream later never bills its earlier usage. Settings
-reject a change that clears the low limit or lowers it below the buffer of
-the version in effect or of a scheduled version. After a smaller buffer takes
+reject a new low limit below the buffer of the version in effect or of a
+scheduled version. Clearing the receiver and the low limit together always
+works. Credit standing is off then, and debit stays on hold until a limit
+covers the buffer again. After a smaller buffer takes
 effect, wait for late usage to settle before lowering the low limit because
 earlier usage still needs the larger buffer and stays on hold until the
 limit covers it.
