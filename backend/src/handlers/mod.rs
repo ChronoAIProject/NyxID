@@ -17,6 +17,7 @@ pub mod admin_platform_credentials;
 pub mod admin_roles;
 pub mod admin_sa_connections;
 pub mod admin_sa_providers;
+pub(crate) mod admin_sandbox_policies;
 pub mod admin_sandbox_rates;
 pub mod admin_sandbox_settings;
 #[cfg(test)]

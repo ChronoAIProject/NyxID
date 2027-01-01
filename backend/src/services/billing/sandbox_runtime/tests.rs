@@ -361,6 +361,7 @@ async fn fixture_with_rates(db: Database, rate: impl Fn(BillingMetric) -> Credit
         crate::models::sandbox_billing_settings::SandboxBillingSettings {
             standing_receiver_client_id: None,
             standing_low_limit_credits: None,
+            selected_policy_id: None,
             service_id: service.id.clone(),
             authorized_producer_service_account_id: Some(producer_id.clone()),
             revision: 1,
@@ -835,6 +836,7 @@ async fn catalog_identity_drift_and_expired_quote_do_not_admit_usage() {
 
 mod admission;
 mod ingestion;
+mod policies;
 mod raw_custody;
 mod raw_delivery_classification;
 mod raw_eligibility;

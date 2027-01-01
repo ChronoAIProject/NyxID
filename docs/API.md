@@ -12078,6 +12078,27 @@ record UUID) and `standing_low_limit_credits` (positive exact decimal string).
 Both default to null. On PUT omission preserves each field and null clears it.
 Enabling the receiver requires a limit and a producer with usage read scope.
 
+### Sandbox usage policies
+
+Below the same path, `GET policies` lists the latest 100 versions and
+`POST policies/preview` checks the next one without writing. Both accept admins
+and operators. `POST policies` publishes and accepts platform admins only.
+Unknown fields are rejected and credit amounts are exact decimal strings.
+
+The preview body has `account_id` and `sizing`, with `concurrent_sandboxes`,
+`cpu_millis`, `memory_mib`, `disk_gib`, `reporting_lag_ms` and `stop_ms`, all
+positive integers. The response has the latest `version` (0 before the first),
+`earliest_effective_from`, `low_limit_credits`, `peak_credits_per_minute`,
+`minimum_buffer_credits` and `streams`, each with `stream_id`, `sequence` and
+`digest`.
+
+The publication body adds `expected_version`, `effective_from`,
+`buffer_credits` and the chosen `streams`. It returns `version`, `account_id`,
+`effective_from`, `buffer_credits`, `stream_count` and `created_at`. An unfit
+input returns 400 and a changed history, a second person, missing activation or
+disabled intake returns 409. See [publishing a usage
+policy](CMA_BILLING.md#publishing-a-usage-policy) for every refusal.
+
 CMA runtime price configuration: `GET /api/v1/admin/billing/cma-rate-cards`
 (admin/operator) and `POST /api/v1/admin/billing/cma-rate-cards` (admin-only)
 list and publish immutable effective-dated resource prices. See

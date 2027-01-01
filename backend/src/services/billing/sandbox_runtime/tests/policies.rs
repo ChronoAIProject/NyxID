@@ -1,0 +1,483 @@
+use super::{
+    raw_custody::{ISSUER, opening_event},
+    raw_finance::{allocated_v2, completeness_statement, retry_raw_event, setup_authority},
+    *,
+};
+use crate::{
+    models::{
+        audit_log::COLLECTION_NAME as AUDIT_LOG,
+        sandbox_billing_settings::{COLLECTION_NAME as SETTINGS, SandboxBillingSettings},
+        sandbox_usage::{
+            FinancialStatus,
+            application::COLLECTION_NAME as APPLICATIONS,
+            event::{COLLECTION_NAME as EVENTS, EventRecord},
+            policy_epoch::COLLECTION_NAME as POLICY_EPOCHS,
+            prepaid_policy::COLLECTION_NAME as PREPAID_POLICIES,
+        },
+    },
+    services::{
+        audit_service::AuditActor,
+        billing::{
+            sandbox_settings,
+            sandbox_usage::{
+                self,
+                contract::digest,
+                policies::{PolicyPreview, PublishPolicy, PublishedPolicy, Sizing, StreamFence},
+            },
+        },
+        feature_flag_service as flags,
+    },
+};
+use futures::TryStreamExt;
+
+const KEY: [u8; 32] = [42; 32];
+
+fn sizing() -> Sizing {
+    Sizing {
+        concurrent_sandboxes: 2,
+        cpu_millis: 1000,
+        memory_mib: 1024,
+        disk_gib: 10,
+        reporting_lag_ms: 60_000,
+        stop_ms: 60_001,
+    }
+}
+
+struct Policies {
+    f: Fixture,
+    billing: BillingService,
+    producer: sandbox_usage::Producer,
+    stream: String,
+    opening: Vec<u8>,
+}
+
+impl Policies {
+    /// One validated stream of the person, real selection instead of the fixture's.
+    async fn new(name: &str) -> Self {
+        let f = fixture(name).await;
+        let (producer, billing) = setup_authority(&f).await;
+        f.db.collection::<Document>(SETTINGS)
+            .update_one(doc! {}, doc! {"$unset":{"fixture_payer":""}})
+            .await
+            .unwrap();
+        let stream = Uuid::new_v4().to_string();
+        let opening = serde_json::to_vec(&opening_event(&f.owner, &stream)).unwrap();
+        let this = Self {
+            f,
+            billing,
+            producer,
+            stream,
+            opening,
+        };
+        this.accept(&this.opening).await;
+        this
+    }
+
+    async fn accept(&self, bytes: &[u8]) {
+        sandbox_usage::custody::accept(&self.f.db, &self.producer, bytes)
+            .await
+            .unwrap();
+        self.validate().await;
+    }
+
+    async fn validate(&self) {
+        assert!(
+            sandbox_usage::validation::process(&self.f.db, ISSUER)
+                .await
+                .unwrap()
+        );
+    }
+
+    async fn preview(&self) -> AppResult<PolicyPreview> {
+        self.billing
+            .preview_sandbox_policy(&self.f.service.id, &self.f.owner, &sizing())
+            .await
+    }
+
+    async fn input(&self) -> PublishPolicy {
+        let preview = self.preview().await.unwrap();
+        PublishPolicy {
+            expected_version: preview.version,
+            account_id: self.f.owner.clone(),
+            effective_from: preview.earliest_effective_from + Duration::hours(1),
+            buffer_credits: preview.minimum_buffer_credits,
+            sizing: sizing(),
+            streams: preview.streams,
+        }
+    }
+
+    async fn publish(&self, input: &PublishPolicy) -> AppResult<PublishedPolicy> {
+        let actor = AuditActor::from_auth_user(&crate::test_utils::test_auth_user(&self.f.owner));
+        self.billing
+            .publish_sandbox_policy(&self.f.service.id, input, &actor, &KEY)
+            .await
+    }
+
+    async fn history(&self) -> Vec<PublishedPolicy> {
+        sandbox_usage::policies::list(&self.f.db, &self.f.service.id)
+            .await
+            .unwrap()
+    }
+
+    async fn settings(&self) -> SandboxBillingSettings {
+        sandbox_settings::load(&self.f.db, &self.f.service.id)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Epochs, policies and audit entries.
+    async fn records(&self) -> [u64; 3] {
+        let count = |collection: &str, filter: Document| {
+            let rows = self.f.db.collection::<Document>(collection);
+            async move { rows.count_documents(filter).await.unwrap() }
+        };
+        [
+            count(POLICY_EPOCHS, doc! {}).await,
+            count(PREPAID_POLICIES, doc! {}).await,
+            count(AUDIT_LOG, doc! {"event_type":"sandbox_policy_published"}).await,
+        ]
+    }
+
+    async fn refuses(&self, input: &PublishPolicy, reason: &str) {
+        match self.publish(input).await {
+            Err(AppError::ValidationError(message) | AppError::Conflict(message)) => {
+                assert!(message.contains(reason), "{message} instead of {reason}");
+            }
+            other => panic!("{other:?} instead of {reason}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_published_policy_selects_the_person_and_passes_the_unchanged_proof() {
+    let p = Policies::new("sandbox_policy_proof").await;
+    let db = &p.f.db;
+    let input = p.input().await;
+    assert_eq!(
+        input.streams,
+        [StreamFence {
+            stream_id: p.stream.clone(),
+            sequence: 1,
+            digest: digest(&p.opening),
+        }]
+    );
+    let published = p.publish(&input).await.unwrap();
+    assert_eq!((published.version, published.stream_count), (1, 1));
+    assert_eq!(p.records().await, [1, 1, 1]);
+    let settings = p.settings().await;
+    assert_eq!(
+        settings.selected_policy_id,
+        Some(format!("{}:1", p.f.service.id))
+    );
+    assert_eq!(settings.revision, 2);
+    let history = p.history().await;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].account_id, p.f.owner);
+    assert_eq!(history[0].effective_from, input.effective_from);
+    assert_eq!(history[0].buffer_credits, input.buffer_credits);
+
+    // Usage from before the start has no effect, also when it arrives later.
+    let event = allocated_v2(&p.f.owner, &p.stream, digest(&p.opening));
+    let bytes = serde_json::to_vec(&event).unwrap();
+    p.accept(&bytes).await;
+    let statement = serde_json::to_vec(&completeness_statement(&event, &bytes)).unwrap();
+    sandbox_usage::completeness::accept(db, &p.producer, &statement)
+        .await
+        .unwrap();
+    p.validate().await;
+    let before = wallet(&p.f).await;
+    assert!(p.billing.apply_sandbox_usage().await.is_err());
+    let events = db.collection::<EventRecord>(EVENTS);
+    let id = event["event_id"].as_str().unwrap();
+    let row = events
+        .find_one(doc! {"event_id":id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.financial_status, FinancialStatus::Held);
+    let applications = db.collection::<Document>(APPLICATIONS);
+    assert_eq!(applications.count_documents(doc! {}).await.unwrap(), 0);
+
+    // Let the start pass: move only the time of both records and of the price.
+    // The reader then takes them exactly as they were published.
+    for collection in [POLICY_EPOCHS, PREPAID_POLICIES] {
+        db.collection::<Document>(collection)
+            .update_one(doc! {}, doc! {"$set":{"effective_at_ms":1000_i64}})
+            .await
+            .unwrap();
+    }
+    db.collection::<Document>(crate::models::sandbox_rate_card::COLLECTION_NAME)
+        .update_one(
+            doc! {"version":1},
+            doc! {"$set":{"effective_from":bson::DateTime::from_millis(0)}},
+        )
+        .await
+        .unwrap();
+    retry_raw_event(&p.f, id).await;
+    assert!(p.billing.apply_sandbox_usage().await.unwrap());
+    assert_eq!(applications.count_documents(doc! {}).await.unwrap(), 3);
+    // Two seconds of usage, one of them before the start: 1256 units at 1e-8.
+    assert_eq!(
+        wallet(&p.f).await.pending_lago_debits.pico() - before.pending_lago_debits.pico(),
+        12_560_000
+    );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn each_unfit_publication_is_refused_with_its_own_reason_and_saves_nothing() {
+    let p = Policies::new("sandbox_policy_refusals").await;
+    let other_stream = Uuid::new_v4().to_string();
+    let other = Uuid::new_v4().to_string();
+    p.accept(&serde_json::to_vec(&opening_event(&other, &other_stream)).unwrap())
+        .await;
+    let fence = |stream: &str, digest: &str| StreamFence {
+        stream_id: stream.into(),
+        sequence: 1,
+        digest: digest.into(),
+    };
+    let good = p.input().await;
+    assert_eq!(
+        good.streams.len(),
+        1,
+        "only this person's stream is offered"
+    );
+    let minimum = good.buffer_credits;
+    type Change = Box<dyn Fn(&mut PublishPolicy)>;
+    let own = good.streams[0].clone();
+    let cases: [(&str, Change); 12] = [
+        ("at least one", Box::new(|i| i.streams.clear())),
+        (
+            "or later",
+            Box::new(|i| i.effective_from = chrono::DateTime::UNIX_EPOCH),
+        ),
+        (
+            "whole UTC second",
+            Box::new(|i| i.effective_from += Duration::milliseconds(1)),
+        ),
+        (
+            "listed twice",
+            Box::new(move |i| i.streams.push(own.clone())),
+        ),
+        (
+            "is unknown",
+            Box::new(move |i| {
+                i.streams = vec![fence(&Uuid::new_v4().to_string(), &"a".repeat(64))];
+            }),
+        ),
+        (
+            "does not belong",
+            Box::new(move |i| i.streams = vec![fence(&other_stream, &"a".repeat(64))]),
+        ),
+        (
+            "does not match validated",
+            Box::new(|i| i.streams[0].digest = "a".repeat(64)),
+        ),
+        (
+            "does not match validated",
+            Box::new(|i| i.streams[0].sequence = 2),
+        ),
+        (
+            "must be at least",
+            Box::new(move |i| {
+                i.buffer_credits = minimum.checked_sub(Credits::from_pico(1).unwrap()).unwrap();
+            }),
+        ),
+        (
+            "low credit limit",
+            Box::new(|i| i.buffer_credits = Credits::from_whole(6)),
+        ),
+        ("history changed", Box::new(|i| i.expected_version = 1)),
+        ("must be positive", Box::new(|i| i.sizing.disk_gib = 0)),
+    ];
+    for (reason, change) in cases {
+        let mut input = p.input().await;
+        change(&mut input);
+        p.refuses(&input, reason).await;
+    }
+    assert_eq!(p.records().await, [0, 0, 0]);
+    assert_eq!(p.settings().await.revision, 1);
+
+    // The low limit may equal the buffer, and the minimum itself is enough.
+    let mut input = p.input().await;
+    input.buffer_credits = Credits::from_whole(5);
+    p.publish(&input).await.unwrap();
+    let mut next = p.input().await;
+    next.effective_from = input.effective_from;
+    p.refuses(&next, "or later").await;
+    next.effective_from = input.effective_from + Duration::seconds(1);
+    assert_eq!(p.publish(&next).await.unwrap().version, 2);
+    assert_eq!(p.records().await, [2, 2, 2]);
+    p.f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn two_editors_and_a_lost_reply_leave_one_record() {
+    let p = Policies::new("sandbox_policy_editors").await;
+    let one = p.input().await;
+    let mut two = p.input().await;
+    two.buffer_credits = Credits::from_whole(1);
+    let (a, b) = tokio::join!(p.publish(&one), p.publish(&two));
+    assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
+    let refused = a.err().or(b.err()).unwrap();
+    assert!(matches!(refused, AppError::Conflict(_)), "{refused:?}");
+    p.refuses(&one, "history changed").await;
+    p.refuses(&two, "history changed").await;
+    assert_eq!(p.records().await, [1, 1, 1]);
+    p.f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn nobody_else_can_be_selected_even_after_the_setting_is_lost() {
+    let p = Policies::new("sandbox_policy_one_person").await;
+    p.publish(&p.input().await).await.unwrap();
+    // An older server rewrites the settings row without the field.
+    p.f.db
+        .collection::<Document>(SETTINGS)
+        .update_one(doc! {}, doc! {"$unset":{"selected_policy_id":""}})
+        .await
+        .unwrap();
+    p.f.db
+        .collection::<Document>(POLICY_EPOCHS)
+        .update_one(
+            doc! {},
+            doc! {"$set":{"account_ref":Uuid::new_v4().to_string()}},
+        )
+        .await
+        .unwrap();
+    let refused = p.preview().await;
+    assert!(
+        matches!(&refused, Err(AppError::Conflict(m)) if m.contains("Another person")),
+        "{refused:?}"
+    );
+    p.f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn both_rollouts_and_the_activation_are_required_at_the_moment_of_publication() {
+    let p = Policies::new("sandbox_policy_rollouts").await;
+    let input = p.input().await;
+    let set = |flag: &'static str, on: bool| {
+        let (db, owner) = (&p.f.db, &p.f.owner);
+        async move {
+            let target = flags::FlagTarget::User(owner.clone());
+            flags::set_platform_override(db, flag, &target, on, owner)
+                .await
+                .unwrap();
+        }
+    };
+    for flag in [flags::BILLING_FLAG_KEY, flags::CMA_SANDBOX_BILLING_FLAG_KEY] {
+        set(flag, false).await;
+        p.refuses(&input, "Turn on both").await;
+        set(flag, true).await;
+    }
+    let activations =
+        p.f.db
+            .collection::<Document>(crate::models::security_capability_activation::COLLECTION_NAME);
+    let capability = doc! {"capability":sandbox_usage::fleet::CAPABILITY};
+    let late = bson::DateTime::from_chrono(input.effective_from);
+    activations
+        .update_one(capability.clone(), doc! {"$set":{"active_since":late}})
+        .await
+        .unwrap();
+    p.refuses(&input, "or later").await;
+    activations.delete_one(capability).await.unwrap();
+    p.refuses(&input, "not active on every server").await;
+    assert_eq!(p.records().await, [0, 0, 0]);
+    p.f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_preview_shows_the_minimum_and_writes_nothing() {
+    let p = Policies::new("sandbox_policy_preview").await;
+    *p.f.provider.tax_percent.lock().unwrap() = Credits::from_whole(9);
+    let names = p.f.db.list_collection_names().await.unwrap();
+    let state = || async {
+        let mut rows = Vec::new();
+        for name in &names {
+            let mut all: Vec<Document> =
+                p.f.db
+                    .collection::<Document>(name)
+                    .find(doc! {})
+                    .await
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+            all.sort_by_key(ToString::to_string);
+            rows.push((name.clone(), all));
+        }
+        rows
+    };
+    let before = state().await;
+    let preview = p.preview().await.unwrap();
+    assert_eq!(preview.version, 0);
+    assert_eq!(preview.low_limit_credits, Credits::from_whole(5));
+    // (1000 + 1024 + 10) units for 60 s at 1e-8, 9 % tax on each resource.
+    assert_eq!(
+        preview.peak_credits_per_minute,
+        "0.001330236".parse::<Credits>().unwrap()
+    );
+    // Two Sandboxes, one minute of lag and two started minutes of stopping.
+    assert_eq!(
+        preview.minimum_buffer_credits,
+        "0.007981416".parse::<Credits>().unwrap()
+    );
+    assert_eq!(preview.earliest_effective_from.timestamp_subsec_nanos(), 0);
+    assert!(preview.earliest_effective_from > Utc::now() + Duration::minutes(5));
+    assert_eq!(state().await, before);
+    p.f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_publication_without_its_audit_entry_rolls_back_as_a_whole() {
+    let p = Policies::new("sandbox_policy_audit").await;
+    crate::services::audit_service::log_system_event(p.f.db.clone(), "policy_test_ready", None)
+        .await
+        .unwrap();
+    let input = p.input().await;
+    p.f.db
+        .run_command(doc! {
+            "collMod":AUDIT_LOG,"validationAction":"error",
+            "validator":{"event_type":{"$ne":"sandbox_policy_published"}},
+        })
+        .await
+        .unwrap();
+    assert!(p.publish(&input).await.is_err());
+    assert_eq!(p.records().await, [0, 0, 0]);
+    let settings = p.settings().await;
+    assert_eq!((settings.revision, settings.selected_policy_id), (1, None));
+    p.f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn saving_the_settings_keeps_the_selected_policy() {
+    let p = Policies::new("sandbox_policy_settings").await;
+    p.publish(&p.input().await).await.unwrap();
+    let saved = p.settings().await;
+    let actor = AuditActor::from_auth_user(&crate::test_utils::test_auth_user(&p.f.owner));
+    let next = sandbox_settings::update(
+        &p.f.db,
+        &p.f.service.id,
+        saved.authorized_producer_service_account_id.as_deref(),
+        saved.revision,
+        sandbox_settings::StandingUpdate {
+            receiver: None,
+            limit: Some(Some(Credits::from_whole(7))),
+        },
+        &actor,
+        &KEY,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        next.standing_low_limit_credits,
+        Some(Credits::from_whole(7))
+    );
+    assert_eq!(
+        p.settings().await.selected_policy_id,
+        saved.selected_policy_id
+    );
+    p.f.db.drop().await.unwrap();
+}

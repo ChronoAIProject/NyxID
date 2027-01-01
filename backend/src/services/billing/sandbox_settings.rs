@@ -202,6 +202,9 @@ pub async fn update(
         authorized_producer_service_account_id: producer_id.map(str::to_owned),
         standing_receiver_client_id: receiver,
         standing_low_limit_credits: limit,
+        selected_policy_id: current
+            .as_ref()
+            .and_then(|settings| settings.selected_policy_id.clone()),
         revision: revision
             .checked_add(1)
             .ok_or_else(|| AppError::Conflict("Sandbox settings revision exhausted".into()))?,
@@ -235,10 +238,6 @@ pub async fn update(
 /// Shared by policy preview and publication. Both amounts include the maximum
 /// tax and segment rounding. Lag includes reporting, transit and pending work.
 /// Stop time includes a retried pause. Round the two delays up separately.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "policy publication consumes this interface")
-)]
 pub fn minimum_prepaid_buffer(
     quota: u32,
     peak_per_minute: Credits,

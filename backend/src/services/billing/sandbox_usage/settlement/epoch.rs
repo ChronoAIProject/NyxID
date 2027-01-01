@@ -24,6 +24,7 @@ use super::super::{
     facts::Fact,
     fingerprint,
     hold::{Hold, Reason},
+    policies::ACTIVATION_NOTICE,
 };
 
 pub(super) struct EpochSelection {
@@ -188,8 +189,7 @@ pub(super) async fn readiness_sample(
     )
     .await?
     .ok_or(Error::Unavailable)?;
-    let earliest_ms =
-        active_since.timestamp_millis() + chrono::Duration::minutes(10).num_milliseconds();
+    let earliest_ms = (active_since + ACTIVATION_NOTICE).timestamp_millis();
     if first.effective_at_ms < earliest_ms {
         tracing::error!(
             "Sandbox debit startup refused because the first epoch precedes the ten-minute cutoff after raw finance v5 activation"

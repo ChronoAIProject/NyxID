@@ -105,10 +105,10 @@ Require raw ingest and exact accounting. Rerun the one-shot raw usage
 migration before activation, even on a database that already accepts receipts.
 It indexes recent validated arrivals, watched wallets and hourly spend and
 records index readiness separately from ingest. With raw debit enabled, the
-service must have a selected payer and a valid prepaid policy. The selection
-function currently selects nobody in production. Leave debit off until policy
-administration is available. A missing selection or insufficient low limit
-makes standing unavailable and prevents debit. With a valid selection, other
+service must have a selected payer and a valid prepaid policy. Nobody is
+selected until an admin [publishes a policy](#publishing-a-usage-policy). A
+missing selection or insufficient low limit makes standing unavailable and
+prevents debit. With a valid selection, other
 people receive `normal/not_billed`.
 
 Set the standing receiver only after raw debit is active on every server
@@ -436,8 +436,52 @@ tax-inclusive cost per Sandbox minute for R. Dmax covers one maximum fact
 with tax rounded up per segment. Round reporting and processing lag L and
 measured stop time T including a retried pause up separately to minutes.
 Include in-flight work. Recalculate on changes to prices, tax, allocations,
-quota or timing. Preview must show the minimum and publication must refuse
-a smaller buffer or a low limit below the proposed buffer.
+quota or timing. Preview shows the minimum and publication refuses a smaller
+buffer or a low limit below the proposed buffer.
+
+### Publishing a usage policy
+
+On the CMA service edit page, **Sandbox usage policy** shows the history and
+publishes the next version through
+`POST /api/v1/admin/billing/services/{service_id}/sandbox/policies`. Admins and
+operators can read the history and use the preview. Only platform admins can
+publish. Publishing never turns a switch on.
+
+One publication writes three things and its chained audit entry in one
+transaction. It adds an epoch for the person, a prepaid policy for the service
+with the same start and version, and selects that version on
+`sandbox_billing_settings`. The settings row names the version, and the payer is
+the account of its epoch. Earlier records are never changed. Debit starts only
+through its own switch.
+
+The preview takes the person and the sizing values. NyxID reads the prices and
+the tax itself and uses the highest cost among the present and every scheduled
+rate card. The admin enters the concurrent quota N, the largest allocation, the
+reporting lag L and the stop time T, each as measured. The audit entry keeps
+them. The preview returns the next version, the earliest start, the minimum
+buffer and every validated stream of the person with its position. It writes
+nothing.
+
+Publication refuses, each with its own message:
+
+- an older `expected_version`, so a lost reply or a stale page adds nothing
+- a start that is not a whole second, less than 301 seconds ahead, not after the
+  latest version, or less than ten minutes after durable v5 activation
+- a person who is inactive or outside either rollout, or who has no wallet
+- **a second person, or another person in place of the first**, also when the
+  settings row lost its selection. This gate stays until the restriction history
+  on the wallet is bounded.
+- an empty list, a stream listed twice, an unknown stream, another person's
+  stream, and a position that does not match validated evidence
+- a buffer below the minimum, or a low limit below the buffer
+
+To change the buffer or to add streams, publish the next version with the whole
+list. Compare the preview with the latest version after new Sandboxes. The audit
+entry counts the person's streams that a publication leaves out.
+
+Upgrade every server before the first publication. An older server ignores the
+selection, and saving the settings there drops it. Standing and debit then stop
+until the next version is published for the same person.
 
 Debit-enabled startup checks the [first epoch cutoff](#rollout-and-remaining-launch-work)
 on the selected payer's service timeline. It checks provider readiness using
@@ -1057,8 +1101,8 @@ or an earlier first epoch, even if a later epoch uses a new producer namespace.
 1. Deploy v5 everywhere with debit off. Wait for the complete fleet to be
    ready and for `billing:sandbox-raw-finance-v5` to show `activated=true`
    in [security readiness](SECURITY_ROLLOUT_READINESS.md#reading-the-report).
-2. Only then select the first payer and publish the first priced epoch.
-   Set its effective time at or after v5 `active_since` plus ten minutes.
+2. Only then [publish the first policy](#publishing-a-usage-policy), which
+   selects the first payer. Set its effective time at or after v5 `active_since` plus ten minutes.
    Round up to a whole second if needed.
 3. Wait until the epoch is effective. With the payer selected and the low
    limit covering the prepaid buffer, enable debit on every server.
