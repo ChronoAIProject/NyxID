@@ -151,6 +151,15 @@ jobs:
               - 'crates/nyxid-programs/**'
               - 'scripts/verify-programs.sh'
               - 'scripts/check_programs_proofs.py'
+              - 'scripts/prove'
+              - 'scripts/rules'
+              - 'scripts/openchrono.py'
+              - 'scripts/crate-boundaries.json'
+              - 'scripts/check-rci-backend-boundary.sh'
+              # The boundary check also reads these sources.
+              - 'backend/src/**'
+              - 'nyxid-core/src/**'
+              - '**/Cargo.toml'
               - 'Cargo.toml'
               - 'Cargo.lock'
             permissions:
@@ -358,7 +367,8 @@ jobs:
         run: python3 scripts/check-reusable-workflow-permissions.py
 
   # ---------------------------------------------------------------------------
-  # Verify the same rules module that Cargo builds for programs.
+  # Which crate may use which, then the proofs of the rules module that Cargo builds
+  # for programs, each with a planted mistake that the proof must refuse.
   # ---------------------------------------------------------------------------
   programs-proofs:
     name: Nyx Programs Proofs
@@ -367,13 +377,18 @@ jobs:
       !(inputs.force-all && contains(fromJSON(inputs.reuse-jobs || '[]'), 'programs-proofs')) &&
       (inputs.force-all || needs.changes.outputs.ci == 'true' || needs.changes.outputs.programs == 'true')
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install system dependencies
+        # The boundary check needs ripgrep. A slow mirror can take minutes.
+        timeout-minutes: 10
+        run: bash .github/scripts/install-linux-build-deps.sh
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: '1.100.1'
-      - run: scripts/verify-programs.sh
+      - run: scripts/rules
+      - run: scripts/prove
       - run: cargo test --locked -p nyxid-programs
 
   # ---------------------------------------------------------------------------

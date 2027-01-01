@@ -119,7 +119,8 @@ pub fn finish(calls: &[Call], terminal: bool) -> Finish {
     ensures
         out is None ==> forall|i: int| 0 <= i < calls.len() && i < 50
             ==> !uncertain(#[trigger] calls@[i], ending_run),
-        out matches Some(p) ==> 1 <= p <= calls.len() && uncertain(calls@[p - 1], ending_run),
+        out matches Some(p) ==> 1 <= p <= calls.len() && uncertain(calls@[p - 1], ending_run)
+            && forall|i: int| 0 <= i < p - 1 ==> !uncertain(#[trigger] calls@[i], ending_run),
 ))]
 fn unknown_position(calls: &[Call], ending_run: bool) -> Option<u32> {
     let mut i = 0;
@@ -155,9 +156,15 @@ fn unknown_position(calls: &[Call], ending_run: bool) -> Option<u32> {
             && unresolved(#[trigger] calls@[i])) ==> a is Unknown,
         !terminal && calls.len() <= 50 && (!prefix_checked || exists|i: int|
             0 <= i < calls.len() && !(#[trigger] calls@[i]).matched) ==> a is Mismatch || a is Unknown,
-        a matches Action::Unknown(p) ==> 1 <= p <= calls.len() && unresolved(calls@[p - 1]),
+        a matches Action::Unknown(p) ==> 1 <= p <= calls.len() && unresolved(calls@[p - 1])
+            && forall|i: int| 0 <= i < p - 1 ==> !unresolved(#[trigger] calls@[i]),
+        !terminal && calls.len() <= 50 && (fed > calls.len() || exists|i: int|
+            0 <= i < fed && i < calls.len() && !settled(#[trigger] calls@[i]))
+            ==> a is Mismatch || a is Unknown,
+        !terminal && prefix_checked && checked(calls@, fed as int)
+            && !available(calls@, fed as int) ==> a is Stop,
         admission(calls@, fed as int, a),
-        a is Reads || a is Mark || a is Feed ==> prefix_checked && !terminal && checked(calls@, fed as int),
+        a is Reads || a is Mark || a is Feed ==> prefix_checked && !terminal && available(calls@, fed as int),
         a is Feed ==> settled(calls@[fed as int]),
         a matches Action::Await(p) ==> p == fed + 1 && 1 <= p <= calls.len()
             && (calls@[p - 1].state is Waiting || calls@[p - 1].state is Background)
@@ -165,13 +172,14 @@ fn unknown_position(calls: &[Call], ending_run: bool) -> Option<u32> {
         a matches Action::Receipt(p) ==> p == fed + 1 && 1 <= p <= calls.len()
             && calls@[p - 1].state is Receipt
             && forall|i: int| 0 <= i < p - 1 ==> !parked(#[trigger] calls@[i]),
-        !terminal && prefix_checked && checked(calls@, fed as int) ==> {
+        !terminal && prefix_checked && available(calls@, fed as int) ==> {
             &&& ready_read(calls@[fed as int]) && read_window(calls@, fed as int) ==> a is Reads
             &&& calls@[fed as int].state is Waiting || calls@[fed as int].state is Background ==> a is Await
             &&& calls@[fed as int].state is Receipt ==> a is Receipt
             &&& settled(calls@[fed as int]) ==> a is Feed
             &&& calls@[fed as int].effect is Change && calls@[fed as int].state is Prepared
                 && no_wait(calls@) ==> a is Mark
+            &&& calls@[fed as int].state is Prepared && !(a is Reads || a is Mark) ==> a is Stop
         },
 ))]
 pub fn next(calls: &[Call], fed: u32, prefix_checked: bool, terminal: bool) -> Action {
@@ -241,7 +249,7 @@ pub fn next(calls: &[Call], fed: u32, prefix_checked: bool, terminal: bool) -> A
             #[cfg_attr(verus_only, verus_spec(
                 invariant
                     start < j <= wait_end <= calls.len() <= 50,
-                    checked(calls@, start as int), prefix_checked, !terminal,
+                    available(calls@, start as int), prefix_checked, !terminal,
                     start == fed, ready_read(calls@[start as int]), parked(calls@[wait_end - 1]),
                     forall|k: int| start < k < j ==> buffered(#[trigger] calls@[k]),
                 decreases wait_end - j,
@@ -322,14 +330,19 @@ pub open spec fn ready_read(c: Call) -> bool {
 }
 
 pub open spec fn checked(calls: Seq<Call>, fed: int) -> bool {
-    &&& 0 <= fed < calls.len() <= 50
+    &&& 0 <= fed <= calls.len() <= 50
     &&& forall|i: int| 0 <= i < calls.len() ==> {
         let c = #[trigger] calls[i];
         &&& c.matched
         &&& !unresolved(c)
-        &&& !(c.state is Reading || c.state is Stopped)
         &&& i < fed ==> settled(c)
     }
+}
+
+pub open spec fn available(calls: Seq<Call>, fed: int) -> bool {
+    &&& checked(calls, fed) && fed < calls.len()
+    &&& forall|i: int| 0 <= i < calls.len() ==>
+        !((#[trigger] calls[i]).state is Reading || calls[i].state is Stopped)
 }
 
 pub open spec fn no_wait(calls: Seq<Call>) -> bool {
@@ -356,10 +369,10 @@ pub open spec fn group(calls: Seq<Call>, start: int, n: int) -> bool {
 
 pub open spec fn admission(calls: Seq<Call>, fed: int, a: Action) -> bool {
     match a {
-        Action::Reads { first, count } => checked(calls, fed) && first == fed + 1
+        Action::Reads { first, count } => available(calls, fed) && first == fed + 1
             && read_window(calls, fed) && (no_wait(calls) || count == 1)
             && group(calls, fed, count as int),
-        Action::Mark(m) => checked(calls, fed) && no_wait(calls)
+        Action::Mark(m) => available(calls, fed) && no_wait(calls)
             && requested(m) == fed + 1 && prepared(m)
             && calls[fed].effect is Change && calls[fed].state is Prepared,
         _ => true,
