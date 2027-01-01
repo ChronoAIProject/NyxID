@@ -616,33 +616,6 @@ async fn admission_commands_mcp() {
     Box::pin(admission_case(Route::Mcp, 28)).await;
 }
 
-#[tokio::test]
-async fn admission_commands_live_platform_model() {
-    Box::pin(platform_model_case(None)).await;
-}
-
-#[derive(Clone, Copy, Debug)]
-enum ModelChange {
-    RevokeKey,
-    DisableConnection,
-    AttachNode,
-}
-
-#[tokio::test]
-async fn platform_model_refuses_key_revocation_after_forwarded() {
-    Box::pin(platform_model_case(Some(ModelChange::RevokeKey))).await;
-}
-
-#[tokio::test]
-async fn platform_model_refuses_disabled_connection_after_forwarded() {
-    Box::pin(platform_model_case(Some(ModelChange::DisableConnection))).await;
-}
-
-#[tokio::test]
-async fn platform_model_refuses_node_attachment_after_forwarded() {
-    Box::pin(platform_model_case(Some(ModelChange::AttachNode))).await;
-}
-
 fn verify_permission_reads(observed: &Commands, first: bool) {
     assert!(observed.sent && observed.pending.is_empty());
     // This single-price fixture starts at 167 reads, then 155 per repeat.
@@ -681,6 +654,33 @@ fn verify_permission_reads(observed: &Commands, first: bool) {
             assert!(block.iter().any(|(_, cmd)| cmd == expected), "{observed:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn admission_commands_live_platform_model() {
+    Box::pin(platform_model_case(None)).await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ModelChange {
+    RevokeKey,
+    DisableConnection,
+    AttachNode,
+}
+
+#[tokio::test]
+async fn platform_model_refuses_key_revocation_after_forwarded() {
+    Box::pin(platform_model_case(Some(ModelChange::RevokeKey))).await;
+}
+
+#[tokio::test]
+async fn platform_model_refuses_disabled_connection_after_forwarded() {
+    Box::pin(platform_model_case(Some(ModelChange::DisableConnection))).await;
+}
+
+#[tokio::test]
+async fn platform_model_refuses_node_attachment_after_forwarded() {
+    Box::pin(platform_model_case(Some(ModelChange::AttachNode))).await;
 }
 
 async fn platform_model_case(change: Option<ModelChange>) {
