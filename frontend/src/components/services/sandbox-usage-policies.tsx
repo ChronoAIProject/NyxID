@@ -2,7 +2,7 @@ import { useState } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { toast } from "sonner";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
-import { formatDateTime } from "@/lib/utils";
+import { getFormattingLocale } from "@/lib/formatting-locale";
 import { useAdminUsers } from "@/hooks/use-admin";
 import {
   usePreviewSandboxPolicy,
@@ -52,11 +52,24 @@ function messageOf(error: unknown, fallback: string) {
 }
 
 /** `datetime-local` takes local time without a zone. */
-function startInput(earliest: string) {
-  const start = new Date(Date.parse(earliest) + MARGIN_MS);
+function startInput(instant: number) {
+  const start = new Date(instant);
   return new Date(start.getTime() - start.getTimezoneOffset() * 60_000)
     .toISOString()
     .slice(0, 19);
+}
+
+function policyTime(instant: string) {
+  return new Date(instant).toLocaleString(getFormattingLocale(), {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+    timeZoneName: "shortOffset",
+  });
 }
 
 export function SandboxUsagePolicies({
@@ -109,7 +122,7 @@ export function SandboxUsagePolicies({
               <TableRow key={policy.version}>
                 <TableCell>{policy.version}</TableCell>
                 <TableCell>{policy.account_id}</TableCell>
-                <TableCell>{formatDateTime(policy.effective_from)}</TableCell>
+                <TableCell>{policyTime(policy.effective_from)}</TableCell>
                 <TableCell>{policy.buffer_credits}</TableCell>
                 <TableCell>{policy.stream_count}</TableCell>
               </TableRow>
@@ -294,19 +307,27 @@ function PublishForm({
   readonly preview: SandboxPolicyPreview;
 }) {
   useUiTranslation();
+  const earliest = Date.parse(preview.earliest_effective_from);
+  const latest = Date.parse(preview.latest_effective_from);
   const form = useAppForm<SandboxPolicyForm>({
     resolver: zodResolver(sandboxPolicyFormSchema),
     defaultValues: {
-      start: startInput(preview.earliest_effective_from),
+      start: startInput(Math.min(earliest + MARGIN_MS, latest)),
       buffer: preview.minimum_buffer_credits,
       streams: preview.streams.map((stream) => stream.stream_id),
     },
   });
   const submit = async (value: SandboxPolicyForm) => {
     const start = new Date(value.start);
-    if (start.getTime() < Date.parse(preview.earliest_effective_from)) {
+    if (start.getTime() < earliest) {
       form.setError("start", {
-        message: translateUi("Choose a start after the earliest possible time."),
+        message: translateUi("Choose a start at or after the earliest allowed time."),
+      });
+      return;
+    }
+    if (start.getTime() > latest) {
+      form.setError("start", {
+        message: translateUi("Choose a start no later than the latest allowed time."),
       });
       return;
     }
@@ -326,7 +347,8 @@ function PublishForm({
     }
   };
   const facts = [
-    [translateUi("Earliest start"), formatDateTime(preview.earliest_effective_from)],
+    [translateUi("Earliest start"), policyTime(preview.earliest_effective_from)],
+    [translateUi("Latest start"), policyTime(preview.latest_effective_from)],
     [translateUi("Highest cost of one Sandbox per minute, with tax"), preview.peak_credits_per_minute],
     [translateUi("Smallest allowed buffer"), preview.minimum_buffer_credits],
     [translateUi("Low credit limit (credits)"), preview.low_limit_credits],
@@ -335,6 +357,7 @@ function PublishForm({
     <Form {...form}>
       <form
         className="space-y-3 rounded-md border border-border p-3"
+        noValidate
         onSubmit={(event) => void form.handleSubmit(submit)(event)}
       >
         <dl className="space-y-1 text-13">
@@ -352,7 +375,13 @@ function PublishForm({
             <FormItem>
               <FormLabel>{translateUi("Effective from (local time)")}</FormLabel>
               <FormControl>
-                <Input {...field} type="datetime-local" step="1" />
+                <Input
+                  {...field}
+                  type="datetime-local"
+                  step="1"
+                  min={startInput(earliest)}
+                  max={startInput(latest)}
+                />
               </FormControl>
               <FormMessage />
             </FormItem>
@@ -386,6 +415,11 @@ function PublishForm({
                 <p className="text-13 text-muted-foreground">
                   {translateUi("Usage of a stream that is not selected is not billed under this version.")}
                 </p>
+                {preview.streams_truncated && (
+                  <p className="text-13">
+                    {translateUi("Only the 1,000 streams with the most recent usage are shown. Use the API to include older streams.")}
+                  </p>
+                )}
                 {preview.streams.length === 0 && (
                   <p className="text-13">{translateUi("This person has no validated usage stream yet.")}</p>
                 )}
@@ -411,6 +445,11 @@ function PublishForm({
             </FormItem>
           )}
         />
+        {preview.version === 0 && (
+          <p className="text-13">
+            {translateUi("For now, you cannot change the selected person after publishing.")}
+          </p>
+        )}
         <Button type="submit" disabled={publish.isPending || publish.isSuccess}>
           {publish.isPending
             ? translateUi("Publishing…")

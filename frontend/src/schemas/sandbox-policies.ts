@@ -18,10 +18,12 @@ export const sandboxPolicyPreviewSchema = z.object({
   version: z.number().int().nonnegative(),
   account_id: z.string(),
   earliest_effective_from: z.string(),
+  latest_effective_from: z.string(),
   low_limit_credits: creditsSchema,
   peak_credits_per_minute: creditsSchema,
   minimum_buffer_credits: creditsSchema,
   streams: z.array(streamSchema),
+  streams_truncated: z.boolean(),
 });
 export type SandboxPolicy = z.infer<typeof sandboxPolicySchema>;
 export type SandboxPolicyPreview = z.infer<typeof sandboxPolicyPreviewSchema>;

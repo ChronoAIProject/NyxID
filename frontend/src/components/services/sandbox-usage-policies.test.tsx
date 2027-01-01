@@ -25,7 +25,9 @@ const streams = ["3", "4"].map((end) => ({
 const preview = {
   version: 0,
   account_id: person,
-  earliest_effective_from: "2030-01-01T00:00:00Z",
+  earliest_effective_from: "2030-01-08T00:05:37Z",
+  latest_effective_from: "2030-02-07T23:59:41Z",
+  streams_truncated: false,
   low_limit_credits: "5",
   peak_credits_per_minute: "0.001330236",
   minimum_buffer_credits: "0.007981416",
@@ -34,12 +36,19 @@ const preview = {
 const published = {
   version: 1,
   account_id: person,
-  effective_from: "2030-01-01T00:10:00Z",
+  effective_from: "2030-01-08T00:15:37Z",
   buffer_credits: "0.007981416",
   stream_count: 1,
   created_at: "2029-12-31T00:00:00Z",
 };
 let history: unknown[];
+const fixedPerson = "For now, you cannot change the selected person after publishing.";
+
+function localTime(instant: string) {
+  const date = new Date(instant);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
 
 function show() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -79,6 +88,7 @@ describe("Sandbox usage policy", () => {
   it("selects nobody by default and sends nothing until a person is chosen", async () => {
     const user = show();
     expect(await screen.findByLabelText("Person")).toHaveValue("");
+    expect(screen.queryByText(fixedPerson)).not.toBeInTheDocument();
     await askForPreview(user);
     expect(await screen.findByText("Choose a person.")).toBeInTheDocument();
     expect(api.post).not.toHaveBeenCalled();
@@ -99,6 +109,11 @@ describe("Sandbox usage policy", () => {
     };
     expect(api.post).toHaveBeenCalledWith(`${path}/preview`, { account_id: person, sizing });
     expect(screen.getByLabelText("Prepaid buffer (credits)")).toHaveValue("0.007981416");
+    const button = screen.getByRole("button", { name: "Publish policy version" });
+    expect(button.previousElementSibling).toHaveTextContent(fixedPerson);
+    expect(screen.queryByText(/Only the 1,000 streams/)).not.toBeInTheDocument();
+    expect(screen.getByText("Earliest start").nextElementSibling).toHaveTextContent(/Jan .*\d{2}:\d{2}:37 GMT/);
+    expect(screen.getByText("Latest start").nextElementSibling).toHaveTextContent(/Feb .*\d{2}:\d{2}:41 GMT/);
     await user.click(screen.getByRole("checkbox", { name: new RegExp(streams[1]!.stream_id) }));
     await user.click(screen.getByRole("button", { name: "Publish policy version" }));
     await waitFor(() =>
@@ -106,14 +121,46 @@ describe("Sandbox usage policy", () => {
         account_id: person,
         sizing,
         expected_version: 0,
-        effective_from: "2030-01-01T00:10:00.000Z",
+        effective_from: "2030-01-08T00:15:37.000Z",
         buffer_credits: "0.007981416",
         streams: [streams[0]],
       }),
     );
     // The history moved on: the person is fixed now and the old preview is gone.
     await waitFor(() => expect(screen.getByLabelText("Person")).toHaveAttribute("readonly"));
+    expect(screen.getByRole("cell", { name: /Jan .*\d{2}:\d{2}:37 GMT/ })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Publish policy version" })).not.toBeInTheDocument();
+  });
+
+  it("shows a shortened list and limits later versions to the server's last second", async () => {
+    history = [published];
+    const latest = "2030-02-07T23:59:41Z";
+    api.post.mockResolvedValueOnce({
+      ...preview,
+      version: 1,
+      earliest_effective_from: "2030-02-07T23:59:40Z",
+      latest_effective_from: latest,
+      streams_truncated: true,
+    });
+    const user = show();
+    await askForPreview(user);
+    expect(await screen.findByText(/Only the 1,000 streams/)).toBeInTheDocument();
+    expect(screen.queryByText(fixedPerson)).not.toBeInTheDocument();
+    const input = screen.getByLabelText("Effective from (local time)");
+    expect(input).toHaveAttribute("max", localTime(latest));
+    expect(input).toHaveAttribute("step", "1");
+    expect(input).toHaveValue(localTime(latest));
+    fireEvent.change(input, { target: { value: localTime("2030-02-07T23:59:42Z") } });
+    const button = screen.getByRole("button", { name: "Publish policy version" });
+    await user.click(button);
+    expect(await screen.findByText("Choose a start no later than the latest allowed time.")).toBeInTheDocument();
+    expect(api.post).toHaveBeenCalledTimes(1);
+    fireEvent.change(input, { target: { value: localTime(latest) } });
+    await user.click(button);
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith(path, expect.objectContaining({
+      expected_version: 1,
+      effective_from: "2030-02-07T23:59:41.000Z",
+    })));
   });
 
   it("drops the preview when a value changes", async () => {
@@ -143,7 +190,7 @@ describe("Sandbox usage policy", () => {
     });
     await user.click(screen.getByRole("button", { name: "Publish policy version" }));
     expect(
-      await screen.findByText("Choose a start after the earliest possible time."),
+      await screen.findByText("Choose a start at or after the earliest allowed time."),
     ).toBeInTheDocument();
     expect(api.post).toHaveBeenCalledTimes(1);
   });
