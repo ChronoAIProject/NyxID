@@ -1,5 +1,6 @@
 use super::*;
 use crate::models::{
+    audit_log::{AuditLog, COLLECTION_NAME as AUDIT},
     service_approval_config::COLLECTION_NAME as POLICIES,
     user::UserType,
     user_service::{COLLECTION_NAME as SERVICES, UserService},
@@ -137,6 +138,13 @@ impl Fixture {
         let expiry = now() - Duration::days(days);
         key_mutations::update_one(&self.db,doc!{"_id":&self.old.id},doc!{"$set":{"expires_at":bson::DateTime::from_chrono(expiry),"created_at":bson::DateTime::from_chrono(expiry-LIFETIME)}},None).await.unwrap();
     }
+    async fn events(&self, id: &str, event: &str) -> u64 {
+        self.db
+            .collection::<AuditLog>(AUDIT)
+            .count_documents(doc! {"event_type":event, "event_data.key_id":id})
+            .await
+            .unwrap()
+    }
     async fn policy(&self) -> bson::Document {
         self.db
             .collection::<bson::Document>(POLICIES)
@@ -206,6 +214,7 @@ async fn renewed_201_carries_scopes_bindings_and_both_rule_members_until_confirm
             Reply::Confirmed
         ));
     }
+    assert_eq!(f.events(&id, "client_key_confirmed").await, 1);
     assert!(!f.row(&f.old.id).await.is_active);
     assert_eq!(
         f.policy().await["rules"],
@@ -763,5 +772,26 @@ async fn retirement_skips_sleeping_keys_and_only_sweeps_confirmed_predecessors()
             .unwrap(),
         0
     );
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn confirm_after_first_use_and_end_audit_each_change_once() {
+    let (f, id) = overlapping_keys().await;
+    assert_eq!(f.events(&id, "client_key_first_used").await, 1);
+    assert_eq!(f.events(&id, "client_key_confirmed").await, 0);
+    for _ in 0..2 {
+        assert!(matches!(
+            f.call(Operation::Confirm(id.clone())).await,
+            Reply::Confirmed
+        ));
+        assert_eq!(f.events(&id, "client_key_confirmed").await, 1);
+    }
+    assert!(!f.row(&f.old.id).await.is_active);
+    let Reply::Ended(at) = f.call(Operation::End(id.clone())).await else {
+        panic!("expected end")
+    };
+    assert!(matches!(f.call(Operation::End(id.clone())).await, Reply::Ended(t) if t == at));
+    assert_eq!(f.events(&id, "client_key_ended").await, 1);
     f.db.drop().await.unwrap();
 }

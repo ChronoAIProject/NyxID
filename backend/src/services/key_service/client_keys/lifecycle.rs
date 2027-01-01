@@ -45,12 +45,10 @@ pub(super) async fn confirm_use(
     key: &ApiKey,
     at: DateTime<Utc>,
 ) -> AppResult<()> {
-    let app = ownership(key)?;
-    if app.confirmed_at.is_some() {
+    if !confirm(db, tx, key, at).await? {
         return Ok(());
     }
-    confirm(db, tx, key, at).await?;
-    if let Some(id) = &app.predecessor_id {
+    if let Some(id) = &ownership(key)?.predecessor_id {
         let old = predecessor(db, tx, key, id).await?;
         if old.is_active {
             let grace = at + Duration::minutes(10);

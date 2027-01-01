@@ -150,7 +150,9 @@ impl Request<'_> {
         let own = ownership(&key)?;
         if matches!(self.op, Operation::End(_)) {
             let ended = end(db, tx, &key).await?;
-            audit(db, tx, &key, "client_key_ended", None).await?;
+            if own.ended_at.is_none() {
+                audit(db, tx, &key, "client_key_ended", None).await?;
+            }
             return Ok(Reply::Ended(ended));
         }
         let pending = match &self.op {
@@ -252,12 +254,19 @@ impl Request<'_> {
                 })
             }
             Operation::Confirm(_) => {
-                confirm(db, tx, &key, now()).await?;
+                let mut changed = confirm(db, tx, &key, now()).await?;
                 if let Some(old_id) = &own.predecessor_id {
                     let old = predecessor(db, tx, &key, old_id).await?;
-                    end(db, tx, &old).await?;
+                    // First use already confirmed this key. Explicit confirmation
+                    // can still end the predecessor's remaining grace.
+                    if ownership(&old)?.ended_at.is_none() {
+                        end(db, tx, &old).await?;
+                        changed = true;
+                    }
                 }
-                audit(db, tx, &key, "client_key_confirmed", None).await?;
+                if changed {
+                    audit(db, tx, &key, "client_key_confirmed", None).await?;
+                }
                 Ok(Reply::Confirmed)
             }
             Operation::Create(_) | Operation::End(_) => unreachable!(),
@@ -450,20 +459,21 @@ async fn confirm(
     tx: &mut ClientSession,
     key: &ApiKey,
     at: DateTime<Utc>,
-) -> AppResult<()> {
-    if ownership(key)?.confirmed_at.is_none() {
-        let changed = key_mutations::update_one(
-            db,
-            doc! {"_id":&key.id,"is_active":true,"client_ownership.confirmed_at":null},
-            doc! {"$set":{"client_ownership.confirmed_at":bson::DateTime::from_chrono(at)}},
-            Some(tx),
-        )
-        .await?;
-        if changed.matched_count != 1 {
-            return Err(inconsistent());
-        }
+) -> AppResult<bool> {
+    if ownership(key)?.confirmed_at.is_some() {
+        return Ok(false);
     }
-    Ok(())
+    let changed = key_mutations::update_one(
+        db,
+        doc! {"_id":&key.id,"is_active":true,"client_ownership.confirmed_at":null},
+        doc! {"$set":{"client_ownership.confirmed_at":bson::DateTime::from_chrono(at)}},
+        Some(tx),
+    )
+    .await?;
+    if changed.matched_count != 1 {
+        return Err(inconsistent());
+    }
+    Ok(true)
 }
 
 async fn end(db: &Database, tx: &mut ClientSession, key: &ApiKey) -> AppResult<DateTime<Utc>> {
