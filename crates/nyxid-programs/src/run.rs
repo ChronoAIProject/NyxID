@@ -8,13 +8,14 @@ use crate::{
 use futures::{StreamExt, stream};
 use program_engine::{Data, Entry, Outcome, Program, Replay, Request};
 use serde_json::Value;
-use tokio::time::{Duration, timeout};
+use tokio::time::{Duration, Instant, timeout, timeout_at};
 
 const MISMATCH: Failure = Failure("replay_mismatch");
 const TIME: Failure = Failure("time_limit");
 const FUEL: Failure = Failure("fuel_limit");
 const STORAGE: Failure = Failure("storage_unavailable");
 const INVALID: Failure = Failure("invalid_input");
+const UNKNOWN_CLOSE_GRACE: Duration = Duration::from_secs(2);
 
 pub struct Input {
     source: String,
@@ -375,20 +376,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
             rules::Finish::AlreadyEnded => result.unwrap_or_else(|err| {
                 answer::failure(&policy, run.id(), run.counts(), err, run.position)
             }),
-            rules::Finish::Unknown(n) => {
-                // Even loss of the conditional settlement cannot release the
-                // claim. The successor sees the durable dispatch marker.
-                // A concurrent or ambiguous settlement can already have
-                // parked or closed this occurrence. Do not contradict it.
-                self.journal.unknown(run.lease(), n).await?;
-                answer::failure(
-                    &policy,
-                    run.id(),
-                    run.counts(),
-                    Failure("outcome_unknown"),
-                    Some(n),
-                )
-            }
+            rules::Finish::Unknown(n) => self.close_unknown(&run, n, None).await?,
             rules::Finish::End => {
                 let output = match result {
                     Ok(output) => output,
@@ -401,6 +389,36 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
         };
         self.tools.live().await?;
         Ok(output)
+    }
+
+    async fn close_unknown(
+        &self,
+        run: &Execution<'_, J::Lease>,
+        n: u32,
+        receipt_deadline: Option<Instant>,
+    ) -> Result<Output> {
+        let now = Instant::now();
+        let remaining = run.active.limits.active_ms - run.active.elapsed(self.clock.now_ms());
+        let mut deadline = now + Duration::from_millis(remaining);
+        if let Some(end) = receipt_deadline {
+            deadline = deadline.min(end);
+        }
+        if deadline <= now {
+            deadline = now + UNKNOWN_CLOSE_GRACE;
+        }
+        // A conditional write can reject a stale marker because an answer
+        // already committed. Propagate that error. On timeout leave the
+        // marker for recovery and report the uncertainty to this caller.
+        if let Ok(result) = timeout_at(deadline, self.journal.unknown(run.lease(), n)).await {
+            result?;
+        }
+        Ok(answer::failure(
+            &run.active.limits,
+            run.id(),
+            run.counts(),
+            Failure("outcome_unknown"),
+            Some(n),
+        ))
     }
 
     async fn receive(
@@ -450,12 +468,11 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
         };
         // A background sender already owns the effect. A deadline here is
         // never evidence that the change was refused before sending.
+        let deadline = Instant::now() + Duration::from_millis(remaining);
         let result = if remaining == 0 {
             Err(TIME)
         } else {
-            timeout(Duration::from_millis(remaining), settle)
-                .await
-                .unwrap_or(Err(TIME))
+            timeout_at(deadline, settle).await.unwrap_or(Err(TIME))
         };
         let failure = match result {
             Ok((value, refused)) => {
@@ -469,12 +486,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
             }
             Err(err @ Failure("answer_too_large" | "answers_too_large")) => err,
             Err(err) if wait.read => return Err(err),
-            Err(_) => {
-                // This conditional write also protects an answer that committed
-                // just before cancellation. In that case recovery replays it.
-                self.journal.unknown(r.lease(), n).await?;
-                Failure("outcome_unknown")
-            }
+            Err(_) => return self.close_unknown(r, n, Some(deadline)).await.map(Some),
         };
         Ok(Some(answer::failure(
             &r.active.limits,
@@ -489,6 +501,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
         if let Some(prelude) = r.history.prelude.take() {
             r.program.prelude = prelude;
         }
+        r.active.prior = r.history.progress.active_ms;
         if let Some(n) = r.history.dispatching {
             for call in &r.history.prepared {
                 let mut step = Call {
@@ -523,8 +536,6 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
         {
             return Err(MISMATCH);
         }
-        let progress = &r.history.progress;
-        r.active.prior = progress.active_ms;
         (r.fed, r.bytes) = check_prefix(&r.active.limits, &r.history)?;
         for b in &r.history.boundaries {
             if r.active.elapsed(self.clock.now_ms()) == r.active.limits.active_ms {

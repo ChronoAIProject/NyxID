@@ -30,6 +30,9 @@ struct Stored {
     stall_receipt: bool,
     stall_answer: bool,
     stall_after_answer: bool,
+    stall_unknown: bool,
+    unknown_attempts: usize,
+    advance_after_send: u64,
     lose_renewal: bool,
     renewal_at_receipt: bool,
     renewal_at_answer: bool,
@@ -244,8 +247,16 @@ impl Journal for Script {
         })
     }
     async fn unknown(&self, _: &(), n: u32) -> Result<()> {
-        if self.row.lock().unwrap().history.dispatching != Some(n) {
-            return Err(Failure("storage_unavailable"));
+        let stall = {
+            let mut row = self.row.lock().unwrap();
+            if row.history.dispatching != Some(n) {
+                return Err(Failure("storage_unavailable"));
+            }
+            row.unknown_attempts += 1;
+            row.stall_unknown
+        };
+        if stall {
+            std::future::pending::<()>().await;
         }
         self.write(|s| {
             assert_eq!(s.history.dispatching, Some(n));
@@ -367,6 +378,7 @@ impl Tools<()> for Script {
         self.running.fetch_sub(1, SeqCst);
         let mut s = self.row.lock().unwrap();
         s.finished.push(n);
+        s.now += s.advance_after_send;
         if p.continuation.is_some() {
             assert_eq!(s.decision, Some(rules::Decision::Approved));
             assert_eq!(p.attempt, 2);
@@ -2152,7 +2164,75 @@ async fn stalled_receipt_and_settlement_obey_remaining_active_time() {
         let row = s.row.lock().unwrap();
         assert_eq!(row.sent, [1]);
         assert_eq!(row.history.dispatching, Some(1));
+        assert!(row.terminal.is_some());
     }
+
+    // Failure leaves active time to close. A stalled projection or answer
+    // exhausts it before the conditional close starts.
+    for (stall_receipt, stall_answer) in [(false, false), (true, false), (false, true)] {
+        let s = receipt_script(RECEIPT_SOURCE).await;
+        let expired = stall_receipt || stall_answer;
+        {
+            let mut row = s.row.lock().unwrap();
+            row.history.progress.active_ms = limits::DEFAULT.active_ms - 30;
+            row.stall_receipt = stall_receipt;
+            row.stall_answer = stall_answer;
+            if !expired {
+                row.receipt = Some(Reply::Failed(answer::failed(None)));
+            }
+        }
+        check_stalled_unknown(&s, expired).await;
+        assert_eq!(s.row.lock().unwrap().projections, 1);
+    }
+}
+
+#[tokio::test]
+async fn stalled_unknown_after_an_ordinary_change_recovers_without_resending() {
+    for expired in [false, true] {
+        let s = Script::default();
+        {
+            let mut row = s.row.lock().unwrap();
+            row.history.progress.active_ms = limits::DEFAULT.active_ms - 100;
+            row.advance_after_send = if expired { 100 } else { 0 };
+            row.replies.push(Reply::Failed(answer::failed(None)));
+        }
+        check_stalled_unknown(&s, expired).await;
+    }
+}
+
+async fn check_stalled_unknown(s: &Script, expired: bool) {
+    s.row.lock().unwrap().stall_unknown = true;
+    let start = tokio::time::Instant::now();
+    let bound = Duration::from_secs(if expired { 4 } else { 1 });
+    let out = tokio::time::timeout(bound, s.execute(RECEIPT_SOURCE))
+        .await
+        .expect("a stalled unknown write must not hold the run open");
+    if expired {
+        assert!(start.elapsed() >= Duration::from_secs(1));
+    }
+    assert_eq!(out["error"], "outcome_unknown", "{out}");
+    assert_eq!(out["call"], 1);
+    assert_eq!(out["changes"], 1);
+    assert_eq!(s.renewing.load(SeqCst), 0);
+    {
+        let row = s.row.lock().unwrap();
+        assert_eq!(row.unknown_attempts, 1);
+        assert_eq!(row.history.dispatching, Some(1));
+        assert!(row.terminal.is_none());
+    }
+    // Recovery still has the saved balance, even if the journal stalls again.
+    let retry = tokio::time::timeout(Duration::from_secs(1), s.execute(RECEIPT_SOURCE))
+        .await
+        .expect("recovering a marker must not start a fresh active budget");
+    assert_eq!(retry["error"], "outcome_unknown", "{retry}");
+    s.row.lock().unwrap().stall_unknown = false;
+    let recovered = s.execute(RECEIPT_SOURCE).await;
+    assert_eq!(recovered["error"], "outcome_unknown", "{recovered}");
+    assert_eq!(recovered["call"], 1);
+    let row = s.row.lock().unwrap();
+    assert!(row.terminal.is_some());
+    assert_eq!(row.unknown_attempts, 3);
+    assert_eq!(row.sent, [1]);
 }
 
 #[tokio::test]

@@ -360,6 +360,8 @@ approval.
   acquires the resume lease can attach its image to the turn.
   Lease renewal and active timing start when that poll acquires the lease.
   Projecting and recording the receipt share the remaining active time.
+  Only the conditional write for an unknown outcome can extend past
+  that deadline.
   After an interruption, replay uses a committed answer. A lost read
   rejects with `call_failed` on recovery. An unsettled change stays blocked
   under [section 5](#5-dispatch-interruption-and-recovery) even if the deadline expires.
@@ -463,6 +465,12 @@ as a second change. Different operations do not contend for this claim.
 | Proven refusal before sending | Release the marker. Record `not_sent` and the public refusal. No effect counts. Apply the ordinary refusal or rejection without a speculative retry. |
 | Known answer, including a business failure | Settle the marker and record `answered` with the value, rejection or size failure. Count the change once. |
 | Anything else, including loss of the disposition before durable settlement | Keep the operation blocked as `unknown`. End the run with `outcome_unknown` and the affected `call`. Send nothing further. |
+
+The conditional write that records an unknown change uses the remaining
+active time. If that time has already expired when the write starts, it
+has two seconds to finish. On timeout, return `outcome_unknown` with
+the affected `call`. Recovery settles any remaining dispatch marker and
+preserves any committed answer. It never sends the change again.
 
 Commit a wait or refusal and marker release together. A still-live
 asynchronous owner remains bound by its existing occurrence until a
