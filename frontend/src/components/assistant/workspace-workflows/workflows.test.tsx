@@ -869,3 +869,121 @@ it("keeps a custom run name in the header and back button even for a library has
     expect(button(/起草文本/)).toBeVisible();
   } finally { await appI18n.changeLanguage("en"); }
 });
+
+function preparedVersion() {
+  const data = { ...sample(), recent: [] };
+  const id = data.contracts[1]!.id;
+  data.versions[1] = { ...harness.version, contract_id: id };
+  const [, lead, writer, editor, runner, builder, , team] = data.people;
+  const roles = { planner: writer!, builder: builder!, reviewer: team!, approver: lead!, merger: builder!, tester: editor! };
+  const checks = { test: runner!.id, safe: runner!.id, deployed: runner!.id };
+  const assign = [...Object.entries(roles).map(([name, p]) => name + "." + p.id),
+    ...Object.entries(checks).map(([name, id]) => "check-" + name + "." + id)].join(",");
+  const source = { ...service(), data };
+  const open = vi.fn();
+  const page = { id, version: harness.version.number };
+  const ui = (link?: string, manage = true) => <WorkflowPages {...props} open={open} service={source}
+    page={{ ...page, assign: link }} access={{ manage, write: true }} />;
+  return { page, source, open, ui, roles, checks, assign };
+}
+
+it("waits for the last check agents and submits all nine prepared choices only on approval", async () => {
+  const { source, open, ui, roles, checks, assign, page } = preparedVersion();
+  const people = source.data.people;
+  source.data.people = people.filter(p => !p.supports);
+  const retry = vi.fn();
+  source.roster = { loading: true, error: "error", retry };
+  const { rerender } = render(ui(assign));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText(/prepared these choices/)).toBeVisible();
+  const check = dialog.getByRole("combobox", { name: "Automated check (test)" });
+  expect(check).toHaveAccessibleDescription(/Loading/);
+  const approve = button("Approve version");
+  expect(approve).toBeDisabled();
+  expect(dialog.queryByText(/No shared agent/)).toBeNull();
+  source.roster = { loading: false, error: "incomplete", retry };
+  rerender(ui(assign));
+  expect(dialog.getByRole("alert")).toHaveTextContent(/incomplete/);
+  expect(dialog.queryByText(/No shared agent/)).toBeNull();
+  expect(approve).toBeDisabled();
+  fireEvent.submit(approve.closest("form")!);
+  await userEvent.click(dialog.getByRole("button", { name: "Retry" }));
+  expect(retry).toHaveBeenCalledOnce();
+  source.data.people = people;
+  source.roster = undefined;
+  rerender(ui(assign));
+  expect(check).toHaveValue(checks.test);
+  expect(approve).toBeEnabled();
+  expect(source.change).not.toHaveBeenCalled();
+  await userEvent.click(approve);
+  expect(source.change).toHaveBeenCalledExactlyOnceWith({ kind: "approve", id: page.id, number: page.version,
+    binding: { hash: harness.version.hash, checks,
+      roles: Object.fromEntries(Object.entries(roles).map(([key, { type, id }]) => [key, { type, id }])) } });
+  expect(open).toHaveBeenCalledWith({ ...page, assign: undefined });
+});
+
+it("marks unknown, ineligible and conflicting choices, and ignores links without permission", async () => {
+  const { source, ui, roles, assign } = preparedVersion();
+  const { rerender } = render(ui(assign, false));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  for (const bad of [assign + ",bad", assign + ",planner." + roles.builder.id, assign + ",unknown." + roles.builder.id,
+    assign + ",check-unknown." + roles.builder.id, assign + " ".repeat(2000)]) {
+    rerender(ui(bad));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  }
+  rerender(ui(assign.replace(roles.planner.id, "agt_00000000000000000000000099")
+    .replace(roles.approver.id, roles.builder.id).replace(roles.reviewer.id, roles.builder.id)));
+  const fields = within(screen.getByRole("dialog")).getAllByRole("combobox");
+  for (const index of [0, 3]) {
+    expect(fields[index]).toHaveValue("");
+    expect(fields[index]).toHaveAttribute("aria-invalid", "true");
+  }
+  expect(fields[2]).toHaveAccessibleDescription(/Cannot be the same assignee/);
+  await userEvent.click(button("Approve version"));
+  expect(source.change).not.toHaveBeenCalled();
+});
+
+it("keeps a whole edited draft only for the same link and removes assign on close", async () => {
+  const { ui, open, page, roles, assign } = preparedVersion();
+  const { rerender } = render(ui());
+  const planner = () => within(screen.getByRole("dialog")).getAllByRole("combobox")[0]!;
+  await userEvent.click(button("Approve"));
+  await userEvent.selectOptions(planner(), roles.builder.id);
+  await userEvent.click(button("Back"));
+  rerender(ui(assign));
+  expect(planner()).toHaveValue(roles.planner.id);
+  await userEvent.selectOptions(planner(), roles.tester.id);
+  await userEvent.keyboard("{Escape}");
+  expect(open).toHaveBeenCalledWith({ ...page, assign: undefined });
+  rerender(ui());
+  rerender(ui(assign));
+  expect(planner()).toHaveValue(roles.tester.id);
+  rerender(ui("builder." + roles.builder.id));
+  expect(planner()).toHaveValue("");
+});
+
+it("groups each agent once and describes the agent, department and person as text", async () => {
+  const { ui, source, roles, assign } = preparedVersion();
+  const department = { id: roles.reviewer.id, name: roles.reviewer.name };
+  const description = "<img src=x> Writes the plan";
+  const agent = (id: string) => ({ type: "agent" as const, id });
+  source.data.people = source.data.people.map(p => {
+    if (p === roles.planner) return { ...p, description, departments: [department, { id: "other", name: "Editorial" }] };
+    if (p === roles.approver) return { ...p, role: "Administrator" };
+    if (p === roles.reviewer) return { ...p, leader: agent(roles.builder.id), members: [agent(roles.planner.id), agent(roles.tester.id)] };
+    return p;
+  });
+  render(ui(assign));
+  const dialog = within(screen.getByRole("dialog"));
+  const fields = dialog.getAllByRole("combobox");
+  expect(within(fields[0]!).getAllByRole("group").map(el => el.getAttribute("label"))).toEqual([
+    "People", department.name, "Agents without a department", "Departments",
+  ]);
+  expect(within(fields[0]!).getAllByRole("option", { name: /Writer/ })).toHaveLength(1);
+  expect(within(fields[0]!).getByRole("group", { name: department.name })).toHaveTextContent("Writer");
+  expect(fields[0]).toHaveAccessibleDescription(/Review team.*Editorial/);
+  expect(dialog.getByText(description)).toHaveClass("line-clamp-2");
+  expect(dialog.queryByRole("img")).toBeNull();
+  expect(fields[2]).toHaveAccessibleDescription(/Lead.*Builder.*Members.*Writer.*Editor/);
+  expect(fields[3]).toHaveAccessibleDescription(/Administrator/);
+});

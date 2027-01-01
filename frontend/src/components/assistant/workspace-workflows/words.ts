@@ -21,6 +21,10 @@ export function nameOf(people: Candidate[], actor?: Actor) {
   if (actor.type === "system") return t("System");
   const person = people.find(p => p.id === actor.id && p.type === actor.type);
   if (!person) return t("Name unavailable");
+  return candidateName(person);
+}
+
+export function candidateName(person: Candidate) {
   return person.owner ? t("{{agent}}, owned by {{owner}}", { agent: isolate(person.name), owner: isolate(person.owner) }) : person.name;
 }
 

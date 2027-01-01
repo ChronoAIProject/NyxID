@@ -104,6 +104,32 @@ and sends no acting run. Approval and revocation require a person with
 administrator access and are naturally idempotent. The service enforces the
 current rights. No source files cross the browser boundary.
 
+On a workflow version or run, the page loads the people, agents and
+departments for assignments, rules and the graph. It follows cursors one
+page at a time, up to ten pages per list. Approval waits for all three
+lists. A failed page, repeated cursor or further cursor at the limit
+leaves the list incomplete. Retry resumes a failed page or refreshes a
+bounded list from the start. Access refusals still have no retry.
+
+A link with `workspace`, `workflows=1`, `contract` and an explicit
+`version` can prepare choices with `assign`. It contains at most 2,000
+characters of comma-separated `role.id` or `check-command.id` pairs.
+Names match the outline. A malformed pair, duplicate key or unknown name
+discards the whole suggestion. Only someone who can approve this version
+gets the form automatically. Missing or ineligible choices stay blank,
+and the form flags conflicts. The link supplies the whole draft, with no
+fallback to existing assignments. Only an edit made from that same link
+for that version and hash takes precedence while the workflow stays open.
+Closing or approving removes `assign`. Only pressing **Approve version**
+submits the reviewed choices.
+
+Each picker groups people, agents by department, agents without a
+department and departments. An agent appears once, preferring a department
+whose lead belongs to another department. The selection shows the person's
+workspace role, the agent's departments, description and owner, or the
+department's lead and members. Matching names use the role or owner and,
+if still alike, the last four characters of the ID.
+
 Only a live workspace or library version with a matching build and source
 hash, a positive proof result and a nonempty list of entirely proven
 promises gets **Proven**. Mixed lists show each result separately.

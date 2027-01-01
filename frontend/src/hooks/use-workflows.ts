@@ -6,6 +6,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import { assistantJson } from "@/lib/assistant/assistant-http";
 import { ApiError } from "@/lib/api-error";
 import { translateUi as t } from "@/i18n/use-ui-translation";
+import { departmentTree } from "@/lib/assistant/department-tree";
 import { workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { workItem, agent, member, department, itemId, type Item } from "@/schemas/assistant_workspaces";
 import type { Wait } from "@/schemas/workspace-map";
@@ -34,7 +35,7 @@ type Result = { isEnabled: boolean; isSuccess: boolean; isError: boolean; error:
   interrupted?: boolean; isFetchNextPageError?: boolean; data?: unknown; refetch: () => Promise<unknown> };
 
 type Missing = "workflow" | "version" | "run" | "unavailable";
-export type WorkflowError = Missing | "denied" | "error";
+export type WorkflowError = Missing | "denied" | "incomplete" | "error";
 
 export function workflowError(error: unknown, missing: Missing = "unavailable"): WorkflowError {
   if (error instanceof ApiError) {
@@ -51,12 +52,13 @@ export function workflowMessage(error: WorkflowError) {
     case "version": return t("Version not found.");
     case "run": return t("Run not found.");
     case "unavailable": return t("Workflows are not available here.");
+    case "incomplete": return t("The list of choices is incomplete.");
     case "error": return t("Couldn’t load workflows.");
   }
 }
 
 export function retryable(error: WorkflowError) {
-  return error === "error" || error === "unavailable";
+  return error === "error" || error === "unavailable" || error === "incomplete";
 }
 
 // Only a failed cursor can leave earlier pages visible. A refusal or a
@@ -110,7 +112,7 @@ export type WorkflowService = {
   verify: (id: string) => Promise<Verification>;
 };
 
-export type Page = { id?: string; builtin?: string; run?: string; version?: number;
+export type Page = { id?: string; builtin?: string; run?: string; version?: number; assign?: string;
   step?: string; example?: "all_good" | "changes_once" };
 
 export type ListQuery<T> = Pick<ReturnType<typeof useWorkspacePages<T>>,
@@ -138,20 +140,73 @@ export function useWorkflowList<T>(query: ListQuery<T>, enabled: boolean, matche
   return { rows: pages.slice(0, visible).flat(), more };
 }
 
+function useRoster(...lists: (ListQuery<unknown> & Result)[]): Section {
+  const active = lists.filter(q => q.isEnabled);
+  const failed = active.filter(q => q.isError || q.interrupted || (q.hasNextPage && (q.data?.pages.length ?? 0) >= 10));
+  const denied = failed.some(q => workflowError(q.error) === "denied");
+  const fetching = active.some(q => q.isFetching);
+  const next = denied || fetching ? undefined : active.find(q => q.hasNextPage && !failed.includes(q));
+  const fetchNextPage = next?.fetchNextPage;
+  useEffect(() => {
+    if (fetchNextPage) void fetchNextPage({ cancelRefetch: false });
+  }, [fetchNextPage, next?.data?.pages.length]);
+  if (denied) return section("unavailable", ...active);
+  if (!failed.length && !fetching && !next && active.every(q => q.isSuccess)) return;
+  return { loading: !failed.length || fetching, error: "incomplete", retry: () => failed.forEach(retryWorkspaceRead) };
+}
+
+function duplicates(values: string[]) {
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  for (const value of values) {
+    if (seen.has(value)) repeated.add(value);
+    seen.add(value);
+  }
+  return repeated;
+}
+
 function candidates(members: z.infer<typeof member>[], agents: z.infer<typeof agent>[],
   departments: z.infer<typeof department>[], workspace: string, organization?: string): Candidate[] {
   const labels = workspaceLabels(agents, members, undefined, organization);
+  const { roots, memberships } = departmentTree(departments.filter(d => d.state === "active").map(d => ({
+    id: d.id, name: d.name, lead: d.leader?.type === "agent" ? d.leader.id : undefined,
+    agents: d.members.filter(p => p.type === "agent").map(p => p.id),
+  })), new Set(agents.map(a => a.id)));
+  const depth = new Map<string, number>();
+  let distance = 0;
+  for (let level = roots; level.length; level = level.flatMap(b => b.children)) {
+    for (const branch of level) depth.set(branch.department.id, distance);
+    distance++;
+  }
+  const names = duplicates([...labels.people.values()]);
+  const people = members.map(m => ({
+    type: "member" as const, id: m.id, name: labels.people.get(m.id) || t("Name unavailable"),
+    role: m.effective_role === "owner" ? t("Owner") : m.effective_role === "admin" ? t("Administrator")
+      : m.effective_role === "member" ? t("Member") : undefined,
+    eligible: !!m.active && ["member", "admin", "owner"].includes(m.effective_role ?? ""),
+  }));
+  for (const p of people) {
+    if (p.role && names.has(p.name)) p.name += " · " + p.role;
+  }
+  const workers = agents.map(a => {
+    const shared = a.owner.type === "workspace";
+    const owner = shared ? labels.lines.get(a.id) : labels.people.get(a.owner.id ?? "");
+    const groups = memberships.get(a.id) ?? [];
+    return { type: "agent" as const, id: a.id, name: a.name, owner: owner || t("Name unavailable"),
+      ownerId: shared ? workspace : a.owner.id, eligible: !!owner && !a.removed && a.enabled && a.state === "active",
+      description: a.description, departments: groups.sort((a, b) => depth.get(b.id)! - depth.get(a.id)!),
+      supports: a.supports, capabilities: a.capabilities };
+  });
+  const choices = [...people, ...workers];
+  const key = (p: Candidate) => JSON.stringify([p.name, p.owner]);
+  const alike = duplicates(choices.map(key));
+  for (const p of choices) {
+    if (alike.has(key(p))) p.name += " · " + p.id.slice(-4);
+  }
   return [
-    ...members.map(m => ({ type: "member" as const, id: m.id, name: labels.people.get(m.id) || t("Name unavailable"),
-      eligible: !!m.active && ["member", "admin", "owner"].includes(m.effective_role ?? "") })),
-    ...agents.map(a => {
-      const shared = a.owner.type === "workspace";
-      const owner = shared ? labels.lines.get(a.id) : labels.people.get(a.owner.id ?? "");
-      return { type: "agent" as const, id: a.id, name: a.name, owner: owner || t("Name unavailable"),
-        ownerId: shared ? workspace : a.owner.id, eligible: !!owner && !a.removed && a.enabled && a.state === "active",
-        supports: a.supports, capabilities: a.capabilities };
-    }),
+    ...choices,
     ...departments.map(d => ({ type: "department" as const, id: d.id, name: d.name,
+      leader: d.leader, members: d.members,
       eligible: d.state === "active" && d.routing !== "unknown" })),
   ];
 }
@@ -210,6 +265,7 @@ export function useWorkflows(board: Board, page: Page, work: Item[], organizatio
   const members = useWorkspacePages({ ...board, view: "members" }, member, { enabled: !!id || !!runId });
   const agents = useWorkspacePages({ ...board, view: "agents" }, agent, { enabled: !!id || !!runId });
   const departments = useWorkspacePages({ ...board, view: "departments" }, department, { enabled: !!id || !!runId });
+  const roster = useRoster(agents, members, departments);
   const title = useWorkspaceRead({ ...board, view: "item", item: runId }, workItem, { enabled: !!runId });
   const info = useWorkspaceRead({ ...board, view: "contract_run", item: runId }, run, { enabled: !!runId });
   const map = useWorkspaceRead({ ...board, view: "contract_graph", item: runId }, graph, { enabled: !!runId });
@@ -221,7 +277,7 @@ export function useWorkflows(board: Board, page: Page, work: Item[], organizatio
 
   const queries = [selected, versions, older, info, map, ...(page.builtin ? [library] : [])]
     .filter(q => q.isEnabled);
-  const pages = [versions, members, agents, departments, history, waits]
+  const pages = [versions, history, waits]
     .filter(q => q.isEnabled && q.hasNextPage && !q.isError)
     .map(q => ({ load: () => void q.fetchNextPage(), loading: q.isFetchingNextPage }));
   const failures = queries.filter(q => q.isError && !retained(q));
@@ -239,7 +295,7 @@ export function useWorkflows(board: Board, page: Page, work: Item[], organizatio
   return {
     pages, directoryMore: directory.more, board, questions: section("unavailable", waits),
     directory: section("unavailable", contracts), library: section("unavailable", library),
-    versions: section("workflow", versions), roster: section("unavailable", agents, members, departments),
+    versions: section("workflow", versions), roster,
     history: section("run", history), title: section("run", title), runVersion: runVersion.state,
     retry: () => { for (const q of failures.length ? failures : queries) retryWorkspaceRead(q); },
     error: issues.length || mismatch || interrupted ? primaryError(issues) : undefined,
