@@ -11,7 +11,7 @@ const COMMIT: &str = "personal__create_or_update_file";
 const PR: &str = "personal__create_pull_request";
 const MERGE: &str = "personal__merge_pull_request";
 
-async fn connection(f: &Fixture, slug: &str, server: &MockServer) -> (String, String) {
+pub(super) async fn connection(f: &Fixture, slug: &str, server: &MockServer) -> (String, String) {
     let db = &f.state.db;
     let mut catalog = crate::models::downstream_service::test_helpers::dummy_service();
     catalog.id = uuid::Uuid::new_v4().to_string();
@@ -597,7 +597,10 @@ async fn github_chat_explains_possible_permission_errors_without_losing_provider
     }
 }
 
-async fn github_key(f: &Fixture, service: &str) -> crate::services::key_service::CreatedApiKey {
+pub(super) async fn github_key(
+    f: &Fixture,
+    service: &str,
+) -> crate::services::key_service::CreatedApiKey {
     test_utils::set_agent_operation_scopes_enabled(&f.state.db, &f.owner, true).await;
     crate::services::key_service::create_api_key(
         &f.state.db,
@@ -2618,4 +2621,77 @@ async fn github_update_ref_unavailable_metadata_and_moved_branch_keep_the_checke
     assert_eq!(sent.url.path(), "/repos/octo/example/git/refs/heads/topic");
     assert!(sent.url.query().is_none());
     assert_eq!(sent.body_json::<Value>().unwrap(), json!({"sha":"checked"}));
+}
+
+#[tokio::test]
+async fn program_github_metadata_does_not_dispatch_the_write() {
+    use crate::handlers::mcp_transport::program::{self, Disposition};
+    use crate::services::mcp_service::github::job_log::MOCK_ORIGINS;
+    let (f, server, auth) = Box::pin(github("api-github-pat")).await;
+    let polls = AtomicUsize::new(0);
+    Mock::given(any()).respond_with(move |request: &wiremock::Request| {
+        let value = match request.url.path() {
+            "/repos/octo/example" => json!({"default_branch":"main"}),
+            "/repos/octo/example/branches" => json!([{"name":"release","protected":true}]),
+            _ if polls.fetch_add(1, Ordering::SeqCst) == 0 => json!([{"environment":{"id":31,"name":"prod"}}]),
+            _ => json!([{"environment":{"id":31,"name":"prod"}},{"environment":{"id":33,"name":"test"}}]),
+        };
+        ResponseTemplate::new(200).set_body_json(value)
+    }).mount(&server).await;
+    let call = |name, args: Value| {
+        let (f, auth) = (&f, &auth);
+        async move {
+            program::call(
+                &f.state,
+                auth,
+                None,
+                crate::services::billing::route_inventory::internal_node_dispatch_permit(),
+                name,
+                &args.to_string(),
+            )
+            .await
+        }
+    };
+    set_access_mode(&f, AccessMode::Nyxmode).await;
+    MOCK_ORIGINS
+        .scope((server.uri(), server.uri()), async {
+            let args = repo(deployment("approved"));
+            let refused = call(REVIEW, args.clone()).await;
+            assert!(
+                matches!(refused.disposition, Disposition::NotSent),
+                "{refused:?}"
+            );
+            let waiting = call(REVIEW, args).await;
+            assert!(
+                matches!(waiting.disposition, Disposition::Waiting(_)),
+                "{waiting:?}"
+            );
+            let catalog = f
+                .state
+                .db
+                .collection::<bson::Document>("downstream_services")
+                .find_one(doc! {"slug":"api-github-pat"})
+                .await
+                .unwrap()
+                .unwrap();
+            let mut policy = review_policy(&f, catalog.get_str("_id").unwrap());
+            policy.default_effect =
+                Some(crate::models::service_approval_config::ApprovalEffect::Deny);
+            f.state
+                .db
+                .collection("service_approval_configs")
+                .insert_one(policy)
+                .await
+                .unwrap();
+            let protected =
+                call(UPDATE_REF, repo(json!({"ref":"heads/release","sha":"new"}))).await;
+            assert!(
+                matches!(protected.disposition, Disposition::NotSent),
+                "{protected:?}"
+            );
+        })
+        .await;
+    let sent = server.received_requests().await.unwrap();
+    assert_eq!(sent.len(), 4);
+    assert!(sent.iter().all(|r| r.method.as_str() == "GET"));
 }

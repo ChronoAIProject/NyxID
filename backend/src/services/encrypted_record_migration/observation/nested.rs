@@ -66,6 +66,32 @@ impl Source<'_> {
         for &label in fields {
             let result = async {
                 let path: Vec<_> = label.split('.').collect();
+                if label == "execution_proposal.program_result" {
+                    let Some(value) = envelope.and_then(|e| present(e, "program_result")) else {
+                        out.instances.push((label, Storage::Absent));
+                        return Ok(());
+                    };
+                    let Bson::Binary(bytes) = value else {
+                        return Err(invalid());
+                    };
+                    return self
+                        .record(
+                            out,
+                            label,
+                            text(self.row, "user_id")?,
+                            &path,
+                            Marker::ImplicitV3,
+                            &bytes.bytes,
+                            |plain| {
+                                serde_json::from_slice::<
+                                    crate::models::execution_proposal::ExecutionResult,
+                                >(plain)
+                                .map(drop)
+                                .map_err(|_| invalid())
+                            },
+                        )
+                        .await;
+                }
                 let [_, slot, field] = path.as_slice() else {
                     return Err(invalid());
                 };

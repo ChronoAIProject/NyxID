@@ -49,7 +49,7 @@ impl Adapter {
         outbound_headers: &SecretHeaders,
         egress_guard: Option<&HttpEgressGuard<'_>>,
     ) -> Result<reqwest::Response, ForwardRequestError> {
-        let body = body.buffered()?;
+        let body = body.buffered().map_err(ForwardRequestError::Preparation)?;
         if let Some(guard) = egress_guard {
             Box::pin(guard.revalidate())
                 .await
@@ -57,7 +57,8 @@ impl Adapter {
         }
         match self {
             Self::Webhook => clients
-                .ifttt()?
+                .ifttt()
+                .map_err(ForwardRequestError::Preparation)?
                 .forward(
                     &target.base_url,
                     method,
@@ -70,7 +71,15 @@ impl Adapter {
                 .await
                 .map_err(|error| match error {
                     ifttt::Error::Transport(error) => ForwardRequestError::from(error),
-                    _ => ForwardRequestError::Application(AppError::BadRequest(error.to_string())),
+                    ifttt::Error::Destination
+                    | ifttt::Error::Credential
+                    | ifttt::Error::Method
+                    | ifttt::Error::Path
+                    | ifttt::Error::Query
+                    | ifttt::Error::Json
+                    | ifttt::Error::Values => {
+                        ForwardRequestError::Preparation(AppError::BadRequest(error.to_string()))
+                    }
                 }),
             Self::OAuth => {
                 let validate =
@@ -83,7 +92,8 @@ impl Adapter {
                         })
                     };
                 clients
-                    .ifttt_mcp()?
+                    .ifttt_mcp()
+                    .map_err(ForwardRequestError::Preparation)?
                     .forward_with_guard(
                         &target.base_url,
                         method,
@@ -103,7 +113,7 @@ impl Adapter {
                         ifttt_mcp::Error::Transport(error) => ForwardRequestError::from(error),
                         ifttt_mcp::Error::OutcomeUnknown => ForwardRequestError::OutcomeUnknown,
                         ifttt_mcp::Error::Request | ifttt_mcp::Error::Destination => {
-                            ForwardRequestError::Application(AppError::BadRequest(
+                            ForwardRequestError::Preparation(AppError::BadRequest(
                                 error.to_string(),
                             ))
                         }

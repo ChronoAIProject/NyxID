@@ -304,6 +304,7 @@ feature flags requires deployment readiness:
 | `channel:discord-gateway` | Relay socket ownership and gateway transport handoff; every transport writer must wait for relay shutdown before remote setup. The socket worker additionally requires live readiness at acquisition and renewal. |
 | `nyxbot:guest-audience-v1` | Global-only channel guest access with per-bot opt-in, rollout selection, and work revision checks. |
 | `approval:org-service-named-approvers-v1` | Organization service approver authoring. Effective enables, clear-that-enables and every approver-list PUT require activation and support from every live generation. |
+| `mcp:programs-v1` | [Inline execution and search detail](NYX_PROGRAMS.md#11-switch-readiness-and-rollback) require support on every serving replica before enabling `mcp:programs`. |
 | `assistant:skillset-templates-v1` | Native skillset template Start and attachment writes; read-only overviews remain available. |
 | `assistant:model-policy` | Scoped model-policy writes, cohort activation and admitted model choices. See [NyxBot model policy](chat/14-model-policy.md). |
 | `assistant:workspace-plans-v1` | Require all replicas before accepting [connected app plans](API.md#workspace-plans-from-a-connected-app) or writing reviews with department text or an empty goal. Drain active app drafts and jobs before rollback. |
@@ -339,6 +340,7 @@ feature flags requires deployment readiness:
 | `assistant:guild-goals-v1` | Require serving support for [workspace goals and live facts](chat/14-guild.md#work-and-return-routing) before tool discovery and dispatch. Preserve the existing registration, requester and mode capabilities. Drain in-flight creates and child decisions before reverting. |
 | `assistant:workspace-ask-notices-v1` | [Personal ask notices](chat/14-guild.md#answering-workspace-asks) require serving support for the delegated read profile before discovery or delivery. Older replicas ignore the isolated notice rows and top-level setting. |
 | `assistant:guild-answers-v1` | [Workspace answers](chat/14-guild.md#answering-workspace-asks). Gate agent answers and shared start accounting on fleet support. Drain open answers before reverting to a worker that ignores them. |
+| `assistant:workspace-routing-retry-v1` | Require serving support before requeuing a [refused routing answer](chat/14-guild.md#answering-workspace-asks). Older workers ignore the rejected choices and reuse the first answer key. Drain these retries before rollback. |
 | `assistant:guild-action-arguments-v1` | [Workspace action arguments](chat/14-guild.md#permission-modes-and-waiting-for-a-person). Seal new paused calls only after all serving replicas can restore and clear them. Drain pending decisions before rollback. |
 | `assistant:guild-modes-v1` | [Workspace permission modes](chat/14-guild.md#permission-modes-and-waiting-for-a-person). Require serving readiness before writing authorization checkpoints and resuming work. Drain pending decisions and resumed turns before reverting to earlier workers. |
 | `assistant:guild-person-question-v1` | Require serving support before queuing a [question for the person](chat/14-guild.md#work-and-return-routing) or pausing for it. Drain pending sends, waits and continuations before rollback. |
@@ -829,6 +831,12 @@ generation. Enrollments created before activation stay redeemable for their
 15-minute approval window. After activation, wait for pending hash-format
 enrollments to expire before reintroducing older binaries, or have those
 devices start enrollment again. See [device-code binding](device-code-binding.md).
+
+## Nyx Programs
+
+The personal flag `mcp:programs` defaults off. Enabling it requires
+`mcp:programs-v1` across the serving fleet. Live execution and delivery
+recheck the same capability. See [programs rollout](NYX_PROGRAMS.md#11-switch-readiness-and-rollback).
 
 ## MCP session identifier storage
 

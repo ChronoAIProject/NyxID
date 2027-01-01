@@ -258,6 +258,14 @@ async fn lark_im_invalid_json_never_dispatches_and_230001_is_an_error_without_co
 }
 
 #[tokio::test]
+async fn signature_search_keeps_the_lark_image_limit() {
+    let u = setup("lark_image_signature", false).await;
+    let row = chat_authority_tests::signature_row(&u.f, "lark__im_image_create").await;
+    assert_eq!(row["hint"], "Upload at most 10 MiB of image data.");
+    u.f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn lark_im_image_upload_mcp_discovery_multipart_result_and_rejection() {
     let u = setup("lark_im_upload", false).await;
     let auth = auth(&u.f).await;

@@ -722,8 +722,14 @@ outcomes do not establish continuation eligibility. HTTP 202 records
 receipt, immediate reply and recovered reply use the literal notice: “The provider
 accepted the operation (HTTP 202); completion is pending and unverified. It will
 not be sent again.” It cannot launch completion-dependent model work or readback,
-and recovery preserves the classification without resending the effect. The
-separately bound assigned-specialist observational read follows the
+and recovery preserves the classification without resending the effect. For a
+[program](NYX_PROGRAMS.md#5-dispatch-interruption-and-recovery), a fully
+received 202 can separately answer the calling program. Only the bound
+private audience can receive the body. The pending notice and wake rules
+stay in force. A supervisor write always requires a receipt confirming
+the exact update. A rejected or unconfirmed update keeps the program
+claim blocked even on a successful HTTP status. The separately bound
+assigned-specialist observational read follows the
 [personal supervisor contract](chat/09-nyxbot-orchestrator.md#personal-supervisor-ledger-write-review-2605)
 and cannot establish completion or attribute observed state to that attempt. Other
 readable successful synchronous HTTP responses retain their normal success path.
@@ -1287,6 +1293,19 @@ The encrypted retained adapter input, including overhead, remains capped at
 translating AI-chat pools, source-bearer forwarding and submissions needing automatic watch registration) fall through
 before a proposal write, with a metadata-only reason code. Results/payloads have
 24-hour retention, and partial or unavailable results are reported explicitly.
+For [programs](NYX_PROGRAMS.md#4-schedule-calls-and-wait-for-decisions), the
+proposal records the HTTP status with completion. The encrypted v2
+result retains verified images when the encoded receipt fits within
+256 KiB minus 2,048 bytes. A larger image leaves the status and the line
+“The image was too large to keep.” For large text or JSON responses an
+encrypted program answer in the same record supports bodies up to 1 MiB.
+An assistant proposal keeps this answer beside its existing human receipt
+for private program calls. The program uses normal tool content conversion
+after the original audience and authority checks. External text readback
+keeps its partial indicator for binary data. Neither a status of
+`completed` nor the text of a human receipt establishes a change's outcome.
+Older successful activities establish completion but cannot supply missing
+business values. The optional program field expires with the result.
 Permissions outlive credentials only according to their reviewed validity;
 permission does not prolong an expired key, admission deadline or stopped task.
 

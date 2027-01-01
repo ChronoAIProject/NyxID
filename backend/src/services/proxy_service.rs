@@ -4870,7 +4870,12 @@ pub async fn forward_request(
 }
 
 pub(crate) enum ForwardRequestError {
+    // Application also covers permit completion and cache writes after send.
     Application(AppError),
+    // These used to be application errors. Preserve their ordinary public
+    // and billing paths separately from an egress guard's rejection.
+    Preparation(AppError),
+    TokenExchangeRejected(AppError),
     PreDispatchRejected(AppError),
     Transport(reqwest::Error),
     OutcomeUnknown,
@@ -4884,6 +4889,8 @@ impl std::fmt::Debug for ForwardRequestError {
                 .field("timeout", &error.is_timeout())
                 .field("connect", &error.is_connect())
                 .finish_non_exhaustive(),
+            Self::Preparation(_) => f.write_str("Preparation"),
+            Self::TokenExchangeRejected(_) => f.write_str("TokenExchangeRejected"),
             Self::Application(error) => f.debug_tuple("Application").field(error).finish(),
             Self::PreDispatchRejected(error) => {
                 f.debug_tuple("PreDispatchRejected").field(error).finish()
@@ -4932,7 +4939,10 @@ fn transport_cause(error: &(dyn std::error::Error + 'static)) -> &'static str {
 impl ForwardRequestError {
     pub(crate) fn into_app_error(self) -> AppError {
         match self {
-            Self::Application(error) | Self::PreDispatchRejected(error) => error,
+            Self::Application(error)
+            | Self::Preparation(error)
+            | Self::TokenExchangeRejected(error)
+            | Self::PreDispatchRejected(error) => error,
             Self::OutcomeUnknown => AppError::Conflict(
                 "Provider outcome is unknown; check the provider before retrying".into(),
             ),
@@ -5271,7 +5281,7 @@ async fn forward_request_with_egress_guard_inner(
     );
     let result: Result<reqwest::Response, ForwardRequestError> = crate::turn_trace::scope(operation.context(), async {
     super::credential_verification::require_target(target,&method,path).await.map_err(ForwardRequestError::PreDispatchRejected)?;
-    target.require_credential_materialized()?;
+    target.require_credential_materialized().map_err(ForwardRequestError::Preparation)?;
     let dispatch_guard =
         super::service_dispatch_registry::verify(admission, target, dispatch_caller)
             .map_err(ForwardRequestError::PreDispatchRejected)?;
@@ -5297,29 +5307,29 @@ async fn forward_request_with_egress_guard_inner(
             )
             .map_err(ForwardRequestError::PreDispatchRejected)?;
     }
-    super::lark_attachment_tool::refuse_reserved_path(path)?;
+    super::lark_attachment_tool::refuse_reserved_path(path).map_err(ForwardRequestError::Preparation)?;
     if protocol::managed_executor(target).is_some() {
         let proof = billing_egress_permit.managed_proof().ok_or_else(|| {
             AppError::BillingProviderUnavailable(
                 "Managed services require funded execution admission".into(),
             )
-        })?;
-        proof.validate(target, method.as_str(), path, query, &body)?;
+        }).map_err(ForwardRequestError::Preparation)?;
+        proof.validate(target, method.as_str(), path, query, &body).map_err(ForwardRequestError::Preparation)?;
     }
     super::destination_routing::validate_outbound_destination(
         target,
         method.as_str(),
         path,
         &delegated_credentials,
-    )?;
+    ).map_err(ForwardRequestError::Preparation)?;
     let adapter = protocol::Adapter::select(target);
     if let Some(adapter) = adapter {
-        adapter.validate_configuration(target)?;
+        adapter.validate_configuration(target).map_err(ForwardRequestError::Preparation)?;
     }
-    validate_protocol_delegation(target, &delegated_credentials)?;
+    validate_protocol_delegation(target, &delegated_credentials).map_err(ForwardRequestError::Preparation)?;
     let mut all_delegated = delegated_credentials;
     extend_with_path_credential(&mut all_delegated, target);
-    let prepared = prepare_delegated_request(path, query, &all_delegated)?;
+    let prepared = prepare_delegated_request(path, query, &all_delegated).map_err(ForwardRequestError::Preparation)?;
 
     // Scope/permission/admission identities retain the existing logical path.
     // This capability only changes the wire prefix for two trusted bot calls;
@@ -5345,11 +5355,11 @@ async fn forward_request_with_egress_guard_inner(
         && method == reqwest::Method::POST && path == "v1/responses"
         && super::assistant_nyxagent_runtime::CAPACITY_RETRY.try_with(|retry| *retry).unwrap_or(false);
     let client = if capacity_retry || fixed_upload || dispatch_guard.is_some_and(|guard| guard.requires_single_attempt()) {
-        clients.single_attempt()?
+        clients.single_attempt().map_err(ForwardRequestError::Preparation)?
     } else if super::credential_verification::checking() {
-        clients.verification()?
+        clients.verification().map_err(ForwardRequestError::Preparation)?
     } else {
-        clients.ordinary()?
+        clients.ordinary().map_err(ForwardRequestError::Preparation)?
     };
     let mut request = client.request(method.clone(), url.clone());
 
@@ -5391,7 +5401,7 @@ async fn forward_request_with_egress_guard_inner(
             &clients, target, &method, path, query, body, &outbound_headers, egress_guard,
         ).await;
     }
-    request = apply_outbound_headers(request, &outbound_headers)?;
+    request = apply_outbound_headers(request, &outbound_headers).map_err(ForwardRequestError::Preparation)?;
 
     // Body injection for `body` auth method must happen before the body is
     // attached to the request. We mutate `body` in place; the actual attach
@@ -5404,17 +5414,16 @@ async fn forward_request_with_egress_guard_inner(
     // simply see the downstream's own auth-missing error.
     let body = if target.auth_method == "body" && method_can_have_body(&method) {
         if target.auth_key_name.is_empty() {
-            return Err(AppError::Internal(
+            return Err(ForwardRequestError::Preparation(AppError::Internal(
                 "Body auth method requires a non-empty auth_key_name".to_string(),
-            )
-            .into());
+            )));
         }
-        let existing = body.buffered()?;
+        let existing = body.buffered().map_err(ForwardRequestError::Preparation)?;
         let merged = inject_credential_into_json_body(
             existing.as_deref(),
             &target.auth_key_name,
             &target.credential,
-        )?;
+        ).map_err(ForwardRequestError::Preparation)?;
         ProxyBody::Buffered(Some(merged))
     } else {
         body
@@ -5438,10 +5447,9 @@ async fn forward_request_with_egress_guard_inner(
                 ProxyBody::Buffered(Some(b)) => b.as_ref(),
                 ProxyBody::Buffered(None) => &[][..],
                 ProxyBody::Streaming(_) => {
-                    return Err(AppError::BadRequest(
+                    return Err(ForwardRequestError::Preparation(AppError::BadRequest(
                         "Signed body authentication requires a bounded structured body".into(),
-                    )
-                    .into());
+                    )));
                 }
             };
             let path_and_query = match prepared.query.as_deref() {
@@ -5487,24 +5495,24 @@ async fn forward_request_with_egress_guard_inner(
         "header" => {
             request = request.header(
                 &target.auth_key_name,
-                sensitive_header_value(&target.credential)?,
+                sensitive_header_value(&target.credential).map_err(ForwardRequestError::Preparation)?,
             );
         }
         "bearer" => {
             let value = Zeroizing::new(super::catalog_auth_scheme::header_value(
                 target.service.auth_scheme.as_deref(),
                 &target.credential,
-            )?);
+            ).map_err(ForwardRequestError::Preparation)?);
             request = request.header(
                 reqwest::header::AUTHORIZATION,
-                sensitive_header_value(value.as_str())?,
+                sensitive_header_value(value.as_str()).map_err(ForwardRequestError::Preparation)?,
             );
         }
         "bot_bearer" => {
             // Discord bot tokens use `Authorization: Bot <token>` instead of
             // the standard `Bearer` scheme. Sets the literal header value.
             let value = zeroize::Zeroizing::new(format!("Bot {}", target.credential.as_str()));
-            request = request.header("Authorization", sensitive_header_value(value.as_str())?);
+            request = request.header("Authorization", sensitive_header_value(value.as_str()).map_err(ForwardRequestError::Preparation)?);
         }
         "query" => {
             // Use the request builder's query method to properly URL-encode parameters.
@@ -5520,10 +5528,9 @@ async fn forward_request_with_egress_guard_inner(
             if parts.len() == 2 {
                 request = request.basic_auth(parts[0], Some(parts[1]));
             } else {
-                return Err(AppError::Internal(
+                return Err(ForwardRequestError::Preparation(AppError::Internal(
                     "Basic auth credential must be in 'username:password' format".to_string(),
-                )
-                .into());
+                )));
             }
         }
         "body" => {
@@ -5550,11 +5557,11 @@ async fn forward_request_with_egress_guard_inner(
                         "token_exchange auth method requires token_exchange_config on the service"
                             .to_string(),
                     )
-                    })?;
+                    }).map_err(ForwardRequestError::Preparation)?;
             let credential_map = provider_token_exchange_service::parse_credential(
                 &target.credential,
                 &exchange_config.credential_fields,
-            )?;
+            ).map_err(ForwardRequestError::Preparation)?;
             let cache_key = provider_token_exchange_service::cache_key(&target.base_url, &target.credential, exchange_config);
             let token = token_exchange_cache.get_or_fetch(&cache_key, || async {
                 let exchange_url = provider_token_exchange_service::resolve_endpoint(&exchange_config.endpoint, &target.base_url);
@@ -5566,21 +5573,21 @@ async fn forward_request_with_egress_guard_inner(
                     super::proxy_destination::Failure::ResolutionUnavailable.log(&target.service, "POST", "/{token_exchange}", false);
                     ForwardRequestError::PreDispatchRejected(error)
                 } else {
-                    ForwardRequestError::Application(error)
+                    ForwardRequestError::TokenExchangeRejected(error)
                 }
             })?;
             request = provider_token_exchange_service::apply_injection(
                 request,
                 &exchange_config.injection,
                 &token,
-            )?;
+            ).map_err(ForwardRequestError::Preparation)?;
         }
         "aws_sigv4" => {
-            request = protocol::sign_request(request, target, &method, &url, &outbound_headers, &body)?;
+            request = protocol::sign_request(request, target, &method, &url, &outbound_headers, &body).map_err(ForwardRequestError::Preparation)?;
         }
         _ => {
             return Err(
-                AppError::Internal(format!("Unknown auth method: {}", target.auth_method)).into(),
+                ForwardRequestError::Preparation(AppError::Internal(format!("Unknown auth method: {}", target.auth_method))),
             );
         }
     }

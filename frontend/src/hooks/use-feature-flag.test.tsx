@@ -168,6 +168,7 @@ describe("feature flag catalog", () => {
       CMA_SANDBOX_RATE_SYNC: "experimental:cma-sandbox-rate-sync",
       SERVICE_MONITORING: "services:monitoring",
       DIRECT_CHAT_ENGINE: "experimental:direct-chat-engine",
+      MCP_PROGRAMS: "mcp:programs",
       NYXBOT_ADAPTERS: "nyxbot:service-adapters",
       NYXBOT_THREAD_FOLLOW: "nyxbot:thread-follow",
       NYXBOT_RELAY_RESPONSE_RECOVERY: "nyxbot:relay-response-recovery",

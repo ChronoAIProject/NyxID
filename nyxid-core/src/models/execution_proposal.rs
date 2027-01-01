@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ExecutionProposal {
     pub version: u32,
+    /// Context-encrypted private answer. The older, human-readable result
+    /// and its readers keep their original format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_result: Option<bson::Binary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v1: Option<Proposal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -25,6 +29,12 @@ impl std::fmt::Debug for ExecutionProposal {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Proposal {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub program: bool,
+    /// A complete HTTP 202 response for this program. The provider's job
+    /// remains pending and does not authorize a completion-dependent wake.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub program_accepted: bool,
     /// Durable success-to-model handoff. Absent historical receipts never launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_continuation: Option<OwnerContinuation>,
@@ -73,6 +83,9 @@ pub struct Proposal {
     pub resume_turn_id: Option<String>,
     #[serde(default, with = "super::bson_datetime::optional")]
     pub claimed_at: Option<DateTime<Utc>>,
+    /// Wire status recorded with completion, independent of result retention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
     pub result: Option<bson::Binary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_context_version: Option<u8>,
@@ -175,6 +188,9 @@ impl std::fmt::Debug for Review {
 pub struct ProposalV2 {
     #[serde(default)]
     pub background_allowed: bool,
+    /// Only the program adapter can ask to retain verified raster bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub program_media: bool,
     #[serde(default, with = "super::bson_datetime::optional")]
     pub waiter_until: Option<DateTime<Utc>>,
     pub source: ProposalSource,
@@ -225,6 +241,9 @@ pub struct ProposalV2 {
     pub resume_turn_id: Option<String>,
     #[serde(default, with = "super::bson_datetime::optional")]
     pub claimed_at: Option<DateTime<Utc>>,
+    /// Wire status recorded with completion, independent of result retention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
     pub result: Option<bson::Binary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_context_version: Option<u8>,
@@ -309,6 +328,10 @@ pub struct ExecutionResult {
     pub headers: Vec<(String, String)>,
     pub body: String,
     pub partial: bool,
+    /// Private to the encrypted result. The ordinary readback API retains
+    /// its text-only body and partial indicator.
+    #[serde(default, skip_serializing)]
+    pub program_image: Option<String>,
 }
 
 /// Immutable, server-verified job identity. No commands, output or credentials.

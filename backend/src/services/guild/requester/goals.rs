@@ -219,7 +219,7 @@ pub(crate) fn description(name: &str) -> &'static str {
         ),
         CREATE => concat!(
             "Ask an agent to do a new task. Hand off work, assign an issue or delegate a ticket.\n",
-            "Use guild_list_workspaces to see which workspace allows goals. Start one goal per call, up to 10 independent goals per message. In chat omit agent_id to give work to the coordinator or NyxBot. Only workers may assign parts to an eligible agent_id. Keep related parts together. Use copy_input, not_before, due_at, max_attempts, max_returns or up to five predecessors. Set reviewer on the same item. Changes return to its writer. Never create separate review or repair work. Report each title with its key and Map link or pending receipt. Never poll or repeat a pending create."
+            "Use guild_list_workspaces to see which workspace allows goals. Start one goal per call, up to 10 independent goals per message. In chat omit agent_id to give work to the coordinator or NyxBot. Only workers may assign parts to an eligible agent_id. Keep related parts together. Use copy_input, not_before, due_at, max_attempts, max_returns or up to five predecessors. For review, set reviewer on the same item. Changes return to its writer. Never create separate review or repair work. Report each title with its key and Map link or pending receipt. Never poll or repeat a pending create."
         ),
         "guild_list_agents" => concat!(
             "See who leads each department.\n",

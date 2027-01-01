@@ -1342,9 +1342,7 @@ pub(crate) fn prepare<'a>(
             )
             .await?
         {
-            if let Ok(p) = proposals::proposal(&request) {
-                context.observation.replay(&request.status, &p.state);
-            }
+            proposals::observe_replay(context, &request);
             return Err(
                 if request.status == "pending" && request.expires_at > Utc::now() {
                     AppError::ApprovalRequired {

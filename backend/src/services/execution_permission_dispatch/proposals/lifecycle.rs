@@ -90,7 +90,7 @@ pub(crate) async fn sweep(state: &crate::AppState) -> AppResult<()> {
         // Cleanup is available even while enrollment/readiness prevents dispatch.
         state.db.collection::<Document>(REQUESTS).update_many(version.selector(doc!{
             "created_at":{"$lt":bson::DateTime::from_chrono(Utc::now()-Duration::days(1))},
-            "$or":[{"execution_proposal.v1.payload":{"$ne":null}},{"execution_proposal.v1.result":{"$ne":null}}]
+            "$or":[{"execution_proposal.v1.payload":{"$ne":null}},{"execution_proposal.v1.result":{"$ne":null}},{"execution_proposal.program_result":{"$ne":null}}]
         }),version.update(doc!{"$unset":Slot::Assistant(version).unset(&[Field::Payload, Field::Result])})).await?;
     }
     Ok(())

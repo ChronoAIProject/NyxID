@@ -155,13 +155,19 @@ workspace tool. “Schedule” starts with personal scheduling, while
 “make a schedule” finds workspace scheduling.
 
 Chat replies fit 10,000 bytes including the escaped MCP envelope. When the
-full results exceed that limit, chat reserves 1,200 bytes for up to eight
-short rows. The first definition stays complete if it fits alongside those
-rows. Each short row shows the name, a preview of the first description
-line and a hint. It keeps the tool's availability and connection rank.
-Search the exact name to get that tool's input schema. If a single schema
-is too large, `input_schema_omitted` flags the missing schema and the hint
-points to `tools/list` for the full definition. `count` includes short rows.
+default `full` results exceed that limit, chat reserves 1,200 bytes for
+related tools. The first definition stays complete if it fits alongside
+their previews. The reserve fits seven 165-byte previews, including each
+separator. Chat returns at most eight previews. Longer names or more
+access details can reduce the number that fit.
+
+Each preview shows the name, the start of the first description line
+and a hint. It keeps availability and connection rank where present,
+along with any required chat approval, organization ownership, shared
+credential source and consent requirement, or SSH slugs and allowed
+principals. Search the exact name to get that tool's input schema. If a
+single schema is too large, `input_schema_omitted` flags the missing schema
+and the hint points to `tools/list` for the full definition. `count` includes short rows.
 `omitted` counts ranked matches left out of the reply. `truncated` marks
 any shortened reply.
 
@@ -181,7 +187,8 @@ same list with `finished`. Use `nyxid__guild_get_work` for detail. Only a
 complete empty workspace lookup warrants offering setup. For a requested
 goal use `nyxid__guild_create_work` once and report its receipt. The
 server selects the coordinator. Requests to hand work to an agent, assign
-a task or delegate a ticket use this same tool. The worker can use
+a task or delegate a ticket use this same tool. When the work requires
+review, set `reviewer` on the same item. The worker can use
 `nyxid__guild_list_agents` to divide its own assignment. Wait for push delivery.
 
 NyxBot only: `spawn_subagent` (name, description, services, account_read,

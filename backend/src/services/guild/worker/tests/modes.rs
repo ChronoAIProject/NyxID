@@ -225,7 +225,22 @@ async fn roundtrip(allow: bool, early: bool, expire: bool) {
     let driver = Driver::default();
     let (row, thread) = start(&state, &driver, &held, &session).await;
     response(db, &thread).await;
+    let original = acks::chat_for_conversation(db, &thread)
+        .await
+        .unwrap()
+        .unwrap();
+    let root = authorization::program_source(db, &original)
+        .await
+        .unwrap()
+        .unwrap();
     let card = ask(&state, &thread).await;
+    assert_eq!(
+        authorization::program_card(db, &original)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&card.id)
+    );
     assert_eq!(card.continuation_receipt_id.as_ref(), Some(&row.id));
     assert!(check_turn(db, &thread).await.is_err());
     let decide = || {
@@ -501,6 +516,17 @@ async fn roundtrip(allow: bool, early: bool, expire: bool) {
                 .unwrap();
         }
     }
+    assert_eq!(
+        authorization::program_source(db, &chat).await.unwrap(),
+        Some(root)
+    );
+    assert_eq!(
+        authorization::program_card(db, &chat)
+            .await
+            .unwrap()
+            .as_ref(),
+        (allow && !expire).then_some(&card.id)
+    );
     let note = authorization::model_note(&state, &continued).await;
     if expire {
         let note = note.unwrap();
@@ -579,6 +605,7 @@ async fn roundtrip(allow: bool, early: bool, expire: bool) {
                 }),
             )
             .await;
+        assert_eq!(authorization::program_card(db, &chat).await.unwrap(), None);
         // Once consumed, a fresh call without the handle is an ordinary
         // request. The spent card still cannot be consumed again.
         let call = authorization::dispatch(db, &chat, pending(), None)

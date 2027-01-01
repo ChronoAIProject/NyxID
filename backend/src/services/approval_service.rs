@@ -1079,6 +1079,11 @@ pub async fn create_approval_request(
     {
         idempotency_key = format!("{idempotency_key}:until:{}", deadline.timestamp_millis());
     }
+    if approval_mode == ApprovalMode::Grant
+        && let Some(id) = &operation.connected_request_id
+    {
+        idempotency_key.push_str(&format!(":occurrence:{id}"));
+    }
     if let Some(group) = &operation.assistant_group {
         // A card from another chain or private thread can never be coalesced.
         idempotency_key = format!(
@@ -2531,8 +2536,9 @@ impl ConnectedWait {
         mode: &ApprovalMode,
         operation: &mut ApprovalRequestOperation,
     ) -> Self {
-        let occurrence =
-            (*mode == ApprovalMode::PerRequest).then(|| uuid::Uuid::new_v4().to_string());
+        let occurrence = (*mode == ApprovalMode::PerRequest
+            || super::service_tool_outcome::program_active())
+        .then(|| uuid::Uuid::new_v4().to_string());
         operation.connected_request_id.clone_from(&occurrence);
         Self {
             db: db.clone(),
@@ -2591,6 +2597,9 @@ impl ConnectedWait {
             }
         }
         operation.apply_connected_budget(timeout_secs);
+        if let Some(deadline) = operation.connected_deadline {
+            super::mcp_programs::require_wait_budget(deadline)?;
+        }
         Ok(Self::new(db, mode, operation))
     }
 
@@ -2600,6 +2609,7 @@ impl ConnectedWait {
         cancellation: &tokio_util::sync::CancellationToken,
         timeout_secs: u32,
     ) -> AppResult<()> {
+        let _pause = super::mcp_programs::connected_wait().await?;
         let result = tokio::select! {
             biased;
             () = cancellation.cancelled() => Err(AppError::ClientDisconnected),
@@ -2624,7 +2634,7 @@ async fn expire_connected(db: &Database, id: &str) -> AppResult<bool> {
     let updated = db
         .collection::<ApprovalRequest>(REQUESTS)
         .update_one(
-            doc! {"_id": id, "status":{"$in":["pending","approved"]}, "approval_mode":"per_request",
+            doc! {"_id": id, "status":{"$in":["pending","approved"]},
             "exact_service":null, "execution_proposal":null},
             doc! {"$set":{"status":"expired"}, "$min":{"expires_at":bson::DateTime::now()}},
         )
@@ -4538,6 +4548,87 @@ mod tests {
             .unwrap();
         assert_ne!(budgeted.id, shared.id);
         assert_eq!(budgeted.status, "pending");
+
+        // A program owns a distinct occurrence even in Grant mode.
+        crate::services::service_tool_outcome::PROGRAM_CALL
+            .scope(Default::default(), async {
+                let mut op = ApprovalRequestOperation::from_descriptor(&test_operation(), None);
+                let short = WaitBudget {
+                    received_at: Utc::now(),
+                    seconds: 9,
+                };
+                let denied = CONNECTED_WAIT_BUDGET
+                    .scope(
+                        short,
+                        ConnectedWait::for_service(
+                            &db,
+                            &ApprovalMode::Grant,
+                            &mut op,
+                            &test_operation(),
+                            None,
+                            300,
+                        ),
+                    )
+                    .await;
+                assert!(denied.is_err());
+                assert!(op.connected_request_id.is_none());
+                let mut op = ApprovalRequestOperation::from_descriptor(&test_operation(), None);
+                let budget = WaitBudget {
+                    received_at: Utc::now(),
+                    seconds: 45,
+                };
+                let waiter = CONNECTED_WAIT_BUDGET
+                    .scope(
+                        budget,
+                        ConnectedWait::for_service(
+                            &db,
+                            &ApprovalMode::Grant,
+                            &mut op,
+                            &test_operation(),
+                            None,
+                            300,
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                assert!(op.connected_deadline.unwrap() <= Utc::now() + Duration::seconds(45));
+                let private = create_approval_request(
+                    &db,
+                    &state.config,
+                    &state.http_client,
+                    None,
+                    None,
+                    &owner,
+                    "test-service",
+                    "Test service",
+                    "test-service",
+                    "api_key",
+                    "agent",
+                    None,
+                    op,
+                    ApprovalMode::Grant,
+                    300,
+                    vec![],
+                    false,
+                )
+                .await
+                .unwrap();
+                assert_ne!(private.id, shared.id);
+                assert_eq!(private.id, waiter.occurrence.as_deref().unwrap());
+                drop(waiter);
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while get_request(&db, &private.id).await.unwrap().status != "expired" {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    get_request(&db, &shared.id).await.unwrap().status,
+                    "pending"
+                );
+            })
+            .await;
     }
 
     #[tokio::test]

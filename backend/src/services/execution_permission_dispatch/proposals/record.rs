@@ -48,6 +48,9 @@ impl Slot {
     pub(super) fn unset(self, fields: &[Field]) -> Document {
         let mut unset = Document::new();
         for field in fields {
+            if matches!(field, Field::Result) {
+                unset.insert(PROGRAM_RESULT, "");
+            }
             let path = self.path(*field).join(".");
             unset.insert(format!("{path}_context_version"), "");
             unset.insert(path, "");
@@ -182,6 +185,41 @@ pub(crate) fn checked_envelope(envelope: &Document) -> AppResult<ExecutionPropos
     Ok(parsed)
 }
 
+const PROGRAM_RESULT: &str = "execution_proposal.program_result";
+const PROGRAM_PATH: &[&str] = &["execution_proposal", "program_result"];
+
+/// Only program-capable writers (contextual encryption enabled) retain
+/// this field. Historical readers continue to open their original result.
+pub(super) async fn seal_program(
+    keys: &EncryptionKeys,
+    row: &ApprovalRequest,
+    raw: &[u8],
+) -> AppResult<bson::Binary> {
+    let context = RecordContext::new(REQUESTS, &row.id, &row.user_id, PROGRAM_PATH)?;
+    if !keys.contextual_record_writes() {
+        return Err(conflict());
+    }
+    Ok(super::binary(keys.encrypt_record(raw, &context).await?))
+}
+
+pub(super) async fn open_program(
+    keys: &EncryptionKeys,
+    row: &ApprovalRequest,
+) -> AppResult<Option<crate::models::execution_proposal::ExecutionResult>> {
+    let Some(value) = row
+        .execution_proposal
+        .as_ref()
+        .and_then(|p| p.program_result.as_ref())
+    else {
+        return Ok(None);
+    };
+    let context = RecordContext::new(REQUESTS, &row.id, &row.user_id, PROGRAM_PATH)?;
+    let raw = keys.decrypt_record(&value.bytes, &context).await?;
+    serde_json::from_slice(&raw)
+        .map(Some)
+        .map_err(super::encoding)
+}
+
 /// Inspect the complete selected arm before publishing either field. A non-proposal
 /// approval and a selected arm cleared by retention have no material to rewrap.
 async fn inspect(keys: &EncryptionKeys, row: &Document, rewrap: bool) -> AppResult<Document> {
@@ -193,6 +231,24 @@ async fn inspect(keys: &EncryptionKeys, row: &Document, rewrap: bool) -> AppResu
     };
     let parsed = checked_envelope(envelope)?;
     let arm = Arm::select(&parsed)?;
+    if let Some(value) = parsed.program_result.as_ref() {
+        let id = row.get_str("_id").map_err(|_| conflict())?;
+        let owner = row.get_str("user_id").map_err(|_| conflict())?;
+        let context = RecordContext::new(REQUESTS, id, owner, PROGRAM_PATH)?;
+        if keys
+            .authenticate_current_record(&value.bytes, &context)
+            .await
+            .is_err()
+        {
+            if !rewrap {
+                return Err(conflict());
+            }
+            let plain = keys.decrypt_record(&value.bytes, &context).await?;
+            let bytes = keys.encrypt_record(&plain, &context).await?;
+            keys.authenticate_current_record(&bytes, &context).await?;
+            set.insert(PROGRAM_RESULT, super::binary(bytes));
+        }
+    }
     for field in [Field::Payload, Field::Result] {
         let (slot, value, marker) = arm.field(field);
         let Some(value) = value else {

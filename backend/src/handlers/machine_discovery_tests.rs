@@ -349,7 +349,7 @@ fn machine_discovery_search_budget_handles_escaped_text_and_one_oversized_schema
         {"name":"lower_rank", "description":"Other tool", "inputSchema":{},
             "executable":false, "preference_rank":2}
     ], "count":2});
-    let text = bounded_chat_search_result(response);
+    let text = bounded_chat_search_result(response, SearchDetail::Full);
     let wire = json!({"content":[{"type":"text","text":&text}], "isError":false});
     assert!(wire.to_string().len() <= 10_000);
     let result: Value = serde_json::from_str(&text).unwrap();
@@ -363,9 +363,12 @@ fn machine_discovery_search_budget_handles_escaped_text_and_one_oversized_schema
     assert_eq!(result["matches"][1]["executable"], false);
     assert_eq!(result["matches"][1]["preference_rank"], 2);
     // Bounds include JSON escaping, even for malformed legacy metadata.
-    let text = bounded_chat_search_result(json!({"matches": [{
-        "name": "\0".repeat(1024), "description": "\0".repeat(512), "inputSchema": {}
-    }], "count": 1}));
+    let text = bounded_chat_search_result(
+        json!({"matches": [{
+            "name": "\0".repeat(1024), "description": "\0".repeat(512), "inputSchema": {}
+        }], "count": 1}),
+        SearchDetail::Full,
+    );
     let wire = json!({"content":[{"type":"text","text":text}], "isError":false});
     assert!(wire.to_string().len() <= 10_000);
 }
@@ -382,7 +385,8 @@ fn chat_search_reserves_short_rows_and_counts_only_missing_matches() {
             "executable":true, "preference_rank":2
         }));
     }
-    let text = bounded_chat_search_result(json!({"matches":matches, "count":11}));
+    let text =
+        bounded_chat_search_result(json!({"matches":matches, "count":11}), SearchDetail::Full);
     let wire = json!({"content":[{"type":"text","text":&text}], "isError":false});
     assert!(wire.to_string().len() <= 10_000);
     let result: Value = serde_json::from_str(&text).unwrap();
@@ -406,7 +410,7 @@ fn chat_search_reserves_short_rows_and_counts_only_missing_matches() {
 fn chat_search_previews_keep_access_and_ssh_context_without_connection_ids() {
     let response = json!({
         "matches":[
-            {"name":"top","description":"First","inputSchema":{"title":"a".repeat(8400)}},
+            {"name":"top","description":"First","inputSchema":{"title":"a".repeat(8500)}},
             {"name":"demo__run","description":"Run.","inputSchema":{"title":"a".repeat(2000)},
              "connection":{"owner_type":"organization"}, "chat_access":"acknowledgement_required",
              "executable":false, "preference_rank":3,
@@ -416,9 +420,10 @@ fn chat_search_previews_keep_access_and_ssh_context_without_connection_ids() {
         ],
         "count":3, "chat_access_hint":"Confirm before calling."
     });
-    let text = bounded_chat_search_result(response);
+    let text = bounded_chat_search_result(response, SearchDetail::Full);
     let found: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(found["count"], 3);
+    assert!(found["matches"][0]["inputSchema"].is_object());
     assert_eq!(found["chat_access_hint"], "Confirm before calling.");
     let row = &found["matches"][1];
     assert_eq!(row["chat_access"], "acknowledgement_required");
@@ -445,7 +450,8 @@ fn chat_search_keeps_long_escaped_previews_within_the_wire_limit() {
     for i in 1..=8 {
         matches.push(json!({"name":format!("tool_{i}"), "description":line, "inputSchema":{}}));
     }
-    let text = bounded_chat_search_result(json!({"matches":matches, "count":9}));
+    let text =
+        bounded_chat_search_result(json!({"matches":matches, "count":9}), SearchDetail::Full);
     let wire = json!({"content":[{"type":"text","text":&text}], "isError":false});
     assert!(wire.to_string().len() <= 10_000);
     let result: Value = serde_json::from_str(&text).unwrap();

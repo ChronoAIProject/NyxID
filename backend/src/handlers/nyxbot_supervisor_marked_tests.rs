@@ -1904,6 +1904,98 @@ async fn supervisor_write_marked_rejection_survives_readback_recovery_and_later_
 }
 
 #[tokio::test]
+async fn program_unconfirmed_write_direct_and_approved_keep_the_claim() {
+    use crate::services::{
+        feature_flag_service as flags, mcp_programs, security_readiness_service as readiness,
+    };
+    for enrolled in [false, true] {
+        let j = if enrolled {
+            Box::pin(marked_journey(false)).await
+        } else {
+            Box::pin(setup_journey("api-feishu", false)).await
+        };
+        mcp_programs::ensure_indexes(&j.state.db).await.unwrap();
+        readiness::ready_programs_test_replica(&j.state.db).await;
+        flags::set_platform_override(
+            &j.state.db,
+            flags::MCP_PROGRAMS_FLAG_KEY,
+            &flags::FlagTarget::User(OWNER.to_owned()),
+            true,
+            OWNER,
+        )
+        .await
+        .unwrap();
+        let (proposal, connected) = if enrolled {
+            let proposal = Box::pin(initial_gap_stage(&j, PROGRAM_WRITE)).await;
+            web_allow(&j, &proposal, "operation", &Uuid::new_v4().to_string()).await;
+            (Some(proposal), None)
+        } else {
+            (None, Some(Box::pin(start(&j, PROGRAM_WRITE)).await))
+        };
+        let (_, code) = wait_review(&j).await;
+        assert_no_write(&j);
+        let _ = body_text(owner(&j, &format!("yes write-{code}"), "program-write-yes").await).await;
+        if let Some(handle) = connected {
+            tokio::time::timeout(Duration::from_secs(25), handle)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        if let Some(proposal) = proposal {
+            let terminal = wait_terminal(&j, &proposal.id).await;
+            assert_eq!(terminal.activity_outcome.as_deref(), Some("failed"));
+            assert_eq!(
+                proposals::proposal(&terminal)
+                    .unwrap()
+                    .failure_code
+                    .as_deref(),
+                Some("provider_application_rejected")
+            );
+            assert!(
+                terminal
+                    .execution_proposal
+                    .unwrap()
+                    .program_result
+                    .is_none()
+            );
+        }
+        let result = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(call) = j
+                    .observed
+                    .lock()
+                    .await
+                    .iter()
+                    .rev()
+                    .find(|v| v["stage"] == "program")
+                {
+                    let value = &call["result"]["result"]["content"][0]["text"];
+                    let out: Value =
+                        serde_json::from_str(value.as_str().expect("program result")).unwrap();
+                    if out["status"] != "waiting" {
+                        break out;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the program must receive its terminal disposition");
+        assert_eq!(result["error"], "outcome_unknown", "{result}");
+        assert_eq!(j.ledger.lock().unwrap().writes.len(), 1);
+        let run = j
+            .state
+            .db
+            .collection::<Document>(crate::models::mcp_program_run::RUNS)
+            .find_one(doc! {"state":"unknown","operation_digest":{"$ne":null}})
+            .await
+            .unwrap();
+        assert!(run.is_some());
+        remove_adapter(&j);
+    }
+}
+
+#[tokio::test]
 async fn supervisor_write_marked_application_error_200_keeps_failure_and_unconfirmed_readback() {
     for (proxy, fault, already_matches) in [
         (false, 1, false),

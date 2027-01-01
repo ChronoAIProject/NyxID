@@ -2219,6 +2219,22 @@ pub static ENTRIES: &[Entry] = &[
         why: "managed_machines is retained as MachineLifecycle evidence because deleting it would change shared, financial, lifecycle, or erasure accountability; only permitted opaque attribution remains.",
     },
     Entry {
+        collection: "mcp_program_callers",
+        owner: OwnerSelector::Fields(&["owner_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Excluded(ExclusionReason::TransientCoordination),
+        export_selector: ExportSelector::None,
+        why: "mcp_program_callers holds quota slots and an opaque caller key. Erasure removes the entire owner row.",
+    },
+    Entry {
+        collection: "mcp_program_runs",
+        owner: OwnerSelector::Fields(&["owner_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("account_activity"),
+        export_selector: ExportSelector::Person("owner_id"),
+        why: "mcp_program_runs exports only run times, state and counts. Erasure removes checkpoints, decisions, answers and unresolved operation claims.",
+    },
+    Entry {
         collection: "mcp_session_notifications",
         owner: OwnerSelector::NotPersonal,
         erasure: Erasure::JoinedChild {
