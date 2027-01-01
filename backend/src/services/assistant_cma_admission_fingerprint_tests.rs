@@ -76,6 +76,7 @@ impl Fixture {
 
     fn connection_target(service: DownstreamService) -> ProxyTarget {
         ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: Some("cma".into()),

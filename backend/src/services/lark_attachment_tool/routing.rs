@@ -207,6 +207,7 @@ mod tests {
     }
     fn target(catalog: &DownstreamService) -> ProxyTarget {
         ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: Some(catalog.slug.clone()),
