@@ -208,8 +208,12 @@ async fn search_detail_definition_fits_the_client_limit() {
     enable(&f).await;
     let tool = search_tool(&list(&f, &auth).await);
     let on = search_tool_size(&tool);
-    eprintln!("search description and input schema: off {off} bytes, on {on} bytes");
+    let runner = search_tool_size(&programs::listing());
+    eprintln!(
+        "search description and input schema: off {off} bytes, on {on} bytes, runner {runner} bytes"
+    );
     assert!(on < 4500);
+    assert!(on + runner < 4500);
     assert_eq!(
         tool["inputSchema"]["properties"]["detail"]["enum"],
         json!(["names", "signatures", "full"])
