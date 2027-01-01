@@ -70,7 +70,8 @@ export const inventory = resources.extend({
   organizations: z.array(named), models: z.array(named),
 });
 const resolved = availability.extend({
-  open: z.boolean().optional(), instructions_too_long: z.boolean().optional(), ref, kind, organization, name: id, job: id, id: id.nullable(), existing: access, added: access,
+  open: z.boolean().optional(), instructions_too_long: z.boolean().optional(), template_instructions: z.string().optional(),
+  ref, kind, organization, name: id, job: id, id: id.nullable(), existing: access, added: access,
   cma_preset: z.enum(["guarded","autonomous"]).nullable().optional(),
   appointment: z.object({ replaces: id.nullable(), replaces_unnamed: z.literal(true).optional() }).optional(),
   department: named.optional(), assigners: z.array(ref), payer: id, access: assignment.optional(),

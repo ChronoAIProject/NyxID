@@ -29,11 +29,13 @@ export function RoleInstructions({ agent, update, original }: {
   agent: PlanAgent; update: (agent: PlanAgent) => void; original?: string;
 }) {
   const text = agent.instructions ?? original ?? "";
+  const scope = useId();
   return <>
     <Label className="block">{t("Private instructions for this workspace")}
-      <Textarea className={field} dir="auto" rows={4} value={text}
+      <Textarea className={field} dir="auto" rows={4} value={text} aria-describedby={scope}
         onChange={e => update({ ...agent, instructions: e.target.value })} />
     </Label>
+    <p id={scope} className="type-secondary text-muted-foreground">{t("These instructions apply to assigned work and don’t yet cover reviews.")}</p>
     {Array.from(text).length > 8000 && <p role="alert" className="type-secondary text-ask">
       {agent.instructions === undefined ? t("Template instructions are too long. Shorten them to 8,000 characters to use them.") : t("Use at most {{limit}} characters.", { limit: 8000 })}
     </p>}

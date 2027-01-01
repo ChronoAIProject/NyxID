@@ -1666,10 +1666,10 @@ Keep it out of the app receipt, agent profile and public share description.
 Seal the text and its digest in `workspace_templates` under phase
 `role_instructions`. Key revisions by owner, agent, workspace and the
 share generation at consent. Commit the row with the share and setup
-receipt. Keep prior revisions for interrupted runs until the share ends.
-Withdrawal, departure and a registration ended by the workspace remove
-the instructions. Account erasure removes all rows. Export includes
-template metadata only.
+receipt. Clearing the text records an empty revision. Earlier runs keep
+their original revision until the share ends. Withdrawal, departure and
+a registration ended by the workspace remove the instructions. Account
+erasure removes all rows. Export includes template metadata only.
 
 The team contains 1–32 agents. An existing specialist from the organization
 that owns the workspace may join that team's proposal. An unavailable
@@ -1914,10 +1914,12 @@ and preserve their intended membership in the private role list. Computer
 roles require computers. Offer new specialists only for other roles.
 
 On a page or chat revision, match the role by `ref` to the previous sealed
-vacancy. Only a newly selected `new_specialist` inherits omitted instructions.
-Explicit text replaces the default and an empty string declines it. Leave
-text over 8,000 characters unapplied and flag the row for shortening.
-Reading an earlier filled draft never adds instructions.
+vacancy. A separate hire matches the saved vacancy by reference, job and
+department, or by reference and job for a vacant coordinator. Only a newly
+selected `new_specialist` inherits omitted instructions. The owner reviews
+the full text and can edit or clear it before confirming access. Leave
+text over 8,000 characters unapplied and offer it in the editor for
+shortening. Vacancies saved without text have no default.
 
 All agent choices, services, machine access and sharing decisions belong
 to the person in ordinary setup. Changing or deleting a template never

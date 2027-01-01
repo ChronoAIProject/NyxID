@@ -64,7 +64,9 @@ pub(in crate::services::assistant_workspaces) struct Agent {
     )]
     pub instructions: Option<String>,
     #[serde(skip)]
-    pub instructions_too_long: bool,
+    pub template_instructions: Option<String>,
+    #[serde(skip)]
+    pub clear_instructions: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub department_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

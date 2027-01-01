@@ -694,8 +694,14 @@ async fn resolve_agent(
     let empty = json!({"services":[],"skills":[],"machines":[]});
     let mut row = json!({"ref":a.reference,"kind":a.kind,"id":a.id,"job":a.job,"assigners":assigners(plan,a),
         "existing":empty,"added":empty,"payer":owner,"ready":false,"mode":null,"model":null});
-    if a.instructions_too_long {
+    if let Some(original) = &a.template_instructions {
         row["instructions_too_long"] = json!(true);
+        if plan.workspace_id.is_some() {
+            row["template_instructions"] = json!(original);
+        }
+    }
+    if a.clear_instructions {
+        row["clear_instructions"] = json!(true);
     }
     if let Some(choice) = a.access {
         row["access"] = json!(choice);

@@ -116,6 +116,17 @@ pub(super) async fn review_ready(state: &AppState, plan: &Plan, owner: &str) -> 
 
 pub(super) fn apply_role_instructions(plan: &mut Plan, previous: &Value) {
     for agent in &mut plan.agents {
+        let matches = |row: &&Value| row["ref"] == agent.reference;
+        let old = previous["resolved"]["agents"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(matches));
+        if agent.kind == schema::Kind::Specialist && plan.workspace_id.is_some() {
+            agent.clear_instructions = agent.instructions.as_deref() == Some("")
+                || agent.instructions.is_none()
+                    && old.is_some_and(|row| {
+                        row["id"] == json!(agent.id) && row["clear_instructions"] == true
+                    });
+        }
         if agent.instructions.as_deref() == Some("") {
             agent.instructions = None;
             continue;
@@ -123,28 +134,27 @@ pub(super) fn apply_role_instructions(plan: &mut Plan, previous: &Value) {
         if agent.kind != schema::Kind::NewSpecialist || agent.instructions.is_some() {
             continue;
         }
-        let matches = |row: &&Value| row["ref"] == agent.reference;
-        let Some(old) = previous["resolved"]["agents"]
-            .as_array()
-            .and_then(|rows| rows.iter().find(matches))
-        else {
+        let Some(old) = old else {
             continue;
         };
-        if old["open"] != true {
-            agent.instructions_too_long = old["instructions_too_long"] == true;
-            continue;
+        if old["open"] == true || old["instructions_too_long"] == true {
+            let text = old["template_instructions"].as_str().or_else(|| {
+                previous["template"]["plan"]["agents"]
+                    .as_array()
+                    .and_then(|roles| roles.iter().find(matches))
+                    .and_then(|role| role["instructions"].as_str())
+            });
+            offer_instructions(agent, text);
         }
-        if let Some(text) = previous["template"]["plan"]["agents"]
-            .as_array()
-            .and_then(|roles| roles.iter().find(matches))
-            .and_then(|role| role["instructions"].as_str())
-            .filter(|text| !text.is_empty())
-        {
-            if text.chars().count() > schema::MAX_INSTRUCTIONS {
-                agent.instructions_too_long = true;
-            } else {
-                agent.instructions = Some(text.to_owned());
-            }
+    }
+}
+
+fn offer_instructions(agent: &mut schema::Agent, text: Option<&str>) {
+    if let Some(text) = text.filter(|text| !text.is_empty()) {
+        if text.chars().count() > schema::MAX_INSTRUCTIONS {
+            agent.template_instructions = Some(text.to_owned());
+        } else {
+            agent.instructions = Some(text.to_owned());
         }
     }
 }
@@ -300,4 +310,4 @@ async fn draft(
     Ok(result)
 }
 
-pub(super) use library::{VacancyChange, coordinator_vacancy, snapshot};
+pub(super) use library::{VacancyChange, coordinator_vacancy, offer_vacancies, snapshot};

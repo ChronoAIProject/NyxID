@@ -11116,11 +11116,16 @@ services and model selections are outside the template. See
 [template review and use](chat/14-guild.md#workspace-templates).
 
 When an edit fills a previously open role with a `new_specialist`, omitting
-`instructions` copies the role text from the draft's sealed template. Send
-`""` to skip it. Existing agents and previously filled roles get no default.
+`instructions` copies the role text from the draft's sealed template.
+A later hire offers the saved text on the owner's review when the role
+reference, job and department match the vacancy. A coordinator vacancy
+matches by reference and job. An explicit value takes precedence. Send
+`""` on edit to clear the text. Existing agents and previously filled
+roles get no default.
 If the template text exceeds 8,000 characters, the card sets
 `agents[i].instructions_too_long` and leaves the plan field absent. The
-owner can shorten the original in the editor.
+owner can shorten the original in the editor. A separate hire supplies
+that original in `agents[i].template_instructions`.
 
 ## Workspace setup proposals
 

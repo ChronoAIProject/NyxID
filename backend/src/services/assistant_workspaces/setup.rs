@@ -1180,6 +1180,8 @@ async fn propose(
         }
         templates::apply_role_instructions(&mut plan, previous);
         templates::restore_template(state, &mut plan, previous, &head.user_id).await?;
+    } else {
+        templates::offer_vacancies(state, &head.user_id, &mut plan).await?;
     }
     plan.validate(false)?;
     let previous = prior.as_ref().map(|p| &p["resolved"]);

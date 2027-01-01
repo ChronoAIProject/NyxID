@@ -638,6 +638,7 @@
   "The workspace service may set a lower daily cap.": "工作区服务可能另有更低的每日限额。",
   "The workspace will have no coordinator.": "此工作区将没有协调员。",
   "These groups overlap. Goal limits cover the whole plan. Check current limits for department balances.": "各组用量有重叠。目标限额覆盖整个计划。部门余额请查看当前限额。",
+  "These instructions apply to assigned work and don’t yet cover reviews.": "这些说明仅适用于分配的工作，暂不适用于评审。",
   "This agent already has a workspace connection.": "此智能体已连接到工作区。",
   "This agent cannot accept these settings.": "此智能体不支持这些设置。",
   "This agent cannot create work for others in this workspace.": "此智能体无法在此工作区为他人创建工作。",

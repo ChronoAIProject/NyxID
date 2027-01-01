@@ -638,6 +638,7 @@
   "The workspace service may set a lower daily cap.": "The workspace service may set a lower daily cap.",
   "The workspace will have no coordinator.": "The workspace will have no coordinator.",
   "These groups overlap. Goal limits cover the whole plan. Check current limits for department balances.": "These groups overlap. Goal limits cover the whole plan. Check current limits for department balances.",
+  "These instructions apply to assigned work and don’t yet cover reviews.": "These instructions apply to assigned work and don’t yet cover reviews.",
   "This agent already has a workspace connection.": "This agent already has a workspace connection.",
   "This agent cannot accept these settings.": "This agent cannot accept these settings.",
   "This agent cannot create work for others in this workspace.": "This agent cannot create work for others in this workspace.",

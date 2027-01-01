@@ -299,7 +299,12 @@ pub(super) async fn execute(w: &Work<'_>, ticket: &mut Ticket, s: &Step) -> Resu
     let ws = result(w.run, "workspace", None).ok_or(Error::Changed)?;
     if s.kind == "consent" {
         let previous = &w.payload["resolved"]["revisions"][i];
-        if let Some(text) = &w.plan.agents[i].instructions {
+        let clear = w.payload["resolved"]["agents"][i]["clear_instructions"] == true;
+        if let Some(text) = w.plan.agents[i]
+            .instructions
+            .as_deref()
+            .or(clear.then_some(""))
+        {
             let generation = previous["share"].as_i64().unwrap_or(0) + 1;
             ticket.role = Some(Box::new(
                 templates::role::prepare(w.state, &w.head.user_id, id, ws, generation, text)

@@ -61,7 +61,9 @@ pub(crate) async fn add_to_brief(
     if content["digest"] != canonical_digest(&content["instructions"]) {
         return Err(AppError::AssistantTurnRequired);
     }
-    work["role_guidance"] = json!(text);
+    if !text.is_empty() {
+        work["role_guidance"] = json!(text);
+    }
     Ok(())
 }
 

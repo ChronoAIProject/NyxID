@@ -450,8 +450,10 @@ pub(super) async fn review(state: &AppState, person: Person, mut filter: Documen
     if request["receipt"] != json!(draft.app_plan) {
         return Err(Error::Changed);
     }
-    let plan: Plan =
+    let mut plan: Plan =
         serde_json::from_value(request["plan"].clone()).map_err(|_| Error::Unavailable)?;
+    templates::offer_vacancies(state, &draft.user_id, &mut plan).await?;
+    plan.validate(false)?;
     let selected = Box::pin(resolve(state, actor, &plan, None)).await;
     let resolved = match selected {
         Ok(resolved) => resolved,
