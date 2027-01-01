@@ -19,6 +19,17 @@ export const API_KEY_SCOPES = [
 
 export type ApiKeyScope = (typeof API_KEY_SCOPES)[number];
 
+// Only the server can set these fields. Older servers omit both.
+export const apiKeyRenewalSchema = z.object({
+  created_by_app: z.object({
+    client_id: z.string(),
+    name: z.string(),
+  }).readonly().optional().catch(undefined),
+  renewable_until: z.iso.datetime({ offset: true }).optional().catch(undefined),
+});
+
+export type ApiKeyRenewal = z.infer<typeof apiKeyRenewalSchema>;
+
 export const createApiKeySchema = z.object({
   name: z
     .string()
