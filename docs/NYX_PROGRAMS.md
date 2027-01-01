@@ -350,11 +350,15 @@ approval.
   human notification and continuation. A supervisor write still needs
   confirmation of the exact update. A failed tool activity cannot become
   a successful answer just because the transport returned HTTP 200.
-  Private results stay on the requester's card in shared contexts.
+  Private results stay on the requester's card in shared contexts. For
+  HTTP 202 a shared program hears only that the provider accepted the
+  operation and it has not finished yet.
   Abandoned delivery of a completed chat result settles as unavailable.
   A storage or key-service error returns `storage_unavailable` and leaves
-  the receipt available for another poll. An unsupported receipt keeps
-  the run waiting. Neither kind permits another send.
+  the receipt available for another poll. An unsupported proposal version
+  keeps the run waiting with increasing intervals between checks. A
+  malformed or mismatched known proposal leaves the change unknown.
+  None of these conditions permits another send.
   Even after the prompt deadline, the receipt takes precedence. Completed
   work stays available for the poll within the run lifetime. Denied, expired
   and unsent decisions release the claim. Before declaring a pending proposal
@@ -413,6 +417,13 @@ token exchange, incompatible delegation scopes and node destination
 refusals that the sender confirms were never dispatched. The program can
 catch the same public reason as a single call. A later refusal cannot
 erase an earlier possible send in a multi-step operation.
+For a [managed Lark Base write](API_DISCOVERY.md#managed-lark-base-writes),
+reusing an earlier upload token does not count as a send in the current
+attempt. A complete, definite upload refusal or a record refusal confirmed
+by the ledger settles as `tool_error` with the ordinary public message.
+The same rule applies to standalone uploads. Lost or ambiguous replies
+keep the change blocked, even after an earlier upload succeeded.
+
 A sweep skips an unreadable encrypted run, logs only its ID and continues
 without releasing its claim.
 
@@ -442,7 +453,8 @@ once. If that owner's changing outcome is indeterminate, apply the same
 `unknown` rule. An indeterminate read always rejects with `call_failed`.
 
 NyxID's own publication record answers a draft status check, cancellation
-or repeated publication. A confirmed creation remains `created` when a
+or repeated publication. An `unknown` or `dispatching` publication keeps
+the change blocked even on HTTP 409. A confirmed creation remains `created` when a
 subsequent verification read fails. The wire status still describes the
 provider response. For a supervisor write, an unconfirmed final row state
 keeps the claim blocked even on HTTP 200. Direct calls, approved receipts
@@ -822,7 +834,8 @@ retirement requires the census to account for retained payloads.
 Use BSON dates and a TTL index on `purge_at`. Readers enforce deadlines
 even before deletion. Every 30 seconds sweep at most 100 expired leases
 or waits per replica and repair slots conditionally. Empty quota rows
-expire after 86,400 seconds. An unresolved change keeps its opaque claim
+expire after 86,400 seconds, including those created by a lookup that
+assigns no run. An unresolved change keeps its opaque claim
 and state until reconciliation or owner erasure. Exclude it from automatic
 deletion. At 30 days the sweep reduces an unresolved row to its ID, owner,
 caller digest, operation digest and state. Reconciliation matches the

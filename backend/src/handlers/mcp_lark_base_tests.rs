@@ -199,6 +199,13 @@ fn setup_catalog(
     name: &'static str,
     slug: &'static str,
 ) -> futures::future::BoxFuture<'static, BaseFixture> {
+    setup_catalog_at(name, slug, None)
+}
+fn setup_catalog_at(
+    name: &'static str,
+    slug: &'static str,
+    origin: Option<String>,
+) -> futures::future::BoxFuture<'static, BaseFixture> {
     Box::pin(async move {
         let f = orchestrator_fixture(name).await;
         crate::db::ensure_lark_base_write_indexes(&f.state.db)
@@ -231,10 +238,11 @@ fn setup_catalog(
         catalog.name = "Lark".into();
         catalog.slug = slug.into();
         catalog.created_by = "system".into();
+        let origin = origin.unwrap_or_else(|| server.uri());
         let base_url = if slug.ends_with("-bot") {
-            server.uri()
+            origin
         } else {
-            format!("{}/open-apis", server.uri())
+            format!("{origin}/open-apis")
         };
         catalog.base_url = base_url.clone();
         f.state
@@ -980,6 +988,264 @@ async fn lark_base_write_upload_busy_codes_have_three_bounded_retries_and_a_succ
             assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 4);
         }
         cleanup(u).await;
+    }
+}
+
+mod program_writes {
+    use super::super::service_tool_outcome_tests::programs_tests::{
+        caught_refusal, chat_key, enable, run,
+    };
+    use super::*;
+    use crate::models::lark_base_write::WriteState;
+
+    const CREATE: &str = "/open-apis/bitable/v1/apps/base/tables/table/records";
+    const UPLOAD: &str = "/open-apis/drive/v1/medias/upload_all";
+
+    fn input(u: &BaseFixture, plain: bool) -> (&'static str, Value) {
+        if plain {
+            (
+                UPLOAD_OPERATION,
+                json!({"attachment_id":u.attachment_id,"parent_type":"bitable_file","parent_node":"base"}),
+            )
+        } else {
+            (attachment::COMPOSITE_OPERATION, args(&u.attachment_id))
+        }
+    }
+
+    fn program(u: &BaseFixture, plain: bool) -> Value {
+        let (operation, args) = input(u, plain);
+        json!({"code": format!(
+            "try {{ return await nyx.call('receipts__{operation}',{args}) }} catch(e) {{ return [e.code,e.message,e.value] }}"
+        )})
+    }
+
+    async fn reply(u: &BaseFixture, route: &str, status: u16, body: Value, times: u64) {
+        Mock::given(path(route))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .with_priority(1)
+            .up_to_n_times(times)
+            .expect(times)
+            .mount(&u.server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn reused_upload_does_not_mark_a_new_attempt_sent() {
+        let _guard = uploads::byte_budget::test_guard().await;
+        let u = setup("program_reused_token").await;
+        enable(&u.f).await;
+        let key = chat_key(&u.f).await;
+        let auth = authenticate(&u.f).await;
+        reply(&u, CREATE, 200, json!({"code":1254045}), 1).await;
+        let mut original = args(&u.attachment_id);
+        original["fields"].as_object_mut().unwrap().remove("Type");
+        assert_error(&call(&u, &auth, false, original).await);
+        let old = ledger(&u).await;
+        assert_eq!(old.state, WriteState::FailedDefinite);
+        assert_eq!(old.files.len(), 1);
+        reply(
+            &u,
+            "/open-apis/bitable/v1/apps/base/tables/table/fields",
+            200,
+            json!({"code":99991672}),
+            2,
+        )
+        .await;
+        let mut retry = Box::pin(caught_refusal(
+            &u.f,
+            &key,
+            "receipts__bitable_record_create_with_attachments",
+            args(&u.attachment_id),
+        ))
+        .await;
+        let after = ledger(&u).await;
+        assert_ne!(after.attempt, old.attempt);
+        assert_eq!(after.state, WriteState::FailedPreDispatch);
+        assert_eq!(requests(&u).await.len(), 5);
+        retry["run"] = json!("new");
+        let result = Box::pin(run(&u.f, &key, retry, false)).await;
+        assert_eq!(result["value"]["record_id"], "rec_receipt", "{result}");
+        assert_eq!(
+            requests(&u)
+                .await
+                .iter()
+                .filter(|r| r.url.path() == UPLOAD)
+                .count(),
+            1
+        );
+        cleanup(u).await;
+    }
+
+    async fn refused(plain: bool, route: &str, code: i64) {
+        let _guard = uploads::byte_budget::test_guard().await;
+        let u = setup("program_lark_refused").await;
+        enable(&u.f).await;
+        let key = chat_key(&u.f).await;
+        let (operation, args) = input(&u, plain);
+        reply(
+            &u,
+            route,
+            200,
+            json!({"code":code,"msg":"private-provider-prose"}),
+            2,
+        )
+        .await;
+        let auth = authenticate(&u.f).await;
+        let direct = named_call(&u, &auth, true, operation, args).await;
+        assert_error(&direct);
+        let reason = text(&direct);
+        assert!(
+            reason.contains(&code.to_string()) && !reason.contains("private-provider-prose"),
+            "{reason}"
+        );
+        let mut request = program(&u, plain);
+        let result = Box::pin(run(&u.f, &key, request.clone(), false)).await;
+        assert_eq!(
+            result["value"],
+            json!(["tool_error", reason, reason]),
+            "{result}"
+        );
+        assert_eq!(result["changes"], 1);
+        let replay = Box::pin(run(&u.f, &key, request.clone(), true)).await;
+        assert_eq!(replay["value"], result["value"]);
+        assert_eq!(replay["repeated"], true);
+        if !plain {
+            assert_eq!(
+                ledger(&u).await.state,
+                if route == CREATE {
+                    WriteState::FailedDefinite
+                } else {
+                    WriteState::FailedPreDispatch
+                }
+            );
+        }
+        request["run"] = json!("new");
+        let repaired = Box::pin(run(&u.f, &key, request, false)).await;
+        if plain {
+            assert_eq!(
+                repaired["value"]["data"]["file_token"], "file_receipt",
+                "{repaired}"
+            );
+        } else {
+            assert_eq!(repaired["value"]["record_id"], "rec_receipt", "{repaired}");
+        }
+        assert_eq!(
+            requests(&u)
+                .await
+                .iter()
+                .filter(|r| r.url.path() == route)
+                .count(),
+            3
+        );
+        cleanup(u).await;
+    }
+
+    #[tokio::test]
+    async fn upload_refusal_settles() {
+        Box::pin(refused(false, UPLOAD, 99991672)).await;
+    }
+    #[tokio::test]
+    async fn record_refusal_after_upload_settles() {
+        Box::pin(refused(false, CREATE, 1254027)).await;
+    }
+    #[tokio::test]
+    async fn plain_upload_refusal_settles() {
+        Box::pin(refused(true, UPLOAD, 1061002)).await;
+    }
+
+    async fn blocked(u: &BaseFixture, plain: bool) {
+        enable(&u.f).await;
+        let key = chat_key(&u.f).await;
+        let mut request = program(u, plain);
+        for _ in 0..2 {
+            let result = Box::pin(run(&u.f, &key, request.clone(), false)).await;
+            assert_eq!(result["error"], "outcome_unknown", "{result}");
+            request["run"] = json!("new");
+        }
+    }
+
+    #[tokio::test]
+    async fn ambiguous_or_server_error_never_settles_a_change() {
+        let _guard = uploads::byte_budget::test_guard().await;
+        for (plain, route, status, body) in [
+            (false, CREATE, 503, json!({"code":1254027})),
+            (false, CREATE, 200, json!({"code":1254607})),
+            (false, UPLOAD, 503, json!({"code":99991672})),
+            (false, UPLOAD, 503, json!({"code":1061045})),
+            (
+                false,
+                UPLOAD,
+                200,
+                json!({"code":1061006,"data":{"file_token":"conflict"}}),
+            ),
+            (true, UPLOAD, 500, json!({"code":1061002})),
+            (
+                true,
+                UPLOAD,
+                200,
+                json!({"code":99991672,"data":{"file_token":"conflict"}}),
+            ),
+            (true, UPLOAD, 200, json!({"code":0})),
+        ] {
+            let u = setup("program_lark_uncertain").await;
+            reply(&u, route, status, body, 1).await;
+            Box::pin(blocked(&u, plain)).await;
+            assert_eq!(
+                requests(&u)
+                    .await
+                    .iter()
+                    .filter(|r| r.url.path() == route)
+                    .count(),
+                1
+            );
+            cleanup(u).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_upload_or_create_body_blocks_a_new_run() {
+        use axum::{Json, response::IntoResponse};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let _guard = uploads::byte_budget::test_guard().await;
+        for (plain, route) in [(false, CREATE), (false, UPLOAD), (true, UPLOAD)] {
+            let failures = Arc::new(AtomicUsize::new(0));
+            let count = failures.clone();
+            let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+                let count = count.clone();
+                async move {
+                    if uri.path() != route {
+                        return Json(if uri.path() == UPLOAD {
+                            json!({"code":0,"data":{"file_token":"uploaded"}})
+                        } else {
+                            schema(false)
+                        })
+                        .into_response();
+                    }
+                    count.fetch_add(1, Ordering::SeqCst);
+                    // Lose the tail after the status and an apparent refusal.
+                    let stream = async_stream::stream! {
+                        yield Ok(bytes::Bytes::from_static(br#"{"code":99991672}"#));
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        yield Err(std::io::Error::other("lost response"));
+                    };
+                    axum::body::Body::from_stream(stream).into_response()
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let u = setup_catalog_at("program_lark_lost", "api-lark", Some(origin)).await;
+            Box::pin(blocked(&u, plain)).await;
+            assert_eq!(failures.load(Ordering::SeqCst), 1);
+            if route == CREATE {
+                assert_eq!(ledger(&u).await.state, WriteState::Uncertain);
+            }
+            server.abort();
+            cleanup(u).await;
+        }
     }
 }
 

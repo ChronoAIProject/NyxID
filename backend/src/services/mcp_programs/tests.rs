@@ -657,6 +657,30 @@ async fn fifty_positions_fit_and_the_next_is_refused() {
 }
 
 #[tokio::test]
+async fn missing_run_lookup_expires_the_empty_caller_only() {
+    let (one, _) = servers().await;
+    let a = Store::new(&one);
+    let c = caller(&a);
+    let rows = a.db.collection::<McpProgramCaller>(CALLERS);
+    for empty in [true, false] {
+        if !empty {
+            new_run(&a).await;
+        }
+        assert!(matches!(
+            a.admit_or_select(&c, &invocation(), Selector::Id(Uuid::new_v4()))
+                .await,
+            Err(Error::RunNotFound)
+        ));
+        let row = rows.find_one(doc! {"_id":&c.key}).await.unwrap().unwrap();
+        assert_eq!(
+            row.purge_at
+                .map(|end| end.timestamp_millis() - row.updated_at.timestamp_millis()),
+            empty.then_some(DAY_MS)
+        );
+    }
+}
+
+#[tokio::test]
 async fn sweep_repairs_wait_and_lease_slots_and_preserves_markers() {
     let (one, two) = servers().await;
     let (a, b) = (Store::new(&one), Store::new(&two));
@@ -1389,6 +1413,45 @@ async fn proposal_row(store: &Store<'_>, id: &str, state: &str) {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn newer_proposal_stays_pending_with_backoff_until_understood() {
+    let (one, _) = servers().await;
+    let a = Store::new(&one);
+    let (_, lease) = overdue_proposal(&a, Some("completed")).await;
+    let proposals = a.db.collection::<Document>("approval_requests");
+    proposals
+        .update_one(
+            doc! {"_id":&lease.id},
+            doc! {"$set":{"execution_proposal.version":6_i64}},
+        )
+        .await
+        .unwrap();
+    for delay in [30_000, 60_000] {
+        set(&a, &lease.id, doc! {"next_reconcile_at":"$$NOW"}).await;
+        assert_eq!(a.sweep().await.unwrap(), 0);
+        assert_eq!(
+            a.db.collection::<Document>(RUNS)
+                .count_documents(doc! {
+                    "_id":&lease.id,"state":"waiting","operation_digest":{"$type":"string"},
+                    "reconcile_delay_ms":delay,"journal.0.payload":{"$type":"object"}
+                })
+                .await
+                .unwrap(),
+            1
+        );
+    }
+    proposals
+        .update_one(
+            doc! {"_id":&lease.id},
+            doc! {"$set":{"execution_proposal.version":2,"execution_proposal.v2.key_id":"wrong"}},
+        )
+        .await
+        .unwrap();
+    set(&a, &lease.id, doc! {"next_reconcile_at":"$$NOW"}).await;
+    assert_eq!(a.sweep().await.unwrap(), 1);
+    assert!(row(&a, &lease.id).await.journal[0].payload.is_none());
 }
 
 #[tokio::test]

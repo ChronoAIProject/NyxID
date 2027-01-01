@@ -638,7 +638,7 @@ impl Tools<mcp_programs::Lease> for Handler<'_> {
                                     background_answer(self.state, auth, result).await
                                 }
                                 ProgramReceipt::Restricted => {
-                                    let text = "Operation finished. The private result is available on the requester's permission card.";
+                                    let text = restricted_notice(http_status);
                                     let failed = row.activity_outcome.as_deref() == Some("failed");
                                     answer::business(
                                         &[json!({"type":"text","text":text})],
@@ -850,6 +850,23 @@ pub(crate) async fn source_turn(
         turn.clone_from(&p.source_turn_id);
     }
     Err(CHANGED)
+}
+
+fn restricted_notice(status: Option<u16>) -> &'static str {
+    if status == Some(202) {
+        "The provider accepted the operation. It has not finished yet."
+    } else {
+        "Operation finished. The private result is available on the requester's permission card."
+    }
+}
+
+#[test]
+fn program_shared_acceptance_does_not_claim_completion() {
+    assert_eq!(
+        restricted_notice(Some(202)),
+        "The provider accepted the operation. It has not finished yet."
+    );
+    assert!(restricted_notice(Some(200)).starts_with("Operation finished."));
 }
 
 async fn background_answer(

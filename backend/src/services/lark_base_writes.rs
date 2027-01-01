@@ -354,6 +354,7 @@ pub(crate) enum RunError {
     // final create only and does not exclude earlier uploads.
     BeforeWrite(AppError),
     NotSent(AppError),
+    Refused(u16, AppError),
     Other(AppError),
 }
 
@@ -457,7 +458,8 @@ async fn execute_inner(
             .into());
         }
     };
-    let mut write_started = !row.files.is_empty();
+    // A previous attempt may have supplied reusable upload tokens.
+    let mut write_started = false;
     let work = tokio::time::timeout(
         (row.deadline_at - Utc::now()).to_std().unwrap_or_default(),
         run(
@@ -474,6 +476,25 @@ async fn execute_inner(
     .await;
     match work {
         Ok(Ok(value)) => Ok(value),
+        Ok(Err(RunError::Refused(status, error))) => {
+            // A create refusal has already won the dispatch barrier below.
+            // An upload refusal must first close this attempt and release its
+            // reservations before the program can observe a settled answer.
+            if row.state == WriteState::Uploading
+                && !ledger::terminal(
+                    db,
+                    &row,
+                    WriteState::FailedPreDispatch,
+                    "pre_dispatch",
+                    None,
+                )
+                .await
+                .inspect_err(|e| diagnostic::fallback(Failure::LedgerChanged, e))?
+            {
+                return Err(RunError::Other(error));
+            }
+            Err(RunError::Refused(status, error))
+        }
         outcome => {
             if outcome.is_err() {
                 diagnostic::failure(Failure::Timeout, None, None);
@@ -668,6 +689,7 @@ async fn run(
     write_started: &mut bool,
 ) -> Result<Value, RunError> {
     field_schema(db, prepared, guard, transport, row).await?;
+    let program = super::service_tool_outcome::program_active();
     for input in &prepared.uploads {
         if row
             .files
@@ -734,7 +756,11 @@ async fn run(
                                 .into());
                         }
                         false
-                    } else if matches!(code, Some(1061045 | 1061006)) {
+                    } else if matches!(code, Some(1061045 | 1061006))
+                        && (!program
+                            || (matches!(status, 200 | 429)
+                                && attachment::no_upload_receipt(&reply)))
+                    {
                         if attempt == 3 {
                             diagnostic::provider_failure(
                                 Failure::UploadProviderError,
@@ -745,14 +771,19 @@ async fn run(
                         true
                     } else {
                         diagnostic::provider_failure(Failure::UploadProviderError, status, code);
-                        return Err(permission_error(transport.target, code, "upload").into());
+                        let error = permission_error(transport.target, code, "upload");
+                        if program && attachment::upload_refused(status, &reply) {
+                            return Err(RunError::Refused(status, error));
+                        }
+                        return Err(error.into());
                     }
                 }
                 Reply::Transport => {
-                    if attempt == 3 {
+                    if attempt == 3 || program {
                         diagnostic::failure(Failure::UploadTransport, None, None);
                     }
-                    true
+                    // A later refusal cannot settle a lost upload.
+                    !program
                 }
             };
             if token.is_some() {
@@ -838,9 +869,13 @@ async fn run(
         .await
         .map_err(|error| RunError::NotSent(error.0))?;
     *write_started = true;
-    let (status, provider_code) = match &reply {
-        Reply::Json(status, body) => (Some(*status), body["code"].as_i64()),
-        Reply::Transport => (None, None),
+    let (status, provider_code, has_record) = match &reply {
+        Reply::Json(status, body) => (
+            Some(*status),
+            body["code"].as_i64(),
+            body["data"].get("record").is_some(),
+        ),
+        Reply::Transport => (None, None, false),
     };
     let (state, code, record) = classify(reply);
     if state == WriteState::Succeeded {
@@ -871,13 +906,20 @@ async fn run(
     if state == WriteState::Succeeded {
         return Ok(json!({"record_id":record,"already_created":false}));
     }
-    Err((if state == WriteState::FailedDefinite {
-        permission_error(transport.target, code.parse().ok(), "record create")
-    } else {
-        AppError::Conflict(
-            "Base write outcome unknown; check the Base; NyxID will not create it again".into(),
-        )
-    })
+    if state == WriteState::FailedDefinite {
+        let error = permission_error(transport.target, provider_code, "record create");
+        if program
+            && !has_record
+            && let Some(status) = status
+            && super::service_tool_outcome::workspace_response_settled(true, status)
+        {
+            return Err(RunError::Refused(status, error));
+        }
+        return Err(error.into());
+    }
+    Err(AppError::Conflict(
+        "Base write outcome unknown; check the Base; NyxID will not create it again".into(),
+    )
     .into())
 }
 

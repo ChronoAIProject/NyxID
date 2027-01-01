@@ -34,6 +34,9 @@ impl Store<'_> {
                     "sequence":{"$ifNull":["$sequence",0_i64]},
                     "revision":{"$add":[{"$ifNull":["$revision",0_i64]},1_i64]},
                     "running":{"$ifNull":["$running",[]]}, "waiting":{"$ifNull":["$waiting",[]]},
+                    // Selection can commit without assigning a run.
+                    "purge_at":{"$cond":[{"$eq":[{"$type":"$revision"},"missing"]},
+                        {"$add":["$$NOW",DAY_MS]},"$purge_at"]},
                     "updated_at":"$$NOW"
                 }}],
             )
