@@ -10,6 +10,7 @@ const ME: &str = "mem_00000000000000000000000001";
 const SOMEONE: &str = "mem_00000000000000000000000002";
 const COORD: &str = "agt_00000000000000000000000001";
 const LEAD: &str = "agt_00000000000000000000000002";
+const RUNNER: &str = "agt_00000000000000000000000003";
 const DEPT: &str = "dep_00000000000000000000000001";
 const ID: &str = "trg_00000000000000000000000001";
 const ITEM: &str = "wrk_00000000000000000000000001";
@@ -92,18 +93,26 @@ impl Service {
                 }
                 return ok(w);
             }
+            let agent = |id: &str| {
+                let mut row = json!({"id":id,"enabled":true,"state":"active","revision":1,"name":"Robin",
+                    "access":"owner","owner":{"type":"member","id":ME},"runtime_id":"rtm_00000000000000000000000001",
+                    "runtime_name":"local","external_id":id,"connected":true,"department_count":0,
+                    "department_ids":[],"capabilities":[],"active_runs":0,"max_concurrent_runs":1,
+                    "may_start":{"allowed":true,"obstacles":[]}});
+                if id == RUNNER {
+                    row["supports"] = json!(["other", "commands"]);
+                }
+                row
+            };
             if p == "/team" {
+                assert!(query("may_start_for", "new"));
                 return ok(
-                    json!({"as_of":"0000000000000000002","partial":false,"agents":[],"departments":[],"coordinator":COORD}),
+                    json!({"as_of":"0000000000000000002","partial":false,"agents":[agent(COORD),agent(RUNNER)],"departments":[],"coordinator":COORD}),
                 );
             }
             if let Some(id) = p.strip_prefix("/agents/") {
                 assert!(query("may_start_for", "new"));
-                return ok(
-                    json!({"id":id,"enabled":true,"state":"active","revision":1,"name":"Robin",
-                    "access":"owner","owner":{"type":"member","id":ME},"runtime_id":"rtm_00000000000000000000000001",
-                    "may_start":{"allowed":true,"obstacles":[]}}),
-                );
+                return ok(agent(id));
             }
             if p == format!("/departments/{DEPT}") {
                 return ok(
@@ -393,6 +402,34 @@ async fn workspace_recurring_owner_switches_only_their_own_pause() {
         .unwrap();
     assert_eq!(resumed["enabled"], true);
     assert_eq!(remote.lock().unwrap().writes, 2);
+}
+
+#[tokio::test]
+async fn recurring_chat_omits_command_agents_and_refuses_their_ids_in_proposals() {
+    let (mut f, p) = tests::fixture().await;
+    let server = tests::directory_fixture(&mut f).await;
+    let remote = service(&server, p).await;
+    let name = "workspace_recurring";
+    let list = json!({"action":"list","workspace_id":WS});
+    let listing = Box::pin(propose(&f.state, &f.chat, name, &list))
+        .await
+        .unwrap();
+    assert_eq!(listing["agents"], json!([{"id":COORD,"name":"Robin"}]));
+
+    let mut cmd = create();
+    cmd["workspace_id"] = json!(WS);
+    cmd["assignee"] = json!(RUNNER);
+    assert!(matches!(
+        Box::pin(propose(&f.state, &f.chat, name, &cmd)).await,
+        Err(Error::Refused)
+    ));
+    cmd["assignee"] = json!(COORD);
+    let proposal = Box::pin(propose(&f.state, &f.chat, name, &cmd))
+        .await
+        .unwrap();
+    assert!(proposal["review_url"].is_string());
+    assert_eq!(remote.lock().unwrap().writes, 0);
+    f.state.db.drop().await.unwrap();
 }
 
 #[tokio::test]

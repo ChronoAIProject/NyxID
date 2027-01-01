@@ -888,8 +888,10 @@ JSON-RPC errors (which NyxAgent would flatten to opaque 502s):
 }
 ```
 
-Chat-key `nyx__search_tools` and `nyx__list_connected_services` results also carry
-a top-level `chat_access_hint` that spells out the three values, and the server
+Full chat-key `nyx__search_tools` results and `nyx__list_connected_services`
+carry a top-level `chat_access_hint`. The `names` and `signatures` levels
+include it when at least one returned row has access other than `granted`,
+has `owner_kind: organization` or carries `shared_connection`. The server
 prompt tells the model that `acknowledgement_required` tools are callable and that
 the card, not settings, is how access is granted. Without this the model read the
 flag as "no permission" and never made the call that creates the card.
@@ -1501,8 +1503,10 @@ or `error`, plus optional metadata-only `failure`, `decision`, `machine`,
 [Service tool outcomes](#service-tool-outcomes)). The upstream stream carries text only, so NyxID records activity at
 its own MCP boundary: every `tools/call` authenticated by a conversation key whose
 turn is live appends one entry (bounded to the newest 40, label capped at 120
-scalars) and settles it when the call returns; a non-2xx transport response marks
-`error`, while MCP `isError` results still count as `completed`. The label is the
+scalars) and settles it when the call returns. Only a 2xx transport response
+with the typed outcome `ToolOutcome::Completed` marks the activity `completed`.
+An MCP result with `isError: true` marks it `error` even over HTTP 200.
+A linked decision can show a pending approval separately. The label is the
 effective tool identifier (`nyxid__…`, `<slug>__<tool>`, the inner `tool_name` of
 `nyx__call_tool`, or the meta-tool name) and never arguments, results or secrets.
 Settlement copies the entries onto the assistant reply, marking any still-running
@@ -2501,6 +2505,9 @@ Action summaries follow the turn status, retain recovered failures with warning
 copy, and show the total count separately from the retained latest 40 entries.
 Activity labels come from compiled native definitions or an authorized published
 operation resolved immediately before dispatch; stale-turn writes are no-ops.
+Direct and wrapped [programs](../NYX_PROGRAMS.md#10-storage-activity-and-audit)
+use `nyx__run_code` for the outer activity. Web and phone chat show a localized
+action for that identifier. Admin feedback retains the identifier itself.
 At a continuation boundary, the held tail is flushed with the same two-newline
 separator used in persisted text, preventing a contiguous cross-response secret.
 

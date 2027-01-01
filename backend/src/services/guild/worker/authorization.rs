@@ -957,3 +957,70 @@ pub(crate) async fn dispatch(
         proof: None,
     })
 }
+
+/// Derive the source turn only through committed worker takeovers. The
+/// ordinary dispatch and consume paths still fence every operation.
+pub(crate) async fn program_source(
+    db: &Database,
+    chat: &acks::ChatAuthority,
+) -> AppResult<Option<(String, String)>> {
+    let Some(super::super::Authority::Worker(m)) = &chat.guild else {
+        return Ok(None);
+    };
+    let mut filter = turn::execution(
+        m,
+        &chat.user_id,
+        &chat.conversation_id,
+        chat.turn_id.as_deref().ok_or_else(invalid)?,
+    );
+    filter.insert("agent_id", &chat.agent_id);
+    let mut row = jobs(db).find_one(filter).await?.ok_or_else(invalid)?;
+    while let Some(prior) = &row.checkpoint {
+        let previous = jobs(db)
+            .find_one(doc! {"_id":prior,"user_id":&row.user_id,
+                "agent_id":&row.agent_id,"conversation_id":&chat.conversation_id,
+                "workspace_id":&row.workspace_id,"root":&row.root,"item":&row.item,
+                "runtime_id":&row.runtime_id,"remote_id":&row.remote_id,
+                "generation":m.share_generation,"phase":"ended","reason":"continued",
+                "revoked":{"$ne":true},"fence":{"$lt":row.fence.ok_or_else(invalid)?}
+            })
+            .await?
+            .ok_or_else(invalid)?;
+        if previous.owner_kind != m.owner_kind {
+            return Err(invalid());
+        }
+        row = previous;
+    }
+    Ok(Some((row.id, row.turn_id.ok_or_else(invalid)?)))
+}
+
+pub(crate) async fn program_card(
+    db: &Database,
+    chat: &acks::ChatAuthority,
+) -> AppResult<Option<String>> {
+    let Some(super::super::Authority::Worker(m)) = &chat.guild else {
+        return Ok(None);
+    };
+    let row = jobs(db)
+        .find_one(doc! {"_id":&m.run_id,"epoch":m.worker_epoch,
+        "user_id":&chat.user_id,"agent_id":&chat.agent_id,"conversation_id":&chat.conversation_id,
+        "turn_id":&chat.turn_id,"revoked":{"$ne":true}})
+        .await?
+        .ok_or_else(invalid)?;
+    for id in [row.card, row.resumed_card].into_iter().flatten() {
+        if db
+            .collection::<Document>(ACKS)
+            .find_one(doc! {
+                "_id": &id, "user_id": &chat.user_id, "conversation_id": &chat.conversation_id,
+                "$expr":{"$gt":["$expires_at","$$NOW"]},
+                "$or":[{"status":"pending"},{"status":"allowed","kind":"action"}]
+            })
+            .projection(doc! {"_id":1})
+            .await?
+            .is_some()
+        {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}

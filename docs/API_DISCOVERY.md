@@ -1499,6 +1499,12 @@ its ranked connections first, then unranked connections in their original order.
 Custom singleton connections and platform/internal catalog entries keep their
 slots and have `preference_rank: null`.
 
+When [Nyx Programs](NYX_PROGRAMS.md#6-discovery-and-signatures) is enabled
+and ready, `detail: "signatures"` returns typed service calls in `signature`.
+Aliases reflect the whole scoped catalog before ranking. The runner is
+listed and searchable under `nyx__run_code`. Chat search still measures
+the complete escaped response and preserves whole signatures.
+
 `nyx__search_tools` splits its nonempty query on non-alphanumeric characters,
 ignores common filler words, and matches the remaining words as case-insensitive
 substrings of the qualified tool name
@@ -1515,10 +1521,17 @@ With no ranks, existing search and listing order is preserved. Word order is irr
 such as `getentitystate` match "entity state". The pure helper also accepts an
 empty query using the same slot rule; the transport requires a nonempty query.
 
-Every search match and listing row carries `preference_rank` (dense within the
+Search applies the [requested level of detail](API.md#tool-search-detail) after it
+selects and ranks the tools. Both compact levels omit connection details, ranks
+and input schemas. They keep `executable` only when false and `chat_access`
+only when access still needs approval. Organization connections retain
+`owner_kind: organization`. Shared connections retain their credential
+source and consent requirement.
+
+Every full service match and listing row carries `preference_rank` (dense within the
 caller's discovered catalog group, or null) and `executable`. Enabled rows with
 revoked, expired or missing credentials may appear with `executable: false`;
-disabled rows are not loaded. Native machine/upload search matches carry
+disabled rows are not loaded. Full native machine/upload search matches carry
 `preference_rank: null` and `executable: true` while competing with service
 matches by relevance. Ranks do not verify downstream providers or grant execution.
 

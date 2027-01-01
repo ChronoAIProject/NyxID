@@ -48,6 +48,34 @@ async fn set(
 }
 
 #[tokio::test]
+async fn programs_refuses_serving_and_all_enable_scopes_on_a_mixed_fleet() {
+    let (db, actor, org, sibling) = fixture().await;
+    remove_test_replica_capability(&db, &sibling, MCP_PROGRAMS).await;
+    assert!(matches!(
+        require_serving(&db, MCP_PROGRAMS).await,
+        Err(AppError::SecurityReadinessUnavailable)
+    ));
+    for (kind, target) in [
+        (FlagTargetKind::Global, None),
+        (FlagTargetKind::Org, Some(org)),
+        (FlagTargetKind::User, Some(actor.user_id.clone())),
+    ] {
+        assert!(matches!(
+            set(
+                &db,
+                &actor,
+                flags::MCP_PROGRAMS_FLAG_KEY,
+                kind,
+                target,
+                Some(true)
+            )
+            .await,
+            Err(AppError::SecurityReadinessUnavailable)
+        ));
+    }
+}
+
+#[tokio::test]
 async fn recorded_flags_enable_globally_for_users_and_orgs_under_overlap_but_refuse_missing_support_or_evidence()
  {
     let families = [

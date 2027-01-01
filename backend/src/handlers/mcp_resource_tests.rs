@@ -1031,3 +1031,30 @@ async fn resource_explicit_org_card_remains_authority_bound_in_full_access() {
         f.state.db.drop().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn program_gets_source_fields_without_resource_notes_or_evidence_projection() {
+    let SourceFixture {
+        f,
+        server,
+        _origin,
+        block_id,
+        ..
+    } = source_fixture("program_resources", 1, 0).await;
+    let auth = super::machine_mcp_tests::authenticated_machine_chat(&f).await;
+    let result = program::call(
+        &f.state,
+        &auth,
+        None,
+        crate::services::billing::route_inventory::internal_node_dispatch_permit(),
+        "my-notion-2__notion_list_block_children",
+        &json!({"block_id":block_id}).to_string(),
+    )
+    .await;
+    let (bytes, answer) = result.program_answer().unwrap();
+    let value = answer.unwrap();
+    assert!(bytes > 12000);
+    assert_eq!(value["results"][0]["id"], block_id);
+    assert_eq!(value["padding"], "x".repeat(12000));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}

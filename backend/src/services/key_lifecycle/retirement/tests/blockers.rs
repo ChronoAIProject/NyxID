@@ -255,30 +255,66 @@ async fn legacy_plaintext_unresolved_values_and_old_envelopes_block_the_marker()
 
 #[tokio::test]
 async fn dated_nonzero_retiring_bucket_blocks_an_otherwise_current_decision() {
+    retiring_bucket(false).await;
+}
+
+#[tokio::test]
+async fn retained_program_answer_on_previous_key_blocks_retirement() {
+    retiring_bucket(true).await;
+}
+
+async fn retiring_bucket(program: bool) {
     use crate::services::saved_login_service as logins;
     let db = connect_transaction_test_database("retire_bucket").await;
     with_history(&db, 300, async {
         let mut f = fixture(&db).await;
         let mut old = f.config.clone();
         old.encryption_key = old.encryption_key_previous.take();
-        let input = logins::Input {
-            label: "dated".into(),
-            allowed_origins: vec!["https://example.test".into()],
-            username: "fixture".to_string().into(),
-            password: Some("fixture".to_string().into()),
-            totp_secret: None,
-            confirm_each_sign_in: false,
-        };
-        logins::put(
-            &db,
-            &EncryptionKeys::from_config(&old),
-            &f.actor.user_id,
-            &f.actor.user_id,
-            None,
-            input,
-        )
-        .await
-        .unwrap();
+        if program {
+            use crate::{
+                crypto::record_field::{self, RecordContext},
+                models::mcp_program_run::RUNS,
+            };
+            let context = RecordContext::new(
+                RUNS,
+                "run",
+                &f.actor.user_id,
+                &["final_answer", "run", "0", "1"],
+            )
+            .unwrap();
+            let bytes =
+                record_field::encrypt_context(&EncryptionKeys::from_config(&old), &context, b"{}")
+                    .await
+                    .unwrap();
+            let ciphertext = bson::Binary {
+                subtype: bson::spec::BinarySubtype::Generic,
+                bytes,
+            };
+            db.collection::<Document>(RUNS)
+                .insert_one(doc! {"_id":"run","owner_id":&f.actor.user_id,
+                "final_answer":{"revision":1_i64,"ciphertext":ciphertext}})
+                .await
+                .unwrap();
+        } else {
+            let input = logins::Input {
+                label: "dated".into(),
+                allowed_origins: vec!["https://example.test".into()],
+                username: "fixture".to_string().into(),
+                password: Some("fixture".to_string().into()),
+                totp_secret: None,
+                confirm_each_sign_in: false,
+            };
+            logins::put(
+                &db,
+                &EncryptionKeys::from_config(&old),
+                &f.actor.user_id,
+                &f.actor.user_id,
+                None,
+                input,
+            )
+            .await
+            .unwrap();
+        }
         let keys = EncryptionKeys::from_config(&f.config);
         let id = report::start(&db, &keys, &f.config)
             .await

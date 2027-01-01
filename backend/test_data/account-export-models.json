@@ -2168,6 +2168,18 @@
       }
     }
   ],
+  "credit_offer_claims": [
+    {
+      "_id": "fixture-claim",
+      "offer_id": "fixture-offer",
+      "user_id": "fixture-value",
+      "claimed_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      }
+    }
+  ],
   "credit_schedule_recipients": [
     {
       "_id": "fixture-recipient",
@@ -2783,6 +2795,29 @@
           "$numberLong": "1700000000000"
         }
       }
+    }
+  ],
+  "mcp_program_runs": [
+    {
+      "_id": "fixture-value",
+      "owner_id": "fixture-owner",
+      "caller": "private-caller",
+      "fingerprint": "private-request",
+      "sequence": 1,
+      "state": "done",
+      "generation": 1,
+      "created_at": {"$date": {"$numberLong": "2100000000000"}},
+      "updated_at": {"$date": {"$numberLong": "2100000001000"}},
+      "finished_at": {"$date": {"$numberLong": "2100000001000"}},
+      "expires_at": {"$date": {"$numberLong": "2100086400000"}},
+      "calls": 1,
+      "changes": 0,
+      "steps": 5,
+      "engine": "private-engine",
+      "history": [],
+      "replays": [],
+      "fuel": 13,
+      "journal": []
     }
   ],
   "mcp_session_notifications": [

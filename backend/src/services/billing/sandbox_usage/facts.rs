@@ -165,6 +165,7 @@ pub(crate) struct Fact {
     pub(crate) start_ms: Number,
     pub(crate) end_ms: Number,
     pub(crate) resource: Resource,
+    pub(super) uptime_ms: u64,
     pub(crate) allocated: Option<[u64; 3]>,
     pub(super) measured: Option<[MeasuredCoverage; 3]>,
 }
@@ -291,6 +292,7 @@ impl Fact {
             start_ms: fact.start_ms,
             end_ms: fact.end_ms,
             resource: fact.resource,
+            uptime_ms: fact.audit_time.compute_uptime_ms.0,
             allocated,
             measured,
         }

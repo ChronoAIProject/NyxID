@@ -2,6 +2,13 @@ import { describe, expect, it } from "vitest";
 import { isPublicPath } from "./public-paths";
 
 describe("public route policy", () => {
+  it("allows just the public credit offer page", () => {
+    const path = `/credits/offers/${crypto.randomUUID()}`;
+    expect(isPublicPath(path)).toBe(true);
+    expect(isPublicPath(`${path}/claims`)).toBe(false);
+    expect(isPublicPath("/admin/credits")).toBe(false);
+  });
+
   it("allows the exact device entry without opening code paths or unrelated routes", () => {
     expect(isPublicPath("/login/device")).toBe(true);
     expect(isPublicPath("/login/device/ABCD-EFGH")).toBe(false);

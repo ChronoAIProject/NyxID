@@ -418,6 +418,7 @@ async fn telegram_lists_only_the_live_question_code_for_this_destination_and_rev
             ask: AskId::try_from(ASK.to_owned()).unwrap(),
             item: Some(WorkItemId::try_from(ITEM.to_owned()).unwrap()),
             revision: serde_json::from_value(json!(revision)).unwrap(),
+            closed_choices: None,
             draft: None,
             body: None,
             decision: None,

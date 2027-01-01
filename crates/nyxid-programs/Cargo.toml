@@ -1,0 +1,25 @@
+[package]
+name = "nyxid-programs"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
+
+[dependencies]
+async-trait = "0.1"
+chrono.workspace = true
+futures.workspace = true
+program-engine = { git = "https://github.com/ChronoAIProject/chrono-guild.git", rev = "a97cb20a0bac81224a3ffb53968be21c48101b5a", features = ["code"] }
+regex = "1.12"
+ryu-js = "=1.0.4"
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+tokio.workspace = true
+tree-sitter = "0.25"
+tree-sitter-typescript = "0.23"
+uuid.workspace = true

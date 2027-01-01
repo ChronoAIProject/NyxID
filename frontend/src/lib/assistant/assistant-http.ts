@@ -38,9 +38,16 @@ export interface AssistantHttpRequest {
 
 export class AssistantHttpError extends ApiError {
   readonly correlation: ErrorCorrelation;
+  readonly retryAt?: number;
   constructor(response: Response, body: ApiErrorResponse) {
     super(response.status, body, response.headers);
     this.correlation = responseCorrelation(response);
+    const after = response.headers.get("Retry-After");
+    if (after === "0") this.retryAt = Date.now();
+    else if (after?.endsWith("GMT")) {
+      const date = Date.parse(after);
+      if (Number.isFinite(date)) this.retryAt = date;
+    }
   }
 }
 

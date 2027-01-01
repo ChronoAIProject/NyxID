@@ -461,6 +461,7 @@ fn export_spec(collection: &str) -> Option<(&'static str, &'static str)> {
         "browser_sso_grants" => Some(("security", "browser_sso_grants")),
         "consents" => Some(("account", "consents")),
         "credit_grants" => Some(("billing", "credit_grants")),
+        "credit_offer_claims" => Some(("billing", "credit_offer_claims")),
         "credit_schedule_recipients" => Some(("billing", "credit_schedule_recipients")),
         "device_codes" => Some(("security", "device_codes")),
         "device_onboard_credentials" => Some(("account", "device_onboard_credentials")),
@@ -481,6 +482,7 @@ fn export_spec(collection: &str) -> Option<(&'static str, &'static str)> {
         "machine_free_slots" => Some(("machines", "machine_free_slots")),
         "machine_jobs" => Some(("machines", "machine_jobs")),
         "machine_orphan_inventory" => Some(("machines", "machine_orphan_inventory")),
+        "mcp_program_runs" => Some(("account_activity", "mcp_program_runs")),
         "mcp_session_notifications" => Some(("account_activity", "mcp_session_notifications")),
         "mcp_session_slots" => Some(("account", "mcp_session_slots")),
         "mfa_challenges" => Some(("account", "mfa_challenges")),
@@ -1138,6 +1140,7 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
             "expired_at",
             "revoked_at",
         ],
+        "credit_offer_claims" => &["offer_id", "user_id", "claimed_at"],
         "credit_schedule_recipients" => &[
             "schedule_id",
             "recipient_user_id",
@@ -1198,6 +1201,16 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
             "reason",
             "created_at",
             "last_seen_at",
+        ],
+        "mcp_program_runs" => &[
+            "created_at",
+            "updated_at",
+            "finished_at",
+            "state",
+            "calls",
+            "changes",
+            "steps",
+            "fuel",
         ],
         "mcp_session_notifications" => &["created_at", "expires_at"],
         "mcp_session_slots" => &["user_id", "expires_at"],
@@ -1716,6 +1729,11 @@ async fn message_scope(db: &mongodb::Database, person: &str) -> AppResult<(Docum
 fn source_pipeline(collection: &str, filter: Document) -> Vec<Document> {
     let mut pipeline = Vec::new();
     pipeline.push(doc! {"$match": filter});
+    if collection == crate::models::mcp_program_run::RUNS {
+        pipeline.push(doc! {"$match":{"created_at":{"$type":"date"},"$expr":{"$gt":[
+            {"$ifNull":["$finished_at","$created_at"]},{"$subtract":["$$NOW",crate::models::mcp_program_run::RETENTION_MS]}
+        ]}}});
+    }
     if collection == "assistant_conversations" {
         // Shared titles can originate from a guest's first message.
         pipeline.push(doc! {"$match": private_conversation_filter("")});
@@ -2293,12 +2311,16 @@ async fn build_until(
                     scope_truncated: false,
                 }
             } else if let Some(filter) = filter {
+                let sort = match *collection {
+                    "credit_offer_claims" => doc! {"claimed_at": -1, "_id": -1},
+                    _ => doc! {"created_at": -1, "_id": -1},
+                };
                 rows(
                     db,
                     collection,
                     filter.clone(),
                     spec.fields,
-                    doc! {"created_at": -1, "_id": -1},
+                    sort,
                     &mut budget,
                 )
                 .await?

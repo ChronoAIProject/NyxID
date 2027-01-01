@@ -531,7 +531,26 @@ lookup. Those responses release only a single original dispatch. Agent lifecycle
 body extraction also precedes its ledger. Ambiguous responses keep the original
 creation material and slot. Each newly recognized refusal that releases a slot
 writes `cma_sandbox_creation_refused` with the owner, local reservation and HTTP
-status in the settlement transaction.
+status in the settlement transaction. For the workspace agent creation form,
+the journal remembers the recognized CMA problem codes already audited for
+this submission key. Reacquiring and releasing the place for the same code
+does not repeat the event. A different code produces its own event even
+when the HTTP status is the same. This includes the form's legacy 409
+`sandbox_credential_setup_required` and 422 `connection_required` as separate
+kinds. Proxy requests retain their existing audit behavior.
+
+For a new Sandbox without a covered key, the first `POST /api/v1/agents`
+of a submission releases the place on HTTP 422 with numeric `status` 422,
+`type` equal to `https://spec.chrono-ai.fun/cma/1.0/problems/agent-manager-connection-required`,
+`code` equal to `connection_required` and `services` exactly
+`["cma-credentials"]`. Each of `id`, `operation_id`, `agent_id` and
+`sandbox_id` must be absent or null. This proves only that attempt was
+refused. A replay after a lost reply cannot release that reservation on a
+422. A retry after release uses the original key and bytes and must reacquire
+the place. For the workspace form, the release transaction records a
+credential refusal as proof for this generation only when the job had no
+earlier uncertain send. Reacquiring clears that proof. The audit history
+spans generations and cannot establish absence.
 
 CMA's authentication layer can mark a pre-handler store failure on a
 slot-allocating `POST /api/v1/agents` or `POST /api/v1/sandboxes`.
@@ -638,6 +657,29 @@ The inspector reports these distinctions and guidance. Checked against CMA
 `resume_connection`) and `agent_lifecycle_operations.rs` (`view`). The missing
 creation identity/absence contract is tracked in ChronoAIProject/cma#2354;
 NyxID cannot safely force-release these rows.
+
+The [workspace form](14-guild.md#personal-cma-agents) sends the sealed named
+agent request without an initial message. It either omits both parent fields
+for a new Sandbox or sends only the selected CMA `workspace_id`. The same
+dispatch registry and Sandbox journal apply. Recover covered unknowns by the
+existing outcome lookup. For a direct parent an active, uncancelled worker
+can replay the identical bytes and step key after a lost reply. POST 202 pins
+the operation ID. A stored POST 200 requires `ready`, while a lifecycle GET
+requires `succeeded` for that exact operation. A failed receipt cannot supply
+a grant target. Poll at increasing intervals up to 60 seconds. Credential
+waits keep the same operation and never extend the form's permission.
+
+Use [CMA_CREATION_OUTCOME_EPOCH](../ENV.md) for new Sandbox requests so that
+failure can trigger immediate outcome lookup. Failure and cancellation both
+withdraw an undispatched reservation. A covered cancellation asks CMA to
+cancel and reconcile. Without coverage, the exact first POST /agents 429
+problem of type `resource-limit-reached` with code `sandbox_limit_reached`
+and no IDs proves refusal before admission. The same first-dispatch rule
+applies to the [credential refusal](#sandbox-creation-refusals). A throttle,
+a later refusal after a lost reply or a failed lifecycle cannot prove
+that no Sandbox exists. Hold the place until confirmed and report
+`cma_sandbox_slot_held` on the job and choice.
+A confirmed Sandbox instead uses `cma_sandbox_account_slot_occupied`.
 
 When the exact Agent creation operation reports `waiting_for_connection`
 and `connection.services` includes `cma-credentials`, the held, still-creating

@@ -594,8 +594,10 @@ async fn admission_commands_batch_org_slug_candidates() {
 }
 #[tokio::test]
 async fn admission_commands_chat() {
-    // The organization has no matching connection, so admission skips its profile.
-    Box::pin(admission_case(Route::Chat, 205)).await;
+    // Each direct tool check authenticates the live thread once, uses the active
+    // connection for binding and route ownership, and loads its catalog inputs together.
+    // A single eligible personal target needs neither organization discovery nor ranking.
+    Box::pin(admission_case(Route::Chat, 107)).await;
 }
 #[tokio::test]
 async fn admission_commands_mcp() {
@@ -871,8 +873,9 @@ async fn platform_model_case(change: Option<ModelChange>) {
         ("find user_services", 23),
         ("find assistant_agent_credentials", 2),
         ("aggregate assistant_agent_credentials", 12),
-        ("aggregate downstream_services", 8),
-        ("find user_endpoints", 7),
+        // The initial execution binding now uses the same catalog join.
+        ("aggregate downstream_services", 9),
+        ("find user_endpoints", 6),
     ] {
         let reads = observed
             .started

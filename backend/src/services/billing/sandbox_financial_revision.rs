@@ -12,7 +12,7 @@ use crate::{
     },
     services::billing::{
         sandbox_runtime::eligibility::require_paid_wallet,
-        sandbox_usage::hold::{Hold, Reason},
+        sandbox_usage::hold::{Hold, Reason, contention},
     },
 };
 
@@ -28,23 +28,30 @@ pub(super) async fn apply_pending_in_session(
     adjustment: Credits,
     prepaid_buffer: Option<Credits>,
 ) -> AppResult<()> {
-    let filter = doc! {
+    let mut filter = doc! {
         "_id": &target.wallet_id, "owner_id": owner_id,
         "lago_wallet_id": &target.provider_wallet_id,
         "lago_customer_id": &target.customer_id,
         "lago_subscription_id": &target.subscription_id,
-        "active_settlement": Bson::Null,
-        "active_topup_expiry": Bson::Null,
-        "active_wallet_transfer": Bson::Null,
     };
-    let current = db
-        .collection::<BillingWallet>(COLLECTION_NAME)
+    let raw = db
+        .collection::<Document>(COLLECTION_NAME)
         .find_one(filter.clone())
         .session(&mut *session)
         .await?
-        .ok_or_else(|| {
-            AppError::Conflict("Sandbox wallet changed during financial application".into())
-        })?;
+        .ok_or_else(|| AppError::Conflict("Sandbox wallet binding changed".into()))?;
+    for lock in [
+        "active_settlement",
+        "active_topup_expiry",
+        "active_wallet_transfer",
+    ] {
+        if raw.get(lock).is_some_and(|v| !matches!(v, Bson::Null)) {
+            return Err(contention());
+        }
+        filter.insert(lock, Bson::Null);
+    }
+    let current = mongodb::bson::from_document(raw)
+        .map_err(|_| AppError::BillingProviderUnavailable("Sandbox wallet unavailable".into()))?;
     let pending = pending_after_adjustment(&current, adjustment, prepaid_buffer);
     let reason = match &pending {
         Err(
@@ -83,7 +90,12 @@ fn pending_after_adjustment(
     if adjustment > Credits::ZERO {
         require_paid_wallet(current)?;
         let buffer = prepaid_buffer.ok_or(AppError::InsufficientCredits)?;
-        if current.available_credits()?.checked_sub(adjustment)? < buffer.checked_neg()? {
+        let after = current.available_credits()?.checked_sub(adjustment)?;
+        let floor = buffer.checked_neg()?;
+        if after < floor {
+            if after.checked_add(current.reserved_credits)? >= floor {
+                return Err(contention());
+            }
             return Err(AppError::InsufficientCredits);
         }
     }
@@ -117,7 +129,7 @@ mod tests {
         assert_eq!(wallet.available_credits().unwrap(), Credits::ZERO);
         assert!(matches!(
             pending_after_adjustment(&wallet, proposed, Some(Credits::ZERO)),
-            Err(AppError::InsufficientCredits)
+            Err(AppError::Conflict(_))
         ));
         assert_eq!(
             pending_after_adjustment(&wallet, proposed, Some(proposed)).unwrap(),
@@ -129,7 +141,7 @@ mod tests {
                 proposed.checked_add(one_pico).unwrap(),
                 Some(proposed)
             ),
-            Err(AppError::InsufficientCredits)
+            Err(AppError::Conflict(_))
         ));
     }
 
@@ -142,6 +154,14 @@ mod tests {
         assert_eq!(wallet.available_credits().unwrap(), Credits::from_whole(-3));
         assert!(matches!(
             pending_after_adjustment(&wallet, one_pico, Some(Credits::from_whole(3))),
+            Err(AppError::Conflict(_))
+        ));
+        assert!(matches!(
+            pending_after_adjustment(
+                &wallet,
+                Credits::from_whole(9),
+                Some(Credits::from_whole(3))
+            ),
             Err(AppError::InsufficientCredits)
         ));
         wallet.suspended = true;

@@ -9,7 +9,7 @@ pub struct PolicyStreamFence {
     pub digest: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ValidationStatus {
     Pending,
@@ -17,7 +17,7 @@ pub enum ValidationStatus {
     Rejected,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ValidationReason {
     StreamNotOpen,
@@ -27,7 +27,7 @@ pub enum ValidationReason {
     UnsupportedRevision,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OwnerStatus {
     Resolved,
@@ -35,7 +35,7 @@ pub enum OwnerStatus {
     Rejected,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FinancialStatus {
     Shadow,
@@ -70,10 +70,35 @@ pub struct PriceSegment {
 pub struct PricedQuantity {
     pub price: PriceSegment,
     pub quantity: i64,
+    /// Billed base and wallet tax. Both are zero for waived disk.
     #[serde(with = "crate::models::credits::whole")]
     pub base: Credits,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::models::credits::whole::optional"
+    )]
+    pub gross_waived_base: Option<Credits>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::models::credits::whole::optional"
+    )]
+    pub gross_waived_tax: Option<Credits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waived_reason: Option<String>,
     #[serde(with = "crate::models::credits::whole")]
     pub tax: Credits,
+    /// Cumulative funding in consumption order. Older segments are wallet-only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<crate::models::usage_meter::GrantConsumptionAllocation>,
+    /// Present once the segment joins the fractional provider carry.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::models::credits::whole::optional"
+    )]
+    pub wallet_base: Option<Credits>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

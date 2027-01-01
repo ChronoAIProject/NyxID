@@ -179,7 +179,15 @@ async fn setup_scenario(
         response(200, &[], ready.clone()),
         response(200, &[], ready),
         create,
-        response(200, &[], read.clone()),
+        response(
+            if scenario == "verification_failure" {
+                503
+            } else {
+                200
+            },
+            &[],
+            read.clone(),
+        ),
         response(200, &[], read),
     ]);
     if scenario == "independent_media" {
@@ -378,6 +386,185 @@ async fn mount_spec(t: &Test, url: &str) {
         )
         .await
         .unwrap();
+}
+
+async fn program_image(t: &Test, input: &Value) -> Value {
+    let out = program_image_result(t, input).await;
+    assert_eq!(out["status"], "done", "{out}");
+    out["value"].clone()
+}
+
+async fn program_image_result(t: &Test, input: &Value) -> Value {
+    use super::service_tool_outcome_tests::programs_tests::{chat_key, enable, run};
+    enable(&t.f).await;
+    let key = chat_key(&t.f).await;
+    let mut args =
+        json!({"code":format!("return await nyx.publisher.{}({input})", publication::OPERATION)});
+    let invoke = |args| {
+        crate::services::proxy_service::TARGET_HTTP_CLIENT_BUILDER
+            .scope(t.builder.clone(), Box::pin(run(&t.f, &key, args, false)))
+    };
+    let mut out = invoke(args.clone()).await;
+    if out["status"] == "waiting" {
+        let card =
+            t.f.state
+                .db
+                .collection::<bson::Document>("assistant_acknowledgements")
+                .find_one(doc! {"conversation_id":&t.f.row.id,"status":"pending"})
+                .await
+                .unwrap()
+                .unwrap();
+        acks::decide(
+            &t.f.state.db,
+            &t.f.owner,
+            &t.f.row.id,
+            card.get_str("_id").unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+        args["run"] = out["run"].clone();
+        out = invoke(args.clone()).await;
+    }
+    if out["error"] == "outcome_unknown" {
+        // The draft is no longer ready. A fresh call can only read its receipt.
+        args["run"] = json!("new");
+        let blocked = invoke(args).await;
+        assert_eq!(blocked["error"], "call_failed", "{blocked}");
+        assert_eq!(blocked["changes"], 0);
+    } else if out["changes"] == 1 {
+        let replay = invoke(args).await;
+        assert_eq!(replay["repeated"], true, "{replay}");
+        assert_eq!(replay["value"], out["value"]);
+    }
+    out
+}
+
+#[tokio::test]
+async fn program_ambiguous_publication_keeps_the_claim() {
+    for status in [409, 423] {
+        let t = setup("program_image_unknown", true, status, None).await;
+        let draft = call(&t, t.input.clone(), true).await;
+        let input = publish_input(&t, &draft);
+        let out = Box::pin(program_image_result(&t, &input)).await;
+        assert_eq!(out["error"], "outcome_unknown", "{out}");
+        assert_eq!(out["changes"], 1);
+        let runs =
+            t.f.state
+                .db
+                .collection::<bson::Document>(crate::models::mcp_program_run::RUNS);
+        assert_eq!(runs.count_documents(doc! {
+            "_id":out["run"].as_str().unwrap(),"state":"unknown","operation_digest":{"$type":"string"}
+        }).await.unwrap(), 1);
+    }
+}
+
+async fn ready_image(action: &str) {
+    let t = setup("program_image_local", true, 201, Some("entry-1")).await;
+    let draft = call(&t, t.input.clone(), true).await;
+    assert_eq!(draft["state"], "ready", "{draft}");
+    let input = json!({"action":action,"draft_id":draft["draft_id"]});
+    let answer = Box::pin(program_image(&t, &input)).await;
+    let mut single = call(&t, input, true).await;
+    assert_eq!(
+        single.as_object_mut().unwrap().remove("_is_error"),
+        Some(json!(false))
+    );
+    assert_eq!(answer, single);
+    assert_eq!(
+        answer["state"],
+        if action == "cancel" {
+            "cancelled"
+        } else {
+            "ready"
+        }
+    );
+}
+
+#[tokio::test]
+async fn program_image_preview_refusal_before_upload() {
+    use super::service_tool_outcome_tests::programs_tests::{
+        caught_refusal, chat_key, enable, run, scoped_delegation, stop_delegation,
+    };
+    let mut t = setup("program_image_refusal", true, 201, Some("entry-1")).await;
+    enable(&t.f).await;
+    let key = chat_key(&t.f).await;
+    let endpoint =
+        t.f.state
+            .db
+            .collection::<ServiceEndpoint>(service_endpoint::COLLECTION_NAME)
+            .find_one(doc! {"service_id":&t.catalog.id,"name":publication::OPERATION})
+            .await
+            .unwrap()
+            .unwrap();
+    scoped_delegation(&t.f, &t.connection, &endpoint).await;
+    let mut args = crate::services::proxy_service::TARGET_HTTP_CLIENT_BUILDER
+        .scope(
+            t.builder.clone(),
+            Box::pin(caught_refusal(
+                &t.f,
+                &key,
+                "publisher__publish_image_attachment",
+                t.input.clone(),
+            )),
+        )
+        .await;
+    assert!(t.api.requests.try_recv().is_err());
+    assert!(t.upload.requests.try_recv().is_err());
+    stop_delegation(&t.f, &t.connection).await;
+    args["run"] = json!("new");
+    let out = crate::services::proxy_service::TARGET_HTTP_CLIENT_BUILDER
+        .scope(t.builder.clone(), Box::pin(run(&t.f, &key, args, false)))
+        .await;
+    assert_eq!(out["value"]["state"], "ready", "{out}");
+    assert!(t.upload.requests.try_recv().is_ok());
+    assert!(t.upload.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn program_ready_image_cancel() {
+    Box::pin(ready_image("cancel")).await;
+}
+
+#[tokio::test]
+async fn program_ready_image_status() {
+    Box::pin(ready_image("status")).await;
+}
+
+#[tokio::test]
+async fn program_published_image_uses_saved_answer() {
+    let mut t = setup("program_image_published", true, 201, Some("entry-1")).await;
+    let draft = call(&t, t.input.clone(), true).await;
+    let input = publish_input(&t, &draft);
+    let mut approved = input.clone();
+    let card = call(&t, input.clone(), true).await;
+    approved["acknowledgement_id"] = json!(approve(&t, &card).await);
+    let mut single = call(&t, approved.clone(), true).await;
+    assert_eq!(single["state"], "created", "{single}");
+    single = call(&t, approved, true).await;
+    single.as_object_mut().unwrap().remove("_is_error");
+    while t.api.requests.try_recv().is_ok() {}
+    let answer = Box::pin(program_image(&t, &input)).await;
+    assert_eq!(answer, single);
+    assert!(t.api.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn program_created_image_survives_verification_failure() {
+    let t = setup_scenario(
+        "program_image_readback",
+        true,
+        201,
+        Some("entry-1"),
+        "verification_failure",
+    )
+    .await;
+    let draft = call(&t, t.input.clone(), true).await;
+    let answer = Box::pin(program_image(&t, &publish_input(&t, &draft))).await;
+    assert_eq!(answer["state"], "created", "{answer}");
+    assert_eq!(answer["post_urn"], "entry-1");
+    assert_eq!(answer["http_status"], 201);
+    assert_eq!(answer["verification"], "readback_unavailable");
 }
 
 #[tokio::test]
@@ -985,6 +1172,18 @@ async fn image_publication_pending_readiness_resumes_by_id_without_reupload() {
     .await;
     assert_eq!(resumed["state"], "ready", "{resumed}");
     assert!(t.upload.requests.try_recv().is_err());
+    t.f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn signature_search_keeps_the_publish_approval_warning_with_full_access() {
+    let t = setup("image_signature_search", false, 201, None).await;
+    let name = format!("publisher__{}", publication::OPERATION);
+    let row = chat_authority_tests::signature_row(&t.f, &name).await;
+    assert_eq!(
+        row["hint"],
+        "Publishing always requires human approval, even with Full access."
+    );
     t.f.state.db.drop().await.unwrap();
 }
 

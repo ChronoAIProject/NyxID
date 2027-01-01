@@ -353,6 +353,13 @@ approvals. Verify uncertain outcomes first. Never restart a stopped job.
 `tools` and `mode` apply to organization agents only. For a personal agent
 the draft is refused with `organization_agents_only` and what to do instead.
 
+### Personal credit offers
+
+In a private owner message, NyxBot receives only the title and browser link
+for each [claimable offer](../API.md#credit-offers). Titles are untrusted
+data. Only the person can claim through the browser. NyxBot has no claim
+tool. Guest, shared and automated turns receive no offer context.
+
 ### Notifications and owner digests
 
 Behind the default-off `assistant:notifications` flag, NyxBot can call the

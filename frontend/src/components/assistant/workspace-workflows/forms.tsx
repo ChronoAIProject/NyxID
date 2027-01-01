@@ -1,0 +1,190 @@
+import { useId, useState } from "react";
+import { useAppForm } from "@/components/ui/form";
+import { FieldHelp, Label } from "@/components/ui/label";
+import { NativeSelect } from "@/components/ui/native-select";
+import { DialogFooter } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { translateUi as t } from "@/i18n/use-ui-translation";
+import type { WorkflowAction } from "@/hooks/use-workflows";
+import { binding, provenPromises, knownInput, type Candidate, type Inputs, type Need, type Version } from "@/schemas/workspace-contracts";
+import { AssistantButton as Button } from "../ui/button";
+import { isolate, labels, nameOf } from "./words";
+
+export type Draft = {
+  start?: { title: string; inputs: string[] };
+  approve?: { roles: string[]; checks: string[] };
+};
+
+type Props = {
+  template?: boolean;
+  draft?: Draft;
+  roleConflict?: boolean;
+  version: Version;
+  submit: (action: WorkflowAction) => Promise<void>;
+  cancel: () => void;
+  error?: string;
+  field?: string;
+  onEdit?: (changes: Draft) => void;
+};
+
+function Footer({ cancel, busy, label, error, disabled }: Pick<Props, "cancel" | "error"> & { busy: boolean; label: string; disabled?: boolean }) {
+  return <>
+    {error && <p role="alert" className="type-body text-stop">{error}</p>}
+    <DialogFooter className="bg-panel">
+      <Button variant="quiet" disabled={busy} onClick={cancel}>{t("Back")}</Button>
+      <Button type="submit" isLoading={busy} disabled={busy || disabled}>{label}</Button>
+    </DialogFooter>
+  </>;
+}
+
+function inputValue(need: Need, raw: string) {
+  const value = need.type === "url" || need.type === "commit" ? raw.trim() : raw;
+  if (!value.trim()) return undefined;
+  switch (need.type) {
+    case "choice": return need.choices?.includes(value) ? value : undefined;
+    case "yes_no": return value === "yes" ? true : value === "no" ? false : undefined;
+    case "number": {
+      const number = Number(value);
+      return /^-?\d+$/.test(value.trim()) && Number.isSafeInteger(number) ? number : undefined;
+    }
+    case "commit": return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value) ? value : undefined;
+    case "url": {
+      if (!/^https:\/\/[^/\s\\?#]+/i.test(value) || value.length > 2048 || /[\s\\]/.test(value) ||
+          value.split(/[/?#]/)[2]?.includes("@") || !URL.canParse(value)) return undefined;
+      return value;
+    }
+    default: return value;
+  }
+}
+
+export function StartForm({ version: v, template, submit, field, draft, onEdit, ...rest }: Props) {
+  const label = labels(template);
+  const needs = v.outline.needs;
+  const form = useAppForm({ defaultValues: draft?.start ?? { title: "", inputs: needs.map(() => "") } });
+  const group = useId();
+  const [attempted, setAttempted] = useState(false);
+  const start = form.handleSubmit(async ({ title, inputs }) => {
+    const errors: number[] = [];
+    const entries: [string, Inputs[string]][] = [];
+    needs.forEach((need, i) => {
+      const value = inputs[i] ?? "";
+      const parsed = inputValue(need, value);
+      if (parsed !== undefined) entries.push([need.name, parsed]);
+      else if (need.required || value.trim()) errors.push(i);
+    });
+    setAttempted(true);
+    if (errors.length) return;
+    await submit({ kind: "start", id: v.contract_id!, number: v.number, needs: Object.fromEntries(entries), title: title.trim() || undefined });
+  });
+  return <form onChange={() => onEdit?.({ start: form.getValues() })} className="space-y-4" onSubmit={event => void start(event)} noValidate>
+    <Label className="block space-y-2"><span>{t("Run title (optional)")}</span><Input maxLength={200} {...form.register("title")} /></Label>
+    {needs.map((need, i) => {
+      const refused = field === "/needs/" + need.name;
+      const id = group + i;
+      const value = form.watch(`inputs.${i}`) ?? "";
+      const invalid = refused || (attempted && (need.required || !!value.trim()) && inputValue(need, value) === undefined);
+      const input = { ...form.register(`inputs.${i}`), id, required: need.required, "aria-invalid": invalid,
+        "aria-describedby": invalid ? id + "-error" : undefined };
+      return <div key={need.name} className="space-y-2">
+        <Label htmlFor={id}><bdi>{label(need.about || need.name)}</bdi>{!need.required && <> · {t("Optional")}</>}</Label>
+        {need.type === "choice" || need.type === "yes_no" ? <NativeSelect {...input}>
+          <option value="">{t("Choose an option")}</option>
+          {need.type === "choice" ? need.choices?.map(c => <option key={c} value={c}>{label(c)}</option>) :
+            <><option value="yes">{t("Yes")}</option><option value="no">{t("No")}</option></>}
+        </NativeSelect> : need.type === "text" || !knownInput(need.type) ? <Textarea {...input} /> :
+          <Input {...input} type="text" inputMode={need.type === "number" ? "decimal" : undefined} />}
+        {invalid && <FieldHelp id={id + "-error"} role="alert" className="block text-stop">
+          {need.type === "commit" ? t("Paste the full 40-character or 64-character commit hash using digits 0 to 9 and lowercase letters a to f.") :
+            need.type === "url" ? t("Use an HTTPS address without spaces or sign-in details.") : t("Enter a valid value.")}
+        </FieldHelp>}
+      </div>;
+    })}
+    <Footer {...rest} label={t("Start workflow")} busy={form.formState.isSubmitting} />
+  </form>;
+}
+
+export function ApproveForm({ version: v, template, people, submit, field, draft, roleConflict, onEdit, ...rest }: Props & { people: Candidate[] }) {
+  const label = labels(template);
+  const { roles, commands } = v.outline;
+  const proven = provenPromises(v);
+  const unproven = v.promises.filter(p => !proven.includes(p));
+  const approval = v.approval?.hash === v.hash ? v.approval : undefined;
+  const form = useAppForm({ defaultValues: draft?.approve ?? {
+    roles: roles.map(r => approval?.roles[r.name]?.id ?? ""),
+    checks: commands.map(c => approval?.checks[c] ?? ""),
+  } });
+  const group = useId();
+  const [attempted, setAttempted] = useState(false);
+  const available = people.filter(p => p.eligible);
+  const fields = [
+    ...roles.map((role, i) => ({
+      name: ("roles." + i) as `roles.${number}`, title: label(role.name), help: label(role.about),
+      options: available.filter(p => role.person ? p.type === "member" : !p.supports?.includes("commands")),
+    })),
+    ...commands.map((cmd, i) => ({
+      name: ("checks." + i) as `checks.${number}`, title: t("Automated check ({{command}})", { command: cmd }),
+      help: t("Choose an agent allowed to run {{command}}.", { command: cmd }),
+      options: available.filter(p => p.type === "agent" && p.supports?.includes("commands") && p.capabilities?.includes("command:" + cmd)),
+    })),
+  ];
+  const assignments = (ids: string[]) => {
+    const picked = fields.map((f, i) => f.options.find(p => p.id === ids[i]));
+    const errors = picked.map((person, i) => {
+      const role = roles[i];
+      const command = commands[i - roles.length];
+      if (!fields[i]!.options.length) {
+        if (command) return t("No shared agent in this workspace can run {{command}}.", { command });
+        return role?.person ? t("No active workspace member is available for this role.") : t("Nobody available for this assignment.");
+      }
+      if (!person) return t("Choose an option");
+      const conflicts = role?.never?.filter(other => {
+        const q = picked[roles.findIndex(r => r.name === other)];
+        return q && (person.id === q.id || (role.apart === "owners" && (person.ownerId ?? person.id) === (q.ownerId ?? q.id)));
+      });
+      if (!conflicts?.length) return;
+      const names = conflicts.map(r => isolate(label(r))).join(", ");
+      return role?.apart === "owners"
+        ? t("Choose a different person, or an agent with a different owner, than {{roles}}.", { roles: names })
+        : t("Cannot be the same assignee as {{roles}}.", { roles: names });
+    });
+    return { picked, errors };
+  };
+  const current = assignments([...form.watch("roles"), ...form.watch("checks")]);
+  const approve = form.handleSubmit(async values => {
+    setAttempted(true);
+    const { picked, errors } = assignments([...values.roles, ...values.checks]);
+    if (errors.some(Boolean)) return;
+    const result = binding.parse({ hash: v.hash,
+      roles: Object.fromEntries(roles.map((r, i) => [r.name, { id: picked[i]!.id, type: picked[i]!.type }])),
+      checks: Object.fromEntries(commands.map((c, i) => [c, values.checks[i]])),
+    });
+    await submit({ kind: "approve", id: v.contract_id!, number: v.number, binding: result });
+  });
+  return <form onChange={() => onEdit?.({ approve: form.getValues() })} className="space-y-4" onSubmit={event => void approve(event)} noValidate>
+    <p className="type-body">{t("Choose who handles each role when a member starts this version. Approving lets members start new runs, and nothing runs yet.")}</p>
+    {fields.map(({ name, title, help, options }, i) => {
+      const refused = field === (i < roles.length ? "/roles/" + roles[i]!.name : "/checks/" + commands[i - roles.length]);
+      const person = current.picked[i];
+      const id = group + i;
+      const error = refused ? (roleConflict ? t("Choose someone independent of the other role.") : t("Enter a valid value."))
+        : (attempted || !options.length) && current.errors[i];
+      return <div key={name} className="space-y-1.5">
+        <Label htmlFor={id} className="block text-foreground"><bdi>{title}</bdi></Label>
+        <FieldHelp id={id + "-help"} className="block"><bdi>{help}</bdi></FieldHelp>
+        <NativeSelect id={id} required disabled={!options.length} {...form.register(name)} aria-invalid={!!error}
+          aria-describedby={[id + "-help", person?.owner && id + "-owner", error && id + "-error"].filter(Boolean).join(" ")}>
+          <option value="">{t("Choose an option")}</option>
+          {options.map(p => <option key={p.id} value={p.id}>{nameOf(people, p)}</option>)}
+        </NativeSelect>
+        {person?.owner && <FieldHelp id={id + "-owner"} className="block text-faint">{t("Owned by {{name}}", { name: isolate(person.owner) })}</FieldHelp>}
+        {error && <FieldHelp id={id + "-error"} role="alert" className="block text-stop">{error}</FieldHelp>}
+      </div>;
+    })}
+    {!!unproven.length && <div className="space-y-1">
+      <p className="type-body-strong">{t("Promises not proven · {{total}}", { total: unproven.length })}</p>
+      <ul className="list-disc pl-5">{unproven.map(p => <li key={p.id}><bdi>{p.text}</bdi></li>)}</ul>
+    </div>}
+    <Footer {...rest} label={t("Approve version")} disabled={fields.some(f => !f.options.length)} busy={form.formState.isSubmitting} />
+  </form>;
+}

@@ -23,7 +23,7 @@ import {
 import { configuredBilling } from "@/lib/service-insights-compat";
 import { appI18n } from "@/i18n";
 import { api } from "@/lib/api-client";
-import { billingRow } from "@/test/billing-fixture";
+import { billingRow, billingUsage } from "@/test/billing-fixture";
 import { ServiceConnectionTable } from "./service-connection-table";
 
 vi.mock("@tanstack/react-router", () => ({
@@ -192,6 +192,21 @@ afterEach(async () => {
 });
 
 describe("service card billing and caller details", () => {
+  it("keeps offsetting wallet and grant amounts visible without percentages", async () => {
+    const usage = billingUsage([billingRow({
+      service_slug: connection.slug, metric: "sandbox_cpu_millis_seconds",
+      wallet_credits: "-2", grant_credits: "2", estimated_credits: "0",
+    })]);
+    vi.spyOn(api, "get").mockImplementation(async (path) =>
+      String(path).startsWith("/billing/usage") ? usage : {},
+    );
+    mount();
+    await userEvent.click(screen.getByRole("button", { name: "Billing for Team OpenAI" }));
+    const panel = screen.getByRole("region", { name: "Usage history" });
+    expect(await within(panel).findByText("-2")).toBeVisible();
+    expect(panel).not.toHaveTextContent(/Nothing from your wallet|%|No usage recorded/);
+  });
+
   it("includes retained and permanent rows in the Last 90 days call count", async () => {
     const recent = billingRow({ service_slug: connection.slug, events: 2, api_key_id: "key", api_key_name: "Recent agent", detail_retained: true });
     const older = billingRow({ service_slug: connection.slug, events: 3, detail_retained: false });

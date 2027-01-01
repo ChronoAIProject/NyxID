@@ -16,6 +16,7 @@ export function AnswerCard({ scope, answer, onResult }: { scope: Scope; answer: 
     const result = outcome === "sent" ? t("Your answer was sent to the workspace.")
       : outcome === "settled" ? t("This question was already answered or canceled.")
       : outcome === "changed" ? t("The question changed. Check the current question in Workspaces.")
+      : outcome === "person_required" ? t("Please answer this question on the workspace page.")
       : outcome === "refused" ? t("The workspace did not accept this answer.")
       : null;
     if (result) onResult(result);

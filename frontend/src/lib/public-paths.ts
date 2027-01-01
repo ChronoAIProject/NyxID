@@ -22,6 +22,7 @@ export function isPublicPath(path: string): boolean {
       "/contact",
     ].includes(websitePath) ||
     /^\/solutions\/[^/]+$/.test(websitePath) ||
+    /^\/credits\/offers\/[^/]+$/.test(websitePath) ||
     path === "/activity" ||
     path === "/activity/" ||
     path === "/login" ||

@@ -33,6 +33,7 @@ enum ToolActivityText {
     "nyx__connect_service": Forms(running: "Preparing a connection link", done: "Prepared a connection link"),
     "nyx__wait_for_connection": Forms(running: "Waiting for the connection", done: "Waited for the connection"),
     "nyx__call_tool": Forms(running: "Calling a tool", done: "Called a tool"),
+    "nyx__run_code": Forms(running: "Running a program", done: "Ran a program"),
     "nyx__ssh_exec": Forms(running: "Running an SSH command", done: "Ran an SSH command"),
     "nyx__ssh_list_services": Forms(running: "Listing SSH services", done: "Listed SSH services"),
   ]

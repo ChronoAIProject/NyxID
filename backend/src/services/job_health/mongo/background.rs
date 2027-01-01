@@ -69,6 +69,7 @@ workers! {
     FundingLinks => "funding_links",
     WalletDiscovery => "wallet_discovery",
     WalletRefresh => "wallet_refresh",
+    SandboxStanding => "sandbox_standing",
     SandboxValidation => "sandbox_validation",
     LiveGroupResolution => "live_group_resolution",
     PlatformManager => "platform_manager",

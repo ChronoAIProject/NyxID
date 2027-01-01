@@ -9,8 +9,8 @@ use guild_client::contract::{
         UpdateWorkspaceLimits, WorkspaceLimits,
     },
     ids::{
-        AgentId, AskId, CommentId, DepartmentId, GuidanceId, MemberId, RunId, RuntimeId,
-        WorkItemId, WorkspaceId,
+        AgentId, AskId, CommentId, ContractId, DepartmentId, GuidanceId, MemberId, RunId,
+        RuntimeId, WorkItemId, WorkspaceId,
     },
     lifecycle::Status,
     operation::{EventOrder, Method, OPERATIONS, Repeat},
@@ -59,6 +59,7 @@ pub(super) mod roles;
 mod search;
 pub(super) mod starts;
 mod switches;
+mod workflows;
 pub(crate) use search::Search;
 
 const PAGE_SIZE: usize = 30;
@@ -99,6 +100,8 @@ impl From<AppError> for Error {
 
 #[derive(Clone, Copy)]
 enum ResponseContext {
+    Workflow,
+    Answer,
     WorkStats,
     SetReview,
     Copy,
@@ -121,6 +124,33 @@ impl Error {
         let Ok(problem) = parse::<Problem>(bytes) else {
             return fallback;
         };
+        if status == StatusCode::CONFLICT
+            && problem.code == "not_independent"
+            && matches!(context, Some(ResponseContext::Workflow))
+            && let Some(field) = problem
+                .errors
+                .iter()
+                .find(|e| e.field.starts_with("/roles/") && workflows::field(&e.field))
+        {
+            return Self::RequestBody {
+                path: field.field.clone(),
+                reason: "not_independent",
+                expected: Value::Null,
+            };
+        }
+        if matches!(status.as_u16(), 400 | 422)
+            && let Some(field) = problem.errors.iter().find(|e| match context {
+                Some(ResponseContext::Workflow) => workflows::field(&e.field),
+                Some(ResponseContext::Answer) => e.field == "/answer/text",
+                _ => false,
+            })
+        {
+            return Self::RequestBody {
+                path: field.field.clone(),
+                reason: "invalid_value",
+                expected: Value::Null,
+            };
+        }
         if matches!(status.as_u16(), 400 | 422)
             && let Some(e) = problem
                 .errors
@@ -147,7 +177,9 @@ impl Error {
                 .any(|e| e.field == "/review" || e.field.starts_with("/review/"))
         {
             return match source {
-                ResponseContext::WorkStats => fallback,
+                ResponseContext::WorkStats
+                | ResponseContext::Workflow
+                | ResponseContext::Answer => fallback,
                 ResponseContext::SetReview => Self::Reason(status, "reviewer_unavailable"),
                 ResponseContext::Copy => {
                     Self::Reason(StatusCode::BAD_REQUEST, "copy_reviewer_unavailable")
@@ -251,11 +283,15 @@ enum View {
     Messages,
     Questions,
     Invitations,
+    #[serde(untagged)]
+    Workflow(workflows::View),
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Read {
+    contract: Option<ContractId>,
+    number: Option<u32>,
     q: Option<String>,
     status: Option<Status>,
     from_comment_id: Option<CommentId>,
@@ -300,6 +336,9 @@ impl Change {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    Workflow {
+        command: Box<workflows::Command>,
+    },
     LinkAgentKey {
         agent: AgentId,
         key_id: Uuid,
@@ -501,7 +540,7 @@ impl From<Assignment> for Assignee {
     fn from(value: Assignment) -> Self {
         match value {
             Assignment::Agent(id) => Self::Agent(id),
-            Assignment::Department(id) => Self::Department(id),
+            Assignment::Department(id) => Self::from(id),
         }
     }
 }
@@ -567,6 +606,7 @@ impl DepartmentFields {
     fn create(self) -> Result<CreateDepartment> {
         let fields = self.update()?;
         Ok(CreateDepartment {
+            roles: vec![],
             external_id: None,
             name: fields.name.ok_or(Error::Invalid)?,
             description: fields.description.unwrap_or_default(),
@@ -672,6 +712,8 @@ struct Switch {
 
 #[derive(Deserialize, Serialize)]
 struct Agent {
+    #[serde(default, skip_serializing)]
+    supports: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     removed: Option<AgentRemoval>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -715,6 +757,8 @@ struct Department {
 
 #[derive(Deserialize, Serialize)]
 struct Member {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effective_role: Option<Role>,
     id: MemberId,
     display_name: String,
     active: bool,
@@ -729,6 +773,10 @@ struct Connection {
 
 #[derive(Deserialize, Serialize)]
 struct Item {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contract: Option<guild_client::contract::contracts::WorkItemContract>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step: Option<guild_client::contract::contracts::WorkItemStep>,
     #[serde(skip_serializing_if = "Option::is_none")]
     unclaimed_until: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -810,7 +858,7 @@ impl Serialize for ItemReview {
         match &self.review {
             ReviewPolicy::None => json!({}),
             ReviewPolicy::Unknown => json!({"unknown_review":true}),
-            ReviewPolicy::Leader => {
+            ReviewPolicy::Leader { .. } => {
                 json!({"leader_review":true,"revisions_requested":self.revisions_requested})
             }
             ReviewPolicy::Reviewer { reviewer } => {
@@ -1131,6 +1179,7 @@ fn transport_reason(error: &reqwest::Error) -> &'static str {
 }
 
 pub(super) enum Resource<'a> {
+    Contract(&'a ContractId, Option<u32>),
     Trigger(&'a guild_client::contract::ids::TriggerId),
     Subject(Uuid),
     Erasure(&'a guild_client::contract::ids::ErasureId),
@@ -1165,6 +1214,11 @@ pub(super) fn call(
         segments.pop_if_empty();
         for part in op.path.trim_start_matches('/').split('/') {
             let segment = match (part, &resource) {
+                ("{contract_id}", Some(Resource::Contract(id, _))) => id.as_str(),
+                ("{number}", Some(Resource::Contract(_, Some(number)))) if *number > 0 => {
+                    segments.push(&number.to_string());
+                    continue;
+                }
                 ("{erasure_id}", Some(Resource::Erasure(id))) => id.as_str(),
                 ("{workspace_id}", _) => ws.ok_or(Error::Invalid)?.as_str(),
                 ("{work_item_id}", Some(Resource::Item(id))) => id.as_str(),
@@ -1214,7 +1268,11 @@ pub(super) fn call(
         (Method::Delete, Repeat::Natural)
             if matches!(
                 name,
-                "removeMember" | "deleteTrigger" | "removeAgentKey" | "archiveAgent"
+                "removeMember"
+                    | "deleteTrigger"
+                    | "removeAgentKey"
+                    | "archiveAgent"
+                    | "revokeContractApproval"
             ) =>
         {
             config.http.delete(url)
@@ -1230,7 +1288,7 @@ pub(super) fn call(
         (Method::Put, Repeat::Natural)
             if matches!(
                 name,
-                "putMember" | "putConnection" | "putAgent" | "putAgentKey"
+                "putMember" | "putConnection" | "putAgent" | "putAgentKey" | "approveContract"
             ) =>
         {
             config.http.put(url)
@@ -1713,6 +1771,12 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     {
         return Err(Error::Invalid);
     }
+    if let View::Workflow(view) = query.view {
+        return Box::pin(workflows::read(state, person, view, query)).await;
+    }
+    if query.contract.is_some() || query.number.is_some() {
+        return Err(Error::Invalid);
+    }
     let discussion = matches!(query.view, View::Comments) && query.item.is_some();
     if (query.from_comment_id.is_some() && !discussion)
         || (query.q.is_some()
@@ -1755,6 +1819,8 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         return Box::pin(activity::read(state, person, query)).await;
     }
     let Read {
+        contract: None,
+        number: None,
         q,
         status,
         from_comment_id,
@@ -1886,7 +1952,8 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             }
             return Box::pin(leave::review(state, person, workspace, proposal, None)).await;
         }
-        View::Computer
+        View::Workflow(_)
+        | View::Computer
         | View::AgentKeys
         | View::Activity
         | View::Usage
@@ -1977,7 +2044,8 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         _ => None,
     };
     let mut page = match view {
-        View::Computer
+        View::Workflow(_)
+        | View::Computer
         | View::AgentKeys
         | View::Activity
         | View::Usage
@@ -2314,7 +2382,11 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
     let directed =
         matches!(&action,Action::Comment{mentioned_agents,..} if !mentioned_agents.is_empty());
     let creating = matches!(action, Action::Create { .. });
-    let review = matches!(action, Action::SetReview { .. }).then_some(ResponseContext::SetReview);
+    let review = match action {
+        Action::SetReview { .. } => Some(ResponseContext::SetReview),
+        Action::Answer { .. } => Some(ResponseContext::Answer),
+        _ => None,
+    };
     let restore = matches!(action, Action::RestoreAgent { .. });
     let coordinator = matches!(
         action,
@@ -2324,6 +2396,16 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
         }
     );
     let (mut request, body) = match action {
+        Action::Workflow { command } => {
+            return Box::pin(workflows::change(
+                state,
+                person,
+                ws.ok_or(Error::Invalid)?,
+                key,
+                *command,
+            ))
+            .await;
+        }
         Action::LinkAgentKey { agent, key_id } => {
             return Box::pin(computer::keys::change(
                 state,
@@ -2688,6 +2770,7 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 None => Owner::Person(person.user.to_string()),
             };
             let body = value(CreateWorkspace {
+                questions_to_people: None,
                 external_id: None,
                 organization_access: access.map(Into::into),
                 owner,

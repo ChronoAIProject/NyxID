@@ -280,6 +280,150 @@ async fn unrelated_custom_singletons_do_not_compete() {
 }
 
 #[tokio::test]
+async fn implicit_personal_success_defers_organization_inventory_until_needed() {
+    use mongodb::event::{EventHandler, command::CommandEvent};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let mut f = orchestrator_fixture("implicit_inventory").await;
+    let c = catalog(&f).await;
+    let owner = org(&f).await;
+    let personal = connection(&f, &f.owner, "personal", Some(&c)).await;
+    let fallback = connection(&f, &owner, "organization", Some(&c)).await;
+    let scans = Arc::new(AtomicUsize::new(0));
+    let observed = scans.clone();
+    let mut options =
+        mongodb::options::ClientOptions::parse(test_utils::selected_test_database_uri())
+            .await
+            .unwrap();
+    options.command_event_handler = Some(EventHandler::callback(move |event| {
+        if let CommandEvent::Started(event) = event
+            && event.command.get_str("find") == Ok("user_services")
+            && let Ok(filter) = event.command.get_document("filter")
+            && filter.get_str("user_id") == Ok(owner.as_str())
+            && filter.contains_key("catalog_service_id")
+        {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    f.state.db = mongodb::Client::with_options(options)
+        .unwrap()
+        .database(f.state.db.name());
+    let mut auth = f.auth.clone();
+    auth.assistant_chat = Some(Arc::new(f.chat.clone()));
+    let resolve = async || {
+        Box::pin(resolution::resolve_implicit_for_request(
+            &f.state, &auth, &c, None,
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .user_service_id
+    };
+    assert_eq!(resolve().await, personal);
+    assert_eq!(scans.load(Ordering::SeqCst), 0);
+    f.state
+        .db
+        .collection::<Document>("user_services")
+        .update_one(doc! {"_id": &personal}, doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    assert_eq!(resolve().await, fallback);
+    assert_eq!(scans.load(Ordering::SeqCst), 1);
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn personal_priority_stops_only_at_an_eligible_target() {
+    use mongodb::event::{EventHandler, command::CommandEvent};
+    use std::sync::{Arc, Mutex};
+    let reads = Arc::new(Mutex::new([0_u32; 2]));
+    let observed = reads.clone();
+    let db = test_utils::connect_transaction_test_database_with_command_handler(
+        "priority_discovery",
+        EventHandler::callback(move |event| {
+            if let CommandEvent::Started(event) = event {
+                match event.command.get_str("find") {
+                    Ok("org_memberships") => observed.lock().unwrap()[0] += 1,
+                    Ok("service_preferences") => observed.lock().unwrap()[1] += 1,
+                    _ => {}
+                }
+            }
+        }),
+    )
+    .await;
+    db.collection("users")
+        .insert_one(test_utils::test_user("org", UserType::Org))
+        .await
+        .unwrap();
+    db.collection("org_memberships")
+        .insert_one(test_utils::test_membership(
+            "org",
+            "me",
+            OrgRole::Admin,
+            None,
+        ))
+        .await
+        .unwrap();
+    let service = |id: &str, owner: &str| {
+        test_utils::test_user_service(id, owner, id, "endpoint", Some("catalog"), None)
+    };
+    let a = service("a", "me");
+    let b = service("b", "me");
+    let org = service("o", "org");
+    let services = db.collection::<UserService>("user_services");
+    services
+        .insert_many([a.clone(), org.clone()])
+        .await
+        .unwrap();
+    db.collection::<Document>("service_preferences").insert_one(doc! {
+        "_id":"me","ordered":["o","b","a"],"created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
+    }).await.unwrap();
+    let discover = async |target: &UserService, exclude: &str| {
+        *reads.lock().unwrap() = [0, 0];
+        let rows = resolution::priority_candidates(&db, "me", target, |row| row.id != exclude)
+            .await
+            .unwrap();
+        let ids = rows.into_iter().map(|row| row.id).collect::<Vec<_>>();
+        (ids, *reads.lock().unwrap())
+    };
+    let expected = |ids: &[&str], counts| {
+        (
+            ids.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+            counts,
+        )
+    };
+    // Counters cover membership discovery and saved order respectively.
+    assert_eq!(discover(&a, "").await, expected(&["a"], [0, 0]));
+    assert_eq!(discover(&b, "").await, expected(&["a", "o"], [1, 0]));
+    services.insert_one(b.clone()).await.unwrap();
+    assert_eq!(discover(&a, "").await, expected(&["b", "a"], [0, 1]));
+    assert_eq!(discover(&a, "a").await, expected(&["b", "o"], [1, 0]));
+    assert_eq!(discover(&org, "").await, expected(&["b", "a", "o"], [1, 1]));
+    *reads.lock().unwrap() = [0, 0];
+    let mut reversed = vec![org.clone(), a.clone()];
+    resolution::order_candidates(&db, "me", &mut reversed, None)
+        .await
+        .unwrap();
+    assert_eq!(reversed[0].id, a.id);
+    for id in ["a", "o", "missing"] {
+        let mut rows = vec![org.clone(), a.clone(), b.clone()];
+        resolution::order_candidates(&db, "me", &mut rows, Some(id))
+            .await
+            .unwrap();
+        if id == "missing" {
+            assert!(rows.is_empty());
+        } else {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].id, id);
+        }
+    }
+    assert_eq!(*reads.lock().unwrap(), [0, 0]);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn saved_priority_and_human_selection_are_enforced_before_org_consent() {
     let f = orchestrator_fixture("execution_preference").await;
     let c = catalog(&f).await;

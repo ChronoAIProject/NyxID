@@ -1745,6 +1745,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::admin_sandbox_rates::list).post(handlers::admin_sandbox_rates::publish),
         )
         .route(
+            "/billing/sandbox-usage/summary",
+            get(handlers::admin_billing::sandbox_usage_summary),
+        )
+        .route(
             "/billing/overview",
             get(handlers::admin_billing::get_overview),
         )
@@ -1761,6 +1765,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::admin_billing::get_service)
                 .put(handlers::admin_billing::update_service_billing),
         )
+        .merge(handlers::billing_offers::admin_routes())
         .route(
             "/credits/allocations/summary",
             get(handlers::billing_credits::allocation_summary),
@@ -2438,6 +2443,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::billing::invoice_pdf),
         )
         .route("/benefits", get(handlers::billing_benefits::get))
+        .merge(handlers::billing_offers::public_routes())
         .route("/grants", get(handlers::billing_credits::user_list_grants))
         .route(
             "/allowances",
@@ -3472,6 +3478,34 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::assistant_key_request::review)
                 .post(handlers::assistant_key_request::issue)
                 .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/nyxagent/workspaces/cma-creations",
+            get(handlers::assistant_workspaces::creation_options)
+                .post(handlers::assistant_workspaces::creation_confirm)
+                .layer(DefaultBodyLimit::max(65536)),
+        )
+        .route(
+            "/nyxagent/workspaces/cma-creations/places",
+            get(handlers::assistant_workspaces::creation_places),
+        )
+        .route(
+            "/nyxagent/workspaces/cma-creations/jobs",
+            get(handlers::assistant_workspaces::creation_jobs),
+        )
+        .route(
+            "/nyxagent/workspaces/cma-creations/{id}",
+            get(handlers::assistant_workspaces::creation_get),
+        )
+        .route(
+            "/nyxagent/workspaces/cma-creations/{id}/cancel",
+            post(handlers::assistant_workspaces::creation_cancel).layer(DefaultBodyLimit::max(64)),
+        )
+        .route(
+            "/nyxagent/workspaces/cma-creations/{id}/review",
+            get(handlers::assistant_workspaces::creation_review)
+                .post(handlers::assistant_workspaces::creation_accept)
+                .layer(DefaultBodyLimit::max(1024)),
         )
         .route(
             "/nyxagent/workspaces/cma-agents",
