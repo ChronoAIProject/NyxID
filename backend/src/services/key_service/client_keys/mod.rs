@@ -478,8 +478,8 @@ async fn end(db: &Database, tx: &mut ClientSession, key: &ApiKey) -> AppResult<D
     ownership(&ended)?.ended_at.ok_or_else(inconsistent)
 }
 
-/// Called inside the ordinary owner delete/rotation transaction too. Walk
-/// pending successors only. A confirmed successor has its own lifetime.
+/// Owner deletion and rotation also enter here. Read confirmation in the
+/// transaction that stopped the key, even when the caller read it earlier.
 pub(super) async fn finish_deactivation(
     db: &Database,
     user: &str,
@@ -487,56 +487,87 @@ pub(super) async fn finish_deactivation(
     rotated: bool,
     tx: &mut ClientSession,
 ) -> AppResult<()> {
-    let mut current = id.to_owned();
+    let root = db
+        .collection::<ApiKey>(API_KEYS)
+        .find_one(doc! {"_id":id, "user_id":user})
+        .session(&mut *tx)
+        .await?
+        .ok_or_else(inconsistent)?;
     let at = bson::DateTime::now();
-    loop {
+    let mut keys = vec![root];
+    while let Some(key) = keys.pop() {
+        let own = ownership(&key)?;
+        if key.id != id {
+            deactivate_related(db, user, &key.id, tx).await?;
+        }
         key_mutations::update_one(
             db,
-            doc! {"_id":&current,"user_id":user,"client_ownership.ended_at":null},
+            doc! {"_id":&key.id,"user_id":user,"client_ownership.ended_at":null},
             doc! {"$set":{"client_ownership.ended_at":at}},
             Some(&mut *tx),
         )
         .await?;
-        if !rotated || current != id {
+        if !rotated || key.id != id {
             approval_service::edit_personal_memberships(
                 db,
                 user,
                 user,
-                &current,
+                &key.id,
                 Membership::End,
                 tx,
             )
             .await?;
         }
-        let Some(next) = latest(db, tx, &current).await? else {
-            break;
-        };
-        if !next.is_active || ownership(&next)?.confirmed_at.is_some() {
-            break;
+        // Only a confirmed key retires its older keys in grace. In the
+        // other direction, a confirmed successor has its own lifetime.
+        if own.confirmed_at.is_some()
+            && let Some(old_id) = &own.predecessor_id
+        {
+            let old = predecessor(db, tx, &key, old_id).await?;
+            if old.is_active {
+                keys.push(old);
+            }
         }
-        current = next.id;
-        deactivate_one(
-            db,
-            user,
-            &current,
-            None,
-            &doc! {"_id":&current,"user_id":user},
-            None,
-            tx,
-        )
-        .await?;
-        crate::services::assistant_agent_credential_service::invalidate_for_key(
-            db,
-            user,
-            &current,
-            Some(&mut *tx),
-        )
-        .await?;
-        db.collection::<AgentServiceBinding>(AGENT_BINDINGS)
-            .delete_many(doc! {"api_key_id":&current,"user_id":user})
-            .session(&mut *tx)
-            .await?;
+        if let Some(next) = latest(db, tx, &key.id).await?
+            && next.is_active
+            && ownership(&next)?.confirmed_at.is_none()
+        {
+            if next.user_id != user || ownership(&next)?.client_id != own.client_id {
+                return Err(inconsistent());
+            }
+            keys.push(next);
+        }
     }
+    Ok(())
+}
+
+async fn deactivate_related(
+    db: &Database,
+    user: &str,
+    id: &str,
+    tx: &mut ClientSession,
+) -> AppResult<()> {
+    deactivate_one(
+        db,
+        user,
+        id,
+        None,
+        &doc! {"_id":id,"user_id":user},
+        None,
+        tx,
+    )
+    .await?;
+    crate::services::assistant_agent_credential_service::invalidate_for_key(
+        db,
+        user,
+        id,
+        Some(&mut *tx),
+    )
+    .await?;
+    db.collection::<AgentServiceBinding>(AGENT_BINDINGS)
+        .delete_many(doc! {"api_key_id":id,"user_id":user})
+        .session(tx)
+        .await?;
     Ok(())
 }
 

@@ -584,6 +584,10 @@ key details does not count as use.
 ends any unconfirmed successor. This works after expiry and needs no
 consent. Repeating the call returns the same time.
 
+Ending a confirmed key also ends its predecessor during the overlap.
+This applies when the person deletes or rotates the key and when the app
+ends it. Ending an unconfirmed key leaves its predecessor alone.
+
 **Withdrawing consent ends every key the app created for that person
 and all their child credentials immediately.** A request already in
 progress may finish. An app that needs to stop a running response should

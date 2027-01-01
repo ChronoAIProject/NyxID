@@ -584,3 +584,74 @@ async fn bulk_withdrawal_does_not_depend_on_an_event_receiver() {
     f.active(0).await;
     f.db.drop().await.unwrap();
 }
+
+async fn overlapping_keys() -> (Fixture, String) {
+    let f = Fixture::new().await;
+    let (id, secret) = issued(f.renew(1).await);
+    validate_api_key(&f.db, &secret).await.unwrap();
+    f.active(2).await;
+    (f, id)
+}
+
+async fn assert_overlap_ended(f: &Fixture, id: &str) {
+    f.active(0).await;
+    for key in [f.old.id.as_str(), id] {
+        let row = f.row(key).await;
+        assert!(!row.is_active);
+        assert!(ownership(&row).unwrap().ended_at.is_some());
+    }
+}
+
+#[tokio::test]
+async fn client_end_stops_confirmed_key_and_predecessor_in_grace() {
+    let (f, id) = overlapping_keys().await;
+    assert!(matches!(
+        f.call(Operation::End(id.clone())).await,
+        Reply::Ended(_)
+    ));
+    assert_overlap_ended(&f, &id).await;
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn personal_delete_stops_confirmed_key_and_predecessor_in_grace() {
+    let (f, id) = overlapping_keys().await;
+    delete_api_key(&f.db, &f.user, &id).await.unwrap();
+    assert_overlap_ended(&f, &id).await;
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn personal_rotation_ends_overlap_and_keeps_only_the_personal_key() {
+    let (f, id) = overlapping_keys().await;
+    let personal = rotate_api_key(&f.db, &Arc::new(test_encryption_keys()), &f.user, &id)
+        .await
+        .unwrap();
+    assert_overlap_ended(&f, &id).await;
+    let row = f.row(&personal.id).await;
+    assert!(row.is_active && row.client_ownership.is_none());
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn consent_withdrawal_stops_both_keys_in_grace() {
+    let (f, id) = overlapping_keys().await;
+    consent_service::revoke_consent(&f.db, &f.user, &f.client.id)
+        .await
+        .unwrap();
+    assert_overlap_ended(&f, &id).await;
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn ending_unconfirmed_successor_preserves_predecessor_and_its_expiry() {
+    let f = Fixture::new().await;
+    let expiry = f.row(&f.old.id).await.expires_at;
+    let (id, _) = issued(f.renew(1).await);
+    assert!(matches!(f.call(Operation::End(id)).await, Reply::Ended(_)));
+    let old = f.row(&f.old.id).await;
+    assert!(old.is_active);
+    assert_eq!(old.expires_at, expiry);
+    issued(f.renew(2).await);
+    f.db.drop().await.unwrap();
+}
