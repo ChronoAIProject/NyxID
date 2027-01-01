@@ -388,3 +388,99 @@ async fn rate_limited_429_shares_the_window_and_returns_retry_after() {
         .await;
     f.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn renewal_201_preserves_inactive_and_removed_entries_but_checks_only_live_services() {
+    use crate::services::api_key_mutation_service;
+    use crate::test_utils::test_user_service;
+
+    let f = Fixture::new().await;
+    let state = test_app_state(f.db.clone());
+    let off = Uuid::new_v4().to_string();
+    let removed = Uuid::new_v4().to_string();
+    let services = vec![off.clone(), f.service.clone(), removed.clone()];
+    let nodes = vec![Uuid::new_v4().to_string()];
+    let inventory = f.db.collection::<UserService>(USER_SERVICES);
+    inventory
+        .insert_many([
+            test_user_service(&off, &f.user, "off", "off", None, None),
+            test_user_service(&removed, &f.user, "removed", "removed", None, None),
+        ])
+        .await
+        .unwrap();
+    api_key_mutation_service::update_one(
+        &f.db,
+        doc! {"_id": &f.old.id},
+        doc! {"$set":{"allowed_service_ids":&services, "allowed_node_ids":&nodes}},
+        None,
+    )
+    .await
+    .unwrap();
+    inventory
+        .update_one(doc! {"_id":&off}, doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    inventory.delete_one(doc! {"_id":&removed}).await.unwrap();
+
+    // Creation still requires every requested entry, even with full consent.
+    consent_service::grant_consent_with_services(
+        &f.db,
+        &f.user,
+        &f.client.id,
+        "openid proxy",
+        Some(services.clone()),
+    )
+    .await
+    .unwrap();
+    let mut input = request(&f, &personal(&state, &f, &services), 1);
+    input.allowed_service_ids = services.clone();
+    post(&state, &f, input, StatusCode::BAD_REQUEST).await;
+
+    let attempt = || {
+        renew(
+            State(state.clone()),
+            headers(&f),
+            Path(f.old.id.clone()),
+            Ok(Json(Attempt { attempt: 1 })),
+        )
+    };
+    consent_service::grant_consent_with_services(
+        &f.db,
+        &f.user,
+        &f.client.id,
+        "openid proxy",
+        Some(vec![]),
+    )
+    .await
+    .unwrap();
+    let denied = read(attempt().await, StatusCode::CONFLICT).await;
+    assert_eq!(
+        denied,
+        json!({"error":"consent_required", "services":[f.service]})
+    );
+    consent_service::grant_consent_with_services(
+        &f.db,
+        &f.user,
+        &f.client.id,
+        "openid proxy",
+        Some(vec![f.service.clone()]),
+    )
+    .await
+    .unwrap();
+    let issued = read(attempt().await, StatusCode::CREATED).await;
+    let id = issued["key_id"].as_str().unwrap();
+    let key =
+        f.db.collection::<ApiKey>(API_KEYS)
+            .find_one(doc! {"_id":id})
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(key.allowed_service_ids, services);
+    assert_eq!(key.allowed_node_ids, nodes);
+    read(
+        confirm(State(state.clone()), headers(&f), Path(id.to_owned())).await,
+        StatusCode::OK,
+    )
+    .await;
+    f.db.drop().await.unwrap();
+}

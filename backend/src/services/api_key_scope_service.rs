@@ -476,51 +476,69 @@ pub async fn validate_service_ids_with_session(
     session: &mut ClientSession,
 ) -> AppResult<()> {
     for service_id in service_ids {
-        let service =
-            crate::services::service_history::collection::<UserService>(db, USER_SERVICES)
-                .find_one(doc! { "_id": service_id, "is_active": true })
-                .session(&mut *session)
-                .await?
-                .ok_or_else(|| service_scope_error(service_id))?;
-
-        match authorization {
-            ScopeAuthorization::ActorPermissions { actor_user_id }
-                if actor_user_id == key_owner_user_id =>
-            {
-                let access = resolve_owner_access_with_session(
-                    db,
-                    actor_user_id,
-                    &service.user_id,
-                    &mut *session,
-                )
-                .await?;
-                if !actor_can_scope_service(&access, service_id) {
-                    return Err(service_scope_error(service_id));
-                }
-            }
-            ScopeAuthorization::ActorPermissions { actor_user_id } => {
-                let access = resolve_owner_access_with_session(
-                    db,
-                    actor_user_id,
-                    key_owner_user_id,
-                    &mut *session,
-                )
-                .await?;
-                if service.user_id != key_owner_user_id
-                    || !access.can_write()
-                    || !access.allows_resource(service_id)
-                {
-                    return Err(service_scope_error(service_id));
-                }
-            }
-            ScopeAuthorization::OwnerOnly => {
-                if service.user_id != key_owner_user_id {
-                    return Err(service_scope_error(service_id));
-                }
-            }
+        if !validate_active_service(db, key_owner_user_id, service_id, authorization, session)
+            .await?
+        {
+            return Err(service_scope_error(service_id));
         }
     }
     Ok(())
+}
+
+// Only an absent or inactive service returns false. Denied access is an error.
+async fn validate_active_service(
+    db: &mongodb::Database,
+    key_owner_user_id: &str,
+    service_id: &str,
+    authorization: ScopeAuthorization<'_>,
+    session: &mut ClientSession,
+) -> AppResult<bool> {
+    let Some(service) =
+        crate::services::service_history::collection::<UserService>(db, USER_SERVICES)
+            .find_one(doc! { "_id": service_id, "is_active": true })
+            .session(&mut *session)
+            .await?
+    else {
+        return Ok(false);
+    };
+
+    match authorization {
+        ScopeAuthorization::ActorPermissions { actor_user_id }
+            if actor_user_id == key_owner_user_id =>
+        {
+            let access = resolve_owner_access_with_session(
+                db,
+                actor_user_id,
+                &service.user_id,
+                &mut *session,
+            )
+            .await?;
+            if !actor_can_scope_service(&access, service_id) {
+                return Err(service_scope_error(service_id));
+            }
+        }
+        ScopeAuthorization::ActorPermissions { actor_user_id } => {
+            let access = resolve_owner_access_with_session(
+                db,
+                actor_user_id,
+                key_owner_user_id,
+                &mut *session,
+            )
+            .await?;
+            if service.user_id != key_owner_user_id
+                || !access.can_write()
+                || !access.allows_resource(service_id)
+            {
+                return Err(service_scope_error(service_id));
+            }
+        }
+        ScopeAuthorization::OwnerOnly => {
+            if service.user_id != key_owner_user_id {
+                return Err(service_scope_error(service_id));
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Transaction-scoped counterpart of [`validate_node_ids`].
@@ -532,48 +550,82 @@ pub async fn validate_node_ids_with_session(
     session: &mut ClientSession,
 ) -> AppResult<()> {
     for node_id in node_ids {
-        let node = db
-            .collection::<Node>(NODES)
-            .find_one(doc! { "_id": node_id, "is_active": true })
-            .session(&mut *session)
-            .await?
-            .ok_or_else(|| node_scope_error(node_id))?;
-
-        match authorization {
-            ScopeAuthorization::ActorPermissions { actor_user_id }
-                if actor_user_id == key_owner_user_id =>
-            {
-                let access = resolve_owner_access_with_session(
-                    db,
-                    actor_user_id,
-                    &node.user_id,
-                    &mut *session,
-                )
-                .await?;
-                if !node_service::node_access_can_read(&access) {
-                    return Err(node_scope_error(node_id));
-                }
-            }
-            ScopeAuthorization::ActorPermissions { actor_user_id } => {
-                let access = resolve_owner_access_with_session(
-                    db,
-                    actor_user_id,
-                    key_owner_user_id,
-                    &mut *session,
-                )
-                .await?;
-                if node.user_id != key_owner_user_id || !access.can_write() {
-                    return Err(node_scope_error(node_id));
-                }
-            }
-            ScopeAuthorization::OwnerOnly => {
-                if node.user_id != key_owner_user_id {
-                    return Err(node_scope_error(node_id));
-                }
-            }
+        if !validate_active_node(db, key_owner_user_id, node_id, authorization, session).await? {
+            return Err(node_scope_error(node_id));
         }
     }
     Ok(())
+}
+
+// Only an absent or inactive node returns false. Denied access is an error.
+async fn validate_active_node(
+    db: &mongodb::Database,
+    key_owner_user_id: &str,
+    node_id: &str,
+    authorization: ScopeAuthorization<'_>,
+    session: &mut ClientSession,
+) -> AppResult<bool> {
+    let Some(node) = db
+        .collection::<Node>(NODES)
+        .find_one(doc! { "_id": node_id, "is_active": true })
+        .session(&mut *session)
+        .await?
+    else {
+        return Ok(false);
+    };
+
+    match authorization {
+        ScopeAuthorization::ActorPermissions { actor_user_id }
+            if actor_user_id == key_owner_user_id =>
+        {
+            let access =
+                resolve_owner_access_with_session(db, actor_user_id, &node.user_id, &mut *session)
+                    .await?;
+            if !node_service::node_access_can_read(&access) {
+                return Err(node_scope_error(node_id));
+            }
+        }
+        ScopeAuthorization::ActorPermissions { actor_user_id } => {
+            let access = resolve_owner_access_with_session(
+                db,
+                actor_user_id,
+                key_owner_user_id,
+                &mut *session,
+            )
+            .await?;
+            if node.user_id != key_owner_user_id || !access.can_write() {
+                return Err(node_scope_error(node_id));
+            }
+        }
+        ScopeAuthorization::OwnerOnly => {
+            if node.user_id != key_owner_user_id {
+                return Err(node_scope_error(node_id));
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Renewal keeps the stored lists intact. Only live resources need access,
+/// and only live services enter the consent check.
+pub(super) async fn validate_renewal_resources(
+    db: &mongodb::Database,
+    user: &str,
+    services: &[String],
+    nodes: &[String],
+    session: &mut ClientSession,
+) -> AppResult<Vec<String>> {
+    let actor = ScopeAuthorization::for_actor(Some(user));
+    let mut live = Vec::new();
+    for id in services {
+        if validate_active_service(db, user, id, actor, session).await? {
+            live.push(id.clone());
+        }
+    }
+    for id in nodes {
+        validate_active_node(db, user, id, actor, session).await?;
+    }
+    Ok(live)
 }
 
 async fn load_principal(db: &mongodb::Database, id: &str) -> AppResult<ScopePlanPrincipal> {

@@ -187,27 +187,25 @@ impl Request<'_> {
             || key.allow_auto_connected_services
             || key.allow_all_nodes
             || !exact_scopes(&key.scopes)
-            || !live_resources(
-                db,
-                tx,
-                &key.user_id,
-                &key.allowed_service_ids,
-                &key.allowed_node_ids,
-            )
-            .await?
         {
             return Ok(Reply::KeyEnded);
         }
-        if let Some(refusal) = authorize(
+        let live = match api_key_scope_service::validate_renewal_resources(
             db,
-            tx,
-            client_id,
             &key.user_id,
             &key.allowed_service_ids,
-            None,
+            &key.allowed_node_ids,
+            tx,
         )
-        .await?
+        .await
         {
+            Ok(services) => services,
+            Err(AppError::ValidationError(_) | AppError::Forbidden(_) | AppError::NotFound(_)) => {
+                return Ok(Reply::KeyEnded);
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(refusal) = authorize(db, tx, client_id, &key.user_id, &live, None).await? {
             return Ok(refusal);
         }
         match &self.op {

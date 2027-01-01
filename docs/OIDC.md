@@ -532,6 +532,11 @@ rate limits. Both keys follow the same personal approval rules during
 the overlap. Renewal leaves the old key's expiry unchanged. Each key
 lasts 30 days at most and never longer than the original lifetime.
 
+Renewal and confirmation check access only for active services and nodes.
+Removed or inactive entries stay in the lists and grant no access.
+Only active services appear in `consent_required`. Losing a required
+membership for an active service still returns `key_ended`.
+
 ### Save the answer and retry
 
 Creation and renewal return `201` with `key_id`, `key`, `expires_at` and
