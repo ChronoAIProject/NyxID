@@ -51,7 +51,8 @@ pub(in crate::services::billing) async fn debit_payer(
     )
     .await?
     .payer(db, tx)
-    .await
+    .await?
+    .ok_or(Error::Unavailable)
 }
 
 async fn require_settlement_fleet(db: &Database) -> Result<(), Error> {
@@ -62,6 +63,33 @@ async fn require_settlement_fleet(db: &Database) -> Result<(), Error> {
 }
 
 impl BillingService {
+    /// Only for reporting transitions. Each debit proves its own authority
+    /// against live settings, even while this server is waiting for a payer.
+    pub(in crate::services::billing) async fn observe_sandbox_payer(
+        &self,
+        service: &str,
+    ) -> Result<Option<String>, Error> {
+        let policy = require_policy(&self.db, service, Utc::now().timestamp_millis(), None).await?;
+        let payer = policy.payer(&self.db, None).await?;
+        let missing = payer.is_none();
+        if self
+            .sandbox_payer_unavailable
+            .swap(missing, std::sync::atomic::Ordering::Relaxed)
+            != missing
+        {
+            if missing {
+                tracing::error!(
+                    "Sandbox debit paused. Restore the payer selection and check that the low credit limit covers the prepaid buffer"
+                );
+            } else {
+                tracing::info!(
+                    "Sandbox payer available again. Held usage will retry automatically"
+                );
+            }
+        }
+        Ok(payer)
+    }
+
     pub(crate) async fn prepare_sandbox_usage_debit(&self) -> Result<(), Error> {
         if !self.config.sandbox_usage.debit {
             return Ok(());
@@ -70,9 +98,9 @@ impl BillingService {
         exact_migration::require_ready(&self.db).await?;
         let service = sandbox_settings::resolve_service(&self.db).await?;
         let namespace = self.config.sandbox_usage.namespace()?;
-        let payer = debit_payer(&self.db, &service.id, None).await?;
+        let payer = self.observe_sandbox_payer(&service.id).await?;
         let db = durable_database(&self.db);
-        let epoch = epoch::readiness_sample(&db, &service.id, namespace, &payer).await?;
+        let epoch = epoch::readiness_sample(&db, &service.id, namespace, payer.as_deref()).await?;
         let card = sandbox_rates::effective(&self.db, Utc::now()).await?;
         if self.config.billing_fail_closed
             || self.lago.is_none()
@@ -82,9 +110,11 @@ impl BillingService {
             return Err(Error::Unavailable);
         }
         let policy = require_policy(&self.db, &service.id, epoch.effective_at_ms, None).await?;
-        policy
-            .require_selected(&self.db, &epoch.account_ref, None)
-            .await?;
+        if payer.is_some() {
+            policy
+                .require_selected(&self.db, &epoch.account_ref, None)
+                .await?;
+        }
         let wallet = self
             .db
             .collection::<BillingWallet>(WALLETS)

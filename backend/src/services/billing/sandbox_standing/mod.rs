@@ -76,6 +76,14 @@ struct Binding {
 
 impl BillingService {
     async fn standing_binding(&self) -> Result<Binding, Error> {
+        self.available_standing_binding()
+            .await?
+            .ok_or(Error::Unavailable)
+    }
+
+    // A missing payer pauses observations. Requests still fail closed and
+    // the worker can distinguish that pause from a failing prerequisite.
+    async fn available_standing_binding(&self) -> Result<Option<Binding>, Error> {
         let config = &self.config.sandbox_usage;
         if !config.ingest {
             return Err(Error::Disabled);
@@ -99,16 +107,19 @@ impl BillingService {
         sandbox_usage::schema::require_standing_ready(&self.db).await?;
         exact_migration::require_ready(&self.db).await?;
         let payer = if config.debit_enabled() {
-            Some(sandbox_usage::debit_payer(&self.db, &service.id, None).await?)
+            let Some(payer) = self.observe_sandbox_payer(&service.id).await? else {
+                return Ok(None);
+            };
+            Some(payer)
         } else {
             None
         };
-        Ok(Binding {
+        Ok(Some(Binding {
             payer,
             service: service.id,
             receiver,
             revision: settings.revision,
-        })
+        }))
     }
 
     pub(crate) async fn standing(
