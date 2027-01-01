@@ -23,6 +23,7 @@ export type ApiKeyScope = (typeof API_KEY_SCOPES)[number];
 export const apiKeyRenewalSchema = z.object({
   created_by_app: z.object({
     client_id: z.string(),
+    predecessor_id: z.string().optional(),
     name: z.string(),
   }).readonly().optional().catch(undefined),
   renewable_until: z.iso.datetime({ offset: true }).optional().catch(undefined),

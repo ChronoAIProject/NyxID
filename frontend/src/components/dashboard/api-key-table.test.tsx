@@ -52,7 +52,7 @@ it.each(["grid", "table"] as const)("shows who can renew an expired key in %s vi
   // Table mode renders a mobile card and a desktop row.
   const copies = viewMode === "table" ? 2 : 1;
   expect(screen.getAllByText("Created by Example app")).toHaveLength(copies);
-  expect(screen.getAllByText(`Expired, Example app can still renew it until ${formatDateTime(until)}`))
+  expect(screen.getAllByText(`Expired. Example app can renew this key until ${formatDateTime(until)} only while renewal is enabled for this app.`))
     .toHaveLength(copies);
   expect(screen.queryByText("Expired")).not.toBeInTheDocument();
 });
@@ -61,7 +61,7 @@ it("leaves ordinary keys and older responses unchanged, even after expiry", () =
   mocks.keys = [agentKey(), agentKey({ id: "older", expires_at: expired })];
   render(<ApiKeyTable viewMode="grid" />);
   expect(screen.getAllByText("Agent")).toHaveLength(2);
-  expect(screen.queryByText(/Created by|Expired|can still renew/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/Created by|Expired|can renew/)).not.toBeInTheDocument();
 });
 
 it("renders a live key's long app name as wrapping text", () => {
@@ -71,7 +71,7 @@ it("renders a live key's long app name as wrapping text", () => {
   const creator = screen.getByText(`Created by ${name}`);
   expect(creator.childElementCount).toBe(0);
   expect(creator.parentElement).toHaveClass("[overflow-wrap:anywhere]");
-  expect(screen.queryByText(/Expired|can still renew/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/Expired|can renew/)).not.toBeInTheDocument();
 });
 
 it.each([expired, undefined])("shows only Expired when no renewal is available (%s)", (deadline) => {
@@ -79,7 +79,7 @@ it.each([expired, undefined])("shows only Expired when no renewal is available (
   render(<ApiKeyTable viewMode="grid" />);
   expect(screen.getByText("Created by Example app")).toBeVisible();
   expect(screen.getByText("Expired")).toBeVisible();
-  expect(screen.queryByText(/can still renew/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/can renew/)).not.toBeInTheDocument();
 });
 
 it("updates at expiry and at the exact renewal deadline while the page stays open", () => {
@@ -93,14 +93,14 @@ it("updates at expiry and at the exact renewal deadline while the page stays ope
   render(<ApiKeyTable viewMode="grid" />);
   expect(screen.queryByText(/Expired/)).not.toBeInTheDocument();
   act(() => { vi.advanceTimersByTime(1000); });
-  expect(screen.getByText(/Expired, Example app can still renew/)).toBeInTheDocument();
+  expect(screen.getByText(/Expired. Example app can renew/)).toBeInTheDocument();
   act(() => { vi.advanceTimersByTime(1000); });
   expect(screen.getByText("Expired")).toBeInTheDocument();
 });
 
 it.each([
-  ["zh-CN", "由 Example app 创建", "已过期，Example app 仍可在", "前续期"],
-  ["zh-TW", "由 Example app 建立", "已過期，Example app 仍可在", "前續期"],
+  ["zh-CN", "由 Example app 创建", "已过期。仅当此应用已启用续期功能时，Example app 才能在", "前为此密钥续期。"],
+  ["zh-TW", "由 Example app 建立", "已過期。僅當此應用程式已啟用續期功能時，Example app 才能在", "前為此金鑰續期。"],
 ])("uses the selected language and date format in %s", async (language, creator, prefix, suffix) => {
   await appI18n.changeLanguage(language);
   mocks.keys = [agentKey({ created_by_app: app, expires_at: expired, renewable_until: until })];
@@ -117,6 +117,9 @@ it.each([app, undefined])("confirms revocation of an expired key from its menu (
   })];
   render(<ApiKeyTable viewMode="grid" />);
   await user.click(screen.getByRole("button", { name: "Actions for Agent" }));
+  const rotate = await screen.findByRole("menuitem", { name: "Rotate" });
+  if (creator) expect(rotate).toHaveAttribute("aria-disabled", "true");
+  else expect(rotate).not.toHaveAttribute("aria-disabled", "true");
   await user.click(await screen.findByRole("menuitem", { name: "Revoke" }));
   const dialog = await screen.findByRole("dialog", { name: "Revoke API Key" });
   expect(dialog).toHaveTextContent('Are you sure you want to revoke "Agent"?');

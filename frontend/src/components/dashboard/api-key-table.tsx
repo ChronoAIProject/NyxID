@@ -75,6 +75,20 @@ function AppKeyInfo({ apiKey }: { readonly apiKey: ApiKey }) {
   );
 }
 
+function RotateItem({ apiKey, onRotate }: {
+  readonly apiKey: ApiKey;
+  readonly onRotate: (key: ApiKey) => Promise<void>;
+}) {
+  const { canRotate } = useApiKeyRenewal(apiKey);
+  return (
+    <DropdownMenuItem
+      onClick={() => void onRotate(apiKey)}
+      disabled={!canRotate}
+    >
+      <RefreshCw className="mr-2 h-4 w-4" aria-hidden="true" />{translateUi("Rotate")}</DropdownMenuItem>
+  );
+}
+
 export function ApiKeyTable({
   viewMode = "table",
 }: {
@@ -162,11 +176,7 @@ export function ApiKeyTable({
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
-          <DropdownMenuItem
-            onClick={() => void handleRotate(key)}
-            disabled={!key.is_active}
-          >
-            <RefreshCw className="mr-2 h-4 w-4" aria-hidden="true" />{translateUi("Rotate")}</DropdownMenuItem>
+          <RotateItem apiKey={key} onRotate={handleRotate} />
           <DropdownMenuItem
             onClick={() => setDeleteTarget(key)}
             className="text-destructive focus:text-destructive"

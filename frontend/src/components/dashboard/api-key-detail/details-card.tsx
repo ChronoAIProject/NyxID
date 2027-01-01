@@ -1,7 +1,7 @@
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
 import { useState } from "react";
-import { useApiKeyRenewal } from "@/hooks/use-api-key-renewal";
+import type { useApiKeyRenewal } from "@/hooks/use-api-key-renewal";
 import type { ApiKey } from "@/types/api";
 import { useUpdateApiKey } from "@/hooks/use-api-keys";
 import { ApiError } from "@/lib/api-client";
@@ -27,7 +27,10 @@ import { toast } from "sonner";
 
 const AVAILABLE_SCOPES = ["proxy", "read", "write", "admin"];
 
-export function DetailsCard({ apiKey }: { readonly apiKey: ApiKey }) {
+export function DetailsCard({ apiKey, status }: {
+  readonly apiKey: ApiKey;
+  readonly status: ReturnType<typeof useApiKeyRenewal>;
+}) {
   const {
     id: keyId,
     name,
@@ -39,7 +42,8 @@ export function DetailsCard({ apiKey }: { readonly apiKey: ApiKey }) {
     last_used_at: lastUsedAt,
     expires_at: expiresAt,
   } = apiKey;
-  const { creator, expired: isExpired, renewal } = useApiKeyRenewal(apiKey);
+  const { creator, expired: isExpired, renewal } = status;
+  const availableScopes = apiKey.created_by_app ? ["proxy", "read"] : AVAILABLE_SCOPES;
   const [editingName, setEditingName] = useState(false);
   const [editName, setEditName] = useState(name);
   const [editDesc, setEditDesc] = useState(description ?? "");
@@ -206,6 +210,7 @@ export function DetailsCard({ apiKey }: { readonly apiKey: ApiKey }) {
                 size="icon"
                 variant="ghost"
                 className="h-6 w-6"
+                aria-label={translateUi("Edit")}
                 onClick={() => {
                   setEditScopes(scopesList);
                   setEditingScopes(true);
@@ -218,7 +223,7 @@ export function DetailsCard({ apiKey }: { readonly apiKey: ApiKey }) {
           {editingScopes ? (
             <div className="mt-1 space-y-2">
               <div className="flex flex-wrap gap-2">
-                {AVAILABLE_SCOPES.map((s) => (
+                {availableScopes.map((s) => (
                   <div key={s} className="flex items-center gap-1.5">
                     <Checkbox
                       id={`scope-${s}`}
@@ -240,7 +245,8 @@ export function DetailsCard({ apiKey }: { readonly apiKey: ApiKey }) {
                   size="icon"
                   variant="ghost"
                   className="h-6 w-6"
-                  disabled={updateApiKey.isPending}
+                  aria-label={translateUi("Save")}
+                  disabled={updateApiKey.isPending || (!!apiKey.created_by_app && !editScopes.length)}
                   onClick={() => {
                     updateApiKey.mutate(
                       { keyId, scopes: editScopes.join(" ") },

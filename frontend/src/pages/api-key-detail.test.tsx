@@ -156,7 +156,7 @@ it("shows the app and the formatted renewal deadline in the key details", () => 
   };
   render(<ApiKeyDetailPage />);
   expect(screen.getByText("Created by Example app")).toBeVisible();
-  expect(screen.getByText(`Expired, Example app can still renew it until ${formatDateTime(deadline)}`))
+  expect(screen.getByText(`Expired. Example app can renew this key until ${formatDateTime(deadline)} only while renewal is enabled for this app.`))
     .toBeVisible();
   expect(screen.queryByText("Expired")).not.toBeInTheDocument();
 });
@@ -165,7 +165,7 @@ it("preserves the original expired status for a response without app fields", ()
   mocks.key = { expires_at: "2020-01-01T00:00:00Z" };
   render(<ApiKeyDetailPage />);
   expect(screen.getByText("Expired")).toBeVisible();
-  expect(screen.queryByText(/Created by|can still renew/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/Created by|can renew/)).not.toBeInTheDocument();
 });
 
 it("warns before revoking an expired app key from the detail page", async () => {
@@ -177,6 +177,7 @@ it("warns before revoking an expired app key from the detail page", async () => 
   };
   render(<ApiKeyDetailPage />);
   const header = within(screen.getByRole("banner"));
+  expect(header.getByRole("button", { name: "Rotate Key" })).toBeDisabled();
   await user.click(header.getByRole("button", { name: "Revoke" }));
   const dialog = screen.getByRole("dialog", { name: "Revoke API Key" });
   expect(dialog).toHaveAccessibleDescription(/Example app will no longer be able to renew this key\./);
@@ -184,4 +185,16 @@ it("warns before revoking an expired app key from the detail page", async () => 
   await user.click(within(dialog).getByRole("button", { name: "Revoke Key" }));
   expect(mocks.remove).toHaveBeenCalledExactlyOnceWith("key");
   expect(mocks.revoke).not.toHaveBeenCalled();
+});
+
+it("offers only proxy and read for an app key and requires a selection", async () => {
+  const user = userEvent.setup();
+  mocks.key = { created_by_app: { client_id: "app", name: "Tools" }, scopes: "proxy" };
+  render(<ApiKeyDetailPage />);
+  await user.click(screen.getByRole("button", { name: "Edit" }));
+  expect(screen.getAllByRole("checkbox")).toHaveLength(2);
+  await user.click(screen.getByRole("checkbox", { name: "proxy" }));
+  expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+  await user.click(screen.getByRole("checkbox", { name: "read" }));
+  expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
 });

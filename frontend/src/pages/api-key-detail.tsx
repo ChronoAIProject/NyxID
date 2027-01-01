@@ -5,6 +5,7 @@ import { useSearch } from "@tanstack/react-router";
 import { ServiceScopeCard } from "@/components/dashboard/api-key-detail/service-scope-card";
 import { useState } from "react";
 import { Link, useParams } from "@tanstack/react-router";
+import { useApiKeyRenewal } from "@/hooks/use-api-key-renewal";
 import { useApiKey } from "@/hooks/use-api-keys";
 import { ApiError } from "@/lib/api-client";
 import { isPastTimestamp, maskApiKey } from "@/lib/utils";
@@ -35,6 +36,7 @@ export function ApiKeyDetailPage() {
   const { keyId } = useParams({ strict: false }) as { keyId: string };
   const { data: apiKey, isLoading, error, refetch } = useApiKey(keyId);
   useBreadcrumbLabel(apiKey?.name);
+  const renewal = useApiKeyRenewal(apiKey);
   const [rotateOpen, setRotateOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const canWrite = apiKey != null &&
@@ -86,7 +88,7 @@ export function ApiKeyDetailPage() {
               variant="outline"
               className="text-text-tertiary hover:text-muted-foreground"
               onClick={() => setRotateOpen(true)}
-              disabled={!apiKey.is_active}
+              disabled={!renewal.canRotate}
             >
               <ButtonIcon><RefreshCw className="h-3 w-3" /></ButtonIcon>{translateUi("Rotate Key")}</Button>
             <Button
@@ -108,12 +110,13 @@ export function ApiKeyDetailPage() {
         </p>
       ) : null}
       <div className="grid gap-4 md:grid-cols-2">
-        <DetailsCard apiKey={apiKey} />
+        <DetailsCard apiKey={apiKey} status={renewal} />
 
         <PlatformCard keyId={apiKey.id} platform={apiKey.platform} />
         <CallbackUrlCard keyId={apiKey.id} callbackUrl={apiKey.callback_url} />
 
         <ServiceScopeCard
+          exactOnly={!!apiKey.created_by_app}
           initialCatalogServiceId={grant_service}
           canWrite={canWrite}
           keyId={apiKey.id}
@@ -129,6 +132,7 @@ export function ApiKeyDetailPage() {
         )}
 
         <NodeScopeCard
+          exactOnly={!!apiKey.created_by_app}
           keyId={apiKey.id}
           allowAllNodes={apiKey.allow_all_nodes}
           allowedNodeIds={apiKey.allowed_node_ids}
@@ -161,7 +165,7 @@ export function ApiKeyDetailPage() {
       <LoginCredentialsSection keyId={apiKey.id} canWrite={canWrite} />
 
       <RotateKeyDialog
-        open={canWrite && rotateOpen}
+        open={canWrite && renewal.canRotate && rotateOpen}
         onOpenChange={setRotateOpen}
         keyId={apiKey.id}
       />
