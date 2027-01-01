@@ -407,6 +407,7 @@ function GuildChoice({ agent, choice, pending, submit, places, blocked, existing
     try { await submit(values); } catch { /* Keep the draft and show the mutation error. */ }
   });
   const labels = toolLabels();
+  const assignment = assignmentLabels(!!choice.organization);
   const destination = choice.workspace_id && (places?.find((p) => p.id === choice.workspace_id)?.name || translateUi("Workspace name unavailable"));
   return <Form {...form}>
     <form className="space-y-3" onSubmit={saving} noValidate>
@@ -454,7 +455,7 @@ function GuildChoice({ agent, choice, pending, submit, places, blocked, existing
         changes={() => describeChanges(form.formState.defaultValues, form.getValues(), [
           { key: "enabled", label: translateUi("Share with a workspace") },
           { key: "workspace_id", label: translateUi("Workspace"), format: (id) => places?.find((p) => p.id === id)?.name || (id ? translateUi("Workspace name unavailable") : "") },
-          { key: "access", label: translateUi("Who can assign work"), format: labelValue(assignmentLabels(), assignmentLabels().owner) },
+          { key: "access", label: translateUi("Who can assign work"), format: labelValue(assignment, assignment.owner) },
           { key: "show_skills", label: translateUi("Show skill names") },
           { key: "show_model", label: translateUi("Show the model on the agent and its runs") },
           { key: "description", label: translateUi("Workspace description") },

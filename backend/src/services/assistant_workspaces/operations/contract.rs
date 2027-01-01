@@ -17,6 +17,7 @@ pub(in crate::services::assistant_workspaces) struct Support {
     basic: bool,
     changes: bool,
     setup_requests: bool,
+    setup_limits: bool,
 }
 
 // Builds of draft.10 that served before it had conditional work changes and
@@ -39,12 +40,16 @@ fn support(version: Option<&str>, header: Option<&str>) -> Support {
                             && !EARLY_DRAFT_TEN.iter().any(|early| build.starts_with(early))
                     })
         });
-    let setup_requests = basic
-        && version.is_some_and(|v| Version::parse(v).is_ok_and(|v| v >= Version::new(1, 1, 0)));
+    let compatible = |minor| {
+        basic
+            && version
+                .is_some_and(|v| Version::parse(v).is_ok_and(|v| v >= Version::new(1, minor, 0)))
+    };
     Support {
         basic,
         changes,
-        setup_requests,
+        setup_requests: compatible(1),
+        setup_limits: compatible(2),
     }
 }
 
@@ -98,6 +103,10 @@ pub(in crate::services::assistant_workspaces) async fn available(state: &AppStat
 
 pub(in crate::services::assistant_workspaces) async fn setup_requests(state: &AppState) -> bool {
     supported(state, |caps| caps.setup_requests).await
+}
+
+pub(in crate::services::assistant_workspaces) async fn setup_limits(state: &AppState) -> bool {
+    supported(state, |caps| caps.setup_limits).await
 }
 
 pub(super) async fn changes(state: &AppState) -> bool {

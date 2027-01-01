@@ -119,13 +119,12 @@ pub(super) fn validate_schedule(source: &Value) -> std::result::Result<(), &'sta
     if source["type"] != "schedule" {
         return Err("body.source.type");
     }
-    let cron = source["cron"].as_str().ok_or("body.source.cron")?;
-    crate::services::trigger_schedule::compute::cron(cron).map_err(|_| "body.source.cron")?;
     let zone = source["time_zone"]
         .as_str()
         .ok_or("body.source.time_zone")?;
     crate::services::trigger_schedule::compute::timezone(zone)
         .map_err(|_| "body.source.time_zone")?;
+    schedule::next_start(source, Utc::now()).ok_or("body.source.cron")?;
     Ok(())
 }
 
@@ -314,9 +313,9 @@ impl Target {
             Self::UpdateWorkspace { .. } => {
                 let v: UpdateWorkspace =
                     serde_json::from_value(body.clone()).map_err(|_| "body")?;
-                if v.coordinator.is_none() && fields.contains_key("coordinator_reads_all")
-                    || v.coordinator.as_ref().is_some_and(Option::is_some)
-                        && !v.coordinator_reads_all
+                let appoints = matches!(v.coordinator, Some(Some(_)));
+                if appoints != v.coordinator_reads_all
+                    || v.coordinator.is_none() && fields.contains_key("coordinator_reads_all")
                 {
                     return Err("body.coordinator_reads_all");
                 }
@@ -570,6 +569,15 @@ pub(super) async fn entries(
     {
         return Err(schema::issue(
             format!("requests[{index}].operation"),
+            "invalid_value",
+        ));
+    }
+    if let Some(index) = requests.iter().position(|entry| {
+        entry["operation"] == "updateWorkspace" && entry["body"].get("limits").is_some()
+    }) && !operations::contract::setup_limits(state).await
+    {
+        return Err(schema::issue(
+            format!("requests[{index}].body.limits"),
             "invalid_value",
         ));
     }

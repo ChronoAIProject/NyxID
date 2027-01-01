@@ -941,7 +941,7 @@ describe("workspace setup requests", () => {
     delete review.digest;
     review.requests = [{ operation: "createTrigger", status: "not_sent", body: {},
       inactive: [{ name: "Desk", reason: "archived" }, { name: "Editor", reason: "left" }],
-    } as Entry];
+    }];
     await open(path);
     const card = await screen.findByRole("article");
     expect(card).toHaveTextContent(/Desk is archived/);
@@ -956,12 +956,13 @@ describe("workspace setup requests", () => {
     review.requests = [{ ...computer, status: "sent" }, {
       operation: "updateWorkspace", status: "refused", body: { limits: { max_depth: 5 } },
       ...(limit && { limit_refused: true }),
-    }, connection];
+    }, { operation: "createTrigger", status: "not_sent", body: {} }];
     await open(path);
     expect(await screen.findByText(/earlier requests took effect/i)).toBeVisible();
     expect(screen.getByText(/later requests were not sent/i)).toBeVisible();
     expect(screen.getByText(/app can send a new list/i)).toBeVisible();
     expect(!!screen.queryByText(/workspace settings/i)).toBe(limit);
+    expect(screen.queryByText("On")).toBeNull();
   });
 
   it("preserves the request through sign-in without fetching it", async () => {

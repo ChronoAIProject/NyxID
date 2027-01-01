@@ -22,7 +22,11 @@ export default function WorkspaceRequestPage() {
 function reviewWarning(entry: SetupEntry, number: number) {
   const { unreadable, runtime_id } = entry;
   const computer = typeof runtime_id === "object" ? runtime_id.external_id : runtime_id;
-  const messages = [];
+  const messages = (entry.inactive ?? []).map(({ name, reason }) => {
+    if (reason === "left") return t("{{name}} left the workspace.", { name });
+    if (reason === "paused") return t("{{name}} is paused.", { name });
+    return t("{{name}} is archived.", { name });
+  });
   if (unreadable?.includes("workspace")) {
     messages.push(t("Could not read workspace {{id}} for request {{number}}.", { id: entry.workspace_id, number }));
   }
@@ -51,7 +55,19 @@ function failure({ reason_code, requests }: WorkspaceRequest) {
     case "superseded": return t("A later change replaced this request.");
     case "selection_unavailable": return t("This specialist or workspace is no longer available for sharing.");
     case "registration_refused": return t("The workspace did not accept this change.");
-    case "request_refused": return t("The workspace refused a request.");
+    case "request_refused": {
+      const refused = requests.find(e => !isSpecialistRequest(e) && e.status === "refused");
+      const limit = refused?.operation === "updateWorkspace" && refused.limit_refused;
+      const completed = requests.some(e => !isSpecialistRequest(e) && e.status === "sent");
+      return [
+        limit ? t("This page can’t raise or remove a limit. Use workspace settings to change it.")
+          : t("The workspace refused a request."),
+        completed ? t("Earlier requests took effect. The refused request made no changes.")
+          : t("No changes took effect."),
+        requests.some(e => !isSpecialistRequest(e) && e.status === "not_sent") && t("Later requests were not sent."),
+        t("The app can send a new list."),
+      ].filter(Boolean).join(" ");
+    }
     case "revision_changed": return requests.some(e => e.operation === "updateWorkspace" || e.operation === "updateTrigger")
       ? t("A workspace, department or schedule has changed since the request was made.")
       : t("The department has changed since the request was made.");
@@ -135,7 +151,7 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
             : t("A connected app is asking for these changes.")
           : t("The agent key {{name}} is asking for these changes.", { name: requester.name })}
       </p>
-      {compact && waiting && !sharing && <div className="mt-2 space-y-1 type-secondary text-muted-foreground">
+      {waiting && !sharing && <div className="mt-2 space-y-1 type-secondary text-muted-foreground">
         <p>{requests.some(e => e.operation === "createTrigger" || e.operation === "updateTrigger")
           ? t("Schedules can start work automatically. Personal agents use their owner’s credits. The workspace owner pays for workspace agents.")
           : t("Setup starts no work. Personal agents use their owner’s credits. The workspace owner pays for workspace agents.")}</p>
@@ -158,7 +174,7 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
       refused={data.reason_code === "registration_refused"}
       pick={agent_id => decide({ decision: "preview", agent_id })} /> : <ol className="space-y-3">
       {requests.map((entry, i) => !isSpecialistRequest(entry) && <li key={i}>
-        <RequestEntry compact={compact} number={i + 1} entry={entry} warning={warnings[i]} />
+        <RequestEntry compact={compact} preview={waiting || status === "sending"} number={i + 1} entry={entry} warning={warnings[i]} />
       </li>)}
     </ol>}
     {waiting ? <div key={digest} data-review-actions className={compact ? "mt-4 space-y-3" : "mt-5 space-y-3"}>

@@ -1509,8 +1509,10 @@ A signed-in person with `assistant:workspace-requests` opens
 `/assistant/workspace-requests/{id}` to [review a set of requests](../API.md#workspace-setup-requests).
 The page shows the same missing page for an unknown ID, another person’s
 ID or a disabled feature. It names the app or agent key that asks, or NyxID
-itself, and lists the requests in order. Each entry explains the change and
-shows its targets and every body field as plain text. The page pairs each
+itself, and lists the requests in order. Both review surfaces say that
+the requester can read each response, including any new signing secret.
+Each entry explains the change and shows its targets and every body
+field as plain text. The page pairs each
 workspace ID and direct computer ID with its name. For an external computer
 ID, the connection names the new or existing computer it refers to.
 The page shows permissions in words, push addresses and instructions in
@@ -1523,8 +1525,15 @@ workspace without a coordinator. Each workspace limit shows the current
 and proposed values and marks a default. A schedule shows the time and
 zone, the next start in the person's own zone from the server instant,
 the title, goal and recipient. Show the current and proposed settings on
-a change, including whether the schedule will run. For an agent that signs
-in by itself, show its name, description, key name, access and permissions.
+a change, including who set it up. A restart can leave another person's
+stop in force. Explain that possibility and omit the next start until the
+service confirms the schedule is on. Show retained failure settings,
+roles and unfamiliar fields under **Stays as it is**. Show defaults for
+omitted fields. Without an assignee, explain whether a coordinator will
+assign the work after earlier changes to this workspace.
+For an agent that signs in by itself, show its name, description, key
+name, access and permissions. Department access includes the owner,
+direct members and people who own an agent in the same department.
 
 Department limits use readable labels with units for time and spending.
 Creating a department without a simultaneous run limit shows the default
@@ -1545,7 +1554,10 @@ Approval sends the digest of the visible review. Both buttons stay disabled
 while the decision is in flight. A changed review loads again and needs a
 new decision. The page follows delivery while NyxID sends the requests and
 shows the status of each entry. A failure distinguishes a refusal, a changed
-revision, an unknown outcome and an expired approval. If approval expires,
+revision, an unknown outcome and an expired approval. Explain which
+requests took effect, which were refused or left unsent and that the app
+can send a new list. Direct people to workspace settings for a raised
+or removed workspace limit. If approval expires,
 the page says whether anything was sent and asks for a new request only
 for the unsent entries. After a decision, a valid `return_to` offers
 **Return to the connected app**. Only a press leaves the page.

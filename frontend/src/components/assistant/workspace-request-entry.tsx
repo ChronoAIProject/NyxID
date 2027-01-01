@@ -159,39 +159,100 @@ function Schedule({ value }: { value: unknown }) {
   </>;
 }
 
-function Work({ value, names }: { value: unknown; names: Pick<Entry, "assignee_name" | "department_name"> }) {
+type Template = Record<string, unknown>;
+
+function department(value: Template) {
+  return isRecord(value.assignee) && value.assignee.type === "department"
+    ? value.assignee.id : value.department_id;
+}
+
+function retainedFields(previous: Template, next: Template) {
+  const replaced = new Set(["title", "goal", "assignee", "department_id", "project_id", "priority",
+    "review", "acceptance_criteria", "expected_values", "labels", "resources", "limits"]);
+  const retained = Object.fromEntries(Object.entries(previous).filter(([key]) =>
+    !replaced.has(key) && !Object.hasOwn(next, key)));
+  const { assignee, review } = previous;
+  if (isRecord(assignee) && assignee.type === "department" && assignee.role !== undefined
+    && isRecord(next.assignee) && next.assignee.type === "department" && next.assignee.id === assignee.id
+    && next.assignee.role === undefined) {
+    retained["assignee.role"] = assignee.role;
+  }
+  if (isRecord(review) && review.type === "leader" && review.role !== undefined
+    && isRecord(next.review) && next.review.type === "leader" && next.review.role === undefined
+    && department(previous) === department(next)) {
+    retained["review.role"] = review.role;
+  }
+  return retained;
+}
+
+function settings(values: Template) {
+  return Object.entries(values).map(([key, item]) => <p key={key}><bdi>{key}</bdi> · <bdi>{raw(item)}</bdi></p>);
+}
+
+function Work({ value, names, coordinator, previous, retained = {} }: {
+  value: unknown;
+  names: Pick<Entry, "assignee_name" | "department_name" | "reviewer_name">;
+  coordinator?: boolean;
+  previous?: Template;
+  retained?: Template;
+}) {
   if (!isRecord(value)) return raw(value);
-  const { title, goal, assignee, department_id, ...rest } = value;
+  const { title, goal, assignee, department_id, priority = "normal", review = { type: "none" }, ...rest } = value;
+  for (const key of ["acceptance_criteria", "expected_values", "labels", "resources"]) {
+    if (previous?.[key] !== undefined) rest[key] ??= [];
+  }
+  if (previous?.limits !== undefined) rest.limits ??= {};
+  if (previous?.project_id !== undefined) rest.project_id ??= t("None");
+  if (previous && department(previous) && !department(value)) rest.department_id = t("None");
+  for (const key of ["on_failure", "blocker_failed"]) {
+    if (!Object.hasOwn(retained, key)) rest[key] ??= "ask";
+  }
   return <>
     <p className="type-body-strong"><bdi>{raw(title)}</bdi></p>
     <p dir="auto">{raw(goal)}</p>
     {department_id !== undefined && <p>{t("Department")} · {target(names.department_name, raw(department_id))}</p>}
-    {assignee !== undefined && <p>{t("Assigned to")} · {target(names.assignee_name, party(assignee))}</p>}
-    {assignee === undefined && department_id === undefined && <p>{t("The coordinator assigns the work.")}</p>}
-    {Object.entries(rest).map(([key, item]) => <p key={key}><bdi>{key}</bdi> · {raw(item)}</p>)}
+    {assignee !== undefined ? <p>{t("Assigned to")} · {target(names.assignee_name, party(assignee))}</p>
+      : coordinator !== undefined && <p>{coordinator ? t("The coordinator assigns the work.")
+        : t("No one gets this work automatically. The person who set it up is notified.")}</p>}
+    {names.reviewer_name && <p>{t("Reviewer")} · <bdi>{names.reviewer_name}</bdi></p>}
+    {settings({ priority, review: isRecord(review) && review.type === "none" && Object.keys(review).length === 1 ? "none" : review, ...rest })}
   </>;
 }
 
-function ScheduleFields({ entry }: { entry: Entry }) {
-  const { body, current, trigger_name, trigger_id, next_start } = entry;
+function ScheduleFields({ entry, preview }: { entry: Entry; preview: boolean }) {
+  const { body, current, trigger_name, trigger_id, next_start, status, delivered_enabled } = entry;
   const { name, enabled, source, template, ...rest } = body;
-  const active = enabled ?? current?.enabled ?? (entry.operation === "createTrigger" ? true : undefined);
+  const pending = preview && (status === "not_sent" || status === "in_progress");
+  const resuming = pending && enabled === true && current?.switched_off;
+  const active = pending ? enabled ?? current?.enabled ?? (entry.operation === "createTrigger" ? true : undefined)
+    : delivered_enabled;
   const state = (value: unknown) => value === true ? t("On") : value === false ? t("Off") : raw(value);
+  const retained = current && isRecord(template) ? retainedFields(current.template, template) : {};
+  const workLabel = !current ? t("Work") : template === undefined ? t("Stays as it is") : t("New work");
   return <>
     {trigger_id && <Field label={t("Schedule")}>{target(trigger_name, trigger_id)}</Field>}
+    {current?.originator && <Field label={t("Runs on behalf of")}>
+      {target(t("Set up by {{name}}", { name: current.originator_name ?? current.originator }), current.originator)}
+    </Field>}
     {name !== undefined && <Field label={t("Name")}>{trigger_name
       ? t("From {{before}} to {{after}}", { before: trigger_name, after: raw(name) }) : raw(name)}</Field>}
-    {active !== undefined && <Field label={t("State")}>{current && enabled !== undefined
+    {resuming ? <Field label={t("State")}>
+      {t("This asks to switch the schedule on. If someone else also switched it off, it stays off until they switch it back on.")}
+    </Field> : active !== undefined && <Field label={t("State")}>{pending && current && enabled !== undefined
       ? t("From {{before}} to {{after}}", { before: state(current.enabled), after: state(enabled) }) : state(active)}</Field>}
     {current && source !== undefined && <Field label={t("Current schedule")}><Schedule value={current.source} /></Field>}
     {(source !== undefined || current) && <Field label={current && source !== undefined ? t("New schedule") : t("Schedule")}>
       <Schedule value={source ?? current?.source} />
     </Field>}
-    {next_start && <Field label={t("Next start in your time zone")}><time dateTime={next_start}>{localStart(next_start)}</time></Field>}
-    {current && template !== undefined && <Field label={t("Current work")}><Work value={current.template} names={current} /></Field>}
-    {(template !== undefined || current) && <Field label={current && template !== undefined ? t("New work") : t("Work")}>
-      <Work value={template ?? current?.template} names={template === undefined && current ? current : entry} />
+    {next_start && active === true && !resuming && <Field label={t("Next start in your time zone")}><time dateTime={next_start}>{localStart(next_start)}</time></Field>}
+    {current && template !== undefined && <Field label={t("Current work")}>
+      <Work value={current.template} names={current} coordinator={current.has_coordinator} />
     </Field>}
+    {(template !== undefined || current) && <Field label={workLabel}>
+      <Work value={template ?? current?.template} names={template === undefined && current ? current : entry}
+        coordinator={entry.has_coordinator} previous={template === undefined ? undefined : current?.template} retained={retained} />
+    </Field>}
+    {Object.keys(retained).length > 0 && <Field label={t("Stays as it is")}>{settings(retained)}</Field>}
     {Object.entries(rest).map(([key, item]) => <Field key={key} label={key}>{raw(item)}</Field>)}
   </>;
 }
@@ -236,16 +297,18 @@ function WorkspaceFields({ entry }: { entry: Entry }) {
   </>;
 }
 
-function Body({ entry }: { entry: Entry }) {
+function Body({ entry, preview }: { entry: Entry; preview: boolean }) {
   switch (entry.operation) {
     case "updateWorkspace": return <WorkspaceFields entry={entry} />;
     case "createAgent": return <AgentFields entry={entry} />;
-    case "createTrigger": case "updateTrigger": return <ScheduleFields entry={entry} />;
+    case "createTrigger": case "updateTrigger": return <ScheduleFields entry={entry} preview={preview} />;
     default: return Object.entries(fields(entry)).map(([name, value]) => <BodyField key={name} name={name} value={value} />);
   }
 }
 
-export function RequestEntry({ entry, number, warning, compact }: { entry: Entry; number: number; warning?: string; compact?: boolean }) {
+export function RequestEntry({ entry, number, warning, compact, preview = true }: {
+  entry: Entry; number: number; warning?: string; compact?: boolean; preview?: boolean;
+}) {
   const { runtime, runtime_id, workspace_id, department_id, department_name, revision, current_revision } = entry;
   const status = {
     not_sent: t("Not sent"), in_progress: t("In progress"), sent: t("Sent"),
@@ -272,7 +335,7 @@ export function RequestEntry({ entry, number, warning, compact }: { entry: Entry
       {department_id && <Field label={t("Department ID")}>{department_id}</Field>}
       {revision && <Field label={t("Requested revision")}>{revision}</Field>}
       {current_revision && <Field label={t("Current revision")}>{current_revision}</Field>}
-      <Body entry={entry} />
+      <Body entry={entry} preview={preview} />
     </dl>
   </article>;
 }

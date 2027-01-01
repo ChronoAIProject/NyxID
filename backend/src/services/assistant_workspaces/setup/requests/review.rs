@@ -1,9 +1,12 @@
 use super::*;
 use futures::future::try_join_all;
 use guild_client::contract::{
-    common::{Assignee, ExternalIdQuery, HIGHEST, Page, PageQuery, WorkspaceLimits},
+    common::{
+        Assignee, ExternalIdQuery, HIGHEST, Page, PageQuery, Party, SwitchedOff, WorkspaceLimits,
+    },
     ids::MemberId,
     trigger::{TriggerSource, WorkTemplate},
+    work::ReviewPolicy,
 };
 use operations::Resource;
 use std::collections::HashMap;
@@ -31,21 +34,45 @@ async fn read<T: serde::de::DeserializeOwned>(
         .and_then(|bytes| serde_json::from_slice(&bytes).ok()))
 }
 
+struct Destination {
+    name: String,
+    inactive: Option<&'static str>,
+}
+
+impl Destination {
+    fn show(self, review: &mut Value, field: &str, inactive: &mut Vec<Value>) {
+        if let Some(reason) = self.inactive
+            && (reason != "paused" || field == "coordinator_name")
+        {
+            inactive.push(json!({"name":self.name,"reason":reason}));
+        }
+        review[field] = Value::String(self.name);
+    }
+}
+
 async fn name(
     state: &AppState,
     person: Person,
     call: operations::Call,
     expected: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<Destination>> {
     #[derive(Deserialize)]
     struct Named {
         id: String,
         name: String,
+        state: Option<String>,
     }
     Ok(read::<Named>(state, person, call)
         .await?
         .filter(|r| r.id == expected && schema::visible_name(&r.name, 100))
-        .map(|r| r.name))
+        .map(|r| Destination {
+            name: r.name,
+            inactive: match r.state.as_deref() {
+                Some("archived") => Some("archived"),
+                Some("paused") => Some("paused"),
+                _ => None,
+            },
+        }))
 }
 
 fn workspace(entry: &Entry) -> Option<&WorkspaceId> {
@@ -83,6 +110,28 @@ async fn resolve_all(state: &AppState, person: Person, entries: &mut [Entry]) ->
         .await?
         .into_iter()
         .collect();
+    let mut coordinators = HashMap::new();
+    for entry in entries.iter_mut() {
+        match &entry.target {
+            Target::UpdateWorkspace { workspace_id, .. } => {
+                let body: Value =
+                    serde_json::from_str(&entry.body).map_err(|_| Error::Unavailable)?;
+                if let Some(id) = body.get("coordinator") {
+                    coordinators.insert(workspace_id.as_str().to_owned(), !id.is_null());
+                }
+            }
+            Target::CreateTrigger { workspace_id } | Target::UpdateTrigger { workspace_id, .. } => {
+                if let Some(Some(w)) = names.get(workspace_id.as_str()) {
+                    let has_coordinator = coordinators
+                        .get(workspace_id.as_str())
+                        .copied()
+                        .unwrap_or_else(|| w["coordinator"].is_string());
+                    entry.review["has_coordinator"] = json!(has_coordinator);
+                }
+            }
+            _ => {}
+        }
+    }
     try_join_all(
         entries
             .iter_mut()
@@ -97,7 +146,7 @@ async fn agent_name(
     person: Person,
     ws: &WorkspaceId,
     id: &AgentId,
-) -> Result<Option<String>> {
+) -> Result<Option<Destination>> {
     let call = operations::call(state, "getAgent", Some(ws), Some(Resource::Agent(id)))?;
     name(state, person, call, id.as_str()).await
 }
@@ -107,11 +156,12 @@ async fn member_name(
     person: Person,
     ws: &WorkspaceId,
     id: &MemberId,
-) -> Result<Option<String>> {
+) -> Result<Option<Destination>> {
     #[derive(Deserialize)]
     struct Member {
         id: MemberId,
         display_name: String,
+        active: bool,
     }
     let mut query = PageQuery {
         limit: Some(200),
@@ -124,7 +174,12 @@ async fn member_name(
             break;
         };
         if let Some(m) = page.items.into_iter().find(|m| m.id == *id) {
-            return Ok(schema::visible_name(&m.display_name, 100).then_some(m.display_name));
+            return Ok(
+                schema::visible_name(&m.display_name, 100).then_some(Destination {
+                    name: m.display_name,
+                    inactive: (!m.active).then_some("left"),
+                }),
+            );
         }
         if page
             .next_cursor
@@ -145,11 +200,22 @@ async fn template_names(
     template: &WorkTemplate,
     review: &mut Value,
     unreadable: &mut Vec<&'static str>,
+    inactive: &mut Vec<Value>,
 ) -> Result<()> {
     let department = template.department_id.clone().map(Assignee::from);
+    let reviewer = match &template.review {
+        ReviewPolicy::Reviewer {
+            reviewer: Party::Agent(id),
+        } => Some(Assignee::Agent(id.clone())),
+        ReviewPolicy::Reviewer {
+            reviewer: Party::Member(id),
+        } => Some(Assignee::Member(id.clone())),
+        _ => None,
+    };
     for (field, target) in [
         ("assignee_name", template.assignee.as_ref()),
         ("department_name", department.as_ref()),
+        ("reviewer_name", reviewer.as_ref()),
     ] {
         let (kind, found) = match target {
             None => continue,
@@ -172,32 +238,12 @@ async fn template_names(
             Some(Assignee::Member(id)) => ("member", member_name(state, person, ws, id).await?),
         };
         if let Some(n) = found {
-            review[field] = json!(n);
+            n.show(review, field, inactive);
         } else {
             unreadable.push(kind);
         }
     }
     Ok(())
-}
-
-pub(super) fn next_start(
-    source: &Value,
-    now: chrono::DateTime<Utc>,
-) -> Option<chrono::DateTime<Utc>> {
-    use crate::models::trigger_schedule::{ScheduleKind, ScheduleSpec};
-    let spec = ScheduleSpec {
-        timing: ScheduleKind::Cron {
-            expression: source["cron"].as_str()?.to_owned(),
-            timezone: source["time_zone"].as_str()?.to_owned(),
-        },
-        start: None,
-        end: None,
-        max_runs: None,
-        grace_seconds: None,
-    };
-    crate::services::trigger_schedule::compute::next(&spec, now)
-        .ok()
-        .flatten()
 }
 
 async fn resolve(
@@ -207,6 +253,7 @@ async fn resolve(
     names: &HashMap<String, Option<Value>>,
 ) -> Result<()> {
     let mut unreadable = Vec::new();
+    let mut inactive = Vec::new();
     let current = workspace(entry).and_then(|id| names.get(id.as_str())?.as_ref());
     if let Some(w) = current {
         entry.review["workspace_name"] = w["name"].clone();
@@ -264,10 +311,12 @@ async fn resolve(
                 if field == "current_coordinator_name" {
                     entry.review["current_coordinator"] = json!(id);
                 }
-                if let Some(n) = agent_name(state, person, workspace_id, &id).await? {
-                    entry.review[field] = json!(n);
-                } else {
-                    unreadable.push("agent");
+                match agent_name(state, person, workspace_id, &id).await? {
+                    Some(agent) if field == "current_coordinator_name" => {
+                        entry.review[field] = json!(agent.name);
+                    }
+                    Some(agent) => agent.show(&mut entry.review, field, &mut inactive),
+                    None => unreadable.push("agent"),
                 }
             }
         }
@@ -302,7 +351,9 @@ async fn resolve(
                     name: String,
                     enabled: bool,
                     source: TriggerSource,
-                    template: WorkTemplate,
+                    template: Value,
+                    originator: MemberId,
+                    switched_off: Option<SwitchedOff>,
                 }
                 if let Some(old) = read::<Schedule>(state, person, call).await?
                     && old.id == *trigger_id
@@ -311,25 +362,46 @@ async fn resolve(
                 {
                     entry.review["trigger_name"] = json!(old.name);
                     entry.review["current_revision"] = json!(old.revision);
-                    let mut previous =
-                        json!({"enabled":old.enabled,"source":old.source,"template":old.template});
-                    if input::validate_schedule(&previous["source"]).is_err()
-                        || !input::reviewable(&previous)
-                        || previous.to_string().contains("whsec_")
-                        || !schema::visible_name(&old.template.title, 200)
+                    let mut previous = json!({
+                        "enabled":old.enabled, "source":old.source, "template":old.template,
+                        "originator":old.originator,
+                    });
+                    if let Some(w) = current {
+                        previous["has_coordinator"] = json!(w["coordinator"].is_string());
+                    }
+                    if let Some(off) = old.switched_off {
+                        previous["switched_off"] = json!(off.reason);
+                    }
+                    if let Ok(template) = serde_json::from_value::<WorkTemplate>(old.template)
+                        && input::validate_schedule(&previous["source"]).is_ok()
+                        && input::reviewable(&previous)
+                        && !previous.to_string().contains("whsec_")
+                        && schema::visible_name(&template.title, 200)
                     {
-                        unreadable.push("trigger");
-                    } else {
+                        if let Some(originator) =
+                            member_name(state, person, workspace_id, &old.originator).await?
+                        {
+                            originator.show(&mut previous, "originator_name", &mut inactive);
+                        } else {
+                            unreadable.push("member");
+                        }
+                        let mut old_inactive = Vec::new();
                         template_names(
                             state,
                             person,
                             workspace_id,
-                            &old.template,
+                            &template,
                             &mut previous,
                             &mut unreadable,
+                            &mut old_inactive,
                         )
                         .await?;
+                        if body.get("template").is_none() {
+                            inactive.extend(old_inactive);
+                        }
                         entry.review["current"] = previous;
+                    } else {
+                        unreadable.push("trigger");
                     }
                 } else {
                     unreadable.push("trigger");
@@ -345,6 +417,7 @@ async fn resolve(
                     &template,
                     &mut entry.review,
                     &mut unreadable,
+                    &mut inactive,
                 )
                 .await?;
             }
@@ -361,7 +434,7 @@ async fn resolve(
                 Some(Resource::Runtime(runtime_id)),
             )?;
             match name(state, person, call, runtime_id.as_str()).await? {
-                Some(name) => entry.review["runtime_name"] = json!(name),
+                Some(runtime) => entry.review["runtime_name"] = json!(runtime.name),
                 None => unreadable.push("runtime"),
             }
         }
@@ -435,6 +508,9 @@ async fn resolve(
         }
         _ => {}
     }
+    if !inactive.is_empty() {
+        entry.review["inactive"] = json!(inactive);
+    }
     if !unreadable.is_empty() {
         let mut seen = std::collections::HashSet::new();
         unreadable.retain(|kind| seen.insert(*kind));
@@ -456,6 +532,9 @@ fn view(row: &Approval, data: &Payload, link: Option<&str>) -> Result<Value> {
             "current_revision",
             "department_name",
             "unreadable",
+            "inactive",
+            "reviewer_name",
+            "has_coordinator",
             "coordinator_name",
             "current_coordinator",
             "current_coordinator_name",
@@ -469,6 +548,26 @@ fn view(row: &Approval, data: &Payload, link: Option<&str>) -> Result<Value> {
             if let Some(value) = entry.review.get(field) {
                 item[field] = value.clone();
             }
+        }
+        match &entry.outcome {
+            Outcome::Sent { answer, .. } => {
+                let enabled = match entry.target {
+                    Target::CreateTrigger { .. } => answer["trigger"]["enabled"].as_bool(),
+                    Target::UpdateTrigger { .. } => answer["enabled"].as_bool(),
+                    _ => None,
+                };
+                if let Some(enabled) = enabled {
+                    item["delivered_enabled"] = json!(enabled);
+                }
+            }
+            Outcome::Refused { error }
+                if error == "person_required"
+                    && matches!(entry.target, Target::UpdateWorkspace { .. })
+                    && item["body"].get("limits").is_some() =>
+            {
+                item["limit_refused"] = json!(true);
+            }
+            _ => {}
         }
         requests.push(item);
     }
@@ -484,23 +583,36 @@ fn view(row: &Approval, data: &Payload, link: Option<&str>) -> Result<Value> {
         && !data
             .entries
             .iter()
-            .any(|e| e.review.get("unreadable").is_some())
+            .any(|e| e.review.get("unreadable").is_some() || e.review.get("inactive").is_some())
     {
         view["digest"] = json!(canonical_digest(&view));
     }
     for item in view["requests"].as_array_mut().unwrap() {
-        if matches!(
+        if !matches!(
             item["operation"].as_str(),
             Some("createTrigger" | "updateTrigger")
-        ) && item["body"]
-            .get("enabled")
-            .or_else(|| item["current"].get("enabled"))
-            .and_then(Value::as_bool)
-            != Some(false)
+        ) {
+            continue;
+        }
+        let current = &item["current"];
+        let enabled = match item["status"].as_str() {
+            Some("sent") => item["delivered_enabled"] == true,
+            Some("not_sent" | "in_progress")
+                if matches!(row.state, State::Waiting | State::Sending) =>
+            {
+                if let Some(on) = item["body"]["enabled"].as_bool() {
+                    on && current.get("switched_off").is_none()
+                } else {
+                    item["operation"] == "createTrigger" || current["enabled"] == true
+                }
+            }
+            _ => false,
+        };
+        if enabled
             && let Some(source) = item["body"]
                 .get("source")
                 .or_else(|| item["current"].get("source"))
-            && let Some(next) = next_start(source, Utc::now())
+            && let Some(next) = schedule::next_start(source, Utc::now())
         {
             item["next_start"] = json!(next);
         }

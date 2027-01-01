@@ -10984,19 +10984,32 @@ each workspace, department or trigger only once per list. A repeat returns
 The last four operations require [all serving replicas](SECURITY_ROLLOUT_READINESS.md)
 to support `assistant:workspace-requests-expanded-v1` and the workspace service
 to report a compatible contract version of at least 1.1.0. Otherwise a new
-submission returns 400 at the first such `requests[i].operation`. Lists with
-only the first five operations keep the same format and readiness checks.
+submission returns 400 at the first such `requests[i].operation`.
+Workspace limits require contract 1.2.0 or later. On 1.1.0, an update
+can change only the coordinator. Limits return 400 at
+`requests[i].body.limits`. Lists with only the first five operations keep the
+same format and readiness checks.
 
 * `updateWorkspace` changes the coordinator, limits or both. Send the
   agent ID in `coordinator` together with `coordinator_reads_all: true`,
-  or send `coordinator: null` to remove the coordinator. The acknowledgement
-  requires a coordinator field. The only other field is `limits`, a
-  nonempty set of numeric ceilings or `period_seconds` from
+  or send `coordinator: null` to remove the coordinator. Only an
+  appointment accepts `coordinator_reads_all: true`. The only other field
+  is `limits`, a nonempty set of numeric ceilings or `period_seconds` from
   `UpdateWorkspaceLimits`. Null limits are invalid.
 * `createTrigger` requires a name, a schedule source (five cron fields
   and a known IANA time zone) and a work template. `updateTrigger`
   changes one or more of `name`, `enabled`, `source` and `template`.
-  Both the current and replacement sources must be schedules.
+  Both the current and replacement sources must be schedules. Starts
+  must be at least five minutes apart and have a future occurrence.
+  If either day field starts with `*`, both must match. Otherwise
+  either can match. Skipped times run at the end of the clock gap.
+  Repeated times run only at the first occurrence.
+  The service refuses the entire edit if the replacement template
+  omits a stored limit or review, raises a limit or changes a required
+  review. A review of type `none` imposes no requirement. Omitted
+  `on_failure` and `blocker_failed` stay in force. A department assignment
+  keeps its role for the same department. Leader review keeps its role
+  when the department and review type stay the same.
 * `createAgent` registers an agent that signs in by itself. Supply a
   single-line `key_id` for the person's own agent key and an `agent` whose
   `owner` is exactly `{"type":"person","id":"<your user ID>"}`. Send
@@ -11008,8 +11021,8 @@ The coordinator, every department leader and the agent that gets the
 scheduled work must already exist and be active before submission.
 An agent or department created in this list cannot be named elsewhere
 in it because its ID is not known yet. Replace the sample IDs and
-revision with the current ones. Choose limits that are new, unchanged
-or lower than the stored values.
+revision with the current ones. Keep or lower each ceiling and keep
+or lengthen the period. Compare against the default for an unset value.
 
 ```json
 {
@@ -11104,10 +11117,13 @@ stay `not_sent`. Poll the same ID while sending, including during retries.
 A lost answer or 401 retries at the ordinary interval. For 429, 5xx or
 `idempotency_in_flight`, delivery also respects the reported `Retry-After`.
 A definite refusal stops delivery. An unfamiliar 4xx code other than a
-401 or 429 is stored as `unknown`. At delivery the service accepts a first
-limit or an unchanged or lower limit. Raising or removing a limit returns
-403 `person_required` for the entire update, including any coordinator
-change in it. The list fails with `request_refused`.
+401 or 429 is stored as `unknown`. The workspace service compares each proposed
+limit with its stored value or the default when unset. A first ceiling
+above the default and a shorter `period_seconds` both count as raises.
+NyxID checks the input range and shows the comparison. The service
+decides at delivery. Raising or removing a limit returns 403
+`person_required` for the entire update, including any coordinator change
+in it. The list fails with `request_refused`.
 
 ### Review and decision
 
@@ -11129,13 +11145,20 @@ Only a first-party human session can use these private, uncached routes.
   `current_coordinator_name`. For each proposed limit, `current_limits`
   gives the stored value or contract default. `default_limits` lists
   the keys that used defaults.
-  Schedule templates include `assignee_name` and `department_name`
-  beside the body when applicable. Updates include `trigger_name`,
+  Schedule templates include `assignee_name`, `reviewer_name` and
+  `department_name` beside the body when applicable. Updates include `trigger_name`,
   `current_revision` and `current` with the existing enabled state, source,
-  template and its resolved names. For an enabled schedule, `next_start`
-  is the next instant in UTC. It is recalculated after the digest on each
-  read. The reviewed schedule itself stays in the digest. Agent creation
-  includes `key_name`.
+  full template, resolved names, `originator`, `originator_name` and any
+  `switched_off` reason. `has_coordinator` accounts for earlier changes to
+  this workspace. The digest covers these values, including stored template
+  fields the client does not recognize. For enabled schedules, `next_start`
+  is recalculated in UTC after the digest. A restart that could leave
+  another stop in force has no predicted start. After delivery,
+  `delivered_enabled` is present only if the service confirms the state.
+  A workspace limit refusal sets `limit_refused` on the refused entry.
+  Agent creation includes `key_name`.
+  Inactive destinations appear in `inactive` with a name and reason.
+  They block approval. A current value can still be read and replaced.
   If a target cannot be read safely, the entry lists its kind in
   `unreadable` (`workspace`, `runtime`, `department`, `agent`, `member`,
   `trigger` or `key`, omitted when empty).

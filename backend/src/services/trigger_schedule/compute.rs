@@ -17,7 +17,7 @@ pub fn timezone(value: &str) -> AppResult<Tz> {
     value.parse().map_err(|_| invalid("Unknown IANA timezone"))
 }
 
-pub(crate) fn cron(expression: &str) -> AppResult<Cron> {
+fn cron(expression: &str) -> AppResult<Cron> {
     if expression.len() > 256 || expression.split_whitespace().count() != 5 {
         return Err(invalid(
             "Cron must have five fields: minute hour day month weekday",
@@ -178,7 +178,10 @@ fn cron_occurrence(
     Ok(None)
 }
 
-fn resolve_wall_time(zone: Tz, local: chrono::NaiveDateTime) -> AppResult<DateTime<Utc>> {
+pub(crate) fn resolve_wall_time(
+    zone: Tz,
+    local: chrono::NaiveDateTime,
+) -> AppResult<DateTime<Utc>> {
     if let Some(instant) = zone.from_local_datetime(&local).earliest() {
         return Ok(instant.with_timezone(&Utc));
     }

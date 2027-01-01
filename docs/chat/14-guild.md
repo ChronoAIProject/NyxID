@@ -1343,17 +1343,21 @@ one person. No conversation, model turn or agent decision is involved.
 Only new submissions that include `updateWorkspace`, `createTrigger`,
 `updateTrigger` or `createAgent` require the expanded serving capability
 and compatible Guild contract 1.1.0 or later. If either is missing, reject
-the first new operation as unknown. The five original operations retain
-their sealed form, page fields and digest during upgrades.
+the first new operation as unknown. A workspace update with limits also
+requires contract 1.2.0 or later. Otherwise reject `requests[i].body.limits`.
+The five original operations retain their sealed form, page fields and
+digest during upgrades.
 
 Allow one update per workspace, trigger or department with its revision.
 Combine coordinator and limit changes for a workspace. An appointment
 requires `coordinator_reads_all: true`. Null removes the coordinator.
-Reject the acknowledgement alone, other workspace fields, empty changes
-and empty limits. Each limit must be a number in the contract range.
+Reject a read grant on removal, an acknowledgement alone, other fields,
+empty changes and empty limits. Each limit must be a number in the contract range.
 Reject null even though a direct workspace edit can remove a ceiling.
-Allow only schedules with five cron fields and a known time zone. A
-schedule edit needs at least one field. A self-calling agent needs the
+Allow only schedules with five cron fields, a known time zone, at least
+five minutes between starts and a future start. Apply the [workspace day
+and clock rules](../API.md#workspace-setup-requests) to submissions and
+previews. A schedule edit needs at least one field. A self-calling agent needs the
 approving person's user ID as its person owner and a single-line key ID.
 Check nested fields and enum values against the contract. Every submitted
 field must survive a typed round trip unchanged. Keep omitted defaults out
@@ -1386,8 +1390,13 @@ Render the review from the sealed bytes. Resolve external IDs only from a
 preceding registration or the signed-in person’s own runtime. Read workspace,
 runtime and department names with the owner’s sign-in and verify the IDs.
 Read each workspace once and resolve the entries concurrently.
-Resolve both coordinators, schedule assignees and departments with that
-sign-in. Verify the key against the owner's personal agent key inventory.
+Resolve both coordinators, schedule originators, assignees, reviewers
+and departments with that sign-in. Name inactive destinations and block
+approval. Keep current names readable when replacing archived targets.
+Bind the full stored template and the originator, including settings
+unknown to the pinned client. For unassigned work, use the coordinator
+after earlier entries for the same workspace. Verify the key against
+the owner's personal agent key inventory.
 An unreadable key or a trigger whose current source is not a schedule
 blocks approval. Bind names, current workspace, trigger and department
 revisions, schedule settings and each requested limit's current value
@@ -1467,10 +1476,13 @@ answer that arrives after the cutoff counts as completion.
 Late cleanup never restarts retention. Never dispatch later entries after
 a refusal or an unknown outcome. Guild checks access at each attempt.
 It refuses approved department updates that raise or remove ceilings,
-and creation with more than ten concurrent runs. At delivery Guild accepts
-workspace limits set for the first time, kept or lowered. A raised or
-removed limit receives 403 `person_required` for the entire update,
-including any coordinator change.
+and creation with more than ten concurrent runs. Guild compares each
+workspace limit with the stored value or its default at delivery. A first
+ceiling above the default or a shorter `period_seconds` counts as a raise.
+NyxID displays the values and leaves that decision to Guild. Raising or
+removing a limit returns 403 `person_required` for the entire update,
+including any coordinator change. A replacement schedule template that
+omits a stored limit or review also causes the entire edit to fail.
 Guild does not retain that refusal under the delivery key. NyxID leaves
 later entries `not_sent` and keeps the failure in the receipt.
 Account erasure removes the document even during delivery. A late

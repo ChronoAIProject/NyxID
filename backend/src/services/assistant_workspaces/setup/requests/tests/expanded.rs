@@ -7,7 +7,7 @@ const TRIGGER: &str = "trg_00000000000000000000000000";
 fn workspace() -> Value {
     json!({"operation":"updateWorkspace","workspace_id":WS,"revision":3,
         "body":{"coordinator":AGENT,"coordinator_reads_all":true,
-            "limits":{"max_depth":2,"period_seconds":3600}}})
+            "limits":{"max_depth":2,"period_seconds":86400}}})
 }
 
 fn schedule() -> Value {
@@ -141,7 +141,7 @@ async fn stored_trigger(c: &Case, revision: u64, template: Value, off: Option<&s
     c.target(
         format!("/v1/workspaces/{WS}/triggers/{TRIGGER}"),
         json!({"id":TRIGGER,"revision":revision,"name":"Weekly","enabled":false,
-            "originator":MEMBER,"switched_off":off.map(|reason| json!({"reason":reason})) ,
+            "originator":MEMBER,"switched_off":off.map(|reason| json!({"reason":reason,"at":"2026-01-01T00:00:00Z"})),
             "source":{"type":"schedule","cron":"0 8 * * 1","time_zone":"UTC"},
             "template":template}),
     )
@@ -585,7 +585,11 @@ async fn one_approval_delivers_the_documented_example_in_order() {
     for (method_name, suffix, reply) in [
         ("PATCH", "", json!({"id":WS})),
         ("POST", "/departments", json!({"id":DEPT})),
-        ("POST", "/triggers", json!({"trigger":{"id":TRIGGER}})),
+        (
+            "POST",
+            "/triggers",
+            json!({"trigger":{"id":TRIGGER,"enabled":true}}),
+        ),
     ] {
         Mock::given(method(method_name))
             .and(path(format!("/v1/workspaces/{WS}{suffix}")))
@@ -599,6 +603,10 @@ async fn one_approval_delivers_the_documented_example_in_order() {
     c.approve_pending(&id).await;
     sweep(&c.state).await.unwrap();
     assert_eq!(c.result(&id).await["status"], "sent");
+    assert_eq!(
+        c.review(&id).await["requests"][3]["delivered_enabled"],
+        true
+    );
     let calls = c.writes().await;
     assert_eq!(calls.len(), 4);
     for (i, call) in calls.iter().enumerate() {
@@ -770,7 +778,7 @@ fn workspace_calendar_matches_service_days_gaps_and_folds() {
     ] {
         let source = json!({"type":"schedule","cron":cron,"time_zone":zone});
         assert_eq!(
-            review::next_start(&source, after.parse().unwrap()),
+            schedule::next_start(&source, after.parse().unwrap()),
             Some(expected.parse().unwrap()),
             "{cron}"
         );
@@ -780,16 +788,19 @@ fn workspace_calendar_matches_service_days_gaps_and_folds() {
 #[tokio::test]
 async fn inactive_destinations_block_approval_by_name_but_can_be_replaced() {
     let c = ready().await;
-    c.target(
-        format!("/v1/workspaces/{WS}"),
-        json!({"id":WS,"name":"Studio","revision":3,"coordinator":AGENT,"limits":{}}),
-    )
-    .await;
-    c.target(
-        format!("/v1/workspaces/{WS}/agents/{AGENT}"),
-        json!({"id":AGENT,"name":"Reporter","state":"archived"}),
-    )
-    .await;
+    async fn archived_coordinator(c: &Case) {
+        c.target(
+            format!("/v1/workspaces/{WS}"),
+            json!({"id":WS,"name":"Studio","revision":3,"coordinator":AGENT,"limits":{}}),
+        )
+        .await;
+        c.target(
+            format!("/v1/workspaces/{WS}/agents/{AGENT}"),
+            json!({"id":AGENT,"name":"Reporter","state":"archived"}),
+        )
+        .await;
+    }
+    archived_coordinator(&c).await;
     c.target(
         format!("/v1/workspaces/{WS}/departments/{DEPT}"),
         json!({"id":DEPT,"name":"Desk","state":"archived"}),
@@ -804,7 +815,14 @@ async fn inactive_destinations_block_approval_by_name_but_can_be_replaced() {
     job["body"]["template"]["department_id"] = json!(DEPT);
     let mut other = schedule();
     other["body"]["template"]["assignee"] = json!({"type":"member","id":MEMBER});
-    let id = c.start(json!([workspace(), job, other])).await;
+    let mut reviewed = schedule();
+    reviewed["body"]["template"]
+        .as_object_mut()
+        .unwrap()
+        .remove("assignee");
+    reviewed["body"]["template"]["review"] =
+        json!({"type":"reviewer","reviewer":{"type":"member","id":MEMBER}});
+    let id = c.start(json!([workspace(), job, other, reviewed])).await;
     let view = c.review(&id).await;
     assert!(view.get("digest").is_none());
     let items = &view["requests"];
@@ -821,15 +839,26 @@ async fn inactive_destinations_block_approval_by_name_but_can_be_replaced() {
         items[2]["inactive"],
         json!([{"name":"Editor","reason":"left"}])
     );
+    assert_eq!(items[3]["reviewer_name"], "Editor");
+    assert_eq!(items[3]["inactive"], items[2]["inactive"]);
+    c.server.reset().await;
+    archived_coordinator(&c).await;
+    stored_trigger(&c, 3, schedule()["body"]["template"].clone(), None).await;
+    let mut replace = change();
+    replace["body"]["template"] = json!({"title":"New","goal":"Check"});
     let mut remove = workspace();
     remove["body"] = json!({"coordinator":null});
-    let raw = RawValue::from_string(json!({"requests":[remove]}).to_string()).unwrap();
+    let raw = RawValue::from_string(json!({"requests":[remove,replace]}).to_string()).unwrap();
     let receipt = post(&c.state, &c.app, Some("remove"), Some(&raw))
         .await
         .unwrap();
     let review = c.review(receipt["id"].as_str().unwrap()).await;
     assert_eq!(
         review["requests"][0]["current_coordinator_name"],
+        "Reporter"
+    );
+    assert_eq!(
+        review["requests"][1]["current"]["assignee_name"],
         "Reporter"
     );
     assert!(review["digest"].is_string());
@@ -851,8 +880,12 @@ async fn resuming_keeps_originator_and_waits_for_actual_enabled_state() {
     assert_eq!(item["current"]["originator_name"], "Editor");
     assert_eq!(item["current"]["switched_off"], "admin");
     assert!(item.get("next_start").is_none());
-    Mock::given(method("PATCH")).respond_with(ResponseTemplate::new(200)
-        .set_body_json(json!({"id":TRIGGER,"enabled":false,"switched_off":{"reason":"owner"},"private":"hidden"}))).mount(&c.server).await;
+    let reply = json!({"id":TRIGGER,"enabled":false,
+        "switched_off":{"reason":"owner"},"private":"hidden"});
+    Mock::given(method("PATCH"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+        .mount(&c.server)
+        .await;
     c.approve_pending(&id).await;
     sweep(&c.state).await.unwrap();
     let sent = c.review(&id).await;
@@ -886,7 +919,12 @@ async fn stored_schedule_fields_survive_review_and_change_the_digest() {
 async fn unassigned_work_uses_the_coordinator_at_its_place_in_the_list() {
     for install in [true, false] {
         let c = ready().await;
-        c.target(format!("/v1/workspaces/{WS}"),json!({"id":WS,"name":"Office","revision":3,"limits":{},"coordinator":(!install).then_some(AGENT)})).await;
+        c.target(
+            format!("/v1/workspaces/{WS}"),
+            json!({"id":WS,"name":"Office","revision":3,"limits":{},
+                "coordinator":(!install).then_some(AGENT)}),
+        )
+        .await;
         c.target(
             format!("/v1/workspaces/{WS}/agents/{AGENT}"),
             json!({"id":AGENT,"name":"Reporter","state":"active"}),
@@ -927,11 +965,9 @@ async fn dropping_a_template_limit_or_review_refuses_the_whole_edit() {
     ] {
         let c = ready().await;
         c.names().await;
-        let mut template = json!({"title":"Old","goal":"Check"});
-        template
-            .as_object_mut()
-            .unwrap()
-            .extend(setting.as_object().unwrap().clone());
+        let mut template = setting;
+        template["title"] = json!("Old");
+        template["goal"] = json!("Check");
         stored_trigger(&c, 3, template, None).await;
         let mut edit = change();
         edit["body"]["template"] = json!({"title":"New","goal":"Check"});

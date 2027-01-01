@@ -26,6 +26,7 @@ use zeroize::Zeroizing;
 mod input;
 use input::{RuntimeRef, Target};
 mod review;
+mod schedule;
 pub(crate) mod sharing;
 pub(crate) use review::{Decision, page};
 mod send;
