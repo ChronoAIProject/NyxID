@@ -205,6 +205,30 @@ async fn step_offers_the_child_role_holder_and_excludes_unapproved_parent_member
 }
 
 #[tokio::test]
+async fn coordinator_offers_departments_only_for_ordinary_work() {
+    scenario(async |mut c| {
+        for revision in 1..=2 {
+            c.event["revision"] = json!(revision);
+            c.routing(2, true);
+            if revision == 2 {
+                step(&c, 1);
+            }
+            c.push(revision).await;
+            c.run().await;
+        }
+        let calls = generated();
+        let ordinary = calls[0]["options"].as_array().unwrap();
+        let workers = calls[1]["options"].as_array().unwrap();
+        assert_eq!(ordinary.len(), 3);
+        assert_eq!(ordinary[2]["department"], "Primary");
+        assert_eq!(workers, &ordinary[..2]);
+        assert!(workers.iter().all(|option| option["agent"].is_string()));
+        c.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn coordinator_routes_a_returned_step_after_its_department_is_archived() {
     scenario(async |c| {
         c.routing(2, true);

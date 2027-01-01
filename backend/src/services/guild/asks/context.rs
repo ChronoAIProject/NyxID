@@ -480,7 +480,7 @@ impl Roster {
             choices.push(choice);
             options.push(Assignee::Agent(agent.id.clone()));
         }
-        if own.is_none() {
+        if own.is_none() && w.step.is_none() {
             for d in &self.departments {
                 if excluded(d.id.as_str()) {
                     continue;

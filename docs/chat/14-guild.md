@@ -2277,8 +2277,9 @@ names combined. If necessary, remove options from the end and mark the
 list incomplete. Mark any shortened goal. Only shown indices are valid.
 Accept a single JSON object, optionally in one code fence. Ignore extra
 fields and validate every selection, verdict and outgoing text.
-Only a coordinator routing unassigned work can name a department. If the
-lead alone qualifies, answer directly without a model. Choose the closest
+Only a coordinator routing ordinary unassigned work can choose a department,
+because a workflow step requires a worker by name. If the lead alone
+qualifies, answer directly without a model. Choose the closest
 option when no card matches exactly. Return the work to a person only if
 it clearly needs something every option lacks, such as a computer. Self-assignment
 returns through the ordinary offer and claim. Answering needs no card in
