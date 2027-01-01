@@ -134,7 +134,7 @@ impl Fixture {
     async fn active(&self, n: u64) {
         assert_eq!(self.db.collection::<ApiKey>(API_KEYS).count_documents(doc!{"user_id":&self.user,"is_active":true,"client_ownership.client_id":&self.client.id}).await.unwrap(),n);
     }
-    async fn expire(&self, days: i64) {
+    pub(crate) async fn expire(&self, days: i64) {
         let expiry = now() - Duration::days(days);
         key_mutations::update_one(&self.db,doc!{"_id":&self.old.id},doc!{"$set":{"expires_at":bson::DateTime::from_chrono(expiry),"created_at":bson::DateTime::from_chrono(expiry-LIFETIME)}},None).await.unwrap();
     }

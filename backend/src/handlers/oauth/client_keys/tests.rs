@@ -342,30 +342,76 @@ async fn delegated_agent_service_account_relay_and_callback_tokens_are_refused_w
     f.db.drop().await.unwrap();
 }
 
+fn router(state: &AppState) -> axum::Router {
+    let (public, _) = crate::routes::build_router_with_state(state.clone());
+    public.with_state(state.clone())
+}
+
+async fn http(
+    app: &axum::Router,
+    method: &str,
+    path: &str,
+    headers: HeaderMap,
+    data: Value,
+) -> Response {
+    use tower::ServiceExt;
+    let mut request = axum::http::Request::builder().method(method).uri(path);
+    *request.headers_mut().unwrap() = headers;
+    let request = request
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(data.to_string()))
+        .unwrap();
+    app.clone().oneshot(request).await.unwrap()
+}
+
+fn create_body(f: &Fixture, token: &str, attempt: i64) -> Value {
+    json!({"token":token,"attempt":attempt,"name":"Tools","scopes":"proxy read","allowed_service_ids":[f.service]})
+}
+
 #[tokio::test]
 async fn invalid_client_401_and_authority_failure_503_are_distinct() {
     let f = Fixture::new().await;
     let state = test_app_state(f.db.clone());
-    let response = end(
-        State(state.clone()),
+    let app = router(&state);
+    let response = http(
+        &app,
+        "DELETE",
+        &format!("/oauth/client-keys/{}", f.old.id),
         HeaderMap::new(),
-        Path(f.old.id.clone()),
+        Value::Null,
     )
     .await;
     assert!(response.headers().contains_key(header::WWW_AUTHENTICATE));
     assert_eq!(
-        read(response, StatusCode::UNAUTHORIZED).await["error"],
-        "invalid_client"
+        read(response, StatusCode::UNAUTHORIZED).await,
+        json!({"error":"invalid_client"})
     );
     let token = personal(&state, &f, std::slice::from_ref(&f.service));
-    let result = crate::services::oauth_token_authority_service::with_unavailable_user_read(post(
-        &state,
-        &f,
-        request(&f, &token, 1),
-        StatusCode::SERVICE_UNAVAILABLE,
-    ))
+    let response =
+        crate::services::oauth_token_authority_service::with_unavailable_user_read(http(
+            &app,
+            "POST",
+            "/oauth/client-keys",
+            headers(&f),
+            create_body(&f, &token, 1),
+        ))
+        .await;
+    assert_eq!(
+        read(response, StatusCode::SERVICE_UNAVAILABLE).await,
+        json!({"error":"temporarily_unavailable"})
+    );
+    let invalid = http(
+        &app,
+        "POST",
+        "/oauth/client-keys",
+        headers(&f),
+        create_body(&f, "invalid", 1),
+    )
     .await;
-    assert_eq!(result["error"], "temporarily_unavailable");
+    assert_eq!(
+        read(invalid, StatusCode::UNAUTHORIZED).await,
+        json!({"error":"invalid_token"})
+    );
     f.db.drop().await.unwrap();
 }
 
@@ -400,11 +446,18 @@ async fn rate_limited_429_shares_the_window_and_returns_retry_after() {
                             .is_ok()
                     );
                 }
-                let response = end(State(state), headers(&f), Path(f.old.id.clone())).await;
+                let response = http(
+                    &router(&state),
+                    "DELETE",
+                    &format!("/oauth/client-keys/{}", f.old.id),
+                    headers(&f),
+                    Value::Null,
+                )
+                .await;
                 assert!(response.headers().contains_key(header::RETRY_AFTER));
                 assert_eq!(
-                    read(response, StatusCode::TOO_MANY_REQUESTS).await["error"],
-                    "rate_limited"
+                    read(response, StatusCode::TOO_MANY_REQUESTS).await,
+                    json!({"error":"rate_limited"})
                 );
             },
         )
@@ -505,5 +558,194 @@ async fn renewal_requires_consent_for_switched_off_services_but_not_deleted_ones
         StatusCode::OK,
     )
     .await;
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn http_attempt_table_for_creation_and_renewal() {
+    let f = Fixture::new().await;
+    let state = test_app_state(f.db.clone());
+    let app = router(&state);
+    let token = personal(&state, &f, std::slice::from_ref(&f.service));
+    let renew_path = format!("/oauth/client-keys/{}/renew", f.old.id);
+    for path in ["/oauth/client-keys", renew_path.as_str()] {
+        let body = |n| {
+            if path == renew_path {
+                json!({"attempt":n})
+            } else {
+                create_body(&f, &token, n)
+            }
+        };
+        let send = |h, n| http(&app, "POST", path, h, body(n));
+        let mut missing = headers(&f);
+        missing.remove("idempotency-key");
+        let mut double = headers(&f);
+        double.append("idempotency-key", "slot".parse().unwrap());
+        for h in [missing, double] {
+            assert_eq!(
+                read(send(h, 1).await, StatusCode::BAD_REQUEST).await,
+                json!({"error":"invalid_request"})
+            );
+        }
+        let first = read(send(headers(&f), 1).await, StatusCode::CREATED).await;
+        assert_eq!(
+            read(send(headers(&f), 1).await, StatusCode::CONFLICT).await,
+            json!({"error":"attempt_used"})
+        );
+        if path == renew_path {
+            let mut other = headers(&f);
+            other.insert("idempotency-key", "other".parse().unwrap());
+            assert_eq!(
+                read(send(other, 2).await, StatusCode::CONFLICT).await,
+                json!({"error":"idempotency_key_mismatch"})
+            );
+        }
+        let winner = read(send(headers(&f), 2).await, StatusCode::CREATED).await;
+        assert_eq!(winner.as_object().unwrap().len(), 4);
+        assert!(winner["key"].as_str().is_some_and(|v| !v.is_empty()));
+        assert_eq!(winner["attempt"], 2);
+        assert!(DateTime::parse_from_rfc3339(winner["expires_at"].as_str().unwrap()).is_ok());
+        let id = winner["key_id"].as_str().unwrap();
+        let replaced = format!(
+            "/oauth/client-keys/{}/confirm",
+            first["key_id"].as_str().unwrap()
+        );
+        let superseded = json!({"error":"attempt_superseded","last_attempt":2});
+        assert_eq!(
+            read(
+                http(&app, "POST", &replaced, headers(&f), Value::Null).await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            superseded
+        );
+        let key_path = format!("/oauth/client-keys/{id}");
+        for _ in 0..2 {
+            let response = http(
+                &app,
+                "POST",
+                &format!("{key_path}/confirm"),
+                headers(&f),
+                Value::Null,
+            )
+            .await;
+            assert_eq!(read(response, StatusCode::OK).await, json!({}));
+        }
+        let confirmed = json!({"error":"renewal_confirmed","key_id":id,"attempt":2,"expires_at":winner["expires_at"]});
+        for (n, expected) in [(1, &superseded), (2, &confirmed), (3, &confirmed)] {
+            assert_eq!(
+                &read(send(headers(&f), n).await, StatusCode::CONFLICT).await,
+                expected
+            );
+        }
+        let ended = read(
+            http(&app, "DELETE", &key_path, headers(&f), Value::Null).await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(ended.as_object().unwrap().len(), 1);
+        assert!(DateTime::parse_from_rfc3339(ended["ended_at"].as_str().unwrap()).is_ok());
+        assert_eq!(
+            read(
+                http(&app, "DELETE", &key_path, headers(&f), Value::Null).await,
+                StatusCode::OK
+            )
+            .await,
+            ended
+        );
+        for (n, expected) in [
+            (1, superseded),
+            (2, json!({"error":"key_ended"})),
+            (3, json!({"error":"key_ended"})),
+        ] {
+            assert_eq!(
+                read(send(headers(&f), n).await, StatusCode::CONFLICT).await,
+                expected
+            );
+        }
+    }
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn http_renewal_refusal_table() {
+    let f = Fixture::new().await;
+    let app = router(&test_app_state(f.db.clone()));
+    let path = format!("/oauth/client-keys/{}/renew", f.old.id);
+    // Each row changes the previous state. No refusal can consume attempt 1.
+    for (case, status, expected) in [
+        (
+            "unknown",
+            StatusCode::NOT_FOUND,
+            json!({"error":"key_not_found"}),
+        ),
+        (
+            "old",
+            StatusCode::GONE,
+            json!({"error":"renewal_window_over"}),
+        ),
+        (
+            "narrow",
+            StatusCode::CONFLICT,
+            json!({"error":"consent_required","services":[f.service]}),
+        ),
+        (
+            "inactive",
+            StatusCode::CONFLICT,
+            json!({"error":"account_inactive"}),
+        ),
+        ("ended", StatusCode::CONFLICT, json!({"error":"key_ended"})),
+        (
+            "off",
+            StatusCode::FORBIDDEN,
+            json!({"error":"renewal_not_allowed"}),
+        ),
+    ] {
+        let mut target = path.as_str();
+        match case {
+            "unknown" => target = "/oauth/client-keys/unknown/renew",
+            "old" => f.expire(91).await,
+            "narrow" => {
+                consent_service::grant_consent_with_services(
+                    &f.db,
+                    &f.user,
+                    &f.client.id,
+                    "openid proxy",
+                    Some(vec![]),
+                )
+                .await
+                .unwrap();
+            }
+            "inactive" => {
+                f.db.collection::<User>(USERS)
+                    .update_one(doc! {"_id":&f.user}, doc! {"$set":{"is_active":false}})
+                    .await
+                    .unwrap();
+            }
+            "ended" => {
+                let response = http(
+                    &app,
+                    "DELETE",
+                    &format!("/oauth/client-keys/{}", f.old.id),
+                    headers(&f),
+                    Value::Null,
+                )
+                .await;
+                read(response, StatusCode::OK).await;
+            }
+            "off" => {
+                f.db.collection::<OauthClient>(CLIENTS)
+                    .update_one(
+                        doc! {"_id":&f.client.id},
+                        doc! {"$set":{"client_key_renewal_enabled":false}},
+                    )
+                    .await
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let response = http(&app, "POST", target, headers(&f), json!({"attempt":1})).await;
+        assert_eq!(read(response, status).await, expected);
+    }
     f.db.drop().await.unwrap();
 }
