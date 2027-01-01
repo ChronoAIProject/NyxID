@@ -217,7 +217,8 @@ function CmaDialog({ create, hideTrigger, control, ...props }: Props & { create:
   const setOpen = control?.onOpenChange ?? setOwn;
   const creation = useCreation(props.board);
   return <Dialog open={open} onOpenChange={next => {
-    if (next) creation.reopen();
+    // Also on close: a page that opens the dialog by its own state does not pass here.
+    creation.reopen();
     setOpen(next);
   }}>
     {!hideTrigger && !control && <DialogTrigger asChild><CmaAgentsButton /></DialogTrigger>}
