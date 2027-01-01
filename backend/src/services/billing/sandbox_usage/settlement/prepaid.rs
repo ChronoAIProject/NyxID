@@ -34,14 +34,15 @@ impl PrepaidLimit {
         &self,
         db: &Database,
         mut session: Option<&mut ClientSession>,
-    ) -> Result<String, Error> {
+    ) -> Result<Option<String>, Error> {
         let settings = db.collection::<Document>(SETTINGS);
         let read = settings.find_one(doc! {"_id":&self.service_id});
-        let raw = match session.as_deref_mut() {
+        let Some(raw) = (match session.as_deref_mut() {
             Some(tx) => read.session(tx).await?,
             None => read.await?,
-        }
-        .ok_or(Error::Unavailable)?;
+        }) else {
+            return Ok(None);
+        };
         let fixture = fixture_payer(&raw);
         let settings: SandboxBillingSettings =
             from_document(raw).map_err(|_| Error::Unavailable)?;
@@ -49,29 +50,50 @@ impl PrepaidLimit {
             .standing_low_limit_credits
             .is_none_or(|low| low < self.buffer)
         {
-            return Err(Error::Unavailable);
+            return Ok(None);
         }
         if let Some(payer) = fixture {
-            return Ok(payer);
+            return Ok(Some(payer));
         }
-        let selected = settings.selected_policy_id.ok_or(Error::Unavailable)?;
+        let Some(selected) = settings.selected_policy_id else {
+            return Ok(None);
+        };
         let epochs = db.collection::<PolicyEpoch>(POLICY_EPOCHS);
         let read = epochs.find_one(doc! {"_id":selected,"service_id":&self.service_id});
-        match session {
+        let epoch = match session {
             Some(tx) => read.session(tx).await?,
             None => read.await?,
-        }
-        .map(|epoch| epoch.account_ref)
-        .ok_or(Error::Unavailable)
+        };
+        Ok(epoch.map(|epoch| epoch.account_ref))
     }
 
     pub(super) async fn require_selected(
         &self,
         db: &Database,
         owner: &str,
-        session: Option<&mut ClientSession>,
+        mut session: Option<&mut ClientSession>,
     ) -> Result<(), Error> {
-        if self.payer(db, session).await.hold(Reason::PolicyUnproven)? != owner {
+        // Late usage must satisfy both today's limit and the pinned buffer.
+        // Repeat the selection read inside the transaction that books the fact.
+        let current = require_policy(
+            db,
+            &self.service_id,
+            chrono::Utc::now().timestamp_millis(),
+            session.as_deref_mut(),
+        )
+        .await?;
+        let required = if current.buffer > self.buffer {
+            &current
+        } else {
+            self
+        };
+        if required
+            .payer(db, session)
+            .await
+            .hold(Reason::PolicyUnproven)?
+            .as_deref()
+            != Some(owner)
+        {
             return Err(Error::Unavailable).hold(Reason::PolicyUnproven);
         }
         Ok(())

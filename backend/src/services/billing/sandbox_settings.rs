@@ -13,6 +13,7 @@ use crate::{
         downstream_service::{COLLECTION_NAME as SERVICES, DownstreamService},
         sandbox_billing::WINDOW_COLLECTION,
         sandbox_billing_settings::{COLLECTION_NAME as SETTINGS, SandboxBillingSettings},
+        sandbox_usage::prepaid_policy::{COLLECTION_NAME as PREPAID_POLICIES, PrepaidPolicy},
         service_account::{COLLECTION_NAME as ACCOUNTS, ServiceAccount, ServiceAccountPurpose},
     },
     services::audit_service::{self, AuditActor},
@@ -119,6 +120,22 @@ pub async fn update(
         return Err(AppError::ValidationError(
             "Standing limit must be positive".into(),
         ));
+    }
+    // Publication also writes this settings row. Include scheduled versions
+    // so a later cutoff cannot silently disable debit.
+    if limit != old_limit
+        && let Some(latest) = db
+            .collection::<PrepaidPolicy>(PREPAID_POLICIES)
+            .find_one(doc! {"service_id":service_id})
+            .sort(doc! {"revision":-1})
+            .session(&mut session)
+            .await?
+        && limit.is_none_or(|value| value < latest.buffer_credits)
+    {
+        return Err(AppError::ValidationError(format!(
+            "The low credit limit must cover the latest prepaid buffer of {} credits",
+            latest.buffer_credits
+        )));
     }
     if let Some(client) = receiver.as_deref() {
         super::sandbox_runtime::uuid(client)?;

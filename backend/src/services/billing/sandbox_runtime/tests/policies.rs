@@ -1,6 +1,8 @@
 use super::{
     raw_custody::{ISSUER, opening_event},
-    raw_finance::{allocated_v2, completeness_statement, retry_raw_event, setup_authority},
+    raw_finance::{
+        allocated_v2, completeness_statement, raw_event_status, retry_raw_event, setup_authority,
+    },
     *,
 };
 use crate::{
@@ -79,6 +81,52 @@ impl Policies {
             .await
             .unwrap();
         self.validate().await;
+    }
+
+    async fn submit_usage(&mut self) -> String {
+        let scope = sandbox_usage::WRITE_SCOPE;
+        self.producer = sandbox_usage::authorize(
+            &self.f.db,
+            &self.billing.config,
+            self.f.producer.id(),
+            scope,
+            &self.f.producer.token_jti,
+            scope,
+        )
+        .await
+        .unwrap();
+        let event = allocated_v2(&self.f.owner, &self.stream, digest(&self.opening));
+        let bytes = serde_json::to_vec(&event).unwrap();
+        self.accept(&bytes).await;
+        let statement = serde_json::to_vec(&completeness_statement(&event, &bytes)).unwrap();
+        sandbox_usage::completeness::accept(&self.f.db, &self.producer, &statement)
+            .await
+            .unwrap();
+        self.validate().await;
+        event["event_id"].as_str().unwrap().to_owned()
+    }
+
+    async fn set_start(&self, version: i64, ms: i64) {
+        let id = format!("{}:{version}", self.f.service.id);
+        for collection in [POLICY_EPOCHS, PREPAID_POLICIES] {
+            let changed = self
+                .f
+                .db
+                .collection::<Document>(collection)
+                .update_one(doc! {"_id":&id}, doc! {"$set":{"effective_at_ms":ms}})
+                .await
+                .unwrap();
+            assert_eq!(changed.matched_count, 1);
+        }
+        self.f
+            .db
+            .collection::<Document>(crate::models::sandbox_rate_card::COLLECTION_NAME)
+            .update_one(
+                doc! {"version":1},
+                doc! {"$set":{"effective_from":bson::DateTime::from_millis(0)}},
+            )
+            .await
+            .unwrap();
     }
 
     async fn validate(&self) {
@@ -223,6 +271,76 @@ async fn a_published_policy_selects_the_person_and_passes_the_unchanged_proof() 
         wallet(&p.f).await.pending_lago_debits.pico() - before.pending_lago_debits.pico(),
         12_560_000
     );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn debit_starts_with_an_unreadable_payer_and_retries_held_usage_once() {
+    let mut p = Policies::new("sandbox_policy_recovery").await;
+    p.publish(&p.input().await).await.unwrap();
+    let mut next = p.input().await;
+    next.buffer_credits = Credits::from_whole(5);
+    p.publish(&next).await.unwrap();
+    p.set_start(1, 1000).await;
+    p.set_start(2, 3000).await;
+    let id = p.submit_usage().await;
+    let db = &p.f.db;
+    let settings = db.collection::<Document>(SETTINGS);
+    let selected = p.settings().await.selected_policy_id.unwrap();
+    settings
+        .update_one(doc! {}, doc! {"$unset":{"selected_policy_id":""}})
+        .await
+        .unwrap();
+
+    // The cutoff and provider proof are still mandatory.
+    super::raw_readiness::set_activation_lead(&p.f, 599_999).await;
+    assert!(p.billing.prepare_sandbox_usage_debit().await.is_err());
+    super::raw_readiness::set_activation_lead(&p.f, 600_000).await;
+    p.f.provider.available.store(false, Ordering::SeqCst);
+    assert!(p.billing.prepare_sandbox_usage_debit().await.is_err());
+    p.f.provider.available.store(true, Ordering::SeqCst);
+    p.billing.prepare_sandbox_usage_debit().await.unwrap();
+    assert!(p.billing.sandbox_payer_unavailable.load(Ordering::Relaxed));
+    let events = db.collection::<EventRecord>(EVENTS);
+    let applications = db.collection::<Document>(APPLICATIONS);
+    let before = wallet(&p.f).await.pending_lago_debits;
+    for limit in [1, 5] {
+        assert!(p.billing.apply_sandbox_usage().await.is_err());
+        let held = raw_event_status(&events, &id).await;
+        assert_eq!(held.financial_status, FinancialStatus::Held);
+        assert_eq!(held.hold_reason.as_deref(), Some("policy_unproven"));
+        assert_eq!(applications.count_documents(doc! {}).await.unwrap(), 0);
+        assert_eq!(wallet(&p.f).await.pending_lago_debits, before);
+
+        // The first restoration covers only the older, pinned buffer.
+        settings.update_one(doc! {}, doc! {"$set":{
+            "selected_policy_id":&selected,"standing_low_limit_credits":Credits::from_whole(limit)
+        }}).await.unwrap();
+        retry_raw_event(&p.f, &id).await;
+        if limit == 1 {
+            p.billing.prepare_sandbox_usage_debit().await.unwrap();
+        }
+    }
+    assert!(p.billing.apply_sandbox_usage().await.unwrap());
+    assert!(!p.billing.apply_sandbox_usage().await.unwrap());
+    assert_eq!(
+        raw_event_status(&events, &id).await.financial_status,
+        FinancialStatus::Applied
+    );
+    assert_eq!(applications.count_documents(doc! {}).await.unwrap(), 3);
+    assert_eq!(
+        wallet(&p.f).await.pending_lago_debits.pico() - before.pico(),
+        12_560_000
+    );
+    assert_eq!(
+        p.billing
+            .observe_sandbox_payer(&p.f.service.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(p.f.owner.as_str())
+    );
+    assert!(!p.billing.sandbox_payer_unavailable.load(Ordering::Relaxed));
     db.drop().await.unwrap();
 }
 
@@ -555,8 +673,30 @@ async fn a_publication_without_its_audit_entry_rolls_back_as_a_whole() {
 async fn saving_the_settings_keeps_the_selected_policy() {
     let p = Policies::new("sandbox_policy_settings").await;
     p.publish(&p.input().await).await.unwrap();
+    let mut scheduled = p.input().await;
+    scheduled.buffer_credits = Credits::from_whole(5);
+    p.publish(&scheduled).await.unwrap();
     let saved = p.settings().await;
     let actor = AuditActor::from_auth_user(&crate::test_utils::test_auth_user(&p.f.owner));
+    for limit in [None, Some(Credits::from_whole(4))] {
+        let result = sandbox_settings::update(
+            &p.f.db,
+            &p.f.service.id,
+            saved.authorized_producer_service_account_id.as_deref(),
+            saved.revision,
+            sandbox_settings::StandingUpdate {
+                receiver: None,
+                limit: Some(limit),
+            },
+            &actor,
+            &KEY,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(AppError::ValidationError(m)) if m.contains("latest prepaid buffer"))
+        );
+        assert_eq!(p.settings().await.revision, saved.revision);
+    }
     let next = sandbox_settings::update(
         &p.f.db,
         &p.f.service.id,
