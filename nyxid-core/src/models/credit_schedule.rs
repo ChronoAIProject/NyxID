@@ -80,5 +80,7 @@ crate::exact_credit_model! {
         pub last_disbursed_at: Option<DateTime<Utc>>,
         #[serde(default)]
         pub skipped_periods: u64,
+        #[serde(default, skip_serializing_if = "crate::models::credit_refill::zero")]
+        pub refill_seq: i64,
     }
 }

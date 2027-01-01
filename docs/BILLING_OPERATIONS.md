@@ -737,7 +737,14 @@ and database-time first/last failure; a successful attempt clears that step,
 while a drain/configuration skip preserves it. The `credit_offers` step keeps
 its last failure while offers are disabled, readiness is missing or accounting
 cutover is pending. A successful expiry update clears it even if no offers
-are due. Status publication uses the existing
+are due. The `credit_refills` step resumes bounded preview and execution pages
+from stored cursors. Keep database snapshot history long enough to cover
+the wait for reconciliation and the whole preview. Losing that history
+marks the preview stale and drops its items. Disabling allocations or the shared flag, missing either
+capability or pending exact readiness skips the step and preserves its last
+failure. A restart retries unfinished work. Stop jobs before rollback. A stale
+or failed job needs a new preview. Check grant ledger recovery for pending
+issuance. Status publication uses the existing
 fenced release of the `billing:reconcile` lease and adds no database commands.
 Holders that predate reconcile status retain the checkpoint and keep their earlier
 stop-on-error behavior. Counts cover passes observed by holders that publish status.

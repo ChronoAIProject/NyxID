@@ -11651,7 +11651,7 @@ or API key cannot claim credits or manage offers.
 
 | Route | Result |
 | --- | --- |
-| `GET /api/v1/billing/offers` | `enabled`, `refills` and `items`. Items are claimable views for the signed-in person. Signed-out callers get an empty list. Refills are unavailable and `refills` is false. |
+| `GET /api/v1/billing/offers` | `enabled`, `refills` and `items`. Items are claimable views for the signed-in person. Signed-out callers get an empty list. `refills` is true only when the schedule refill routes are enabled and the fleet supports them. |
 | `GET /api/v1/billing/offers/{id}` | Public view with personal state when signed in. Drafts and missing offers both return 404. Reading never issues credits. |
 | `POST /api/v1/billing/offers/{id}/claim` | Send only `version`. Returns the claimed view. Replays return the same personal receipt even after closure. |
 | `GET /api/v1/admin/credits/offers` | Page of offers, including drafts. |
@@ -11719,14 +11719,59 @@ Active and paused offers end permanently by hand or at the end time.
 Edits advance the version. A claim advances only the count and locks
 the amount and expiry. Once an active or paused offer reaches its deadline,
 edits return `ended` even if the version is stale or the terms are locked.
-This applies before the expiry sweep runs. Otherwise, a proposed `ends_at`
-at or before database time returns 400 `validation_error` and leaves the
-offer and its version unchanged. Other invalid input also returns 400.
+This applies before the expiry sweep runs. For the current version, a
+proposed `ends_at` at or before database time returns 400 `validation_error`
+and leaves the offer and its version unchanged. A version mismatch returns
+409 `stale` first. Other invalid input also returns 400.
 A missing session returns 401. A 403 may require MFA or include
 `details.reason` of `verify_email` or `not_eligible`. A 409 identifies
 `paused`, `ended`, `not_started`,
 `all_claimed`, `locked`, `stale`, `invalid_state`, `key_reused` or `busy`
 in the same field. Refresh before retrying a stale version.
+
+### Credit schedule refills
+
+Platform administrators use a personal browser session and send the trusted
+origin on writes. These routes accept strict JSON and return 200 with
+`Cache-Control: private, no-store`. Times use RFC 3339 UTC with milliseconds.
+IDs are UUID strings. Credit amounts are exact decimal strings.
+
+| Route | Result |
+| --- | --- |
+| `POST /api/v1/admin/credits/refills` | Create a preview or replay a request. |
+| `GET /api/v1/admin/credits/refills` | Return `items` in ascending ID order and `next` (last returned ID or null). Optional `after` is exclusive. `limit` defaults to 50 and accepts 1 through 100. |
+| `GET /api/v1/admin/credits/refills/{id}` | Read a job. |
+| `POST /api/v1/admin/credits/refills/{id}/confirm` | Send `{}` as the creator to start the job. |
+| `POST /api/v1/admin/credits/refills/{id}/stop` | Send `{}` to stop an unfinished job. Issued grants remain. |
+
+Creation takes `request_id`, `schedule_id`, `expected_updated_at`, optional
+`mode` (`fill` by default or `add`) and `target_kind`. Send the schedule's
+`updated_at` unchanged. The server compares versions at database millisecond
+precision. For `selected_users`, `org_members` or `groups`, populate only
+the matching array of unique IDs in `target_user_ids`, `target_org_ids` or
+`target_group_ids`. Arrays default to empty. Use `all_users` with all arrays
+empty. Only active people in both the schedule and refill audiences qualify.
+
+A job includes `id`, `created_by`, `created_at`, nullable `confirmed_at`,
+`schedule_id`, `mode`, `target_kind`, all three target arrays, `state`,
+`people`, `missing`, `nothing`, `maximum`, `processed`, `skipped`, `issued`
+and nullable `confirm_by`. The worker moves `previewing` to `ready` and allows
+15 minutes to confirm. The count of people includes ordinary first grants
+(`missing`) and people with no payout (`nothing`). The maximum includes first
+grants. Confirmation changes the state to `running`. Processed people include
+skips. Issued credits include pending ledger entries. Confirmation retries
+return the current running or completed job, including a job stopped after
+confirmation. Terminal states are `completed`, `stopped`, `stale` and `failed`.
+
+Invalid input returns 400/1008. Authentication and readiness errors follow the
+offer admin routes (401/1001, 403/1002, MFA 403/2003, 503/12900 and 402/11302).
+A missing job or schedule or a disabled feature returns 404/1003. Another
+administrator cannot confirm (403/1002, `details.reason` is `not_creator`).
+A 409/1004 gives `details.reason` of `key_reused` for a changed request under
+the same creator and key, `invalid_state` for a paused schedule at creation
+or an unconfirmable job, or `stale` for a changed schedule version, a pause
+after preview, a lost snapshot, a rollover or an expired preview. Start a
+fresh preview with a new key after a stale result.
 
 ### Credit Allocations
 

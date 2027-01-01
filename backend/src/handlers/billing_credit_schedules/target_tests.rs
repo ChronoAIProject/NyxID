@@ -42,6 +42,7 @@ fn schedule_and_frozen_period_dtos_round_trip_target_provenance() {
             updated_at: now,
             last_period_start: None,
             last_disbursed_at: None,
+            refill_seq: 0,
             skipped_periods: 0,
         };
         let period = CreditSchedulePeriod {

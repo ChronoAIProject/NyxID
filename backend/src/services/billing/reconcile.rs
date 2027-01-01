@@ -493,6 +493,19 @@ impl BillingReconciler {
         if !continue_reconcile() {
             return Ok(stats);
         }
+        let refills = super::refills::tick(
+            &self.db,
+            self.config.billing_allocations_enabled,
+            50,
+            report.refill_after_mut(),
+        )
+        .await;
+        if !matches!(refills, Ok(false)) {
+            report.record("credit_refills", refills);
+        }
+        if !continue_reconcile() {
+            return Ok(stats);
+        }
         if let Some(schedule_stats) = report.record(
             "schedules",
             super::schedules::disburse_due(

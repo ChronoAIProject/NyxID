@@ -1635,6 +1635,41 @@ pub(super) async fn ensure_billing_indexes(db: &Database) -> mongodb::error::Res
         ])
         .await?;
 
+    use crate::models::credit_refill;
+    db.collection::<Document>(credit_refill::COLLECTION_NAME)
+        .create_indexes([
+            IndexModel::builder().keys(doc! {"state":1,"_id":1}).build(),
+            IndexModel::builder()
+                .keys(doc! {"created_by":1,"_id":1})
+                .build(),
+        ])
+        .await?;
+    db.collection::<Document>(credit_refill::ITEMS_COLLECTION_NAME)
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! {"refill_id":1,"user_id":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"user_id":1,"created_at":-1,"_id":-1})
+                .build(),
+        ])
+        .await?;
+    db.collection::<Document>(CREDIT_GRANTS)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"refill_origin.base_grant_id":1})
+                .options(
+                    IndexOptions::builder()
+                        .partial_filter_expression(
+                            doc! {"refill_origin.base_grant_id":{"$exists":true}},
+                        )
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+
     // ── credit_grants ──
     let credit_grants = db.collection::<Document>(CREDIT_GRANTS);
     credit_grants

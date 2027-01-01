@@ -23,6 +23,32 @@ pub struct SeedScheduleResult {
     pub next_user_id: Option<String>,
 }
 
+// Seeds use frozen terms even while another issuer holds the walk lease.
+pub(in crate::services::billing) async fn period_for_seed(
+    db: &mongodb::Database,
+    schedule: &CreditSchedule,
+    window: SchedulePeriod,
+    issued_at: DateTime<Utc>,
+    session: Option<&mut mongodb::ClientSession>,
+) -> AppResult<CreditSchedulePeriod> {
+    let rows = db.collection::<CreditSchedulePeriod>(CREDIT_SCHEDULE_PERIODS);
+    let candidate = frozen_period(schedule, window, issued_at);
+    let filter = doc! {"_id": &candidate.id};
+    let update = doc! {"$setOnInsert": encode(&candidate, "seed period")?};
+    let open = rows
+        .find_one_and_update(filter.clone(), update)
+        .upsert(true)
+        .return_document(ReturnDocument::After);
+    let period = match session {
+        Some(tx) => open.session(tx).await?,
+        None => match open.await {
+            Err(error) if is_duplicate_key_error(&error) => rows.find_one(filter).await?,
+            result => result?,
+        },
+    };
+    period.ok_or_else(|| AppError::Internal("Credit schedule period disappeared".into()))
+}
+
 /// Each request examines at most 50 people. Retrying a page, restarting a scan,
 /// or racing the recurring worker cannot replace or refill an existing grant.
 pub async fn seed_missing(
@@ -75,16 +101,7 @@ pub async fn seed_missing(
             "The seed period has ended; start again for the current period".into(),
         ));
     }
-    // Freeze a missing period through the ordinary claim path. An existing
-    // period (including one currently being walked) keeps its original policy.
-    if let PeriodClaim::Acquired(period) = claim_period(db, &schedule, window, now, true).await? {
-        release_period_lease(db, &period.id, now).await?;
-    }
-    let period = db
-        .collection::<CreditSchedulePeriod>(CREDIT_SCHEDULE_PERIODS)
-        .find_one(doc! { "_id": period_id(schedule_id, window.start) })
-        .await?
-        .ok_or_else(|| AppError::Internal("Credit schedule period disappeared".into()))?;
+    let period = period_for_seed(db, &schedule, window, calendar_now(), None).await?;
     if period.expires_at.is_some_and(|expiry| expiry <= now) {
         return Err(AppError::Conflict(
             "This period's grant has expired; wait for the next period".into(),
@@ -156,7 +173,7 @@ pub async fn seed_missing(
             result.pending_activation_count += 1;
         }
     }
-    progress::refresh_count(db, &period).await?;
+    progress::refresh_count(db, &period, None).await?;
     if result.created_count > 0 {
         db.collection::<CreditSchedule>(CREDIT_SCHEDULES)
             .update_one(

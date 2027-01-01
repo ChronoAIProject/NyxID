@@ -62,6 +62,7 @@ pub mod coordination;
 pub mod credential_verification;
 pub mod credit_grant;
 pub mod credit_offer;
+pub mod credit_refill;
 pub mod credit_schedule;
 pub mod credit_schedule_period;
 pub mod credit_schedule_recipient;
