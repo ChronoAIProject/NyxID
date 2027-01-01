@@ -13,6 +13,7 @@ use crate::{
             event::{COLLECTION_NAME as EVENTS, EventRecord},
             policy_epoch::COLLECTION_NAME as POLICY_EPOCHS,
             prepaid_policy::COLLECTION_NAME as PREPAID_POLICIES,
+            stream::COLLECTION_NAME as STREAMS,
         },
     },
     services::{
@@ -326,6 +327,105 @@ async fn two_editors_and_a_lost_reply_leave_one_record() {
     p.refuses(&two, "history changed").await;
     assert_eq!(p.records().await, [1, 1, 1]);
     p.f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_publications_across_a_catalog_change_leave_one_record() {
+    let p = Policies::new("sandbox_policy_catalog").await;
+    let db = &p.f.db;
+    let one = p.input().await;
+    let mut two = p.input().await;
+    let other = Uuid::new_v4().to_string();
+    db.collection::<crate::models::user::User>("users")
+        .insert_one(crate::test_utils::test_user(&other, UserType::Person))
+        .await
+        .unwrap();
+    flags::set_platform_override(
+        db,
+        flags::CMA_SANDBOX_BILLING_FLAG_KEY,
+        &flags::FlagTarget::User(other.clone()),
+        true,
+        &p.f.owner,
+    )
+    .await
+    .unwrap();
+    let wallets = db.collection::<Document>(WALLETS);
+    let mut second = wallets
+        .find_one(doc! {"owner_id":&p.f.owner})
+        .await
+        .unwrap()
+        .unwrap();
+    second.insert("_id", Uuid::new_v4().to_string());
+    second.insert("owner_id", &other);
+    second.insert("lago_customer_id", &other);
+    second.insert("lago_wallet_id", Uuid::new_v4().to_string());
+    second.insert("lago_subscription_id", Uuid::new_v4().to_string());
+    wallets.insert_one(second).await.unwrap();
+    let stream = Uuid::new_v4().to_string();
+    let opening = serde_json::to_vec(&opening_event(&other, &stream)).unwrap();
+    p.accept(&opening).await;
+    two.account_id = other;
+    two.streams = vec![StreamFence {
+        stream_id: stream.clone(),
+        sequence: 1,
+        digest: digest(&opening),
+    }];
+
+    // Pause both requests after catalog resolution, just before their transactions.
+    let pause = || {
+        let (observed, ready) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        *p.f.provider.tax_pause.lock().unwrap() = Some(Acceptance { observed, resume });
+        (ready, release)
+    };
+    let (ready, start_one) = pause();
+    let first = p.publish(&one);
+    tokio::pin!(first);
+    tokio::select! {
+        result = &mut first => panic!("first publication ended early: {result:?}"),
+        result = ready => result.unwrap(),
+    }
+    let services = db.collection::<DownstreamService>("downstream_services");
+    let mut replacement = services
+        .find_one_and_delete(doc! {"_id":&p.f.service.id})
+        .await
+        .unwrap()
+        .unwrap();
+    replacement.id = Uuid::new_v4().to_string();
+    services.insert_one(&replacement).await.unwrap();
+    let producer = Uuid::new_v4().to_string();
+    let mut settings = p.settings().await;
+    settings.service_id = replacement.id.clone();
+    settings.authorized_producer_service_account_id = Some(producer.clone());
+    db.collection::<SandboxBillingSettings>(SETTINGS)
+        .insert_one(settings)
+        .await
+        .unwrap();
+    db.collection::<Document>(STREAMS)
+        .update_one(doc! {"_id":stream}, doc! {"$set":{"producer_id":producer}})
+        .await
+        .unwrap();
+    let actor = AuditActor::from_auth_user(&crate::test_utils::test_auth_user(&p.f.owner));
+    let (ready, start_two) = pause();
+    let second = p
+        .billing
+        .publish_sandbox_policy(&replacement.id, &two, &actor, &KEY);
+    tokio::pin!(second);
+    tokio::select! {
+        result = &mut second => panic!("second publication ended early: {result:?}"),
+        result = ready => result.unwrap(),
+    }
+    start_one.send(()).unwrap();
+    start_two.send(()).unwrap();
+    let (a, b) = tokio::join!(first, second);
+    assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
+    let refused = a.err().or(b.err()).unwrap();
+    assert!(
+        matches!(&refused, AppError::Conflict(m) if m.contains("Another person")),
+        "{refused:?}"
+    );
+    assert_eq!(p.records().await, [1, 1, 1]);
+    db.drop().await.unwrap();
 }
 
 #[tokio::test]

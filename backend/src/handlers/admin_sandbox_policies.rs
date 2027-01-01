@@ -5,7 +5,7 @@ use crate::{
     errors::{AppError, AppResult},
     handlers::admin_helpers::{require_admin, require_admin_or_operator},
     models::credits::Credits,
-    mw::auth::AuthUser,
+    mw::auth::{AuthUser, require_first_party_human},
     services::{
         audit_service::AuditActor,
         billing::{
@@ -30,6 +30,7 @@ pub(crate) async fn list(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> AppResult<Json<Vec<PublishedPolicy>>> {
+    require_first_party_human(&auth)?;
     require_admin_or_operator(&state, &auth, READ).await?;
     if sandbox_settings::resolve_service(&state.db).await?.id != id {
         return Err(AppError::NotFound("CMA catalog service not found".into()));
@@ -51,6 +52,7 @@ pub(crate) async fn preview(
     Path(id): Path<String>,
     Json(input): Json<PreviewRequest>,
 ) -> AppResult<Json<PolicyPreview>> {
+    require_first_party_human(&auth)?;
     require_admin_or_operator(&state, &auth, READ).await?;
     Ok(Json(
         state
@@ -77,6 +79,7 @@ pub(crate) async fn publish(
     Path(id): Path<String>,
     Json(input): Json<PublishRequest>,
 ) -> AppResult<Json<PublishedPolicy>> {
+    require_first_party_human(&auth)?;
     require_admin(&state, &auth).await?;
     let input = PublishPolicy {
         expected_version: input.expected_version,
@@ -102,7 +105,11 @@ pub(crate) async fn publish(
 #[cfg(test)]
 mod tests {
     use super::super::curation_tests::{fixture, request};
-    use axum::http::StatusCode;
+    use axum::{
+        Json,
+        extract::{Path, State},
+        http::StatusCode,
+    };
     use mongodb::bson::{Document, doc};
     use serde_json::json;
 
@@ -156,6 +163,35 @@ mod tests {
         unknown["owner"] = json!("someone");
         let (status, _) = call("POST", &path, Some(&unknown)).await;
         assert!(status.is_client_error());
+
+        let mut admin = crate::test_utils::test_auth_user(&f.owner);
+        admin.auth_method = crate::mw::auth::AuthMethod::AccessToken;
+        admin.oauth_client_id = Some(uuid::Uuid::new_v4().to_string());
+        let state = || State(f.state.clone());
+        let service = || Path(f.service.id.clone());
+        for denial in [
+            super::list(state(), admin.clone(), service())
+                .await
+                .unwrap_err(),
+            super::preview(
+                state(),
+                admin.clone(),
+                service(),
+                Json(serde_json::from_value(asked.clone()).unwrap()),
+            )
+            .await
+            .unwrap_err(),
+            super::publish(
+                state(),
+                admin,
+                service(),
+                Json(serde_json::from_value(publication.clone()).unwrap()),
+            )
+            .await
+            .unwrap_err(),
+        ] {
+            assert_eq!(denial.status_code(), StatusCode::FORBIDDEN);
+        }
 
         set_roles(false, vec![roles.operator.clone()]).await;
         assert_eq!(call("GET", &path, None).await.0, StatusCode::OK);

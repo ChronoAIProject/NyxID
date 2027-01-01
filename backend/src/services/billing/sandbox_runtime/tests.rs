@@ -20,6 +20,7 @@ struct Provider {
     responses: Mutex<std::collections::VecDeque<LagoError>>,
     sent: Mutex<Vec<LagoEvent>>,
     pause: Mutex<Option<Acceptance>>,
+    tax_pause: Mutex<Option<Acceptance>>,
     owner: String,
     plan: String,
     rates: Mutex<Vec<PlanRate>>,
@@ -208,6 +209,11 @@ impl LagoApi for Provider {
         }])
     }
     async fn tax_config(&self, _: &str, _: &str) -> AppResult<LagoTaxConfig> {
+        let pause = self.tax_pause.lock().unwrap().take();
+        if let Some(pause) = pause {
+            pause.observed.send(()).unwrap();
+            pause.resume.await.unwrap();
+        }
         if !self.tax_available.load(Ordering::SeqCst) {
             return Err(unavailable("Tax read unavailable in this fixture"));
         }
@@ -378,6 +384,7 @@ async fn fixture_with_rates(db: Database, rate: impl Fn(BillingMetric) -> Credit
         responses: Mutex::default(),
         sent: Mutex::default(),
         pause: Mutex::default(),
+        tax_pause: Mutex::default(),
         owner: owner.clone(),
         plan: config.lago_plan_code.clone(),
         rates: Mutex::new(rates),

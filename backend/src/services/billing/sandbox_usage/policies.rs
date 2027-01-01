@@ -223,10 +223,9 @@ impl Subject<'_> {
             .ok_or_else(|| invalid("Set the low credit limit first"))?;
         self.require_person(tx).await?;
         // One person until the restriction history on the wallet is bounded.
-        // Ask the records, so that a cleared setting does not open the gate.
         let other = db
             .collection::<Document>(POLICY_EPOCHS)
-            .find_one(doc! {"service_id":service_id,"account_ref":{"$ne":self.account_id}})
+            .find_one(doc! {"account_ref":{"$ne":self.account_id}})
             .projection(doc! {"_id":1})
             .session(&mut *tx)
             .await?;
@@ -418,7 +417,8 @@ impl Subject<'_> {
         actor: &AuditActor,
         key: &[u8],
     ) -> AppResult<PublishedPolicy> {
-        // A new price must not slip in between the minimum and the record.
+        // Every publication writes the same version-one rate card before
+        // reading epochs and prices, including across catalog changes.
         sandbox_rates::fence(self.db, tx).await?;
         let found = self.read(tx).await?;
         if found.version != input.expected_version {
