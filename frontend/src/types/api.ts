@@ -8,6 +8,7 @@ import type {
   PlatformKeyConfig,
   LanePricingView,
 } from "@/schemas/platform-keys";
+import type { ApiKeyRenewal } from "@/schemas/api-keys";
 import type { BillingMetric } from "@/schemas/billing";
 
 /// Resolved platform role for a user. `admin` is full read+write,
@@ -207,7 +208,7 @@ export function canCreateFeatureFlags(
   );
 }
 
-export interface ApiKey {
+export interface ApiKey extends Readonly<ApiKeyRenewal> {
   /** Approval CAS only; normal use may advance this version. */
   readonly state_version?: number;
   readonly purpose?: string;

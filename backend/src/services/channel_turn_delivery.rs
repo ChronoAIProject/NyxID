@@ -210,11 +210,11 @@ pub(crate) async fn validate_guest_setup_in_session(
     {
         return Err(refused());
     }
-    if db.collection::<bson::Document>("api_keys").update_one(
+    if !crate::services::key_service::client_keys::fence_current(db,session,
         doc!{"_id":&channel.route_api_key_id,"user_id":channel.bot_owner_id.as_deref().unwrap_or(&row.user_id),
             "is_active":true,"$or":[{"expires_at":bson::Bson::Null},{"expires_at":{"$gt":bson::DateTime::now()}}]},
         doc!{"$inc":{"channel_admission_revision":1_i64}}
-    ).session(session).await?.matched_count != 1 {
+    ).await? {
         return Err(refused());
     }
     Ok(())
@@ -892,10 +892,10 @@ pub async fn queued_origin_in_session(
         return Ok(None);
     }
 
-    let key = db.collection::<bson::Document>("api_keys").find_one_and_update(doc! {
+    let key = crate::services::key_service::client_keys::fence_current(db,session,doc! {
         "_id": &channel.route_api_key_id, "user_id": channel.bot_owner_id.as_deref().unwrap_or(owner), "is_active": true,
         "$or": [{"expires_at": bson::Bson::Null}, {"expires_at": {"$gt": bson::DateTime::from_chrono(Utc::now())}}],
-    }, doc! {"$inc": {"channel_admission_revision": 1_i64}}).session(&mut *session).await?;
+    }, doc! {"$inc": {"channel_admission_revision": 1_i64}}).await?;
     let user = db
         .collection::<bson::Document>("users")
         .find_one_and_update(
@@ -906,7 +906,7 @@ pub async fn queued_origin_in_session(
         )
         .session(&mut *session)
         .await?;
-    Ok((key.is_some() && user.is_some()).then_some(d.origin))
+    Ok((key && user.is_some()).then_some(d.origin))
 }
 
 /// Who an inbound chat message is from, as far as the agent is concerned.
