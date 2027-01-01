@@ -228,6 +228,7 @@ fn workspace_tool_contract_is_closed_and_records_communication_writes() {
         );
         assert!(!tools::description(name).contains("Guild"));
     }
+    assert!(tools::description(CREATE).contains("For review, set reviewer on the same item."));
     let base = json!({"workspace":"a".repeat(64),"title":"One","goal":"A goal"});
     tools::validate(CREATE, &base).unwrap();
     let mut ask = json!({"workspace":base["workspace"],"text":"Which branch?"});
