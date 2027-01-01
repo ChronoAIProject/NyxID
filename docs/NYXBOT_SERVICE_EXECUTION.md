@@ -174,6 +174,14 @@ credential generation and original server-admitted input. Model/tool/model round
 may change prompts and transport tracing within that grant. A new turn, model,
 semantic target/header or authority/config change requires fresh admission.
 Personal stateless model calls preserve existing no-extra-prompt behavior.
+A resumed selection's admitted input takes precedence over the current input.
+Duplicate live selections or input admissions for the same turn block model
+use, even when the selection carries its own input.
+Each personal decision reads live owner, key and thread evidence, including the
+confirmation mode. Route persistence independently checks the current model
+attempt, live thread, agent, direct connection, and absence of an override.
+Other routes use the full identity reader. Both paths bind the same durable
+credential revision and avoid rewriting an unchanged owner route.
 Organization instruction cards derive their mode-independent identity and
 the mode-sensitive execution binding from one live projection. Resuming a
 card compares the supported formats against one new projection.
@@ -186,7 +194,13 @@ at admission, during resolution and at revalidation.
 Catalog projections for models and tools use bounded joined reads with
 complete individual reads on overflow. The same bound applies to platform
 and user-key model comparisons. Active user credential generations
-and overrides remain live inputs. Later dispatch and route checks stay fresh.
+and overrides remain live inputs. Each personal platform model comparison
+reads the active connection, catalog, destination, bindings and live thread
+together. User-key models go directly to the ordinary connection reader.
+An oversized or ineligible join falls back to complete readers. Automatic
+platform routes with no provider requirements load the catalog and endpoint
+together. Later
+dispatch and route checks stay fresh, including both sides of the billing mark.
 
 NyxAgent uses the same caller key for callbacks; NyxID does not claim to recognize
 an authenticated model-only marker. All raw stateless inference on that key uses

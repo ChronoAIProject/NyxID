@@ -651,7 +651,7 @@ async fn live_read_budget_is_constant_and_ordinary_snapshot_checks_issue_zero_co
     }
     assert!(captured.lock().unwrap().is_empty());
     assert!(live_enabled(&db, &f.person, None).await.unwrap());
-    assert_eq!(*captured.lock().unwrap(), vec!["find", "find", "find"]);
+    assert_eq!(*captured.lock().unwrap(), vec!["aggregate", "find"]);
     f.db.drop().await.unwrap();
 }
 
@@ -1190,5 +1190,32 @@ async fn channel_snapshot_hints_respect_deny_cold_overflow_and_do_not_infer_orgs
             .unwrap();
     cache.replace(Some(vec![one; 10_001]));
     assert!(!snapshot::channel_candidate(&f.db, &f.person));
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn enrollment_streams_memberships_larger_than_one_bson_document() {
+    let f = Fixture::new("enrollment_stream").await;
+    f.change(FlagTargetKind::Org, Some(&f.org), Some(true))
+        .await
+        .unwrap();
+    let rows = f.db.collection::<Document>(MEMBERSHIPS);
+    // Individually legal rows, over 16 MiB together. An unrelated field
+    // must not force the reader to pack all the rows into one document.
+    for org in [
+        &f.org,
+        &Uuid::new_v4().to_string(),
+        &Uuid::new_v4().to_string(),
+    ] {
+        let mut row =
+            bson::to_document(&test_membership(org, &f.person, OrgRole::Member, None)).unwrap();
+        row.insert("padding", "x".repeat(6 * 1024 * 1024));
+        rows.insert_one(row).await.unwrap();
+    }
+    assert!(live_enabled(&f.db, &f.person, None).await.unwrap());
+    f.change(FlagTargetKind::User, Some(&f.person), Some(false))
+        .await
+        .unwrap();
+    assert!(!live_enabled(&f.db, &f.person, None).await.unwrap());
     f.db.drop().await.unwrap();
 }

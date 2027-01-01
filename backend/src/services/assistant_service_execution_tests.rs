@@ -815,6 +815,7 @@ fn selector_is_leading_exact_and_header_binding_excludes_only_control_metadata()
 #[test]
 fn held_execution_fingerprint_binds_credentials_within_the_process_and_preserves_pool_projection() {
     let mut target = super::super::proxy_service::ProxyTarget {
+        platform_binding: false,
         apex_binding: None,
         catalog_is_public: false,
         catalog_slug: None,
@@ -1138,6 +1139,7 @@ fn guest_model_2121_absent_preconditions_preserve_route_fingerprint() {
         voice: None,
     });
     let target = super::super::proxy_service::ProxyTarget {
+        platform_binding: false,
         apex_binding: None,
         catalog_is_public: false,
         catalog_slug: None,
@@ -1201,5 +1203,93 @@ fn guest_model_2121_absent_preconditions_preserve_route_fingerprint() {
         );
         conditional.remove(name);
         assert_eq!(operation(&conditional, "gpt-6-astra"), original);
+    }
+}
+
+// At this point both the selection/input read and the owner/service read
+// have completed, but neither the binding nor the live selection was checked.
+tokio::task_local! {
+    static MODEL_CHANGE: (&'static str, Document, Document);
+}
+
+pub(super) async fn after_model_owner_read(db: &Database) {
+    if let Ok((collection, filter, change)) = MODEL_CHANGE.try_with(Clone::clone) {
+        let update = db
+            .collection::<Document>(collection)
+            .update_one(filter, change)
+            .await
+            .unwrap();
+        assert_eq!(update.modified_count, 1);
+    }
+}
+
+#[tokio::test]
+async fn model_decision_rechecks_selection_and_service_after_combined_reads() {
+    for reselect in [true, false] {
+        let f = orchestrator_fixture("model_decision_drift").await;
+        let db = &f.state.db;
+        let c = catalog(&f).await;
+        let id = connection(&f, &f.owner, "first", Some(&c)).await;
+        let other = connection(&f, &f.owner, "second", Some(&c)).await;
+        choose(&f, &id).await;
+        let change = if reselect {
+            (
+                COLLECTION,
+                doc! {"kind":"selection","connection_id":&id},
+                doc! {"$set":{"connection_id":&other}},
+            )
+        } else {
+            (
+                "user_services",
+                doc! {"_id":&id},
+                doc! {"$set":{"is_active":false}},
+            )
+        };
+        let mut auth = f.auth.clone();
+        auth.assistant_chat = Some(std::sync::Arc::new(f.chat.clone()));
+        let held = target(&f, &id).await;
+        let result = MODEL_CHANGE
+            .scope(
+                change,
+                check_http(
+                    &f.state,
+                    &auth,
+                    Some(&id),
+                    Some(&f.owner),
+                    &held,
+                    "POST",
+                    "/v1/chat/completions",
+                    None,
+                    br#"{"model":"m","messages":[{"role":"user","content":"hello"}]}"#,
+                    None,
+                    None,
+                    &HeaderMap::new(),
+                ),
+            )
+            .await;
+        if reselect {
+            let decision = result.unwrap();
+            assert!(decision.admission.is_none());
+            let refusal = decision.refusal.unwrap();
+            assert_eq!(refusal["reason"], "wrong_connection");
+            assert_eq!(refusal["selected_connection_id"], other);
+        } else {
+            assert!(matches!(result, Err(AppError::NotFound(_))));
+            assert_eq!(
+                db.collection::<Document>("user_services")
+                    .count_documents(doc! {"_id":&id,"is_active":false})
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
+        assert_eq!(
+            db.collection::<Document>(COLLECTION)
+                .count_documents(doc! {"kind":"model_consent"})
+                .await
+                .unwrap(),
+            0
+        );
+        db.drop().await.unwrap();
     }
 }

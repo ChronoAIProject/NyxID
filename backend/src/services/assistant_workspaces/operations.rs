@@ -1367,7 +1367,7 @@ impl Call {
         invalid: Option<&std::sync::atomic::AtomicBool>,
         context: Option<ResponseContext>,
     ) -> Result<Vec<u8>> {
-        let (client, request) = self
+        let (mut client, request) = self
             .request
             .header(header::AUTHORIZATION, bearer.clone())
             .build_split();
@@ -1376,17 +1376,34 @@ impl Call {
         // valid page may exceed our response bound, even with a cursor.
         // Only a list GET can shrink. Keep its position, filters, authority
         // and the original time budget over all attempts.
-        // A read changes nothing, so a broken connection gets one more try.
         let name = self.name;
         let mut reconnect = true;
+        let mut timeout_reason = "timeout";
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let retry = (request.method() == reqwest::Method::GET)
                     .then(|| request.try_clone())
                     .flatten();
-                let reason = match client.execute(request).await {
-                    Err(error) => transport_reason(&error),
-                    Ok(response) => {
+                let send = client.execute(request);
+                let response = if retry.is_some() && reconnect {
+                    // Allow the three-second connection budget plus a second for
+                    // headers. A second attempt gets the remaining time.
+                    timeout_reason = "first_read_no_headers";
+                    tokio::time::timeout(Duration::from_secs(4), send)
+                        .await
+                        .ok()
+                } else {
+                    if retry.is_some() {
+                        timeout_reason = "second_read_no_headers";
+                    }
+                    Some(send.await)
+                };
+                let reason = match response {
+                    None => timeout_reason,
+                    Some(Err(error)) if error.is_timeout() => timeout_reason,
+                    Some(Err(error)) => transport_reason(&error),
+                    Some(Ok(response)) => {
+                        timeout_reason = "timeout";
                         let status = response.status();
                         // An older or disabled report answers 503.
                         let expected = status == StatusCode::SERVICE_UNAVAILABLE
@@ -1398,16 +1415,25 @@ impl Call {
                                 "Workspaces answered with a server error"
                             );
                         }
-                        match Self::bounded(response, self.success, &bearer, invalid, context)
-                            .await?
+                        match Self::bounded(response, self.success, &bearer, invalid, context).await
                         {
-                            Reply::Whole(bytes) => return Ok(bytes),
-                            Reply::Broken { reason, refused } => {
+                            Err(_)
+                                if status == StatusCode::SERVICE_UNAVAILABLE
+                                    && !expected
+                                    && reconnect
+                                    && retry.is_some() =>
+                            {
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                "service_unavailable"
+                            }
+                            Err(error) => return Err(error),
+                            Ok(Reply::Whole(bytes)) => return Ok(bytes),
+                            Ok(Reply::Broken { reason, refused }) => {
                                 // Without its text a refusal says too little to act on.
                                 reconnect &= !refused;
                                 reason
                             }
-                            Reply::TooLarge => {
+                            Ok(Reply::TooLarge) => {
                                 request = retry.ok_or(Error::Unavailable)?;
                                 let mut query: Vec<_> =
                                     request.url().query_pairs().into_owned().collect();
@@ -1439,6 +1465,8 @@ impl Call {
                     && let Some(again) = retry
                 {
                     tracing::info!(operation = name, reason, "Workspaces read is repeated");
+                    // A cloned client shares its connection pool, including HTTP/2.
+                    client = super::Config::http_client().map_err(|_| Error::Unavailable)?;
                     request = again;
                     continue;
                 }
@@ -1450,7 +1478,7 @@ impl Call {
         .map_err(|_| {
             tracing::warn!(
                 operation = name,
-                reason = "timeout",
+                reason = timeout_reason,
                 "Workspaces did not answer"
             );
             Error::Unavailable
@@ -3018,6 +3046,148 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
 #[cfg(test)]
 mod contract_tests {
     use super::*;
+
+    // Hold each connection independently so a late reply on the first
+    // cannot serve the second request.
+    async fn delayed_read(
+        method: reqwest::Method,
+        headers: [u64; 2],
+        body: u64,
+        invalidate: bool,
+    ) -> (Result<Vec<u8>>, usize, Duration) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/items?limit=7", listener.local_addr().unwrap());
+        let seen = Arc::new(AtomicUsize::new(0));
+        let invalid = Arc::new(AtomicBool::new(false));
+        let count = seen.clone();
+        let flag = invalid.clone();
+        let server = tokio::spawn(async move {
+            let mut replies = tokio::task::JoinSet::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                while !head.windows(4).any(|part| part == b"\r\n\r\n") {
+                    if stream.read_buf(&mut head).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                }
+                let attempt = count.fetch_add(1, Ordering::SeqCst);
+                if invalidate {
+                    flag.store(true, Ordering::Release);
+                }
+                replies.spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(headers[attempt])).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n")
+                        .await;
+                    tokio::time::sleep(Duration::from_secs(body)).await;
+                    let _ = stream.write_all(&[b'1' + attempt as u8]).await;
+                });
+            }
+        });
+        let call = Call {
+            name: "test",
+            request: super::super::Config::http_client()
+                .unwrap()
+                .request(method, url),
+            success: 200,
+        };
+        let start = tokio::time::Instant::now();
+        let result = call
+            .send_checked(
+                header::HeaderValue::from_static("Bearer private-test-value"),
+                Some(&invalid),
+                None,
+            )
+            .await;
+        server.abort();
+        (result, seen.load(Ordering::SeqCst), start.elapsed())
+    }
+
+    #[tokio::test]
+    async fn repeat_a_read_that_gets_no_answer() {
+        let (reply, count, _) = delayed_read(reqwest::Method::GET, [30, 0], 0, false).await;
+        assert_eq!(reply.unwrap(), b"2");
+        assert_eq!(count, 2);
+    }
+
+    #[tokio::test]
+    async fn two_reads_without_headers_share_one_deadline() {
+        let (reply, count, elapsed) = delayed_read(reqwest::Method::GET, [30, 30], 0, false).await;
+        assert_eq!(reply, Err(Error::Unavailable));
+        assert_eq!(count, 2);
+        assert!((Duration::from_secs(9)..Duration::from_secs(12)).contains(&elapsed));
+    }
+
+    #[tokio::test]
+    async fn a_late_first_answer_cannot_replace_the_second() {
+        let (reply, count, _) = delayed_read(reqwest::Method::GET, [5, 2], 0, false).await;
+        assert_eq!(reply.unwrap(), b"2");
+        assert_eq!(count, 2);
+    }
+
+    #[tokio::test]
+    async fn a_second_503_a_change_and_a_503_after_silence_keep_the_refusal() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+        let server = MockServer::start().await;
+        for (method, silent, calls) in [
+            (reqwest::Method::GET, false, 2),
+            (reqwest::Method::POST, false, 1),
+            (reqwest::Method::GET, true, 2),
+        ] {
+            server.reset().await;
+            if silent {
+                Mock::given(any())
+                    .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+                    .up_to_n_times(1)
+                    .mount(&server)
+                    .await;
+            }
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "7"))
+                .mount(&server)
+                .await;
+            let reply = Call {
+                name: "test",
+                request: super::super::Config::http_client()
+                    .unwrap()
+                    .request(method, server.uri()),
+                success: 200,
+            }
+            .send_with(header::HeaderValue::from_static(
+                "Bearer private-test-value",
+            ))
+            .await;
+            assert_eq!(
+                reply,
+                Err(Error::RetryAfter(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unavailable",
+                    Duration::from_secs(7)
+                ))
+            );
+            assert_eq!(server.received_requests().await.unwrap().len(), calls);
+        }
+    }
+
+    #[tokio::test]
+    async fn late_bodies_changes_and_refused_credentials_do_not_repeat() {
+        let (body, change, refused) = tokio::join!(
+            delayed_read(reqwest::Method::GET, [0, 0], 5, false),
+            delayed_read(reqwest::Method::POST, [5, 0], 0, false),
+            delayed_read(reqwest::Method::GET, [30, 0], 0, true),
+        );
+        for (reply, count, _) in [body, change] {
+            assert_eq!(reply.unwrap(), b"1");
+            assert_eq!(count, 1);
+        }
+        assert_eq!(refused.0, Err(Error::Unavailable));
+        assert_eq!(refused.1, 1);
+    }
 
     /// Hangs up on the first `lost` requests, before or in the middle of the
     /// reply, and answers the later ones.

@@ -85,9 +85,11 @@ pub struct Wait {
     pub counts: Counts,
 }
 
-pub struct Resolution {
+pub struct Resolution<'a> {
     pub decision: crate::rules::Decision,
-    pub receipt: Option<Reply>,
+    /// Project the verified result only after acquiring the resume lease.
+    /// Projection may attach media to the caller's live turn.
+    pub receipt: Option<futures::future::BoxFuture<'a, Reply>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -268,6 +270,8 @@ impl ActiveTime {
 
 #[derive(Default, Clone)]
 pub struct History {
+    /// The host prelude sealed at admission, including across deployments.
+    pub prelude: Option<String>,
     pub boundaries: Vec<Boundary>,
     pub entries: Vec<Entry>,
     pub prepared: Vec<Prepared>,
@@ -348,7 +352,7 @@ pub trait Tools<L>: Sync {
     async fn prepare(&self, request: &Request) -> Result<Binding>;
     async fn call(&self, lease: &L, call: &Prepared, active: ActiveTime) -> Reply;
     /// Only consult the authoritative owner. Never consume a grant or send.
-    async fn decision(&self, pending: &Pending) -> Result<Resolution>;
+    async fn decision(&self, pending: &Pending) -> Result<Resolution<'_>>;
 }
 
 pub trait Clock: Sync {

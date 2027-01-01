@@ -103,6 +103,33 @@ async fn real_work_http_chat_key_counts_once_and_ordinary_key_never_writes_signa
     db.drop().await.unwrap();
 }
 
+async fn business_credential(f: &Fixture, owner: &str) -> String {
+    user_api_key_service::create_api_key(
+        &f.state.db,
+        &f.state.encryption_keys,
+        owner,
+        user_api_key_service::CreateApiKeyParams {
+            label: "Business",
+            credential_type: "bearer",
+            credential: "test-business-credential",
+            access_token: None,
+            refresh_token: None,
+            token_scopes: None,
+            expires_at: None,
+            provider_config_id: None,
+            connection_id: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            status: "active",
+            source: Some("user_created"),
+            source_id: None,
+        },
+    )
+    .await
+    .unwrap()
+    .id
+}
+
 async fn business_service(
     f: &Fixture,
     owner: &str,
@@ -127,29 +154,7 @@ async fn business_service(
     .insert_one(&service)
     .await
     .unwrap();
-    let credential = user_api_key_service::create_api_key(
-        db,
-        &f.state.encryption_keys,
-        owner,
-        user_api_key_service::CreateApiKeyParams {
-            label: "Business",
-            credential_type: "bearer",
-            credential: "test-business-credential",
-            access_token: None,
-            refresh_token: None,
-            token_scopes: None,
-            expires_at: None,
-            provider_config_id: None,
-            connection_id: None,
-            oauth_client_id: None,
-            oauth_client_secret: None,
-            status: "active",
-            source: Some("user_created"),
-            source_id: None,
-        },
-    )
-    .await
-    .unwrap();
+    let credential = business_credential(f, owner).await;
     let endpoint = Uuid::new_v4().to_string();
     db.collection::<crate::models::user_endpoint::UserEndpoint>(
         crate::models::user_endpoint::COLLECTION_NAME,
@@ -172,7 +177,7 @@ async fn business_service(
         Some(&service.id),
         None,
     );
-    connection.api_key_id = Some(credential.id);
+    connection.api_key_id = Some(credential);
     connection.auth_method = "bearer".into();
     db.collection::<crate::models::user_service::UserService>(
         crate::models::user_service::COLLECTION_NAME,
@@ -364,6 +369,18 @@ struct Commands {
 }
 
 impl Commands {
+    fn read_count(&self) -> usize {
+        self.started
+            .iter()
+            .filter(|(_, cmd)| {
+                matches!(
+                    cmd.split_once(' ').map(|(name, _)| name),
+                    Some("find" | "aggregate" | "getMore" | "count" | "distinct")
+                )
+            })
+            .count()
+    }
+
     fn observe(&mut self, event: CommandEvent) {
         if self.sent {
             return;
@@ -604,6 +621,46 @@ async fn admission_commands_mcp() {
     Box::pin(admission_case(Route::Mcp, 28)).await;
 }
 
+fn verify_permission_reads(observed: &Commands, first: bool) {
+    assert!(observed.sent && observed.pending.is_empty());
+    // This single-price fixture starts at 167 reads, then 155 per repeat.
+    assert!(
+        observed.read_count() <= if first { 159 } else { 147 },
+        "{observed:?}"
+    );
+    let ops = &observed.started;
+    let at = |name: &str| {
+        ops.iter()
+            .position(|(_, cmd)| cmd == name)
+            .unwrap_or_else(|| panic!("missing {name}: {observed:?}"))
+    };
+    let start = at("find service_endpoints") + 1;
+    let end = at("find approval_grants") + 1;
+    let end = end
+        + ops[end..]
+            .iter()
+            .position(|(_, cmd)| cmd == "find assistant_conversations")
+            .unwrap();
+    assert!(end + 1 - start <= 16, "permission admission: {observed:?}");
+    let drain = ops
+        .iter()
+        .rposition(|(_, cmd)| cmd == "aggregate users")
+        .unwrap();
+    assert!(
+        drain > at("update usage_meter") && ops.len() - drain <= 7,
+        "permission drain: {observed:?}"
+    );
+    for block in [&ops[start..end], &ops[drain..]] {
+        for expected in [
+            "find security_replicas",
+            "find security_rollouts",
+            "find feature_flag_overrides",
+        ] {
+            assert!(block.iter().any(|(_, cmd)| cmd == expected), "{observed:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn admission_commands_live_platform_model() {
     Box::pin(platform_model_case(None)).await;
@@ -614,6 +671,10 @@ enum ModelChange {
     RevokeKey,
     DisableConnection,
     AttachNode,
+    AddOverride,
+    EditCatalog,
+    WithdrawPlatformKey,
+    AddRequirement,
 }
 
 #[tokio::test]
@@ -629,6 +690,26 @@ async fn platform_model_refuses_disabled_connection_after_forwarded() {
 #[tokio::test]
 async fn platform_model_refuses_node_attachment_after_forwarded() {
     Box::pin(platform_model_case(Some(ModelChange::AttachNode))).await;
+}
+
+#[tokio::test]
+async fn platform_model_refuses_new_override_after_forwarded() {
+    Box::pin(platform_model_case(Some(ModelChange::AddOverride))).await;
+}
+
+#[tokio::test]
+async fn platform_model_refuses_catalog_destination_change_after_forwarded() {
+    Box::pin(platform_model_case(Some(ModelChange::EditCatalog))).await;
+}
+
+#[tokio::test]
+async fn platform_model_refuses_platform_key_withdrawal_after_forwarded() {
+    Box::pin(platform_model_case(Some(ModelChange::WithdrawPlatformKey))).await;
+}
+
+#[tokio::test]
+async fn platform_model_refuses_new_provider_requirement_after_forwarded() {
+    Box::pin(platform_model_case(Some(ModelChange::AddRequirement))).await;
 }
 
 async fn platform_model_case(change: Option<ModelChange>) {
@@ -697,8 +778,8 @@ async fn platform_model_case(change: Option<ModelChange>) {
     let upstream = Router::new().route(
         "/responses",
         axum::routing::post(move |headers: axum::http::HeaderMap| async move {
-            assert!(headers["authorization"] == "Bearer test-platform");
             sent.lock().unwrap().sent = true;
+            assert!(headers["authorization"] == "Bearer test-platform");
             axum::Json(
                 json!({"output":[],"usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}),
             )
@@ -711,6 +792,8 @@ async fn platform_model_case(change: Option<ModelChange>) {
     model.base_url = format!("http://{}", listener.local_addr().unwrap());
     model.service_category = "internal".into();
     model.auth_method = "bearer".into();
+    // A newly linked provider can then change the effective injection header.
+    model.auth_key_name.clear();
     model.platform_key =
         Some(serde_json::from_value(json!({"enabled":true,"audience":"public"})).unwrap());
     model.inference =
@@ -745,14 +828,16 @@ async fn platform_model_case(change: Option<ModelChange>) {
         .unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
     let router = super::super::curation_tests::router(&f.state);
-    let request = axum::http::Request::post(format!("/api/v1/proxy/s/{}/responses", model.slug))
-        .header("authorization", format!("Bearer {}", key.as_str()))
-        .header("content-type", "application/json")
-        .body(axum::body::Body::from(
-            json!({"model":"gpt-5.6-sol","input":"hello","store":false}).to_string(),
-        ))
-        .unwrap();
-    let pending = ADMISSION.scope((), router.oneshot(request));
+    let request = || {
+        axum::http::Request::post(format!("/api/v1/proxy/s/{}/responses", model.slug))
+            .header("authorization", format!("Bearer {}", key.as_str()))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({"model":"gpt-5.6-sol","input":"hello","store":false}).to_string(),
+            ))
+            .unwrap()
+    };
+    let pending = ADMISSION.scope((), router.clone().oneshot(request()));
     tokio::pin!(pending);
     let wallets = db.collection::<BillingWallet>("billing_wallet");
     let meters = db.collection::<Document>("usage_meter");
@@ -801,6 +886,44 @@ async fn platform_model_case(change: Option<ModelChange>) {
                     .unwrap();
                 assert_eq!(update.modified_count, 1);
             }
+            ModelChange::AddOverride => {
+                let connection = db
+                    .collection::<crate::models::user_service::UserService>("user_services")
+                    .find_one(doc! {"user_id":&f.admin,"catalog_service_id":&model.id})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let override_key = Box::pin(business_credential(&f, &f.admin)).await;
+                db.collection::<Document>("agent_service_bindings").insert_one(doc! {
+                    "_id":Uuid::new_v4().to_string(),"api_key_id":&row.credential_api_key_id,
+                    "user_service_id":connection.id,"user_id":&f.admin,"user_api_key_id":override_key,
+                    "created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
+                }).await.unwrap();
+            }
+            ModelChange::EditCatalog | ModelChange::WithdrawPlatformKey => {
+                let fields = if matches!(change, ModelChange::EditCatalog) {
+                    doc! {"base_url":format!("{}/changed",model.base_url)}
+                } else {
+                    doc! {"platform_key.enabled":false}
+                };
+                let update = db
+                    .collection::<Document>("downstream_services")
+                    .update_one(doc! {"_id":&model.id}, doc! {"$set":fields})
+                    .await
+                    .unwrap();
+                assert_eq!(update.modified_count, 1);
+            }
+            ModelChange::AddRequirement => {
+                db.collection::<Document>("service_provider_requirements")
+                    .insert_one(doc! {
+                        "_id":Uuid::new_v4().to_string(),"service_id":&model.id,
+                        "provider_config_id":Uuid::new_v4().to_string(),"required":true,
+                        "injection_method":"header","injection_key":"X-Model-Key",
+                        "created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
+                    })
+                    .await
+                    .unwrap();
+            }
             ModelChange::AttachNode => {
                 db.collection::<Document>("node_service_bindings")
                     .insert_one(doc! {
@@ -820,6 +943,20 @@ async fn platform_model_case(change: Option<ModelChange>) {
         .await
         .unwrap();
     let observed = std::mem::take(&mut *commands.lock().unwrap());
+    let mut repeats = Vec::new();
+    if change.is_none() {
+        for _ in 0..2 {
+            let response = ADMISSION
+                .scope((), router.clone().oneshot(request()))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            axum::body::to_bytes(response.into_body(), 1_000_000)
+                .await
+                .unwrap();
+            repeats.push(std::mem::take(&mut *commands.lock().unwrap()));
+        }
+    }
     server.abort();
     if let Some(change) = change {
         assert!(status.is_client_error(), "{change:?}: {status}");
@@ -846,6 +983,10 @@ async fn platform_model_case(change: Option<ModelChange>) {
     db.drop().await.unwrap();
     assert_eq!(status, StatusCode::OK, "{observed:?}");
     assert!(observed.sent && observed.pending.is_empty());
+    verify_route_reads(&observed, true);
+    for repeat in &repeats {
+        verify_route_reads(repeat, false);
+    }
     for required in [
         "aggregate feature_flag_overrides",
         "find approval_grants",
@@ -861,21 +1002,34 @@ async fn platform_model_case(change: Option<ModelChange>) {
             "{required}"
         );
     }
+    for (index, request) in std::iter::once(&observed).chain(&repeats).enumerate() {
+        verify_permission_reads(request, index == 0);
+    }
     // Authentication through the final send guards, including both consent
     // and owner route persistence. Pool scheduling can vary the depth.
     // Two reads look for another connection to the same platform model.
     assert!(observed.started.len() <= 218, "{observed:?}");
-    // Only persisted consent needs a mode. Budget both find and aggregate
-    // commands so a return to repeated standalone reads is visible.
+    // A joined reader can replace a standalone credential read. Count both
+    // forms against the same budget, including any same-turn follow-ups.
+    for request in std::iter::once(&observed).chain(&repeats) {
+        assert!(request.sent && request.pending.is_empty());
+        assert!(
+            request
+                .started
+                .iter()
+                .filter(|(_, cmd)| cmd.ends_with(" assistant_agent_credentials"))
+                .count()
+                <= 14,
+            "{request:?}"
+        );
+    }
     for (name, budget) in [
         ("find assistant_settings", 1),
         ("find api_keys", 14),
         ("find user_services", 23),
-        ("find assistant_agent_credentials", 2),
-        ("aggregate assistant_agent_credentials", 12),
         // The initial execution binding now uses the same catalog join.
         ("aggregate downstream_services", 9),
-        ("find user_endpoints", 6),
+        ("find user_endpoints", 1),
     ] {
         let reads = observed
             .started
@@ -884,6 +1038,110 @@ async fn platform_model_case(change: Option<ModelChange>) {
             .count();
         assert!(reads <= budget, "{name}: {reads} > {budget}");
     }
+    verify_projection_reads(&observed, true);
+    for repeat in &repeats {
+        verify_projection_reads(repeat, false);
+    }
+    eprintln!("{observed:?}");
+}
+
+fn verify_projection_reads(observed: &Commands, first: bool) {
+    assert!(observed.sent && observed.pending.is_empty());
+    // This single-price fixture starts at 167 reads, then 155 per repeat.
+    assert!(
+        observed.read_count() <= if first { 146 } else { 136 },
+        "{observed:?}"
+    );
+    let ops = &observed.started;
+    let at = |cmd: &str| {
+        ops.iter()
+            .position(|(_, v)| v == cmd)
+            .unwrap_or_else(|| panic!("missing {cmd}: {observed:?}"))
+    };
+    assert!(
+        ops.iter()
+            .filter(|(_, cmd)| cmd == "find user_services")
+            .count()
+            <= 15,
+        "{observed:?}"
+    );
+    let start = at("aggregate user_services");
+    let input = at("find assistant_service_execution");
+    assert!(
+        input - start <= 9,
+        "initial target resolution: {observed:?}"
+    );
+    let decision_end = ops
+        .iter()
+        .enumerate()
+        .skip(input)
+        .find(|(_, (_, cmd))| cmd == "find downstream_services")
+        .unwrap()
+        .0;
+    let before_route = ops
+        .iter()
+        .enumerate()
+        .skip(decision_end + 1)
+        .find(|(_, (_, cmd))| {
+            matches!(
+                cmd.as_str(),
+                "find assistant_service_execution" | "aggregate assistant_service_execution"
+            )
+        })
+        .unwrap()
+        .0;
+    let mut after_consent = decision_end + 1;
+    if first {
+        let publication = at("find personal_owner_write_fences");
+        assert!(
+            publication - after_consent <= 5,
+            "pre-publication: {observed:?}"
+        );
+        after_consent = ops
+            .iter()
+            .enumerate()
+            .skip(publication)
+            .find(|(_, (_, cmd))| cmd.starts_with("commitTransaction"))
+            .unwrap()
+            .0
+            + 1;
+    }
+    assert!(
+        before_route - after_consent <= 5,
+        "post-consent: {observed:?}"
+    );
+    // After reservation the only commands up to the marker are the first
+    // independent guard. The second guard ends at its live comparison.
+    let reserved = at("insert usage_meter");
+    let commit = ops
+        .iter()
+        .enumerate()
+        .skip(reserved)
+        .find(|(_, (_, c))| c.starts_with("commitTransaction"))
+        .unwrap()
+        .0;
+    let marker = at("update usage_meter");
+    assert!(marker - commit - 1 <= 12, "pre-mark: {observed:?}");
+    let last = ops
+        .iter()
+        .rposition(|(_, c)| c == "aggregate user_services")
+        .unwrap();
+    assert!(
+        last > marker && last - marker <= 12,
+        "pre-send: {observed:?}"
+    );
+    let total = ops
+        .iter()
+        .filter(|(_, c)| c.starts_with("aggregate user_services"))
+        .count();
+    assert_eq!(total, if first { 8 } else { 7 }, "{observed:?}");
+    assert!(
+        ops.iter()
+            .filter(|(_, cmd)| cmd.ends_with(" assistant_agent_credentials"))
+            .count()
+            <= 6,
+        "{observed:?}"
+    );
     // The final guard brackets credential resolution with two live reads.
     let forwarded = observed
         .started
@@ -893,9 +1151,52 @@ async fn platform_model_case(change: Option<ModelChange>) {
     assert_eq!(
         observed.started[forwarded + 1..]
             .iter()
-            .filter(|(_, cmd)| cmd == "aggregate downstream_services")
+            .filter(|(_, cmd)| cmd == "aggregate user_services")
             .count(),
         2
     );
     eprintln!("{observed:?}");
+}
+
+fn verify_route_reads(observed: &Commands, first: bool) {
+    assert!(observed.sent && observed.pending.is_empty());
+    // This single-price fixture starts at 167 reads, then 155 per repeat.
+    assert!(
+        observed.read_count() <= if first { 157 } else { 145 },
+        "{observed:?}"
+    );
+    let ops = &observed.started;
+    let index = |from: usize, name: &str| {
+        from + ops[from..]
+            .iter()
+            .position(|(_, command)| command == name)
+            .unwrap_or_else(|| panic!("missing {name}: {observed:?}"))
+    };
+    assert!(
+        ops.iter()
+            .filter(|(_, cmd)| cmd == "find assistant_agent_credentials")
+            .count()
+            <= 1,
+        "{observed:?}"
+    );
+    let input = index(0, "find assistant_service_execution");
+    let candidates = index(input, "find downstream_services");
+    assert!(
+        candidates + 1 - input <= if first { 13 } else { 12 },
+        "decision: {observed:?}"
+    );
+    let route = index(candidates, "aggregate assistant_service_execution");
+    let ready = index(route, "find security_rollouts");
+    assert!(ready + 1 - route <= 6, "owner route: {observed:?}");
+    let marker = index(route, "update usage_meter");
+    let updates = ops[route..marker]
+        .iter()
+        .filter(|(_, cmd)| {
+            matches!(
+                cmd.as_str(),
+                "update assistant_conversations" | "update assistant_agents"
+            )
+        })
+        .count();
+    assert_eq!(updates, if first { 2 } else { 0 }, "{observed:?}");
 }

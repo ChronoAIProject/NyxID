@@ -23,6 +23,15 @@ curl --proto '=https' -fsSL --retry 3 "$url/verus-$version-$platform.zip" -o "$w
 printf '%s  %s\n' "$sum" "$work/verus.zip" | shasum -a 256 -c -
 unzip -q "$work/verus.zip" -d "$work"
 
-"$work/verus-$platform/verus" --crate-type lib --crate-name program_rules --edition 2024 \
-	--no-cheating --output-json crates/nyxid-programs/src/rules/mod.rs >"$work/results.json"
-python3 scripts/check_programs_proofs.py "$work/results.json"
+export VERUS="$PWD/$work/verus-$platform/verus"
+crate=crates/nyxid-programs
+if [ "${1-}" = --controls ]; then
+	crate="$2/crate"
+fi
+"$VERUS" --crate-type lib --crate-name program_rules --edition 2024 \
+	--no-cheating --no-external-by-default --output-json "$crate/src/rules/mod.rs" >"$work/results.json"
+if [ "${1-}" = --controls ]; then
+	python3 scripts/check_programs_proofs.py "$work/results.json" --controls "$2"
+else
+	python3 scripts/check_programs_proofs.py "$work/results.json"
+fi

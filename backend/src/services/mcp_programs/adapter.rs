@@ -320,8 +320,11 @@ impl runner::Journal for RunJournal<'_> {
         input: &Data,
     ) -> runner::Result<runner::History> {
         let h = self.store.load_history::<runner::Progress>(lease).await?;
+        let saved = h.invocation.program;
         if h.invocation.input != *input
-            || h.invocation.program != *program
+            || saved.language != program.language
+            || saved.source != program.source
+            || saved.bindings != program.bindings
             || h.invocation.authority != self.authority
         {
             return Err(runner::Failure("replay_mismatch"));
@@ -347,6 +350,7 @@ impl runner::Journal for RunJournal<'_> {
             fuel: h.fuel as u64,
         };
         Ok(runner::History {
+            prelude: Some(saved.prelude),
             boundaries: h
                 .replays
                 .into_iter()

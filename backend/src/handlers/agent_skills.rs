@@ -208,11 +208,14 @@ pub(crate) async fn guest_tool(
     chat: &ChatAuthority,
     args: &Value,
 ) -> AppResult<Value> {
-    crate::services::assistant_team_tools::validate_against(
+    if let Err(error) = crate::services::assistant_team_tools::check_against(
         "skill_read",
         args,
         &crate::services::assistant_team_tools::skill_read_schema(true),
-    )?;
+    ) {
+        let offered = guest_tool_definition(state, chat).await;
+        return Err(error.explain(args, offered.as_ref().map(|tool| &tool.input_schema)));
+    }
     let agent = guest_skills::visible_agent(&state.db, chat).await?;
     let root = arg(args, "skill");
     if !agent.skills.iter().any(|pin| pin.skill_id == root) {
