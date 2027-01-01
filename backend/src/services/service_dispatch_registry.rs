@@ -323,6 +323,7 @@ mod tests {
         service.base_url = base_url.clone();
         service.slug = "connection-alias".into();
         ProxyTarget {
+            platform_binding: false,
             apex_binding: None,
             catalog_is_public: false,
             catalog_slug: Some("cma".into()),

@@ -324,6 +324,7 @@ pub async fn startup_diagnostics(
 #[derive(Clone)]
 pub struct BillingService {
     db: DbHandle,
+    sandbox_debit_retry: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     config: Arc<AppConfig>,
     owner_resolver: BillingOwnerResolver,
     lago: Option<Arc<dyn LagoApi>>,
@@ -395,6 +396,7 @@ impl BillingService {
 
         Self {
             db: db.clone(),
+            sandbox_debit_retry: Arc::default(),
             config,
             stripe,
             owner_resolver: BillingOwnerResolver::new(db),
@@ -414,6 +416,7 @@ impl BillingService {
     ) -> Self {
         Self {
             db: db.clone(),
+            sandbox_debit_retry: Arc::default(),
             config,
             owner_resolver: BillingOwnerResolver::new(db),
             lago: Some(lago),
@@ -569,7 +572,7 @@ impl BillingService {
 
     pub fn reconciler(&self) -> reconcile::BillingReconciler {
         reconcile::BillingReconciler::new(self.db.clone(), self.lago.clone(), self.config.clone())
-            .with_stripe(self.stripe.clone())
+            .with_runtime(self)
     }
 
     /// Overdraft cap for newly provisioned wallets: the global admin default,

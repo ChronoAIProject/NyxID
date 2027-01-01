@@ -57,6 +57,39 @@ async fn raw_debit_off_delivers_requests_with_the_same_operation() {
 }
 
 #[tokio::test]
+async fn paused_debit_excludes_only_raw_sandbox_usage_from_maintenance_delivery() {
+    let f = fixture("raw_delivery_paused").await;
+    let (_, billing) = super::raw_finance::setup_authority(&f).await;
+    // No policy has been published yet.
+    billing.prepare_sandbox_usage_debit().await.unwrap();
+    assert!(billing.sandbox_debit_retry.lock().unwrap().is_some());
+    let wallet = wallet(&f).await;
+    let rows = f.db.collection::<Document>(USAGE);
+    let request = delivery_row(&wallet, BillingMetric::Requests);
+    let raw = delivery_row(&wallet, METRICS[0]);
+    rows.insert_many([request.clone(), raw.clone()])
+        .await
+        .unwrap();
+
+    let stats = billing.reconciler().push_usage_for_test().await.unwrap();
+    assert_eq!(stats.pushed, 1);
+    assert!(
+        f.provider
+            .events
+            .lock()
+            .unwrap()
+            .contains_key(request.get_str("transaction_id").unwrap())
+    );
+    assert_eq!(
+        rows.find_one(doc! {"_id":raw.get_str("_id").unwrap()})
+            .await
+            .unwrap(),
+        Some(raw)
+    );
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn raw_delivery_rust_and_mongo_predicates_classify_the_same_rows() {
     let db = crate::test_utils::connect_transaction_test_database("raw_delivery_predicates").await;
     let wallet: BillingWallet = bson::from_document(doc! {

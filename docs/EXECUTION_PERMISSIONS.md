@@ -237,6 +237,19 @@ permissions are never spliced. Marked in-flight work rechecks enrollment and bot
 readiness capabilities before dispatch, including a gap independently allowed by
 the legacy gates. Disabling cannot downgrade already admitted coverage to Full.
 
+Outside a transaction, live enrollment reads the active person and bounded
+memberships through one cursor. Each membership travels as a separate row.
+Personal overrides retain precedence when the membership limit is exceeded.
+Candidate selection, the legacy gap dispatch check and covered permit
+revalidation each share fresh fleet evidence across the enforcement and reader
+checks. Each capability requires its own activation and live support. Proposal
+decisions still check these capabilities separately.
+
+Authority snapshots batch selectors by dependency at admission, after the
+transaction and during proposal decisions. They preserve empty sets, membership
+limits and row order. The transaction compares and fences each selector
+independently. Dispatch always checks live authority again.
+
 ### Adapter boundary
 
 | Adapter | Dispatch behavior |

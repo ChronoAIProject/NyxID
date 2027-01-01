@@ -1761,6 +1761,15 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::admin_sandbox_settings::get).put(handlers::admin_sandbox_settings::put),
         )
         .route(
+            "/billing/services/{id}/sandbox/policies",
+            get(handlers::admin_sandbox_policies::list)
+                .post(handlers::admin_sandbox_policies::publish),
+        )
+        .route(
+            "/billing/services/{id}/sandbox/policies/preview",
+            post(handlers::admin_sandbox_policies::preview),
+        )
+        .route(
             "/billing/services/{id}",
             get(handlers::admin_billing::get_service)
                 .put(handlers::admin_billing::update_service_billing),
