@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 import { appI18n } from "@/i18n";
@@ -11,14 +12,15 @@ vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => vi.fn(),
   Link: ({ children }: { children: ReactNode }) => <span>{children}</span>,
 }));
-const mocks = vi.hoisted(() => ({ keys: [] as ApiKey[] }));
+const mocks = vi.hoisted(() => ({ keys: [] as ApiKey[], remove: vi.fn() }));
 vi.mock("@/hooks/use-api-keys", () => ({
   useAllAdminedApiKeys: () => ({ data: mocks.keys }),
-  useDeleteApiKey: () => ({ mutateAsync: vi.fn() }),
+  useDeleteApiKey: () => ({ mutateAsync: mocks.remove }),
   useRotateApiKey: () => ({ mutateAsync: vi.fn() }),
 }));
 afterEach(async () => {
   cleanup();
+  mocks.remove.mockReset();
   vi.useRealTimers();
   await appI18n.changeLanguage("en");
 });
@@ -105,4 +107,25 @@ it.each([
   render(<ApiKeyTable viewMode="grid" />);
   expect(screen.getByText(creator)).toBeVisible();
   expect(screen.getByText(`${prefix} ${formatDateTime(until)} ${suffix}`)).toBeVisible();
+});
+
+it.each([app, undefined])("confirms revocation of an expired key from its menu (%j)", async (creator) => {
+  const user = userEvent.setup();
+  mocks.keys = [agentKey({
+    expires_at: expired,
+    ...(creator && { created_by_app: creator, renewable_until: until }),
+  })];
+  render(<ApiKeyTable viewMode="grid" />);
+  await user.click(screen.getByRole("button", { name: "Actions for Agent" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Revoke" }));
+  const dialog = await screen.findByRole("dialog", { name: "Revoke API Key" });
+  expect(dialog).toHaveTextContent('Are you sure you want to revoke "Agent"?');
+  if (creator) {
+    expect(dialog).toHaveTextContent("Example app will no longer be able to renew this key.");
+  } else {
+    expect(dialog).not.toHaveTextContent("renew this key");
+  }
+  expect(mocks.remove).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "Revoke Key" }));
+  expect(mocks.remove).toHaveBeenCalledExactlyOnceWith("key");
 });

@@ -2,7 +2,8 @@ vi.mock("@/components/shared/machine-grant-card", () => ({ MachineGrantCard: () 
 vi.mock("@/components/dashboard/api-key-detail/service-scope-card", () => ({
   ServiceScopeCard: () => null,
 }));
-import { cleanup, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiKeyDetailPage } from "./api-key-detail";
 import { formatDateTime } from "@/lib/utils";
@@ -13,11 +14,13 @@ import type { CredentialSource } from "@/schemas/orgs";
 const mocks = vi.hoisted(() => ({
   source: undefined as CredentialSource | undefined,
   revoke: vi.fn(),
+  remove: vi.fn(),
   key: {} as Partial<ApiKey>,
   conversation: undefined as string | undefined,
 }));
 vi.mock("@tanstack/react-router", () => ({
   useSearch: () => ({}),
+  useNavigate: () => vi.fn(),
   useParams: () => ({ keyId: "key" }),
   Link: ({ children, search }: {
     children: import("react").ReactNode; search: { c: string };
@@ -34,6 +37,7 @@ vi.mock("@/hooks/use-api-keys", () => ({
       ...mocks.key,
     }),
   }),
+  useDeleteApiKey: () => ({ mutateAsync: mocks.remove }),
   useUpdateApiKey: () => ({ mutate: vi.fn() }),
 }));
 vi.mock("@/hooks/use-agent-key-login", () => ({
@@ -83,12 +87,10 @@ vi.mock("@/components/dashboard/api-key-detail/verify-key-card", () => ({
 vi.mock("@/components/dashboard/api-key-detail/rotate-key-dialog", () => ({
   RotateKeyDialog: () => null,
 }));
-vi.mock("@/components/dashboard/api-key-detail/delete-key-dialog", () => ({
-  DeleteKeyDialog: () => null,
-}));
 
 afterEach(() => {
   cleanup();
+  mocks.remove.mockReset();
   mocks.source = undefined;
   mocks.conversation = undefined;
   mocks.key = {};
@@ -164,4 +166,22 @@ it("preserves the original expired status for a response without app fields", ()
   render(<ApiKeyDetailPage />);
   expect(screen.getByText("Expired")).toBeVisible();
   expect(screen.queryByText(/Created by|can still renew/)).not.toBeInTheDocument();
+});
+
+it("warns before revoking an expired app key from the detail page", async () => {
+  const user = userEvent.setup();
+  mocks.key = {
+    created_by_app: { client_id: "client", name: "Example app" },
+    expires_at: "2020-01-01T00:00:00Z",
+    renewable_until: "2099-04-05T12:00:00Z",
+  };
+  render(<ApiKeyDetailPage />);
+  const header = within(screen.getByRole("banner"));
+  await user.click(header.getByRole("button", { name: "Revoke" }));
+  const dialog = screen.getByRole("dialog", { name: "Revoke API Key" });
+  expect(dialog).toHaveAccessibleDescription(/Example app will no longer be able to renew this key\./);
+  expect(mocks.remove).not.toHaveBeenCalled();
+  await user.click(within(dialog).getByRole("button", { name: "Revoke Key" }));
+  expect(mocks.remove).toHaveBeenCalledExactlyOnceWith("key");
+  expect(mocks.revoke).not.toHaveBeenCalled();
 });

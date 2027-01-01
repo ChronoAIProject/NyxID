@@ -9,6 +9,7 @@ import {
   useRotateApiKey,
 } from "@/hooks/use-api-keys";
 import { useApiKeyRenewal } from "@/hooks/use-api-key-renewal";
+import { DeleteKeyDescription } from "@/components/dashboard/api-key-detail/delete-key-dialog";
 import { OrgAvatar } from "@/components/orgs/org-avatar";
 import type { ApiKey } from "@/types/api";
 import { formatDate, formatRelativeTime, copyToClipboard } from "@/lib/utils";
@@ -409,7 +410,7 @@ export function ApiKeyTable({
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{translateUi("Revoke API Key")}</DialogTitle>
-            <DialogDescription>{translateUi("Are you sure you want to revoke \"")}{deleteTarget?.name}{translateUi("\"? This action cannot be undone and any applications using this key will stop working.")}</DialogDescription>
+            {deleteTarget && <DeleteKeyDescription apiKey={deleteTarget} />}
           </DialogHeader>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDeleteTarget(null)}>{translateUi("Cancel")}</Button>

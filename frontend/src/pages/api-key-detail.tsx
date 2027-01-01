@@ -169,8 +169,7 @@ export function ApiKeyDetailPage() {
       <DeleteKeyDialog
         open={canWrite && deleteOpen}
         onOpenChange={setDeleteOpen}
-        keyId={apiKey.id}
-        keyName={apiKey.name}
+        apiKey={apiKey}
       />
     </div>
   );
