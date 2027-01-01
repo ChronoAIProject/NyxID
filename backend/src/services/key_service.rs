@@ -82,9 +82,10 @@ impl fmt::Debug for CreatedApiKey {
 
 #[derive(Debug)]
 #[allow(dead_code)]
+#[allow(clippy::large_enum_variant)] // One returned value, this is not a collection.
 pub enum ApiKeyRotationOutcome {
     Created(CreatedApiKey),
-    AlreadyCommitted(Box<ApiKey>),
+    AlreadyCommitted(ApiKey),
 }
 
 #[derive(Clone)]
@@ -1619,7 +1620,7 @@ async fn rotate_api_key_with_scope_authorization_and_id_inner(
 
     match transaction {
         RotationTransactionOutcome::AlreadyCommitted(key) => {
-            Ok(ApiKeyRotationOutcome::AlreadyCommitted(Box::new(key)))
+            Ok(ApiKeyRotationOutcome::AlreadyCommitted(key))
         }
         RotationTransactionOutcome::Created(key, assistant_managed) => {
             // Assistant secrets stay private even when rotated through a user route.
