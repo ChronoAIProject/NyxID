@@ -506,8 +506,8 @@ and billing, set the producer namespace and a positive reconciliation
 interval, configure a Lago client and keep `BILLING_FAIL_CLOSED=false`.
 
 If a database or provider check fails, the server starts with Sandbox debit
-paused on that server. It logs the reason once. The application worker retries
-the full check on the first pass at least one second after each failed check.
+paused on that server. It logs the reason once. The application worker repeats
+the full check 30 seconds after each failed one.
 It verifies the usage schema, exact accounting migration, active CMA catalog
 entry, payer selection, fleet activation and [first epoch cutoff](#rollout-and-remaining-launch-work).
 It also checks the synced rate card and plan, the prepaid policy for the

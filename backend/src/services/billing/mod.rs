@@ -324,7 +324,7 @@ pub async fn startup_diagnostics(
 #[derive(Clone)]
 pub struct BillingService {
     db: DbHandle,
-    sandbox_debit_retry: Arc<tokio::sync::Mutex<Option<tokio::time::Instant>>>,
+    sandbox_debit_retry: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     config: Arc<AppConfig>,
     owner_resolver: BillingOwnerResolver,
     lago: Option<Arc<dyn LagoApi>>,

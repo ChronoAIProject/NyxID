@@ -26,9 +26,9 @@ mod pricing;
 pub(super) mod provider;
 pub(crate) mod schema;
 mod settlement;
-#[cfg(test)]
-pub(super) use settlement::DebitCheck;
 pub(super) use settlement::{ApplicationPass, debit_payer};
+#[cfg(test)]
+pub(super) use settlement::{DEBIT_RECHECK, DebitCheck};
 mod statement;
 pub(crate) mod summary;
 pub(crate) mod validation;

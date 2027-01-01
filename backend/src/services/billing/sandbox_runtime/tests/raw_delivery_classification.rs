@@ -62,7 +62,7 @@ async fn paused_debit_excludes_only_raw_sandbox_usage_from_maintenance_delivery(
     let (_, billing) = super::raw_finance::setup_authority(&f).await;
     // No policy has been published yet.
     billing.prepare_sandbox_usage_debit().await.unwrap();
-    assert!(billing.sandbox_debit_retry.lock().await.is_some());
+    assert!(billing.sandbox_debit_retry.lock().unwrap().is_some());
     let wallet = wallet(&f).await;
     let rows = f.db.collection::<Document>(USAGE);
     let request = delivery_row(&wallet, BillingMetric::Requests);

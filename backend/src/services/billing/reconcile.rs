@@ -70,7 +70,7 @@ pub struct BillingReconciler {
     lago: Option<Arc<dyn LagoApi>>,
     config: Arc<AppConfig>,
     stripe: Option<super::stripe::Stripe>,
-    sandbox_debit_retry: Arc<tokio::sync::Mutex<Option<tokio::time::Instant>>>,
+    sandbox_debit_retry: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -845,7 +845,7 @@ impl BillingReconciler {
         let cutoff = Utc::now() - Duration::seconds(PUSH_GRACE_SECS);
         let mut allow_raw = false;
         if self.config.sandbox_usage.debit_enabled()
-            && self.sandbox_debit_retry.lock().await.is_none()
+            && self.sandbox_debit_retry.lock().unwrap().is_none()
         {
             match fleet::require_raw_financial_fleet(&self.db).await {
                 Ok(()) => allow_raw = true,
@@ -1106,8 +1106,7 @@ impl BillingReconciler {
     }
 }
 
-pub(super) const SANDBOX_APPLICATION_INTERVAL: std::time::Duration =
-    std::time::Duration::from_secs(1);
+const SANDBOX_APPLICATION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[cfg(test)]
 tokio::task_local! {

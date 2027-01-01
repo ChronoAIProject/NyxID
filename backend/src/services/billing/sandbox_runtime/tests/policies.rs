@@ -299,7 +299,7 @@ async fn listing_a_stream_later_never_bills_its_earlier_usage() {
 async fn debit_waits_for_startup_checks_without_touching_usage_then_charges_once() {
     use super::raw_finance::{hold_trace::HoldTrace, settlement_assertions::SettlementState};
     use super::raw_readiness::set_activation_lead;
-    use crate::services::billing::reconcile::SANDBOX_APPLICATION_INTERVAL;
+    use crate::services::billing::sandbox_usage::DEBIT_RECHECK;
     use tokio::time::Instant;
     use tracing::instrument::WithSubscriber;
 
@@ -411,17 +411,17 @@ async fn debit_waits_for_startup_checks_without_touching_usage_then_charges_once
             .await
             .unwrap();
         assert!(
-            retry.lock().await.unwrap() >= started + SANDBOX_APPLICATION_INTERVAL,
+            retry.lock().unwrap().unwrap() >= started + DEBIT_RECHECK,
             "{case}"
         );
 
         // Move only the deadline, leaving the worker, MongoDB clock and
         // event retry times alone. One failed pass must schedule the next.
-        *retry.lock().await = Some(Instant::now());
+        *retry.lock().unwrap() = Some(Instant::now());
         let checked = Instant::now();
         pass().await.unwrap();
         assert!(
-            retry.lock().await.unwrap() >= checked + SANDBOX_APPLICATION_INTERVAL,
+            retry.lock().unwrap().unwrap() >= checked + DEBIT_RECHECK,
             "{case}"
         );
         assert_eq!(pending, receipts().await, "{case}");
@@ -449,14 +449,14 @@ async fn debit_waits_for_startup_checks_without_touching_usage_then_charges_once
             "cutoff" => set_activation_lead(&p.f, 600_000).await,
             _ => unreachable!(),
         }
-        *retry.lock().await = Some(Instant::now() + std::time::Duration::from_secs(60));
+        *retry.lock().unwrap() = Some(Instant::now() + std::time::Duration::from_secs(60));
         pass().await.unwrap();
         assert_eq!(pending, receipts().await, "{case}");
         before.assert_unchanged(&p.f).await;
 
-        *retry.lock().await = Some(Instant::now());
+        *retry.lock().unwrap() = Some(Instant::now());
         pass().await.unwrap();
-        assert!(retry.lock().await.is_none(), "{case}");
+        assert!(retry.lock().unwrap().is_none(), "{case}");
         assert_eq!(
             raw_event_status(&db.collection(EVENTS), &id)
                 .await
@@ -498,7 +498,7 @@ async fn debit_rejects_invalid_process_configuration_before_any_provider_call() 
             billing.prepare_sandbox_usage_debit().await.is_err(),
             "{case}"
         );
-        assert!(billing.sandbox_debit_retry.lock().await.is_none());
+        assert!(billing.sandbox_debit_retry.lock().unwrap().is_none());
     }
     assert_eq!(p.f.provider.wallet_checks.load(Ordering::SeqCst), 0);
     p.f.db.drop().await.unwrap();
@@ -516,7 +516,7 @@ async fn debit_holds_each_fact_if_the_payer_disappears_after_startup() {
     let id = p.submit_usage().await;
     super::raw_readiness::set_activation_lead(&p.f, 600_000).await;
     p.billing.prepare_sandbox_usage_debit().await.unwrap();
-    assert!(p.billing.sandbox_debit_retry.lock().await.is_none());
+    assert!(p.billing.sandbox_debit_retry.lock().unwrap().is_none());
     let db = &p.f.db;
     let settings = db.collection::<Document>(SETTINGS);
     let selected = p.settings().await.selected_policy_id.unwrap();
@@ -553,7 +553,7 @@ async fn debit_holds_each_fact_if_the_payer_disappears_after_startup() {
         wallet(&p.f).await.pending_lago_debits.pico() - before.pico(),
         12_560_000
     );
-    assert!(p.billing.sandbox_debit_retry.lock().await.is_none());
+    assert!(p.billing.sandbox_debit_retry.lock().unwrap().is_none());
     db.drop().await.unwrap();
 }
 

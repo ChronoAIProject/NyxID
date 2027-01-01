@@ -11,8 +11,8 @@ use crate::{
     },
     services::{
         billing::{
-            BillingService, exact_migration, reconcile::SANDBOX_APPLICATION_INTERVAL,
-            sandbox_financial_revision, sandbox_rates, sandbox_settings,
+            BillingService, exact_migration, sandbox_financial_revision, sandbox_rates,
+            sandbox_settings,
         },
         transaction_service::durable_database,
     },
@@ -62,6 +62,10 @@ async fn require_settlement_fleet(db: &Database) -> Result<(), Error> {
     Ok(())
 }
 
+/// The check asks the provider, so an outage must not bring it back every pass.
+pub(in crate::services::billing) const DEBIT_RECHECK: std::time::Duration =
+    std::time::Duration::from_secs(30);
+
 #[derive(Debug, PartialEq)]
 pub(in crate::services::billing) enum DebitCheck {
     Configuration,
@@ -74,27 +78,32 @@ impl BillingService {
             Ok(()) => Ok(()),
             Err(DebitCheck::Configuration) => Err(Error::Unavailable),
             Err(DebitCheck::Retry(reason)) => {
-                *self.sandbox_debit_retry.lock().await =
-                    Some(Instant::now() + SANDBOX_APPLICATION_INTERVAL);
+                self.pause_sandbox_debit();
                 tracing::error!(reason = reason, "Sandbox debit paused");
                 Ok(())
             }
         }
     }
 
+    fn pause_sandbox_debit(&self) {
+        *self.sandbox_debit_retry.lock().unwrap() = Some(Instant::now() + DEBIT_RECHECK);
+    }
+
     /// One deadline shared by all application passes in this process. After
     /// startup succeeds, each fact still needs its own live proof.
     pub(in crate::services::billing) async fn sandbox_debit_ready(&self) -> bool {
-        let mut retry = self.sandbox_debit_retry.lock().await;
-        let Some(at) = *retry else { return true };
-        if Instant::now() < at {
+        let next = *self.sandbox_debit_retry.lock().unwrap();
+        let Some(next) = next else { return true };
+        if Instant::now() < next {
             return false;
         }
+        // Only the leased worker gets here, so one check runs at a time. The
+        // lock is free meanwhile, other billing work goes on.
         if self.check_sandbox_usage_debit().await.is_err() {
-            *retry = Some(Instant::now() + SANDBOX_APPLICATION_INTERVAL);
+            self.pause_sandbox_debit();
             return false;
         }
-        *retry = None;
+        *self.sandbox_debit_retry.lock().unwrap() = None;
         tracing::info!("Sandbox debit resumed");
         true
     }
