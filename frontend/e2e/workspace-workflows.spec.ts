@@ -200,8 +200,12 @@ for (const width of [1440, 390]) test.describe(width + "px", () => {
     if (width === 390) {
       await page.setViewportSize({ width: 320, height: 480 });
       await checkLayout();
-      await page.setViewportSize({ width: 844, height: 390 });
-      await checkLayout();
+      for (const [width, height] of [[844, 390], [667, 375], [740, 360], [480, 640]] as const) {
+        await page.setViewportSize({ width, height });
+        await end.scrollIntoViewIfNeeded();
+        await expect(end).toBeInViewport({ ratio: 1 });
+        await checkLayout();
+      }
     }
     await dialog.getByRole("button", { name: "Approve", exact: true }).click();
     await expect(dialog.getByRole("button", { name: "Answer" })).toBeEnabled();
