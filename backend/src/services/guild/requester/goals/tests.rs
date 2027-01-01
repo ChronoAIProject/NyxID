@@ -191,6 +191,18 @@ impl Case {
             .await
             .unwrap();
     }
+    fn open_work(&self, items: &[Value], working_as_of: Option<&Value>) {
+        for status in ["waiting", "queued", "working", "backlog", "in_review"] {
+            let rows: Vec<_> = items.iter().filter(|w| w["status"] == status).collect();
+            let mut page = json!({"items":rows,"as_of":"0000000000000000001"});
+            if status == "working"
+                && let Some(position) = working_as_of
+            {
+                page["as_of"] = position.clone();
+            }
+            self.set(&format!("work-items/{status}"), page);
+        }
+    }
     fn team_agent(&self) -> Value {
         json!({"id":id("agt"),"name":"Ada","revision":1,"runtime_id":self.state.guild.as_ref().unwrap().runtime_id,
             "runtime_name":"local","external_id":"private","state":"active","enabled":true,"connected":true,
@@ -2860,11 +2872,20 @@ async fn open_work_wait_facts_match_the_board() {
                 agent["works_on"] = json!([{"work_item_id":format!("wrk_{:026}",9),"root_id":id("wrk"),
                     "run_id":id("run"),"key":"T-9","title":"Other"}]);
             }
-            c.set("team", json!({"coordinator":id("agt"),"agents":[agent],"departments":[],"as_of":"0000000000000000001","partial":false}));
+            let departments = case["department"].as_object().map(|d| {
+                let roles = if d["has_roles"] == true { json!([{"name":"Editor"}]) } else { json!([]) };
+                json!({"id":d["id"],"name":d["name"],"revision":1,"person":false,"roles":roles,
+                    "member_count":0,"max_concurrent_runs":1})
+            }).into_iter().collect::<Vec<_>>();
+            c.set("team", json!({"coordinator":id("agt"),"agents":[agent],"departments":departments,"as_of":"0000000000000000001","partial":false}));
             let asks = case["question"].as_str().map(|target| json!({"id":id("ask"),"revision":1,"state":"open","work_item_id":target,
                 "from":party(),"to":{"type":"member","id":id("mem")},"body":{"kind":"question","text":"Which?","choices":[]},
                 "created_at":"2020-01-03T00:00:00Z"})).into_iter().collect::<Vec<_>>();
-            c.set("asks",json!({"items":asks}));
+            let mut questions = json!({"items":asks});
+            if case["more_asks"] == true {
+                questions["next_cursor"] = json!("more");
+            }
+            c.set("asks", questions);
             let mut items = vec![];
             for (i, fields) in case["items"].as_array().unwrap().iter().enumerate() {
                 let mut item = work();
@@ -2875,6 +2896,13 @@ async fn open_work_wait_facts_match_the_board() {
                 item.as_object_mut()
                     .unwrap()
                     .extend(fields.as_object().unwrap().clone());
+                if fields["local_wait"]["reason"] == "provider_retry" {
+                    c.state.db.collection::<Document>(crate::models::guild_run::COLLECTION_NAME).insert_one(doc!{
+                        "_id":"local","workspace_id":id("wsp"),"remote_id":id("agt"),"item":item["id"].as_str().unwrap(),
+                        "runtime_id":&c.state.guild.as_ref().unwrap().runtime_id,"user_id":&c.chat.user_id,
+                        "owner_kind":"organization","phase":"waiting","credit_wait":true,"credit_reason":"provider_retry"
+                    }).await.unwrap();
+                }
                 if fields["waits_for_parts"] == true || fields["local_working"] == true {
                     let until = DateTime::from_chrono(Utc::now()+chrono::Duration::hours(1));
                     c.state.db.collection::<Document>(crate::models::guild_run::COLLECTION_NAME).insert_one(doc!{
@@ -2893,24 +2921,28 @@ async fn open_work_wait_facts_match_the_board() {
                 }
                 items.push(item);
             }
-            for status in ["waiting", "queued", "working", "backlog", "in_review"] {
-                let rows: Vec<_> = items.iter().filter(|w| w["status"] == status).collect();
-                c.set(&format!("work-items/{status}"), json!({"items":rows}));
-            }
+            c.open_work(&items, case.get("working_as_of"));
             if case["partial"] == true {
                 c.set(
                     "work-items/backlog",
                     json!({"items":[], "next_cursor":"more"}),
                 );
             }
-            let page = c
-                .ok(
+            let (page, error) = c
+                .call(
                     "guild_list_open_work",
                     &json!({"workspace":args["workspace"],"limit":1}),
                 )
                 .await;
+            if error {
+                mismatches.push(format!("{} failed: {}",case["name"],page["error"]));
+                continue;
+            }
             c.state.db.collection::<Document>(crate::models::guild_run::COLLECTION_NAME)
                 .delete_one(doc! {"_id":"local"}).await.unwrap();
+            if !case["items"][0]["local_wait"].is_null() {
+                assert_eq!(page["items"][0]["local_wait"]["reason"], case["items"][0]["local_wait"]["reason"]);
+            }
             let facts = &page["items"][0]["wait"];
             for (key, expected) in case["expected"].as_object().unwrap() {
                 if &facts[key] != expected {
@@ -2932,6 +2964,39 @@ async fn open_work_wait_facts_match_the_board() {
             }
         }
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn open_work_does_not_advise_reassigning_offline_workflow_steps() {
+    scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(id("agt"));
+        let query = json!({"workspace":c.goal().await["workspace"]});
+        c.team();
+        c.set("asks", json!({"items":[]}));
+        c.remote.offline_target.store(true, SeqCst);
+        let mut item = work();
+        item["status"] = json!("queued");
+        item["assignee"] = json!({"type":"agent","id":other()});
+        for kind in ["work", "review", "check"] {
+            item["step"] = json!({"run_item_id":format!("wrk_{:026}", 2),"number":1,"kind":kind,"name":"Step"});
+            c.open_work(std::slice::from_ref(&item), None);
+            let page = c.ok("guild_list_open_work", &query).await;
+            let row = &page["items"][0];
+            assert_eq!(row["assigned_to"]["offline"], true);
+            assert!(row["availability"].is_null(), "{kind}: {}", row["availability"]);
+            assert!(row["wait"]["action"].is_null() && row["wait"]["by"].is_null());
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn open_work_cursor_detects_a_closed_row_between_pages() {
+    scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(id("agt"));
+        let args = c.goal().await;
         c.team();
         c.set("asks", json!({"items":[]}));
         let mut waiting = work();
@@ -2944,8 +3009,7 @@ async fn open_work_wait_facts_match_the_board() {
         queued["key"] = json!("T-2");
         queued["assignee"] = json!({"type":"agent","id":other()});
         c.remote.offline_target.store(true, SeqCst);
-        c.set("work-items/waiting", json!({"items":[waiting]}));
-        c.set("work-items/queued", json!({"items":[queued]}));
+        c.open_work(&[waiting, queued], None);
         let mut query = json!({"workspace":args["workspace"], "limit":1});
         let page = c.ok("guild_list_open_work", &query).await;
         assert_eq!(page["items"].as_array().unwrap().len(), 1);
@@ -2955,6 +3019,19 @@ async fn open_work_wait_facts_match_the_board() {
         assert_eq!(next["items"][0]["key"], "T-2");
         assert_eq!(next["items"][0]["wait"]["stuck"], "agent_unavailable");
         assert!(next["next_cursor"].is_null());
+
+        c.set(
+            "work-items/waiting",
+            json!({"items":[],"as_of":"0000000000000000002"}),
+        );
+        let (changed, error) = c.call("guild_list_open_work", &query).await;
+        assert!(error, "expected a fresh read, got {}", changed["items"]);
+        assert!(
+            changed["message"]
+                .as_str()
+                .unwrap()
+                .contains("without a cursor")
+        );
     })
     .await;
 }
@@ -3036,7 +3113,7 @@ async fn open_work_omits_excess_stuck_keys_before_row_details() {
                 w
             })
             .collect();
-        c.set("work-items/waiting", json!({"items":items}));
+        c.open_work(&items, None);
         let report = c.ok("guild_list_open_work", &query).await;
         assert_eq!(report["items"][0]["title"], "Example");
         assert_eq!(report["details_incomplete"], true);
@@ -3099,8 +3176,7 @@ async fn open_work_bounds_dependency_busy_and_stuck_keys() {
         stuck["id"] = json!(format!("wrk_{:026}",3));
         stuck["key"] = json!("T-\n3");
         stuck["updated_at"] = json!("2020-01-01T00:00:00Z");
-        c.set("work-items/waiting", json!({"items":[parent,stuck]}));
-        c.set("work-items/queued", json!({"items":[child]}));
+        c.open_work(&[parent, stuck, child], None);
         let query = json!({"workspace":c.goal().await["workspace"],"limit":1});
         let page = c.ok("guild_list_open_work", &query).await;
         let wait = &page["items"][0]["wait"];

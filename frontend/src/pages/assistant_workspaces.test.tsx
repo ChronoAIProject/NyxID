@@ -1002,11 +1002,11 @@ it("shows the new text beside the entire draft after a stale edit", async () => 
     title: "Prepare notes now", goal: "Draft updated", acceptance_criteria: ["Keep me"], restart: true }));
 });
 
-it("explains that a paused agent gets the edit on its next run", async () => {
+it("warns that a restart may wake a paused agent before saving", async () => {
   status = "waiting";
   planning = { edit_work: "paused" };
   const dialog = await openEdit();
-  expect(dialog.getByText("The work stays paused. The agent gets the new text on its next run.")).toBeVisible();
+  expect(dialog.getByText("A restart may wake the agent. Otherwise, it gets the new text on its next run.")).toBeVisible();
   expect(dialog.queryByRole("checkbox")).toBeNull();
   await userEvent.click(dialog.getByRole("button", { name: "Remove criterion 1" }));
   await userEvent.click(dialog.getByRole("button", { name: "Save" }));
@@ -8499,7 +8499,7 @@ it("explains the deepest wait, groups waiting work and offers only guarded repai
   const rows = [
     boardWork(1, { status: "waiting", waiting_for: { type: "children" } }),
     boardWork(2, { parent_id: boardWork(1).id, holds: ["blocked"], blocked_by: [boardWork(3).id] }),
-    boardWork(3, { assignee: editor, holds: ["not_before"], not_before: "2099-06-20T08:30:00Z" }),
+    boardWork(3, { assignee: editor, holds: ["not_before", "blocked"], not_before: "2099-06-20T08:30:00Z" }),
     boardWork(4, { holds: ["not_before"] }),
     boardWork(5, { status: "waiting", waiting_for: { type: "time", until: "2099-06-20T08:30:00Z" } }),
     boardWork(6, { status: "waiting", waiting_for: { type: "children" }, assignee: editor }),
@@ -8510,7 +8510,8 @@ it("explains the deepest wait, groups waiting work and offers only guarded repai
   boardResponses(() => rows);
   await showBoard(true);
   const waiting = lane("Waiting");
-  expect(await waiting.findByText(/Waits for PR-3 .*Editor.*starts .*2099/)).toBeVisible();
+  expect(await waiting.findByText(/Waits for PR-3 .*Editor.*can start no earlier than .*2099/)).toBeVisible();
+  expect(lane("To do").getByText(/Work can start no earlier than .*2099/)).toBeVisible();
   expect(waiting.getByText(/at least 6 min/)).toBeVisible();
   expect(waiting.getByText("Stuck")).toBeVisible();
   expect(lane("To do").getByText(/Waits for PR-6 .*No open parts remain/)).toBeVisible();
@@ -8531,6 +8532,29 @@ it("explains the deepest wait, groups waiting work and offers only guarded repai
   await userEvent.keyboard("{Escape}");
   await userEvent.click(waiting.getByRole("button", { name: "Continue now" }));
   await waitFor(() => expect(actions).toEqual([{ kind: "continue_now", item: rows[4]!.id, revision: 1 }]));
+});
+
+it.each(["work", "review", "check"])("offers no reassignment or advice for a stuck %s step", async kind => {
+  role = "admin";
+  boardResponses(() => [boardWork(8, { status: "waiting", waiting_for: { type: "children" }, assignee: editor,
+    step: { run_item_id: item, kind, number: 1, name: "Step" } })]);
+  await showBoard(true);
+  const waiting = lane("Waiting");
+  expect(await waiting.findByText("Stuck")).toBeVisible();
+  expect(waiting.queryByRole("button", { name: "Give it to somebody else" })).toBeNull();
+  expect(waiting.queryByText(/administrator to reassign/)).toBeNull();
+});
+
+it.each([null, "0000000000000000002"])("requires a common position across all open pages, including working at %s", async as_of => {
+  boardResponses(() => [boardWork(8, { status: "waiting", waiting_for: { type: "children" } })], (_, params) => {
+    if (params.get("status") === "working") return params.has("cursor")
+      ? { items: [], as_of } : { items: [], as_of: position, next_cursor: "more" };
+  });
+  await showBoard(true);
+  expect(await lane("Waiting").findByText("Task 8")).toBeVisible();
+  await waitFor(() => expect(views().filter(view => view === "working")).toHaveLength(2));
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(lane("Waiting").queryByText(/No open parts|Stuck/)).toBeNull();
 });
 
 it("keeps a partial list from proving no parts and uses an ask’s actual age", async () => {
@@ -8557,8 +8581,8 @@ it("uses the full queue before filtering and names the team’s current work", a
 });
 
 it.each([
-  ["zh-CN", /工作将于.*2099.*开始/, "智能体现在可以按新内容继续工作。"],
-  ["zh-TW", /工作將於.*2099.*開始/, "代理程式現在可以依新內容繼續工作。"],
+  ["zh-CN", /工作最早可于.*2099.*开始/, "智能体现在可以按新内容继续工作。"],
+  ["zh-TW", /工作最早可於.*2099.*開始/, "代理程式現在可以依新內容繼續工作。"],
 ] as const)("uses workspace copy for scheduled work in %s", async (language, start, woken) => {
   await appI18n.changeLanguage(language);
   try {

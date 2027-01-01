@@ -122,6 +122,73 @@
     "expected": {"reason":"scheduled","stuck":null,"action":"continue_now"}
   },
   {
+    "name": "an unread question page can still explain the wait",
+    "offline": true,
+    "more_asks": true,
+    "items": [{"status":"queued"}],
+    "expected": {"reason":"queued","stuck":null,"action":null}
+  },
+  {
+    "name": "a provider retry does not need reassignment",
+    "offline": true,
+    "items": [{"status":"queued","local_wait":{"work":"start","reason":"provider_retry"}}],
+    "expected": {"reason":"queued","stuck":null,"action":null}
+  },
+  {
+    "name": "a department role can be filled below the named department",
+    "department": {"id":"dep_00000000000000000000000001","name":"Writing","person":false,"has_roles":false},
+    "items": [{"status":"queued","assignee":{"type":"department","id":"dep_00000000000000000000000001","role":"Editor"}}],
+    "expected": {"reason":"queued","stuck":null}
+  },
+  {
+    "name": "a department with roles needs more than a direct membership check",
+    "department": {"id":"dep_00000000000000000000000001","name":"Writing","person":false,"has_roles":true},
+    "items": [{"status":"queued","assignee":{"type":"department","id":"dep_00000000000000000000000001"}}],
+    "expected": {"reason":"queued","stuck":null}
+  },
+  {
+    "name": "a department without roles or members cannot take work",
+    "department": {"id":"dep_00000000000000000000000001","name":"Writing","person":false,"has_roles":false},
+    "items": [{"status":"queued","assignee":{"type":"department","id":"dep_00000000000000000000000001"}}],
+    "expected": {"stuck":"department_unavailable","action":"assign"}
+  },
+  {
+    "name": "a stuck workflow step cannot be reassigned",
+    "offline": true,
+    "items": [{"status":"queued","step":{"run_item_id":"wrk_00000000000000000000000002","number":1,"kind":"work","name":"Draft"}}],
+    "expected": {"stuck":"agent_unavailable","action":null,"by":null}
+  },
+  {
+    "name": "a moving child can fall between status reads",
+    "working_as_of": "0000000000000000002",
+    "items": [{"status":"waiting","waiting_for":{"type":"children"}}],
+    "expected": {"reason":"children","stuck":null,"action":null}
+  },
+  {
+    "name": "a missing position cannot prove that a parent has no parts",
+    "working_as_of": null,
+    "items": [{"status":"waiting","waiting_for":{"type":"children"}}],
+    "expected": {"reason":"children","stuck":null}
+  },
+  {
+    "name": "the higher revision wins when a claim moves work between lists",
+    "working_as_of": "0000000000000000002",
+    "items": [
+      {"status":"queued","revision":1},
+      {"status":"working","revision":2,"id":"wrk_00000000000000000000000001","key":"T-1"}
+    ],
+    "expected": {"reason":"working","stuck":null}
+  },
+  {
+    "name": "one unfamiliar priority leaves the queue unnumbered",
+    "busy": true,
+    "items": [
+      {"status":"queued","holds":["capacity"]},
+      {"status":"queued","holds":["capacity"],"priority":"future_kind"}
+    ],
+    "expected": {"reason":"capacity","busy":"T-9","position":null}
+  },
+  {
     "name": "offline assignee can block a queued item",
     "offline": true,
     "items": [{"status":"queued"}],

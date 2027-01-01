@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { workItem } from "@/schemas/assistant_workspaces";
-import { waitFacts } from "./model";
+import { latest, waitFacts } from "./model";
 import cases from "./waits.json";
 
 const agent = "agt_00000000000000000000000001";
@@ -16,12 +16,15 @@ function item(fields: object, index = 0) {
 }
 
 it.each(cases)("$name", test => {
-  const rows = test.items.map(item);
+  const rows = [...latest(test.items.map(item)).values()];
   const work = test.busy ? [{ id: "other", root_id: "other", key: "T-9", title: "Other" }] : [];
   const agents = [{ id: agent, name: "Editor", department_ids: [], department_count: 0, enabled: !test.paused,
     connected: true, capabilities: [], state: test.paused ? "paused" : "active", active_runs: work.length, work, offline: test.offline }];
   const asks = test.question ? [{ item: test.question, kind: "question", to: assignee, created_at: "2020-01-03T00:00:00Z" }] : [];
-  const facts = waitFacts(rows, asks, [{ agents, departments: [], partial: false, as_of: "1" }], [], { ...complete, open: !test.partial }, now);
+  const departments = test.department ? [test.department] : [];
+  const facts = waitFacts(rows, asks, [{ agents, departments, partial: false, as_of: "1" }], [], {
+    ...complete, open: !test.partial && !("working_as_of" in test), asks: !test.more_asks,
+  }, now);
   const actual = facts.get(rows[0]!.id)!;
   for (const [key, value] of Object.entries(test.expected)) {
     expect(actual[key as keyof typeof actual] ?? null, key).toEqual(value);
@@ -48,7 +51,7 @@ it("counts a person and unknown memberships before declaring a department unavai
   function evidence(person: boolean, count: number) {
     const agents = [{ id: agent, name: "Editor", department_ids: [department], department_count: count, enabled: false,
       connected: true, capabilities: [], state: "active", active_runs: 0 }];
-    const departments = [{ id: department, name: "Writing", person }];
+    const departments = [{ id: department, name: "Writing", person, has_roles: false }];
     return waitFacts([work], [], [{ agents, departments, partial: false, as_of: "1" }], [], complete, now).get(work.id)?.stuck;
   }
   expect(evidence(true, 1)).toBeNull();

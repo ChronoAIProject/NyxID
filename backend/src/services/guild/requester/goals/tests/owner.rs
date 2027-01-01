@@ -9,6 +9,7 @@ pub(super) struct Directory {
     specialist: bool,
     sent: Vec<Value>,
     held_by_limit: bool,
+    unknown_priority: bool,
     offline: bool,
     admin: bool,
     wrong_subject: bool,
@@ -119,6 +120,9 @@ impl Directory {
         );
         let suffix = path.strip_prefix(&format!("/v1/workspaces/{ws}")).unwrap();
         let mut job = work();
+        if self.unknown_priority {
+            job["priority"] = json!("future_kind");
+        }
         if self.held_by_limit {
             job["holds"] = json!(["limit"]);
         }
@@ -460,6 +464,19 @@ async fn private_department_and_agent_pages_fit_and_reject_each_others_cursors()
                 .len(),
             150
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn open_work_keeps_an_unfamiliar_priority_in_a_private_read() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        remote.lock().unwrap().unknown_priority = true;
+        let query = json!({"workspace":c.goal().await["workspace"]});
+        let page = c.ok(OPEN, &query).await;
+        assert_eq!(page["items"][0]["key"], "T-1");
+        assert!(page["items"][0]["wait"]["position"].is_null());
     })
     .await;
 }

@@ -3209,6 +3209,19 @@ mod contract_tests {
     }
 
     #[test]
+    fn board_work_omits_unfamiliar_priority_without_losing_the_page() {
+        let item = json!({
+            "id":"wrk_00000000000000000000000001","key":"T-1","title":"Read","goal":"Read",
+            "originator":"mem_00000000000000000000000001","status":"queued","priority":"future_kind",
+            "holds":["capacity"],"blocked_by":[],"acceptance_criteria":[]
+        });
+        let bytes = serde_json::to_vec(&json!({"items":[item]})).unwrap();
+        let page = page::<Item>(&bytes).unwrap();
+        assert_eq!(page["items"][0]["key"], "T-1");
+        assert!(page["items"][0].get("priority").is_none());
+    }
+
+    #[test]
     fn workspace_conflicts_and_named_limits_use_only_known_fields() {
         let read =
             |v: Value| Error::problem(StatusCode::CONFLICT, &serde_json::to_vec(&v).unwrap(), None);
