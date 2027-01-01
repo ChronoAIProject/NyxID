@@ -82,12 +82,14 @@ async fn other_callers_ignore_the_client_id() {
 }
 
 #[tokio::test]
-async fn a_non_text_client_id_leaves_the_app_unknown() {
+async fn a_client_id_without_text_leaves_the_app_unknown() {
     let nyxid = StandIn::start().await.nyxid();
-    let claims = changed("/identity/person", &json!({ "client_id": 42 }));
-    let identity = read_identity(&nyxid, claims).await;
-    assert_eq!(identity.person(), Some(PERSON));
-    assert_eq!(identity.app, None);
+    for id in [json!(42), json!(""), json!("  ")] {
+        let claims = changed("/identity/person", &json!({ "client_id": id }));
+        let identity = read_identity(&nyxid, claims).await;
+        assert_eq!(identity.person(), Some(PERSON));
+        assert_eq!(identity.app, None, "{id}");
+    }
 }
 
 #[tokio::test]

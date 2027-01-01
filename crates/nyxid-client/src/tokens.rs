@@ -346,7 +346,9 @@ impl NyxId {
         let identity = Identity {
             verified: Some((claims.iss, claims.sub.clone(), claims.exp)),
             subject: claims.sub,
-            app: claims.client_id.filter(|_| caller == Caller::Person),
+            app: claims
+                .client_id
+                .filter(|id| caller == Caller::Person && !id.trim().is_empty()),
             caller,
             service: service.id.clone(),
             email: claims.email,
