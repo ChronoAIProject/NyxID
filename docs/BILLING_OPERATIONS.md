@@ -804,10 +804,12 @@ Sandbox wallets, also check `billing:sandbox-raw-finance-v5` in
 `GET /api/v1/admin/security-readiness`. Webhooks can refresh eligible wallets
 independently of the scan. [Sandbox delivery and wallet publication](CMA_BILLING.md#ledger-and-provider-recovery)
 
-Wait for strict v5 readiness and durable v5 activation before selecting
-the first payer or publishing the first priced epoch. Its effective time
-must be at least ten minutes after v5 `active_since`. Keep debit off until
-then. A v4 activation cannot satisfy this check. Run the rollback preflight
+Wait for the [v5 fleet check](SECURITY_ROLLOUT_READINESS.md#reading-the-report)
+before selecting the first payer or publishing the first priced epoch. A fleet
+without a declared roster needs `serving_ready=true` and separate server names.
+The effective time must be at least ten minutes after v5 `active_since`. Keep
+debit off until then, and until the deployment shows v5 on every server. A v4
+activation cannot satisfy this check. Run the rollback preflight
 for every candidate without v5, including v4.
 
 Set the standing receiver only after raw debit is active on every server

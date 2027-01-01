@@ -9117,6 +9117,8 @@ Returns a map keyed by security capability. Each report includes `ready`,
 `catalog_explicit_empty_policy`. Catalog counts apply to the platform-policy
 capability. Missing, duplicate, stale, unsupported or differently configured
 serving processes block strict rollout readiness (`ready` keeps its meaning).
+For `billing:sandbox-raw-finance-v5`, `missing_or_duplicate_replica` also names
+live servers that share a name without any declared roster.
 Additive `activated` / `active_since` show durable capability activation;
 `serving_ready`, `serving_with_roster_warnings`, `roster_warnings` and
 `serving_blockers` explain continued serving separately. An activated capability

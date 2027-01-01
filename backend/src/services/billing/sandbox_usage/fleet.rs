@@ -16,20 +16,18 @@ pub(in crate::services::billing) async fn require_raw_financial_fleet(
     db: &Database,
 ) -> AppResult<()> {
     let report = security_readiness_service::report(&durable_database(db), CAPABILITY).await?;
-    require_activated(report)
+    require_open(&report)
 }
 
 pub(in crate::services::billing) async fn require_raw_financial_fleet_in_session(
     db: &Database,
     session: &mut ClientSession,
 ) -> AppResult<()> {
-    require_activated(
-        security_readiness_service::sandbox_finance_report_in_session(db, session).await?,
-    )
+    require_open(&security_readiness_service::sandbox_finance_report_in_session(db, session).await?)
 }
 
-fn require_activated(report: security_readiness_service::Readiness) -> AppResult<()> {
-    if report.ready && report.activated {
+fn require_open(report: &security_readiness_service::Readiness) -> AppResult<()> {
+    if report.raw_finance_ready() {
         Ok(())
     } else {
         Err(AppError::SecurityReadinessUnavailable)
@@ -55,7 +53,11 @@ pub(in crate::services::billing) async fn record_raw_financial_floor_in_session(
 mod tests {
     use super::*;
     use crate::{
-        services::transaction_service::{begin_journaled, commit},
+        services::{
+            node_owner_service::ReplicaIdentity,
+            security_readiness_service::{RolloutConfig, Runtime, TEST_REPORT_RUNTIME, observe},
+            transaction_service::{begin_journaled, commit},
+        },
         test_utils::connect_transaction_test_database,
     };
 
@@ -96,6 +98,67 @@ mod tests {
             tx.abort_transaction().await.unwrap();
             require_raw_financial_fleet(&db).await.unwrap();
         }
+        db.drop().await.unwrap();
+    }
+
+    /// The check is the writer's first read and fixes its view of the fleet.
+    #[tokio::test]
+    async fn an_old_server_stops_every_writer_that_starts_after_it_appears() {
+        use crate::models::security_replica;
+        let db = connect_transaction_test_database("sandbox_fleet_joins").await;
+        security_readiness_service::ready_test_replica(&db).await;
+        security_readiness_service::stop_test_replica(&db).await;
+        let replicas = db.collection::<Document>(security_replica::COLLECTION_NAME);
+        replicas.delete_many(doc! {}).await.unwrap();
+        let config = RolloutConfig::default();
+        let [local, peer] = ["server-a", "server-b"].map(|name| ReplicaIdentity {
+            instance_name: name.into(),
+            generation_id: name.into(),
+            internal_base_url: "http://127.0.0.1:3002".into(),
+        });
+        observe(&db, &local, &config, false).await.unwrap();
+        observe(&db, &peer, &config, false).await.unwrap();
+        let mut old = replicas
+            .find_one(doc! {"_id":"server-b"})
+            .await
+            .unwrap()
+            .unwrap();
+        old.insert("_id", "server-old");
+        old.insert("generation_id", "server-old");
+        old.insert("instance_name", "server-old");
+        old.insert("capabilities", vec!["billing:sandbox-raw-finance-v4"]);
+
+        TEST_REPORT_RUNTIME
+            .scope(Runtime::new(local, config, false), async {
+                require_raw_financial_fleet(&db).await.unwrap();
+                let mut checked = begin_journaled(&db).await.unwrap();
+                require_raw_financial_fleet_in_session(&db, &mut checked)
+                    .await
+                    .unwrap();
+                let mut unchecked = begin_journaled(&db).await.unwrap();
+                replicas.insert_one(&old).await.unwrap();
+
+                require_raw_financial_fleet_in_session(&db, &mut checked)
+                    .await
+                    .unwrap();
+                checked.abort_transaction().await.unwrap();
+                assert!(matches!(
+                    require_raw_financial_fleet_in_session(&db, &mut unchecked).await,
+                    Err(AppError::SecurityReadinessUnavailable)
+                ));
+                unchecked.abort_transaction().await.unwrap();
+                assert!(matches!(
+                    require_raw_financial_fleet(&db).await,
+                    Err(AppError::SecurityReadinessUnavailable)
+                ));
+
+                replicas
+                    .delete_one(doc! {"_id":"server-old"})
+                    .await
+                    .unwrap();
+                require_raw_financial_fleet(&db).await.unwrap();
+            })
+            .await;
         db.drop().await.unwrap();
     }
 
