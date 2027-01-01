@@ -2761,7 +2761,7 @@ Other values give an error that lists the three choices. The `mcp:programs` flag
 
 Both short levels explain how to pass `tool_name` and `arguments_json` to `nyx__call_tool` and how to get one tool's schema by searching its exact name with `detail: "full"`. They retain calling restrictions, including `executable: false`, `chat_access: acknowledgement_required`, `owner_kind: organization` and shared connection consent. Chat includes `chat_access_hint` when a returned row has restricted chat access, belongs to an organization or uses a shared connection.
 
-All levels use the same [matches and order](API_DISCOVERY.md#tool-search-semantics). The limit of 25 matches alone sets no `truncated` mark. Chat sets `truncated` when the 10,000-byte limit cuts the encoded result. Shorter rows can fit more matches. `count` reports the number returned.
+All levels use the same [matches and order](API_DISCOVERY.md#tool-search-semantics). The limit of 25 matches alone sets no `truncated` mark. Chat sets `truncated` when the 10,000-byte limit cuts the encoded result. The `names` and `signatures` levels drop whole trailing rows. In `full`, chat reserves space for [previews of related tools](chat/09-nyxbot-orchestrator.md#7-native-tools) and reports how many ranked matches it left out in `omitted`. `count` includes every returned row.
 
 ---
 
@@ -10857,8 +10857,20 @@ the owner can return to the app with the registered `return_to` where
 supported, or use browser Back. The server checks the exact address again
 on return.
 
-The popup tries to close after the server saves approval or decline.
-Closing it early decides nothing. It sends no messages. The browser can
+The popup tries to close after the server saves its decision. If another
+window already approved a specialist, the popup stays open and shows who
+was saved. The ordinary request link and the popup both require a fresh
+press after the decision area is fully visible and has stopped moving.
+While waiting, the page checks again on focus and at the review deadline.
+If the server still reports `waiting` at the local deadline, the page
+checks every 30 seconds until the status changes. If a check fails,
+automatic checks stop until the owner reloads. Only the server determines
+expiry. When a refresh changes any review details, the page warns
+the owner, returns to the details and requires a fresh press.
+The specialist’s name appears beside Approve. If NyxID cannot verify
+sharing for the selected specialist, the page explains the problem and
+offers Reload and Decline.
+Closing the popup early decides nothing. It sends no messages. The browser can
 report a closed window while the review is still open. Read the authenticated
 result endpoint on focus and with increasing delays. Use one reader per ID
 because a setup request result can include a one-time secret.
@@ -10900,7 +10912,67 @@ so the review page can display them exactly.
 | `createDepartment` | `workspace_id` |
 | `updateDepartment` | `workspace_id`, `department_id`, `revision` for If-Match |
 
-A list can update a department only once, even with different revisions.
+A connected app can instead submit **one specialist operation** with the
+person’s OAuth access token and `proxy`. Send the same key and optional
+registered `return_to` as above. The hourly and waiting limits include all
+request kinds. The app can attempt 30 specialist submissions per person
+per minute, including invalid IDs (429). A server without support returns
+400 or 503.
+
+```json
+{"requests":[{"operation":"shareSpecialist","workspace_id":"wsp_00000000000000000000000000","agent_id":"…","body":{"tools":"read_and_create","access":"owner"}}]}
+```
+
+```json
+{"requests":[{"operation":"changeSpecialistTools","workspace_id":"wsp_00000000000000000000000000","agent_id":"…","body":{"tools":"read"}}]}
+```
+
+Use the specialist’s NyxID ID, the workspace agent’s `external_id`.
+It must appear in that workspace and belong to the person. Unknown,
+foreign and unlisted IDs return the same 404. Only `shareSpecialist`
+allows omission of `agent_id`. The owner then chooses privately in the
+[review window](#connected-app-review-window). The owner can preview a
+different specialist until approval. Each selection requires a fresh
+review and press. If a private choice becomes unavailable, NyxID clears
+the preview and offers the remaining choices. A specialist whose model
+is unavailable appears disabled with the reason. When the workspace
+pauses a specialist, the picker disables that choice until NyxID processes
+the pause event and removes it from the list. A temporary workspace stop
+or a pause of the specialist named by the app leaves the review open.
+Losing membership or deleting the named specialist ends the request.
+Supply `tools` as `off` (receive work only), `read` or `read_and_create`.
+Sharing requires `access` of `owner` (Only me), `department` or `workspace`.
+A tools change requires a live share, rejects `access` and preserves the
+[other choices](#personal-agent-choice).
+
+For these two operations, GET returns one result with just `operation`
+and the same `status` as the receipt. The app receives no selection,
+inventory, service response or credential. Poll while `waiting` or `saved`.
+Only `active` confirms the new rights. Terminal results stay fixed for
+seven days.
+
+| Status | Meaning and top-level `reason_code` |
+|---|---|
+| `waiting` | The person has up to 24 hours to decide. |
+| `declined` | The person declined (`decision_declined`). |
+| `expired` | The review ended without a decision (`review_expired`). |
+| `saved` | NyxID saved the choice. Registration can still fail. |
+| `active` | The workspace confirmed this registration and NyxID enabled these tools. |
+| `failed` | The selection became unavailable (`selection_unavailable`), another save replaced it (`superseded`), registration was refused (`registration_refused`) or confirmation was still missing after seven days (`outcome_unknown`). |
+
+For an existing share, NyxID keeps the narrower tool and assignment
+choices independently if registration is refused or times out. If either
+choice had widened, NyxID withdraws that increase, reports
+`registration_refused` and retries the remaining choice as an ordinary
+save. A change that only restricts access stays `saved` through refusals.
+After seven days without confirmation its result is `outcome_unknown`.
+The restrictions remain in place and registration continues without
+changing that result. NyxID withdraws a new share and reports
+`registration_refused` on refusal or after seven days without confirmation.
+Compatible work and questions wait for registration before resuming.
+
+The following delivery rules apply to the five setup operations in the
+table above. A list can update a department only once, even with different revisions.
 A repeat returns 400 at the later entry’s `requests[i].department_id`.
 
 Only `putConnection` also accepts `{"external_id":"…"}` as `runtime_id`.
@@ -10910,7 +10982,7 @@ runtime leaves the request waiting until the person can review it.
 IDs, `principal`, `spend_reporter` and the delivery URL are one line with
 a visible character.
 
-The 201 receipt contains `id`, `url`, `status`, `expires_at` and optional
+For all operations, the 201 receipt contains `id`, `url`, `status`, `expires_at` and optional
 [`window_url`](#connected-app-review-window). A request waits up to 24 hours.
 During delivery, `expires_at` is the deadline for the first unresolved entry.
 Each entry must start less
@@ -10920,7 +10992,7 @@ either deadline. If delivery times out, retention starts at the missed deadline.
 NyxID keeps the result for seven days from completion, decline or the
 last answer that arrived.
 `GET /api/v1/workspace-requests/{id}` adds `results` in submission order.
-Each has `operation`, `status`, `answer` (the full service
+Each setup delivery has `operation`, `status`, `answer` (the full service
 response or null) and `error` (the refusal code or null). Each GET checks
 the original caller’s current access and `proxy` scope for the same owner.
 
@@ -10933,7 +11005,7 @@ new `rotateRuntimeSecret` request for that computer. The person must approve
 the rotation again. A repeated POST never consumes a secret. The result
 route rejects HEAD with 405 so a metadata check cannot consume a secret.
 
-Request status is `waiting`, `sending`, `sent`, `declined`, `expired` or
+Setup delivery status is `waiting`, `sending`, `sent`, `declined`, `expired` or
 `failed`. Entries progress from `not_sent` to `in_progress` and then
 `sent`, `refused` or `outcome_unknown`. On failure, `reason_code` is
 `request_refused`, `revision_changed`, `approval_expired` (no time to start
@@ -10972,6 +11044,18 @@ Only a first-party human session can use these private, uncached routes.
   the owner’s sign-in. A name change invalidates the digest. A verified
   department revision mismatch at review or approval ends the request as
   `failed` with `revision_changed`. Unknown and other owners’ IDs return 404.
+
+For a specialist operation the same owner routes show the current and
+proposed tools, assignment access and payer. If the app omitted the ID,
+send `{"decision":"preview","agent_id":"…"}` to `/decide` to review a
+choice. A preview grants nothing. Approval requires a complete review.
+Only the owner response that commits approval includes `approved_digest`.
+Later decisions return the saved specialist without that acknowledgement.
+On a refused increase, `retained` shows the tools and assignment kept for
+an existing share. These fields never appear in the app receipt.
+On 412, fetch the review again and ask for a new press on the updated
+details. The [sharing decision](chat/14-guild.md#personal-sharing-and-consent)
+is saved locally and the registration worker confirms it.
 
 ## Workspace templates
 
@@ -11176,6 +11260,10 @@ the same closed `reason` as the draft tools. This includes `draft_limit` at
 `plan` and `version_limit` at `version`. No submitted text is echoed.
 
 ## Personal workspace sharing
+
+Use a [specialist request](#workspace-setup-requests) for an app to
+propose a change and read its outcome. A manual edit or a visit to a
+return address never gives the app a receipt.
 
 ### Open the sharing choice from another product
 

@@ -323,7 +323,9 @@ impl Remote {
                 return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "35")]).into_response();
             }
         }
-        if let Some(value) = self.part_data.lock().unwrap().get(&path) {
+        if (!path.ends_with("/agents") || req.headers()["acting-as"] == runtime)
+            && let Some(value) = self.part_data.lock().unwrap().get(&path)
+        {
             assert_eq!(req.headers()["acting-as"], runtime);
             return Json(value.clone()).into_response();
         }

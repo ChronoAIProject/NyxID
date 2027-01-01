@@ -346,7 +346,8 @@ fn machine_discovery_search_budget_handles_escaped_text_and_one_oversized_schema
     let name = "nyx__machine_exec";
     let response = json!({"matches":[
         {"name":name, "description":"Run code", "inputSchema":{"description":"\\\"雪".repeat(10000)}},
-        {"name":"lower_rank", "description":"Other tool", "inputSchema":{}}
+        {"name":"lower_rank", "description":"Other tool", "inputSchema":{},
+            "executable":false, "preference_rank":2}
     ], "count":2});
     let text = bounded_chat_search_result(response, SearchDetail::Full);
     let wire = json!({"content":[{"type":"text","text":&text}], "isError":false});
@@ -356,7 +357,11 @@ fn machine_discovery_search_budget_handles_escaped_text_and_one_oversized_schema
     assert_eq!(result["matches"][0]["input_schema_omitted"], true);
     assert!(result["matches"][0].get("inputSchema").is_none());
     assert_eq!(result["truncated"], true);
-    assert_eq!(result["count"], 1);
+    assert_eq!(result["count"], 2);
+    assert_eq!(result["omitted"], 0);
+    assert_eq!(result["matches"][1]["name"], "lower_rank");
+    assert_eq!(result["matches"][1]["executable"], false);
+    assert_eq!(result["matches"][1]["preference_rank"], 2);
     // Bounds include JSON escaping, even for malformed legacy metadata.
     let text = bounded_chat_search_result(
         json!({"matches": [{
@@ -366,6 +371,97 @@ fn machine_discovery_search_budget_handles_escaped_text_and_one_oversized_schema
     );
     let wire = json!({"content":[{"type":"text","text":text}], "isError":false});
     assert!(wire.to_string().len() <= 10_000);
+}
+
+#[test]
+fn chat_search_reserves_short_rows_and_counts_only_missing_matches() {
+    let first =
+        json!({"name":"top","description":"First","inputSchema":{"title":"a".repeat(8400)}});
+    let mut matches = vec![first.clone()];
+    for i in 1..=10 {
+        matches.push(json!({
+            "name":format!("demo__lookup_item_{i}"), "description":"Look up an item.\nMore details",
+            "inputSchema":{"title":"雪".repeat(1000)}, "chat_access":"granted",
+            "executable":true, "preference_rank":2
+        }));
+    }
+    let text =
+        bounded_chat_search_result(json!({"matches":matches, "count":11}), SearchDetail::Full);
+    let wire = json!({"content":[{"type":"text","text":&text}], "isError":false});
+    assert!(wire.to_string().len() <= 10_000);
+    let result: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(result["matches"][0], first);
+    assert_eq!(result["count"], 8);
+    assert_eq!(result["omitted"], 3);
+    let short = &result["matches"].as_array().unwrap()[1..];
+    assert_eq!(short.len(), 7);
+    for (i, row) in short.iter().enumerate() {
+        assert_eq!(row["name"], format!("demo__lookup_item_{}", i + 1));
+        assert_eq!(row["description"], "Look up an item.");
+        assert_eq!(row["executable"], true);
+        assert_eq!(row["preference_rank"], 2);
+        assert!(row.get("chat_access").is_none());
+        assert_eq!(row["hint"], "Search this exact name for its input.");
+        assert!(row.get("inputSchema").is_none());
+    }
+}
+
+#[test]
+fn chat_search_previews_keep_access_and_ssh_context_without_connection_ids() {
+    let response = json!({
+        "matches":[
+            {"name":"top","description":"First","inputSchema":{"title":"a".repeat(8500)}},
+            {"name":"demo__run","description":"Run.","inputSchema":{"title":"a".repeat(2000)},
+             "connection":{"owner_type":"organization"}, "chat_access":"acknowledgement_required",
+             "executable":false, "preference_rank":3,
+             "shared_connection":{"credential_source":"actor_personal","consent_required":true,"connection_id":"hidden"}},
+            {"name":"nyx__ssh_exec","description":"Run a command.","inputSchema":{},
+             "ssh_services":[{"slug":"demo","allowed_principals":["guest"],"service_id":"hidden"}]}
+        ],
+        "count":3, "chat_access_hint":"Confirm before calling."
+    });
+    let text = bounded_chat_search_result(response, SearchDetail::Full);
+    let found: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(found["count"], 3);
+    assert!(found["matches"][0]["inputSchema"].is_object());
+    assert_eq!(found["chat_access_hint"], "Confirm before calling.");
+    let row = &found["matches"][1];
+    assert_eq!(row["chat_access"], "acknowledgement_required");
+    assert_eq!(row["owner_kind"], "organization");
+    assert_eq!(row["executable"], false);
+    assert_eq!(row["preference_rank"], 3);
+    assert_eq!(
+        row["shared_connection"],
+        json!({"credential_source":"actor_personal","consent_required":true})
+    );
+    assert_eq!(
+        found["matches"][2]["ssh_services"],
+        json!([{"slug":"demo","allowed_principals":["guest"]}])
+    );
+    assert!(!text.contains("hidden"));
+}
+
+#[test]
+fn chat_search_keeps_long_escaped_previews_within_the_wire_limit() {
+    let mut matches = vec![json!({
+        "name":"top", "description":"First", "inputSchema":{"title":"a".repeat(9500)}
+    })];
+    let line = "雪\\\"".repeat(500);
+    for i in 1..=8 {
+        matches.push(json!({"name":format!("tool_{i}"), "description":line, "inputSchema":{}}));
+    }
+    let text =
+        bounded_chat_search_result(json!({"matches":matches, "count":9}), SearchDetail::Full);
+    let wire = json!({"content":[{"type":"text","text":&text}], "isError":false});
+    assert!(wire.to_string().len() <= 10_000);
+    let result: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(result["count"], 8);
+    assert_eq!(result["omitted"], 1);
+    assert_eq!(result["matches"][0]["name"], "top");
+    for row in &result["matches"].as_array().unwrap()[1..] {
+        let preview = row["description"].as_str().unwrap();
+        assert!(!preview.is_empty() && line.starts_with(preview));
+    }
 }
 
 #[test]

@@ -244,6 +244,18 @@ async fn organization_entry(
 
 type Services = BTreeMap<String, mcp_service::McpToolService>;
 
+fn granted_services(catalog: &Services, agent: &AssistantAgent) -> Vec<Value> {
+    catalog
+        .values()
+        .filter(|s| {
+            agent.is_nyxbot()
+                || agent.grants.service_ids.contains(&s.service_id)
+                || agent.grants.platform_service_ids.contains(&s.service_id)
+        })
+        .map(|s| service(s, None, Some(&agent.operation_scopes)))
+        .collect()
+}
+
 async fn services(state: &AppState, owner: &str) -> Result<Services> {
     Ok(Box::pin(team::grant_catalog(
         &state.db,
@@ -473,16 +485,7 @@ impl Inventory {
         )
     }
     fn existing(&self, a: &AssistantAgent) -> Value {
-        let services: Vec<_> = self
-            .services
-            .values()
-            .filter(|s| {
-                a.is_nyxbot()
-                    || a.grants.service_ids.contains(&s.service_id)
-                    || a.grants.platform_service_ids.contains(&s.service_id)
-            })
-            .map(|s| service(s, None, Some(&a.operation_scopes)))
-            .collect();
+        let services = granted_services(&self.services, a);
         let machines: Vec<_> = self
             .machines
             .iter()
@@ -1014,7 +1017,7 @@ pub(super) async fn author(
     previous: Option<&Value>,
 ) -> Result<Value> {
     plan.validate(true)?;
-    super::templates::plan_ready(state, plan).await?;
+    templates::review_ready(state, plan, &actor.owner()).await?;
     let inv = Box::pin(load(state, actor, plan.organization_id.is_some())).await?;
     if plan.appoints()
         && let Some(agent) = plan
@@ -1047,6 +1050,9 @@ pub(super) async fn resolve(
 ) -> Result<Value> {
     plan.validate(true)?;
     let inv = Box::pin(load(state, actor, plan.organization_id.is_some())).await?;
+    if plan.workspace_id.is_some() {
+        plans::hire_ready(state, &actor.owner()).await?;
+    }
     resolve_inner(state, actor, plan, &inv, source).await
 }
 
@@ -1059,7 +1065,6 @@ async fn resolve_inner(
 ) -> Result<Value> {
     let owner = actor.owner();
     let target = if plan.workspace_id.is_some() {
-        plans::hire_ready(state, &owner).await?;
         Box::pin(super::super::operations::provision::hire::target(
             state,
             actor,
@@ -1168,9 +1173,8 @@ async fn resolve_inner(
         }
         if let Some(choice) = agent.access
             && (agent.kind == Kind::Cma
-                || choice == guild_share::Assignment::Department
-                    && !crate::services::guild::requester::live(&state.db).await?
-                || !crate::services::guild::registration::assignment_ready(&state.db).await?)
+                || !crate::services::guild::registration::assignment_ready_for(&state.db, choice)
+                    .await?)
         {
             return Err(schema::issue(
                 format!("agents[{index}].access"),
@@ -1237,7 +1241,8 @@ async fn resolve_inner(
         agents.push(resolved);
         revisions.push(revision);
     }
-    let (bindings, membership) = source_revisions(&state.db, &owner, plan, &agents).await?;
+    let (bindings, membership) =
+        source_revisions(&state.db, &owner, plan.organization_id.as_deref(), &agents).await?;
     let membership = if target.is_object() {
         target
     } else {
@@ -1248,11 +1253,121 @@ async fn resolve_inner(
     )
 }
 
+async fn sharing_model(
+    db: &Database,
+    owner: &str,
+    id: &str,
+    enabled: bool,
+    choices: &mut Option<BTreeMap<String, Value>>,
+) -> Result<(String, Value)> {
+    use crate::services::assistant_platform_model::own;
+    let (name, model) = if own::is_own(id) {
+        let bound = own::resolve(db, owner, id).await?;
+        (
+            bound.native,
+            json!([
+                bound.connection,
+                bound.epoch,
+                bound.revision,
+                bound.catalog,
+                bound.node
+            ]),
+        )
+    } else {
+        let catalog = match choices {
+            Some(catalog) => catalog,
+            None => choices.insert(model_choices(db, owner, enabled).await?),
+        };
+        let choice = catalog.get(id).ok_or(Error::Unavailable)?;
+        let name = choice["name"]
+            .as_str()
+            .ok_or(Error::Unavailable)?
+            .to_owned();
+        let label = if policy::automatic(id) || id == assistant_nyxagent::DEFAULT_MODEL {
+            "Default model".into()
+        } else {
+            crate::services::guild::profile_label(id).unwrap_or(name)
+        };
+        (label, choice.clone())
+    };
+    if !schema::visible_name(&name, 100) {
+        return Err(Error::Unavailable);
+    }
+    Ok((name, model))
+}
+
+pub(super) async fn missing_sharing_models(
+    db: &Database,
+    owner: &str,
+    agents: &[AssistantAgent],
+) -> Result<HashSet<String>> {
+    use std::collections::btree_map::Entry;
+    if agents.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let enabled = policy::active(db, owner).await?;
+    let mut catalog = None;
+    let mut available = BTreeMap::new();
+    let mut missing = HashSet::new();
+    for agent in agents {
+        let id = policy::preference(&agent.model, agent.model_choice.as_deref(), enabled, false);
+        let ready = match available.entry(id) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => *entry.insert(
+                sharing_model(db, owner, id, enabled, &mut catalog)
+                    .await
+                    .is_ok(),
+            ),
+        };
+        if !ready {
+            missing.insert(agent.id.clone());
+        }
+    }
+    Ok(missing)
+}
+
+pub(super) async fn sharing_resources(
+    state: &AppState,
+    agent: &AssistantAgent,
+) -> Result<(String, AccessMode, String)> {
+    let owner = &agent.user_id;
+    let db = &state.db;
+    let enabled = policy::active(db, owner).await?;
+    let id = policy::preference(&agent.model, agent.model_choice.as_deref(), enabled, false);
+    let (name, model) = sharing_model(db, owner, id, enabled, &mut None).await?;
+    let contracts =
+        if agent.grants.service_ids.is_empty() && agent.grants.platform_service_ids.is_empty() {
+            Vec::new()
+        } else {
+            granted_services(&services(state, owner).await?, agent)
+        };
+    let (connections, _) = source_revisions(
+        db,
+        owner,
+        None,
+        &[json!({"existing":{"services":contracts}})],
+    )
+    .await?;
+    let mode = match agent.access_mode_override {
+        Some(mode) => mode,
+        None => {
+            assistant_settings_service::get(db, owner)
+                .await?
+                .access_mode
+        }
+    };
+    Ok((
+        name,
+        mode,
+        canonical_digest(&json!([owner, model, contracts, connections])),
+    ))
+}
+
 // Keep rebindings and replacement memberships detectable even when labels stay the same.
 async fn source_revisions(
     db: &Database,
     owner: &str,
-    plan: &Plan,
+    organization: Option<&str>,
     agents: &[Value],
 ) -> Result<(Value, Value)> {
     use crate::models::{downstream_service, org_membership, user_endpoint, user_service};
@@ -1338,7 +1453,7 @@ async fn source_revisions(
             );
         }
     }
-    let membership = if let Some(org) = &plan.organization_id {
+    let membership = if let Some(org) = organization {
         let membership = db
             .collection::<Document>(org_membership::COLLECTION_NAME)
             .find_one(doc! {"org_user_id":org,"member_user_id":owner,"revoked_at":null})
@@ -1622,7 +1737,7 @@ pub(super) async fn check_step(
     let (bindings, membership) = source_revisions(
         &state.db,
         &owner,
-        plan,
+        plan.organization_id.as_deref(),
         live["agents"].as_array().ok_or(Error::Unavailable)?,
     )
     .await?;

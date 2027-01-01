@@ -517,6 +517,13 @@ The agent's `channel_link_revision` follows the agent's erasure selector.
 A paused destination link retains its ownership generation and gateway release
 proofs, claim, retry schedule, count and fixed failure code under the channel selector.
 
+For [specialist sharing requests](../API.md#workspace-setup-requests),
+erasure removes the sealed proposal, review facts and private selection
+with the owner's `workspace_requests` row. The personal `guild_shares`
+row holds the request ID and deadline until confirmation, refusal,
+replacement or revocation. Registration has seven days to finish.
+The request expires seven days after its final result.
+
 Cleanup uses explicit owner and child-join predicates with bounded domain
 adapters. The table describes their ownership and retention rules. The
 model-reference appendix is discovery input, not a complete collection registry

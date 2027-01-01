@@ -39,7 +39,7 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::{assert_access_change, shared_quota_access};
 
-const ENGINE_REVISION: &str = "728e75fcd54bf0cd296639cbe7c2337bccb6e870";
+const ENGINE_REVISION: &str = "a97cb20a0bac81224a3ffb53968be21c48101b5a";
 const MAX_BSON: usize = 12_582_912;
 const MAX_CALLS: usize = nyxid_programs::limits::CALLS;
 const LEASE_MS: i64 = 30_000;
@@ -388,6 +388,7 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
         .create_indexes([
             owner,
             ttl,
+            // Older replicas still hint this index during rolling upgrades.
             sweep::Batch::Expiry.index(),
             sweep::Batch::Receipts.index(),
             IndexModel::builder()
@@ -397,7 +398,19 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
                 .keys(doc! {"state":1,"lease_expires_at":1})
                 .build(),
             IndexModel::builder()
+                .keys(doc! {"state":1,"next_reconcile_at":1,"lease_expires_at":1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"state":1,"expiry_retry_at":1,"expires_at":1})
+                .build(),
+            IndexModel::builder()
                 .keys(doc! {"state":1,"wait_expires_at":1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"state":1,"next_reconcile_at":1,"wait_expires_at":1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"state":1,"finished_at":1})
                 .build(),
             IndexModel::builder()
                 .keys(doc! {"state":1,"expires_at":1})

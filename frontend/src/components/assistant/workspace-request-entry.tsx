@@ -1,9 +1,7 @@
 import type { ReactNode } from "react";
 import { translateUi as t } from "@/i18n/use-ui-translation";
-import type { WorkspaceRequest } from "@/schemas/workspace-request";
+import type { SetupEntry as Entry } from "@/schemas/workspace-request";
 import { ASSISTANT_BOX } from "./ui/surfaces";
-
-type Entry = WorkspaceRequest["requests"][number];
 
 function operation(entry: Entry) {
   switch (entry.operation) {

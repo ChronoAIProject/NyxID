@@ -9,6 +9,7 @@ use std::collections::HashMap;
 pub(crate) enum Decision {
     Approve { digest: String },
     Decline,
+    Preview { agent_id: String },
 }
 
 // Session failures must still reject the review. A failed Guild read blocks
@@ -249,6 +250,13 @@ pub(super) async fn decide(
     person.revalidate(state).await?;
     let mut row = load(state, &owner, id, None).await?;
     let mut data = open(state, &row).await?;
+    if data.sharing.is_some() {
+        let view = Box::pin(sharing::decide(state, person, row, data, decision)).await?;
+        return Ok((view, false));
+    }
+    if matches!(decision, Some(Decision::Preview { .. })) {
+        return Err(Error::Invalid);
+    }
     let link = if let Some(uri) = &data.return_to
         && plans::registered(&state.db, &data.requester.id, uri)
             .await

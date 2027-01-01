@@ -3381,7 +3381,20 @@ pub fn tool_annotations(name: &str, services: &[McpToolService]) -> Option<serde
 /// the operation name; generic proxies describe the raw request they send.
 /// Unknown names return `None`.
 pub fn tool_title(name: &str, services: &[McpToolService]) -> Option<String> {
-    let fixed = match name {
+    if let Some(title) = fixed_tool_title(name) {
+        return Some(title.to_owned());
+    }
+    let (service, endpoint) = resolve_tool_call(name, services)?;
+    let operation = if service.is_generic_proxy {
+        "Send a request".to_string()
+    } else {
+        humanize_operation_name(&endpoint.name)
+    };
+    Some(format!("{}: {operation}", service.service_name))
+}
+
+fn fixed_tool_title(name: &str) -> Option<&'static str> {
+    Some(match name {
         "nyxid__get_settings" => "Read NyxBot settings",
         "nyxid__skillset_read" => "Read an attached skillset",
         "nyxid__get_agent_operations" => "List specialist operations by effect",
@@ -3390,7 +3403,8 @@ pub fn tool_title(name: &str, services: &[McpToolService]) -> Option<String> {
         "nyxid__guild_list_agents" => "List workspace agents",
         "nyxid__guild_get_work" => "Read workspace work",
         "nyxid__guild_list_open_work" => "Check workspace progress and blockers",
-        "nyxid__guild_create_work" => "Start workspace work",
+        "nyxid__guild_create_work" => "Delegate a task or issue",
+        "nyxid__draft_workspace" => "Draft a team or add an agent",
         "nyxid__guild_list_contacts" => "List workspace contacts",
         "nyxid__guild_send_message" => "Send a workspace message",
         "nyxid__guild_ask_person" => "Ask the person who gave the goal",
@@ -3417,17 +3431,8 @@ pub fn tool_title(name: &str, services: &[McpToolService]) -> Option<String> {
         "nyx__oracle_extract" => "Extract a web page with an oracle",
         "nyx__oracle_result" => "Get an oracle task result",
         "nyx__oracle_session" => "Read an oracle conversation",
-        _ => {
-            let (service, endpoint) = resolve_tool_call(name, services)?;
-            let operation = if service.is_generic_proxy {
-                "Send a request".to_string()
-            } else {
-                humanize_operation_name(&endpoint.name)
-            };
-            return Some(format!("{}: {operation}", service.service_name));
-        }
-    };
-    Some(fixed.to_string())
+        _ => return None,
+    })
 }
 
 /// `list_items` / `list-items` / `listItems` -> `List items`; names that
@@ -9186,39 +9191,83 @@ const FILLER_WORDS: &[&str] = &[
 
 /// Shared word matching and ranking for service and native tool discovery.
 pub struct ToolSearch {
+    query: String,
     tokens: Vec<String>,
 }
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ToolRank {
+    exact: bool,
+    matched: usize,
+    identifier: usize,
+    title: usize,
+    summary: usize,
+}
+
 impl ToolSearch {
     pub fn new(query: &str) -> Self {
-        let tokens: Vec<String> = query
-            .to_lowercase()
+        let query = query.trim().to_lowercase();
+        let mut tokens: Vec<_> = query
             .split(|c: char| !c.is_alphanumeric())
             .filter(|token| !token.is_empty() && !FILLER_WORDS.contains(token))
             .map(str::to_owned)
             .collect();
-        Self { tokens }
+        tokens.sort_by_key(|token| std::cmp::Reverse(token.len()));
+        Self { query, tokens }
     }
     pub(crate) fn matches_all(&self, name: &str, description: &str) -> bool {
         !self.tokens.is_empty()
             && self
                 .rank(name, description)
-                .is_some_and(|(hits, _)| hits == self.tokens.len())
+                .is_some_and(|rank| rank.matched == self.tokens.len())
     }
-    pub fn rank(&self, name: &str, description: &str) -> Option<(usize, usize)> {
-        let haystack = format!("{name}\n{description}").to_lowercase();
-        let matched = self
-            .tokens
-            .iter()
-            .filter(|token| haystack.contains(token.as_str()))
-            .count();
-        let lowered_name = name.to_lowercase();
-        let in_name = self
-            .tokens
-            .iter()
-            .filter(|token| !FILLER_WORDS.contains(&token.as_str()))
-            .filter(|token| lowered_name.contains(token.as_str()))
-            .count();
-        (self.tokens.is_empty() || matched > 0).then_some((matched, in_name))
+    pub fn rank(&self, name: &str, description: &str) -> Option<ToolRank> {
+        let name = name.to_lowercase();
+        let description = description.to_lowercase();
+        let (title, summary) = if name.starts_with("nyxid__") {
+            let line = description.split_once('\n').map_or("", |(line, _)| line);
+            (
+                fixed_tool_title(&name).unwrap_or_default(),
+                line.split_once("] ").map_or(line, |(_, text)| text),
+            )
+        } else {
+            ("", "")
+        };
+        let mut matched = 0;
+        let mut in_name = Vec::new();
+        let mut in_title = 0;
+        let mut in_summary = 0;
+        for token in &self.tokens {
+            let has_word = |text: &str| {
+                text.split(|c: char| !c.is_alphanumeric())
+                    .any(|word| word.eq_ignore_ascii_case(token))
+            };
+            // A single "workspace" matches both query words in "workspace work",
+            // but only earns one name hit. Match the longer word first.
+            let mut identifier = false;
+            for (start, word) in name.match_indices(token.as_str()) {
+                identifier = true;
+                let end = start + word.len();
+                if in_name.iter().all(|&(a, b)| b <= start || a >= end) {
+                    in_name.push((start, end));
+                    break;
+                }
+            }
+            let titled = !identifier && has_word(title);
+            if !identifier && !titled && !description.contains(token.as_str()) {
+                continue;
+            }
+            matched += 1;
+            in_title += usize::from(titled);
+            in_summary += usize::from(has_word(summary));
+        }
+        (self.tokens.is_empty() || matched > 0).then_some(ToolRank {
+            exact: name == self.query,
+            matched,
+            identifier: in_name.len(),
+            title: in_title,
+            summary: in_summary,
+        })
     }
 }
 
@@ -9379,66 +9428,32 @@ pub fn search_all_tools_ranked(
     // a separate exact-match escape hatch; it must never become searchable
     // text because UUID substrings would pollute ordinary discovery.
     let matcher = ToolSearch::new(query);
-    let mut candidates: Vec<(
-        usize,
-        usize,
-        usize,
-        &McpToolService,
-        &McpToolEndpoint,
-        String,
-        String,
-    )> = Vec::new();
+    let mut candidates = Vec::new();
     for service in services {
         for endpoint in &service.endpoints {
             let tool = search_tool_definition(service, endpoint);
-            if let Some((matched, in_name)) = matcher.rank(&tool.name, &tool.description) {
-                let order = candidates.len();
-                candidates.push((
-                    matched,
-                    in_name,
-                    order,
-                    service,
-                    endpoint,
-                    tool.name,
-                    tool.description,
-                ));
+            if let Some(rank) = matcher.rank(&tool.name, &tool.description) {
+                candidates.push((rank, service, endpoint));
             }
         }
     }
-    candidates.sort_by(|left, right| {
-        right
-            .0
-            .cmp(&left.0)
-            .then(right.1.cmp(&left.1))
-            .then(left.2.cmp(&right.2))
-    });
+    candidates.sort_by_key(|row| std::cmp::Reverse(row.0));
     if !ranks.is_empty() {
-        let mut start = 0;
-        while start < candidates.len() {
-            let relevance = (candidates[start].0, candidates[start].1);
-            let end = start
-                + candidates[start..]
-                    .iter()
-                    .take_while(|row| (row.0, row.1) == relevance)
-                    .count();
+        for tied in candidates.chunk_by_mut(|a, b| a.0 == b.0) {
             permute_same_group_slots(
-                &mut candidates[start..end],
-                |row| discovery_group(row.3),
-                |row| preference_rank(row.3, ranks),
+                tied,
+                |row| discovery_group(row.1),
+                |row| preference_rank(row.1, ranks),
             );
-            start = end;
         }
     }
     candidates.truncate(MAX_SEARCH_RESULTS);
 
     let mut matches = Vec::with_capacity(candidates.len());
     let mut matched_ids: HashSet<String> = HashSet::new();
-    for (_, _, _, service, endpoint, name, description) in candidates {
+    for (_, service, endpoint) in candidates {
         matched_ids.insert(service.service_id.clone());
-        let mut tool = search_tool_definition(service, endpoint);
-        tool.name = name;
-        tool.description = description;
-        matches.push(tool);
+        matches.push(search_tool_definition(service, endpoint));
     }
 
     SearchResult {
@@ -13378,6 +13393,51 @@ mod tests {
         assert!(
             matches!(error, AppError::BadRequest(msg) if msg.contains("Unsupported HTTP method for MCP endpoint"))
         );
+    }
+
+    #[test]
+    fn tool_search_prefers_identifiers_to_titles_and_titles_to_summaries() {
+        let query = ToolSearch::new("add a schedule");
+        let title = query.rank("nyxid__draft_workspace", "Add an agent.\nUse a card.");
+        let summary = query.rank("nyxid__other", "Add an agent.\nUse a card.");
+        assert!(query.rank("nyxid__create_schedule", "") > title);
+        assert!(title > summary);
+
+        for query in ["work workspace", "workspace work"] {
+            let matcher = ToolSearch::new(query);
+            let one = matcher.rank("svc__workspace", "").unwrap();
+            assert_eq!(one.identifier, 1);
+            assert_eq!(one.matched, 2);
+            assert!(matcher.rank("svc__workspace_work", "").unwrap() > one);
+        }
+
+        let services = [make_service(
+            "svc",
+            "Tasks",
+            "tasks",
+            vec![
+                make_endpoint("add_item_detail", "Detail"),
+                make_endpoint("add_item", "Add"),
+            ],
+        )];
+        let results = search_all_tools(&services, "tasks__add_item");
+        assert_eq!(results.matches[0].name, "tasks__add_item");
+    }
+
+    #[test]
+    fn only_whole_words_in_native_summaries_break_description_ties() {
+        let query = ToolSearch::new("assign");
+        let summary = "Assign work.\nUse the selected workspace.";
+        let incidental = query.rank("nyxid__list", "Read assignments.\nUse a workspace.");
+        assert!(query.rank("nyxid__create", summary) > incidental);
+        assert!(query.rank("provider__assign", "") > query.rank("nyxid__create", summary));
+        assert_eq!(query.rank("provider__create", summary), incidental);
+        assert_eq!(
+            query.rank("nyxid__list", "List work.\nAssign later."),
+            incidental
+        );
+        let query = ToolSearch::new("assign work");
+        assert!(query.rank("provider__assign", "Work") > query.rank("nyxid__create", summary));
     }
 
     #[test]

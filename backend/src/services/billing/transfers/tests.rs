@@ -1988,3 +1988,160 @@ async fn transferable_schedule_policy_survives_calendar_seeding_and_recipient_cy
     }
     db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn transfer_completion_or_refusal_cannot_hide_a_raw_refund_from_partial_refresh() {
+    use crate::{
+        models::{
+            service_billing::BillingMetric,
+            usage_meter::{COLLECTION_NAME as METER, UsageFunding, UsageMeterRow, UsageStatus},
+        },
+        services::{
+            billing::{
+                meter, reconcile::mark_lago_acked, sandbox_financial_revision::REVISION_FIELD,
+                sandbox_usage::delivery, webhook,
+            },
+            security_readiness_service::ready_test_replica,
+        },
+    };
+    for committed in [true, false] {
+        let (db, actor, org, _) = fixture().await;
+        let source = wallet_fixture(&db, &actor).await;
+        ready_test_replica(&db).await;
+        let wallets = db.collection::<Document>(WALLETS);
+        let key = doc! {"_id":&source.id};
+        let balance = Credits::from_whole(if committed { 16 } else { 15 });
+        wallets
+            .update_one(
+                key.clone(),
+                doc! {"$set":{REVISION_FIELD:1_i64,"pending_lago_debits":Credits::from_whole(-2)}},
+            )
+            .await
+            .unwrap();
+        let rows = db.collection::<UsageMeterRow>(METER);
+        let make_row = |metric| {
+            let mut row = meter::new_meter_row(Utc::now());
+            row.transaction_id = row.id.clone();
+            row.billing_request_id = row.id.clone();
+            row.billing_owner_id = actor.clone();
+            row.actor_user_id = actor.clone();
+            row.wallet_id = Some(source.id.clone());
+            row.status = UsageStatus::Finalized;
+            row.released = true;
+            row.metric = metric;
+            row
+        };
+        let mut refund = make_row(BillingMetric::SandboxCpuMillisSeconds);
+        refund.operation = Some(delivery::RAW_ORIGIN.into());
+        refund.quantity = Some(-2);
+        refund.funding = Some(UsageFunding {
+            settled: true,
+            wallet_charge_credits: Some(Credits::from_whole(-2)),
+            ..Default::default()
+        });
+        rows.insert_one(&refund).await.unwrap();
+        let typed_wallets = db.collection::<BillingWallet>(WALLETS);
+        let read = || typed_wallets.find_one(key.clone());
+        let first = read().await.unwrap().unwrap();
+        assert!(
+            webhook::refresh_wallet_balance(&db, &first, balance)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let mut ordinary = make_row(BillingMetric::Requests);
+        ordinary.quantity = Some(1);
+        rows.insert_one(&ordinary).await.unwrap();
+        wallets
+            .update_one(
+                key.clone(),
+                doc! {"$inc":{"pending_lago_debits":Credits::from_whole(1)}},
+            )
+            .await
+            .unwrap();
+        mark_lago_acked(&db, &refund.id).await.unwrap();
+        let before = read().await.unwrap().unwrap();
+        let mut lago = payment_review_lago();
+        if !committed {
+            lago.outcome = ProviderOutcome::Rejected;
+        }
+        let input = TransferInput {
+            destination_org_id: org,
+            source_kind: CreditTransferSourceKind::Wallet,
+            source_grant_id: None,
+            amount: Credits::from_whole(1),
+            idempotency_key: "raw-refund-transfer".into(),
+            note: None,
+        };
+        let (transfer, _) = wallet::submit(&db, &lago, &actor, input).await.unwrap();
+        if committed {
+            assert_eq!(transfer.status, CreditTransferStatus::SourceHeld);
+            wallet::recover(&db, &lago, Utc::now() + chrono::Duration::minutes(3))
+                .await
+                .unwrap();
+            let saved = db
+                .collection::<BillingCreditTransfer>(TRANSFERS)
+                .find_one(doc! {"_id":&transfer.id})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.status, CreditTransferStatus::Completed);
+        } else {
+            assert_eq!(transfer.status, CreditTransferStatus::Failed);
+        }
+        let after = read().await.unwrap().unwrap();
+        assert!(after.balance_synced_at > before.balance_synced_at);
+        assert_eq!(after.pending_lago_debits, Credits::from_whole(-1));
+        assert_eq!(after.available_credits().unwrap(), Credits::from_whole(16));
+        let partial = || webhook::refresh_wallet_balance(&db, &after, Credits::from_whole(17));
+        assert!(partial().await.unwrap().is_none());
+        // A clock on a different server can trail the last refresh. The meter
+        // may also expire entirely before a successful full publication.
+        rows.update_one(
+            doc! {"_id":&refund.id},
+            doc! {"$set":{"updated_at":bson::DateTime::from_millis(0)}},
+        )
+        .await
+        .unwrap();
+        assert!(partial().await.unwrap().is_none());
+        rows.delete_one(doc! {"_id":&refund.id}).await.unwrap();
+        assert!(partial().await.unwrap().is_none());
+        assert_eq!(
+            read().await.unwrap().unwrap().available_credits().unwrap(),
+            Credits::from_whole(16)
+        );
+        assert_eq!(
+            wallets
+                .find_one(key.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .get_bool(delivery::ACK_PENDING_REFRESH),
+            Ok(true)
+        );
+        mark_lago_acked(&db, &ordinary.id).await.unwrap();
+        let ready = read().await.unwrap().unwrap();
+        assert!(
+            webhook::refresh_wallet_balance(&db, &ready, Credits::from_whole(16))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let refreshed = read().await.unwrap().unwrap();
+        assert_eq!(refreshed.pending_lago_debits, Credits::ZERO);
+        assert_eq!(
+            refreshed.available_credits().unwrap(),
+            Credits::from_whole(16)
+        );
+        assert_eq!(
+            wallets
+                .find_one(key)
+                .await
+                .unwrap()
+                .unwrap()
+                .get_bool(delivery::ACK_PENDING_REFRESH),
+            Ok(false)
+        );
+        db.drop().await.unwrap();
+    }
+}

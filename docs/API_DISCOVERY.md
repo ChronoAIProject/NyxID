@@ -1508,12 +1508,13 @@ the complete escaped response and preserves whole signatures.
 `nyx__search_tools` splits its nonempty query on non-alphanumeric characters,
 ignores common filler words, and matches the remaining words as case-insensitive
 substrings of the qualified tool name
-(`<connection-slug>__<operation>`), service name and description. Relevance sorts
-by matched words descending, words in the name descending, then original loader
-candidate order. Within each equal-relevance bucket, only slots occupied by the
-same catalog group are refilled by connection preference; operations of each
-connection keep their relative order. Search always consumes the original loader
-vector, never the listing permutation. Native machine/upload candidates join the
+(`<connection-slug>__<operation>`), service name and description. An exact tool
+name ranks first. Otherwise, search compares total matched words, non-overlapping
+identifier matches, additional whole words in the native title and whole words
+in the native summary, in descending order. Within each equal-relevance bucket,
+only slots occupied by the same catalog group are refilled by connection
+preference. Operations of each connection keep their relative order.
+Search always consumes the original loader vector. Native machine/upload candidates join the
 service matches in one stable relevance ranking, then the combined result is
 capped at 25. Equal relevance retains the preference-ordered service slots and
 original candidate order. Better matches remain above preferred partial matches.
@@ -1534,6 +1535,10 @@ revoked, expired or missing credentials may appear with `executable: false`;
 disabled rows are not loaded. Full native machine/upload search matches carry
 `preference_rank: null` and `executable: true` while competing with service
 matches by relevance. Ranks do not verify downstream providers or grant execution.
+When a `full` chat response needs [short rows](chat/09-nyxbot-orchestrator.md#7-native-tools),
+they keep these fields alongside the name, a description preview and the
+same access details as the compact levels. Search the exact name for the
+full row.
 
 Ranks derive after all existing membership, allowlist, node, operation and guest
 filters. For example, a disabled saved position 1 appears as `Saved #1 · disabled` in the

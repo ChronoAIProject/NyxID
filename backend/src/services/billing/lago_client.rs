@@ -178,6 +178,8 @@ pub struct WalletPair {
 pub struct WalletReading {
     pub balance: Credits,
     pub pair: Option<WalletPair>,
+    /// The selected balance explicitly names a different wallet or customer.
+    pub binding_mismatch: bool,
 }
 
 impl From<Credits> for WalletReading {
@@ -185,6 +187,7 @@ impl From<Credits> for WalletReading {
         Self {
             balance,
             pair: None,
+            binding_mismatch: false,
         }
     }
 }
@@ -1634,7 +1637,24 @@ impl LagoApi for LagoClient {
             .await
             .map_err(lago_error_to_app)?;
         parse_wallet_reading(&value, customer_id, wallet_id)
-            .or_else(|| extract_active_wallet_balance_credits(&value).map(WalletReading::from))
+            .or_else(|| {
+                let balance = extract_active_wallet_balance_credits(&value)?;
+                let wallet = find_wallet_object(active_wallet_value(&value).unwrap_or(&value))?;
+                let differs = |keys: &[&str], bound: &str| {
+                    !bound.trim().is_empty()
+                        && value_string(wallet, keys)
+                            .is_some_and(|id| !id.trim().is_empty() && id != bound)
+                };
+                let binding_mismatch = differs(&["external_customer_id"], customer_id)
+                    || wallet_id.is_some_and(|id| {
+                        differs(&["lago_id", "id", "wallet_id", "lago_wallet_id"], id)
+                    });
+                Some(WalletReading {
+                    balance,
+                    pair: None,
+                    binding_mismatch,
+                })
+            })
             .ok_or_else(|| {
                 AppError::BillingProviderUnavailable(
                     "Lago wallet balance response did not include a balance".to_string(),
@@ -2668,6 +2688,9 @@ pub struct LagoError {
     pub status: Option<StatusCode>,
     pub code: Option<String>,
     pub code_conflict: bool,
+    // Additional evidence from a single-event POST. Keep general classification unchanged.
+    pub(super) transaction_id_conflict: bool,
+    pub(super) closed_period: bool,
     pub message: String,
     pub kind: LagoErrorKind,
 }
@@ -2678,6 +2701,8 @@ impl LagoError {
             status: None,
             code: None,
             code_conflict: false,
+            transaction_id_conflict: false,
+            closed_period: false,
             message: message.into(),
             kind: LagoErrorKind::Retry,
         }
@@ -2688,6 +2713,8 @@ impl LagoError {
             status: Some(StatusCode::UNPROCESSABLE_ENTITY),
             code: Some(code.into()),
             code_conflict: false,
+            transaction_id_conflict: false,
+            closed_period: false,
             message: message.into(),
             kind: LagoErrorKind::DeadLetter,
         }
@@ -2698,6 +2725,8 @@ impl LagoError {
             status: Some(StatusCode::UNPROCESSABLE_ENTITY),
             code: Some("transaction_id_taken".to_string()),
             code_conflict: false,
+            transaction_id_conflict: false,
+            closed_period: false,
             message: message.into(),
             kind: LagoErrorKind::Duplicate,
         }
@@ -2708,6 +2737,8 @@ impl LagoError {
             status: error.status(),
             code: None,
             code_conflict: false,
+            transaction_id_conflict: false,
+            closed_period: false,
             message: error.to_string(),
             kind: LagoErrorKind::Unavailable,
         }
@@ -2736,6 +2767,12 @@ impl LagoError {
             status: Some(status),
             code,
             code_conflict,
+            transaction_id_conflict: status == StatusCode::UNPROCESSABLE_ENTITY
+                && json
+                    .pointer("/error_details/transaction_id")
+                    .and_then(Value::as_array)
+                    .is_some_and(|codes| codes.len() == 1 && codes[0] == "value_already_exist"),
+            closed_period: status.is_client_error() && body_contains(&json, "closed_period"),
             message,
             kind,
         }
@@ -2986,6 +3023,7 @@ fn parse_wallet_reading(
     let balance = amount("credits_balance")?;
     Some(WalletReading {
         balance,
+        binding_mismatch: false,
         pair: amount("consumed_credits").map(|consumed| WalletPair {
             wallet_id: id.to_owned(),
             settled: balance,
@@ -4119,6 +4157,56 @@ mod tests {
     }
 
     #[test]
+    fn every_raw_attempt_requires_single_event_transaction_evidence() {
+        use crate::services::billing::sandbox_usage::delivery::{Failure, failure};
+        for (details, expected) in [
+            (
+                json!({"transaction_id":["value_already_exist"]}),
+                Failure::Duplicate,
+            ),
+            (
+                json!({"external_id":["value_already_exist"]}),
+                Failure::Refused("duplicate_unconfirmed"),
+            ),
+            (
+                json!({"0":{"transaction_id":["value_already_exist"]}}),
+                Failure::Refused("duplicate_unconfirmed"),
+            ),
+        ] {
+            let body = json!({"code":"validation_errors","error_details":details});
+            let error =
+                LagoError::from_response(StatusCode::UNPROCESSABLE_ENTITY, body, String::new());
+            assert_eq!(error.kind, LagoErrorKind::Duplicate);
+            assert_eq!(failure(&error), expected);
+        }
+        let body =
+            json!({"code":"validation_errors","error_details":{"timestamp":["closed_period"]}});
+        let error = LagoError::from_response(StatusCode::UNPROCESSABLE_ENTITY, body, String::new());
+        assert_eq!(failure(&error), Failure::Refused("closed_period"));
+    }
+
+    #[test]
+    fn raw_http_evidence_survives_changes_to_ordinary_retry_policy() {
+        use crate::services::billing::sandbox_usage::delivery::{Failure, failure};
+        for status in [401, 403, 408, 429, 500, 503] {
+            let mut error = LagoError::from_response(
+                StatusCode::from_u16(status).unwrap(),
+                json!({}),
+                String::new(),
+            );
+            for kind in [LagoErrorKind::DeadLetter, LagoErrorKind::Retry] {
+                error.kind = kind;
+                let expected = if matches!(status, 401 | 403 | 429) {
+                    Failure::Refused("provider_refused")
+                } else {
+                    Failure::Unanswered
+                };
+                assert_eq!(failure(&error), expected);
+            }
+        }
+    }
+
+    #[test]
     fn duplicate_transaction_is_success_class() {
         let body = json!({
             "status": 422,
@@ -4965,11 +5053,28 @@ mod tests {
 
     #[tokio::test]
     async fn wallet_reading_preserves_ordinary_balances_without_confirmation_evidence() {
-        for wallet in [
-            json!({"status":"active","external_customer_id":"owner-1","lago_id":"other",
+        for (wallet, mismatch) in [
+            (
+                json!({"status":"active","external_customer_id":"owner-1","lago_id":"other",
                    "credits_balance":"12.75","consumed_credits":"2"}),
-            json!({"status":"active","external_customer_id":"owner-1","lago_id":"expected",
+                true,
+            ),
+            (
+                json!({"status":"active","external_customer_id":"other","lago_id":"expected",
+                   "credits_balance":"12.75"}),
+                true,
+            ),
+            (
+                json!({"status":"active","external_customer_id":"owner-1","lago_id":"expected",
                    "credits_ongoing_balance":"12.75","consumed_credits":"2"}),
+                false,
+            ),
+            (json!({"credits_balance":"12.75"}), false),
+            (
+                json!({"status":"active","external_customer_id":"owner-1","lago_id":"expected",
+                   "credits_balance":"12.75"}),
+                false,
+            ),
         ] {
             let app = axum::Router::new().route(
                 "/api/v1/wallets",
@@ -4986,6 +5091,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(reading.balance, Credits::from_micros(12_750_000));
+            assert_eq!(reading.binding_mismatch, mismatch);
             assert!(reading.pair.is_none());
         }
     }

@@ -381,11 +381,10 @@ model knows when to use them. Names:
   changes the stable fingerprint and refreshes an existing agent session.
 - **Search delivery.** Native and service tools use one relevance ordering.
   Filler words do not score, and command/file descriptions include ordinary task
-  wording. Assistant search responses fit NyxAgent's 10,000-character limit,
-  including the escaped MCP content envelope. Lower-ranked matches are omitted
-  as whole entries with an explicit truncation notice; narrow the query for more.
-  A schema that alone exceeds the budget is explicitly omitted (available from
-  `tools/list`), never partially rewritten. Failed machine discovery emits a
+  wording. [Chat search](chat/09-nyxbot-orchestrator.md#7-native-tools) fits
+  10,000 bytes including the escaped MCP envelope. Short rows support lookup
+  by exact tool name. A schema that alone exceeds the budget is available
+  through `tools/list`. Failed machine discovery emits a
   fixed-reason, metadata-only warning and leaves unrelated tools available.
 - **Configured shared mode is supported.** An assignment in `shared_legacy`
   runs its granted shell/file operations normally, including on headless hosts

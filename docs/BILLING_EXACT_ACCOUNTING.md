@@ -65,6 +65,12 @@ historical rate is unavailable. Unreleased quantities that exhaust settlement
 retries are retried in a slow lane (at most 25 rows and five seconds per
 reconcile pass, one hour between attempts); the final quantity is preserved.
 Provider-delivery dead letters whose money settlement has completed are separate.
+[Raw Sandbox refusals](CMA_BILLING.md#ledger-and-provider-recovery) retain
+the original finalized meter and signed delivery. A full provider refresh
+replaces pending with the exact signed sum of unacknowledged raw wallet
+charges and refunds known to be local, including tax. Open or uncertain
+sends block publication. Recovery never repeats the grant split or usage
+settlement.
 
 Ordinary forwarding records the API process generation in its existing write.
 Fresh ordinary proxy, LLM gateway/provider, MCP and SSH-exec requests carry a
@@ -624,8 +630,11 @@ for a Sandbox confirmation pair.
 If the strict read fails, ordinary billing uses its existing balance reader
 on the same response. It skips terminated wallets and accepts the existing
 balance aliases. A fallback balance or missing consumption supplies no pair.
-It can release a restriction on positive credit in good standing, but cannot
-confirm or renew one. An unreadable balance or invalid accrued usage fails
+Positive credit in good standing can release a restriction without a pair.
+On wallets with raw Sandbox history, an explicit provider wallet or external
+customer mismatch prevents both publication and release. Missing identity
+or consumption alone supplies no evidence of a mismatch.
+An unreadable balance or invalid accrued usage fails
 closed. A refresh blocked by a money lock creates a durable request and returns
 `wallet_refresh_deferred`, never `ignored`. A one-second worker fetches a fresh
 provider snapshot, commits it and deletes only the request token it serviced.
@@ -634,12 +643,39 @@ so the newer request can run on the next tick; a successor's lease is preserved.
 
 Wallet `snapshot_generation` orders provider balance reads against local publication
 and invalidation. It advances on publication, a balance webhook before its provider
-read, and the first wallet-backed usage acknowledgement. A rejected read changes
-no balance or ledger entry: webhook/reconcile callers request a fresh read, the
-deferred worker retains its existing request, and expiry retries from its stored
+read, and the first wallet-backed usage acknowledgement. Raw Sandbox booking,
+the start of each send and definite refusal also advance the generation in
+their respective transactions. Raw acknowledgement sets the wallet mark
+`raw_ack_pending_refresh` atomically. While set, partial reads cannot publish
+signed pending that still includes an acknowledged charge or refund.
+A full provider refresh replaces pending and clears the mark. Transfers and
+expiry leave the mark alone, even if they move `balance_synced_at`.
+
+A refund already counted by Lago can offset a local charge or reservation
+in signed pending. Before starting a purchased-credit expiry or dispatching
+a Stripe credit reversal, wallets with raw history queue a refresh and
+defer the void while the mark is set or a raw send is open or uncertain.
+On these wallets both claims compare the generation used for the decision.
+For a reversal, reservations must be zero and pending must equal the signed
+total of [local raw rows](CMA_BILLING.md#ledger-and-provider-recovery).
+Protect current provider usage plus the positive local charges, rounding
+up once to cents. Every void dispatch, including a retry, compares pending
+and advances the generation in the transaction that marks the order.
+The pending decision and payment hold allow a full balance refresh.
+A purchased-credit expiry protects the same positive local charges, next
+to other pending usage, reservations and outgoing transfers. A local refund
+doesn't lower that amount until the provider has counted it.
+For wallets without raw history, reversal dispatch still requires zero
+pending and updates only the order. Already claimed expiry, reversal
+recovery and cancellation keep their original operation identities.
+
+A rejected read changes no balance or ledger entry. Webhook and reconcile
+callers request a fresh read, the deferred worker retains its existing request,
+and expiry retries from its stored
 operation/receipt without creating a refresh request. Old binaries ignore the
 field; their balance writes and acknowledgements are not fenced. Ordering is
-complete only once every replica runs this release; rollback needs no data change.
+complete only once every replica runs this release. For raw Sandbox wallets,
+follow the [rollback preflight](CMA_BILLING.md#rollout-and-remaining-launch-work).
 
 Purchased credits expire independently after 365 days. The Lago void boundary
 floors at five decimal places. Residue remains spendable in the provider purchase

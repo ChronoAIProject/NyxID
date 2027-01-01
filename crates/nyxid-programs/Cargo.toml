@@ -14,7 +14,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
 async-trait = "0.1"
 chrono.workspace = true
 futures.workspace = true
-program-engine = { git = "https://github.com/ChronoAIProject/chrono-guild.git", rev = "728e75fcd54bf0cd296639cbe7c2337bccb6e870", features = ["code"] }
+program-engine = { git = "https://github.com/ChronoAIProject/chrono-guild.git", rev = "a97cb20a0bac81224a3ffb53968be21c48101b5a", features = ["code"] }
 regex = "1.12"
 ryu-js = "=1.0.4"
 serde.workspace = true

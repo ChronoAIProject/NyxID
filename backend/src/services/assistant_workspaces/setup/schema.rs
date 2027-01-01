@@ -300,15 +300,18 @@ pub(super) fn diagnostic(name: &str, path: &str, reason: &str) -> Value {
     if !matches!(name, "draft_workspace" | "revise_workspace") {
         return reply;
     }
-    let schema = plan_spec(
-        name,
-        path.contains("department_id") || path == "workspace_id",
-    );
+    let hire = path.contains("department_id") || path == "workspace_id" || path.ends_with(".tools");
+    let schema = plan_spec(name, hire);
     let mut item = &schema;
     if !path.is_empty() && !path.starts_with("plan.") && schema["properties"].get(path).is_none() {
         item = &item["properties"]["plan"];
     }
     reply["expected"] = expectation(item, path, &Value::Null);
+    if path.ends_with(".access") {
+        reply["expected"]["description"] = json!(
+            "Who can assign work. Defaults to workspace for new department specialists in an existing workspace. In a new workspace the default is owner for personal agents and workspace for organization agents."
+        );
+    }
     if path.is_empty() {
         reply["path"] = json!("arguments");
     }
@@ -603,7 +606,7 @@ impl Plan {
                 if a.reference == self.coordinator {
                     a.access = Some(Assignment::Owner);
                 } else {
-                    // Keep the legacy plan shape unless the app proposes a choice.
+                    // Omitted choices keep the legacy confirmation format.
                     if a.access.is_some() {
                         a.tools.get_or_insert_default();
                     }
@@ -1050,7 +1053,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
         }),
         json!(["name", "key_prefix", "coordinator", "agents", "departments"]),
     );
-    let hire = object(
+    let mut hire = object(
         json!({
             "workspace_id":string(30),
             "coordinator":{"type":"string","minLength":1,"maxLength":40,"description":"Optional ref of one personal specialist in agents. Omit department_id for this agent. The person reviews replacing the current coordinator and access to all work."},
@@ -1063,6 +1066,15 @@ pub(crate) fn tool_schema(name: &str) -> Value {
         }),
         json!(["workspace_id", "agents"]),
     );
+    if name == "draft_workspace" {
+        let fields = &mut hire["properties"]["agents"]["items"]["properties"];
+        fields["access"] = access;
+        fields["access"]["description"] = json!(
+            "Who can assign work. Use owner for only me, department for people with an agent in the same department, workspace for everyone (default)."
+        );
+        fields["tools"] = json!({"type":"string","enum":["off","read","read_and_create"],
+            "description":"Workspace tools for this hire. off means receive work only (default)."});
+    }
     let plan = json!({"oneOf":[plan,hire]});
     let mut starts = starts_spec();
     starts["description"] = json!(

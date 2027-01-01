@@ -175,6 +175,7 @@ impl Access {
             .collection::<Share>(guild_share::COLLECTION_NAME)
             .find_one(filter)
             .await?
+            .filter(Share::continues_registration)
         else {
             if !row.owner_kind.is_person()
                 && super::organization::pending(db, store::share(row)).await?

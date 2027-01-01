@@ -26,13 +26,7 @@ pub(super) async fn narrower(
     row: &Share,
     access: Assignment,
 ) -> AppResult<Option<Audience>> {
-    if !matches!(
-        (row.access, access),
-        (
-            Assignment::Workspace,
-            Assignment::Department | Assignment::Owner
-        ) | (Assignment::Department, Assignment::Owner)
-    ) {
+    if access >= row.access {
         return Ok(None);
     }
     let Some(remote) = row.remote_id.clone() else {
@@ -175,7 +169,8 @@ pub(super) async fn transfer(
     db: &Database,
     tx: &mut ClientSession,
     row: &Share,
-    target: &Target,
+    tools: Tools,
+    narrower: Option<&Audience>,
 ) -> AppResult<()> {
     let Some(remote) = &row.remote_id else {
         return Ok(());
@@ -186,13 +181,13 @@ pub(super) async fn transfer(
     "phase":{"$ne":"ended"},"revoked":{"$ne":true}};
     let mut eligible = binding.clone();
     let mut questions = binding.clone();
-    if let Some(allowed) = &target.narrower {
+    if let Some(allowed) = narrower {
         eligible.extend(doc! {"$or":[{"_id":{"$in":&allowed.previous}},
         {"creator_hash":{"$in":&allowed.actors},"originator_hash":{"$in":&allowed.members}}]});
         questions.extend(doc! {"requester_hash":{"$in":&allowed.actors}});
     }
     let runs = db.collection::<Document>(guild_run::COLLECTION_NAME);
-    if target.tools != Tools::ReadAndCreate && row.tools == Tools::ReadAndCreate {
+    if tools != Tools::ReadAndCreate && row.tools == Tools::ReadAndCreate {
         let keep_questions = capability_ready(db, super::super::HOLDER_QUESTION_READINESS).await?;
         let mut candidates = eligible.clone();
         candidates.extend(doc!{"$and":[{"$or":[{"card":{"$type":"string"}},{"approved_call":{"$type":"string"}},{"has_children":true},{"question_pending":true}]}]});
@@ -247,7 +242,7 @@ pub(super) async fn transfer(
         .update_many(questions, vec![doc! {"$set":fields}])
         .session(&mut *tx)
         .await?;
-    if target.tools == Tools::ReadAndCreate {
+    if tools == Tools::ReadAndCreate {
         let mut links = binding;
         links.extend(doc! {"phase":"linked","member_id":&row.member_id});
         // Fence a reader that is about to close the old generation.

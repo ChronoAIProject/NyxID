@@ -544,7 +544,9 @@ function BoardView({ board, refused, work, item, recurring, initial, workspace, 
   }
   const empty = noAgents && !work.rows.length && !work.hasNextPage;
   const [shareFrom, setShareFrom] = useState<HTMLButtonElement | null>(null);
+  const [cma, openCma] = useState(false);
   const setup = (emptyPicker: boolean) => participant && <PersonalWorkspaceAgents board={board} onShare={setShareFrom} workspace={workspace}
+    onCma={emptyPicker ? undefined : () => openCma(true)}
     manage={manage} connections={connections.rows} complete={connections.isSuccess && !connections.hasNextPage}
     connect={connect} empty={noAgents || emptyPicker} />;
   const computer = computers && identity.isSuccess && identity.data && connections.isSuccess &&
@@ -587,6 +589,9 @@ function BoardView({ board, refused, work, item, recurring, initial, workspace, 
       {identity.isError && <Feedback query={identity} />}
       {participant && shareFrom && <WorkspaceAgentPicker board={board} workspace={workspace} places={places}
         opener={shareFrom} refresh={agents.refetch} close={() => setShareFrom(null)} />}
+      {/* The first agent moves the button from the empty page to the agent list. The open dialog stays. */}
+      {participant && <WorkspaceCmaAgents board={board} name={workspace.name} stopped={!!workspace.stopped}
+        control={{ open: cma, onOpenChange: openCma }} />}
     </>}
     <WorkspaceChatDirectory board={board} showFeedback={!tasks || !!item}>
     {item ? <Detail key={ask ?? item} board={board} id={item} picker={picker} writable={writable} identity={identity} /> : <>

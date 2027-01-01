@@ -126,36 +126,27 @@ async fn raw_balance_publication_preserves_exposure_without_blocking_ordinary_re
     assert!(refresh(wallet(&f).await).await.is_some());
     assert_eq!(wallet(&f).await.pending_lago_debits, pending);
 
-    let mut first = delivery_row(&initial, METRICS[0]);
-    first.insert("lago_acked", true);
-    first.insert(
-        "updated_at",
-        bson::DateTime::from_chrono(wallet(&f).await.balance_synced_at),
-    );
-    let second = delivery_row(&initial, METRICS[1]);
-    rows.insert_many([first.clone(), second.clone()])
+    let mut second = delivery_row(&initial, METRICS[1]);
+    second.insert("funding", doc! {"wallet_charge_credits":pending});
+    second.insert("raw_attempt", "open");
+    let id = second.get_str("_id").unwrap();
+    rows.insert_one(&second).await.unwrap();
+    assert!(refresh(wallet(&f).await).await.is_none());
+    rows.update_one(doc! {"_id":id}, doc! {"$unset":{"raw_attempt":""}})
         .await
         .unwrap();
-    assert!(refresh(wallet(&f).await).await.is_none());
-
-    // Even after both raw components acknowledge, the first is new enough to
-    // appear in a partial snapshot while ordinary usage keeps exposure pending.
-    rows.update_one(
-        doc! {"_id":second.get_str("_id").unwrap()},
-        doc! {"$set":{"lago_acked":true}},
-    )
-    .await
-    .unwrap();
-    assert!(refresh(wallet(&f).await).await.is_none());
-    rows.update_one(
-        doc! {"_id":first.get_str("_id").unwrap()},
-        doc! {"$set":{
-            "updated_at":bson::DateTime::from_millis(0),
-        }},
-    )
-    .await
-    .unwrap();
     assert!(refresh(wallet(&f).await).await.is_some());
+    super::super::super::reconcile::mark_lago_acked(&f.db, id)
+        .await
+        .unwrap();
+    // Only a full refresh can remove the acknowledgement from local pending.
+    rows.update_one(
+        doc! {"_id":id},
+        doc! {"$set":{"updated_at":bson::DateTime::from_millis(0)}},
+    )
+    .await
+    .unwrap();
+    assert!(refresh(wallet(&f).await).await.is_none());
     assert_eq!(wallet(&f).await.pending_lago_debits, pending);
 
     // The ordinary check now permits a clear. A true raw row still blocks
@@ -167,7 +158,7 @@ async fn raw_balance_publication_preserves_exposure_without_blocking_ordinary_re
     .await
     .unwrap();
     rows.update_one(
-        doc! {"_id":second.get_str("_id").unwrap()},
+        doc! {"_id":id},
         doc! {"$set":{
             "lago_acked":false, "status":"dead_letter", "last_error":"fixture rejection",
         }},
@@ -176,13 +167,21 @@ async fn raw_balance_publication_preserves_exposure_without_blocking_ordinary_re
     .unwrap();
     assert!(refresh(wallet(&f).await).await.is_none());
     assert_eq!(wallet(&f).await.pending_lago_debits, pending);
+    rows.update_one(doc! {"_id":id}, doc! {"$set":{"lago_acked":true}})
+        .await
+        .unwrap();
+    assert!(refresh(wallet(&f).await).await.is_some());
+    assert_eq!(wallet(&f).await.pending_lago_debits, Credits::ZERO);
+    // A later timestamp alone cannot restore the mark after a full refresh.
     rows.update_one(
-        doc! {"_id":second.get_str("_id").unwrap()},
-        doc! {"$set":{"lago_acked":true}},
+        doc! {"_id":id},
+        doc! {"$set":{"updated_at":bson::DateTime::now()}},
     )
     .await
     .unwrap();
+    rows.insert_one(delivery_row(&initial, BillingMetric::Requests))
+        .await
+        .unwrap();
     assert!(refresh(wallet(&f).await).await.is_some());
-    assert_eq!(wallet(&f).await.pending_lago_debits, Credits::ZERO);
     f.db.drop().await.unwrap();
 }

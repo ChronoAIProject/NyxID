@@ -355,8 +355,11 @@ pub(super) async fn defer(db: &Database, row: &Job, at: DateTime) -> AppResult<(
 pub(in crate::services::guild) fn share(row: &Job) -> Document {
     let mut filter = doc! {"runtime_id":&row.runtime_id,"workspace_id":&row.workspace_id,"remote_id":&row.remote_id,
     "user_id":&row.user_id,"agent_id":&row.agent_id,"generation":row.generation,
-    "desired":true,"status":{"$in":["active","pending","retrying"]},"observed_generation":row.generation};
+    "desired":true,"status":{"$in":["active","pending","retrying"]}};
     super::super::organization::select(row.owner_kind, &mut filter);
+    if !row.owner_kind.is_person() {
+        filter.insert("observed_generation", row.generation);
+    }
     filter
 }
 
@@ -448,19 +451,22 @@ async fn admit_in_session(
     if DateTime::now() >= deadline {
         return Ok(Admission::Pass(Reason::Timeout));
     }
-    if db
+    let Some(binding) = db
         .collection::<Share>(guild_share::COLLECTION_NAME)
         .find_one(share(row))
         .session(&mut *tx)
         .await?
-        .is_none()
-    {
+        .filter(Share::continues_registration)
+    else {
         if !row.owner_kind.is_person() {
             // Re-enter the whole gate. A confirmation hold can race the
             // directory check, and a withdrawal is terminal there.
             return Err(invalid());
         }
         return Ok(Admission::Pass(Reason::Stopped));
+    };
+    if binding.observed_generation != Some(row.generation) {
+        return Err(invalid());
     }
     if (row.phase != "pending" && row.phase != executing(row))
         || row.admitted_epoch == Some(row.epoch)

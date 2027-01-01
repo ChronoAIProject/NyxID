@@ -400,6 +400,25 @@ async fn fault_locations_and_exact_failure_message() {
 }
 
 #[tokio::test]
+async fn invalid_json_diagnostics_never_guess_a_request_position() {
+    for (source, error) in [
+        ("return {get secret(){return 1}}", "invalid_result"),
+        (
+            "await nyx.task_board.read({}); return nyx.task_board.read({secret:Infinity})",
+            "invalid_arguments",
+        ),
+    ] {
+        let result = Script::default().execute(source).await;
+        assert_eq!(result["error"], error, "{result}");
+        let message = result["message"].as_str().unwrap();
+        assert!(message.contains("JSON") && !message.contains("secret"));
+        for key in ["call", "line", "column"] {
+            assert!(result.get(key).is_none(), "{result}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn unbound_and_oversized_requests_never_enter_handler() {
     for code in [
         "return await request('task-board__read',{})",
