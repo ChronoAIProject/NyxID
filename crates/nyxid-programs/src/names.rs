@@ -70,6 +70,7 @@ pub enum HostError {
     InvalidIdentifier,
     DuplicateObject,
     DuplicateTool,
+    DirectCallConflict,
     PreludeTooLarge,
     InvalidLimit(&'static str),
 }
@@ -81,6 +82,7 @@ impl std::fmt::Display for HostError {
             Self::InvalidIdentifier => "invalid or reserved tool object identifier",
             Self::DuplicateObject => "duplicate tool object identifier",
             Self::DuplicateTool => "more than one object owns an exact tool name",
+            Self::DirectCallConflict => "catalog tool matches a direct-call prefix",
             Self::PreludeTooLarge => "host prelude exceeds 64 KiB",
             Self::InvalidLimit(field) => return write!(f, "invalid program limit {field}"),
         })
@@ -159,6 +161,13 @@ impl Host {
         }
         let mut guard = String::new();
         if let Some(rule) = direct.filter(|r| !r.prefixes.is_empty()) {
+            if roots
+                .values()
+                .flat_map(|catalog| catalog.0.keys())
+                .any(|name| rule.prefixes.iter().any(|prefix| name.starts_with(prefix)))
+            {
+                return Err(HostError::DirectCallConflict);
+            }
             let condition = rule
                 .prefixes
                 .iter()

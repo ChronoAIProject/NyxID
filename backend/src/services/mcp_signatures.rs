@@ -1,11 +1,32 @@
+use super::mcp_service::McpToolEndpoint;
+use crate::models::service_endpoint::OperationResponseContract;
 use nyxid_programs::signatures::ResultType;
 pub(crate) use nyxid_programs::signatures::signature;
 use serde_json::Value;
 
+/// A stored row can share just its name or route with a catalog operation.
+pub(super) fn catalog_result_type(spec: &Value, endpoint: &McpToolEndpoint) -> Option<ResultType> {
+    let operation = &spec["paths"][&endpoint.path][endpoint.method.to_ascii_lowercase()];
+    if super::openapi_parser::sanitize_name(operation["operationId"].as_str()?) != endpoint.name {
+        return None;
+    }
+    result_type(spec, operation, &endpoint.response)
+}
+
 /// Use only an unambiguous success type from the document already in memory.
 /// Do not follow references, infer fields from examples or expose binary bodies.
-pub(super) fn result_type(spec: &Value, operation: &Value) -> Option<ResultType> {
-    use super::content_type::{is_text_content_type, schema_is_binary};
+pub(super) fn result_type(
+    spec: &Value,
+    operation: &Value,
+    contract: &OperationResponseContract,
+) -> Option<ResultType> {
+    use super::content_type::{is_binary_content_type, is_text_content_type, schema_is_binary};
+
+    if contract.binary_artifact == Some(true) {
+        return None;
+    }
+    // A stored contract may predate the current document. Check both.
+    let text = |kind: &str| is_text_content_type(kind) && !is_binary_content_type(kind);
 
     let mut result = None;
     let mut accept = |schema: &Value| {
@@ -26,7 +47,7 @@ pub(super) fn result_type(spec: &Value, operation: &Value) -> Option<ResultType>
                 .as_object()
                 .filter(|c| !c.is_empty())?;
             for (kind, media) in content {
-                if !is_text_content_type(kind) {
+                if !text(kind) {
                     return None;
                 }
                 accept(media.get("schema")?)?;
@@ -36,7 +57,7 @@ pub(super) fn result_type(spec: &Value, operation: &Value) -> Option<ResultType>
                 && !kinds
                     .as_array()?
                     .iter()
-                    .all(|v| v.as_str().is_some_and(is_text_content_type))
+                    .all(|v| v.as_str().is_some_and(text))
             {
                 return None;
             }
@@ -59,7 +80,14 @@ mod tests {
             "type":"object","required":["data"],"properties":{"data":{"type":"object","properties":{"id":{"type":"integer"}}}}
         }}}});
         let other = json!({"content":{"application/json":{"schema":{"type":"string"}}}});
-        let typed = result_type(&api, &json!({"responses":{"201":ok,"400":other}})).unwrap();
+        let contract = OperationResponseContract::default();
+        let success = json!({"responses":{"201":ok,"400":other}});
+        let typed = result_type(&api, &success, &contract).unwrap();
+        let binary = OperationResponseContract {
+            binary_artifact: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(result_type(&api, &success, &binary), None);
         assert_eq!(typed.as_str(), "{ data: { id?: number } }");
         for responses in [
             json!({"400":ok}),
@@ -68,11 +96,55 @@ mod tests {
             json!({"200":{"content":{"image/png":{"schema":{"type":"string","format":"binary"}}}}}),
             json!({"200":{"description":"A string"}}),
         ] {
-            assert!(result_type(&api, &json!({"responses":responses})).is_none());
+            assert!(result_type(&api, &json!({"responses":responses}), &contract).is_none());
         }
         let swagger = json!({"swagger":"2.0","produces":["application/json"]});
         let op = json!({"responses":{"default":{"schema":{"type":"boolean"}}}});
-        assert_eq!(result_type(&swagger, &op).unwrap().as_str(), "boolean");
+        assert_eq!(
+            result_type(&swagger, &op, &contract).unwrap().as_str(),
+            "boolean"
+        );
+        for spec in [
+            json!({"openapi":"3.1.0","paths":{"/file":{"get":{"responses":{"200":{"content":{
+                "image/svg+xml":{"schema":{"type":"string"}}
+            }}}}}}}),
+            json!({"swagger":"2.0","produces":["image/svg+xml"],"paths":{"/file":{"get":{
+                "responses":{"200":{"schema":{"type":"string"}}}
+            }}}}),
+        ] {
+            let parsed = crate::services::openapi_parser::parse_openapi_spec_value(&spec).unwrap();
+            assert_eq!(parsed[0].response.binary_artifact, Some(true));
+            let operation = &spec["paths"]["/file"]["get"];
+            assert_eq!(result_type(&spec, operation, &parsed[0].response), None);
+            assert_eq!(result_type(&spec, operation, &contract), None);
+        }
+    }
+
+    #[test]
+    fn catalog_result_requires_the_same_operation() {
+        let spec = json!({"openapi":"3.1.0","paths":{"/files":{"get":{
+            "operationId":"list_files",
+            "responses":{"200":{"content":{"application/json":{"schema":{"type":"string"}}}}}
+        }}}});
+        for (name, method, path, expected) in [
+            ("list_files", "GET", "/files", Some("string")),
+            ("other", "GET", "/files", None),
+            ("list_files", "POST", "/files", None),
+            ("list_files", "GET", "/other", None),
+        ] {
+            let endpoint = McpToolEndpoint {
+                name: name.into(),
+                method: method.into(),
+                path: path.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                catalog_result_type(&spec, &endpoint)
+                    .as_ref()
+                    .map(ResultType::as_str),
+                expected
+            );
+        }
     }
 
     #[test]

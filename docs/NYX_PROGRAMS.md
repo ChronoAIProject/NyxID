@@ -358,6 +358,11 @@ approval.
   Assistant proposals (v1, v3, v4 and v5) use the bound chat receipt.
   Concurrent polls can read the same receipt, but only the poll that
   acquires the resume lease can attach its image to the turn.
+  Lease renewal and active timing start when that poll acquires the lease.
+  Projecting and recording the receipt share the remaining active time.
+  After an interruption, replay uses a committed answer. A lost read
+  rejects with `call_failed` on recovery. An unsettled change stays blocked
+  under [section 5](#5-dispatch-interruption-and-recovery) even if the deadline expires.
   If the server stops after acquiring the lease and before attaching
   the image, the turn loses that image.
   Private programs consume the complete business body through the same
@@ -515,7 +520,8 @@ includes that maximum from the input schema. Only tools offered to the
 caller give field guidance. A native argument error identifies a single
 invalid field or array element and its schema rule when possible. For a
 `oneOf` item, the message names the nested field when the supplied keys
-or discriminator identify one form. Otherwise it names the item position.
+or discriminator identify one form. For a fixed field it gives the value
+required by the schema. If the form is ambiguous it names the item position.
 It omits submitted values and internal errors. Multiple invalid fields or elements
 keep the general message. Within 300 characters, a long list of choices
 shows whole values and points to the tool schema for the rest.
@@ -557,7 +563,8 @@ The model supplies concrete values in JavaScript or TypeScript, for example
 `await nyx.call("task-board__list_items", {state:"open"})`. Signatures are
 display text. The argument type comes from `McpToolDefinition.input_schema`.
 A service call shows `Promise<T>` when the [loaded operation](API_DISCOVERY.md#hosted-catalog-overlay-specs)
-has a known success schema. Otherwise it shows `Promise<unknown>`.
+has a known success schema and a nonbinary response. Binary artifacts
+such as SVG and responses without a known schema show `Promise<unknown>`.
 For example, a response with a required array of string IDs gives
 `Promise<{ ids: string[] }>`. The result type is guidance only. The runner
 does no runtime validation against it. A program must handle missing fields.
@@ -643,13 +650,17 @@ the caller's authority, the runner name and discovery text. It builds a
 [Host](../crates/nyxid-programs/src/names.rs) with one or more named objects,
 a scoped catalog per object and optional guidance for direct calls. Each
 object has a distinct JavaScript identifier outside the reserved words and
-runtime names. Each exact tool name belongs to one object. The host keeps
-these bindings and its limits stable for the life of a run.
+runtime names. Each exact tool name belongs to one object. Construction
+fails if a catalog name starts with any prefix reserved for direct calls.
+The host keeps these bindings and its limits stable for the life of a run.
 
 The host can lower the [defaults](../crates/nyxid-programs/src/limits.rs).
-Limits are positive and each wire budget reserves at least 512 bytes for
-the envelope. Only service and active time can increase, up to 120 and
-600 seconds respectively. Service time cannot exceed active time. The
+Every limit is positive. One byte of source can hold an empty statement.
+Arguments need at least two bytes for `{}` and diagnostics need four for
+one UTF-8 character. Both the single and total answer limits need at least
+173 bytes for the largest built-in rejection. Each wire budget needs at
+least 512 bytes for the envelope. Only service and active time can increase,
+up to 120 and 600 seconds respectively. Service time cannot exceed active time. The
 connected wait reserve is service time plus five seconds. The adapters
 enforce retention, quotas, rate and wait admission. The engine profile,
 [verified bounds](NYX_PROGRAMS_PROOFS.md), replay checks and order of

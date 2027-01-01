@@ -1600,8 +1600,13 @@ fn value_issue(field: &str, value: &Value, spec: &Value) -> Option<String> {
             .and_then(|form| value_issue(field, value, form))
             .or_else(|| Some(format!("{field}: does not match any allowed form")));
     }
-    if spec.get("const").is_some() {
-        return None;
+    if let Some(expected) = spec.get("const") {
+        let requirement = match expected {
+            Value::String(text) => text.clone(),
+            Value::Bool(_) | Value::Number(_) => expected.to_string(),
+            _ => return None,
+        };
+        return Some(format!("{field}: must be {requirement}"));
     }
     let kind = &spec["type"];
     let kind = if let Some(types) = kind.as_array() {
@@ -2489,6 +2494,22 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn native_one_of_email_form_explains_the_required_subject_kind() {
+        let args = json!({"agent":"a","sharing":{
+            "expected_version":0,"enabled":true,"shared_access":{},
+            "audience":[{"role":"user","subject_kind":"org","email":"private@example.test"}]
+        }});
+        let AppError::ValidationError(message) = validate("set_agent_sharing", &args).unwrap_err()
+        else {
+            panic!("expected a public validation error")
+        };
+        assert_eq!(
+            message,
+            "Invalid arguments for nyxid__set_agent_sharing: sharing.audience[0].subject_kind: must be person"
+        );
     }
 
     #[test]

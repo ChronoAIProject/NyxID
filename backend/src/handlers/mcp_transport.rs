@@ -4386,9 +4386,8 @@ fn guest_native_tool<'a>(
                     // Use only the fields offered under this guest's policy.
                     if matches!(error, crate::errors::AppError::BadRequest(_))
                         && let Ok(tools) = guest_tools::definitions(&state.db, chat, &owner).await
-                        && let Some(tool) = tools.iter().find(|t| t.name == tool_name)
                         && let Some(message) =
-                            personal_records::argument_message(arguments, &tool.input_schema)
+                            personal_records::argument_message(tool_name, arguments, &tools)
                     {
                         reply["message"] = message.into();
                     }

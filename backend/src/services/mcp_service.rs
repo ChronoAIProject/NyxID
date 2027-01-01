@@ -2097,14 +2097,7 @@ fn stored_service_endpoints_to_mcp(
     let mut endpoints = service_endpoints_to_mcp(eps);
     if let Some(spec) = catalog.and_then(|c| super::catalog_spec_registry::spec_for_slug(&c.slug)) {
         for endpoint in &mut endpoints {
-            let operation = &spec["paths"][&endpoint.path][endpoint.method.to_ascii_lowercase()];
-            // Admin-authored rows can share a name or route with an overlay.
-            if operation["operationId"]
-                .as_str()
-                .is_some_and(|id| openapi_parser::sanitize_name(id) == endpoint.name)
-            {
-                endpoint.result_type = super::mcp_signatures::result_type(&spec, operation);
-            }
+            endpoint.result_type = super::mcp_signatures::catalog_result_type(&spec, endpoint);
         }
     }
     super::lark_attachment_tool::stored_projections(catalog, &mut endpoints);
@@ -2272,7 +2265,8 @@ fn parse_user_spec(
     let mut endpoints = parsed_endpoints_to_mcp(parsed);
     for endpoint in &mut endpoints.endpoints {
         let operation = &spec["paths"][&endpoint.path][endpoint.method.to_ascii_lowercase()];
-        endpoint.result_type = super::mcp_signatures::result_type(spec, operation);
+        endpoint.result_type =
+            super::mcp_signatures::result_type(spec, operation, &endpoint.response);
     }
     // Async contracts come only from the exact compiled overlay; a different
     // document at a lookalike hosted URL never supplies NyxID extensions.

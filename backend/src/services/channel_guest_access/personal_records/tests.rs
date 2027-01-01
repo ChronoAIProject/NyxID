@@ -11,23 +11,22 @@ use crate::{
 #[test]
 fn record_id_guidance_uses_the_same_canonical_ids_as_the_parser() {
     let offered = tool_definitions();
-    let read = &offered
-        .iter()
-        .find(|tool| tool.name == READ)
-        .unwrap()
-        .input_schema;
     let id = Uuid::new_v4();
     for bad in [id.simple().to_string(), Uuid::nil().to_string()] {
         let args = json!({"record_id":bad});
         assert!(parse(READ, &args).is_err());
         assert_eq!(
-            argument_message(&args, read).as_deref(),
+            argument_message(READ, &args, &offered).as_deref(),
             Some("Invalid personal record arguments: record_id: must be a record ID from the list")
         );
     }
     let args = json!({"record_id":id.to_string()});
     assert!(parse(READ, &args).is_ok());
-    assert_eq!(argument_message(&args, read), None);
+    assert_eq!(argument_message(READ, &args, &offered), None);
+    assert_eq!(
+        argument_message(READ, &json!({"record_id":"private"}), &[]),
+        None
+    );
 }
 
 fn test_policy(bot: &str) -> GuestDataPolicy {
@@ -665,5 +664,47 @@ async fn live_guest_tool_discovery_and_execution_obey_policy_and_approval() {
         guest_tools::execute(db, &next, &f.owner, READ, &arguments).await,
         Err(AppError::Forbidden(_))
     ));
+
+    // A fresh guest with only update access cannot discover the list.
+    let mut update_only = test_policy("bot-1");
+    update_only.revision = 3;
+    update_only.rules[0]
+        .operations
+        .retain(|op, _| *op == channel_guest_policy::GuestDataOperation::Update);
+    policy::validate_rules(&update_only.rules).unwrap();
+    policies
+        .replace_one(doc! {"bot_id":"bot-1"}, update_only)
+        .await
+        .unwrap();
+    let guest = Box::pin(start_guest(&f, "guest-c", "event-update-only")).await;
+    let tools = guest_tools::definitions(db, &guest, &f.owner)
+        .await
+        .unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, UPDATE);
+    let key = credentials::load_for_conversation(
+        db,
+        &f.state.encryption_keys,
+        &f.owner,
+        &guest.conversation_id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let result = mcp_request(
+        &router,
+        key.raw_key.as_str(),
+        "tools/call",
+        json!({"name":UPDATE,"arguments":{"record_id":"private","title":"private"}}),
+    )
+    .await;
+    assert_eq!(result["isError"], true);
+    let failure: Value =
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        failure["message"],
+        "Invalid personal record arguments: record_id: must be a valid record ID"
+    );
+    assert!(!failure.to_string().contains("private"));
     db.drop().await.unwrap();
 }

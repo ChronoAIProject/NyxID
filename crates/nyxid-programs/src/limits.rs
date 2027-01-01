@@ -80,15 +80,11 @@ impl Limits {
         check!(
             source,
             name,
-            arguments,
             calls,
             reads,
-            answer,
-            answers,
             fuel,
             min_wait_seconds,
             run_ms,
-            diagnostic,
             queue,
             queue_ms,
             repeat_ms,
@@ -99,6 +95,23 @@ impl Limits {
             owner_calls_per_second,
             owner_burst
         );
+        // Even the smallest argument is an object. A diagnostic can start
+        // with a four-byte scalar. Source may be a single empty statement.
+        if !(2..=DEFAULT.arguments).contains(&self.arguments) {
+            return Err(InvalidLimit("arguments"));
+        }
+        if !(4..=DEFAULT.diagnostic).contains(&self.diagnostic) {
+            return Err(InvalidLimit("diagnostic"));
+        }
+        // The largest answer::unavailable rejection includes the full
+        // success warning and a seven-digit max_bytes. It must be catchable.
+        const MIN_ANSWER: usize = 173;
+        if !(MIN_ANSWER..=DEFAULT.answer).contains(&self.answer) {
+            return Err(InvalidLimit("answer"));
+        }
+        if !(MIN_ANSWER..=DEFAULT.answers).contains(&self.answers) {
+            return Err(InvalidLimit("answers"));
+        }
         // Leave room for the fixed envelope, including a waiting decision.
         if !(512..=DEFAULT.chat).contains(&self.chat) {
             return Err(InvalidLimit("chat"));

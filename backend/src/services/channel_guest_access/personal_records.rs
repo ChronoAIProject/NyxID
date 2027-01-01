@@ -158,16 +158,26 @@ fn valid_id(id: &str) -> bool {
 }
 
 /// Called only for a bad request with this guest's advertised schema.
-pub(crate) fn argument_message(args: &Value, schema: &Value) -> Option<String> {
+pub(crate) fn argument_message(
+    name: &str,
+    args: &Value,
+    offered: &[McpToolDefinition],
+) -> Option<String> {
     use crate::services::assistant_team_tools;
     const GENERAL: &str = "Invalid personal record arguments";
+    let schema = &offered.iter().find(|tool| tool.name == name)?.input_schema;
     if !assistant_team_tools::matches_spec(args, schema) {
         return assistant_team_tools::argument_message(GENERAL, args, schema);
     }
     // The schema sees a string. Use the parser's stricter ID check here,
     // without changing the meaning of "format" for unrelated tools.
+    let record_id = if offered.iter().any(|tool| tool.name == LIST) {
+        "a record ID from the list"
+    } else {
+        "a valid record ID"
+    };
     for (field, expected) in [
-        ("record_id", "a record ID from the list"),
+        ("record_id", record_id),
         ("cursor", "a next_cursor from the list"),
     ] {
         if schema["properties"][field]["format"] == "uuid"

@@ -94,8 +94,9 @@ can see that room can see its answer, even when only selected guests may ask.
 The first own-record source is the bot's personal records collection. NyxID can
 enforce the verified actor and bot in the database operation that commits a
 change. For a personal record tool offered to the guest, a malformed
-`record_id` or `cursor` points to the ID or next cursor from the list.
-The error omits the submitted value.
+`record_id` or `cursor` points to the ID or next cursor from the list only
+when the guest can use the list. Otherwise the message asks for a valid
+record ID. The error omits the submitted value.
 
 For the related Discord event workflow, a Sheets grant identifies an
 exact connection, workbook and bounded range to read. Appending a question
