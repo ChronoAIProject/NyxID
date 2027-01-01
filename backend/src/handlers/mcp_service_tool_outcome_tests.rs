@@ -546,10 +546,24 @@ async fn distinguishes_pre_dispatch_policy_refusals_from_downstream_401() {
     let refused = program_call(&fx_deny.f, &auth_deny, "cma__get_api_v1_agents", "{}").await;
     assert!(matches!(refused.disposition, program::Disposition::NotSent));
     assert!(fx_deny.server.received_requests().await.unwrap().is_empty());
-    assert_eq!(
-        last_active_activity_json(&fx_deny.f).await["service_outcome"],
-        *denied_outcome
-    );
+    let previous = last_active_activity_json(&fx_deny.f).await;
+    assert_eq!(&previous["service_outcome"], denied_outcome);
+
+    // The outer program label must not change the recorded inner policy decision.
+    programs_tests::enable(&fx_deny.f).await;
+    let key = programs_tests::chat_key(&fx_deny.f).await;
+    let result = Box::pin(programs_tests::run(
+        &fx_deny.f,
+        &key,
+        json!({"code":"return await nyx.cma.get_api_v1_agents({})"}),
+        false,
+    ))
+    .await;
+    assert_eq!(result["status"], "error", "{result}");
+    let inner = last_active_activity_json(&fx_deny.f).await;
+    assert_ne!(inner["id"], previous["id"]);
+    assert_eq!(&inner["service_outcome"], denied_outcome);
+    assert!(fx_deny.server.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1171,46 +1185,52 @@ async fn digest_coexistence_and_retry_duplicate_invariants() {
     // 2. Retry duplicate refusal on a service tool emits policy_refusal in structuredContent and TurnActivity
     let fx = setup_cma_fixture("outcome_retry_duplicate", false).await;
     let auth = chat_auth(&fx.f).await;
-    let params = json!({
-        "name": "nyx__call_tool",
-        "arguments": {
-            "tool_name": "cma__get_api_v1_agents",
-            "arguments_json": "{}",
-        }
-    });
-    let digest = chat_activity_digest(&params);
-    let request = JsonRpcRequest {
-        jsonrpc: "2.0".into(),
-        id: Some(json!(1)),
-        method: "tools/call".into(),
-        params: Some(params.clone()),
-    };
-    let resp = refuse_retry_duplicate(
-        &fx.f.state,
-        &auth,
-        auth.chat.as_ref().unwrap(),
-        &request,
-        &params,
-        &digest,
-    )
-    .await;
-    let body: Value =
-        serde_json::from_slice(&to_bytes(resp.into_body(), 16384).await.unwrap()).unwrap();
-    assert_eq!(
-        body["result"]["structuredContent"]["nyxid_service_outcome"],
-        json!({
-            "stage": "policy_refusal",
-            "error_code": "retry_duplicate_action",
-        })
-    );
-    let activity = last_active_activity_json(&fx.f).await;
-    assert_eq!(
-        activity["service_outcome"],
-        json!({
-            "stage": "policy_refusal",
-            "error_code": "retry_duplicate_action",
-        })
-    );
+    for (target, label) in [
+        ("cma__get_api_v1_agents", "tool"),
+        (programs::NAME, programs::NAME),
+    ] {
+        let params = json!({
+            "name": "nyx__call_tool",
+            "arguments": {
+                "tool_name": target,
+                "arguments_json": "{}",
+            }
+        });
+        let digest = chat_activity_digest(&params);
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(1)),
+            method: "tools/call".into(),
+            params: Some(params.clone()),
+        };
+        let resp = refuse_retry_duplicate(
+            &fx.f.state,
+            &auth,
+            auth.chat.as_ref().unwrap(),
+            &request,
+            &params,
+            &digest,
+        )
+        .await;
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 16384).await.unwrap()).unwrap();
+        assert_eq!(
+            body["result"]["structuredContent"]["nyxid_service_outcome"],
+            json!({
+                "stage": "policy_refusal",
+                "error_code": "retry_duplicate_action",
+            })
+        );
+        let activity = last_active_activity_json(&fx.f).await;
+        assert_eq!(activity["label"], label);
+        assert_eq!(
+            activity["service_outcome"],
+            json!({
+                "stage": "policy_refusal",
+                "error_code": "retry_duplicate_action",
+            })
+        );
+    }
 }
 
 #[tokio::test]
@@ -2705,6 +2725,103 @@ pub(crate) mod programs_tests {
                 .to_json();
         assert_eq!(result["isError"], body["status"] == "error");
         body
+    }
+
+    #[tokio::test]
+    async fn program_omits_undefined_fields_in_requests_results_and_logs() {
+        let fx = setup_cma_fixture("programs_undefined", false).await;
+        let f = &fx.f;
+        connect_generic_proxy(&f.state, &f.owner, "orders", &fx.server.uri()).await;
+        let key = autopilot(f).await;
+        Mock::given(method("POST"))
+            .and(path("/orders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ids":[12,19]})))
+            .expect(1)
+            .mount(&fx.server)
+            .await;
+        let args = json!({"code":r#"
+            const body = {id:"B08", after:undefined, values:[undefined,2]};
+            console.log(body);
+            const {ids} = await nyx.orders.request({method:"POST", path:"/orders", body, query:undefined});
+            return {ids, count:ids.length, structure:ids.length ? undefined : "empty", values:body.values};
+        "#});
+        let out = run(f, &key, args, true).await;
+        assert_eq!(
+            out["value"],
+            json!({"ids":[12,19],"count":2,"values":[null,2]}),
+            "{out}"
+        );
+        assert_eq!(out["log"], json!([r#"{"id":"B08","values":[null,2]}"#]));
+        let requests = fx.server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&requests[0].body).unwrap(),
+            json!({"id":"B08","values":[null,2]})
+        );
+        let conversation = f
+            .state
+            .db
+            .collection::<bson::Document>(CONVERSATIONS)
+            .find_one(doc! {"_id":&f.row.id})
+            .await
+            .unwrap()
+            .unwrap();
+        let activities = conversation
+            .get_document("active_turn")
+            .unwrap()
+            .get_array("activities")
+            .unwrap();
+        assert_eq!(activities.len(), 2);
+        assert_eq!(
+            activities[0].as_document().unwrap().get_str("label"),
+            Ok(programs::NAME)
+        );
+        assert_ne!(
+            activities[1]
+                .as_document()
+                .unwrap()
+                .get_str("label")
+                .unwrap(),
+            programs::NAME
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_program_values_have_fixed_public_messages() {
+        let fx = setup_cma_fixture("programs_json_errors", false).await;
+        let f = &fx.f;
+        enable(f).await;
+        let key = chat_key(f).await;
+        let arguments_message = "Pass one JSON object matching the tool's arguments. Use strings, finite numbers, booleans, null, arrays and plain objects. Remove NaN, Infinity, functions, symbols, big integers, getters and cycles.";
+        for (code, error, message, call) in [
+            (
+                "return {private_field:NaN}",
+                "invalid_result",
+                "Return only JSON values. Use strings, finite numbers, booleans, null, arrays and plain objects. Remove NaN, Infinity, functions, symbols, big integers, getters and cycles.",
+                None,
+            ),
+            (
+                "return await nyx.cma.get_api_v1_agents({private_field:()=>1})",
+                "invalid_arguments",
+                arguments_message,
+                None,
+            ),
+            (
+                "return await nyx.cma.get_api_v1_agents({acknowledgement_id:'private_field'})",
+                "invalid_arguments",
+                arguments_message,
+                Some(1),
+            ),
+        ] {
+            let out = run(f, &key, json!({"code":code}), false).await;
+            assert_eq!(out["error"], error, "{out}");
+            assert_eq!(out["message"], message);
+            assert_eq!(out.get("call").cloned(), call.map(Value::from));
+            assert!(out.get("line").is_none() && out.get("column").is_none());
+            assert!(!out.to_string().contains("private_field"));
+            assert_eq!(last_active_activity_json(f).await["label"], programs::NAME);
+        }
+        assert!(fx.server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

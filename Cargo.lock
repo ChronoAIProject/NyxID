@@ -5484,7 +5484,7 @@ dependencies = [
 [[package]]
 name = "program-engine"
 version = "0.1.0"
-source = "git+https://github.com/ChronoAIProject/chrono-guild.git?rev=728e75fcd54bf0cd296639cbe7c2337bccb6e870#728e75fcd54bf0cd296639cbe7c2337bccb6e870"
+source = "git+https://github.com/ChronoAIProject/chrono-guild.git?rev=a97cb20a0bac81224a3ffb53968be21c48101b5a#a97cb20a0bac81224a3ffb53968be21c48101b5a"
 dependencies = [
  "indexmap 2.15.0",
  "ryu-js",

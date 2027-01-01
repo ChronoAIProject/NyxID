@@ -2505,6 +2505,9 @@ Action summaries follow the turn status, retain recovered failures with warning
 copy, and show the total count separately from the retained latest 40 entries.
 Activity labels come from compiled native definitions or an authorized published
 operation resolved immediately before dispatch; stale-turn writes are no-ops.
+Direct and wrapped [programs](../NYX_PROGRAMS.md#10-storage-activity-and-audit)
+use `nyx__run_code` for the outer activity. Web and phone chat show a localized
+action for that identifier. Admin feedback retains the identifier itself.
 At a continuation boundary, the held tail is flushed with the same two-newline
 separator used in persisted text, preventing a contiguous cross-response secret.
 

@@ -3337,11 +3337,16 @@ fn chat_activity_label(params: &serde_json::Value) -> String {
         name
     };
     let native = name != "nyx__call_tool" && native_activity_names().contains(name);
-    if native {
+    if native || name == programs::NAME {
         name.to_owned()
     } else {
         "tool".into()
     }
+}
+
+// The program has its own display label but keeps service retry diagnostics.
+fn retry_has_service_outcome(label: &str) -> bool {
+    matches!(label, "tool" | programs::NAME)
 }
 
 /// Key-order independent identity of a call: the tool name and its canonical
@@ -3427,7 +3432,7 @@ async fn refuse_retry_duplicate(
     digest: &str,
 ) -> Response {
     let label = chat_activity_label(params);
-    let service_outcome = (label == "tool").then(|| {
+    let service_outcome = retry_has_service_outcome(&label).then(|| {
         crate::services::service_tool_outcome::build(
             crate::services::service_tool_outcome::ServiceToolStage::PolicyRefusal,
             None,
@@ -3761,7 +3766,7 @@ async fn handle_tools_call_inner(
                     "error":"retry_evidence_requires_review", "message":message
                 })
                 .to_string();
-                if chat_activity_label(params) == "tool" {
+                if retry_has_service_outcome(&chat_activity_label(params)) {
                     return chat_tool_result_with_outcome(
                         auth,
                         request.id.clone(),
