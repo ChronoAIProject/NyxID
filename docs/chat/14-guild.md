@@ -123,9 +123,12 @@ fallback to existing assignments. Only an edit made from that same link
 for that version and hash takes precedence while the workflow stays open.
 Opening the form by hand restores only a manual draft. Closing or approving
 removes `assign`. Only pressing **Approve version** submits the reviewed
-choices. A live approval refresh keeps the version locked until the pending
-request succeeds or reports an error. A result can change the address only
-while the same workspace, workflow, version and link are open.
+choices. The version stays locked until the pending request succeeds or
+reports an error, also after a live refresh or a visit to another version
+or the list. Success removes the draft that was sent, wherever the person
+is. A result can change the address only while the same workspace, workflow,
+version and link are open. An open form closes once its version can no
+longer be started or approved.
 
 Each picker groups people, agents by department, agents without a
 department and departments. An agent appears once, preferring a department

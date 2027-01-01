@@ -162,41 +162,44 @@ function Paths({ version: v, template }: { version: Version; template: boolean }
 
 type Mode = "approve" | "start" | "revoke" | "add";
 type Pending = { mode: Mode; assign?: string };
-type Destination = { number: number; assign?: string; success: (kind: Mode, target?: string) => void; failure: (e: unknown) => void };
+type Destination = { place: string; assign?: string; success: (kind: Mode, target?: string) => void; failure: (e: unknown) => void };
 
-// WorkflowContent is scoped to the workspace, session and workflow. A live
-// approval revision can replace Detail while its request is still in flight.
+// A live approval revision, another page or the list can replace Detail while
+// its request is still in flight. `place` names the workspace, person, workflow
+// and version, so each version has one lock for as long as the pages are open.
 function useChanges(change: WorkflowService["change"]) {
   const destination = useRef<Destination | null>(null);
-  const locks = useRef(new Map<number, Pending>());
-  const [pending, show] = useState(new Map<number, Pending>());
+  const locks = useRef(new Map<string, Pending>());
+  const [pending, show] = useState(new Map<string, Pending>());
   function listen(page: Destination) {
     destination.current = page;
     return () => { destination.current = null; };
   }
-  async function send(number: number, assign: string | undefined, action: WorkflowAction) {
-    if (locks.current.has(number)) return;
-    locks.current.set(number, { mode: action.kind, assign });
+  // `sent` runs wherever the person is by then. The version is locked until it has run.
+  async function send(place: string, assign: string | undefined, action: WorkflowAction, sent: () => void) {
+    if (locks.current.has(place)) return;
+    locks.current.set(place, { mode: action.kind, assign });
     show(new Map(locks.current));
     function current() {
       const page = destination.current;
-      return page?.number === number && page.assign === assign ? page : undefined;
+      return page?.place === place && page.assign === assign ? page : undefined;
     }
     try {
       const target = await change(action);
+      sent();
       current()?.success(action.kind, target);
     } catch (e) {
       current()?.failure(e);
     } finally {
-      locks.current.delete(number);
+      locks.current.delete(place);
       show(new Map(locks.current));
     }
   }
-  return { listen, pending, send, busy: (number: number) => locks.current.has(number) };
+  return { listen, pending, send, busy: (place: string) => locks.current.has(place) };
 }
 
-function Detail({ service, version: v, contract: c, access, open, page, draft, save, keepVersion, changes }: {
-  changes: ReturnType<typeof useChanges>;
+function Detail({ service, version: v, contract: c, access, open, page, draft, save, keepVersion, changes, place }: {
+  changes: ReturnType<typeof useChanges>; place: string;
   draft?: Draft; save: (changes: Draft) => void; keepVersion: (number: number) => void;
   service: WorkflowService; version: Version; contract?: Workflow; access: Access; open: Open; page: Page;
 }) {
@@ -206,7 +209,7 @@ function Detail({ service, version: v, contract: c, access, open, page, draft, s
   const canApprove = available && access.manage && c?.state === "active";
   const prepared = canApprove && page.version === v.number ? workflowAssignments(page.assign, v.outline) : undefined;
   const draftSource = prepared ? page.assign : undefined;
-  const pending = changes.pending.get(v.number);
+  const pending = changes.pending.get(place);
   const busy = !!pending;
   const [mode, edit] = useState<Mode | undefined>(pending && pending.assign === page.assign
     ? pending.mode : prepared ? "approve" : undefined);
@@ -219,6 +222,8 @@ function Detail({ service, version: v, contract: c, access, open, page, draft, s
   const sample = v.examples[example];
   const valid = c && approved(c, v);
   const archived = c && c.state !== "active";
+  // Someone else can approve another version or archive the workflow meanwhile.
+  if (!busy && ((mode === "start" && !valid) || (mode === "approve" && !canApprove))) edit(undefined);
   const template = fromLibrary(service.data!.library, v.hash);
   const name = c && c.name !== v.outline.name ? c.name : labels(template)(v.outline.name);
   const choices = versions.filter(row => row.contract_id === c?.id);
@@ -231,19 +236,20 @@ function Detail({ service, version: v, contract: c, access, open, page, draft, s
     if (target) open(target);
     else if (page.assign) open({ ...page, assign: undefined });
   }
-  function cancel() { if (!changes.busy(v.number)) close(); }
+  function cancel() { if (!changes.busy(place)) close(); }
   async function submit(action: WorkflowAction) {
-    if (!available || changes.busy(v.number) || (action.kind === "approve" || action.kind === "revoke" ? !access.manage : !access.write) ||
+    if (!available || changes.busy(place) || (action.kind === "approve" || action.kind === "revoke" ? !access.manage : !access.write) ||
         (action.kind === "approve" && (!canApprove || service.roster)) || (action.kind === "start" && !valid)) return;
     setError(undefined);
     setField(undefined);
-    await changes.send(v.number, page.assign, action);
+    await changes.send(place, page.assign, action, () => {
+      if (action.kind === "approve") save({ approve: undefined, assign: undefined });
+      if (action.kind === "start") save({ start: undefined });
+    });
   }
   useLayoutEffect(() => changes.listen({
-    number: v.number, assign: page.assign,
+    place, assign: page.assign,
     success(kind, target) {
-      if (kind === "approve") save({ approve: undefined, assign: undefined });
-      if (kind === "start") save({ start: undefined });
       close(!target ? undefined : kind === "start" ? { id: c!.id, run: target, version: v.number } : { id: target });
     },
     failure(e) {
@@ -396,12 +402,12 @@ type PageProps = {
 export function WorkflowPages(props: PageProps) {
   const { workspace, page, service, access } = props;
   const key = [workspace, service.board?.user, service.board?.revision, page.id, page.builtin, page.run, access];
-  return <WorkflowContent key={JSON.stringify(key)} {...props} />;
+  const changes = useChanges(service.change);
+  return <WorkflowContent key={JSON.stringify(key)} {...props} changes={changes} />;
 }
 
-function WorkflowContent({ service, page, open, access, workspace, live }: PageProps) {
+function WorkflowContent({ service, page, open, access, workspace, live, changes }: PageProps & { changes: ReturnType<typeof useChanges> }) {
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
-  const changes = useChanges(service.change);
   // A direct link can omit the version. Once editing begins, a publication
   // must not redirect the form to a different version.
   const [implicitVersion, keepVersion] = useState<number>();
@@ -437,6 +443,7 @@ function WorkflowContent({ service, page, open, access, workspace, live }: PageP
       ? <RunPage key={page.run} step={page.step} onStep={step => open({ ...page, step })} service={service} current={current} workspace={workspace} people={data.people} /> : unavailable
       : detail ? v && (selected || builtin) ? <Detail service={service} version={v} page={page} open={open}
         contract={selected} access={access} draft={drafts[draftKey]} keepVersion={keepVersion} changes={changes}
+        place={JSON.stringify([workspace, service.board?.user, page.id, page.builtin, v.number])}
         save={changes => setDrafts(all => ({ ...all, [draftKey]: { ...all[draftKey], ...changes } }))}
         key={JSON.stringify([v.number, v.hash, v.approval?.revision, selected?.state, page.assign])} /> : unavailable
       : <>

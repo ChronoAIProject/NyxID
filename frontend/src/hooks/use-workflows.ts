@@ -226,6 +226,8 @@ function candidates(members: z.infer<typeof member>[], agents: z.infer<typeof ag
       eligible: d.state === "active" && d.routing !== "unknown" })),
   ];
   distinguish(choices);
+  const shown = new Map(choices.map(p => [p.id, p.name]));
+  for (const p of workers) p.departments = p.departments.map(d => ({ ...d, name: shown.get(d.id) ?? d.name }));
   return choices;
 }
 

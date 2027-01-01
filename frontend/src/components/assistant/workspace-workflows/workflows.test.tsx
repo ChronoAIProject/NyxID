@@ -1060,6 +1060,63 @@ it.each(["workspace", "workflow", "version", "link"])("ignores a late approval a
   expect(open).not.toHaveBeenCalled();
 });
 
+it("keeps an approval locked after a visit to the list", async () => {
+  const { source, ui, assign, open } = preparedVersion();
+  const { finish } = holdChange(source);
+  const { rerender } = render(ui(assign));
+  await userEvent.click(button("Approve version"));
+  rerender(<WorkflowPages {...props} service={source} open={open} page={{}} access={{ manage: true, write: true }} />);
+  rerender(ui());
+  await userEvent.click(button("Approve"));
+  expect(button("Approve version")).toBeDisabled();
+  await act(async () => { fireEvent.submit(button("Approve version").closest("form")!); });
+  rerender(ui(assign));
+  expect(button("Approve version")).toBeDisabled();
+  expect(source.change).toHaveBeenCalledOnce();
+  await act(async () => finish());
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("closes a start form once its version is no longer approved", async () => {
+  const { source, open } = preparedVersion();
+  const v = source.data.versions[0]!;
+  v.outline.needs = [];
+  const { fail } = holdChange(source);
+  const ui = () => <WorkflowPages {...props} open={open} service={source}
+    page={{ id: v.contract_id, version: v.number }} access={{ manage: true, write: true }} />;
+  const { rerender } = render(ui());
+  await userEvent.click(button("Start workflow"));
+  await userEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Start workflow" }));
+  source.data.contracts[0]!.approved_version = v.number + 1;
+  rerender(ui());
+  expect(screen.getByRole("dialog")).toBeVisible();
+  await act(async () => fail(new Error()));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Start workflow" })).toBeNull();
+});
+
+it("forgets what was sent after the person opened another version", async () => {
+  const { source, open } = preparedVersion();
+  const v = source.data.versions[0]!;
+  v.outline.needs = [{ name: "goal", type: "text", required: true }];
+  source.data.versions.push({ ...v, number: v.number + 1 });
+  const { finish } = holdChange(source);
+  const ui = (version: number) => <WorkflowPages {...props} open={open} service={source}
+    page={{ id: v.contract_id, version }} access={{ manage: true, write: true }} />;
+  const field = () => within(screen.getByRole("dialog")).getByRole("textbox", { name: "goal" });
+  const { rerender } = render(ui(v.number));
+  await userEvent.click(button("Start workflow"));
+  await userEvent.type(field(), "Sent once");
+  await userEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Start workflow" }));
+  expect(source.change).toHaveBeenCalledOnce();
+  rerender(ui(v.number + 1));
+  await act(async () => finish(source.data.runs[0]!.info.work_item_id));
+  expect(open).not.toHaveBeenCalled();
+  rerender(ui(v.number));
+  await userEvent.click(button("Start workflow"));
+  expect(field()).toHaveValue("");
+});
+
 it.each(["add", "start"])("only opens the %s result on the page that sent the request", async action => {
   const { source, open } = preparedVersion();
   const v = source.data.versions[0]!;

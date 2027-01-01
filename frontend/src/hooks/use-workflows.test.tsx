@@ -124,6 +124,23 @@ it("distinguishes displayed names after direction marks and matching ID endings"
     "Writer · 10000, owned by the workspace", "Writer · 20000, owned by the workspace"]);
 });
 
+it("gives an agent's departments the same distinct names as the department choices", async () => {
+  const ids = ["1", "2"].map(end => end.padStart(26, "0"));
+  const result = detail(view => {
+    if (view === "agents") return { items: ids.map((id, i) => ({ ...agents[0], name: "Agent " + i, id: "agt_" + id })) };
+    if (view === "members") return { items: [] };
+    if (view === "departments") return { items: ids.map((id, i) => ({ id: "dep_" + id, name: i ? "Re\u200fview" : "Review",
+      description: "", members: [{ type: "agent", id: "agt_" + id }], routing: "open", revision: 1, state: "active" })) };
+  });
+  await waitFor(() => expect(result.current.data?.people).toHaveLength(4));
+  await waitFor(() => expect(result.current.roster).toBeUndefined());
+  const people = result.current.data!.people;
+  const departments = people.filter(p => p.type === "department").map(p => p.name.replace(/\p{Bidi_Control}/gu, ""));
+  expect(departments).toEqual(["Review · 0001", "Review · 0002"]);
+  expect(people.filter(p => p.type === "agent").map(p => p.departments!.map(d => d.name.replace(/\p{Bidi_Control}/gu, ""))))
+    .toEqual(departments.map(name => [name]));
+});
+
 it("uses the newest roster revision and the later page for ties before checking eligibility", async () => {
   const result = detail((view, cursor) => {
     const member = { id: "mem_" + "0".repeat(26), display_name: "Alex", active: !cursor, effective_role: "member" };
