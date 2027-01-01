@@ -216,7 +216,8 @@ async fn organization_wait_tracks_reopened_parts_and_counts_each_end_once() {
                 let mut row = change(
                     db,
                     &store::owned(db, &row).await.unwrap(),
-                    doc! {"open_children":&ids,"finish_attempt":1,"delivery_wait_at":old},
+                    doc! {"open_children":&ids,"open_revisions":[[&ids[0],1_i64],[&ids[1],1_i64]],
+                    "finish_attempt":1,"delivery_wait_at":old},
                 )
                 .await
                 .unwrap();

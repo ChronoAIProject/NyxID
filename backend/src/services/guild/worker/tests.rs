@@ -1031,6 +1031,8 @@ pub(in crate::services::guild) struct Driver {
     pub(in crate::services::guild) guidance: Mutex<Vec<String>>,
     pub(in crate::services::guild) starts: AtomicUsize,
     pub(in crate::services::guild) steers: AtomicUsize,
+    finish_before_dispatch: Mutex<Option<AssistantConversation>>,
+    restart_before_correction: Mutex<Option<Value>>,
     check_discussion: Option<(bool, String)>,
     started: tokio::sync::Notify,
     steered: tokio::sync::Notify,
@@ -1105,6 +1107,12 @@ impl Engine for Driver {
         )
         .await?;
         if let steering::Admission::Dispatch(m) = receipt {
+            let finish = self.finish_before_dispatch.lock().unwrap().take();
+            if let Some(thread) = finish {
+                Box::pin(modes::finish_model(&state.db, &thread, "Waiting")).await;
+                steering::requester_before_dispatch(&state.db, &m).await?;
+                panic!("settled execution should reject the post-reservation read");
+            }
             self.guidance.lock().unwrap().push(text);
             assert_eq!(m.role, "event");
             assert!(m.author.is_none());
@@ -1132,6 +1140,12 @@ impl Engine for Driver {
             .or_else(|| claim.part_notice.map(str::to_owned));
         start.title = Some("Workspace task".into());
         start.text = text;
+        if claim.correction() {
+            let restart = self.restart_before_correction.lock().unwrap().take();
+            if let Some(event) = restart {
+                Box::pin(push(state, 12, "work_item.moved", event)).await;
+            }
+        }
         start.guild = Some(crate::services::guild::Start::Worker(Box::new(claim)));
         let thread = Box::pin(engine::begin_turn(
             &state.db,

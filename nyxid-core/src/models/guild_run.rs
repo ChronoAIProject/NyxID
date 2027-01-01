@@ -128,9 +128,9 @@ pub struct Run {
     pub restart_pause: bool,
     #[serde(default)]
     pub open_children: Option<Vec<String>>,
-    /// Revision of each open item in the complete reconciliation scan.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub open_revisions: Vec<(String, i64)>,
+    /// Missing on a legacy wait. A complete scan can have no open items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_revisions: Option<Vec<(String, i64)>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_deadline: Option<DateTime>,
     /// Rejoined while an exact submission was awaiting a reply.

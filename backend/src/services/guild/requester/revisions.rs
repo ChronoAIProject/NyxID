@@ -47,7 +47,7 @@ pub(super) enum Source<'a> {
 
 /// A reserved head owns its slot until dispatch settles. Once released,
 /// a deferred message must yield to the end that wakes synthesis.
-pub(super) fn prioritize(pending: &mut [Delivery]) {
+pub(super) fn prioritize(pending: &mut [Delivery]) -> bool {
     let start = pending
         .iter()
         .take_while(|d| d.queued || d.turn.is_some())
@@ -56,9 +56,44 @@ pub(super) fn prioritize(pending: &mut [Delivery]) {
     if let Some(pos) = free
         .iter()
         .position(|d| d.kind == TERMINAL || (d.boundary_only && d.event.is_empty()))
+        && pos > 0
     {
         free[..=pos].rotate_right(1);
+        return true;
     }
+    false
+}
+
+// During overlap an older worker could leave a terminal behind a message,
+// even after clearing due_at. Repair only that exact queue on first read.
+pub(super) async fn restore_order(db: &Database, row: &Link, leased: bool) -> AppResult<bool> {
+    if row.pending.len() < 2 || row.communication.is_some() || row.phase != "linked" {
+        return Ok(false);
+    }
+    let mut pending = row.pending.clone();
+    if !prioritize(&mut pending) || (!leased && !ready_parts(db).await?) {
+        return Ok(false);
+    }
+    let mut filter = if leased {
+        owned(row)
+    } else {
+        doc! {"_id":&row.id,"phase":"linked","parent.run":&row.parent.as_ref().ok_or_else(invalid)?.run,
+        "epoch":row.epoch,"lease_until":null,"due_at":null}
+    };
+    let receipts: Vec<_> = row.pending.iter().map(|p| &p.receipt).collect();
+    filter.insert(
+        "$and",
+        vec![doc! {"$expr":{"$eq":["$pending.receipt",receipts]}}],
+    );
+    links(db)
+        .update_one(
+            filter,
+            doc! {"$set":{
+            "pending":bson::to_bson(&pending).map_err(|_|invalid())?,
+            "due_at":DateTime::now(),"lease_until":null}},
+        )
+        .await?;
+    Ok(true)
 }
 
 /// Build the entire replacement before writing. A pending push alone cannot

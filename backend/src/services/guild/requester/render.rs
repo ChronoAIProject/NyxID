@@ -388,6 +388,10 @@ impl Update {
         }
     }
 
+    pub(super) fn withheld(&self) -> bool {
+        self.data().is_some_and(|data| !safe(&data.to_string()))
+    }
+
     pub(super) fn attributed(&self, a: &Access, row: &Link, follow_up: bool) -> String {
         let mut agents = vec![];
         for (id, profile) in a.profiles.lock().unwrap().iter() {

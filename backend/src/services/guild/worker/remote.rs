@@ -986,14 +986,14 @@ async fn send_finish(state: &AppState, db: &Database, row: &Run, first: bool) ->
             {
                 // This key is definitively refused. Return to the held lease,
                 // without restarting the model or repeating that submission.
-                let mut fields = doc! {"open_children":null,"child_ends":[],"open_revisions":[],
+                let mut fields = doc! {"open_children":null,"child_ends":[],"open_revisions":"$$REMOVE",
                 "delivery_wait_at":null,"finish_attempt":i64::from(row.finish_attempt)+1,
                 "deadline":{"$add":["$$NOW",limits::CHILD_WAIT.num_milliseconds()]}};
                 if !row.owner_kind.is_person()
                     && registration::capability_ready(db, super::super::PART_REVISIONS_READINESS)
                         .await?
                 {
-                    fields.insert("delivery_deadline",doc!{"$ifNull":["$delivery_deadline",{"$add":["$$NOW",limits::CHILD_WAIT.num_milliseconds()]}]});
+                    fields.insert("delivery_deadline", store::delivery_deadline());
                 }
                 let refused = unseal(db, row, fields).await?;
                 return defer(db, &refused, Duration::ZERO).await;
@@ -1065,11 +1065,19 @@ pub(super) async fn children_closed(
         // A wait already in progress at upgrade gets its first absolute bound.
         let mut filter = store::local(row);
         filter.insert("delivery_deadline", bson::Bson::Null);
-        jobs(db).update_one(filter,vec![doc!{"$set":{"delivery_deadline":{
-            "$add":[{"$ifNull":["$delivery_wait_at","$$NOW"]},limits::CHILD_WAIT.num_milliseconds()]}}}]).await?;
+        jobs(db)
+            .update_one(
+                filter,
+                vec![doc! {"$set":{"delivery_deadline":store::delivery_deadline()}}],
+            )
+            .await?;
     }
-    let mut floors = row.open_revisions.clone();
-    let ids = if let Some(ids) = &row.open_children {
+    // A legacy list of IDs cannot vouch for parts that ended and restarted.
+    let refresh = revisions && row.open_revisions.is_none();
+    let mut floors = row.open_revisions.clone().unwrap_or_default();
+    let ids = if let Some(ids) = &row.open_children
+        && !refresh
+    {
         let mut tracked = ids.clone();
         // Older workers may have removed ids from the wait after an end.
         for (id, _) in row.child_ends.iter().chain(&floors).filter(|_| revisions) {
@@ -1171,7 +1179,7 @@ pub(super) async fn children_closed(
     if !row.owner_kind.is_person() && !closed.is_empty() {
         // Each distinct end advances the delivery window at most once.
         // Reopening a part does not erase its previous progress.
-        let mut ends = if row.open_children.is_none() {
+        let mut ends = if row.open_children.is_none() || refresh {
             Vec::new()
         } else {
             row.child_ends.clone()

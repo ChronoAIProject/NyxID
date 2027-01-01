@@ -25,6 +25,10 @@ impl Batch {
     pub(in crate::services::guild) fn carried(&self) -> bool {
         self.carry
     }
+
+    pub(in crate::services::guild) fn verified_end(&self) -> bool {
+        self.presented.contains_key("presented_revision")
+    }
 }
 
 /// A carried organization link must move with the new execution key. This
@@ -78,6 +82,9 @@ pub(in crate::services::guild) async fn consume(
         }
         let mut fields = b.presented.clone();
         fields.extend(doc! {"pending":[],"due_at":null});
+        if !run.owner_kind.is_person() {
+            fields.insert("lease_until", bson::Bson::Null);
+        }
         let mut update = doc! {};
         if let Ok(consumed) = fields.get_array_mut("consumed") {
             consumed.extend(b.receipts.iter().cloned().map(bson::Bson::String));
@@ -114,10 +121,9 @@ async fn batch(
     "turn_id":{"$in":run.turn_id.iter().chain(&run.child_turns).collect::<Vec<_>>()}};
     let mut rounds = vec![current];
     if recover && run.round > 0 {
-        // A pre-upgrade worker may have acknowledged later moves without
-        // projecting them. Only legacy outcomes need another live read.
+        // A later end may already be visible before either push arrives.
         rounds.push(doc! {"parent.round":{"$lt":run.round},"phase":"linked",
-        "communication":null,"terminal":true,"presented_revision":null,
+        "communication":null,"terminal":true,
         "turn_id":{"$in":run.previous_turns.iter().chain(&run.child_turns).collect::<Vec<_>>()}});
     }
     let children: Vec<Link> = links(db)
@@ -138,6 +144,9 @@ async fn batch(
         })
     {
         return Err(invalid());
+    }
+    for child in &children {
+        revisions::restore_order(db, child, false).await?;
     }
     let blocked = children
         .iter()
@@ -285,7 +294,12 @@ pub(in crate::services::guild) async fn resume(
                 revisions::snapshot(db, &child, &w, true).await?;
                 return Ok(false);
             }
-            if earlier && revision == child.revision {
+            if earlier
+                && revision == child.revision
+                && child
+                    .presented_revision
+                    .is_none_or(|shown| shown == revision)
+            {
                 continue;
             }
             batch.guard = doc! {"parent.round":round,"presented_revision":child.presented_revision,

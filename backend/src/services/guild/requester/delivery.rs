@@ -654,6 +654,9 @@ pub(super) async fn process(
 ) -> AppResult<Option<Duration>> {
     let thread = access::thread(db, row).await?;
     access::local_for(db, row, &thread, access::Usage::delivery(row)).await?;
+    if revisions && revisions::restore_order(db, row, true).await? {
+        return Ok(None);
+    }
     if let Some(id) = row.ack.first() {
         render::acknowledge(&Access::delivery(state, row, false).await?, row, id).await?;
         links(db)
@@ -807,6 +810,11 @@ pub(super) async fn process(
         return Ok(None);
     }
     if let Some(turn) = target {
+        if revisions && d.kind == "terminal" && update.withheld() {
+            // Synthesis has a separate budget for quoting and shortening.
+            finish(db, row, d, false, revisions).await?;
+            return Ok(None);
+        }
         let admission = Admission {
             input: input(row, d),
             epoch: row.epoch,

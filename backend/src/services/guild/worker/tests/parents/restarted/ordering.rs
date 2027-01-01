@@ -1,3 +1,4 @@
+mod repairs;
 use super::*;
 
 impl Goal {
@@ -545,7 +546,7 @@ async fn the_list_can_reopen_a_local_part_before_any_push() {
 
 // Explore the prefix graph of all 8! orders. Edges use signed receipt
 // transactions on two independent clients. Merge prefixes only when their
-// remaining events, link states, message order and parent fence agree.
+// remaining events, link states, due order, messages and parent fence agree.
 #[tokio::test]
 async fn two_replicas_all_orders_of_two_restarts_and_a_question() {
     goal(2, play_orders).await;
@@ -641,7 +642,19 @@ async fn play_orders(g: &Goal) {
                         authorization::parked(&replica.db, &pausing).await.unwrap();
                     }
                 }
-                let snapshot = read().await;
+                let mut snapshot = read().await;
+                // Use an ordinal for a fresh due date so adjacent pushes in
+                // one millisecond cannot tie. Untouched dates keep their rank.
+                for link in [&mut snapshot.1, &mut snapshot.2] {
+                    if let Ok(at) = link.get_datetime("due_at")
+                        && at.timestamp_millis() > 8
+                    {
+                        link.insert(
+                            "due_at",
+                            DateTime::from_millis(i64::from(next.count_ones())),
+                        );
+                    }
+                }
                 let run: Run = bson::from_document(snapshot.0.clone()).unwrap();
                 assert!(run.has_children && run.sealed.is_none() && !run.revoked);
                 assert_eq!(
@@ -650,6 +663,13 @@ async fn play_orders(g: &Goal) {
                 );
                 assert!(!requester::actionable(db, &run, false).await.unwrap());
                 let mut key = format!("{}-{}-", run.phase, run.communication_revision);
+                if let (Ok(left), Ok(right)) = (
+                    snapshot.1.get_datetime("due_at"),
+                    snapshot.2.get_datetime("due_at"),
+                ) {
+                    assert_ne!(left, right);
+                    key.push(if left < right { 'A' } else { 'B' });
+                }
                 for (doc, expected) in [
                     (
                         &snapshot.1,
@@ -685,14 +705,47 @@ async fn play_orders(g: &Goal) {
             }
         }
     }
-    assert_eq!(states[255].len(), 1);
-    assert_eq!(states[255].values().next().unwrap().1, 40320);
+    assert_eq!(
+        states[255].len(),
+        2,
+        "both A-first and B-first deliveries are required"
+    );
+    assert_eq!(
+        states[255].values().map(|(_, ways)| ways).sum::<usize>(),
+        40320
+    );
     assert_eq!(g.stub.finishes.lock().unwrap().len(), 1); // only the question
     g.snapshot(2, 7, "completed");
     g.snapshot(3, 3, "completed");
     let (row, _lease) = g.continue_question().await;
     modes::finish_model(db, &g.thread().await, "Waiting").await;
-    g.drain().await;
+    // The continuation changes the parent run. Replay each representative
+    // under that run and verify the real acquisition and both outcomes.
+    for ((_, mut left, mut right), ways) in std::mem::take(&mut states[255]).into_values() {
+        let a_first = left.get_datetime("due_at").unwrap() < right.get_datetime("due_at").unwrap();
+        assert_eq!(ways, if a_first { 13440 } else { 26880 });
+        for link in [&mut left, &mut right] {
+            link.get_document_mut("parent")
+                .unwrap()
+                .insert("run", &row.id);
+        }
+        links.replace_one(a.clone(), left).await.unwrap();
+        links.replace_one(b.clone(), right).await.unwrap();
+        let first = requester::acquire(db, &row.runtime_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = if a_first { &a } else { &b };
+        assert_eq!(first.id, expected.get_str("_id").unwrap());
+        Box::pin(requester::drive(&g.state, db, first, &g.driver)).await;
+        g.drain().await;
+        let (_, left, right) = read().await;
+        for (link, revision) in [(left, 7), (right, 3)] {
+            let part: Link = bson::from_document(link).unwrap();
+            assert!(part.terminal && part.presented_revision.is_none());
+            assert_eq!(part.revision, revision);
+        }
+    }
     let current = store::owned(db, &row).await.unwrap();
     assert!(
         Box::pin(requester::resume(&g.state, db, &current, &g.driver, None))
