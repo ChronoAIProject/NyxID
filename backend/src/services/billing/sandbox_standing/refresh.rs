@@ -91,7 +91,7 @@ pub(super) async fn selected_service(
         return Ok(None);
     };
     match sandbox_usage::debit_payer(db, service, Some(tx)).await {
-        Ok(payer) if payer == owner => Ok(Some(service.to_owned())),
+        Ok(Some(payer)) if payer == owner => Ok(Some(service.to_owned())),
         Err(Error::Database(error)) => Err(error.into()),
         _ => Ok(None),
     }

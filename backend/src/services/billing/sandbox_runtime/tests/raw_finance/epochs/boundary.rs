@@ -242,16 +242,18 @@ async fn raw_debit_startup_samples_the_latest_effective_epoch_and_prepaid_policy
         .await
         .unwrap();
     let before = SettlementState::capture(&f).await;
-    assert!(matches!(
-        stream.billing.prepare_sandbox_usage_debit().await,
-        Err(Error::Unavailable)
-    ));
+    assert_eq!(
+        stream.billing.check_sandbox_usage_debit().await,
+        Err(sandbox_usage::DebitCheck::Retry(
+            "effective policy or payer"
+        ))
+    );
     before.assert_unchanged(&f).await;
     policies
         .update_one(modern, doc! {"$set":{"schema_version":1_i32}})
         .await
         .unwrap();
-    stream.billing.prepare_sandbox_usage_debit().await.unwrap();
+    stream.billing.check_sandbox_usage_debit().await.unwrap();
     before.assert_unchanged(&f).await;
     f.db.drop().await.unwrap();
 }

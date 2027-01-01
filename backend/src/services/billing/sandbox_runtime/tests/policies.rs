@@ -296,7 +296,216 @@ async fn listing_a_stream_later_never_bills_its_earlier_usage() {
 }
 
 #[tokio::test]
-async fn debit_starts_with_an_unreadable_payer_and_retries_held_usage_once() {
+async fn debit_waits_for_startup_checks_without_touching_usage_then_charges_once() {
+    use super::raw_finance::{hold_trace::HoldTrace, settlement_assertions::SettlementState};
+    use super::raw_readiness::set_activation_lead;
+    use crate::services::billing::reconcile::SANDBOX_APPLICATION_INTERVAL;
+    use tokio::time::Instant;
+    use tracing::instrument::WithSubscriber;
+
+    for (case, reason) in [
+        ("payer", "payer selection or low limit"),
+        ("limit", "payer selection or low limit"),
+        ("recheck", "payer or buffer recheck"),
+        ("inactive", "catalog service"),
+        ("replaced", "effective policy or payer"),
+        ("provider", "provider wallet"),
+        ("cutoff", "fleet activation or epoch cutoff"),
+    ] {
+        let mut p = Policies::new(&format!("sandbox_debit_{case}")).await;
+        let mut input = p.input().await;
+        input.buffer_credits = Credits::from_whole(5);
+        p.publish(&input).await.unwrap();
+        if case == "recheck" {
+            // The first read sees a smaller current buffer. The second read
+            // also has to cover the last epoch in this producer namespace.
+            let next = p.input().await;
+            p.publish(&next).await.unwrap();
+            p.set_start(2, 3000).await;
+            p.f.db
+                .collection::<Document>(POLICY_EPOCHS)
+                .update_one(
+                    doc! {"effective_at_ms":3000_i64},
+                    doc! {"$set":{"producer_namespace":"other-producer"}},
+                )
+                .await
+                .unwrap();
+        }
+        p.set_start(1, 1000).await;
+        let id = p.submit_usage().await;
+        let db = &p.f.db;
+        let settings = db.collection::<Document>(SETTINGS);
+        let saved = settings.find_one(doc! {}).await.unwrap().unwrap();
+        let services = db.collection::<Document>("downstream_services");
+        let original = services
+            .find_one(doc! {"_id":&p.f.service.id})
+            .await
+            .unwrap()
+            .unwrap();
+        let replacement = Uuid::new_v4().to_string();
+        set_activation_lead(&p.f, if case == "cutoff" { 599_999 } else { 600_000 }).await;
+        match case {
+            "payer" => {
+                settings
+                    .update_one(doc! {}, doc! {"$unset":{"selected_policy_id":""}})
+                    .await
+                    .unwrap();
+            }
+            "limit" | "recheck" => {
+                settings
+                    .update_one(
+                        doc! {},
+                        doc! {"$set":{"standing_low_limit_credits":Credits::from_whole(1)}},
+                    )
+                    .await
+                    .unwrap();
+            }
+            "inactive" => {
+                services
+                    .update_one(
+                        doc! {"_id":&p.f.service.id},
+                        doc! {"$set":{"is_active":false}},
+                    )
+                    .await
+                    .unwrap();
+            }
+            "replaced" => {
+                let mut other = original.clone();
+                other.insert("_id", &replacement);
+                services
+                    .delete_one(doc! {"_id":&p.f.service.id})
+                    .await
+                    .unwrap();
+                services.insert_one(other).await.unwrap();
+            }
+            "provider" => p.f.provider.available.store(false, Ordering::SeqCst),
+            "cutoff" => (),
+            _ => unreachable!(),
+        }
+
+        let events = db.collection::<Document>(EVENTS);
+        let receipts = || async {
+            events
+                .find(doc! {})
+                .sort(doc! {"_id":1})
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+        };
+        let pending = receipts().await;
+        let before = SettlementState::capture(&p.f).await;
+        let trace = HoldTrace::default();
+        let worker = p.billing.reconciler();
+        let pass = || {
+            worker
+                .run_application_for_test()
+                .with_subscriber(trace.subscriber())
+        };
+        let retry = &p.billing.sandbox_debit_retry;
+        let started = Instant::now();
+        p.billing
+            .prepare_sandbox_usage_debit()
+            .with_subscriber(trace.subscriber())
+            .await
+            .unwrap();
+        assert!(
+            retry.lock().await.unwrap() >= started + SANDBOX_APPLICATION_INTERVAL,
+            "{case}"
+        );
+
+        // Move only the deadline, leaving the worker, MongoDB clock and
+        // event retry times alone. One failed pass must schedule the next.
+        *retry.lock().await = Some(Instant::now());
+        let checked = Instant::now();
+        pass().await.unwrap();
+        assert!(
+            retry.lock().await.unwrap() >= checked + SANDBOX_APPLICATION_INTERVAL,
+            "{case}"
+        );
+        assert_eq!(pending, receipts().await, "{case}");
+        before.assert_unchanged(&p.f).await;
+        assert_eq!(p.f.provider.attempts.load(Ordering::SeqCst), 0);
+
+        match case {
+            "payer" | "limit" | "recheck" => {
+                settings.replace_one(doc! {}, saved).await.unwrap();
+            }
+            "inactive" => {
+                services
+                    .replace_one(doc! {"_id":&p.f.service.id}, original)
+                    .await
+                    .unwrap();
+            }
+            "replaced" => {
+                services
+                    .delete_one(doc! {"_id":&replacement})
+                    .await
+                    .unwrap();
+                services.insert_one(original).await.unwrap();
+            }
+            "provider" => p.f.provider.available.store(true, Ordering::SeqCst),
+            "cutoff" => set_activation_lead(&p.f, 600_000).await,
+            _ => unreachable!(),
+        }
+        *retry.lock().await = Some(Instant::now() + std::time::Duration::from_secs(60));
+        pass().await.unwrap();
+        assert_eq!(pending, receipts().await, "{case}");
+        before.assert_unchanged(&p.f).await;
+
+        *retry.lock().await = Some(Instant::now());
+        pass().await.unwrap();
+        assert!(retry.lock().await.is_none(), "{case}");
+        assert_eq!(
+            raw_event_status(&db.collection(EVENTS), &id)
+                .await
+                .financial_status,
+            FinancialStatus::Applied
+        );
+        pass().await.unwrap();
+        trace.assert_debit_transitions(reason);
+        assert_eq!(p.f.provider.attempts.load(Ordering::SeqCst), 2, "{case}");
+        assert_eq!(p.f.provider.events.lock().unwrap().len(), 2, "{case}");
+        assert_eq!(
+            db.collection::<Document>(APPLICATIONS)
+                .count_documents(doc! {})
+                .await
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            wallet(&p.f).await.pending_lago_debits.pico(),
+            12_560_000,
+            "{case}"
+        );
+        db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn debit_rejects_invalid_process_configuration_before_any_provider_call() {
+    let p = Policies::new("sandbox_debit_config").await;
+    for case in ["fail_closed", "client", "namespace"] {
+        let mut billing = p.billing.clone();
+        match case {
+            "fail_closed" => Arc::make_mut(&mut billing.config).billing_fail_closed = true,
+            "client" => billing.lago = None,
+            "namespace" => Arc::make_mut(&mut billing.config).sandbox_usage.namespace = None,
+            _ => unreachable!(),
+        }
+        assert!(
+            billing.prepare_sandbox_usage_debit().await.is_err(),
+            "{case}"
+        );
+        assert!(billing.sandbox_debit_retry.lock().await.is_none());
+    }
+    assert_eq!(p.f.provider.wallet_checks.load(Ordering::SeqCst), 0);
+    p.f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn debit_holds_each_fact_if_the_payer_disappears_after_startup() {
     let mut p = Policies::new("sandbox_policy_recovery").await;
     p.publish(&p.input().await).await.unwrap();
     let mut next = p.input().await;
@@ -305,6 +514,9 @@ async fn debit_starts_with_an_unreadable_payer_and_retries_held_usage_once() {
     p.set_start(1, 1000).await;
     p.set_start(2, 3000).await;
     let id = p.submit_usage().await;
+    super::raw_readiness::set_activation_lead(&p.f, 600_000).await;
+    p.billing.prepare_sandbox_usage_debit().await.unwrap();
+    assert!(p.billing.sandbox_debit_retry.lock().await.is_none());
     let db = &p.f.db;
     let settings = db.collection::<Document>(SETTINGS);
     let selected = p.settings().await.selected_policy_id.unwrap();
@@ -313,15 +525,6 @@ async fn debit_starts_with_an_unreadable_payer_and_retries_held_usage_once() {
         .await
         .unwrap();
 
-    // The cutoff and provider proof are still mandatory.
-    super::raw_readiness::set_activation_lead(&p.f, 599_999).await;
-    assert!(p.billing.prepare_sandbox_usage_debit().await.is_err());
-    super::raw_readiness::set_activation_lead(&p.f, 600_000).await;
-    p.f.provider.available.store(false, Ordering::SeqCst);
-    assert!(p.billing.prepare_sandbox_usage_debit().await.is_err());
-    p.f.provider.available.store(true, Ordering::SeqCst);
-    p.billing.prepare_sandbox_usage_debit().await.unwrap();
-    assert!(p.billing.sandbox_payer_unavailable.load(Ordering::Relaxed));
     let events = db.collection::<EventRecord>(EVENTS);
     let applications = db.collection::<Document>(APPLICATIONS);
     let before = wallet(&p.f).await.pending_lago_debits;
@@ -338,9 +541,6 @@ async fn debit_starts_with_an_unreadable_payer_and_retries_held_usage_once() {
             "selected_policy_id":&selected,"standing_low_limit_credits":Credits::from_whole(limit)
         }}).await.unwrap();
         retry_raw_event(&p.f, &id).await;
-        if limit == 1 {
-            p.billing.prepare_sandbox_usage_debit().await.unwrap();
-        }
     }
     assert!(p.billing.apply_sandbox_usage().await.unwrap());
     assert!(!p.billing.apply_sandbox_usage().await.unwrap());
@@ -353,15 +553,7 @@ async fn debit_starts_with_an_unreadable_payer_and_retries_held_usage_once() {
         wallet(&p.f).await.pending_lago_debits.pico() - before.pico(),
         12_560_000
     );
-    assert_eq!(
-        p.billing
-            .observe_sandbox_payer(&p.f.service.id)
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(p.f.owner.as_str())
-    );
-    assert!(!p.billing.sandbox_payer_unavailable.load(Ordering::Relaxed));
+    assert!(p.billing.sandbox_debit_retry.lock().await.is_none());
     db.drop().await.unwrap();
 }
 

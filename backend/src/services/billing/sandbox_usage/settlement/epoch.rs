@@ -170,47 +170,24 @@ pub(super) async fn readiness_sample(
     db: &Database,
     service_id: &str,
     namespace: &str,
-    payer: Option<&str>,
+    payer: &str,
 ) -> Result<PolicyEpoch, Error> {
-    let Some(active_since) =
-        security_readiness_service::sandbox_finance_active_since(db, None).await?
-    else {
-        tracing::error!(
-            "Sandbox debit startup refused because raw finance v5 activation is missing"
-        );
-        return Err(Error::Unavailable);
-    };
+    let active_since = security_readiness_service::sandbox_finance_active_since(db, None)
+        .await?
+        .ok_or(Error::Unavailable)?;
     // A change of producer does not restart the account's pricing timeline.
-    // Without a selection, check the one published timeline and its wallet.
-    // This sample only establishes readiness. It grants no debit authority.
-    let mut timeline = doc! {"service_id":service_id};
-    if let Some(account) = payer {
-        timeline.insert("account_ref", account);
-    }
+    let timeline = doc! {"account_ref":payer,"service_id":service_id};
     let first = find_epoch(db, timeline, doc! {"effective_at_ms":1}, None)
         .await?
         .ok_or(Error::Unavailable)?;
-    if payer.is_none()
-        && db
-            .collection::<Document>(POLICY_EPOCHS)
-            .find_one(doc! {"service_id":service_id,"account_ref":{"$ne":&first.account_ref}})
-            .projection(doc! {"_id":1})
-            .await?
-            .is_some()
-    {
-        return Err(Error::Unavailable);
-    }
     let earliest_ms = (active_since + ACTIVATION_NOTICE).timestamp_millis();
     if first.effective_at_ms < earliest_ms {
-        tracing::error!(
-            "Sandbox debit startup refused because the first epoch precedes the ten-minute cutoff after raw finance v5 activation"
-        );
         return Err(Error::Unavailable);
     }
     find_epoch(
         db,
         doc! {
-            "service_id":service_id,"producer_namespace":namespace,"account_ref":&first.account_ref,
+            "service_id":service_id,"producer_namespace":namespace,"account_ref":payer,
             "effective_at_ms":{"$lte":DateTime::now().timestamp_millis()},
         },
         doc! {"effective_at_ms":-1},

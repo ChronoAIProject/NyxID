@@ -166,18 +166,8 @@ impl Worker {
     ) -> Result<(), Error> {
         let mut binding = match billing.available_standing_binding().await {
             Ok(Some(binding)) => binding,
-            Ok(None) => {
+            Ok(None) | Err(Error::Disabled) => {
                 self.spend.clear();
-                return Ok(());
-            }
-            Err(Error::Disabled) => {
-                self.spend.clear();
-                // Debit can run before a standing receiver is configured.
-                // Observe recovery even when there is no new usage.
-                if billing.config.sandbox_usage.debit_enabled() {
-                    let service = sandbox_settings::resolve_service(&billing.db).await?;
-                    let _ = billing.observe_sandbox_payer(&service.id).await?;
-                }
                 return Ok(());
             }
             Err(error) => return Err(error),

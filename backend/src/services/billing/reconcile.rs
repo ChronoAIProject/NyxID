@@ -70,6 +70,7 @@ pub struct BillingReconciler {
     lago: Option<Arc<dyn LagoApi>>,
     config: Arc<AppConfig>,
     stripe: Option<super::stripe::Stripe>,
+    sandbox_debit_retry: Arc<tokio::sync::Mutex<Option<tokio::time::Instant>>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -192,12 +193,24 @@ impl BillingReconciler {
             lago,
             config,
             stripe: None,
+            sandbox_debit_retry: Arc::default(),
         }
     }
 
-    pub(super) fn with_stripe(mut self, stripe: Option<super::stripe::Stripe>) -> Self {
-        self.stripe = stripe;
+    pub(super) fn with_runtime(mut self, billing: &super::BillingService) -> Self {
+        self.stripe = billing.stripe.clone();
+        self.sandbox_debit_retry = billing.sandbox_debit_retry.clone();
         self
+    }
+
+    #[cfg(test)]
+    pub(super) async fn run_application_for_test(&self) -> AppResult<ReconcileStats> {
+        Box::pin(self.run_leased(
+            cluster_lease_runtime(),
+            &crate::services::shutdown::process(),
+            true,
+        ))
+        .await
     }
 
     #[cfg(test)]
@@ -322,14 +335,19 @@ impl BillingReconciler {
         if !self.config.billing_enabled || !self.config.sandbox_usage.debit_enabled() {
             return Ok(stats);
         }
+        let mut billing = super::BillingService::new(self.db.clone(), self.config.clone());
+        billing.lago = self.lago.clone();
+        billing.sandbox_debit_retry = self.sandbox_debit_retry.clone();
+        // A failed startup check must not select, hold or advance any event.
+        if !billing.sandbox_debit_ready().await {
+            return Ok(stats);
+        }
         if !report.observe(
             "exact_readiness",
             super::exact_migration::ready(&self.db).await,
         )? {
             return Ok(stats);
         }
-        let mut billing = super::BillingService::new(self.db.clone(), self.config.clone());
-        billing.lago = self.lago.clone();
         let mut deferred = false;
         let mut worked = false;
         let mut pass = super::sandbox_usage::ApplicationPass::default();
@@ -826,7 +844,9 @@ impl BillingReconciler {
         }
         let cutoff = Utc::now() - Duration::seconds(PUSH_GRACE_SECS);
         let mut allow_raw = false;
-        if self.config.sandbox_usage.debit_enabled() {
+        if self.config.sandbox_usage.debit_enabled()
+            && self.sandbox_debit_retry.lock().await.is_none()
+        {
             match fleet::require_raw_financial_fleet(&self.db).await {
                 Ok(()) => allow_raw = true,
                 Err(error) => {
@@ -1086,7 +1106,8 @@ impl BillingReconciler {
     }
 }
 
-const SANDBOX_APPLICATION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+pub(super) const SANDBOX_APPLICATION_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(1);
 
 #[cfg(test)]
 tokio::task_local! {

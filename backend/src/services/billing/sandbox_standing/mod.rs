@@ -107,7 +107,7 @@ impl BillingService {
         sandbox_usage::schema::require_standing_ready(&self.db).await?;
         exact_migration::require_ready(&self.db).await?;
         let payer = if config.debit_enabled() {
-            let Some(payer) = self.observe_sandbox_payer(&service.id).await? else {
+            let Some(payer) = sandbox_usage::debit_payer(&self.db, &service.id, None).await? else {
                 return Ok(None);
             };
             Some(payer)
@@ -295,7 +295,8 @@ impl Binding {
             && sandbox_usage::debit_payer(db, &self.service, Some(&mut *tx))
                 .await
                 .map_err(|_| unknown())?
-                != *expected
+                .as_ref()
+                != Some(expected)
         {
             return Err(unknown());
         }
