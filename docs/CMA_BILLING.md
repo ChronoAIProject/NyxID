@@ -1144,10 +1144,11 @@ pauses debit at startup, even if a later epoch uses a new producer namespace.
 2. Only then [publish the first policy](#publishing-a-usage-policy), which
    selects the first payer. Set its effective time at or after v5 `active_since` plus ten minutes.
    Round up to a whole second if needed.
-3. Wait until the epoch is effective. Confirm in the deployment that every
-   server runs a version with v5, because an old server that publishes nothing
-   does not appear in the report. With the payer selected and the low
-   limit covering the prepaid buffer, enable debit on every server.
+3. Wait until the epoch is effective. Confirm in the deployment's list of
+   servers that every one runs a version with v5, because an old server that
+   publishes nothing does not appear in the report. Repeat this after every
+   rollback. With the payer selected and the low limit covering the prepaid
+   buffer, enable debit on every server.
 4. Set the standing receiver only once debit is active everywhere.
 
 The first raw financial transaction writes the permanent
@@ -1158,7 +1159,8 @@ below the financial floor.
 Raw activation requires verified enforcement by the reviewed release controller.
 The controller must run the primary, majority-read
 `scripts/mongodb/check-sandbox-usage-rollback.js` preflight before replacing
-any image with a candidate that lacks v5, including v4. This
+any image with a candidate that lacks v5, including v4. Disable debit on every
+server first. This
 includes automatic rollback and manual recovery. The controller uses reviewed
 candidate-build capability evidence and serializes this decision with raw
 financial activation. The preflight refuses on any durable financial floor, raw

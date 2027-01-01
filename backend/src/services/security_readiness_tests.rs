@@ -583,6 +583,7 @@ fn sandbox_finance_follows_the_declaration_or_needs_separate_names() {
         }
         assert!(!open(&a, &rows), "declared case {change}");
     }
+    assert!(!open(&server("a", "a1", &names, false), &plain));
     assert!(!open(&server("a", "a1", &names, true), &plain));
     assert!(!open(&server("a", "a1", &[], true), &plain));
 
