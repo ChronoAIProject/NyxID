@@ -806,10 +806,14 @@ independently of the scan. [Sandbox delivery and wallet publication](CMA_BILLING
 
 Wait for the [v5 fleet check](SECURITY_ROLLOUT_READINESS.md#reading-the-report)
 before selecting the first payer or publishing the first priced epoch. A fleet
-without a declared roster needs `serving_ready=true` and separate server names.
+without any declaration needs `serving_ready=true` and separate server names.
+Once one server declares a roster or a drain, `ready=true` and `activated=true`
+are required. A server that sets only `SECURITY_ROLLOUT_DRAINED=true` keeps
+finance closed even with separate names, so check both
+`SECURITY_ROLLOUT_REPLICAS` and `SECURITY_ROLLOUT_DRAINED` on every server.
 The effective time must be at least ten minutes after v5 `active_since`. Keep
 debit off until then, and until the deployment shows v5 on every server. A v4
-activation cannot satisfy this check. Run the rollback preflight
+activation cannot satisfy this check. Each delivery to the provider repeats it. Run the rollback preflight
 for every candidate without v5, including v4.
 
 Set the standing receiver only after raw debit is active on every server

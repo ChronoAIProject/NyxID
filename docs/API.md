@@ -9118,7 +9118,12 @@ Returns a map keyed by security capability. Each report includes `ready`,
 capability. Missing, duplicate, stale, unsupported or differently configured
 serving processes block strict rollout readiness (`ready` keeps its meaning).
 For `billing:sandbox-raw-finance-v5`, `missing_or_duplicate_replica` also names
-live servers that share a name without any declared roster.
+live servers that share a name without any declared roster. `serving_ready` alone
+does not open raw Sandbox finance: a fleet without any declaration also needs
+separate server names, and a declared roster or drain requires `ready`. The report
+does not show a drain that only some servers declare, so check both
+`SECURITY_ROLLOUT_REPLICAS` and `SECURITY_ROLLOUT_DRAINED` on every server. See
+[Entry points and what requires a clean roster](SECURITY_ROLLOUT_READINESS.md#entry-points-and-what-requires-a-clean-roster).
 Additive `activated` / `active_since` show durable capability activation;
 `serving_ready`, `serving_with_roster_warnings`, `roster_warnings` and
 `serving_blockers` explain continued serving separately. An activated capability

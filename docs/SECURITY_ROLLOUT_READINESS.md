@@ -232,6 +232,7 @@ and missing declared names can converge after the settle period.
 - `report`: diagnostics expose both states. The heartbeat alone writes evidence.
 - `billing:sandbox-raw-finance-v5` gates cursor rotation, shadow settlement,
   financial application, delivery and marked-wallet balance publication.
+  Delivery reads the fleet again in the transaction that claims each send.
   A fleet without any declaration requires `serving_ready=true` and a separate
   name for each live server. Once one live server declares a roster or a drain,
   the strict report applies to all: `ready=true` and `activated=true`, including
@@ -242,9 +243,10 @@ and missing declared names can converge after the settle period.
   A live v4 replica or duplicate replica name blocks v5 finance. A stored v4
   activation grants no v5 authority. Keep raw debit disabled through the
   rollout. Observation cannot show an old server that publishes nothing.
-  Without a drain declaration, an operator confirms in the deployment that
-  every server runs a version with v5 before enabling debit. Wait for v5
-  finance to be open before selecting the first
+  Without a drain declaration, an operator confirms in the deployment's list of
+  servers that every one runs a version with v5, before enabling debit and again
+  after a rollback. Before a rollback to a version without v5, disable debit on
+  every server first. Wait for v5 finance to be open before selecting the first
   payer. The first priced epoch starts at least ten minutes after v5
   `active_since`. Every candidate without v5, including v4, requires the
   rollback preflight.
