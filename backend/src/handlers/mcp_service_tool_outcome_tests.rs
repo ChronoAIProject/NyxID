@@ -612,6 +612,11 @@ async fn distinguishes_transport_unreachable_from_transport_unknown() {
     assert_eq!(outcome_u["connection_id"], unreachable_conn);
     let activity_u = last_active_activity_json(&f_unreachable).await;
     assert_eq!(&activity_u["service_outcome"], outcome_u);
+    let unsent = program_call(&f_unreachable, &auth_u, "cma__get_api_v1_agents", "{}").await;
+    assert!(matches!(unsent.disposition, program::Disposition::NotSent));
+    let inner = last_active_activity_json(&f_unreachable).await;
+    assert_ne!(inner["id"], activity_u["id"]);
+    assert_eq!(&inner["service_outcome"], outcome_u);
 
     // 2. Post-dispatch unknown (accepts TCP, reads HTTP request, drops before sending status line)
     let drop_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3111,6 +3116,8 @@ pub(crate) mod programs_tests {
         assert_eq!(single["isError"], true, "{single}");
         let reason = single["content"][0]["text"].as_str().unwrap();
         assert!(!reason.is_empty());
+        let ordinary = last_active_activity_json(f).await;
+        assert!(ordinary["service_outcome"]["stage"].is_string());
         let args = json!({"code":format!(
             "try {{ return await nyx.call('{name}',{input}) }} catch(e) {{ return [e.code,e.message] }}"
         )});
@@ -3121,6 +3128,9 @@ pub(crate) mod programs_tests {
             "{refused}"
         );
         assert_eq!(refused["changes"], 0);
+        let inner = last_active_activity_json(f).await;
+        assert_ne!(inner["id"], ordinary["id"]);
+        assert_eq!(inner["service_outcome"], ordinary["service_outcome"]);
         args
     }
 

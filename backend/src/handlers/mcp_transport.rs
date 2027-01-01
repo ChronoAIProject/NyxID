@@ -645,7 +645,7 @@ fn execution_error_service_outcome(
                 connection_id,
             ))
         }
-        Err(error) => {
+        Ok(mcp_service::McpToolExecutionOutcome::ProgramPreDispatchError(error)) | Err(error) => {
             let (stage, code) = sto::classify_app_error(error);
             Some(sto::build(
                 stage,

@@ -887,7 +887,9 @@ their own retention rules.
 Record the outer activity once per request with the label `nyx__run_code`,
 including requests wrapped in `nyx__call_tool`. Preserve service outcomes
 on retry refusals. Record ordinary activity once per real inner invocation,
-including its own label and any refusal. A replay uses the original progress evidence.
+including its own label and any refusal. A proven pre-dispatch refusal keeps
+the same [service outcome](chat/08-nyxagent-engine.md#service-tool-outcomes)
+stage and error code as a direct call. A replay uses the original progress evidence.
 A completed activity requires `ToolOutcome::Completed` and HTTP success.
 A linked decision describes a wait separately.
 
