@@ -990,3 +990,51 @@ async fn app_cutoff_includes_equal_timestamp_across_reactivation_and_cleanup_pag
     f.active(0).await;
     f.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_full_rule_can_be_edited_during_overlap_but_not_expanded_to_an_unrelated_key() {
+    use crate::models::service_approval_config::ApprovalRule;
+    let f = Fixture::new().await;
+    let mut ids = vec![f.old.id.clone()];
+    for _ in 0..20 {
+        ids.push(
+            create_api_key(
+                &f.db, &f.user, "other", "proxy", None, None, None, None, None, None, None, None,
+                None, None, None,
+            )
+            .await
+            .unwrap()
+            .id,
+        );
+    }
+    let unrelated = ids.pop().unwrap();
+    let rule: ApprovalRule =
+        serde_json::from_value(json!({"effect":"deny","resource_pattern":"*","api_key_ids":ids}))
+            .unwrap();
+    async fn save(f: &Fixture, rule: ApprovalRule) -> AppResult<()> {
+        approval_service::set_service_approval_config(
+            &f.db,
+            &f.user,
+            &f.service,
+            "test",
+            Some(true),
+            None,
+            Some(&[rule]),
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+    save(&f, rule.clone()).await.unwrap();
+    let (next, _) = issued(f.renew(1).await);
+    let mut changed = rule;
+    changed.api_key_ids.push(next);
+    changed.methods = vec!["POST".into()];
+    save(&f, changed.clone()).await.unwrap();
+    changed.api_key_ids.push(unrelated);
+    assert!(matches!(
+        save(&f, changed).await,
+        Err(AppError::ValidationError(_))
+    ));
+    f.db.drop().await.unwrap();
+}

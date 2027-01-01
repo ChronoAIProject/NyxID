@@ -334,6 +334,9 @@ pub struct AllowedNodeInfo {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct CreatedByApp {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub predecessor_id: Option<String>,
     pub client_id: String,
     pub name: String,
 }
@@ -583,6 +586,7 @@ async fn enrich_api_keys_batch(
     use crate::handlers::user_services_handler::CredentialSourceResponse;
 
     let mut app_names = HashMap::new();
+    let mut enabled = HashSet::new();
     let mut confirmed = HashSet::new();
     let mut clients = HashSet::new();
     let mut slots = Vec::new();
@@ -598,10 +602,15 @@ async fn enrich_api_keys_batch(
             .db
             .collection::<Document>(crate::models::oauth_client::COLLECTION_NAME)
             .find(doc! {"_id":{"$in":clients.into_iter().collect::<Vec<_>>()}})
-            .projection(doc! {"client_name":1})
+            .projection(doc! {"client_name":1,"client_key_renewal_enabled":1,"is_active":1})
             .await?;
         while let Some(row) = names.try_next().await? {
             if let (Ok(id), Ok(name)) = (row.get_str("_id"), row.get_str("client_name")) {
+                if matches!(row.get_bool("client_key_renewal_enabled"), Ok(true))
+                    && matches!(row.get_bool("is_active"), Ok(true))
+                {
+                    enabled.insert(id.to_owned());
+                }
                 app_names.insert(id.to_owned(), name.to_owned());
             }
         }
@@ -800,6 +809,7 @@ async fn enrich_api_keys_batch(
 
             ApiKeyResponse {
                 created_by_app: key.client_ownership.as_ref().map(|app| CreatedByApp {
+                    predecessor_id: app.predecessor_id.clone(),
                     client_id: app.client_id.clone(),
                     name: app_names
                         .get(&app.client_id)
@@ -810,7 +820,10 @@ async fn enrich_api_keys_batch(
                     .client_ownership
                     .as_ref()
                     .filter(|app| {
-                        key.is_active && app.ended_at.is_none() && !confirmed.contains(&key.id)
+                        key.is_active
+                            && enabled.contains(&app.client_id)
+                            && app.ended_at.is_none()
+                            && !confirmed.contains(&key.id)
                     })
                     .and(key.expires_at)
                     .map(|expiry| (expiry + key_service::client_keys::WINDOW).to_rfc3339()),

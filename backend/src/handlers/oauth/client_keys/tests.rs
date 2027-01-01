@@ -190,6 +190,30 @@ async fn creation_by_another_app_preserves_both_ids_and_shows_secret_once() {
     )
     .await;
     let next = renewed["key_id"].as_str().unwrap().to_string();
+    f.db.collection::<OauthClient>(CLIENTS)
+        .update_one(
+            doc! {"_id":&f.client.id},
+            doc! {"$set":{"client_key_renewal_enabled":false}},
+        )
+        .await
+        .unwrap();
+    let auth = AuthUser::personal_key_token(&state, &token).await.unwrap();
+    let Json(row) =
+        crate::handlers::api_keys::get_key(State(state.clone()), auth, Path(next.clone()))
+            .await
+            .unwrap();
+    assert_eq!(
+        row.created_by_app.unwrap().predecessor_id.as_deref(),
+        Some(id)
+    );
+    assert!(row.renewable_until.is_none());
+    f.db.collection::<OauthClient>(CLIENTS)
+        .update_one(
+            doc! {"_id":&f.client.id},
+            doc! {"$set":{"client_key_renewal_enabled":true}},
+        )
+        .await
+        .unwrap();
     read(
         confirm(State(state.clone()), headers(&f), Path(next.clone())).await,
         StatusCode::OK,

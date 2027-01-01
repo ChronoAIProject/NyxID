@@ -3686,10 +3686,15 @@ async fn fence_rule_memberships_in_session(
     db: &Database,
     owner: &str,
     service_id: &str,
-    ids: &[&str],
+    rules: &[ApprovalRule],
     session: &mut ClientSession,
     #[cfg(test)] collision_hook: Option<&super::api_key_mutation_service::TransactionCollisionHook>,
 ) -> AppResult<()> {
+    let ids: HashSet<&str> = rules
+        .iter()
+        .flat_map(|rule| rule.api_key_ids.iter().map(String::as_str))
+        .collect();
+    let ids: Vec<&str> = ids.into_iter().collect();
     if ids.is_empty() {
         return Ok(());
     }
@@ -3709,7 +3714,7 @@ async fn fence_rule_memberships_in_session(
     super::erasure_admission::fence_in_session(db, owner, session).await?;
     let keys = db.collection::<Document>(crate::models::api_key::COLLECTION_NAME);
     if keys
-        .find_one(doc! {"user_id": owner, "rotation_predecessor_id": {"$in": ids}})
+        .find_one(doc! {"user_id": owner, "rotation_predecessor_id": {"$in": &ids}})
         .session(&mut *session)
         .await?
         .is_some()
@@ -3717,6 +3722,30 @@ async fn fence_rule_memberships_in_session(
         return Err(AppError::Conflict(
             "An approval rule API key was rotated; reload before saving".into(),
         ));
+    }
+    if rules
+        .iter()
+        .any(|rule| rule.api_key_ids.len() > approval_policy::MAX_RULE_API_KEYS)
+    {
+        let mut parents = std::collections::HashMap::new();
+        let mut cursor = keys
+            .find(doc! {
+                "_id":{"$in":&ids}, "user_id":owner, "is_active":true,
+                "client_ownership.predecessor_id":{"$type":"string"},
+            })
+            .projection(doc! {"client_ownership.predecessor_id":1})
+            .session(&mut *session)
+            .await?;
+        while let Some(row) = cursor.next(session).await.transpose()? {
+            let invalid = |_| AppError::Internal("Invalid approval key lineage".into());
+            let id = row.get_str("_id").map_err(invalid)?;
+            let old = row
+                .get_document("client_ownership")
+                .and_then(|own| own.get_str("predecessor_id"))
+                .map_err(invalid)?;
+            parents.insert(id.to_owned(), old.to_owned());
+        }
+        approval_policy::validate_key_limit(rules, &parents).map_err(AppError::ValidationError)?;
     }
     let previous: HashSet<&str> = current
         .iter()
@@ -3876,11 +3905,6 @@ pub(crate) async fn set_config_with_options(
         set.extend(newer);
     }
     let update = doc! { "$set": set, "$setOnInsert": set_on_insert };
-    let ids: HashSet<&str> = rules
-        .iter()
-        .flat_map(|rule| rule.api_key_ids.iter().map(String::as_str))
-        .collect();
-    let ids: Vec<&str> = ids.into_iter().collect();
     let mut write_filter = filter.clone();
     // Two audited creators that observed absence must contend for the unique
     // owner/service key even if a transaction body is retried after a conflict.
@@ -3920,7 +3944,7 @@ pub(crate) async fn set_config_with_options(
             legacy,
             user_id,
             service_id,
-            &ids,
+            &rules,
             &options,
         );
         let result = super::service_history::transaction::run_send(
@@ -3937,7 +3961,7 @@ pub(crate) async fn set_config_with_options(
                 legacy,
                 owner,
                 service_id,
-                ids,
+                rules,
                 _options,
             )| {
                 Box::pin(async move {
@@ -3946,7 +3970,7 @@ pub(crate) async fn set_config_with_options(
                             source_db,
                             owner,
                             service_id,
-                            ids,
+                            rules,
                             session,
                             #[cfg(test)]
                             _options.collision_hook.as_ref(),
