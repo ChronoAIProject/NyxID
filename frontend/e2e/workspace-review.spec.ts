@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import type { AssistantHttpMockHandler } from "../src/lib/assistant/assistant-http";
 
 const id = "66973522-e335-4028-98a3-ebeb9f9ee537";
 const account = {
@@ -44,7 +45,7 @@ function newWorkspace() {
 async function setup(page: Page) {
   const writes: unknown[] = [];
   const state = {
-    signedIn: true, missing: false, error: 0, closes: 0, registered: true,
+    signedIn: true, readError: 0, error: 0, closes: 0, registered: true,
     request: { ...request(), return_to: undefined as string | undefined },
     plan: plan(), team: undefined as ReturnType<typeof newWorkspace> | undefined, writes, reads: [] as string[],
   };
@@ -62,10 +63,6 @@ async function setup(page: Page) {
       return route.fulfill({ status: 204 });
     }
     if (!path.startsWith(base)) return route.fulfill({ json: {} });
-    if (state.missing) {
-      state.reads.push(path);
-      return route.fulfill({ status: 404, json: {} });
-    }
     const isPlan = path.startsWith(base + "proposals/");
     if (route.request().method() === "POST") {
       writes.push({ path, body: route.request().postDataJSON() });
@@ -73,9 +70,15 @@ async function setup(page: Page) {
       if (isPlan) return route.fulfill({ json: { ...(state.team ?? state.plan), status: "approved", confirm_team: false,
         create_ready: false, progress: { status: path.endsWith("/stop") ? "stopped" : "running",
           start_goal: false, workspace_id: null, steps: [] } } });
-      state.request.status = route.request().postDataJSON().decision === "decline" ? "declined" : "sending";
+      const sharing = ["shareSpecialist", "changeSpecialistTools"].includes(state.request.requests[0]!.operation);
+      state.request.status = route.request().postDataJSON().decision === "decline" ? "declined" : sharing ? "saved" : "sending";
+      if (sharing) {
+        Object.assign(state.request, { digest: undefined });
+        return route.fulfill({ json: { ...state.request, approved_digest: route.request().postDataJSON().digest } });
+      }
     } else {
       state.reads.push(path);
+      if (state.readError) return route.fulfill({ status: state.readError, json: {} });
     }
     return route.fulfill({ json: isPlan ? state.team ?? state.plan :
       { ...state.request, return_to: state.registered ? state.request.return_to : undefined } });
@@ -111,6 +114,128 @@ for (const [kind, choice, action, body] of [
     await expect.poll(() => state.closes).toBe(1);
   });
 }
+
+function specialistRequest(operation: string) {
+  const share = operation === "shareSpecialist";
+  return {
+    operation, workspace_name: "Design", workspace_id: "wsp_00000000000000000000000000",
+    agent_name: "editor", agent_id: "00000000-0000-4000-8000-000000000001", model: "Chat", mode: "nyxmode",
+    current: share ? null : { access: "department", tools: "read" },
+    body: { tools: "read_and_create", ...(share && { access: "owner" }) },
+  };
+}
+
+for (const operation of ["shareSpecialist", "changeSpecialistTools"]) {
+  for (const width of [480, 360]) {
+    test(`${operation} at ${width}px asks for a fresh press and waits for confirmation`, async ({ page }) => {
+      const state = await setup(page);
+      const share = operation === "shareSpecialist";
+      Object.assign(state.request, { requests: [specialistRequest(operation)] });
+      await page.setViewportSize({ width, height: 640 });
+      await page.goto(path("requests") + "?popup=1");
+      await expect(page.getByRole("heading", { name: share ? "Share a specialist" : "Change workspace tools" })).toBeVisible();
+      const article = page.getByRole("article");
+      await expect(article).toContainText(share ? "Only me" : "Only the workspace tools will change.");
+      await expect(article).toContainText("You pay for its runs.");
+      await expect(article).toContainText("assign parts of its tasks to other agents");
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      const approve = page.getByRole("button", { name: "Approve" });
+      await expect(approve).toBeDisabled();
+      await page.screenshot({ path: test.info().outputPath(`${operation}-${width}.png`), animations: "disabled" });
+      await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+      await expect(approve).toBeEnabled();
+      await expect(page.locator("[data-review-actions]")).toContainText("editor");
+      await page.screenshot({ path: test.info().outputPath(`${operation}-${width}-decision.png`), animations: "disabled" });
+      expect(state.writes).toEqual([]);
+      await approve.click();
+      await expect(page.getByText(/Saved. Waiting for the workspace/)).toBeVisible();
+      await expect.poll(() => state.closes).toBe(1);
+      expect(state.writes).toEqual([{ path: base + "requests/" + id + "/decide", body: { decision: "approve", digest: "first" } }]);
+      state.request.status = "active";
+      await expect(page.getByText("Active", { exact: true })).toBeVisible();
+    });
+  }
+}
+
+test("a private preview lets the owner switch specialists before approval", async ({ page }) => {
+  const state = await setup(page);
+  const choices = [{ id: "one", name: "editor" }, { id: "two", name: "writer" }];
+  const share = specialistRequest("shareSpecialist");
+  Object.assign(state.request, { digest: undefined, requests: [{
+    operation: share.operation, workspace_id: share.workspace_id, workspace_name: share.workspace_name,
+    body: share.body, choices,
+  }] });
+  await page.route("**/requests/*/decide", route => {
+    const input = route.request().postDataJSON();
+    state.writes.push(input);
+    const chosen = choices.find(c => c.id === input.agent_id);
+    if (chosen) Object.assign(state.request, { digest: chosen.id, requests: [{
+      ...share, agent_id: chosen.id, agent_name: chosen.name, choices,
+    }] });
+    else Object.assign(state.request, { digest: undefined, status: "saved", requests: [{
+      ...share, agent_id: choices[1]!.id, agent_name: choices[1]!.name,
+    }] });
+    return route.fulfill({ json: { ...state.request, approved_digest: input.digest } });
+  });
+  await page.setViewportSize({ width: 360, height: 640 });
+  await page.goto(path("requests") + "?popup=1");
+  const picker = page.getByRole("combobox");
+  const approve = page.getByRole("button", { name: "Approve" });
+  for (const choice of choices) {
+    await picker.selectOption(choice.id);
+    await expect(page.getByRole("heading", { name: choice.name + " · Design" })).toBeVisible();
+    await expect(picker).toHaveValue(choice.id);
+    await expect(approve).toBeDisabled();
+  }
+  await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+  await expect(approve).toBeEnabled();
+  await approve.click();
+  await expect.poll(() => state.closes).toBe(1);
+  expect(state.writes).toEqual([{ decision: "preview", agent_id: "one" },
+    { decision: "preview", agent_id: "two" }, { decision: "approve", digest: "two" }]);
+});
+
+test("a picked specialist with unverified sharing details triggers a warning", async ({ page }) => {
+  const state = await setup(page);
+  const share = specialistRequest("shareSpecialist");
+  const choices = [{ id: share.agent_id, name: share.agent_name }];
+  Object.assign(state.request, { digest: undefined, requests: [{
+    operation: share.operation, workspace_id: share.workspace_id, workspace_name: share.workspace_name,
+    body: share.body, choices,
+  }] });
+  await page.route("**/requests/*/decide", route => route.fulfill({
+    json: { ...state.request, requests: [{ ...share, choices }] },
+  }));
+  await page.goto(path("requests"));
+  const picker = page.getByRole("combobox");
+  await expect(picker).toHaveValue("");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await picker.selectOption(share.agent_id);
+  await expect(page.getByRole("heading", { name: "editor · Design" })).toBeVisible();
+  await expect(page.getByRole("alert")).toContainText("Couldn’t verify the sharing details");
+  await expect(page.getByRole("button", { name: "Approve" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Reload" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Decline" })).toBeVisible();
+});
+
+test("declining in a second window shows the saved decision without closing", async ({ page }) => {
+  const state = await setup(page);
+  await page.setViewportSize({ width: 480, height: 640 });
+  Object.assign(state.request, { requests: [specialistRequest("shareSpecialist")] });
+  await page.route("**/requests/*/decide", route => {
+    expect(route.request().postDataJSON()).toEqual({ decision: "decline" });
+    Object.assign(state.request, { status: "saved", digest: undefined });
+    return route.fulfill({ json: state.request });
+  });
+  await page.goto(path("requests") + "?popup=1");
+  const decline = page.getByRole("button", { name: "Decline" });
+  await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+  await expect(decline).toBeEnabled();
+  await decline.click();
+  await expect(page.getByText(/Saved. Waiting for the workspace/)).toBeVisible();
+  await expect(page.getByRole("article")).toBeVisible();
+  expect(state.closes).toBe(0);
+});
 
 test("sign-in resumes only the local review and mode, without deciding", async ({ page }) => {
   const state = await setup(page);
@@ -195,6 +320,26 @@ test("reviewing one card leaves unrelated pinned sessions alone", async ({ page 
 
 test.describe("phone review", () => {
   test.use({ hasTouch: true, isMobile: true, viewport: { width: 360, height: 720 } });
+  for (const [language, operation, title, tools, payer, decline] of [
+    ["zh-CN", "shareSpecialist", "共享专家", "查看和创建工作", "运行费用由你支付", "拒绝"],
+    ["zh-TW", "changeSpecialistTools", "變更工作區工具", "檢視和建立工作", "執行費用由你支付", "拒絕"],
+  ] as const) {
+    test(language + " names the specialist, tools and payer on a phone", async ({ page }) => {
+      const state = await setup(page);
+      Object.assign(state.request, { requests: [specialistRequest(operation)] });
+      await page.addInitScript(value => localStorage.setItem("nyxid.language", value), language);
+      await page.goto(path("requests"));
+      await expect(page.getByRole("heading", { name: title })).toBeVisible();
+      const article = page.getByRole("article");
+      for (const label of ["editor", tools, payer]) await expect(article).toContainText(label);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= 360)).toBe(true);
+      await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+      const button = page.getByRole("button", { name: decline, exact: true });
+      await expect(button).toBeEnabled();
+      await button.tap();
+      await expect.poll(() => state.writes).toEqual([{ path: base + "requests/" + id + "/decide", body: { decision: "decline" } }]);
+    });
+  }
   for (const [language, kind, decision, result] of [
     ["zh-CN", "requests", "拒绝", "已拒绝"],
     ["zh-TW", "plans", "拒絕", "已停止"],
@@ -218,7 +363,7 @@ test.describe("phone review", () => {
 for (const kind of ["requests", "plans"]) {
   test(kind + " hides another account’s card", async ({ page }) => {
     const state = await setup(page);
-    state.missing = true;
+    state.readError = 404;
     await page.goto(path(kind));
     await expect(page.getByRole("heading", { name: "Page not found" })).toBeVisible();
     expect(state.reads).toEqual([base + (kind === "plans" ? "proposals/" : "requests/") + id]);
@@ -228,6 +373,7 @@ for (const kind of ["requests", "plans"]) {
 
 test("expired and already decided requests never close a popup or offer a decision", async ({ page }) => {
   const state = await setup(page);
+  state.request.status = "expired";
   state.request.expires_at = new Date(Date.now() - 1).toISOString();
   await page.goto(path("requests") + "?popup=1");
   await expect(page.getByText("Expired", { exact: true })).toBeVisible();
@@ -585,5 +731,384 @@ for (const registered of [true, false]) {
       await expect(page.getByText("The return address is unavailable.")).toBeVisible();
       expect(new URL(page.url()).pathname).toBe(path("plans"));
     }
+  });
+}
+
+async function twoWindows(page: Page) {
+  const context = page.context();
+  const state = await setup(page);
+  const share = specialistRequest("shareSpecialist");
+  const choices = [{ id: "a", name: "editor" }, { id: "b", name: "writer" }];
+  const selected = (choice: typeof choices[number]) => ({ ...share, agent_id: choice.id, agent_name: choice.name });
+  const saved = { ...request(), status: "saved", digest: undefined, requests: [selected(choices[1]!)] };
+  const approved: string[] = [];
+  await context.route("**/requests/*/decide", route => {
+    const body = route.request().postDataJSON();
+    if (body.decision === "preview") {
+      const choice = choices.find(c => c.id === body.agent_id)!;
+      Object.assign(state.request, { digest: choice.id, requests: [{ ...selected(choice), choices }] });
+      return route.fulfill({ json: state.request });
+    }
+    approved.push(body.digest);
+    Object.assign(state.request, saved);
+    return route.fulfill({ json: approved.length === 1 ? { ...saved, approved_digest: body.digest } : saved });
+  });
+  await page.route("**/review-demo", route => route.fulfill({ contentType: "text/html",
+    body: `<a target="_blank" href="${path("requests")}?popup=1">Review</a>` }));
+  await page.goto("/review-demo");
+  async function choose(choice: typeof choices[number]) {
+    const opened = context.waitForEvent("page");
+    await page.getByRole("link").click();
+    const popup = await opened;
+    await popup.setViewportSize({ width: 360, height: 480 });
+    await popup.getByRole("combobox").selectOption(choice.id);
+    await expect(popup.getByRole("heading", { name: choice.name + " · Design" })).toBeVisible();
+    return popup;
+  }
+  Object.assign(state.request, { digest: undefined, requests: [{
+    operation: share.operation, workspace_id: share.workspace_id, workspace_name: share.workspace_name,
+    body: share.body, choices,
+  }] });
+  const editor = await choose(choices[0]!);
+  await editor.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+  await expect(editor.getByRole("button", { name: "Approve" })).toBeEnabled();
+  return { editor, writer: await choose(choices[1]!), approved };
+}
+
+test("a second window changing the preview sends the first back to the new details", async ({ page }) => {
+  const { editor, writer, approved } = await twoWindows(page);
+  await expect(writer.getByRole("combobox")).toHaveValue("b");
+  await expect(editor.getByRole("combobox")).not.toBeInViewport();
+  await editor.bringToFront();
+  await editor.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(editor.getByRole("combobox")).toHaveValue("b");
+  await expect(editor.getByRole("alert")).toContainText("The review has changed");
+  await expect(editor.getByRole("combobox")).toBeInViewport();
+  const approve = editor.getByRole("button", { name: "Approve" });
+  await expect(approve).toBeDisabled();
+  expect(approved).toEqual([]);
+  const actions = editor.locator("[data-review-actions]");
+  await actions.scrollIntoViewIfNeeded();
+  await expect(actions).toContainText("writer");
+  await expect(approve).toBeEnabled();
+  expect(approved).toEqual([]);
+  await approve.click();
+  await expect.poll(() => approved).toEqual(["b"]);
+});
+
+test("two windows keep the saved writer visible when the editor window also approves", async ({ page }) => {
+  const { editor, writer, approved } = await twoWindows(page);
+  const closed = writer.waitForEvent("close");
+  await writer.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+  await expect(writer.getByRole("button", { name: "Approve" })).toBeEnabled();
+  await writer.getByRole("button", { name: "Approve" }).click();
+  await expect.poll(() => approved).toEqual(["b"]);
+  await closed;
+  await editor.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+  await expect(editor.getByRole("button", { name: "Approve" })).toBeEnabled();
+  await editor.getByRole("button", { name: "Approve" }).click();
+  await expect(editor.getByText("Already decided: writer")).toBeVisible();
+  await expect(editor.getByRole("article")).toContainText("writer");
+  expect(approved).toEqual(["b", "a"]);
+  expect(editor.isClosed()).toBe(false);
+});
+
+test("focus returns to a changed setup computer before a fresh approval", async ({ page }) => {
+  const state = await setup(page);
+  const connection = {
+    operation: "putConnection", status: "not_sent", workspace_id: "team", runtime_id: { external_id: "desk" },
+    runtime: { source: "owned", id: "one", name: "Studio" }, body: { scopes: ["workspace_read"] },
+  };
+  Object.assign(state.request, { requests: [connection, ...state.request.requests] });
+  await page.setViewportSize({ width: 360, height: 640 });
+  await page.goto(path("requests") + "?popup=1");
+  const actions = page.locator("[data-review-actions]");
+  const approve = page.getByRole("button", { name: "Approve" });
+  await actions.scrollIntoViewIfNeeded();
+  await expect(approve).toBeEnabled();
+  await expect(page.getByText("Studio", { exact: true })).not.toBeInViewport();
+  connection.runtime = { source: "owned", id: "two", name: "Workshop" };
+  state.request.digest = "second";
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByText("Workshop", { exact: true })).toBeVisible();
+  await expect(page.getByRole("alert")).toContainText("The review has changed");
+  await expect(page.getByText("Workshop", { exact: true })).toBeInViewport();
+  await expect(approve).toBeDisabled();
+  await actions.scrollIntoViewIfNeeded();
+  await expect(approve).toBeEnabled();
+  expect(state.writes).toEqual([]);
+  await approve.click();
+  await expect.poll(() => state.writes).toEqual([
+    { path: base + "requests/" + id + "/decide", body: { decision: "approve", digest: "second" } },
+  ]);
+});
+
+test("focus keeps unchanged details in place but returns to a changed model", async ({ page }) => {
+  const state = await setup(page);
+  const share = specialistRequest("changeSpecialistTools");
+  Object.assign(state.request, { requests: [share] });
+  await page.setViewportSize({ width: 360, height: 640 });
+  await page.goto(path("requests"));
+  const actions = page.locator("[data-review-actions]");
+  await actions.scrollIntoViewIfNeeded();
+  const approve = page.getByRole("button", { name: "Approve" });
+  await expect(approve).toBeEnabled();
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect.poll(() => state.reads.length).toBe(2);
+  await expect(approve).toBeEnabled();
+  await expect(actions).toBeInViewport();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  share.model = "Research";
+  state.request.digest = "changed";
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByText("Model · Research")).toBeInViewport();
+  await expect(page.getByRole("alert")).toBeInViewport();
+  await expect(approve).toBeDisabled();
+  expect(state.writes).toEqual([]);
+});
+
+test("the ordinary request link requires a fresh press on settled details after a change", async ({ page }) => {
+  const state = await setup(page);
+  Object.assign(state.request, { requests: [specialistRequest("shareSpecialist")] });
+  await page.setViewportSize({ width: 480, height: 640 });
+  await page.addInitScript(() => {
+    let fixture: AssistantHttpMockHandler;
+    Object.defineProperty(window, "__nyxidAssistantHttpMock", {
+      set: (handler: AssistantHttpMockHandler) => { fixture = handler; },
+      get: (): AssistantHttpMockHandler => request =>
+        request.endpoint.includes("/workspaces/requests/") ? undefined : fixture?.(request),
+    });
+  });
+  await page.goto("/assistant/workspace-requests/" + id);
+  const approve = page.getByRole("button", { name: "Approve", exact: true });
+  await expect(approve).toBeDisabled();
+  await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+  await expect(approve).toBeEnabled();
+  await approve.evaluate(button => button.click());
+  expect(state.writes).toEqual([]);
+  state.error = 412;
+  state.request.digest = "new";
+  Object.assign(state.request.requests[0]!, { agent_name: "writer", agent_id: "b" });
+  await approve.click();
+  await expect(page.getByRole("heading", { name: "writer · Design" })).toBeVisible();
+  await expect(approve).toBeDisabled();
+  expect(state.writes).toHaveLength(1);
+  state.error = 0;
+  await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+  await expect(approve).toBeEnabled();
+  await approve.press("Space");
+  await expect.poll(() => state.writes[1]).toMatchObject({ body: { decision: "approve", digest: "new" } });
+  expect(state.closes).toBe(0);
+});
+
+test("a mixed refusal shows the saved restriction and the rejected widening", async ({ page }) => {
+  const state = await setup(page);
+  Object.assign(state.request, { status: "failed", reason_code: "registration_refused", digest: undefined, requests: [{
+    ...specialistRequest("shareSpecialist"), current: { access: "owner", tools: "read" },
+    body: { access: "workspace", tools: "off" }, retained: { access: "owner", tools: "off" },
+  }] });
+  await page.goto(path("requests") + "?popup=1");
+  const article = page.getByRole("article");
+  await expect(article).toContainText("Saved in NyxID");
+  await expect(article).toContainText("Workspace tools · Receive work only");
+  await expect(article).toContainText("Who can assign work · Only me");
+  await expect(article).toContainText("Not applied · Everyone in this workspace");
+  await expect(page.getByRole("button", { name: "Approve" })).toHaveCount(0);
+});
+
+test("a refused first share leaves the specialist unshared", async ({ page }) => {
+  const state = await setup(page);
+  Object.assign(state.request, { status: "failed", reason_code: "registration_refused", digest: undefined,
+    requests: [specialistRequest("shareSpecialist")] });
+  await page.goto(path("requests"));
+  const article = page.getByRole("article");
+  await expect(article).toContainText("Not shared with this workspace");
+  await expect(article).toContainText("Not applied");
+  await expect(article).not.toContainText("Saved in NyxID");
+});
+
+test("a paused specialist remains visible but cannot be picked among many choices", async ({ page }) => {
+  const state = await setup(page);
+  const share = specialistRequest("shareSpecialist");
+  const choices = Array.from({ length: 80 }, (_, i) => ({ id: String(i), name: "Editor " + i }));
+  Object.assign(choices[0]!, { unavailable: true });
+  Object.assign(choices[1]!, { unavailable: true, reason_code: "model_unavailable" });
+  Object.assign(state.request, { digest: undefined, requests: [{
+    operation: share.operation, workspace_id: share.workspace_id, workspace_name: share.workspace_name,
+    body: share.body, choices,
+  }] });
+  await page.setViewportSize({ width: 360, height: 640 });
+  await page.goto(path("requests"));
+  await expect(page.getByRole("option", { name: "Editor 0 (not available now)" })).toBeDisabled();
+  await expect(page.getByRole("option", { name: "Editor 1 (model unavailable)" })).toBeDisabled();
+  await expect(page.getByRole("option", { name: "Editor 79" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Approve" })).toHaveCount(0);
+  expect(state.writes).toEqual([]);
+});
+
+test("a paused named specialist explains why the review must wait", async ({ page }) => {
+  const state = await setup(page);
+  Object.assign(state.request, { digest: undefined, requests: [{
+    ...specialistRequest("changeSpecialistTools"), unavailable: true,
+  }] });
+  await page.goto(path("requests"));
+  await expect(page.getByText(/This specialist is switched off/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Approve" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Reload" })).toBeVisible();
+});
+
+test("a waiting review asks once at its deadline and again on focus", async ({ page }) => {
+  const state = await setup(page);
+  const share = specialistRequest("shareSpecialist");
+  Object.assign(state.request, { expires_at: new Date(Date.now() - 1).toISOString(), requests: [share] });
+  await page.goto(path("requests") + "?popup=1");
+  await expect.poll(() => state.reads.length).toBe(2);
+  await expect(page.getByText("Waiting for your decision")).toBeVisible();
+  await expect(page.getByText("Expired", { exact: true })).toHaveCount(0);
+  Object.assign(state.request, { status: "active", digest: undefined });
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByText("Active", { exact: true })).toBeVisible();
+  expect(state.reads).toHaveLength(3);
+  expect(state.closes).toBe(0);
+});
+
+test("a fast clock keeps checking every 30 seconds until the server expires the review", async ({ page }) => {
+  const state = await setup(page);
+  Object.assign(state.request, { expires_at: new Date(Date.now() - 60_000).toISOString(),
+    requests: [specialistRequest("shareSpecialist")] });
+  await page.clock.install();
+  await page.goto(path("requests") + "?popup=1");
+  await expect.poll(() => state.reads.length).toBe(2);
+  await expect(page.getByText("Waiting for your decision")).toBeVisible();
+  await page.clock.fastForward(30_000);
+  await expect.poll(() => state.reads.length).toBe(3);
+  await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+  await expect(page.getByRole("button", { name: "Approve" })).toBeEnabled();
+  Object.assign(state.request, { status: "expired", digest: undefined });
+  await page.clock.fastForward(30_000);
+  await expect(page.getByText("Expired", { exact: true })).toBeVisible();
+  await page.clock.fastForward(60_000);
+  expect(state.reads).toHaveLength(4);
+  expect(state.writes).toEqual([]);
+});
+
+for (const status of [404, 503]) {
+  test(`a failed deadline check (${status}) stops polling and focus checks until reload`, async ({ page }) => {
+    const state = await setup(page);
+    state.request.expires_at = new Date(Date.now() - 60_000).toISOString();
+    await page.clock.install();
+    await page.goto(path("requests"));
+    await expect.poll(() => state.reads.length).toBe(2);
+    await expect(page.getByRole("button", { name: "Approve" })).toBeEnabled();
+    state.readError = status;
+    await page.clock.fastForward(30_000);
+    const reload = page.getByRole("button", { name: "Reload" });
+    await expect(status === 404 ? page.getByRole("heading", { name: "Page not found" }) : reload).toBeVisible();
+    await page.clock.fastForward(30_000);
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event("focus"));
+      document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+    });
+    await page.clock.fastForward(30_000);
+    expect(state.reads).toHaveLength(3);
+    state.readError = 0;
+    state.request.status = "expired";
+    if (status === 404) await page.reload();
+    else await reload.click();
+    await expect(page.getByText("Expired", { exact: true })).toBeVisible();
+    expect(state.reads).toHaveLength(4);
+  });
+}
+
+test("a fast clock still allows one approval after the server confirms waiting", async ({ page }) => {
+  const state = await setup(page);
+  Object.assign(state.request, { expires_at: new Date(Date.now() - 60_000).toISOString(),
+    requests: [specialistRequest("shareSpecialist")] });
+  await page.goto(path("requests") + "?popup=1");
+  await expect.poll(() => state.reads.length).toBe(2);
+  await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+  await page.getByRole("button", { name: "Approve" }).click();
+  await expect.poll(() => state.closes).toBe(1);
+  expect(state.writes).toEqual([{ path: base + "requests/" + id + "/decide", body: { decision: "approve", digest: "first" } }]);
+});
+
+test("a focus check keeps the preview visible and replaces an unavailable pick", async ({ page }) => {
+  const state = await setup(page);
+  const share = specialistRequest("shareSpecialist");
+  const writer = { id: "b", name: "writer" };
+  const editor = { id: share.agent_id, name: share.agent_name };
+  Object.assign(state.request, { requests: [{ ...share, choices: [editor, writer] }] });
+  await page.setViewportSize({ width: 360, height: 640 });
+  await page.goto(path("requests"));
+  const approve = page.getByRole("button", { name: "Approve" });
+  await page.locator("[data-review-actions]").scrollIntoViewIfNeeded();
+  await expect(approve).toBeEnabled();
+  const scroll = await page.evaluate(() => window.scrollY);
+  let resume!: () => void;
+  const pending = new Promise<void>(resolve => { resume = resolve; });
+  await page.route("**/requests/" + id, async route => {
+    await pending;
+    await route.fulfill({ json: { ...request(), digest: undefined, requests: [{
+      operation: share.operation, workspace_id: share.workspace_id, workspace_name: share.workspace_name,
+      body: share.body, choices: [{ ...editor, unavailable: true }, writer],
+    }] } });
+  });
+  const check = page.waitForRequest("**/requests/" + id, { timeout: 5000 });
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await check;
+  await expect(approve).toBeDisabled();
+  await expect(page.getByRole("article")).toContainText("editor");
+  expect(await page.evaluate(() => window.scrollY)).toBe(scroll);
+  resume();
+  await expect(approve).toHaveCount(0);
+  await expect(page.getByRole("option", { name: /editor/ })).toBeDisabled();
+  await expect(page.getByRole("option", { name: "writer" })).toBeEnabled();
+  expect(state.writes).toEqual([]);
+});
+
+test("an ended session hides the specialist and decision controls", async ({ page }) => {
+  const state = await setup(page);
+  Object.assign(state.request, { requests: [specialistRequest("shareSpecialist")] });
+  await page.goto(path("requests") + "?popup=1");
+  await expect(page.getByRole("article")).toContainText("editor");
+  state.signedIn = false;
+  await page.evaluate(() => window.dispatchEvent(new StorageEvent("storage", { key: "nyxid:assistant-account", newValue: "" })));
+  await expect(page.getByRole("article")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Approve" })).toHaveCount(0);
+  expect(state.writes).toEqual([]);
+});
+
+test("an unknown specialist status offers no decision", async ({ page }) => {
+  const state = await setup(page);
+  Object.assign(state.request, { status: "unknown", requests: [specialistRequest("shareSpecialist")] });
+  await page.goto(path("requests"));
+  await expect(page.getByRole("alert")).toContainText("Could not load the workspace requests.");
+  await expect(page.getByRole("button", { name: "Approve" })).toHaveCount(0);
+  expect(state.writes).toEqual([]);
+});
+
+for (const [language, heading, picker, fallback, empty] of [
+  ["zh-CN", "共享专家", "选择专家", "已连接的应用", "没有可共享的专家。"],
+  ["zh-TW", "共用專家", "選擇專家", "已連線的應用程式", "沒有可共用的專家。"],
+] as const) {
+  test(language + " localizes the picker and connected app even when the list becomes empty", async ({ page }) => {
+    const state = await setup(page);
+    const share = specialistRequest("shareSpecialist");
+    const choices = [{ id: "a", name: "editor" }];
+    state.request.requester.name = "";
+    Object.assign(state.request, { digest: undefined, requests: [{
+      operation: share.operation, workspace_id: share.workspace_id, workspace_name: share.workspace_name,
+      body: share.body, choices,
+    }] });
+    await page.addInitScript(value => localStorage.setItem("nyxid.language", value), language);
+    await page.goto(path("requests"));
+    await expect(page.getByRole("heading", { name: heading })).toBeVisible();
+    await expect(page.getByRole("combobox")).toContainText(picker);
+    await expect(page.getByText(fallback, { exact: false })).toBeVisible();
+    choices.length = 0;
+    await page.reload();
+    await expect(page.getByText(empty)).toBeVisible();
+    await expect(page.getByRole("combobox")).toHaveCount(0);
+    expect(state.writes).toEqual([]);
   });
 }

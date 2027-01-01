@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub const COLLECTION_NAME: &str = "guild_shares";
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Tools {
     #[default]
@@ -28,7 +28,7 @@ pub enum Status {
 
 /// Who can start this particular agent in this workspace. Independent
 /// from tool grants and the owner's permission mode.
-#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Assignment {
     #[default]
@@ -86,7 +86,15 @@ pub struct OrganizationConsent {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct PendingRequest {
+    pub id: String,
+    pub deadline: bson::DateTime,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Share {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_request: Option<PendingRequest>,
     #[serde(rename = "_id")]
     pub id: String,
     pub user_id: String,
@@ -143,6 +151,19 @@ pub struct Share {
 }
 
 impl Share {
+    /// A pending personal edit can keep existing work waiting on the last
+    /// confirmed registration. Starting work still requires active status.
+    pub fn continues_registration(&self) -> bool {
+        self.observed_generation == Some(self.generation)
+            || (self.organization.is_none()
+                && self.pending_request.is_some()
+                && matches!(self.status, Status::Pending | Status::Retrying)
+                && self.ended_generation != Some(self.generation)
+                && self
+                    .observed_generation
+                    .is_some_and(|n| n.checked_add(1) == Some(self.generation)))
+    }
+
     pub fn owner_kind(&self) -> OwnerKind {
         match self.organization {
             Some(_) => OwnerKind::Organization,

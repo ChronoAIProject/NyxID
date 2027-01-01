@@ -389,3 +389,87 @@ async fn workspace_access_loss_after_delegation_pauses_without_canceling_parts()
         )
         .await
 }
+
+#[tokio::test]
+async fn specialist_request_waits_without_stopping_the_running_turn() {
+    for confirm in [Some(true), Some(false), None] {
+        registration::TEST_READY
+            .scope(
+                (),
+                Box::pin(async {
+                    let s = crate::services::assistant_workspaces::setup::requests::Sharing::live()
+                        .await;
+                    let state = s.state();
+                    let db = &state.db;
+                    let driver = Driver::default();
+                    let (held, session) = ready(state).await;
+                    let (row, thread) = start(state, &driver, &held, &session).await;
+                    response(db, &thread).await;
+                    let request = s.propose_wider_access().await;
+                    let turn = row.turn_id.as_deref().unwrap();
+                    turn::watch(db, &thread, turn).await.unwrap();
+                    assert!(check_turn(db, &thread).await.is_err());
+                    let (signal, mut wake) = broadcast::channel(1);
+                    let (_lease, current) = tokio::sync::watch::channel(session);
+                    let mut run = Box::pin(execute(state, db, held, &driver, &mut wake, current));
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(200), &mut run)
+                            .await
+                            .is_err()
+                    );
+                    if let Some(ok) = confirm {
+                        s.register(&request, ok).await;
+                    } else {
+                        s.replace(&request).await;
+                    }
+                    turn::watch(db, &thread, turn).await.unwrap();
+                    check_turn(db, &thread).await.unwrap();
+                    refresh::complete(db, &thread).await;
+                    signal.send(()).unwrap();
+                    tokio::time::timeout(Duration::from_secs(10), run)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(driver.starts.load(SeqCst), 1);
+                    assert_eq!(
+                        s.service.worker.finishes.lock().unwrap()[0].1["result"]["summary"],
+                        "Finished"
+                    );
+                    db.drop().await.unwrap();
+                }),
+            )
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn specialist_request_keeps_a_result_finished_during_registration() {
+    for confirmed in [true, false] {
+        registration::TEST_READY
+            .scope(
+                (),
+                Box::pin(async {
+                    let s = crate::services::assistant_workspaces::setup::requests::Sharing::live()
+                        .await;
+                    let state = s.state();
+                    let db = &state.db;
+                    let (held, session) = ready(state).await;
+                    let (row, thread) = start(state, &Driver::default(), &held, &session).await;
+                    response(db, &thread).await;
+                    let request = s.propose_wider_access().await;
+                    refresh::complete(db, &thread).await;
+                    assert!(s.service.worker.finishes.lock().unwrap().is_empty());
+                    s.register(&request, confirmed).await;
+                    remote::settle(state, db, &store::owned(db, &row).await.unwrap(), None)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        s.service.worker.finishes.lock().unwrap()[0].1["result"]["summary"],
+                        "Finished"
+                    );
+                    db.drop().await.unwrap();
+                }),
+            )
+            .await;
+    }
+}

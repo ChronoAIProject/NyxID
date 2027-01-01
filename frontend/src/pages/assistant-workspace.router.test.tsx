@@ -65,6 +65,12 @@ const person: User = {
     enabled_features: [FEATURE_FLAG.NYXAGENT_ENGINE],
   },
 };
+// Only the browser suite can generate trusted presses on visible controls.
+vi.mock(import("@/components/assistant/workspace-decision-button"), async importOriginal => {
+  const original = await importOriginal();
+  return { ...original, DecisionButton: props => <original.DecisionButton {...props} review={false} /> };
+});
+
 vi.mock("@/lib/mock-data", () => ({
   isMockMode: () => state.mock,
   getMockUser: () => state.mockUser,
@@ -1089,6 +1095,7 @@ describe("workspace setup requests", () => {
   });
 
   it("removes both decisions when the waiting period ends", async () => {
+    review.status = "expired";
     review.expires_at = new Date(Date.now() - 1).toISOString();
     await open(path);
     expect(await screen.findByText("Expired")).toBeVisible();
@@ -1137,7 +1144,8 @@ describe("workspace setup requests", () => {
     const connectionCard = screen.getAllByRole("article")[1]!;
     expect(connectionCard).toHaveTextContent("Print · wsp_team");
     expect(connectionCard).toHaveTextContent("Press · rtm_desk");
-    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent(/review has changed/i);
+    expect(screen.getByRole("heading", { name: "Workspace setup requests" })).toHaveFocus();
     expect(reads).toEqual([endpoint, endpoint]);
     expect(writes).toEqual([]);
     fireEvent.click(button);
@@ -1282,6 +1290,65 @@ describe("workspace setup requests", () => {
     await open(path);
     await screen.findByRole("article");
     expect(screen.queryByText("Return to the connected app")).toBeNull();
+  });
+
+  it("shows the picked specialist privately and requires another press to save", async () => {
+    const sharing = { operation: "shareSpecialist", workspace_name: "Design", workspace_id: "wsp_design",
+      body: { tools: "read_and_create", access: "owner" } } as const;
+    review = { ...review, digest: undefined, requests: [{ ...sharing, choices: [{ id: "mine", name: "editor" }] }] };
+    decide = () => {
+      review = { ...review, digest: "picked", requests: [{ ...sharing, agent_id: "mine", agent_name: "editor",
+        current: null, model: "Default model", mode: "ask_every_time" }] };
+      return Response.json(review);
+    };
+    await open(path);
+    const picker = await screen.findByRole("combobox");
+    expect(approve()).toBeNull();
+    fireEvent.change(picker, { target: { value: "mine" } });
+    expect(await screen.findByText(/It asks before making changes/)).toBeVisible();
+    expect(screen.getByRole("article")).toHaveTextContent("Only me");
+    expect(writes).toEqual([{ url: endpoint + "/decide", body: { decision: "preview", agent_id: "mine" } }]);
+    decide = () => Response.json({ ...review, status: "saved", digest: undefined });
+    fireEvent.click(approve()!);
+    expect(await screen.findByText(/Waiting for the workspace to confirm/)).toBeVisible();
+    expect(screen.queryByText("Active")).toBeNull();
+    expect(writes[1]).toEqual({ url: endpoint + "/decide", body: { decision: "approve", digest: "picked" } });
+  });
+
+  it("offers only reload and decline when the sharing facts cannot be verified", async () => {
+    review = { ...review, digest: undefined, requests: [{
+      operation: "shareSpecialist", workspace_name: "Design", workspace_id: "wsp_design",
+      agent_id: "mine", agent_name: "editor", current: null, model: "Default model", mode: "nyxmode",
+      body: { tools: "read", access: "owner" },
+    }] };
+    await open(path);
+    expect(await screen.findByText(/Couldn’t verify the sharing details/)).toBeVisible();
+    expect(approve()).toBeNull();
+    expect(decline()).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Reload" })).toBeEnabled();
+    expect(writes).toEqual([]);
+  });
+
+  it("replaces the old tools digest after a stale press and keeps assignment visible", async () => {
+    const current = { tools: "off", access: "department" } as const;
+    const tools = { operation: "changeSpecialistTools", workspace_name: "Design", workspace_id: "wsp_design",
+      agent_id: "mine", agent_name: "editor", current, model: "Default model", mode: "nyxmode",
+      body: { tools: "read_and_create" } } as const;
+    review.requests = [tools];
+    decide = () => {
+      review = { ...review, digest: "new", requests: [{ ...tools, changed: true, current: { ...current, tools: "read" } }] };
+      return Response.json({}, { status: 412 });
+    };
+    await open(path);
+    expect(await screen.findByText(/Receive work only/)).toBeVisible();
+    expect(screen.getAllByText(/People with an agent in the same department/)).toHaveLength(2);
+    fireEvent.click(approve()!);
+    expect(await screen.findByText(/Read work and agents/)).toBeVisible();
+    expect(writes).toHaveLength(1);
+    decide = () => Response.json({ ...review, status: "active", digest: undefined });
+    fireEvent.click(approve()!);
+    expect(await screen.findByText("Active")).toBeVisible();
+    expect(writes[1]).toEqual({ url: endpoint + "/decide", body: { decision: "approve", digest: "new" } });
   });
 
   it("includes workspace setup requests in matching English and Chinese catalogs", () => {

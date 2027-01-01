@@ -1,4 +1,5 @@
 mod refusals;
+pub(crate) mod specialist;
 
 use super::*;
 use crate::{
@@ -1746,17 +1747,13 @@ async fn an_unread_expired_secret_is_removed_even_without_a_request_client() {
     assert!(!json!(data).to_string().contains("one-time"));
 }
 
-#[tokio::test]
-async fn oauth_receipts_require_the_original_person_app_and_live_consent() {
+async fn connected_app(c: &mut Case) -> (crate::models::oauth_client::OauthClient, String) {
     use crate::{
         crypto::jwt,
         models::oauth_client,
         services::{consent_service, oauth_client_service},
     };
-    use axum::{body::Body, http::Request};
-    use tower::ServiceExt;
 
-    let mut c = Case::new().await;
     let db = &c.state.db;
     let owner = c.person.user.to_string();
     let scope = "openid proxy";
@@ -1799,6 +1796,19 @@ async fn oauth_receipts_require_the_original_person_app_and_live_consent() {
     c.app.auth_method = AuthMethod::AccessToken;
     c.app.api_key_id = None;
     c.app.oauth_client_id = Some(app.id.clone());
+    (app, token)
+}
+
+#[tokio::test]
+async fn oauth_receipts_require_the_original_person_app_and_live_consent() {
+    use crate::{models::oauth_client, services::consent_service};
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let mut c = Case::new().await;
+    let (app, token) = connected_app(&mut c).await;
+    let db = &c.state.db;
+    let owner = c.person.user.to_string();
     let id = c.start(json!([create()])).await;
     let (public, private) = crate::routes::build_router_with_state(c.state.clone());
     let router = public.merge(private).with_state(c.state.clone());
