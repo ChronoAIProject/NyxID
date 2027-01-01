@@ -136,7 +136,16 @@ for (const [width, height] of [[320, 285], [390, 300], [390, 340], [390, 640]] a
     const approve = dialog.getByRole("button", { name: "Approve", exact: true });
     await expect(dialog).toBeVisible();
     await page.evaluate(() => document.fonts.ready);
-    if (mode === "text") await field.tap();
+    if (mode === "text") {
+      await field.tap();
+      await page.evaluate(height => {
+        const viewport = window.visualViewport!;
+        Object.defineProperty(viewport, "height", { value: height, configurable: true });
+        viewport.dispatchEvent(new Event("resize"));
+      }, height);
+      await expect.poll(() => answer.evaluate(el => el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(height - 34);
+      await expect(field).toBeInViewport({ ratio: 1 });
+    }
     await page.setViewportSize({ width, height });
     await expect(mode === "text" ? field : approve).toBeInViewport({ ratio: 1 });
     if (mode === "text") await expect(field).toBeFocused();
