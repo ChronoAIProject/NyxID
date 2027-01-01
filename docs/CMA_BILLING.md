@@ -104,12 +104,11 @@ reject them and replacing settings can drop them.
 Require raw ingest and exact accounting. Rerun the one-shot raw usage
 migration before activation, even on a database that already accepts receipts.
 It indexes recent validated arrivals, watched wallets and hourly spend and
-records index readiness separately from ingest. With raw debit enabled, the
-service must have a selected payer and a valid prepaid policy. Nobody is
-selected until an admin [publishes a policy](#publishing-a-usage-policy). A
-missing selection or insufficient low limit makes standing unavailable and
-prevents debit. With a valid selection, other
-people receive `normal/not_billed`.
+records index readiness separately from ingest. An admin
+[publishes a policy](#publishing-a-usage-policy) to select the payer.
+With raw debit enabled, a missing selection or insufficient low limit
+makes standing unavailable and prevents new charges. With a valid
+selection, other people receive `normal/not_billed`.
 
 Set the standing receiver only after raw debit is active on every server
 for the selected person, and clear it before the first server disables debit.
@@ -347,7 +346,8 @@ matching write-off. An increase uses current eligible gifts. Keep the
 original price, tax, provider target and the immutable service prepaid policy
 effective at the original epoch cutoff. Drift or ambiguous cutoffs hold work.
 The first revision and any correction that increases a segment require
-the current payer selection and a low limit that covers the pinned buffer.
+the current payer selection and a low limit that covers both the pinned
+buffer and the currently effective buffer.
 Other corrections use the original policy even after deselection or a lower
 standing limit. An unchanged charge advances the evidence revision without
 a new delivery so the next correction can use it as its predecessor.
@@ -441,11 +441,11 @@ buffer or a low limit below the proposed buffer.
 
 ### Publishing a usage policy
 
-On the CMA service edit page, **Sandbox usage policy** shows the history and
-publishes the next version through
-`POST /api/v1/admin/billing/services/{service_id}/sandbox/policies`. Admins and
-operators can read the history and use the preview. Only platform admins can
-publish. Publishing never turns a switch on.
+Platform admins use **Sandbox usage policy** on the CMA service edit page
+to read history, preview changes and publish the next version. Operators
+can read history and preview through the [API](API.md#sandbox-usage-policies)
+only. All three operations require a person signed in directly to NyxID.
+Publishing never turns a switch on.
 
 One publication writes three things and its chained audit entry in one
 transaction. It adds an epoch for the person, a prepaid policy for the service
@@ -458,35 +458,53 @@ The preview takes the person and the sizing values. NyxID reads the prices and
 the tax itself and uses the highest cost among the present and every scheduled
 rate card. The admin enters the concurrent quota N, the largest allocation, the
 reporting lag L and the stop time T, each as measured. The audit entry keeps
-them. The preview returns the next version, the earliest start, the minimum
-buffer and every validated stream of the person with its position. It writes
-nothing.
+them. The preview returns the latest published version, the earliest and
+latest allowed starts and the minimum buffer. It writes nothing.
 
-Publication refuses, each with its own message:
+The preview lists up to 1,000 validated allocated streams for the person,
+current producer account and namespace. The most recently accepted usage
+comes first. Each stream includes its validated position. When the page
+reports a shortened list, the API can include older streams by ID with
+their validated sequence and digest. The same 1,000-stream limit applies.
+
+Publication gives a separate reason for each refusal.
 
 - an older `expected_version`, so a lost reply or a stale page adds nothing
-- a start that is not a whole second, less than 301 seconds ahead, not after the
-  latest version, or less than ten minutes after durable v5 activation
+- a start that is not a whole second, less than 301 seconds or more than
+  31 days ahead, at or before the latest version, or less than ten minutes
+  after durable v5 activation
 - a person who is inactive or outside either rollout, or who has no wallet
 - **a second person, or another person in place of the first**, also when the
   settings row lost its selection. This gate stays until the restriction history
   on the wallet is bounded.
-- an empty list, a stream listed twice, an unknown stream, another person's
-  stream, and a position that does not match validated evidence
+- an empty or oversized list, a duplicate or unknown stream, a stream outside
+  the eligible set, or a position that does not match validated evidence
 - a buffer below the minimum, or a low limit below the buffer
 
 To change the buffer or to add streams, publish the next version with the whole
-list. Compare the preview with the latest version after new Sandboxes. The audit
-entry counts the person's streams that a publication leaves out.
+list. Compare the preview with the latest version after adding Sandboxes.
+The audit entry counts all omitted eligible streams, including those outside
+the preview. Listing a stream later never bills its earlier usage. Settings
+reject a change that clears the low limit or lowers it below the newest
+published buffer, including a scheduled version.
 
-Upgrade every server before the first publication. An older server ignores the
-selection, and saving the settings there drops it. Standing and debit then stop
-until the next version is published for the same person.
+Upgrade every server before the first publication. **Turn debit off on every
+server before going back to an older version.** Follow the
+[rollback preflight](#rollout-and-remaining-launch-work) and respect the
+permanent compatibility floor. Older servers can drop the selection when
+saving settings. To recover, upgrade every server, restore a low limit that
+covers the effective and latest published buffers, and publish the next version
+for the same person with the full stream list if the selection was lost.
 
 Debit-enabled startup checks the [first epoch cutoff](#rollout-and-remaining-launch-work)
-on the selected payer's service timeline. It checks provider readiness using
-the latest effective epoch for that service and producer namespace. Each fact
-still establishes its own account, epoch and stream authority at settlement.
+on the payer's service timeline. If the payer selection is missing or the
+low limit is insufficient, startup still requires an unambiguous published
+timeline, the effective prepaid policy and the usual wallet and provider
+checks for the latest effective epoch in the current namespace. The server
+logs the pause and starts without charging anyone. Accepted usage stays
+on hold. The worker checks selection again before booking each charge and
+automatically retries held usage when the payer becomes available. The server
+logs changes in payer availability.
 
 Both raw usage switches default off. Before opting in, run the one-shot
 `nyxid-server migrate-sandbox-usage` command. It installs the versioned indexes
@@ -1051,8 +1069,9 @@ charge paths always read the persisted effective version.
 
 ## Rollout and remaining launch work
 
-**Before a downgrade, stop enforcement, clear the standing receiver and
-let pending hints drain.** Preserve the wallet history.
+**Before a downgrade, stop enforcement, clear the standing receiver, let
+pending hints drain and turn debit off on every server.** Preserve the
+wallet history.
 
 Finance's rollout condition ([PR #2204](https://github.com/ChronoAIProject/NyxID/pull/2204#issuecomment-6651534655))
 allows merging/deploying and an internal-team pilot with the current card.

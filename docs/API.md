@@ -12075,7 +12075,9 @@ or alter prices; `experimental:cma-sandbox-billing` controls admission rollout.
 
 GET also returns `standing_receiver_client_id` (active identity-event receiver
 record UUID) and `standing_low_limit_credits` (positive exact decimal string).
-Both default to null. On PUT omission preserves each field and null clears it.
+Both default to null. On PUT omission preserves each field and null requests
+removal. Once a policy is published, clearing the limit or lowering it below
+the newest published buffer returns 400, including for scheduled versions.
 Enabling the receiver requires a limit and a producer with usage read scope.
 
 ### Sandbox usage policies
@@ -12083,17 +12085,26 @@ Enabling the receiver requires a limit and a producer with usage read scope.
 Below the same path, `GET policies` lists the latest 100 versions and
 `POST policies/preview` checks the next one without writing. Both accept admins
 and operators. `POST policies` publishes and accepts platform admins only.
+All three routes require a first-party human session or access token.
 Unknown fields are rejected and credit amounts are exact decimal strings.
 
 The preview body has `account_id` and `sizing`, with `concurrent_sandboxes`,
 `cpu_millis`, `memory_mib`, `disk_gib`, `reporting_lag_ms` and `stop_ms`, all
 positive integers. The response has the latest `version` (0 before the first),
-`earliest_effective_from`, `low_limit_credits`, `peak_credits_per_minute`,
-`minimum_buffer_credits` and `streams`, each with `stream_id`, `sequence` and
-`digest`.
+`account_id`, `earliest_effective_from`, `latest_effective_from`,
+`low_limit_credits`, `peak_credits_per_minute`, `minimum_buffer_credits`,
+`streams` and `streams_truncated`. Each stream has `stream_id`, `sequence` and
+`digest`. The preview lists up to 1,000 validated allocated streams for this
+person and the current producer account and namespace, ordered by last
+accepted receipt descending, then by stream ID ascending. The flag is true
+when more streams qualify.
 
 The publication body adds `expected_version`, `effective_from`,
-`buffer_credits` and the chosen `streams`. It returns `version`, `account_id`,
+`buffer_credits` and 1 to 1,000 distinct `streams`. The server verifies each
+submitted ID and position, including eligible streams outside the preview.
+Use a whole UTC second within the inclusive preview bounds. The server
+recalculates the bounds at publication and rejects starts more than 31 days
+ahead with 400. Publication returns `version`, `account_id`,
 `effective_from`, `buffer_credits`, `stream_count` and `created_at`. An unfit
 input returns 400 and a changed history, a second person, missing activation or
 disabled intake returns 409. See [publishing a usage
