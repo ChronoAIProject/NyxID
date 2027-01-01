@@ -1596,7 +1596,8 @@ async fn describe(
             {
                 row["assigned_to"]["offline"] = json!(true);
                 row["assigned_to"]["last_seen_at"] = json!(agent.last_seen_at);
-                if item.step.is_none() {
+                // Nothing moves while the workspace is stopped, so only the fact stays.
+                if item.step.is_none() && view.info().stopped.is_none() {
                     row["availability"] = if row["unclaimed_until"].is_string() {
                         json!(
                             "The agent's computer is offline. If still unclaimed at unclaimed_until, the department lead or coordinator chooses another agent. If neither can, the person who started the work decides."

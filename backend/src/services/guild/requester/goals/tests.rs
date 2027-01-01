@@ -3211,6 +3211,42 @@ async fn open_work_omits_actions_for_stopped_or_managed_work() {
 }
 
 #[tokio::test]
+async fn open_work_gives_no_advice_about_an_offline_agent_while_stopped() {
+    scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(id("agt"));
+        c.team();
+        c.set("asks", json!({"items":[]}));
+        c.remote.offline_target.store(true, SeqCst);
+        let query = json!({"workspace":c.goal().await["workspace"]});
+        for deadline in [None, Some("2099-01-01T00:00:00Z")] {
+            let mut w = work();
+            w["status"] = json!("queued");
+            w["assignee"] = json!({"type":"agent","id":other()});
+            if let Some(at) = deadline {
+                w["unclaimed_until"] = json!(at);
+            }
+            c.set("work-items/queued", json!({"items":[w]}));
+            for stopped in [false, true] {
+                c.remote.stopped.store(stopped, SeqCst);
+                let page = c.ok("guild_list_open_work", &query).await;
+                let row = &page["items"][0];
+                assert_eq!(
+                    row["assigned_to"]["offline"], true,
+                    "{deadline:?} {stopped}"
+                );
+                assert_eq!(
+                    row["availability"].is_null(),
+                    stopped,
+                    "{deadline:?}: {}",
+                    row["availability"]
+                );
+            }
+        }
+    })
+    .await
+}
+
+#[tokio::test]
 async fn open_work_bounds_dependency_busy_and_stuck_keys() {
     scenario(async |c| {
         *c.remote.coordinator.lock().unwrap() = Some(id("agt"));
