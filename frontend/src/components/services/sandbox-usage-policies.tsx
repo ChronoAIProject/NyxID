@@ -2,7 +2,7 @@ import { useState } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { toast } from "sonner";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
-import { getFormattingLocale } from "@/lib/formatting-locale";
+import { formatDateTime } from "@/lib/utils";
 import { useAdminUsers } from "@/hooks/use-admin";
 import {
   usePreviewSandboxPolicy,
@@ -46,8 +46,6 @@ import {
 
 type Publication = ReturnType<typeof usePublishSandboxPolicy>;
 const MARGIN_MS = 10 * 60_000;
-const localTime = (value: string) =>
-  new Date(value).toLocaleString(getFormattingLocale());
 
 function messageOf(error: unknown, fallback: string) {
   return error instanceof Error ? error.message : fallback;
@@ -111,7 +109,7 @@ export function SandboxUsagePolicies({
               <TableRow key={policy.version}>
                 <TableCell>{policy.version}</TableCell>
                 <TableCell>{policy.account_id}</TableCell>
-                <TableCell>{localTime(policy.effective_from)}</TableCell>
+                <TableCell>{formatDateTime(policy.effective_from)}</TableCell>
                 <TableCell>{policy.buffer_credits}</TableCell>
                 <TableCell>{policy.stream_count}</TableCell>
               </TableRow>
@@ -328,7 +326,7 @@ function PublishForm({
     }
   };
   const facts = [
-    [translateUi("Earliest start"), localTime(preview.earliest_effective_from)],
+    [translateUi("Earliest start"), formatDateTime(preview.earliest_effective_from)],
     [translateUi("Highest cost of one Sandbox per minute, with tax"), preview.peak_credits_per_minute],
     [translateUi("Smallest allowed buffer"), preview.minimum_buffer_credits],
     [translateUi("Low credit limit (credits)"), preview.low_limit_credits],
