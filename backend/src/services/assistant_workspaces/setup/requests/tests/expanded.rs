@@ -127,12 +127,19 @@ async fn targets(c: &Case, revision: u64, depth: u32) {
         c,
         revision,
         json!({"title":"Check","goal":"Check status"}),
+        false,
         None,
     )
     .await;
 }
 
-async fn stored_trigger(c: &Case, revision: u64, template: Value, off: Option<&str>) {
+async fn stored_trigger(
+    c: &Case,
+    revision: u64,
+    template: Value,
+    enabled: bool,
+    off: Option<&str>,
+) {
     c.target(
         format!("/v1/workspaces/{WS}/members"),
         json!({"items":[{"id":MEMBER,"display_name":"Editor","active":true}]}),
@@ -140,7 +147,7 @@ async fn stored_trigger(c: &Case, revision: u64, template: Value, off: Option<&s
     .await;
     c.target(
         format!("/v1/workspaces/{WS}/triggers/{TRIGGER}"),
-        json!({"id":TRIGGER,"revision":revision,"name":"Weekly","enabled":false,
+        json!({"id":TRIGGER,"revision":revision,"name":"Weekly","enabled":enabled,
             "originator":MEMBER,"switched_off":off.map(|reason| json!({"reason":reason,"at":"2026-01-01T00:00:00Z"})),
             "source":{"type":"schedule","cron":"0 8 * * 1","time_zone":"UTC"},
             "template":template}),
@@ -843,7 +850,7 @@ async fn inactive_destinations_block_approval_by_name_but_can_be_replaced() {
     assert_eq!(items[3]["inactive"], items[2]["inactive"]);
     c.server.reset().await;
     archived_coordinator(&c).await;
-    stored_trigger(&c, 3, schedule()["body"]["template"].clone(), None).await;
+    stored_trigger(&c, 3, schedule()["body"]["template"].clone(), false, None).await;
     let mut replace = change();
     replace["body"]["template"] = json!({"title":"New","goal":"Check"});
     let mut remove = workspace();
@@ -868,7 +875,14 @@ async fn inactive_destinations_block_approval_by_name_but_can_be_replaced() {
 async fn resuming_keeps_originator_and_waits_for_actual_enabled_state() {
     let c = ready().await;
     c.names().await;
-    stored_trigger(&c, 3, schedule()["body"]["template"].clone(), Some("admin")).await;
+    stored_trigger(
+        &c,
+        3,
+        schedule()["body"]["template"].clone(),
+        false,
+        Some("admin"),
+    )
+    .await;
     c.target(
         format!("/v1/workspaces/{WS}/agents/{AGENT}"),
         json!({"id":AGENT,"name":"Reporter","state":"active"}),
@@ -906,7 +920,7 @@ async fn stored_schedule_fields_survive_review_and_change_the_digest() {
         c.names().await;
         let template = json!({"title":"Check","goal":"Check status","priority":"high",
             "on_failure":failure,"blocker_failed":"cancel","future":{"mode":"keep"}});
-        stored_trigger(&c, 3, template.clone(), None).await;
+        stored_trigger(&c, 3, template.clone(), false, None).await;
         let view = c.review(&id).await;
         assert!(view["digest"].is_string());
         assert_ne!(digest, view["digest"]);
@@ -916,7 +930,125 @@ async fn stored_schedule_fields_survive_review_and_change_the_digest() {
 }
 
 #[tokio::test]
-async fn unassigned_work_uses_the_coordinator_at_its_place_in_the_list() {
+async fn stored_targets_only_block_switching_a_schedule_on() {
+    for body in [
+        json!({"enabled":false}),
+        json!({"name":"Evening"}),
+        json!({"source":schedule()["body"]["source"]}),
+        json!({"enabled":true}),
+    ] {
+        let c = ready().await;
+        c.names().await;
+        c.target(
+            format!("/v1/workspaces/{WS}/agents/{AGENT}"),
+            json!({"id":AGENT,"name":"Reporter","state":"archived"}),
+        )
+        .await;
+        let resume = body["enabled"] == true;
+        stored_trigger(&c, 3, schedule()["body"]["template"].clone(), !resume, None).await;
+        let mut edit = change();
+        edit["body"] = body;
+        let id = c.start(json!([edit])).await;
+        let view = c.review(&id).await;
+        assert_eq!(view["requests"][0]["current"]["assignee_name"], "Reporter");
+        if resume {
+            assert!(view.get("digest").is_none());
+            assert_eq!(view["requests"][0]["inactive"][0]["name"], "Reporter");
+        } else {
+            assert!(view["digest"].is_string(), "{view}");
+            Mock::given(method("PATCH"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":TRIGGER})))
+                .mount(&c.server)
+                .await;
+            c.approve_pending(&id).await;
+            sweep(&c.state).await.unwrap();
+            assert_eq!(c.review(&id).await["requests"][0]["status"], "sent");
+        }
+    }
+}
+
+#[tokio::test]
+async fn renaming_needs_the_originator_but_not_the_stored_agent() {
+    for active in [true, false] {
+        let c = ready().await;
+        c.names().await;
+        c.target(
+            format!("/v1/workspaces/{WS}/members"),
+            json!({"items":[{"id":MEMBER,"display_name":"Editor","active":active}]}),
+        )
+        .await;
+        stored_trigger(&c, 3, schedule()["body"]["template"].clone(), false, None).await;
+        let mut edit = change();
+        edit["body"] = json!({"name":"Evening"});
+        let id = c.start(json!([edit])).await;
+        let view = c.review(&id).await;
+        assert_eq!(view["digest"].is_string(), active);
+        if !active {
+            assert_eq!(view["requests"][0]["inactive"][0]["reason"], "left");
+        }
+    }
+}
+
+#[tokio::test]
+async fn department_archive_blocks_scheduled_work_in_either_order() {
+    for archive_first in [true, false] {
+        let c = ready().await;
+        c.names().await;
+        c.target(
+            format!("/v1/workspaces/{WS}/departments/{DEPT}"),
+            json!({"id":DEPT,"name":"Desk","revision":3,"state":"active"}),
+        )
+        .await;
+        let mut archive = update();
+        archive["body"] = json!({"state":"archived"});
+        let mut job = schedule();
+        job["body"]["template"]["assignee"] = json!({"type":"department","id":DEPT});
+        let mut scoped = schedule();
+        scoped["body"]["template"]["department_id"] = json!(DEPT);
+        c.target(
+            format!("/v1/workspaces/{WS}/agents/{AGENT}"),
+            json!({"id":AGENT,"name":"Reporter","state":"active"}),
+        )
+        .await;
+        let list = if archive_first {
+            json!([archive, job, scoped])
+        } else {
+            json!([job, scoped, archive])
+        };
+        let id = c.start(list).await;
+        let view = c.review(&id).await;
+        assert!(view.get("digest").is_none(), "{view}");
+        for offset in 0..2 {
+            assert_eq!(
+                view["requests"][usize::from(archive_first) + offset]["inactive"],
+                json!([{"name":"Desk","reason":"will_archive"}])
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn archived_workspace_blocks_the_list_before_approval() {
+    let c = ready().await;
+    c.target(
+        format!("/v1/workspaces/{WS}"),
+        json!({"id":WS,"name":"Office","state":"archived","revision":3}),
+    )
+    .await;
+    let mut remove = workspace();
+    remove["body"] = json!({"coordinator":null});
+    let id = c.start(json!([create(), remove])).await;
+    let view = c.review(&id).await;
+    assert!(view.get("digest").is_none());
+    assert_eq!(
+        view["requests"][1]["inactive"],
+        json!([{"name":"Office","reason":"workspace_archived"}])
+    );
+    assert!(c.writes().await.is_empty());
+}
+
+#[tokio::test]
+async fn unassigned_work_uses_the_coordinator_after_the_whole_list() {
     for install in [true, false] {
         let c = ready().await;
         c.target(
@@ -941,7 +1073,7 @@ async fn unassigned_work_uses_the_coordinator_at_its_place_in_the_list() {
             .remove("assignee");
         let id = c.start(json!([job, update, job])).await;
         let view = c.review(&id).await;
-        assert_eq!(view["requests"][0]["has_coordinator"], !install);
+        assert_eq!(view["requests"][0]["has_coordinator"], install);
         assert_eq!(view["requests"][2]["has_coordinator"], install);
     }
 }
@@ -958,35 +1090,65 @@ fn approved_example_does_not_shorten_the_default_period() {
 }
 
 #[tokio::test]
-async fn dropping_a_template_limit_or_review_refuses_the_whole_edit() {
-    for setting in [
-        json!({"limits":{"max_depth":2}}),
-        json!({"review":{"type":"leader"}}),
+async fn missing_template_requirements_block_the_list_before_approval() {
+    for (stored, replacement, missing) in [
+        (
+            json!({"limits":{"max_depth":2}}),
+            json!({}),
+            json!(["limits.max_depth"]),
+        ),
+        (
+            json!({"review":{"type":"leader"}}),
+            json!({}),
+            json!(["review"]),
+        ),
+        (
+            json!({"limits":{"max_depth":2,"max_children":4},"review":{"type":"leader"}}),
+            json!({"limits":{"max_depth":1},"review":{"type":"none"}}),
+            json!(["limits.max_children", "review"]),
+        ),
     ] {
         let c = ready().await;
         c.names().await;
-        let mut template = setting;
+        let mut template = stored;
         template["title"] = json!("Old");
         template["goal"] = json!("Check");
-        stored_trigger(&c, 3, template, None).await;
+        stored_trigger(&c, 3, template, false, None).await;
         let mut edit = change();
-        edit["body"]["template"] = json!({"title":"New","goal":"Check"});
-        let id = c.start(json!([edit, schedule()])).await;
-        c.target(
-            format!("/v1/workspaces/{WS}/agents/{AGENT}"),
-            json!({"id":AGENT,"name":"Reporter","state":"active"}),
-        )
-        .await;
+        edit["body"]["template"] = replacement;
+        edit["body"]["template"]["title"] = json!("New");
+        edit["body"]["template"]["goal"] = json!("Check");
         Mock::given(method("PATCH"))
             .respond_with(refusal(403, "person_required"))
             .mount(&c.server)
             .await;
-        c.approve_pending(&id).await;
-        sweep(&c.state).await.unwrap();
+        let id = c.start(json!([create(), edit])).await;
         let view = c.review(&id).await;
-        assert_eq!(view["requests"][0]["status"], "refused");
-        assert_eq!(view["requests"][1]["status"], "not_sent");
-        assert!(view["requests"][0].get("next_start").is_none());
-        assert!(view["requests"][0].get("limit_refused").is_none());
+        assert!(view.get("digest").is_none(), "{view}");
+        assert_eq!(view["requests"][1]["missing_template_fields"], missing);
+        assert!(matches!(
+            page(
+                &c.state,
+                c.person,
+                &id,
+                Some(Decision::Approve { digest: "".into() })
+            )
+            .await,
+            Err(Error::Changed)
+        ));
+        assert!(c.writes().await.is_empty());
     }
+}
+
+#[tokio::test]
+async fn lower_limits_and_no_required_review_allow_template_replacement() {
+    let c = ready().await;
+    c.names().await;
+    let stored =
+        json!({"title":"Old","goal":"Check","limits":{"max_depth":2},"review":{"type":"none"}});
+    stored_trigger(&c, 3, stored, false, None).await;
+    let mut edit = change();
+    edit["body"]["template"] = json!({"title":"New","goal":"Check","limits":{"max_depth":1}});
+    let id = c.start(json!([edit])).await;
+    assert!(c.review(&id).await["digest"].is_string());
 }

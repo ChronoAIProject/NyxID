@@ -19,7 +19,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import type { WorkspaceRequest } from "@/schemas/workspace-request";
+import { workspaceRequest, type WorkspaceRequest } from "@/schemas/workspace-request";
 import type { AssistantHttpMockRequest } from "@/lib/assistant/assistant-http";
 import enRequests from "@/i18n/locales/app/assistant-account/en.json";
 import cnRequests from "@/i18n/locales/app/assistant-account/zh-CN.json";
@@ -947,6 +947,40 @@ describe("workspace setup requests", () => {
     expect(card).toHaveTextContent(/Desk is archived/);
     expect(card).toHaveTextContent(/Editor left the workspace/);
     expect(approve()).toBeNull();
+  });
+
+  it("distinguishes an archived workspace from a department this list archives", async () => {
+    delete review.digest;
+    review = workspaceRequest.parse({ ...review, requests: [
+      { ...update, workspace_name: "Office", inactive: [{ name: "Office", reason: "workspace_archived" }] },
+      { operation: "createTrigger", status: "not_sent", body: {},
+        inactive: [{ name: "Desk", reason: "will_archive" }] },
+    ] });
+    await open(path);
+    expect(await screen.findByText(/workspace is archived/i)).toBeVisible();
+    expect(screen.getByText(/this list archives Desk/i)).toBeVisible();
+    expect(approve()).toBeNull();
+    expect(decline()).toBeVisible();
+  });
+
+  it("names missing template settings and asks for a new list before approval", async () => {
+    delete review.digest;
+    const template = { title: "Report", goal: "Check" };
+    review = workspaceRequest.parse({ ...review, requests: [computer, {
+      operation: "updateTrigger", status: "not_sent", body: { template },
+      current: { enabled: true, source: { type: "schedule", cron: "0 9 * * *", time_zone: "UTC" },
+        template: { ...template, limits: { max_depth: 2 }, review: { type: "leader" } } },
+      missing_template_fields: ["limits.max_depth", "review"],
+    }] });
+    await open(path);
+    const warning = await screen.findByRole("alert");
+    expect(warning).toHaveTextContent(/missing.*levels below the goal/i);
+    expect(warning).toHaveTextContent(/required review/i);
+    expect(screen.getByText(/send a new list/i)).toBeVisible();
+    const next = screen.getByText("New work").closest("dt")?.nextElementSibling;
+    expect(next).not.toHaveTextContent(/review · none|limits · \{\}/);
+    expect(approve()).toBeNull();
+    expect(decline()).toBeVisible();
   });
 
   it.each([true, false])("explains a refusal after partial delivery (limit %s)", async limit => {
