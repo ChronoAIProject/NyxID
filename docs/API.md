@@ -1559,6 +1559,16 @@ curl -X PUT http://localhost:3001/api/v1/users/me \
 
 List all API keys for the authenticated user. The full key value is never returned after creation.
 
+For a [key created by an app](OIDC.md#client-keys), `created_by_app` gives
+the app's `client_id` and `name`. NyxID sets these fields. An unended app
+key with no confirmed successor also has `renewable_until`, the UTC time
+90 days after `expires_at`. An expired key can still be listed and ended.
+The deadline alone does not grant access. NyxID checks the app setting,
+membership and consent when the app asks to renew.
+
+Rotating an app key here creates an ordinary personal key. The app can
+no longer renew the old key or manage the personal replacement.
+
 **Auth:** Required
 
 **Response (200):**
@@ -7871,6 +7881,7 @@ Update an OAuth client by `_id` as a platform admin, including ownerless Dynamic
 
 | Field                       | Type     | Description                                                  |
 |-----------------------------|----------|--------------------------------------------------------------|
+| `client_key_renewal_enabled` | boolean | Allows [client keys](OIDC.md#client-keys). Off by default. Only a platform admin in a first-party session can change this setting. The client must be confidential and have a secret. NyxID audits each change. Turning it off stops creation, renewal and confirmation immediately. Ending a key still works. |
 | `organization_directory_enabled` | boolean | First-party platform-admin approval for [membership checks](#post-oauthorganization-memberships) and [extended UserInfo](OIDC.md#organization-memberships). Defaults to false. |
 | `identity_event_url` | string | A first-party platform admin sets the full public HTTPS [identity event](SECURITY.md#identity-events) endpoint (up to 2,048 bytes, without credentials, query or fragment). Setting it generates a fresh signing secret, including for the same address. Send an empty string to disable and erase the secret. Omit to preserve. |
 | `token_issuer` | string or null | Fixed issuer from `available_issuers` for client access and ID tokens. Null follows the address the app uses. |
