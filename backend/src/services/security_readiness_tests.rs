@@ -1603,3 +1603,15 @@ fn owner_continuation_v2_requires_batch_and_effect_evidence_readers() {
     // rollout: v2 readers cannot authorize its independent-proof handoff.
     owner_continuation_v3_requires_independent_proof_and_handoff_readers();
 }
+
+#[test]
+fn catalog_app_access_requires_every_reader_before_saving_answers() {
+    let now = Utc::now();
+    let a = local("a", "a1", &["a", "b"], false);
+    let b = local("b", "b1", &["a", "b"], false);
+    let key = "oauth:catalog-service-answers-v1";
+    let mut rows = [row(&a, now), row(&b, now)];
+    assert!(assess(&rows, &a, key, false, now).ready);
+    rows[1].capabilities.retain(|capability| capability != key);
+    assert!(!assess(&rows, &a, key, false, now).ready);
+}

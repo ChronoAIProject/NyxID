@@ -958,6 +958,34 @@ mod authorization_nonce_tests {
     }
 
     #[test]
+    fn catalog_app_access_is_denied_to_managers_on_create_and_update() {
+        for (field, value) in [
+            ("app_access", serde_json::json!("people_choose")),
+            ("refused_app_ids", serde_json::json!([])),
+        ] {
+            let create =
+                serde_json::from_value(serde_json::json!({"name":"Service", (field):value}))
+                    .unwrap();
+            let update = serde_json::from_value(serde_json::json!({(field):value})).unwrap();
+            for result in [
+                check_service_create(&create),
+                check_service_update(&update),
+                check_tool_create(&create),
+                check_tool_update(&update),
+            ] {
+                assert!(
+                    matches!(result, Err(AppError::Forbidden(message)) if message.contains(field))
+                );
+            }
+        }
+        let clear = serde_json::from_value(serde_json::json!({"app_access":null})).unwrap();
+        assert!(matches!(
+            check_service_update(&clear),
+            Err(AppError::Forbidden(_))
+        ));
+    }
+
+    #[test]
     fn introspection_trust_is_admin_only_for_catalog_and_tools_managers() {
         for ids in [
             serde_json::json!([]),

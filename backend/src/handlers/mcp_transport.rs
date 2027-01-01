@@ -15773,3 +15773,7 @@ mod image_publication_tests;
 #[cfg(test)]
 #[path = "mcp_service_tool_outcome_tests.rs"]
 pub(crate) mod service_tool_outcome_tests;
+
+#[cfg(test)]
+#[path = "catalog_app_access_tests.rs"]
+mod catalog_app_access_tests;

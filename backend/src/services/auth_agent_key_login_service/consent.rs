@@ -343,3 +343,30 @@ pub(super) async fn validate(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn catalog_app_access_login_keeps_the_private_list_gate_without_a_setting() {
+    use crate::test_utils::*;
+    let db = connect_transaction_test_database("login_catalog_access").await;
+    let mut catalog = test_auto_connected_catalog_service();
+    catalog.visibility = "private".into();
+    catalog.developer_app_ids = Some(vec!["listed".into()]);
+    db.collection::<DownstreamService>(CATALOG)
+        .insert_one(&catalog)
+        .await
+        .unwrap();
+    let mut row = test_user_service(
+        "id",
+        "owner",
+        &catalog.slug,
+        "endpoint",
+        Some(&catalog.id),
+        None,
+    );
+    row.source = Some(crate::models::user_service::AUTO_PROVISION_SOURCE.into());
+    insert_catalog_app(&db, "owner", "other", Some((&catalog.id, true))).await;
+    assert!(!connection(&db, &row, None, None).await.unwrap().is_active);
+    insert_catalog_app(&db, "owner", "listed", None).await;
+    assert!(connection(&db, &row, None, None).await.unwrap().is_active);
+}

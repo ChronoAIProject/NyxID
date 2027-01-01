@@ -762,3 +762,102 @@ async fn legacy_oauth_access_is_rejected_while_first_party_refresh_still_rotates
     assert_ne!(refreshed.refresh_token, issued.refresh_token);
     f.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn catalog_app_access_refresh_drops_only_unresolved_resources_after_an_answer_or_for_a_configured_slug()
+ {
+    for (configured, answer, slug) in [
+        (false, None, "gone"),
+        (true, None, "gone"),
+        (false, Some(false), "renamed"),
+        (false, Some(true), "renamed"),
+    ] {
+        let f = Fixture::new().await;
+        let owner = f.user.to_string();
+        let mut row = test_utils::test_auto_connected_catalog_service();
+        row.created_by = owner.clone();
+        row.slug = "gone".into();
+        row.visibility = "private".into();
+        let mut stored = mongodb::bson::to_document(&row).unwrap();
+        if configured {
+            stored.insert("app_access", "closed");
+        }
+        f.db.collection("downstream_services")
+            .insert_one(stored)
+            .await
+            .unwrap();
+        let services = f.db.collection::<crate::models::user_service::UserService>(
+            crate::models::user_service::COLLECTION_NAME,
+        );
+        services
+            .insert_one(test_utils::test_user_service(
+                "live", &owner, "live", "ep", None, None,
+            ))
+            .await
+            .unwrap();
+        services
+            .insert_one(test_utils::test_user_service(
+                "gone",
+                &owner,
+                slug,
+                "old",
+                Some(&row.id),
+                None,
+            ))
+            .await
+            .unwrap();
+        let ids = vec!["gone".into(), "live".into()];
+        let consent = consent_service::grant_consent_with_services(
+            &f.db,
+            &owner,
+            &f.client,
+            "openid proxy",
+            Some(ids.clone()),
+        )
+        .await
+        .unwrap();
+        if let Some(allowed) = answer {
+            f.db.collection::<mongodb::bson::Document>("consents").update_one(doc!{"_id":&consent.id},
+                doc!{"$set":{"service_answers":[{"catalog_service_id":row.id,"allowed":allowed,"version":"first","answered_at":mongodb::bson::DateTime::now()}]}}).await.unwrap();
+        }
+        let (token, mut grant) = f.legacy(Utc::now()).await;
+        grant.scope = Some("openid proxy".into());
+        grant.protected_consent = Some(consent_service::protected_reference(&consent).unwrap());
+        grant.allow_all_services = false;
+        grant.allowed_service_ids = ids;
+        let live = oauth_resource_service::user_service_resource_uri(&f.config, "live");
+        grant.resource_uris = vec![
+            oauth_resource_service::user_service_resource_uri(&f.config, slug),
+            live.clone(),
+        ];
+        f.store_legacy(&grant).await;
+        services.delete_one(doc! {"_id":"gone"}).await.unwrap();
+        assert!(
+            oauth_resource_service::resolve_requested_resources(
+                &f.db,
+                &f.config,
+                &owner,
+                Some(&grant.resource_uris)
+            )
+            .await
+            .is_err()
+        );
+        let refreshed = f.refresh(&token).await;
+        if !configured && answer.is_none() {
+            assert!(
+                matches!(
+                    &refreshed,
+                    Err(AppError::InvalidTarget(_) | AppError::RequiredServiceNotConnected { .. })
+                ),
+                "{:?}",
+                refreshed.err()
+            );
+            continue;
+        }
+        let claims =
+            jwt::verify_token(&f.keys, &f.config, &refreshed.unwrap().access_token).unwrap();
+        assert_eq!(claims.allow_all_services, Some(false));
+        assert_eq!(claims.allowed_service_ids, Some(vec!["live".into()]));
+        assert_eq!(claims.resources, Some(vec![live]));
+    }
+}

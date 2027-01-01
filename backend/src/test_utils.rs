@@ -3227,6 +3227,39 @@ pub(crate) fn aevatar_secret_free_violation(value: &serde_json::Value) -> Option
     visit(value, &secret_value)
 }
 
+pub(crate) async fn insert_catalog_app(
+    db: &mongodb::Database,
+    owner: &str,
+    client: &str,
+    answer: Option<(&str, bool)>,
+) {
+    use mongodb::bson::{DateTime, Document, doc};
+    let now = DateTime::now();
+    db.collection::<Document>(crate::models::oauth_client::COLLECTION_NAME)
+        .insert_one(doc! {
+            "_id":client, "client_name":client, "client_secret_hash":"", "redirect_uris":[],
+            "allowed_scopes":"openid proxy", "grant_types":"authorization_code",
+            "client_type":"public", "is_active":true, "delegation_scopes":"",
+            "created_at":now, "updated_at":now,
+        })
+        .await
+        .unwrap();
+    let mut consent = doc! {
+        "_id":Uuid::new_v4().to_string(), "user_id":owner, "client_id":client,
+        "scopes":"openid proxy", "revision":"original", "write_version":"first",
+        "allow_all_services":true, "granted_at":now,
+    };
+    if let Some((catalog, allowed)) = answer {
+        consent.insert("service_answers", vec![doc! {
+            "catalog_service_id":catalog, "allowed":allowed, "version":Uuid::new_v4().to_string(), "answered_at":now
+        }]);
+    }
+    db.collection::<Document>(crate::models::consent::COLLECTION_NAME)
+        .insert_one(consent)
+        .await
+        .unwrap();
+}
+
 pub(crate) fn test_auto_connected_catalog_service()
 -> crate::models::downstream_service::DownstreamService {
     use crate::models::downstream_service::DownstreamService;

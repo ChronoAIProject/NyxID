@@ -809,3 +809,46 @@ async fn key_limited_policy_fences_proof_issuance_and_every_live_revalidation() 
     }
     crate::test_utils::drop_test_database(&f.state.db).await;
 }
+
+#[tokio::test]
+async fn catalog_app_access_proof_and_delegation_keep_the_private_list_gate_without_a_setting() {
+    let f = Fixture::new().await;
+    let db = &f.state.db;
+    let target = f.target().await;
+    db.collection::<Document>(SERVICES)
+        .update_one(
+            doc! {"_id":&f.catalog},
+            doc! {"$set":{"visibility":"private","developer_app_ids":["listed"]}},
+        )
+        .await
+        .unwrap();
+    for (client, answer, expected) in [
+        ("other", Some((f.catalog.as_str(), true)), false),
+        ("listed", None, true),
+    ] {
+        crate::test_utils::insert_catalog_app(db, &f.subject, client, answer).await;
+        let proof = authority::load(
+            db,
+            &f.subject,
+            &f.key.id,
+            None,
+            &f.connection,
+            &f.catalog,
+            &f.catalog,
+            "GET",
+            "/api/v1/agents",
+        )
+        .await;
+        assert_eq!(proof.is_ok(), expected);
+        let delegation =
+            crate::services::delegation_service::read_optional_auto_provision_snapshot(
+                db,
+                &f.subject,
+                &f.connection,
+                &f.catalog,
+                &target,
+            )
+            .await;
+        assert_eq!(delegation.is_ok(), expected);
+    }
+}

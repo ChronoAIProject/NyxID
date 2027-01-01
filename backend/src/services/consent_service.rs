@@ -1166,6 +1166,94 @@ mod tests {
     use crate::test_utils::*;
     use chrono::Duration;
 
+    #[test]
+    fn catalog_app_access_preserves_legacy_bson_bytes() {
+        let mut row = bson::to_document(&test_auto_connected_catalog_service()).unwrap();
+        row.remove("app_access");
+        row.remove("refused_app_ids");
+        let stored: crate::models::downstream_service::DownstreamService =
+            bson::from_document(row.clone()).unwrap();
+        assert_eq!(bson::to_vec(&stored).unwrap(), bson::to_vec(&row).unwrap());
+        let grant = doc! {"_id":"grant","user_id":"person","client_id":"app","scopes":"openid",
+        "revision":"revision","write_version":"first","issuance_fence":null,"allow_all_services":true,
+        "granted_at":bson::DateTime::now(),"expires_at":null};
+        let stored: Consent = bson::from_document(grant.clone()).unwrap();
+        assert_eq!(
+            bson::to_vec(&stored).unwrap(),
+            bson::to_vec(&grant).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_app_access_keeps_answers_on_replacement_but_discards_them_on_expiry() {
+        let db = connect_transaction_test_database("catalog_consent").await;
+        insert_catalog_app(&db, "person", "app", Some(("row", true))).await;
+        let rows = db.collection::<bson::Document>(CONSENTS);
+        let initial = rows.find_one(doc! {}).await.unwrap().unwrap();
+        let grant = grant_consent_union_with_machine(
+            &db,
+            "person",
+            "app",
+            "profile",
+            false,
+            Some(vec![]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let next = replace_incremental_consent(&db, &grant, "openid profile proxy email", vec![])
+            .await
+            .unwrap();
+        assert_eq!(next.revision, grant.revision);
+        let after = rows.find_one(doc! {}).await.unwrap().unwrap();
+        assert_eq!(after.get("service_answers"), initial.get("service_answers"));
+        rows.update_one(
+            doc! {},
+            doc! {"$set":{"expires_at":bson::DateTime::from_millis(1)}},
+        )
+        .await
+        .unwrap();
+        let renewed = grant_consent_with_services(&db, "person", "app", "openid", None)
+            .await
+            .unwrap();
+        assert_ne!(renewed.revision, next.revision);
+        assert!(
+            !rows
+                .find_one(doc! {})
+                .await
+                .unwrap()
+                .unwrap()
+                .contains_key("service_answers")
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_app_access_answer_only_change_invalidates_pending_writes_and_browser_decisions()
+     {
+        let db = connect_transaction_test_database("catalog_consent_cas").await;
+        insert_catalog_app(&db, "person", "app", Some(("row", true))).await;
+        let stale = check_consent(&db, "person", "app", "openid")
+            .await
+            .unwrap()
+            .unwrap();
+        db.collection::<bson::Document>(CONSENTS).update_one(doc!{},doc!{"$set":{
+            "service_answers.0.allowed":false,"service_answers.0.version":"second","write_version":"second"
+        }}).await.unwrap();
+        let current = check_consent(&db, "person", "app", "openid")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.revision, stale.revision);
+        assert_ne!(fingerprint(&current).unwrap(), fingerprint(&stale).unwrap());
+        assert!(
+            replace_incremental_consent(&db, &stale, "openid proxy email", vec![])
+                .await
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn test_grant_consent_creates_new() {
         let Some(db) = connect_test_database("consent").await else {
