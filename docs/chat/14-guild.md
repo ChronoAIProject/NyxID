@@ -324,11 +324,14 @@ During [drain](../DEPLOYMENT.md#rolling-deploys-and-graceful-drain), a new
 read or change returns 503 for an authorized person. An admitted operation
 finishes with normal authority checks, including between directory batches.
 
-Repeat a GET once within its ten seconds when the connection to the receiver
-breaks before an answer or in the middle of a successful one. Never repeat a
-refusal, another method, or a credential that was refused meanwhile. A refusal
-whose text breaks off leaves the outcome unknown. A request without a usable
-answer returns 503 and logs the operation with a fixed reason, never an address.
+Within the original ten seconds, repeat a GET at most once on a fresh
+connection if headers take over four seconds, the connection breaks before
+or during a successful answer, or the service returns an unexpected 503
+(wait 300 ms in that case).
+Never repeat another refusal, another method, or a credential that was refused
+meanwhile. A refusal whose text breaks off leaves the outcome unknown. A
+request without a usable answer returns 503 and logs the operation with a
+fixed reason, never an address.
 
 The [page](05-frontend-ui.md#workspaces) holds one event stream for the
 selected workspace. A replica allows four per person and 256 in total. Each
