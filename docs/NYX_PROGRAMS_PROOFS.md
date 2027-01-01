@@ -47,6 +47,8 @@ once into a private directory. It runs [Verus](../scripts/verify-programs.sh) wi
 compares the source inventory with the whole-module report. Each control
 changes executable code inside one function. Both sides of the edit exclude
 attributes, contracts, comments, specification functions and proof blocks.
+The new text adds no import, attribute, item, variable, early exit or macro
+other than `matches!`. A repeated key in the control file is refused.
 OpenChrono runs one named control at a time on the snapshot. The check
 compares the verified IDs with the private list before printing the summary.
 Verus must report the expected

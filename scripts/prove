@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from check_programs_proofs import check_edit
+from check_programs_proofs import check_edit, read_controls
 from openchrono import run_check
 
 
@@ -16,7 +16,7 @@ def prove(binary):
     shutil.copytree(crate / "src", snapshot / "src")
     shutil.copyfile(crate / "proof-controls.json", snapshot / "proof-controls.json")
     root = "src/rules/mod.rs"
-    controls = json.loads((snapshot / "proof-controls.json").read_text())["proof_controls"]
+    controls = read_controls(snapshot / "proof-controls.json")["proof_controls"]
     names = [c["id"] for c in controls]
     if not names or not all(names) or len(set(names)) != len(names):
         sys.exit("Proof control IDs must be unique and nonempty")

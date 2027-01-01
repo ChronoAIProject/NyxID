@@ -126,8 +126,8 @@
       "source": "src/rules/schedule.rs",
       "root": "src/rules/mod.rs",
       "function": "next",
-      "find": "if blocked || start == calls.len() {",
-      "replace": "if blocked { return Action::Mismatch; }\n    if start == calls.len() {",
+      "find": "if blocked || start == calls.len() {\n        return Action::Stop;",
+      "replace": "if blocked || start == calls.len() {\n        return if blocked { Action::Mismatch } else { Action::Stop };",
       "expect_output": "postcondition not satisfied",
       "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
     },

@@ -5,6 +5,7 @@ import json
 import re
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path("crates/nyxid-programs/src/rules")
@@ -27,6 +28,12 @@ def block_end(text, start, opening, closing):
         if not depth:
             return index + 1
     raise ValueError(f"unclosed {opening}")
+
+
+# An import can give a contract another meaning, and a macro can hold proof code.
+NO_PLAIN_CODE = re.compile(r"#|\buse\b|\b(?!(?:matches|if|while|return)\b)\w+\s*!\s*[({\[]")
+# A new name can change what a contract means, and an early exit can skip a proof.
+ADDED = re.compile(r"['?]|\b(?:const|static|type|mod|struct|enum|union|trait|impl|extern|let|return|break|continue)\b")
 
 
 def executable_body(text, start, end):
@@ -70,6 +77,10 @@ def check_edit(control, text):
     try:
         if not find or text.count(find) != 1 or find == replace:
             raise ValueError("expected one unique executable change")
+        if NO_PLAIN_CODE.search(replace):
+            raise ValueError("an edit adds no import, attribute or macro")
+        if Counter(ADDED.findall(replace)) - Counter(ADDED.findall(find)):
+            raise ValueError("an edit adds no item, variable, early exit, character or lifetime")
         start = text.index(find)
         original = executable_body(text, start, start + len(find))
         changed = text.replace(find, replace, 1)
@@ -147,11 +158,22 @@ def check(report):
     return {"rules": sorted(rules), "lemmas": sorted(proofs)}
 
 
+def read_controls(path):
+    """Python keeps only the last of two equal keys, so a control could get lost."""
+    def unique(pairs):
+        found = dict(pairs)
+        if len(found) != len(pairs):
+            names = [name for name, _ in pairs]
+            sys.exit(f"Duplicate key in {path.name}: {next(n for n in names if names.count(n) > 1)}")
+        return found
+    return json.loads(path.read_text(), object_pairs_hook=unique)
+
+
 def challenge(work):
     # OpenChrono v0.5.7 reports a count only. Give it one named control
     # per invocation, recording the ID only after that control succeeds.
     crate = work / "crate"
-    manifest = json.loads((crate / "proof-controls.json").read_text())
+    manifest = read_controls(crate / "proof-controls.json")
     config = crate / "one-control.json"
     verified = []
     for control in manifest["proof_controls"]:

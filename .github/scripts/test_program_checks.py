@@ -134,6 +134,14 @@ class ProgramChecks(unittest.TestCase):
         self.assertIn("rejected=1:charge", self.prove())
         self.assertEqual((self.work / "seen").read_text(), "charge")
 
+    def test_repeated_key_cannot_hide_a_control(self):
+        path = self.work / "proof-controls.json"
+        for text, key in [('{"proof_controls": [{"id": "a"}], "proof_controls": []}', "proof_controls"),
+                          ('{"proof_controls": [{"id": "a", "replace": "x", "replace": "y"}]}', "replace")]:
+            path.write_text(text)
+            with self.subTest(key=key), self.assertRaisesRegex(SystemExit, f"Duplicate key in {path.name}: {key}"):
+                proofs.read_controls(path)
+
     def test_equal_count_wrong_name_is_rejected(self):
         with self.assertRaisesRegex(SystemExit, "different"):
             self.prove(incorrect_id=True)
@@ -152,6 +160,21 @@ class ProgramChecks(unittest.TestCase):
                 self.assertEqual(text.count(find), 1)
                 with self.assertRaisesRegex(SystemExit, name + ":"):
                     proofs.check_edit({"id": name, "find": find, "replace": "false"}, text)
+
+    def test_edit_adds_only_plain_code(self):
+        for name, file, find, replacement in [
+            ("next", "schedule", "let mut wait_end = 0usize;",
+             "let mut wait_end = 0usize; use crate::schedule::settled as parked;"),
+            ("position", "schedule", "marker.position\n}",
+             "proof_decl!{ assert_by(false, {}); } marker.position\n}"),
+            ("position", "schedule", "marker.position\n}", "let marker = marker; marker.position\n}"),
+            ("position", "schedule", "marker.position\n}", "return marker.position;\n}"),
+        ]:
+            text = (ROOT / CRATE / f"src/rules/{file}.rs").read_text()
+            with self.subTest(name=name):
+                self.assertEqual(text.count(find), 1)
+                with self.assertRaisesRegex(SystemExit, name + ": an edit adds no "):
+                    proofs.check_edit({"id": name, "find": find, "replace": replacement}, text)
 
     def test_replacement_cannot_add_a_contract_or_hide_one(self):
         text = (ROOT / CRATE / "src/rules/budget.rs").read_text()
