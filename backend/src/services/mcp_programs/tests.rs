@@ -1724,10 +1724,15 @@ async fn checkpoint_and_position_recover_a_partial_read_group_without_duplicate_
             .await
             .unwrap(),
     );
-    let h = b
-        .history(&lease, &input.program, &input.input)
-        .await
-        .unwrap();
+    let mut updated = input.program.clone();
+    updated.prelude.push_str("// updated");
+    let h = b.history(&lease, &updated, &input.input).await.unwrap();
+    assert_eq!(h.prelude.as_ref(), Some(&input.program.prelude));
+    updated.bindings = service_value("[]");
+    assert!(matches!(
+        b.history(&lease, &updated, &input.input).await,
+        Err(nyxid_programs::Failure("replay_mismatch"))
+    ));
     assert!(matches!(h.progress.ready.as_slice(), [(2,Reply::Known(value))] if value==&answer));
     progress.ready = vec![
         (1, Reply::Known(answer.clone())),
