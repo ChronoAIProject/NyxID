@@ -11,6 +11,7 @@ import { parseRedirectUris } from "@/lib/oauth";
 import { useAuthStore } from "@/stores/auth-store";
 import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
 import { workItem, type Item, agent, id, memberId, message, page, position, itemId, workspaceId, type Action, type Agent, type WorkspaceMessage } from "@/schemas/assistant_workspaces";
+import { waitPage } from "@/schemas/workspace-map";
 import { changes, workspaceRefresh } from "./workspace-refresh";
 import { workspaceRead } from "./workspace-read";
 
@@ -136,6 +137,17 @@ export function useWorkspaceSnapshot<T extends { next_cursor?: string | null }>(
 export function useWorkspacePages<T>(request: Request, row: z.ZodType<T>, { enabled, ...config }: ReadOptions = {}) {
   const query = useWorkspaceSnapshot(request, page(row), enabled, config);
   return { ...query, rows: query.data?.pages.flatMap((p) => p.items) ?? [] };
+}
+
+export function useWorkspaceWaits(board: Board, enabled: boolean) {
+  const waits = useWorkspaceSnapshot({ ...board, view: "waits" }, waitPage, enabled);
+  const { fetchNextPage, isFetching, hasNextPage, isError } = waits;
+  const pages = waits.data?.pages ?? [];
+  const automatic = enabled && hasNextPage && !isError && pages.length < 5;
+  useEffect(() => {
+    if (automatic && !isFetching) void fetchNextPage({ cancelRefetch: false });
+  }, [automatic, isFetching, pages.length, fetchNextPage]);
+  return { ...waits, hasNextPage: hasNextPage && !automatic, rows: enabled ? pages.flatMap(p => p.items) : [] };
 }
 
 export function useItemAgents(board: Board, item?: string) {
