@@ -84,7 +84,7 @@ impl fmt::Debug for CreatedApiKey {
 #[allow(dead_code)]
 pub enum ApiKeyRotationOutcome {
     Created(CreatedApiKey),
-    AlreadyCommitted(ApiKey),
+    AlreadyCommitted(Box<ApiKey>),
 }
 
 #[derive(Clone)]
@@ -1619,7 +1619,7 @@ async fn rotate_api_key_with_scope_authorization_and_id_inner(
 
     match transaction {
         RotationTransactionOutcome::AlreadyCommitted(key) => {
-            Ok(ApiKeyRotationOutcome::AlreadyCommitted(key))
+            Ok(ApiKeyRotationOutcome::AlreadyCommitted(Box::new(key)))
         }
         RotationTransactionOutcome::Created(key, assistant_managed) => {
             // Assistant secrets stay private even when rotated through a user route.

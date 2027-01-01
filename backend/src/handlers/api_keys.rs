@@ -812,7 +812,7 @@ async fn enrich_api_keys_batch(
                     .filter(|app| {
                         key.is_active && app.ended_at.is_none() && !confirmed.contains(&key.id)
                     })
-                    .and_then(|_| key.expires_at)
+                    .and(key.expires_at)
                     .map(|expiry| (expiry + key_service::client_keys::WINDOW).to_rfc3339()),
                 assistant_conversation_id: assistant_chats.get(&key.id).cloned(),
                 id: key.id.clone(),
