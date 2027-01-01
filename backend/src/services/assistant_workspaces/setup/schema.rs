@@ -275,7 +275,7 @@ pub(in crate::services::assistant_workspaces) fn issue(
     }
 }
 
-const WORKSPACE_AGENT_FIELDS: [&str; 4] = ["ref", "kind", "id", "job"];
+pub(super) const WORKSPACE_AGENT_FIELDS: [&str; 4] = ["ref", "kind", "id", "job"];
 
 fn extra_workspace_agent_fields(plan: &Value) -> Option<String> {
     let i = plan["agents"].as_array()?.iter().position(|row| {
@@ -316,16 +316,17 @@ pub(crate) fn invalid_shape(name: &str, args: &Value) -> Value {
 // never put a rejected value or an unexpected property name in the reply.
 pub(super) fn diagnostic(name: &str, path: &str, reason: &str) -> Value {
     let mut reply = json!({"error":"invalid","path":path,"reason":reason});
-    if !matches!(name, "draft_workspace" | "revise_workspace") {
+    let workspace_agent = matches!(
+        reason,
+        "existing_workspace_agent" | "workspace_agent_id" | "workspace_agent_fields"
+    );
+    if !workspace_agent && !matches!(name, "draft_workspace" | "revise_workspace") {
         return reply;
     }
-    let hire = path.contains("department_id")
+    let hire = workspace_agent
+        || path.contains("department_id")
         || path == "workspace_id"
-        || path.ends_with(".tools")
-        || matches!(
-            reason,
-            "existing_workspace_agent" | "workspace_agent_id" | "workspace_agent_fields"
-        );
+        || path.ends_with(".tools");
     let schema = plan_spec(name, hire);
     let mut item = &schema;
     if !path.is_empty() && !path.starts_with("plan.") && schema["properties"].get(path).is_none() {
@@ -364,7 +365,7 @@ pub(super) fn diagnostic(name: &str, path: &str, reason: &str) -> Value {
             "Omit this field for this agent and preserve its existing settings."
         }
         "existing_workspace_agent" => {
-            "Use new_specialist for a department. For the coordinator use new_specialist, specialist or workspace_agent with the exact id from nyxid__guild_list_agents."
+            "Use new_specialist for a department. Only a plan with workspace_id can appoint a workspace_agent. Set coordinator to its ref and use the exact id from nyxid__guild_list_agents."
         }
         "workspace_agent_fields" => "For workspace_agent send only ref, kind, id and job.",
         "workspace_agent_id" => {
@@ -520,13 +521,18 @@ pub(super) fn expectation(mut item: &Value, path: &str, mut value: &Value) -> Va
     expected
 }
 
-// Parse the typed request first (including duplicate field rejection). Only
-// inspect a rejected document to locate a schema-owned label, never the
-// decoder message, an unknown key, or any supplied text.
 impl Edit {
     pub(crate) fn parse(raw: &serde_json::value::RawValue) -> Result<Self> {
-        let edit: Self = serde_json::from_str(raw.get()).map_err(|_| {
-            let value: Value = serde_json::from_str(raw.get()).unwrap_or_default();
+        // Keep duplicate-field rejection. Typed defaults hide explicit nulls and empty arrays.
+        let edit = serde_json::from_str::<Self>(raw.get());
+        let value = match edit {
+            Ok(edit) if edit.plan.workspace_agent().is_none() => return Ok(edit),
+            _ => serde_json::from_str::<Value>(raw.get()).unwrap_or_default(),
+        };
+        if let Some(path) = extra_workspace_agent_fields(&value["plan"]) {
+            return Err(issue(path, "workspace_agent_fields"));
+        }
+        edit.map_err(|_| {
             let mut spec = plan_spec("revise_workspace", false);
             let fields = &mut spec["properties"];
             fields.as_object_mut().unwrap().remove("proposal_id");
@@ -537,20 +543,7 @@ impl Edit {
             spec["required"] = json!(["version", "digest", "plan"]);
             let (path, reason) = shape_error(&value, &spec);
             issue(if path.is_empty() { "plan".into() } else { path }, reason)
-        })?;
-        // Defaults erase the difference between an omitted setting and an explicit null or [].
-        if edit
-            .plan
-            .agents
-            .iter()
-            .any(|a| a.kind == Kind::WorkspaceAgent)
-        {
-            let value: Value = serde_json::from_str(raw.get()).map_err(|_| Error::Invalid)?;
-            if let Some(path) = extra_workspace_agent_fields(&value["plan"]) {
-                return Err(issue(path, "workspace_agent_fields"));
-            }
-        }
-        Ok(edit)
+        })
     }
 }
 
@@ -641,6 +634,10 @@ impl Plan {
 
     pub(in crate::services::assistant_workspaces) fn appoints(&self) -> bool {
         self.workspace_id.is_some() && !self.coordinator.is_empty()
+    }
+
+    pub(in crate::services::assistant_workspaces) fn workspace_agent(&self) -> Option<&Agent> {
+        self.agents.iter().find(|a| a.kind == Kind::WorkspaceAgent)
     }
 
     pub(super) fn has_hire_access(&self) -> bool {

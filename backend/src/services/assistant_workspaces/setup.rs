@@ -855,17 +855,15 @@ fn revision(
     if !u32::try_from(daily).is_ok_and(schema::valid_starts) {
         return Err(schema::issue("daily_starts", "invalid_count"));
     }
-    // Keep display preferences outside the closed plan read by older
-    // setup workers. An edited draft carries them by stable reference.
     let mut plan = json!(plan);
     for agent in plan["agents"].as_array_mut().ok_or(Error::Invalid)? {
         if agent["kind"] == "workspace_agent" {
             let fields = agent.as_object_mut().ok_or(Error::Invalid)?;
-            for key in ["services", "skill_ids", "machine_ids"] {
-                fields.remove(key);
-            }
+            fields.retain(|key, _| schema::WORKSPACE_AGENT_FIELDS.contains(&key.as_str()));
         }
     }
+    // Keep display preferences outside the closed plan read by older
+    // setup workers. An edited draft carries them by stable reference.
     let preferences = computer::preferences(&mut plan, previous, matches!(actor, Actor::Human(_)))?;
     let changes: Vec<_> = [
         "name",

@@ -272,9 +272,7 @@ pub(in crate::services::assistant_workspaces) async fn target(
     let ws: WorkspaceId = id(&json!(plan.workspace_id))?;
     let coordinator_only = plan.appoints() && plan.agents.len() == 1;
     let candidate = plan
-        .agents
-        .iter()
-        .find(|a| a.kind == Kind::WorkspaceAgent)
+        .workspace_agent()
         .map(|a| id::<AgentId>(&json!(a.id)))
         .transpose()?;
     let (place, member, rows) = match actor {
