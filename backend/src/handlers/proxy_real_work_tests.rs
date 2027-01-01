@@ -653,15 +653,23 @@ async fn platform_model_refuses_node_attachment_after_forwarded() {
 }
 
 #[tokio::test]
-async fn platform_model_refuses_authority_changes_after_forwarded() {
-    for change in [
-        ModelChange::AddOverride,
-        ModelChange::EditCatalog,
-        ModelChange::WithdrawPlatformKey,
-        ModelChange::AddRequirement,
-    ] {
-        Box::pin(platform_model_case(Some(change))).await;
-    }
+async fn platform_model_refuses_new_override_after_forwarded() {
+    Box::pin(platform_model_case(Some(ModelChange::AddOverride))).await;
+}
+
+#[tokio::test]
+async fn platform_model_refuses_catalog_destination_change_after_forwarded() {
+    Box::pin(platform_model_case(Some(ModelChange::EditCatalog))).await;
+}
+
+#[tokio::test]
+async fn platform_model_refuses_platform_key_withdrawal_after_forwarded() {
+    Box::pin(platform_model_case(Some(ModelChange::WithdrawPlatformKey))).await;
+}
+
+#[tokio::test]
+async fn platform_model_refuses_new_provider_requirement_after_forwarded() {
+    Box::pin(platform_model_case(Some(ModelChange::AddRequirement))).await;
 }
 
 async fn platform_model_case(change: Option<ModelChange>) {
@@ -745,9 +753,7 @@ async fn platform_model_case(change: Option<ModelChange>) {
     model.service_category = "internal".into();
     model.auth_method = "bearer".into();
     // A newly linked provider can then change the effective injection header.
-    if matches!(change, Some(ModelChange::AddRequirement)) {
-        model.auth_key_name.clear();
-    }
+    model.auth_key_name.clear();
     model.platform_key =
         Some(serde_json::from_value(json!({"enabled":true,"audience":"public"})).unwrap());
     model.inference =
@@ -856,7 +862,7 @@ async fn platform_model_case(change: Option<ModelChange>) {
             }
             ModelChange::EditCatalog | ModelChange::WithdrawPlatformKey => {
                 let fields = if matches!(change, ModelChange::EditCatalog) {
-                    doc! {"name":"Updated model service"}
+                    doc! {"base_url":format!("{}/changed",model.base_url)}
                 } else {
                     doc! {"platform_key.enabled":false}
                 };
