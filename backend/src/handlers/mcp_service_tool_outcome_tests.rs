@@ -546,10 +546,24 @@ async fn distinguishes_pre_dispatch_policy_refusals_from_downstream_401() {
     let refused = program_call(&fx_deny.f, &auth_deny, "cma__get_api_v1_agents", "{}").await;
     assert!(matches!(refused.disposition, program::Disposition::NotSent));
     assert!(fx_deny.server.received_requests().await.unwrap().is_empty());
-    assert_eq!(
-        last_active_activity_json(&fx_deny.f).await["service_outcome"],
-        *denied_outcome
-    );
+    let previous = last_active_activity_json(&fx_deny.f).await;
+    assert_eq!(&previous["service_outcome"], denied_outcome);
+
+    // The outer program label must not change the recorded inner policy decision.
+    programs_tests::enable(&fx_deny.f).await;
+    let key = programs_tests::chat_key(&fx_deny.f).await;
+    let result = Box::pin(programs_tests::run(
+        &fx_deny.f,
+        &key,
+        json!({"code":"return await nyx.cma.get_api_v1_agents({})"}),
+        false,
+    ))
+    .await;
+    assert_eq!(result["status"], "error", "{result}");
+    let inner = last_active_activity_json(&fx_deny.f).await;
+    assert_ne!(inner["id"], previous["id"]);
+    assert_eq!(&inner["service_outcome"], denied_outcome);
+    assert!(fx_deny.server.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -3097,7 +3111,6 @@ pub(crate) mod programs_tests {
         assert_eq!(single["isError"], true, "{single}");
         let reason = single["content"][0]["text"].as_str().unwrap();
         assert!(!reason.is_empty());
-        let ordinary = last_active_activity_json(f).await;
         let args = json!({"code":format!(
             "try {{ return await nyx.call('{name}',{input}) }} catch(e) {{ return [e.code,e.message] }}"
         )});
@@ -3108,8 +3121,6 @@ pub(crate) mod programs_tests {
             "{refused}"
         );
         assert_eq!(refused["changes"], 0);
-        let inner = last_active_activity_json(f).await;
-        assert_eq!(inner["service_outcome"], ordinary["service_outcome"]);
         args
     }
 
