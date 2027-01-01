@@ -1799,7 +1799,8 @@ async fn execute_authorized_tool_impl(
         // Outline arguments are valid only where discovery advertised them:
         // owner chats with `assistant:skill-runs` on. Ordinary calls skip the
         // flag lookup, and a failed lookup validates as with the flag off.
-        let validation = if crate::services::skill_outline::uses_outline_arguments(name, args)
+        let mut schema = assistant_team_tools::validation_schema(name, args);
+        if crate::services::skill_outline::uses_outline_arguments(name, args)
             && !chat.guest
             && Box::pin(crate::services::skill_outline::enabled(
                 &state.db,
@@ -1808,19 +1809,33 @@ async fn execute_authorized_tool_impl(
             .await
             .unwrap_or(false)
         {
-            let mut schema = assistant_team_tools::schema(name);
             crate::services::skill_outline::extend_schema(name, &mut schema);
-            assistant_team_tools::validate_against(name, args, &schema)
-        } else {
-            assistant_team_tools::validate(name, args)
-        };
-        if let Err(error) = validation {
+        }
+        if let Err(error) = assistant_team_tools::check_against(name, args, &schema) {
             use crate::services::assistant_workspaces::setup;
             let _ = engine::workspace_no_change(&state.db, chat).await;
             if setup::TOOLS.contains(&name) {
                 return Ok((setup::invalid_shape(name, args), true));
             }
-            return Err(error);
+            if let assistant_team_tools::ArgumentError::Specific(error) = error {
+                return Err(error);
+            }
+            let catalog = Box::pin(super::mcp_transport::personal_catalog(state, chat)).await;
+            let offered = assistant_team_tools::offered_schema(catalog, name);
+            if name == "remember" {
+                // Keep the closed reason and recovery metadata. Only the
+                // schema can supply a more specific public message.
+                let mut result = crate::services::assistant_account_tools::memory_error_result_for(
+                    error.explain(args, None), Some(chat), &state.config.frontend_url,
+                );
+                if let Some(message) = offered.as_ref().and_then(|spec|
+                    assistant_team_tools::argument_message("Invalid memory arguments", args, spec)
+                ) {
+                    result.value["message"] = message.into();
+                }
+                return Ok((result.value, true));
+            }
+            return Err(error.explain(args, offered.as_ref()));
         }
         let recovery = if name == "remember" && args.get("recovery").is_some() {
             let Some(part) = memory_recovery::part(args) else {

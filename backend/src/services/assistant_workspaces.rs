@@ -130,14 +130,17 @@ impl Config {
             operator_role: None,
             cma_runtime: None,
             contract: Default::default(),
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-                .connect_timeout(Duration::from_secs(3))
-                .read_timeout(Duration::from_secs(45))
-                .build()
-                .ok()?,
+            http: Self::http_client().ok()?,
         })
+    }
+
+    fn http_client() -> reqwest::Result<reqwest::Client> {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(3))
+            .read_timeout(Duration::from_secs(45))
+            .build()
     }
 }
 

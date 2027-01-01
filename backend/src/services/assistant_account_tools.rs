@@ -8,6 +8,7 @@ use crate::{
     services::{
         agent_binding_service, approval_service, assistant_acknowledgement_service as acks,
         assistant_agent_credential_service::ASSISTANT_PLATFORM,
+        assistant_team_tools::{ArgumentError, VALIDATION_MESSAGE_CHARS},
         audit_service, channel_adapters, channel_bot_service, channel_routing_service, key_service,
         mcp_service::{McpToolEndpoint, McpToolService, McpToolSource},
         node_dispatch::NodeDispatch,
@@ -627,17 +628,17 @@ fn matches_schema(value: &Value, schema: &Value) -> bool {
     true
 }
 
-pub fn validate_arguments(name: &str, args: &Value) -> AppResult<()> {
+pub(crate) fn validate_arguments(name: &str, args: &Value) -> Result<(), ArgumentError> {
     if !TOOL_NAMES.contains(&name) {
-        return Err(AppError::NotFound("Account tool not found".into()));
+        return Err(AppError::NotFound("Account tool not found".into()).into());
     }
     if name == "create_key_request" {
         super::assistant_key_request::validate_choices(args)?;
     }
     if name == "list_my_services" && args.get("service_id").is_some() && args["for_key"] != true {
-        return Err(AppError::ValidationError(
-            "Use for_key:true to list key operations.".into(),
-        ));
+        return Err(
+            AppError::ValidationError("Use for_key:true to list key operations.".into()).into(),
+        );
     }
     let schema = schema(name);
     let valid = args.as_object().is_some_and(|args| {
@@ -652,7 +653,7 @@ pub fn validate_arguments(name: &str, args: &Value) -> AppResult<()> {
         })
     });
     if !valid {
-        return Err(AppError::ValidationError(
+        return Err(ArgumentError::Shape(
             "Invalid account tool arguments".into(),
         ));
     }
@@ -773,7 +774,7 @@ fn error_result_inner(
         // Validation messages are written for the caller: the agent needs
         // them to fix its request or tell the user what cannot be done.
         AppError::ValidationError(message) => {
-            let message: String = message.chars().take(300).collect();
+            let message: String = message.chars().take(VALIDATION_MESSAGE_CHARS).collect();
             return ToolResult {
                 permission_request: None,
                 is_error: true,
@@ -982,7 +983,17 @@ impl AccountTools<'_> {
         args: &Value,
     ) -> AppResult<ToolResult> {
         let name = tool_name.strip_prefix("nyxid__").unwrap_or_default();
-        validate_arguments(name, args)?;
+        if let Err(error) = validate_arguments(name, args) {
+            if let ArgumentError::Specific(error) = error {
+                return Err(error);
+            }
+            if chat.guest || chat.workspace_report() || chat.channel_guest.is_some() {
+                return Err(error.explain(args, None));
+            }
+            let catalog = Box::pin(virtual_service_with_computer(self.db, chat, false)).await;
+            let offered = super::assistant_team_tools::offered_schema(catalog, name);
+            return Err(error.explain(args, offered.as_ref()));
+        }
         super::assistant_nyxagent::require_enabled(self.db, &chat.user_id).await?;
         if super::assistant_cma_tools::owns(name) {
             return super::assistant_cma_tools::execute(self, chat, name, args).await;

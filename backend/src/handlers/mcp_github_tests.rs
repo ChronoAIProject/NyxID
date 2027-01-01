@@ -85,6 +85,33 @@ async fn enable_workspace_search(f: &Fixture) {
 }
 
 #[tokio::test]
+async fn workspace_agent_limit_is_visible_in_both_search_details() {
+    let f = Box::pin(orchestrator_fixture("workspace_search_limit")).await;
+    enable_workspace_search(&f).await;
+    let name = "nyxid__guild_list_agents";
+    let compact = signature_row(&f, name).await;
+    let hint = compact["hint"].as_str().unwrap();
+    assert!(hint.contains("directly") && hint.contains("limit: at most 25"));
+    let auth = authenticate(&f).await;
+    let full = result(
+        direct_call(
+            &f,
+            &auth,
+            "nyx__search_tools",
+            json!({"query":name,"detail":"full"}),
+        )
+        .await,
+        false,
+    )
+    .await;
+    assert_eq!(full["matches"][0]["name"], name);
+    assert_eq!(
+        full["matches"][0]["inputSchema"]["properties"]["limit"]["maximum"],
+        25
+    );
+}
+
+#[tokio::test]
 async fn private_workspace_search_keeps_related_tools_with_and_without_github() {
     let f = Box::pin(orchestrator_fixture("workspace_search")).await;
     enable_workspace_search(&f).await;
