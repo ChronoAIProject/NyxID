@@ -1,6 +1,5 @@
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
-import { getFormattingLocale } from "@/lib/formatting-locale";
 import { useState } from "react";
 import { useApiKeyRenewal } from "@/hooks/use-api-key-renewal";
 import type { ApiKey } from "@/types/api";
@@ -81,10 +80,10 @@ export function DetailsCard({ apiKey }: { readonly apiKey: ApiKey }) {
       : "inactive";
   const statusLabel =
     effectiveStatus === "active"
-      ? (creator ? translateUi("Active") : "Active")
+      ? translateUi("Active")
       : effectiveStatus === "expired"
-        ? (creator ? translateUi("Expired") : "Expired")
-        : (creator ? translateUi("Inactive") : "Inactive");
+        ? translateUi("Expired")
+        : translateUi("Inactive");
   const statusVariant: "success" | "secondary" | "destructive" =
     effectiveStatus === "active"
       ? "success"
@@ -193,7 +192,7 @@ export function DetailsCard({ apiKey }: { readonly apiKey: ApiKey }) {
             <div className="col-span-2 space-y-1">
               <p className="text-muted-foreground">{translateUi("Expires")}</p>
               <p className="text-foreground">
-                {creator ? formatDateTime(expiresAt) : new Date(expiresAt).toLocaleString(getFormattingLocale())}
+                {formatDateTime(expiresAt)}
               </p>
             </div>
           )}
