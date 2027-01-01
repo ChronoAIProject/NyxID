@@ -1334,6 +1334,9 @@ async fn rotate_api_key_with_scope_authorization_and_id_inner(
                         existing_successor.id
                     )));
                 }
+                if old_key.client_ownership.is_some() && old_key.expires_at.is_none_or(|t| t <= Utc::now()) {
+                    return Err(AppError::Conflict("An expired app key cannot be rotated".into()));
+                }
                 if reviewed_version.is_some_and(|expected| old_key.state_version != expected
                     || old_key.purpose != ApiKeyPurpose::General
                     || old_key.expires_at.is_some_and(|t| t <= Utc::now())

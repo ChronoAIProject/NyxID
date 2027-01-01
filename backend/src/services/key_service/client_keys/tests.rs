@@ -867,3 +867,18 @@ fn attempt_table() {
         }
     }
 }
+
+#[tokio::test]
+async fn expired_app_key_can_be_revoked_but_not_rotated() {
+    let f = Fixture::new().await;
+    f.expire(1).await;
+    let keys = Arc::new(test_encryption_keys());
+    assert!(matches!(
+        rotate_api_key(&f.db, &keys, &f.user, &f.old.id).await,
+        Err(AppError::Conflict(_))
+    ));
+    f.active(1).await;
+    delete_api_key(&f.db, &f.user, &f.old.id).await.unwrap();
+    f.active(0).await;
+    f.db.drop().await.unwrap();
+}
