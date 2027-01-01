@@ -89,6 +89,8 @@ pub struct Identity {
     pub subject: String,
     /// What made the call.
     pub caller: Caller,
+    /// The ID of the app that received the person's token. `None` for other callers or an unknown app.
+    pub app: Option<String>,
     /// The id of the service of yours that it was made for.
     pub service: String,
     /// The person's email address, if NyxID was told to include it.
@@ -117,6 +119,7 @@ impl Identity {
             verified: None,
             subject: subject.into(),
             caller,
+            app: None,
             service: service.into(),
             email: None,
             name: None,
@@ -254,6 +257,8 @@ struct AssertionClaims {
     #[serde(default)]
     permissions: Vec<String>,
     principal_kind: Option<String>,
+    #[serde(default, deserialize_with = "name")]
+    client_id: Option<String>,
     api_key_id: Option<String>,
     owner_sub: Option<String>,
     org_id: Option<String>,
@@ -341,6 +346,7 @@ impl NyxId {
         let identity = Identity {
             verified: Some((claims.iss, claims.sub.clone(), claims.exp)),
             subject: claims.sub,
+            app: claims.client_id.filter(|_| caller == Caller::Person),
             caller,
             service: service.id.clone(),
             email: claims.email,

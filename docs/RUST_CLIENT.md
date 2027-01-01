@@ -238,9 +238,14 @@ full access. See the [device login protocol](DEVICE_LOGIN_PROTOCOL.md).
 | `confirm`, `agent_key`, `memberships`, `can_sign_in`, `check_client` | A confidential OAuth client |
 | `identity` | A catalog service with `identity_propagation_mode` set to `jwt` or `both` |
 | `Identity::caller` | [Principal claims](SECURITY.md#principal-claims) on that service |
+| `Identity::app` | A signed identity with `principal_kind` set to `person` and a text `client_id` |
 | `agent_key` | Your client in the service's [`introspection_client_ids`](AGENT_ISOLATION.md#service-bound-agent-key-introspection) |
 | `memberships`, `can_sign_in` | Approval of your client for [membership checks](API.md#post-oauthorganization-memberships) |
 | `events::read` | Your receiver for [identity events](SECURITY.md#identity-events) |
+
+`Identity::app` tells your server which app a person used. If the signed identity includes
+`client_id`, the field holds the ID of the app that received the person's token. `None` means
+the app is unknown. The library ignores this claim for all other callers.
 
 Call `check_client` when the server starts, so that a wrong secret shows before the first person comes.
 Later, `Error::Misconfigured` says that NyxID refuses your client. NyxID up to 0.80.1 instead gives such
