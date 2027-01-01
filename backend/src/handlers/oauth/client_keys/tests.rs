@@ -7,7 +7,6 @@ use crate::models::{
 };
 use crate::services::key_service::client_keys::tests::Fixture;
 use crate::test_utils::test_app_state;
-use base64::Engine as _;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -390,7 +389,7 @@ async fn rate_limited_429_shares_the_window_and_returns_retry_after() {
 }
 
 #[tokio::test]
-async fn renewal_201_preserves_inactive_and_removed_entries_but_checks_only_live_services() {
+async fn renewal_requires_consent_for_switched_off_services_but_not_deleted_ones() {
     use crate::services::api_key_mutation_service;
     use crate::test_utils::test_user_service;
 
@@ -456,14 +455,14 @@ async fn renewal_201_preserves_inactive_and_removed_entries_but_checks_only_live
     let denied = read(attempt().await, StatusCode::CONFLICT).await;
     assert_eq!(
         denied,
-        json!({"error":"consent_required", "services":[f.service]})
+        json!({"error":"consent_required", "services":[off, f.service]})
     );
     consent_service::grant_consent_with_services(
         &f.db,
         &f.user,
         &f.client.id,
         "openid proxy",
-        Some(vec![f.service.clone()]),
+        Some(vec![off.clone(), f.service.clone()]),
     )
     .await
     .unwrap();

@@ -476,8 +476,8 @@ pub async fn validate_service_ids_with_session(
     session: &mut ClientSession,
 ) -> AppResult<()> {
     for service_id in service_ids {
-        if !validate_active_service(db, key_owner_user_id, service_id, authorization, session)
-            .await?
+        if validate_service(db, key_owner_user_id, service_id, authorization, session).await?
+            != ServiceState::Active
         {
             return Err(service_scope_error(service_id));
         }
@@ -485,22 +485,31 @@ pub async fn validate_service_ids_with_session(
     Ok(())
 }
 
-// Only an absent or inactive service returns false. Denied access is an error.
-async fn validate_active_service(
+#[derive(PartialEq, Eq)]
+enum ServiceState {
+    Deleted,
+    Inactive,
+    Active,
+}
+
+async fn validate_service(
     db: &mongodb::Database,
     key_owner_user_id: &str,
     service_id: &str,
     authorization: ScopeAuthorization<'_>,
     session: &mut ClientSession,
-) -> AppResult<bool> {
+) -> AppResult<ServiceState> {
     let Some(service) =
         crate::services::service_history::collection::<UserService>(db, USER_SERVICES)
-            .find_one(doc! { "_id": service_id, "is_active": true })
+            .find_one(doc! { "_id": service_id, "deleted_at": null })
             .session(&mut *session)
             .await?
     else {
-        return Ok(false);
+        return Ok(ServiceState::Deleted);
     };
+    if !service.is_active {
+        return Ok(ServiceState::Inactive);
+    }
 
     match authorization {
         ScopeAuthorization::ActorPermissions { actor_user_id }
@@ -538,7 +547,7 @@ async fn validate_active_service(
             }
         }
     }
-    Ok(true)
+    Ok(ServiceState::Active)
 }
 
 /// Transaction-scoped counterpart of [`validate_node_ids`].
@@ -607,7 +616,7 @@ async fn validate_active_node(
 }
 
 /// Renewal keeps the stored lists intact. Only live resources need access,
-/// and only live services enter the consent check.
+/// but even a switched-off service can come back and needs consent.
 pub(super) async fn validate_renewal_resources(
     db: &mongodb::Database,
     user: &str,
@@ -618,7 +627,7 @@ pub(super) async fn validate_renewal_resources(
     let actor = ScopeAuthorization::for_actor(Some(user));
     let mut live = Vec::new();
     for id in services {
-        if validate_active_service(db, user, id, actor, session).await? {
+        if validate_service(db, user, id, actor, session).await? != ServiceState::Deleted {
             live.push(id.clone());
         }
     }
