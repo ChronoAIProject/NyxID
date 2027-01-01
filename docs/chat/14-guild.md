@@ -1399,8 +1399,9 @@ settled, visible controls. Keep the review visible and block decisions
 during focus and deadline checks. When a refresh changes the review
 digest, warn the owner and return to the updated details. Show the
 selected specialist beside Approve. If the local deadline passes while
-the server still reports `waiting`, check every 30 seconds until that
-status changes. Use the server’s status for expiry.
+the server still reports `waiting`, check every 30 seconds until the
+status changes or a check fails. After an error, wait for the owner to
+reload. Use the server’s status for expiry.
 Only the response to the successful save echoes the approved digest to
 the owner. A second window shows the saved specialist and stays open.
 

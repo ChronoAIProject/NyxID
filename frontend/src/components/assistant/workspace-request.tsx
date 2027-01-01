@@ -71,9 +71,9 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
   const data = review.data;
   const sharing = data?.requests.find(isSpecialistRequest);
   useLayoutEffect(() => {
-    if (sharing?.changed || decision.isSuccess || decision.isError) heading.current?.focus();
-    if (sharing?.changed) heading.current?.scrollIntoView?.({ block: "start" });
-  }, [sharing?.changed, data?.digest, decision.isSuccess, decision.isError]);
+    if (data?.changed || decision.isSuccess || decision.isError) heading.current?.focus();
+    if (data?.changed) heading.current?.scrollIntoView?.({ block: "start" });
+  }, [data?.changed, data?.digest, decision.isSuccess, decision.isError]);
   const error = review.error ?? decision.error;
   if (error instanceof ApiError && error.status === 404) return <AppNotFound />;
   if (review.error || (decision.error && !(decision.error instanceof ApiError))) {
@@ -104,7 +104,7 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
   const pending = decision.isPending || review.isFetching;
   const warnings = waiting ? requests.map((entry, i) => isSpecialistRequest(entry) ? "" : reviewWarning(entry, i + 1)) : [];
   const blocked = warnings.some(Boolean);
-  const changed = sharing?.changed || (decision.data?.status === "waiting" && decision.variables?.decision !== "preview")
+  const changed = data.changed || (decision.data?.status === "waiting" && decision.variables?.decision !== "preview")
     || (decision.error && decision.variables?.decision === "approve"
     && decision.variables.digest !== digest && (!sharing || !!digest));
   const labels = {
@@ -152,7 +152,7 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
       </li>)}
     </ol>}
     {waiting ? <div key={digest} data-review-actions className={compact ? "mt-4 space-y-3" : "mt-5 space-y-3"}>
-      {sharing && !digest && !("choices" in sharing) && <p role="alert" className="type-body text-ask">
+      {sharing && !digest && (sharing.agent_id || !("choices" in sharing)) && <p role="alert" className="type-body text-ask">
         {sharing.unavailable ? t("This specialist is switched off. Reload after it is switched back on.")
           : t("Couldn’t verify the sharing details. Reload before deciding.")}
       </p>}

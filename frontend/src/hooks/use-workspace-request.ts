@@ -8,6 +8,8 @@ import { isWorkspaceReturnTo } from "@/lib/oauth";
 import { isSpecialistRequest, workspaceRequest, type WorkspaceDecision, type WorkspaceRequest } from "@/schemas/workspace-request";
 import { useAuthStore } from "@/stores/auth-store";
 
+type Review = WorkspaceRequest & { changed: boolean };
+
 export function useWorkspaceRequest(id: string, popup = false) {
   const owner = useAuthStore(state => state.user?.id);
   const revision = getAssistantIdentityRevision();
@@ -31,21 +33,19 @@ export function useWorkspaceRequest(id: string, popup = false) {
     authorityGuard();
     const result = workspaceRequest.safeParse(data);
     if (!result.success || result.data.id !== id) throw new Error("Invalid review");
-    return result.data;
+    return { ...result.data, changed: !!result.data.requests.find(isSpecialistRequest)?.changed };
   }
 
-  const review = useQuery<WorkspaceRequest>({
+  const review = useQuery<Review>({
     queryKey, gcTime: 0, retry: false, staleTime: Infinity,
-    refetchInterval: query => !query.state.error && ((!popup && query.state.data?.status === "sending")
+    enabled: query => !query.state.error,
+    refetchInterval: query => ((!popup && query.state.data?.status === "sending")
       || query.state.data?.status === "saved") ? 1500 : false,
     queryFn: async ({ signal }) => {
-      const previous = client.getQueryData<WorkspaceRequest>(queryKey);
+      const previous = client.getQueryData<Review>(queryKey);
       const next = await request(signal);
       if (previous?.status === "waiting" && next.status === "waiting") {
-        const sharing = next.requests.find(isSpecialistRequest);
-        if (sharing && (previous.digest !== next.digest || previous.requests.find(isSpecialistRequest)?.changed)) {
-          sharing.changed = true;
-        }
+        next.changed ||= previous.changed || previous.digest !== next.digest;
       }
       return next;
     },
@@ -55,14 +55,14 @@ export function useWorkspaceRequest(id: string, popup = false) {
     mutationFn: (body: WorkspaceDecision) => request(undefined, body),
     onSuccess: async (next, input) => {
       if (next.status === "waiting" && input.decision !== "preview") await review.refetch();
-      else client.setQueryData<WorkspaceRequest>(queryKey, current => current && next);
+      else client.setQueryData<Review>(queryKey, current => current && next);
     },
     onError: async error => {
       if (error instanceof ApiError && error.status !== 404) await review.refetch();
     },
   });
 
-  const deadline = review.data?.status === "waiting" ? review.data.expires_at : undefined;
+  const deadline = review.isSuccess && review.data.status === "waiting" ? review.data.expires_at : undefined;
   const refresh = useEffectEvent(() => {
     if (!client.isMutating({ mutationKey: queryKey })) void review.refetch({ cancelRefetch: false });
   });

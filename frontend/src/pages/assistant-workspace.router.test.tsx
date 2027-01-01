@@ -1144,7 +1144,8 @@ describe("workspace setup requests", () => {
     const connectionCard = screen.getAllByRole("article")[1]!;
     expect(connectionCard).toHaveTextContent("Print · wsp_team");
     expect(connectionCard).toHaveTextContent("Press · rtm_desk");
-    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent(/review has changed/i);
+    expect(screen.getByRole("heading", { name: "Workspace setup requests" })).toHaveFocus();
     expect(reads).toEqual([endpoint, endpoint]);
     expect(writes).toEqual([]);
     fireEvent.click(button);
