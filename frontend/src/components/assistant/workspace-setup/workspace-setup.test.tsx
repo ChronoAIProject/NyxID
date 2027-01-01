@@ -207,6 +207,23 @@ it("shows NyxBot's whole-account access when reviewing a wider audience", async 
   expect(writes).toHaveLength(0);
 });
 
+it("shows every line of private instructions before confirming this agent", async () => {
+  const text = "Keep <b>drafts</b> private.\n" + "文".repeat(7900) + "\nList sources.";
+  current.plan.agents[2]!.instructions = text;
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: /Writer.*Write/ }));
+  const dialog = within(screen.getByRole("dialog"));
+  const guidance = dialog.getByText(/List sources/);
+  expect(guidance).toBeVisible();
+  expect(guidance.textContent).toBe(text);
+  expect(guidance.compareDocumentPosition(click("Confirm access")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(writes).toHaveLength(0);
+  await u.click(click("Confirm access"));
+  await waitFor(() => expect(writes[0]?.data).toMatchObject({
+    version: 1, digest: "server-1", agent_ref: "writer", confirm_instructions: true,
+  }));
+});
+
 it("binds the wider assignment choice to the displayed agent and draft", async () => {
   current.can_choose_access = true;
   current.agents[2]!.access = "workspace";
@@ -1481,6 +1498,21 @@ it.each([["nyxagent/chat", "Default model"], [null, "Default model"], ["Mini", "
   },
 );
 
+it("requires a separate access decision for a hire with private instructions", async () => {
+  current = hiring();
+  current.plan.agents[0]!.instructions = "Use the local checklist.";
+  expect(proposal.safeParse(current).success).toBe(false);
+  current.confirm_team = false;
+  const u = mount();
+  expect(await screen.findByText("Use the local checklist.")).toBeVisible();
+  expect(click("Create and share")).toBeDisabled();
+  await u.click(click("Confirm access"));
+  expect(writes[0]?.data).toMatchObject({ agent_ref: "writer", access: "workspace", confirm_instructions: true });
+  await waitFor(() => expect(click("Create and share")).toBeEnabled());
+  await u.click(click("Create and share"));
+  expect(writes[1]?.data).not.toHaveProperty("confirm_team");
+});
+
 it("reviews an existing department and billing before one create and share decision", async () => {
   current = hiring();
   const u = mount();
@@ -1965,6 +1997,28 @@ it("shows a full 16-department map and 32 roles on the setup card", async () => 
   expect(proposal.safeParse({ ...current, plan: large }).success).toBe(false);
 });
 
+function longWriterTemplate(input: Plan) {
+  allowTemplates();
+  const original = "文".repeat(8001);
+  current.template = {
+    coordinating: [], purpose: "Publishing",
+    plan: { name: "Studio", key_prefix: "ST", coordinator: "chief", departments: input.departments,
+      agents: input.agents.map(a => ({ ref: a.ref, title: a.ref, job: a.job, instructions: a.ref === "writer" ? original : "",
+        kind: a.kind === "nyxbot" ? "nyxbot" : a.kind === "connected" && a.ref !== "writer" ? "connected" : "specialist", needs: [], skills: [] })) },
+  };
+  return original;
+}
+
+it("offers the full skipped template instructions again when editing a filled draft", async () => {
+  const original = longWriterTemplate(plan);
+  current.agents[2]!.instructions_too_long = true;
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: /Writer.*Write/ }));
+  expect(within(screen.getByRole("dialog")).getByText(/Template instructions are too long/)).toBeVisible();
+  await u.click(click("Edit"));
+  expect(await screen.findByLabelText("Private instructions for this workspace")).toHaveValue(original);
+});
+
 it("keeps open roles optional and offers specialists only for roles without a computer", async () => {
   const input = structuredClone(plan);
   input.agents = [plan.agents[0]!, ...["lead", "writer"].map(ref => ({
@@ -1979,6 +2033,7 @@ it("keeps open roles optional and offers specialists only for roles without a co
     return { ref: a.ref, title: i ? "Writer" : "Art lead", job: a.job, needs: ["Checks proofs"], name: "June",
       departments: [{ name: "Design", lead: !i }], coordinator: false, needs_computer: !i, can_create_specialist: !!i };
   });
+  const original = longWriterTemplate(input);
   const u = mount();
   expect(await screen.findByText("Open roles")).toBeVisible();
   expect(click("Review approval")).toBeEnabled();
@@ -1992,6 +2047,15 @@ it("keeps open roles optional and offers specialists only for roles without a co
   await u.click(screen.getByRole("button", { name: /Writer · Open role/ }));
   await u.selectOptions(screen.getByLabelText("Replace agent"), "new");
   expect(screen.getByLabelText("Agent handle")).toHaveValue("June");
+  const field = screen.getByLabelText("Private instructions for this workspace");
+  expect(field).toHaveValue(original);
+  expect(screen.getByRole("alert")).toHaveTextContent("Template instructions are too long");
+  await u.clear(field);
+  expect(field).toHaveValue("");
+  await u.type(field, "Check the copy");
+  expect(screen.queryByRole("alert")).toBeNull();
+  await u.click(click("Save new draft"));
+  await waitFor(() => expect(writes[0]?.data).toHaveProperty("plan.agents[2].instructions", "Check the copy"));
 });
 
 it("reviews every template finding on the private card and cannot retain credentials", async () => {

@@ -473,6 +473,15 @@ async fn start_enrolled_turn(f: &mut fixtures::Fixture) {
     assert!(f.chat.execution_task.is_some());
 }
 
+fn confirm_agent(card: &Value, agent: &Value) -> Request {
+    let Request::Confirm(mut c) = confirm(card, agent["ref"].as_str().unwrap()) else {
+        unreachable!()
+    };
+    c.confirm_instructions = agent["instructions"].is_string();
+    c.access = serde_json::from_value(agent["access"].clone()).unwrap();
+    Request::Confirm(c)
+}
+
 async fn reviewed(f: &fixtures::Fixture, person: Person, p: &Value) -> Value {
     let proposal = propose(&f.state, &f.chat, "draft_workspace", &json!({"plan":p}))
         .await
@@ -480,14 +489,9 @@ async fn reviewed(f: &fixtures::Fixture, person: Person, p: &Value) -> Value {
     let id = proposal_id(&proposal);
     let mut card = proposal.clone();
     for agent in p["agents"].as_array().unwrap() {
-        card = human(
-            &f.state,
-            person,
-            id,
-            confirm(&proposal, agent["ref"].as_str().unwrap()),
-        )
-        .await
-        .unwrap();
+        card = human(&f.state, person, id, confirm_agent(&proposal, agent))
+            .await
+            .unwrap();
     }
     assert_eq!(card["can_approve"], true);
     assert_eq!(card["create_ready"], true);
@@ -561,6 +565,7 @@ async fn creation_crash_after_every_receipt_two_replicas_share_and_goal_once() {
     endpoints.insert_many([&read, &write]).await.unwrap();
     let mut p = plan(&f.chat.agent_id);
     p["agents"][1]["services"] = json!([{"id":service,"endpoint_ids":[read.id]}]);
+    p["agents"][1]["instructions"] = json!("Review the copy.");
     let key = fixtures::ordinary_key(&f).await;
     p["agents"]
         .as_array_mut()
@@ -679,6 +684,17 @@ async fn creation_crash_after_every_receipt_two_replicas_share_and_goal_once() {
         }
         // Kill this replica after commit, before the next step or lease release.
         expire(db, id).await;
+        if step.kind == "consent" && step.index == Some(1) {
+            let rows =
+                db.collection::<Document>(crate::models::workspace_template::COLLECTION_NAME);
+            let scope = doc! {"user_id":&f.owner, "phase":templates::role::PHASE};
+            let sealed = rows.find_one(scope.clone()).await.unwrap().unwrap();
+            assert_eq!(Box::pin(execute(&w, slot)).await, Err(Error::Changed));
+            let retried = store::current(db, &f.owner, id).await.unwrap();
+            assert_eq!(retried.creation.unwrap().steps[slot].result, receipt.result);
+            assert_eq!(rows.count_documents(scope.clone()).await.unwrap(), 1);
+            assert_eq!(rows.find_one(scope).await.unwrap().unwrap(), sealed);
+        }
         assert!(
             Ticket::new(&mine, run, slot, person, &plan)
                 .update(&f.state, doc! {"creation.paused":true})

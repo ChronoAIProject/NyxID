@@ -348,15 +348,18 @@ pub(super) async fn save(
                 security_readiness_service::require_serving(&state.db, plans::COORDINATOR_READY)
                     .await?;
             }
+            let agents = payload["plan"]["agents"].as_array().ok_or(Error::Invalid)?;
+            let mut required = Vec::new();
+            if agents.iter().any(|a| a.get("instructions").is_some()) {
+                required.push(plans::INSTRUCTIONS_READY);
+            }
             if payload["plan"]["workspace_id"].is_string() {
-                let mut required = Vec::new();
-                if payload["plan"]["agents"]
-                    .as_array()
-                    .is_some_and(|rows| rows.iter().any(|a| a.get("tools").is_some()))
-                {
+                if agents.iter().any(|a| a.get("tools").is_some()) {
                     required.push(plans::HIRE_ACCESS_READY);
                 }
                 plans::hire_ready_with(state, &old.user_id, required).await?;
+            } else if !required.is_empty() {
+                security_readiness_service::require_serving_all(&state.db, &required).await?;
             }
             if old.generation > 0 && payload["receipt"].is_null() {
                 // A private edit is a new plan. Never send its results to the app.

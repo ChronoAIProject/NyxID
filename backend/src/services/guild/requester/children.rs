@@ -285,7 +285,9 @@ pub(in crate::services::guild) async fn resume(
     let directory = directory.ok_or_else(invalid)?;
     let comment_heads = Box::pin(worker::comments::attach(run, &directory, &mut note)).await?;
     let text = synthesis(&note, results, &mut batches)?;
+    let (text, recorded_input) = worker::ClaimInput::continuation(state, run, text).await?;
     let claim = worker::ClaimInput {
+        recorded_input,
         comment_heads,
         part_notice: create::part_notice(db, run, run.round + 1).await?,
         checkpoint: None,

@@ -5,6 +5,7 @@ use serde::Deserialize;
 
 mod content;
 mod library;
+pub(crate) mod role;
 mod sharing;
 mod source;
 #[cfg(test)]
@@ -48,6 +49,7 @@ pub(crate) async fn visible_in(db: &mongodb::Database, keys: &[String]) -> bool 
 // change between a step's initial check and its final dispatch.
 #[derive(Clone, Copy, Default)]
 pub(super) struct PlanRequirements {
+    instructions: bool,
     coordinator: bool,
     hire_access: bool,
     department: bool,
@@ -58,6 +60,7 @@ impl PlanRequirements {
     pub(super) fn for_plan(plan: &Plan) -> Self {
         let hire_access = plan.has_hire_access();
         Self {
+            instructions: plan.has_instructions(),
             coordinator: plan.appoints() || plan.agents.iter().any(|a| a.job.chars().count() > 240),
             hire_access,
             department: hire_access
@@ -71,6 +74,9 @@ impl PlanRequirements {
 
     fn capabilities(self) -> Vec<&'static str> {
         let mut required = Vec::new();
+        if self.instructions {
+            required.push(plans::INSTRUCTIONS_READY);
+        }
         if self.hire_access {
             required.push(plans::HIRE_ACCESS_READY);
         }
@@ -105,6 +111,41 @@ pub(super) async fn review_ready(state: &AppState, plan: &Plan, owner: &str) -> 
         plans::hire_ready_with(state, owner, required).await
     } else {
         plan_ready(state, plan).await
+    }
+}
+
+pub(super) fn apply_role_instructions(plan: &mut Plan, previous: &Value) {
+    for agent in &mut plan.agents {
+        if agent.instructions.as_deref() == Some("") {
+            agent.instructions = None;
+            continue;
+        }
+        if agent.kind != schema::Kind::NewSpecialist || agent.instructions.is_some() {
+            continue;
+        }
+        let matches = |row: &&Value| row["ref"] == agent.reference;
+        let Some(old) = previous["resolved"]["agents"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(matches))
+        else {
+            continue;
+        };
+        if old["open"] != true {
+            agent.instructions_too_long = old["instructions_too_long"] == true;
+            continue;
+        }
+        if let Some(text) = previous["template"]["plan"]["agents"]
+            .as_array()
+            .and_then(|roles| roles.iter().find(matches))
+            .and_then(|role| role["instructions"].as_str())
+            .filter(|text| !text.is_empty())
+        {
+            if text.chars().count() > schema::MAX_INSTRUCTIONS {
+                agent.instructions_too_long = true;
+            } else {
+                agent.instructions = Some(text.to_owned());
+            }
+        }
     }
 }
 

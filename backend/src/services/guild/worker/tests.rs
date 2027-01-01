@@ -1399,6 +1399,30 @@ async fn live_guidance_waits_for_response_and_work_has_no_webhook_floor() {
         .await
 }
 
+const PRIVATE_ROLE: &str = "Use only the reviewed examples.";
+
+async fn seed_role(state: &AppState, held: &Run, text: &str) {
+    use crate::models::workspace_template::{COLLECTION_NAME, Template};
+    use crate::services::assistant_workspaces::setup::templates::role;
+
+    let role = role::prepare(
+        state,
+        &held.user_id,
+        &held.agent_id,
+        &held.workspace_id,
+        held.generation,
+        text,
+    )
+    .await
+    .unwrap();
+    state
+        .db
+        .collection::<Template>(COLLECTION_NAME)
+        .insert_one(role)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn crash_before_tools_releases_and_repeats_only_on_a_new_claim() {
     registration::TEST_READY
@@ -1407,6 +1431,7 @@ async fn crash_before_tools_releases_and_repeats_only_on_a_new_claim() {
             let db = &state.db;
             let (held, session) = ready(&state).await;
             let driver = Driver::default();
+            seed_role(&state, &held, PRIVATE_ROLE).await;
             let (row, thread) = start(&state, &driver, &held, &session).await;
             store::defer(db, &row, Duration::ZERO).await.unwrap();
             let next = acquire(&state).await;
@@ -1419,9 +1444,31 @@ async fn crash_before_tools_releases_and_repeats_only_on_a_new_claim() {
                 .unwrap();
             assert_eq!(driver.starts.load(SeqCst), 1);
             assert_eq!(stub.finishes.lock().unwrap()[0].1["counts"], false);
+            let mut newer = held.clone();
+            newer.generation += 1;
+            seed_role(&state, &newer, "For future work only.").await;
+            db.collection::<Share>(guild_share::COLLECTION_NAME)
+                .update_one(
+                    doc! {"agent_id":&held.agent_id,"workspace_id":&held.workspace_id},
+                    doc! {"$inc":{"generation":1_i64,"observed_generation":1_i64}},
+                )
+                .await
+                .unwrap();
             reoffer(&state, &stub, 2, 2).await;
             complete_offer(&state, &driver, false).await;
             assert_eq!(driver.starts.load(SeqCst), 2);
+            let event = db
+                .collection::<Document>(crate::models::assistant_message::COLLECTION_NAME)
+                .find_one(doc! {"turn_id":&row.turn_id,"role":"event"})
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!event.get_str("text").unwrap().contains(PRIVATE_ROLE));
+            for report in driver.reports.lock().unwrap().iter() {
+                let (_, body) = report.split_once('\n').unwrap();
+                let input: Value = serde_json::from_str(body).unwrap();
+                assert_eq!(input["work"]["role_guidance"], PRIVATE_ROLE);
+            }
             assert_eq!(
                 stub.finishes.lock().unwrap()[1].1["result"]["summary"],
                 "Finished"
@@ -1879,6 +1926,7 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             let (state, _, stub, server) = guild::sync::tests::fixture().await;
             let db = &state.db;
             let (held, session) = ready(&state).await;
+            seed_role(&state, &held, PRIVATE_ROLE).await;
             let driver = Driver::default();
             let (row, thread) = start(&state, &driver, &held, &session).await;
             response(db, &thread).await;
@@ -2047,6 +2095,7 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             assert!(turn::check_turn(db, &thread).await.is_err());
             assert_eq!(driver.starts.load(SeqCst), 2);
             assert!(driver.reports.lock().unwrap()[1].contains("Comparison complete"));
+            assert!(driver.reports.lock().unwrap()[1].contains(PRIVATE_ROLE));
             assert!(driver.reports.lock().unwrap()[1].contains(r#""total":0"#));
             assert!(!driver.reports.lock().unwrap()[1].contains("omitted data"));
             assert!(driver.reports.lock().unwrap()[1].contains("Additional data"));
@@ -2169,6 +2218,7 @@ async fn correct_result(org: bool) {
     let unknown = json!({"name":"arrived","type":"future","description":"Untrusted date"});
     stub.expected.lock().unwrap().push(unknown.clone());
     let (held, session) = ready(&state).await;
+    seed_role(&state, &held, PRIVATE_ROLE).await;
     let driver = Driver::default();
     let (row, thread) = start(&state, &driver, &held, &session).await;
     {
@@ -2215,6 +2265,7 @@ async fn correct_result(org: bool) {
     assert_eq!(corrected.previous_turns, vec![row.turn_id.unwrap()]);
     {
         let prompts = driver.reports.lock().unwrap();
+        assert_eq!(prompts[1].contains(PRIVATE_ROLE), !org);
         assert!(prompts[1].contains("Latest list") && prompts[1].contains("must be a number"));
         assert!(prompts[1].contains("Today") && !prompts[1].contains("Do not show"));
     }

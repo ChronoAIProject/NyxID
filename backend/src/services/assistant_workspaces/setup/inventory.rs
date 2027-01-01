@@ -322,6 +322,32 @@ pub(super) async fn normalize_submission(
     owner: &str,
     plan: &mut Plan,
 ) -> Result<()> {
+    let personal: Vec<_> = plan
+        .agents
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.kind == Kind::Specialist && a.instructions.is_some())
+        .collect();
+    if !personal.is_empty() {
+        let mut filter = team::live_specialists_filter(owner);
+        filter.insert(
+            "_id",
+            doc! {"$in":personal.iter().filter_map(|(_, a)| a.id.as_deref()).collect::<Vec<_>>()},
+        );
+        let ids = state
+            .db
+            .collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
+            .distinct("_id", filter)
+            .await?;
+        for (i, agent) in personal {
+            if !ids.iter().any(|id| id.as_str() == agent.id.as_deref()) {
+                return Err(schema::issue(
+                    format!("agents[{i}].instructions"),
+                    "unsupported_settings",
+                ));
+            }
+        }
+    }
     if plan
         .agents
         .iter()
@@ -668,6 +694,9 @@ async fn resolve_agent(
     let empty = json!({"services":[],"skills":[],"machines":[]});
     let mut row = json!({"ref":a.reference,"kind":a.kind,"id":a.id,"job":a.job,"assigners":assigners(plan,a),
         "existing":empty,"added":empty,"payer":owner,"ready":false,"mode":null,"model":null});
+    if a.instructions_too_long {
+        row["instructions_too_long"] = json!(true);
+    }
     if let Some(choice) = a.access {
         row["access"] = json!(choice);
     }
@@ -682,6 +711,9 @@ async fn resolve_agent(
         return Ok((row, Value::Null));
     }
     if let Some((specialist, org, existing)) = inv.specialists.get(id) {
+        if a.instructions.is_some() {
+            return Err(bad("instructions", "unsupported_settings"));
+        }
         if a.kind != Kind::Specialist
             || plan.organization_id.as_deref() != Some(&specialist.user_id)
             || !a.services.is_empty()

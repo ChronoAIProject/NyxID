@@ -283,6 +283,49 @@ async fn full_map_preserves_nested_leads_and_gates_older_readers() {
 }
 
 #[test]
+fn workspace_role_instructions_default_only_on_first_fill_without_an_explicit_choice() {
+    let mut content = Content::builtin().unwrap();
+    let role = &mut content.plan.agents[1];
+    role.kind = schema::Kind::Specialist;
+    role.instructions = "Private checklist".into();
+    let reference = role.reference.clone();
+    let mut plan = content.expand("bot", true).unwrap();
+    let original =
+        json!({"template":content,"resolved":{"agents":[{"ref":reference,"open":true}]}});
+    let existing = json!({"ref":reference,"kind":"specialist","id":"personal","job":"Write"});
+    let new = json!({"ref":reference,"kind":"new_specialist","name":"Writer","job":"Write"});
+    for (input, expected) in [
+        (existing.clone(), None),
+        (new.clone(), Some("Private checklist")),
+        (
+            {
+                let mut a = new.clone();
+                a["instructions"] = json!("");
+                a
+            },
+            None,
+        ),
+        (
+            {
+                let mut a = existing;
+                a["instructions"] = json!("Explicit");
+                a
+            },
+            Some("Explicit"),
+        ),
+    ] {
+        plan.agents[1] = serde_json::from_value(input).unwrap();
+        apply_role_instructions(&mut plan, &original);
+        assert_eq!(plan.agents[1].instructions.as_deref(), expected);
+    }
+    plan.agents[1] = serde_json::from_value(new).unwrap();
+    let mut filled = original;
+    filled["resolved"]["agents"][0]["open"] = json!(false);
+    apply_role_instructions(&mut plan, &filled);
+    assert!(json!(plan)["agents"][1].get("instructions").is_none());
+}
+
+#[test]
 fn only_explicit_choices_create_specialists_or_computer_agents() {
     let mut c = Content::builtin().unwrap();
     c.plan.agents[1].kind = schema::Kind::Specialist;

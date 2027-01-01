@@ -551,7 +551,10 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
     if matches!(request, Request::Return) {
         return plans::return_link(state, &payload).await;
     }
-    if plan.workspace_id.is_some() && matches!(request, Request::Confirm(_) | Request::Approve(_)) {
+    if plan.workspace_id.is_some()
+        && (matches!(request, Request::Approve(_))
+            || matches!(request, Request::Confirm(_)) && !plan.has_instructions())
+    {
         return Err(Error::Conflict);
     }
     let mut changed_agents = Vec::new();
@@ -569,6 +572,7 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
         {
             return Err(Error::Invalid);
         }
+        templates::apply_role_instructions(&mut edit.plan, &payload);
         for agent in &mut edit.plan.agents {
             if agent.department_id.is_none() || agent.tools.is_some() {
                 continue;
@@ -596,6 +600,7 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
                     && a.id == b.id
                     && a.name == b.name
                     && a.job == b.job
+                    && a.instructions == b.instructions
                     && a.kind == b.kind
                     && a.department_id == b.department_id
             });
@@ -640,6 +645,8 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
                     .position(|a| a.reference == c.agent_ref)
                     .ok_or(Error::Invalid)?;
                 if agents[index]["ready"] != true
+                    || plan.agents[index].instructions.is_some() != c.confirm_instructions
+                    || !plan.agents[index].matches_hire_access(&agents[index])
                     || c.publication_version.as_deref()
                         != agents[index]["organization"]["version"].as_str()
                     || (if agents[index]["organization"].is_object() {
@@ -1171,6 +1178,7 @@ async fn propose(
                 }
             }
         }
+        templates::apply_role_instructions(&mut plan, previous);
         templates::restore_template(state, &mut plan, previous, &head.user_id).await?;
     }
     plan.validate(false)?;

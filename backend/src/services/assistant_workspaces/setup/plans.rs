@@ -22,6 +22,7 @@ pub(super) use receipt::{decided, finished, room_for};
 
 pub(crate) const READY: &str = "assistant:workspace-plans-v1";
 pub(crate) const AGENT_NAMES_READY: &str = "assistant:workspace-plan-agent-names-v1";
+pub(crate) const INSTRUCTIONS_READY: &str = "assistant:workspace-role-instructions-v1";
 pub(crate) const COORDINATOR_READY: &str = "assistant:workspace-plan-coordinator-v1";
 pub(crate) const HIRE_READY: &str = "assistant:workspace-plan-hire-v1";
 pub(crate) const HIRE_ACCESS_READY: &str = "assistant:workspace-plan-hire-access-v1";
@@ -272,6 +273,7 @@ pub(crate) async fn post(
     plan.default_nyxbot(&bot.id);
     let keys = inventory::connected(db, &app.owner).await?;
     for (i, a) in plan.agents.iter().enumerate() {
+        a.validate_instructions(i)?;
         // An app shares the person's own NyxBot as it is. Its model and skills
         // also apply outside this workspace, so an app cannot change them.
         if a.kind == Kind::Nyxbot {
@@ -325,6 +327,10 @@ pub(crate) async fn post(
             reason: "unknown_service",
             ..
         } => schema::issue(format!("{path}.endpoint_ids[0]"), "invalid_selection"),
+        e @ Error::Plan {
+            reason: "unsupported_settings",
+            ..
+        } => e,
         Error::Plan { path, .. } => schema::issue(path, "invalid_selection"),
         other => other,
     })?;
@@ -501,6 +507,9 @@ fn own_settings(agent: &schema::Agent) -> [(&'static str, bool); 3] {
 }
 
 pub(super) fn one_click(head: &Proposal, plan: &Plan, agents: &[Value]) -> bool {
+    if plan.has_instructions() {
+        return false;
+    }
     if plan.workspace_id.is_some() {
         return !agents.is_empty()
             && agents.len() == plan.agents.len()

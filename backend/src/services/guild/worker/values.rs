@@ -280,7 +280,9 @@ pub(super) async fn start(
     if text.len() > limits::MAX_INPUT_BYTES || workspace_credential(&text).is_some() {
         return Err(invalid());
     }
+    let (text, recorded_input) = ClaimInput::continuation(state, row, text).await?;
     let claim = ClaimInput {
+        recorded_input,
         comment_heads,
         part_notice: requester::create::part_notice(db, row, row.round + 1).await?,
         marker: Execution {

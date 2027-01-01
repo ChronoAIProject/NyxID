@@ -38,6 +38,9 @@ pub struct Run {
     /// The immutable record context when an organization renews its publication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_generation: Option<i64>,
+    /// The original share revision across a new claim of the same interrupted work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_generation: Option<i64>,
     /// Frozen at first admission only if the share permits disclosure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_label: Option<String>,

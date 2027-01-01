@@ -57,6 +57,14 @@ pub(in crate::services::assistant_workspaces) struct Agent {
     pub reference: String,
     pub kind: Kind,
     pub job: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub instructions: Option<String>,
+    #[serde(skip)]
+    pub instructions_too_long: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub department_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,6 +96,19 @@ pub(in crate::services::assistant_workspaces) struct Agent {
 }
 
 impl Agent {
+    pub(super) fn validate_instructions(&self, i: usize) -> Result<()> {
+        if let Some(text) = &self.instructions {
+            let bad = |reason| issue(format!("agents[{i}].instructions"), reason);
+            if !matches!(self.kind, Kind::NewSpecialist | Kind::Specialist) {
+                return Err(bad("unsupported_settings"));
+            }
+            if text.is_empty() || !valid_department_text(text, MAX_INSTRUCTIONS) {
+                return Err(bad("invalid_value"));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn matches_hire_access(&self, row: &Value) -> bool {
         self.department_id.is_none()
             || (row["access"] == json!(self.access) && row["sharing"]["tools"] == json!(self.tools))
@@ -172,6 +193,8 @@ pub(crate) struct Confirm {
     pub version: i64,
     pub digest: String,
     pub agent_ref: String,
+    #[serde(default)]
+    pub confirm_instructions: bool,
     pub publication_version: Option<String>,
     pub access: Option<crate::models::guild_share::Assignment>,
 }
@@ -332,6 +355,12 @@ pub(super) fn diagnostic(name: &str, path: &str, reason: &str) -> Value {
             "Keep the coordinator outside departments. Choose a different lead or remove this entry."
         }
         "cycle" => "Remove the circular reporting relationship between department leads.",
+        "invalid_value" if path.starts_with("agents[") && path.ends_with(".instructions") => {
+            "Use 1 to 8,000 characters of visible text without credentials."
+        }
+        "unsupported_settings" if path.ends_with(".instructions") => {
+            "Use instructions only for a new specialist or a specialist you own."
+        }
         "unsupported_settings" | "unexpected_field" | "person_only" => {
             "Omit this field for this agent and preserve its existing settings."
         }
@@ -584,7 +613,13 @@ pub(super) fn shape_error(args: &Value, spec: &Value) -> (String, &'static str) 
     )
 }
 
+pub(super) const MAX_INSTRUCTIONS: usize = 8_000;
+
 impl Plan {
+    pub(super) fn has_instructions(&self) -> bool {
+        self.agents.iter().any(|a| a.instructions.is_some())
+    }
+
     pub(in crate::services::assistant_workspaces) fn vacant(&self, reference: &str) -> bool {
         self.agents
             .iter()
@@ -683,6 +718,7 @@ impl Plan {
             {
                 return Err(bad("job", "invalid_job"));
             }
+            a.validate_instructions(i)?;
             if a.tools.is_some() && (self.workspace_id.is_none() || a.reference == self.coordinator)
             {
                 return Err(bad("tools", "unexpected_field"));
@@ -906,6 +942,9 @@ impl Plan {
             let name = a.name.as_deref().unwrap_or_default();
             texts.push((format!("agents[{i}].name"), "invalid_name", name));
             texts.push((format!("agents[{i}].job"), "invalid_job", &a.job));
+            if let Some(text) = &a.instructions {
+                texts.push((format!("agents[{i}].instructions"), "invalid_value", text));
+            }
         }
         for (i, d) in self.departments.iter().enumerate() {
             texts.push((format!("departments[{i}].name"), "invalid_name", &d.name));
@@ -1021,10 +1060,14 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     job["description"] = json!(
         "Agent's role. Put any timeline or first tasks the owner supplied in the coordinator's job."
     );
+    let instructions = json!({
+        "type":"string","minLength":if name == "revise_workspace" {0} else {1},"maxLength":MAX_INSTRUCTIONS,
+        "description":"Private workspace guidance for new or personal specialists."
+    });
     let mut agent = object(
         json!({
-            "ref":{"type":"string","minLength":1,"maxLength":40,"pattern":"^[A-Za-z0-9_-]+$","description":"Unique reference in this plan. Use it for coordinator and department assignments."},"kind":{"type":"string","enum":["nyxbot","specialist","new_specialist","connected","cma"]},
-            "id":string(256),"name":string(32),"job":job,"model":string(256),
+            "ref":{"type":"string","minLength":1,"maxLength":40,"pattern":"^[A-Za-z0-9_-]+$","description":"Unique agent ref in this plan."},"kind":{"type":"string","enum":["nyxbot","specialist","new_specialist","connected","cma"]},
+            "id":string(256),"name":string(32),"job":job,"instructions":instructions,"model":string(256),
             "program":{"type":"string","enum":["claude","codex"],"description":"Computer without key only. Use the coding tool the owner named."},
             "repository_access":{"type":"string","enum":["read","edit"],"description":"Computer without key only. State the repository access the job needs. Only the person can enable editing."},
             "access":access,"mode":{"type":"string","enum":["nyxmode","ask_every_time"]},
@@ -1033,7 +1076,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
         json!(["ref", "kind", "job"]),
     );
     agent["description"] = json!(
-        "Omit id for your NyxBot. Use inventory id for specialist and cma. Use name for new_specialist. For connected on the owner’s computer use name without id. For a connected app use the chosen key id without name. For connected and cma omit model, mode, skills, services and machines."
+        "Omit id for NyxBot. Use inventory id for specialist or cma, name for new_specialist. For connected use name alone on a computer or key id alone for an app. For connected and cma omit model, mode, skills, services and machines."
     );
     let department = object(
         json!({"name":string(100),"description":{"type":"string","maxLength":2000},"instructions":{"type":"string","maxLength":20000},"lead":{"type":"string","minLength":1,"maxLength":40,"description":"Agent ref other than the coordinator. Included automatically."},"agents":{"type":"array","items":string(40),"uniqueItems":true,"description":"Other agent refs only. Omit the lead and coordinator. Use [] for a lead alone."}}),
@@ -1041,7 +1084,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     );
     let mut coordinator = string(40);
     coordinator["description"] = json!(
-        "Ref of the agent that takes the goals and gives out the work. In a personal workspace default to the owner's own NyxBot, kind nyxbot in agents. Then the owner can ask it about all work in chat or in a connected channel. Use another agent only if the owner asks for one."
+        "Ref that receives goals and assigns work. For personal workspaces use the owner's nyxbot unless asked otherwise so they can ask about all work in chat or a channel."
     );
     let mut goal = string(2000);
     goal["description"] = json!("Only the owner's stated goal, lightly tidied at most.");
@@ -1056,11 +1099,11 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     let mut hire = object(
         json!({
             "workspace_id":string(30),
-            "coordinator":{"type":"string","minLength":1,"maxLength":40,"description":"Optional ref of one personal specialist in agents. Omit department_id for this agent. The person reviews replacing the current coordinator and access to all work."},
+            "coordinator":{"type":"string","minLength":1,"maxLength":40,"description":"Personal specialist ref without department_id. The owner reviews replacement and access to all work."},
             "agents":{"type":"array","minItems":1,"maxItems":32,"items":object(json!({
                 "ref":plan["properties"]["agents"]["items"]["properties"]["ref"],
                 "kind":{"type":"string","enum":["new_specialist","specialist"],"description":"Supply name for new_specialist or the personal inventory id for specialist (coordinator only)."},
-                "id":string(256),"name":string(32),"job":string(MAX_JOB),
+                "id":string(256),"name":string(32),"job":string(MAX_JOB),"instructions":instructions,
                 "department_id":{"type":"string","minLength":1,"maxLength":30,"description":"Required except for the coordinator."}
             }),json!(["ref","kind","job"]))}
         }),

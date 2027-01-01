@@ -926,6 +926,7 @@ async fn claim_due(db: &Database, filter: Document) -> Result<Option<Proposal>> 
 #[derive(Clone)]
 pub(crate) struct Ticket {
     requirements: templates::PlanRequirements,
+    role: Option<Box<crate::models::workspace_template::Template>>,
     filter: Document,
     observed: Option<String>,
     attempted_at: Option<bson::DateTime>,
@@ -949,6 +950,7 @@ impl Ticket {
         }
         Self {
             requirements: Default::default(),
+            role: None,
             filter,
             observed: None,
             attempted_at: run.steps[slot].attempted_at,
@@ -1062,6 +1064,16 @@ impl Ticket {
             .await?;
         if write.matched_count != 1 {
             return Err(AppError::Conflict("Workspace creation changed".into()));
+        }
+        if let Some(role) = self.role.as_deref() {
+            use crate::models::workspace_template::{COLLECTION_NAME, Template};
+            if id != role.generation.to_string() {
+                return Err(invalid());
+            }
+            db.collection::<Template>(COLLECTION_NAME)
+                .insert_one(role)
+                .session(tx)
+                .await?;
         }
         Ok(())
     }
@@ -1256,7 +1268,7 @@ async fn execute(w: &Work<'_>, slot: usize) -> Result<()> {
         if matches!(s.kind.as_str(), "agent" | "consent" | "share") {
             provision::existing(w).await?;
             ticket.requirements.check(w.state).await?;
-            Box::pin(local::execute(w, &ticket, s)).await
+            Box::pin(local::execute(w, &mut ticket, s)).await
         } else {
             Box::pin(provision::execute(w, &ticket, s)).await.map(Some)
         }
