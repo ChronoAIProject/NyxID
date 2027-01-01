@@ -826,6 +826,7 @@
   "{{dates}} UTC": "{{dates}} UTC",
   "{{name}} (coordinator)": "{{name}} (coordinator)",
   "{{name}} (lead)": "{{name}} (lead)",
+  "{{name}} (model unavailable)": "{{name}} (model unavailable)",
   "{{name}} (not available now)": "{{name}} (not available now)",
   "{{name}} changed from {{from}} to {{to}}": "{{name}} changed from {{from}} to {{to}}",
   "{{name}} exists in CMA. Setup timed out.": "{{name}} exists in CMA. Setup timed out.",

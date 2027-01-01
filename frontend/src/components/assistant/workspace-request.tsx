@@ -1,5 +1,5 @@
 import { useParams } from "@tanstack/react-router";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AppNotFound } from "@/components/shared/app-not-found";
 import { useWorkspaceRequest } from "@/hooks/use-workspace-request";
 import { translateUi as t, useUiTranslation } from "@/i18n/use-ui-translation";
@@ -68,10 +68,12 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
   const { review, decision, decide, returnToApp } = useWorkspaceRequest(id, popup);
   const compact = popup !== undefined;
   const heading = useRef<HTMLHeadingElement>(null);
-  useEffect(() => {
-    if (decision.isSuccess || decision.isError) heading.current?.focus();
-  }, [decision.isSuccess, decision.isError]);
   const data = review.data;
+  const sharing = data?.requests.find(isSpecialistRequest);
+  useLayoutEffect(() => {
+    if (sharing?.changed || decision.isSuccess || decision.isError) heading.current?.focus();
+    if (sharing?.changed) heading.current?.scrollIntoView?.({ block: "start" });
+  }, [sharing?.changed, data?.digest, decision.isSuccess, decision.isError]);
   const error = review.error ?? decision.error;
   if (error instanceof ApiError && error.status === 404) return <AppNotFound />;
   if (review.error || (decision.error && !(decision.error instanceof ApiError))) {
@@ -85,7 +87,6 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
   }
 
   const { requester, digest, return_to, requests, status } = data;
-  const sharing = requests.find(isSpecialistRequest);
   const approvedHere = decision.isSuccess && decision.variables.decision === "approve"
     && decision.data.approved_digest === decision.variables.digest;
   if (popup && decision.isSuccess) {
@@ -161,6 +162,7 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
           : t("Your decision applies to every request above. NyxID sends them in order if you approve.")}
       </p>
       <div className="flex flex-wrap items-center gap-2">
+        {sharing?.agent_name && digest && <bdi className="type-body-strong">{sharing.agent_name}</bdi>}
         {digest && !blocked ? <DecisionButton review disabled={pending} isLoading={decision.isPending && decision.variables.decision === "approve"}
           onClick={() => decide({ decision: "approve", digest })}>{t("Approve")}</DecisionButton>
           : <Button variant="quiet" disabled={pending} onClick={() => void review.refetch()}>{t("Reload")}</Button>}

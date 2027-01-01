@@ -1252,15 +1252,14 @@ async fn resolve_inner(
     )
 }
 
-pub(super) async fn sharing_resources(
-    state: &AppState,
-    agent: &AssistantAgent,
-) -> Result<(String, AccessMode, String)> {
+async fn sharing_model(
+    db: &Database,
+    owner: &str,
+    id: &str,
+    enabled: bool,
+    choices: &mut Option<BTreeMap<String, Value>>,
+) -> Result<(String, Value)> {
     use crate::services::assistant_platform_model::own;
-    let owner = &agent.user_id;
-    let db = &state.db;
-    let enabled = policy::active(db, owner).await?;
-    let id = policy::preference(&agent.model, agent.model_choice.as_deref(), enabled, false);
     let (name, model) = if own::is_own(id) {
         let bound = own::resolve(db, owner, id).await?;
         (
@@ -1274,10 +1273,11 @@ pub(super) async fn sharing_resources(
             ]),
         )
     } else {
-        let choice = model_choices(db, owner, enabled)
-            .await?
-            .remove(id)
-            .ok_or(Error::Unavailable)?;
+        let catalog = match choices {
+            Some(catalog) => catalog,
+            None => choices.insert(model_choices(db, owner, enabled).await?),
+        };
+        let choice = catalog.get(id).ok_or(Error::Unavailable)?;
         let name = choice["name"]
             .as_str()
             .ok_or(Error::Unavailable)?
@@ -1287,11 +1287,53 @@ pub(super) async fn sharing_resources(
         } else {
             crate::services::guild::profile_label(id).unwrap_or(name)
         };
-        (label, choice)
+        (label, choice.clone())
     };
     if !schema::visible_name(&name, 100) {
         return Err(Error::Unavailable);
     }
+    Ok((name, model))
+}
+
+pub(super) async fn missing_sharing_models(
+    db: &Database,
+    owner: &str,
+    agents: &[AssistantAgent],
+) -> Result<HashSet<String>> {
+    use std::collections::btree_map::Entry;
+    if agents.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let enabled = policy::active(db, owner).await?;
+    let mut catalog = None;
+    let mut available = BTreeMap::new();
+    let mut missing = HashSet::new();
+    for agent in agents {
+        let id = policy::preference(&agent.model, agent.model_choice.as_deref(), enabled, false);
+        let ready = match available.entry(id) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => *entry.insert(
+                sharing_model(db, owner, id, enabled, &mut catalog)
+                    .await
+                    .is_ok(),
+            ),
+        };
+        if !ready {
+            missing.insert(agent.id.clone());
+        }
+    }
+    Ok(missing)
+}
+
+pub(super) async fn sharing_resources(
+    state: &AppState,
+    agent: &AssistantAgent,
+) -> Result<(String, AccessMode, String)> {
+    let owner = &agent.user_id;
+    let db = &state.db;
+    let enabled = policy::active(db, owner).await?;
+    let id = policy::preference(&agent.model, agent.model_choice.as_deref(), enabled, false);
+    let (name, model) = sharing_model(db, owner, id, enabled, &mut None).await?;
     let contracts =
         if agent.grants.service_ids.is_empty() && agent.grants.platform_service_ids.is_empty() {
             Vec::new()

@@ -10838,8 +10838,12 @@ window already approved a specialist, the popup stays open and shows who
 was saved. The ordinary request link and the popup both require a fresh
 press after the decision area is fully visible and has stopped moving.
 While waiting, the page checks again on focus and at the review deadline.
-Only the server determines expiry.
-Closing it early decides nothing. It sends no messages. The browser can
+If the server still reports `waiting` at the local deadline, the page
+checks every 30 seconds until the review leaves that state. Only the
+server determines expiry. When a refresh changes the specialist or the
+review details, the page shows a warning and returns to the details.
+The specialist’s name appears beside Approve.
+Closing the popup early decides nothing. It sends no messages. The browser can
 report a closed window while the review is still open. Read the authenticated
 result endpoint on focus and with increasing delays. Use one reader per ID
 because a setup request result can include a one-time secret.
@@ -10903,8 +10907,10 @@ allows omission of `agent_id`. The owner then chooses privately in the
 [review window](#connected-app-review-window). The owner can preview a
 different specialist until approval. Each selection requires a fresh
 review and press. If a private choice becomes unavailable, NyxID clears
-the preview and offers the remaining choices. A paused specialist stays
-visible in the picker but cannot be selected. A temporary workspace stop
+the preview and offers the remaining choices. A specialist whose model
+is unavailable appears disabled with the reason. When the workspace
+pauses a specialist, the picker disables that choice until NyxID processes
+the pause event and removes it from the list. A temporary workspace stop
 or a pause of the specialist named by the app leaves the review open.
 Losing membership or deleting the named specialist ends the request.
 Supply `tools` as `off` (receive work only), `read` or `read_and_create`.

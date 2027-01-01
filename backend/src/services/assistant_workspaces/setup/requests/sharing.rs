@@ -368,7 +368,7 @@ async fn view(
                 unavailable.insert(share.agent_id);
             }
         }
-        let choices = state
+        let mut choices = state
             .db
             .collection::<AssistantAgent>(assistant_agent::COLLECTION_NAME)
             .find(doc! {"user_id":&row.user_id,"kind":"specialist","destroyed_at":null})
@@ -376,14 +376,23 @@ async fn view(
             .await?
             .try_collect::<Vec<_>>()
             .await?;
+        choices.retain(|a| specialist(a) && !unavailable.contains(&a.id));
+        let missing = Box::pin(inventory::missing_sharing_models(
+            &state.db,
+            &row.user_id,
+            &choices,
+        ))
+        .await?;
         entry["choices"] = json!(
             choices
                 .iter()
-                .filter(|a| specialist(a) && !unavailable.contains(&a.id))
                 .map(|a| {
                     let mut choice = json!({"id":a.id,"name":a.name});
                     if facts.workspace.roster.get(&a.id).is_some_and(|l| !l.active) {
                         choice["unavailable"] = json!(true);
+                    } else if missing.contains(&a.id) {
+                        choice["unavailable"] = json!(true);
+                        choice["reason_code"] = json!("model_unavailable");
                     }
                     choice
                 })
@@ -406,9 +415,9 @@ async fn view(
         && let Some(selected) = &facts.selection
     {
         if let Some(choices) = view["requests"][0]["choices"].as_array()
-            && !choices
-                .iter()
-                .any(|c| c["id"] == selected.id && c["name"] == selected.name)
+            && !choices.iter().any(|c| {
+                c["id"] == selected.id && c["name"] == selected.name && c["unavailable"] != true
+            })
         {
             return Ok(view);
         }

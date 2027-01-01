@@ -5,7 +5,7 @@ import { assistantJson } from "@/lib/assistant/assistant-http";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
 import { isWorkspaceReturnTo } from "@/lib/oauth";
-import { workspaceRequest, type WorkspaceDecision, type WorkspaceRequest } from "@/schemas/workspace-request";
+import { isSpecialistRequest, workspaceRequest, type WorkspaceDecision, type WorkspaceRequest } from "@/schemas/workspace-request";
 import { useAuthStore } from "@/stores/auth-store";
 
 export function useWorkspaceRequest(id: string, popup = false) {
@@ -38,7 +38,17 @@ export function useWorkspaceRequest(id: string, popup = false) {
     queryKey, gcTime: 0, retry: false, staleTime: Infinity,
     refetchInterval: query => !query.state.error && ((!popup && query.state.data?.status === "sending")
       || query.state.data?.status === "saved") ? 1500 : false,
-    queryFn: ({ signal }) => request(signal),
+    queryFn: async ({ signal }) => {
+      const previous = client.getQueryData<WorkspaceRequest>(queryKey);
+      const next = await request(signal);
+      if (previous?.status === "waiting" && next.status === "waiting") {
+        const sharing = next.requests.find(isSpecialistRequest);
+        if (sharing && (previous.digest !== next.digest || previous.requests.find(isSpecialistRequest)?.changed)) {
+          sharing.changed = true;
+        }
+      }
+      return next;
+    },
   });
   const decision = useMutation({
     mutationKey: queryKey, gcTime: 0, retry: false, networkMode: "always",
@@ -59,7 +69,10 @@ export function useWorkspaceRequest(id: string, popup = false) {
   useEffect(() => {
     if (!deadline) return;
     window.addEventListener("focus", refresh);
-    const timer = window.setTimeout(refresh, Math.max(0, Date.parse(deadline) - Date.now()));
+    let timer = window.setTimeout(function checkDeadline() {
+      refresh();
+      timer = window.setTimeout(checkDeadline, 30_000);
+    }, Math.max(0, Date.parse(deadline) - Date.now()));
     return () => {
       window.removeEventListener("focus", refresh);
       window.clearTimeout(timer);

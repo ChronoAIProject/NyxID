@@ -826,6 +826,7 @@
   "{{dates}} UTC": "{{dates}} UTC",
   "{{name}} (coordinator)": "{{name}}（協調代理）",
   "{{name}} (lead)": "{{name}}（主導代理）",
+  "{{name}} (model unavailable)": "{{name}}（模型無法使用）",
   "{{name}} (not available now)": "{{name}}（目前無法使用）",
   "{{name}} changed from {{from}} to {{to}}": "{{name}} 已從{{from}}改為{{to}}",
   "{{name}} exists in CMA. Setup timed out.": "{{name}} 已在 CMA 中建立。設定逾時。",

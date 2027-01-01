@@ -43,7 +43,8 @@ const sharing = z.discriminatedUnion("operation", [
     body: grant,
     choices: z.array(z.strictObject({
       id: z.string().min(1), name: z.string().min(1), unavailable: z.literal(true).optional(),
-    })).optional(),
+      reason_code: z.literal("model_unavailable").optional(),
+    }).refine(choice => !choice.reason_code || choice.unavailable)).optional(),
   }),
   specialist.extend({
     operation: z.literal("changeSpecialistTools"),

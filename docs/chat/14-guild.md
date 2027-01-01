@@ -1200,7 +1200,10 @@ until approval. Check an existing share against the live roster even
 when the owner picked it. Each preview replaces the previous selection
 and digest. If a private selection is withdrawn, deleted, switched off or
 loses its model, clear that selection and let the owner choose again.
-Disable paused roster entries in the picker. A temporarily stopped
+Show a disabled choice with the reason when the model is unavailable.
+If the roster reports a pause while the local share is still active,
+disable the choice. Once NyxID processes the pause event, omit it
+from the picker. A temporarily stopped
 workspace or a paused specialist named by the app stays waiting without
 an approval digest. A missing named specialist or lost membership ends
 the review.
@@ -1210,7 +1213,11 @@ the displayed names, IDs, revisions, compiled operations and exact
 choices into the digest. An incomplete review has no digest. A stale
 approval requires a fresh review and press. Both request URLs require
 settled, visible controls. Keep the review visible and block decisions
-during focus and deadline checks. Use the server’s status for expiry.
+during focus and deadline checks. When a refresh changes the review
+digest, warn the owner and return to the updated details. Show the
+selected specialist beside Approve. If the local deadline passes while
+the server still reports `waiting`, check every 30 seconds until that
+status changes. Use the server’s status for expiry.
 Only the response to the successful save echoes the approved digest to
 the owner. A second window shows the saved specialist and stays open.
 

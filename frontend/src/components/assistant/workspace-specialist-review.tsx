@@ -32,7 +32,8 @@ export function SpecialistReview({ entry, waiting, pending, refused, pick }: {
       <NativeSelect value={entry.agent_id ?? ""} disabled={pending} onChange={event => pick(event.target.value)}>
         <option value="" disabled>{t("Choose a specialist")}</option>
         {choices.map(choice => <option key={choice.id} value={choice.id} disabled={choice.unavailable}>
-          {choice.unavailable ? t("{{name}} (not available now)", { name: choice.name }) : choice.name}
+          {choice.reason_code === "model_unavailable" ? t("{{name}} (model unavailable)", { name: choice.name })
+            : choice.unavailable ? t("{{name}} (not available now)", { name: choice.name }) : choice.name}
         </option>)}
       </NativeSelect>
     </Label> : <p>{t("No specialists are available to share.")}</p>)}
