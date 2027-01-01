@@ -11,6 +11,7 @@ pub(in crate::services::billing::sandbox_runtime::tests) async fn setup_authorit
     f: &Fixture,
 ) -> (sandbox_usage::Producer, BillingService) {
     ready_test_replica(&f.db).await;
+    crate::services::billing::sandbox_runtime::tests::select_payer(f).await;
     stop_test_replica(&f.db).await;
     let mut config = (*f.billing.config).clone();
     config.jwt_issuer = ISSUER.into();
@@ -34,7 +35,9 @@ pub(in crate::services::billing::sandbox_runtime::tests) async fn setup_authorit
     (producer, billing)
 }
 
-pub(super) async fn isolate_wallet_readback(db: &Database) {
+pub(in crate::services::billing::sandbox_runtime::tests) async fn isolate_wallet_readback(
+    db: &Database,
+) {
     // The fleet fixture activates comparison too. Leave it inactive in this case
     // so the wallet outage cannot also fail the diagnostic provider read.
     let removed = db

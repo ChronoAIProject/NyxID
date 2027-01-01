@@ -1,6 +1,6 @@
 //! Build a bounded, positive list of facts with the addressed agent's visibility.
-use super::super::assignment;
 use super::super::requester::goals::facts::{agent_name, label, work_rows};
+use super::super::{assignment, routing::digest};
 use super::*;
 use guild_client::contract::{
     ask::AskQuery,
@@ -277,10 +277,15 @@ fn roster(team: &Team, partial: &mut bool) -> (Vec<Value>, Vec<Value>) {
 
 async fn facts(db: &Database, row: &Job, a: &Access, ask: &Ask) -> Facts<Plan> {
     let Some(item) = &ask.work_item_id else {
-        let AskBody::Question { text, choices } = &ask.body else {
+        let AskBody::Question {
+            text,
+            choices,
+            closed,
+        } = &ask.body
+        else {
             return Err(Reason::CannotJudge.into());
         };
-        let team = a
+        let mut team = a
             .client
             .get_team(
                 &a.workspace,
@@ -291,6 +296,8 @@ async fn facts(db: &Database, row: &Job, a: &Access, ask: &Ask) -> Facts<Plan> {
             )
             .await
             .map_err(|e| a.unavailable(e))?;
+        team.agents
+            .retain(|agent| !assignment::runs_commands(&agent.supports));
         if team.coordinator.as_ref() != Some(&a.agent) {
             return Err(Reason::Stopped.into());
         }
@@ -329,14 +336,16 @@ async fn facts(db: &Database, row: &Job, a: &Access, ask: &Ask) -> Facts<Plan> {
         return input(
             Kind::Question,
             None,
-            json!({"question":text,"choices":choices,"visible_work":rows,
+            json!({"question":text,"choices":choices,"closed":closed,"visible_work":rows,
             "departments":departments,"agents":agents,"partial":partial}),
         );
     };
     let w = a.item(item.as_str()).await?;
     let root = Some(w.root_id.to_string());
     match &ask.body {
-        AskBody::Routing { .. } if w.status == Status::Queued => Box::pin(route(a, &w)).await,
+        AskBody::Routing { .. } if w.status == Status::Queued => {
+            Box::pin(route(a, &w, &row.refused_routes)).await
+        }
         AskBody::Review { run_id, .. } if w.status == Status::InReview => {
             if matches!(
                 w.review,
@@ -391,7 +400,11 @@ async fn facts(db: &Database, row: &Job, a: &Access, ask: &Ask) -> Facts<Plan> {
                     "submission":result,"artifact_metadata":evidence}),
             )
         }
-        AskBody::Question { text, choices } => {
+        AskBody::Question {
+            text,
+            choices,
+            closed,
+        } => {
             let tree = a
                 .client
                 .get_work_tree(&a.workspace, item.as_str(), &page())
@@ -414,7 +427,7 @@ async fn facts(db: &Database, row: &Job, a: &Access, ask: &Ask) -> Facts<Plan> {
             input(
                 Kind::Question,
                 root,
-                json!({"question":text,"choices":choices,"work":work(&w),"visible_related_work":related,
+                json!({"question":text,"choices":choices,"closed":closed,"work":work(&w),"visible_related_work":related,
                 "partial":tree.partial||tree.left_out>0||tree.next_cursor.is_some()||tree.items.len()>20}),
             )
         }
@@ -429,9 +442,9 @@ struct Roster {
 }
 
 impl Roster {
-    fn choose(&self, me: &AgentId, w: &WorkItem) -> Facts<Plan> {
+    fn choose(&self, me: &AgentId, w: &WorkItem, refused: &[String]) -> Facts<Plan> {
         let own = match &w.assignee {
-            Some(Assignee::Department(id)) => Some(
+            Some(Assignee::Department { id, .. }) => Some(
                 self.departments
                     .iter()
                     .find(|d| {
@@ -444,15 +457,14 @@ impl Roster {
         };
         let local =
             |id: &AgentId| own.is_some_and(|d| d.members.contains(&Party::Agent(id.clone())));
+        let excluded = |id: &str| !refused.is_empty() && refused.contains(&digest(id));
         let mut agents: Vec<_> = self
             .agents
             .iter()
             .filter(|a| assignment::check(a).is_ok())
+            .filter(|a| !excluded(a.id.as_str()))
             .collect();
         agents.sort_by_key(|a| (!local(&a.id), assignment::wait(a).is_some()));
-        if own.is_some() && agents.len() == 1 && agents[0].id == *me {
-            return Ok(Plan::Direct(me.clone()));
-        }
         let mut options = Vec::new();
         let mut choices = Vec::new();
         for agent in agents {
@@ -468,16 +480,24 @@ impl Roster {
             choices.push(choice);
             options.push(Assignee::Agent(agent.id.clone()));
         }
-        if own.is_none() {
+        if own.is_none() && w.step.is_none() {
             for d in &self.departments {
+                if excluded(d.id.as_str()) {
+                    continue;
+                }
                 choices.push(
                     json!({"index":options.len(),"department":short(&d.name,100),"description":short(&d.description,DESCRIPTION_CHARS)}),
                 );
-                options.push(Assignee::Department(d.id.clone()));
+                options.push(Assignee::from(d.id.clone()));
             }
         }
         if options.is_empty() {
             return Err(Reason::NoCandidate.into());
+        }
+        if let [Assignee::Agent(id)] = options.as_slice()
+            && (!refused.is_empty() || (own.is_some() && id == me))
+        {
+            return Ok(Plan::Direct(id.clone()));
         }
         let mut item = work(w);
         // Keep room for choices even for unusually long goals or criteria.
@@ -510,7 +530,7 @@ impl Roster {
     }
 }
 
-async fn route(a: &Access, w: &WorkItem) -> Facts<Plan> {
+async fn route(a: &Access, w: &WorkItem, refused: &[String]) -> Facts<Plan> {
     // The service checks all reviewer exclusions, including ancestors.
     let work = StartFor::WorkItem(w.id.clone());
     let agents = assignment::agents(
@@ -560,7 +580,7 @@ async fn route(a: &Access, w: &WorkItem) -> Facts<Plan> {
                 departments,
                 coordinator,
             }
-            .choose(&a.agent, w);
+            .choose(&a.agent, w, refused);
         }
     }
     Err(Reason::CannotJudge.into())

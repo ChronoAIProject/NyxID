@@ -136,7 +136,7 @@ async fn hold_reasons_cover_proof_and_commit() {
     check_hold(&f, &stream, &event, Reason::ProviderUnproven).await;
     f.provider.available.store(true, Ordering::SeqCst);
     regressions::check_tax_proof(&f, &stream, &event).await;
-    set_balance(&f, Credits::ZERO).await;
+    set_balance(&f, Credits::from_whole(-5)).await;
     check_hold(&f, &stream, &event, Reason::DebitIneligible).await;
 
     set_balance(&f, Credits::from_whole(10)).await;

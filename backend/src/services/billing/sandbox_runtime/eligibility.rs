@@ -71,10 +71,20 @@ pub(in crate::services::billing) async fn require_billing_owner_rollout(
     Ok(())
 }
 
+pub(in crate::services::billing) fn wallet_on_hold(wallet: &BillingWallet) -> bool {
+    wallet.is_suspended() || wallet.collection_state != CollectionState::Good
+}
+
 pub(in crate::services::billing) fn require_paid_wallet(wallet: &BillingWallet) -> AppResult<()> {
-    if wallet.is_suspended() || wallet.collection_state != CollectionState::Good {
+    if wallet_on_hold(wallet) {
         return Err(AppError::WalletSuspended);
     }
+    require_provisioned_wallet(wallet)
+}
+
+pub(in crate::services::billing) fn require_provisioned_wallet(
+    wallet: &BillingWallet,
+) -> AppResult<()> {
     if wallet
         .lago_subscription_id
         .as_deref()

@@ -334,6 +334,7 @@ pub(super) async fn move_grant_in_session(
     }
     destination.allow_org_transfer = false;
     destination.transferred_out = Credits::ZERO;
+    destination.written_off_returns = Credits::ZERO;
     destination.transfer_origin = Some(CreditGrantTransferOrigin {
         transfer_id: transfer.id.clone(),
         source_grant_id: source.id.clone(),

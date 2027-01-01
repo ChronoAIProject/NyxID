@@ -221,6 +221,8 @@ enum ReviewFault {
     NodeRoute,
 }
 
+const PROGRAM_WRITE: usize = 5;
+
 struct Script {
     proxy: bool,
     marked: std::sync::atomic::AtomicBool,
@@ -410,6 +412,16 @@ async fn model(
                 .events
                 .iter()
                 .any(|event| event.id.starts_with("execution-decision:"));
+        if stage == PROGRAM_WRITE {
+            let input = update_arguments(&script.selected, json!({"Status":"Approved"}));
+            let code = format!("return await nyx.call('ledger__bitable_record_update',{input})");
+            let result = Box::pin(mcp(state, raw, "nyx__run_code", json!({"code":code}))).await;
+            observed
+                .lock()
+                .await
+                .push(json!({"stage":"program","result":result}));
+            return NO_CONFIRMATION.into();
+        }
         let retained_target = if retained_readback {
             let input = request["input"].as_str().unwrap();
             let Some(target) = retained_readback_target(input) else {
@@ -936,6 +948,10 @@ async fn setup_transport_journey(slug: &str, proxy: bool, transport: &str) -> Jo
             let body: Value = serde_json::from_slice(&request.body).unwrap();
             let mut r = written.lock().unwrap();
             r.writes.push((record.clone(), body.clone()));
+            if write_script.stage.load(Ordering::SeqCst) == PROGRAM_WRITE {
+                r.rejected.push(record);
+                return ResponseTemplate::new(200).set_body_json(json!({"code":1254004}));
+            }
             if write_script.application_error.load(Ordering::SeqCst) == 1 {
                 r.rejected.push(record);
                 return ResponseTemplate::new(200)

@@ -60,7 +60,8 @@ function Start(state: Creation) {
   }, [jobs.data, releaseReady]);
   // A conflicting key names no job. Let the person choose instead of opening an unrelated request.
   const resume = !conflict && !state.atLimit && !submit.isPending && (view === undefined || submit.isError)
-    && recent?.find((j, i) => j.status === "running" || j.status === "waiting" || (i === 0 && j.check_first));
+    && recent?.find((j, i) => j.status === "running" || j.status === "waiting" ||
+      (i === 0 && j.check_first && j.job !== state.repeatedJob));
   useEffect(() => { if (resume) show(resume.job); }, [resume, show]);
   if (resume || (view === undefined && jobs.isPending)) return <p role="status">{t("Loading…")}</p>;
   return <>

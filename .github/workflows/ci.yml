@@ -85,6 +85,7 @@ jobs:
       cli: ${{ steps.filter.outputs.cli }}
       machine: ${{ steps.filter.outputs.machine }}
       permissions: ${{ steps.filter.outputs.permissions }}
+      programs: ${{ steps.filter.outputs.programs }}
       rust: ${{ steps.filter.outputs.rust }}
       frontend: ${{ steps.filter.outputs.frontend }}
       mobile: ${{ steps.filter.outputs.mobile }}
@@ -146,6 +147,12 @@ jobs:
               - '.github/scripts/prepare-backend-runner.sh'
               - '.github/workflows/ci.yml'
               - '.github/workflows/publish-images.yml'
+            programs:
+              - 'crates/nyxid-programs/**'
+              - 'scripts/verify-programs.sh'
+              - 'scripts/check_programs_proofs.py'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
             permissions:
               - 'permissions/**'
               - 'scripts/test-drive-permissions-poc.py'
@@ -193,6 +200,7 @@ jobs:
               - 'scripts/test-docker-dependency-recipe.py'
               - 'backend/**'
               - 'nyxid-core/**'
+              - 'crates/nyxid-programs/**'
               - 'permissions/**'
               - 'crates/nyxid-client/contract/**'
               - 'crates/nyxid-api/generate.py'
@@ -240,6 +248,7 @@ jobs:
               # needs to trigger workspace-wide checks.
               - 'backend/**'
               - 'nyxid-core/**'
+              - 'crates/nyxid-programs/**'
               - 'integrations/oracle/cdp-worker/worker.mjs'
               - 'shared/agent-avatars/catalog.json'
               - 'shared/agent-avatars/activity-fixture.json'
@@ -347,6 +356,25 @@ jobs:
         run: pip install pyyaml==6.0.2
       - name: Check reusable workflow permissions against their callers
         run: python3 scripts/check-reusable-workflow-permissions.py
+
+  # ---------------------------------------------------------------------------
+  # Verify the same rules module that Cargo builds for programs.
+  # ---------------------------------------------------------------------------
+  programs-proofs:
+    name: Nyx Programs Proofs
+    needs: changes
+    if: >-
+      !(inputs.force-all && contains(fromJSON(inputs.reuse-jobs || '[]'), 'programs-proofs')) &&
+      (inputs.force-all || needs.changes.outputs.ci == 'true' || needs.changes.outputs.programs == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.1'
+      - run: scripts/verify-programs.sh
+      - run: cargo test --locked -p nyxid-programs
 
   # ---------------------------------------------------------------------------
   # Permission engine: no database or Google credentials required.
@@ -1781,6 +1809,7 @@ jobs:
       - rust-clippy-dev
       - backend-test
       - permissions-test
+      - programs-proofs
       - rust-client-test
       - backend-image-inputs
       - backend-image-smoke
@@ -1839,6 +1868,7 @@ jobs:
             rust-clippy-dev=${{ needs.rust-clippy-dev.result }}
             backend-test=${{ needs.backend-test.result }}
             permissions-test=${{ needs.permissions-test.result }}
+            programs-proofs=${{ needs.programs-proofs.result }}
             rust-client-test=${{ needs.rust-client-test.result }}
             backend-image-inputs=${{ needs.backend-image-inputs.result }}
             backend-image-smoke=${{ needs.backend-image-smoke.result }}

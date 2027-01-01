@@ -4,7 +4,7 @@
 use chrono::{DateTime, Duration, Utc};
 use futures::TryStreamExt;
 use mongodb::{
-    Database,
+    ClientSession, Database,
     bson::{self, doc},
 };
 use serde::Serialize;
@@ -157,7 +157,9 @@ use crate::{
 };
 
 pub const PLATFORM_POLICY: &str = "platform:operation-policy";
+pub(crate) const MCP_PROGRAMS: &str = "mcp:programs-v1";
 pub const CAPABILITIES: &[&str] = &[
+    MCP_PROGRAMS,
     super::catalog_spec_sync::GITHUB_FILE_WRITE,
     super::catalog_spec_sync::GITHUB_PR_WRITE,
     super::catalog_spec_sync::GITHUB_ACTIONS_WRITE,
@@ -208,6 +210,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::guild::MODES_READINESS,
     super::guild::ARGUMENTS_READINESS,
     super::guild::ANSWERS_READINESS,
+    super::guild::ROUTING_RETRY_READINESS,
     super::guild::notices::READINESS,
     super::guild::GOALS_READINESS,
     super::guild::LIVE_READINESS,
@@ -697,11 +700,30 @@ fn assess(
 }
 
 async fn rows(db: &Database) -> AppResult<Vec<SecurityReplica>> {
+    read_rows(db, None).await
+}
+
+async fn read_rows(
+    db: &Database,
+    session: Option<&mut ClientSession>,
+) -> AppResult<Vec<SecurityReplica>> {
     // Old observations remain diagnostic only; bounded reads fail closed if a
     // malicious/misconfigured fleet exceeds the supported maximum.
-    let rows: Vec<_> = db.collection::<SecurityReplica>(COLLECTION_NAME)
+    let replicas = db.collection::<SecurityReplica>(COLLECTION_NAME);
+    let query = replicas
         .find(doc! {"observed_at": {"$gte": bson::DateTime::from_chrono(Utc::now() - Duration::seconds(MAX_AGE_SECS))}})
-        .limit(257).await?.try_collect().await?;
+        .limit(257);
+    let rows: Vec<_> = match session {
+        Some(tx) => {
+            query
+                .session(&mut *tx)
+                .await?
+                .stream(tx)
+                .try_collect()
+                .await?
+        }
+        None => query.await?.try_collect().await?,
+    };
     if rows.len() > 256 {
         return Err(AppError::SecurityReadinessUnavailable);
     }
@@ -733,18 +755,34 @@ async fn rollout_state(
     db: &Database,
     capabilities: &[&str],
 ) -> AppResult<(bool, BTreeMap<String, DateTime<Utc>>)> {
-    let records: Vec<bson::Document> = db
-        .collection(ROLLOUTS)
+    read_rollout_state(db, capabilities, None).await
+}
+
+async fn read_rollout_state(
+    db: &Database,
+    capabilities: &[&str],
+    session: Option<&mut ClientSession>,
+) -> AppResult<(bool, BTreeMap<String, DateTime<Utc>>)> {
+    let records = db.collection::<bson::Document>(ROLLOUTS);
+    let query = records
         .find(doc! {"$or": [
             {"_id": PLATFORM_CUTOVER},
             {"record_kind": RECORD_KIND, "capability": {"$in": capabilities}},
         ]})
         // At most one row per capability, one cutover marker, and one sentinel
         // to detect duplicate activations even without the unique index.
-        .limit((capabilities.len() + 2) as i64)
-        .await?
-        .try_collect()
-        .await?;
+        .limit((capabilities.len() + 2) as i64);
+    let records: Vec<_> = match session {
+        Some(tx) => {
+            query
+                .session(&mut *tx)
+                .await?
+                .stream(tx)
+                .try_collect()
+                .await?
+        }
+        None => query.await?.try_collect().await?,
+    };
     let mut cutover = false;
     let mut activations = BTreeMap::new();
     for record in records {
@@ -765,16 +803,59 @@ async fn rollout_state(
 }
 
 async fn report_for(db: &Database, local: &Runtime, capability: &str) -> AppResult<Readiness> {
-    Ok(report_with_declarations(db, local, capability).await?.0)
+    Ok(report_with_declarations(db, local, capability, None)
+        .await?
+        .0)
+}
+
+/// Restriction periods survive changes in live fleet membership.
+pub(crate) async fn sandbox_finance_activated_in_session(
+    db: &Database,
+    session: &mut ClientSession,
+) -> AppResult<bool> {
+    Ok(sandbox_finance_active_since(db, Some(session))
+        .await?
+        .is_some())
+}
+
+pub(crate) async fn sandbox_finance_active_since(
+    db: &Database,
+    session: Option<&mut ClientSession>,
+) -> AppResult<Option<DateTime<Utc>>> {
+    let capability = super::billing::sandbox_usage::fleet::CAPABILITY;
+    let (_, activations) = read_rollout_state(db, &[capability], session).await?;
+    Ok(activations.get(capability).copied())
+}
+
+/// Use the wallet writer's snapshot for both live membership and activation.
+pub(crate) async fn sandbox_finance_report_in_session(
+    db: &Database,
+    session: &mut ClientSession,
+) -> AppResult<Readiness> {
+    let capability = super::billing::sandbox_usage::fleet::CAPABILITY;
+    #[cfg(test)]
+    if let Ok(local) = TEST_REPORT_RUNTIME.try_with(Runtime::clone) {
+        return Ok(
+            report_with_declarations(db, &local, capability, Some(session))
+                .await?
+                .0,
+        );
+    }
+    Ok(
+        report_with_declarations(db, runtime()?, capability, Some(session))
+            .await?
+            .0,
+    )
 }
 
 async fn report_with_declarations(
     db: &Database,
     local: &Runtime,
     capability: &str,
+    mut session: Option<&mut ClientSession>,
 ) -> AppResult<(Readiness, bool)> {
-    let rows = rows(db).await?;
-    let (cutover, activations) = rollout_state(db, &[capability]).await?;
+    let rows = read_rows(db, session.as_deref_mut()).await?;
+    let (cutover, activations) = read_rollout_state(db, &[capability], session).await?;
     assess_report(db, local, capability, &rows, cutover, &activations).await
 }
 
@@ -1064,7 +1145,7 @@ async fn serving_report_for(
     local: &Runtime,
     capability: &str,
 ) -> AppResult<Readiness> {
-    let (report, declared) = report_with_declarations(db, local, capability).await?;
+    let (report, declared) = report_with_declarations(db, local, capability, None).await?;
     warn_if_declared(db, capability, &report, declared);
     Ok(report)
 }
@@ -1152,6 +1233,8 @@ pub async fn require_flag_enable(db: &Database, key: &str) -> AppResult<()> {
             return Err(AppError::SecurityReadinessUnavailable);
         }
         &model_capabilities[..]
+    } else if key == super::feature_flag_service::MCP_PROGRAMS_FLAG_KEY {
+        &[MCP_PROGRAMS][..]
     } else if key == super::feature_flag_service::TURN_HANDOFF_FLAG_KEY {
         &[TURN_HANDOFF][..]
     } else if key == super::feature_flag_service::WORKSPACE_ORG_AGENTS_FLAG_KEY {
@@ -1200,6 +1283,18 @@ mod diagnostics;
 #[cfg(test)]
 pub(crate) async fn ready_test_replica(db: &Database) {
     drop(ready_test_replica_inner(db, false, None).await);
+}
+
+#[cfg(test)]
+pub(crate) async fn ready_programs_test_replica(db: &Database) {
+    db.collection::<SecurityReplica>(COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":"test-process"},
+            doc! {"$addToSet":{"capabilities": MCP_PROGRAMS}},
+        )
+        .await
+        .unwrap();
+    insert_activation(db, MCP_PROGRAMS).await.unwrap();
 }
 
 #[cfg(test)]

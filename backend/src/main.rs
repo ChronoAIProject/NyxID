@@ -1586,6 +1586,7 @@ async fn server_run(cli: Cli) {
     state.billing.spawn_refresh_worker();
     let _sandbox_validation_worker =
         services::billing::sandbox_usage::validation::spawn(&state.db, &state.config);
+    services::billing::sandbox_standing::spawn(state.billing.clone());
     services::billing::wallet_setup::spawn(state.billing.clone(), state.db.clone());
     services::assistant_upload_retention::refresh(&state.db, &state.upload_retention)
         .await
@@ -1647,6 +1648,7 @@ async fn server_run(cli: Cli) {
                 tracing::warn!("Pending group request index unavailable");
             }
         });
+    services::mcp_programs::spawn_sweep(state.clone());
     services::call_channels::coordinator::spawn_sweep(state.clone());
     services::platform_manager_transport::spawn_sweeps(
         state.clone(),

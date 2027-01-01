@@ -7,8 +7,11 @@ use crate::{
     },
 };
 use std::time::Duration;
+use tokio::time::{Instant, timeout_at};
 mod decision;
 use decision::{Decision, Observation, Stage, decide};
+
+const START_FAILED: &str = "cma_agent_start_failed";
 
 fn failed(reason: &'static str) -> Error {
     Error::Reason(StatusCode::CONFLICT, reason)
@@ -192,10 +195,11 @@ pub(super) async fn create(
     h: &Proposal,
     form: &Form,
     payload: &Value,
-    ticket: &Ticket,
+    check_by: Instant,
     set: &mut Document,
 ) -> Result<Option<String>> {
     let (run, c) = parts(h)?;
+    let ticket = Ticket::lease(h, run, 1, p);
     let key = &run.steps[1].key;
     let owner = &h.user_id;
     let wire = payload["wire"].as_str().ok_or(Error::Changed)?;
@@ -251,7 +255,7 @@ pub(super) async fn create(
             .map_err(|_| Error::Unavailable)?;
         (200, v)
     } else if run.steps[1].attempted_at.is_some() {
-        Box::pin(links.submit(key, wire, ticket)).await?
+        Box::pin(links.submit(key, wire, &ticket)).await?
     } else {
         let (ctx, facts, connects) =
             Context::destination(state, &Session(p), &form.workspace).await?;
@@ -265,7 +269,7 @@ pub(super) async fn create(
         if choice["review"] != c.reviewed_choice.as_deref().unwrap_or(&form.review) {
             return Err(Error::Changed);
         }
-        Box::pin(ctx.links.submit(key, wire, ticket)).await?
+        Box::pin(ctx.links.submit(key, wire, &ticket)).await?
     };
     let earlier_unknown = ticket.earlier_creation_uncertain;
     let (operation, agent) = match receipt(&value, op, status) {
@@ -280,10 +284,24 @@ pub(super) async fn create(
             // receipt checked the operation identity and terminal status. This
             // ID can warn the owner, but can never authorize a permission.
             if !value["agent_id"].is_null() {
-                set.insert(
-                    "cma.failed_agent",
-                    remote(value["agent_id"].as_str().ok_or(Error::Unavailable)?)?,
-                );
+                let id = remote(value["agent_id"].as_str().ok_or(Error::Unavailable)?)?;
+                set.insert("cma.failed_agent", id);
+                // A failed operation can leave a starting or restartable agent.
+                // An inconclusive read must preserve the original terminal error.
+                if value["status"] == "failed"
+                    && Instant::now() < check_by
+                    && let Ok(Ok(exact)) = timeout_at(check_by, links.agent(id)).await
+                    && (exact.status == "failed" || deleted(&exact))
+                    && parent_matches(form, owner, id, &exact)
+                    && (value["sandbox_id"].is_null()
+                        || value["sandbox_id"].as_str() == exact.sandbox_id.as_deref())
+                    && row.as_ref().is_none_or(|r| {
+                        r.cma_agent_id.as_deref().is_none_or(|saved| saved == id)
+                            && (r.cma_sandbox_id.is_none() || r.cma_sandbox_id == exact.sandbox_id)
+                    })
+                {
+                    return Err(failed(START_FAILED));
+                }
             }
             return Err(error);
         }
@@ -588,6 +606,7 @@ pub(in crate::services::assistant_workspaces::setup) async fn drive(
         user: h.user_id.parse().map_err(|_| Error::Invalid)?,
         sid: run.session_id.parse().map_err(|_| Error::Invalid)?,
     };
+    let attempt_end = Instant::now() + Duration::from_secs(80);
     let attempt = async {
         let (_, payload) = store::open(state, h, 1).await?;
         let form: Form =
@@ -626,7 +645,6 @@ pub(in crate::services::assistant_workspaces::setup) async fn drive(
             }
             other => other?,
         }
-        let ticket = Ticket::lease(h, run, slot, p);
         match slot {
             0 => {
                 let (ctx, facts, connects) =
@@ -640,11 +658,16 @@ pub(in crate::services::assistant_workspaces::setup) async fn drive(
                     return Err(Error::Changed);
                 }
                 if connects {
-                    ctx.connect_setup(&ticket).await?;
+                    ctx.connect_setup(&Ticket::lease(h, run, slot, p)).await?;
                 }
                 Ok(Some(c.workspace.clone()))
             }
-            1 => Box::pin(create(state, p, h, &form, &payload, &ticket, &mut set)).await,
+            1 => {
+                // End the optional agent check before the attempt timeout can turn
+                // an already failed operation into another retry.
+                let check_by = attempt_end - Duration::from_secs(1);
+                Box::pin(create(state, p, h, &form, &payload, check_by, &mut set)).await
+            }
             _ => {
                 Box::pin(permission::execute(
                     state,
@@ -652,7 +675,7 @@ pub(in crate::services::assistant_workspaces::setup) async fn drive(
                     h,
                     &form,
                     &payload["facts"],
-                    &ticket,
+                    &Ticket::lease(h, run, slot, p),
                     &mut set,
                 ))
                 .await
@@ -663,7 +686,7 @@ pub(in crate::services::assistant_workspaces::setup) async fn drive(
         drop(attempt);
         Err(failed("expired"))
     } else {
-        tokio::time::timeout(Duration::from_secs(80), Box::pin(attempt))
+        timeout_at(attempt_end, Box::pin(attempt))
             .await
             .unwrap_or(Err(Error::Unavailable))
     };

@@ -314,7 +314,7 @@ impl BillingReconciler {
     }
 
     async fn run_sandbox_application(&self, report: &mut Pass) -> AppResult<ReconcileStats> {
-        let stats = ReconcileStats::default();
+        let mut stats = ReconcileStats::default();
         if !self.config.billing_enabled || !self.config.sandbox_usage.debit_enabled() {
             return Ok(stats);
         }
@@ -327,15 +327,32 @@ impl BillingReconciler {
         let mut billing = super::BillingService::new(self.db.clone(), self.config.clone());
         billing.lago = self.lago.clone();
         let mut deferred = false;
-        for _ in 0..32 {
+        let mut worked = false;
+        let mut pass = super::sandbox_usage::ApplicationPass::default();
+        for _ in 0..super::sandbox_usage::ApplicationPass::LIMIT {
             if !continue_reconcile() {
                 break;
             }
-            match billing.apply_sandbox_usage().await {
-                Ok(true) => {}
+            match billing.apply_sandbox_usage_in_pass(&mut pass).await {
+                Ok(true) => worked = true,
                 Ok(false) => break,
                 Err(_) => deferred = true,
             }
+        }
+        if worked && continue_reconcile() {
+            billing.confirm_sandbox_crossing().await;
+        }
+        // Drain earlier commits even after a restart or a held fact. The same
+        // reconcile lease serializes this pass with ordinary usage delivery.
+        if continue_reconcile()
+            && let Some(lago) = self.lago.as_deref()
+        {
+            let cutoff = bson::DateTime::from_chrono(Utc::now() - Duration::seconds(5));
+            let filter = super::recovery_indexes::raw_push_filter(cutoff);
+            report.record(
+                "sandbox_delivery",
+                self.push_rows(lago, &mut stats, filter, true).await,
+            );
         }
         report.observe(
             "sandbox_application",
@@ -811,18 +828,31 @@ impl BillingReconciler {
                 }
             }
         }
+        let filter =
+            super::recovery_indexes::push_filter(bson::DateTime::from_chrono(cutoff), allow_raw);
+        self.push_rows(lago, stats, filter, false).await
+    }
+
+    async fn push_rows(
+        &self,
+        lago: &dyn LagoApi,
+        stats: &mut ReconcileStats,
+        filter: Document,
+        raw_only: bool,
+    ) -> AppResult<()> {
         let rows: Vec<Document> = self
             .db
             .collection::<Document>(USAGE_METER)
-            .find(super::recovery_indexes::push_filter(
-                bson::DateTime::from_chrono(cutoff),
-                allow_raw,
-            ))
+            .find(filter)
             .sort(doc! { "updated_at": 1 })
             .limit(MAX_RECONCILE_PUSH_BATCH)
             .await?
             .try_collect()
             .await?;
+
+        if raw_only && !rows.is_empty() {
+            fleet::require_raw_financial_fleet(&self.db).await?;
+        }
 
         // Events pushed without an external_subscription_id are stored by
         // Lago but never attached to a subscription's charges, so usage

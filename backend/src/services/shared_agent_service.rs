@@ -91,6 +91,25 @@ impl RequestAccess {
             .then(|| self.policy.shared_access.get(service).copied())
             .flatten()
     }
+    pub(crate) fn program_authority(&self) -> serde_json::Value {
+        let owners = self
+            .connections
+            .iter()
+            .map(|(id, service)| (id, &service.user_id))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        serde_json::json!([
+            self.actor(),
+            self.owner(),
+            self.agent_id(),
+            self.version(),
+            self.revision(),
+            self.role(),
+            self.policy.shared_access,
+            owners,
+            self.operation_scopes()
+        ])
+    }
+
     pub fn connections(&self) -> &HashMap<String, UserService> {
         &self.connections
     }
@@ -2148,4 +2167,34 @@ pub async fn audience_for_owner(
             }
         })
         .collect())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn program_shared_access_downgrade_invalidates_live_and_parked_calls() {
+    use super::{
+        org_agent_tests::Fixture,
+        shared_agent_tests::{publish, shared_service_chat},
+    };
+    let f = Fixture::new("program_shared_level").await;
+    let agent = publish(&f, false).await;
+    let (chat, _) = shared_service_chat(&f, &agent).await;
+    let mut access = chat
+        .org_agent_access
+        .as_ref()
+        .unwrap()
+        .shared()
+        .unwrap()
+        .clone();
+    let service = access.agent.grants.service_ids.first().unwrap().clone();
+    access
+        .policy
+        .shared_access
+        .insert(service.clone(), GuestAccess::Use);
+    let before = access.program_authority();
+    access
+        .policy
+        .shared_access
+        .insert(service, GuestAccess::Read);
+    super::mcp_programs::assert_access_change(before, access.program_authority()).await;
 }

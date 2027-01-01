@@ -1017,3 +1017,95 @@ async fn shared_transports_managed_actor_in_flight_funding_consent_and_revocatio
     )
     .await;
 }
+
+#[tokio::test]
+async fn program_managed_tariff_refusal_allows_repaired_send() {
+    use crate::handlers::mcp_transport::service_tool_outcome_tests::programs_tests::{
+        caught_refusal, chat_key, enable, run,
+    };
+    let (f, _, catalog) = fixture(false).await;
+    enable(&f).await;
+    let key = chat_key(&f).await;
+    let services = f.state.db.collection::<Document>("downstream_services");
+    let filter = doc! {"_id":catalog};
+    let tariff = |days| {
+        doc! {"$set":{"billing.managed_execution.tariff_verified_at":
+        bson::DateTime::from_millis((Utc::now()-Duration::days(days)).timestamp_millis())}}
+    };
+    let mut provider = nyxid_service_adapters::test_support::scripted_fixture(
+        "api.telnyx.com",
+        vec![response(true)],
+    )
+    .await;
+    let hooks = telnyx::TestHooks {
+        transport: pinned_telnyx(&provider),
+        funded: None,
+        admitted: None,
+        completed: None,
+    };
+    telnyx::TEST_HOOKS
+        .scope(hooks, async {
+            services
+                .update_one(filter.clone(), tariff(31))
+                .await
+                .unwrap();
+            let mut args = Box::pin(caught_refusal(
+                &f,
+                &key,
+                "managed-policy__complete",
+                request(),
+            ))
+            .await;
+            assert!(provider.requests.try_recv().is_err());
+            services.update_one(filter, tariff(1)).await.unwrap();
+            args["run"] = json!("new");
+            let out = Box::pin(run(&f, &key, args, false)).await;
+            assert_eq!(out["status"], "done", "{out}");
+            assert_eq!(out["changes"], 1);
+            assert!(provider.requests.try_recv().is_ok());
+            assert!(provider.requests.try_recv().is_err());
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn managed_service_each_mcp_handler_settles_the_same_charge_once() {
+    use crate::handlers::mcp_transport::service_tool_outcome_tests::{Handler, paid_call};
+    for handler in [
+        Handler::Direct,
+        Handler::Wrapped,
+        Handler::Program,
+        Handler::Runner,
+    ] {
+        let (f, id, catalog) = fixture(false).await;
+        org_connection(&f, &id, &catalog).await;
+        f.state
+            .db
+            .collection::<Document>(COLLECTION)
+            .delete_many(doc! {"kind":"selection","conversation_id":&f.row.id,"connection_id":&id})
+            .await
+            .unwrap();
+        choose(&f, &id).await;
+        let mut provider = nyxid_service_adapters::test_support::scripted_fixture(
+            "api.telnyx.com",
+            vec![response(true)],
+        )
+        .await;
+        let hooks = telnyx::TestHooks {
+            transport: pinned_telnyx(&provider),
+            funded: None,
+            admitted: None,
+            completed: None,
+        };
+        telnyx::TEST_HOOKS
+            .scope(hooks, paid_call(&f, handler, request()))
+            .await;
+        assert_eq!(execution(&f).await.state, ManagedExecutionState::Settled);
+        let wallet = wallet(&f).await;
+        assert_eq!(wallet.reserved_credits, Credits::ZERO);
+        assert_eq!(wallet.pending_lago_debits, Credits::from_pico(105).unwrap());
+        assert_eq!(receipt_count(&f).await, 1);
+        assert!(provider.requests.try_recv().is_ok());
+        assert!(provider.requests.try_recv().is_err());
+    }
+}

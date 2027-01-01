@@ -9,7 +9,7 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
-fn approved() -> BTreeMap<String, String> {
+pub(super) fn approved() -> BTreeMap<String, String> {
     serde_json::from_str(include_str!("../../../../../assets/cma-sandbox-rates.json")).unwrap()
 }
 fn actor(f: &Fixture) -> AuditActor {

@@ -13,7 +13,7 @@ use crate::{
         },
         usage_meter::{COLLECTION_NAME as METER, UsageFunding, UsageMeterRow, UsageStatus},
     },
-    services::billing::ledger,
+    services::billing::{ledger, reconcile::ACKED_RETENTION_DAYS},
 };
 
 use super::{
@@ -33,8 +33,14 @@ use crate::{
     services::billing::sandbox_financial_revision,
 };
 
+mod funding;
 mod plan;
 use plan::{MetricPlan, plan_metric};
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(in crate::services::billing) static EXPIRE_BEFORE_BOOKING: &'static str;
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct ApplicationContext<'a> {
@@ -70,7 +76,10 @@ impl FactPlan {
             } else {
                 planned
             }?;
-            adjustment = adjustment.checked_add(planned.adjustment)?;
+            adjustment = adjustment
+                .checked_add(planned.adjustment)
+                .map_err(Error::from)
+                .hold(Reason::FactOverBuffer)?;
             metrics.push(planned);
         }
         Ok(Self {
@@ -192,14 +201,7 @@ async fn persist_metric(
         let delivery = &application.deliveries[index];
         let slice = &application.cumulative[delivery.segment];
         let target = application.target.as_ref().ok_or(Error::Unavailable)?;
-        let row = new_meter_row(
-            &application,
-            slice,
-            target,
-            delivery.quantity,
-            delivery.base,
-            delivery.tax,
-        )?;
+        let row = new_meter_row(&application, slice, target, delivery)?;
         db.collection::<UsageMeterRow>(METER)
             .insert_one(&row)
             .session(&mut *session)
@@ -212,6 +214,7 @@ async fn persist_metric(
             )
             .await?;
         }
+        funding::journal_grants(db, session, &row, &delivery.grants).await?;
         application.deliveries[index].row_id = row.id;
     }
     db.collection::<Application>(APPLICATIONS)
@@ -256,24 +259,29 @@ fn new_meter_row(
     application: &Application,
     priced: &PricedQuantity,
     target: &ProviderTarget,
-    quantity: i64,
-    base: Credits,
-    tax: Credits,
+    delivery: &crate::models::sandbox_usage::ApplicationDelivery,
 ) -> AppResult<UsageMeterRow> {
     let now = Utc::now();
     let row = super::super::meter::new_meter_row(now);
     let id = row.id.clone();
     let finalized_at = DateTime::from_timestamp(priced.price.end_ms / 1000 - 1, 0)
         .ok_or_else(pricing::invalid_price)?;
+    let (base, tax) = (delivery.base, delivery.tax);
+    let gift = Credits::checked_sum(delivery.grants.iter().map(|g| g.amount))?;
+    let lago_acked = delivery.wallet_quantity_micros == Some(0);
     let funding = UsageFunding {
-        wallet_only: true,
+        wallet_only: delivery.grants.is_empty(),
+        grant_consumptions: delivery.grants.clone(),
+        grant_funded: Some(gift),
+        lago_billable_quantity_micros: delivery.wallet_quantity_micros,
+        lago_carry_id: delivery.carry_id.clone(),
         settlement_rate: Some(priced.price.rate),
         settled: true,
         wallet_charge_credits: Some(base.checked_add(tax)?),
         tax_accounting: true,
         applied_tax: priced.price.tax.clone(),
         wallet_tax_credits: Some(tax),
-        total_charge: Some(base),
+        total_charge: Some(base.checked_add(gift)?),
         wallet_funded: Some(base),
         settled_at: Some(now),
         ..UsageFunding::default()
@@ -291,7 +299,9 @@ fn new_meter_row(
         lago_metric_code: priced.price.lago_metric_code.clone(),
         operation: Some(delivery::RAW_ORIGIN.into()),
         funding: Some(funding),
-        quantity: Some(quantity),
+        quantity: Some(delivery.quantity),
+        lago_acked,
+        expires_at: lago_acked.then(|| now + chrono::Duration::days(ACKED_RETENTION_DAYS)),
         status: UsageStatus::Finalized,
         forwarded: true,
         released: true,

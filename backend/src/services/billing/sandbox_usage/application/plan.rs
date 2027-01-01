@@ -14,11 +14,19 @@ use crate::{
     },
 };
 
-use super::{ApplicationContext, Error, pricing};
+use super::{ApplicationContext, Error, Hold, Reason, pricing};
+use crate::services::billing::{
+    sandbox_standing::{
+        RestrictionHistory,
+        rules::{Restriction, is_usage_waived},
+    },
+    sandbox_usage::hold::contention,
+};
 
 #[derive(Serialize)]
 pub(super) struct MetricPlan {
     pub(super) replayed: bool,
+    pub(super) previous: Vec<PricedQuantity>,
     pub(super) application: Application,
     pub(super) head: Option<FactHead>,
     pub(super) source_keys: Vec<String>,
@@ -80,6 +88,7 @@ pub(super) async fn plan_metric(
         }
         return Ok(MetricPlan {
             replayed: true,
+            previous: Vec::new(),
             application: saved,
             head,
             source_keys,
@@ -122,7 +131,7 @@ pub(super) async fn plan_metric(
         let occupied = heads.find_one(doc! {
             "producer_namespace":&event.producer_namespace,"source_keys":{"$in":&source_keys},
         });
-        let occupied = match session {
+        let occupied = match session.as_deref_mut() {
             Some(session) => occupied.session(session).await?,
             None => occupied.await?,
         };
@@ -130,12 +139,47 @@ pub(super) async fn plan_metric(
             return Err(Error::PayloadConflict);
         }
     }
-    let cumulative = pricing::price(
+    let mut cumulative = pricing::price(
         fact.start_ms.bson(),
         fact.end_ms.bson(),
-        pricing::quantity(fact, metric)?,
+        pricing::quantity(fact, metric).hold(Reason::FactOverBuffer)?,
         pinned,
-    )?;
+    )
+    .hold(Reason::FactOverBuffer)?;
+    if metric == BillingMetric::SandboxDiskGibSeconds && !cumulative.is_empty() {
+        let history = RestrictionHistory::read(db, session, owner).await?;
+        let allocation = fact.allocated.ok_or(Error::Invalid)?;
+        let overlaps = |periods: &[Restriction], sticky| {
+            is_usage_waived(
+                allocation,
+                fact.uptime_ms,
+                fact.start_ms.bson(),
+                fact.end_ms.bson(),
+                periods,
+                sticky,
+            )
+        };
+        if overlaps(
+            &history.periods,
+            previous.iter().any(|p| p.waived_reason.is_some()),
+        ) {
+            for priced in &mut cumulative {
+                priced.gross_waived_base = Some(std::mem::take(&mut priced.base));
+                priced.gross_waived_tax = Some(std::mem::take(&mut priced.tax));
+                priced.waived_reason = Some("paused_disk_while_restricted".into());
+            }
+        } else if let Some(crossing) = history.crossing
+            && overlaps(
+                &[Restriction {
+                    start_ms: crossing.at_ms,
+                    end_ms: None,
+                }],
+                false,
+            )
+        {
+            return Err(contention().into());
+        }
+    }
     let status = if cumulative.is_empty() {
         FactApplicationStatus::Shadow
     } else {
@@ -168,9 +212,16 @@ pub(super) async fn plan_metric(
         if quantity == 0 && base == Credits::ZERO && tax == Credits::ZERO {
             continue;
         }
-        adjustment = adjustment.checked_add(base.checked_add(tax)?)?;
+        adjustment = base
+            .checked_add(tax)
+            .and_then(|change| adjustment.checked_add(change))
+            .map_err(Error::from)
+            .hold(Reason::FactOverBuffer)?;
         application.deliveries.push(ApplicationDelivery {
             row_id: String::new(),
+            grants: Vec::new(),
+            wallet_quantity_micros: None,
+            carry_id: None,
             segment: index,
             quantity,
             base,
@@ -179,6 +230,7 @@ pub(super) async fn plan_metric(
     }
     Ok(MetricPlan {
         replayed: false,
+        previous,
         application,
         head,
         source_keys,
@@ -190,15 +242,35 @@ pub(super) fn delta(
     priced: &PricedQuantity,
     before: Option<&PricedQuantity>,
 ) -> AppResult<(i64, Credits, Credits)> {
-    let quantity = priced
-        .quantity
-        .checked_sub(before.map_or(0, |row| row.quantity))
+    // Keep the full reported quantity in the application. Delivery and
+    // corrections use only what was billed, including when runtime is added.
+    let billed = |p: &PricedQuantity| {
+        if p.waived_reason.is_some() {
+            0
+        } else {
+            p.quantity
+        }
+    };
+    let quantity = billed(priced)
+        .checked_sub(before.map_or(0, billed))
         .ok_or_else(pricing::invalid_price)?;
     let base = priced
         .base
         .checked_sub(before.map_or(Credits::ZERO, |row| row.base))?;
-    let tax = priced
-        .tax
-        .checked_sub(before.map_or(Credits::ZERO, |row| row.tax))?;
+    // The price plan compares both revisions at all-wallet prices.
+    // Funding computes wallet tax on the retained and final shares.
+    let prior_tax = match before {
+        Some(p) if p.wallet_base.is_some() => crate::services::billing::taxes::tax_half_up(
+            p.base,
+            p.price
+                .tax
+                .as_ref()
+                .ok_or_else(pricing::invalid_price)?
+                .rate_percent,
+        )?,
+        Some(p) => p.tax,
+        None => Credits::ZERO,
+    };
+    let tax = priced.tax.checked_sub(prior_tax)?;
     Ok((quantity, base, tax))
 }

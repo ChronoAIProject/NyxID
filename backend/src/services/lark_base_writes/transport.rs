@@ -102,17 +102,28 @@ impl Transport<'_> {
                 ))
             }
             Err(proxy::ForwardRequestError::PreDispatchRejected(error)) => Err(NotSent(error)),
-            // Credential preparation precedes send for these HTTP auth paths.
-            // With an execution permit, Application can also mean completion
-            // failed AFTER send; retain uncertainty in that case.
-            Err(proxy::ForwardRequestError::Application(error))
-                if matches!(
-                    self.target.auth_method.as_str(),
-                    "bearer" | "token_exchange"
-                ) && self.target.execution_permission.is_none()
-                    && !super::super::credential_verification::checking() =>
+            // Application also covers completion after a send. Only the
+            // explicitly typed preparation failures prove non-dispatch.
+            Err(
+                proxy::ForwardRequestError::Preparation(error)
+                | proxy::ForwardRequestError::TokenExchangeRejected(error),
+            ) if matches!(
+                self.target.auth_method.as_str(),
+                "bearer" | "token_exchange"
+            ) && self.target.execution_permission.is_none()
+                && !super::super::credential_verification::checking() =>
             {
                 Err(NotSent(Failure::CredentialPreparation.error(error)))
+            }
+            Err(
+                proxy::ForwardRequestError::Preparation(error)
+                | proxy::ForwardRequestError::TokenExchangeRejected(error),
+            ) if super::super::service_tool_outcome::program_active() => Err(NotSent(error)),
+            Err(proxy::ForwardRequestError::Transport(error))
+                if super::super::service_tool_outcome::program_active()
+                    && (error.is_connect() || error.is_builder()) =>
+            {
+                Err(NotSent(Failure::UploadTransport.error(invalid())))
             }
             Err(_) => Ok(Reply::Transport),
         }

@@ -475,6 +475,12 @@ async fn a_telegram_question_after_an_app_message_still_needs_the_exact_private_
                     .await
                     .unwrap();
                 c.answer_state(&event, "open");
+                c.remote
+                    .part_data
+                    .lock()
+                    .unwrap()
+                    .get_mut(&format!("/v1/workspaces/{}/asks/{}", id("wsp"), id("ask")))
+                    .unwrap()["body"]["closed"] = json!(true);
                 push(&c.state, 3, "ask.escalated", event).await;
                 c.step().await;
                 let row = db
@@ -490,7 +496,8 @@ async fn a_telegram_question_after_an_app_message_still_needs_the_exact_private_
                 assert!(text.starts_with("工作區代理程式“agent”就“Collect prices”提問："));
                 assert!(text.contains("可選答案：“Small”、“Large”。 這是“Example”的一部分。"));
                 assert!(text.contains(&format!("回覆時，請先輸入 {code} 和一個空格")));
-                assert!(text.contains("7 天內有效。"));
+                assert!(text.contains("再輸入一個列出的答案。此代碼 7 天內有效。"));
+                assert!(!text.contains("原話"));
                 assert_eq!(c.driver.questions.lock().unwrap()[0].1, text);
                 c.write_elsewhere(false).await;
                 answer::remember(&c.state, &origin, Some(&row.id), Some("42".into())).await;
@@ -507,7 +514,7 @@ async fn a_telegram_question_after_an_app_message_still_needs_the_exact_private_
                         expected
                     );
                 }
-                let typed = answer::Reply::Typed("Exact reply");
+                let typed = answer::Reply::Typed("Small");
                 assert!(
                     answer::receive(&c.state, owner, conversation, None, code, typed)
                         .await
@@ -522,10 +529,40 @@ async fn a_telegram_question_after_an_app_message_still_needs_the_exact_private_
                         conversation,
                         Some(&other),
                         code,
-                        answer::Reply::Typed("Exact reply")
+                        answer::Reply::Typed("Small")
                     )
                     .await
                     .is_err()
+                );
+                let wrong = answer::receive(
+                    &c.state,
+                    owner,
+                    conversation,
+                    Some(&origin),
+                    code,
+                    answer::Reply::Typed("Maybe"),
+                )
+                .await;
+                assert_eq!(
+                    answer::outcome(&c.state, wrong),
+                    "請從以下答案中選擇一個，用相同的代碼重新回覆（“Small”、“Large”）。"
+                );
+                let pending = db
+                    .collection::<Proposal>(COLLECTION_NAME)
+                    .find_one(doc! {"_id":&row.id})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(pending.approved_at.is_none());
+                assert_eq!(pending.digest, row.digest);
+                assert_eq!(pending.expires_at, row.expires_at);
+                assert!(
+                    server
+                        .received_requests()
+                        .await
+                        .unwrap()
+                        .iter()
+                        .all(|r| r.method != "POST")
                 );
                 Mock::given(method("POST"))
                     .and(path(format!(
@@ -534,13 +571,13 @@ async fn a_telegram_question_after_an_app_message_still_needs_the_exact_private_
                         id("ask")
                     )))
                     .and(body_json(
-                        json!({"answer":{"kind":"question", "text":"Exact reply"}}),
+                        json!({"answer":{"kind":"question", "text":"Small"}}),
                     ))
                     .respond_with(ResponseTemplate::new(503))
-                    .expect(2)
+                    .expect(4)
                     .mount(&server)
                     .await;
-                let message = format!("{},Exact reply", code.to_ascii_uppercase());
+                let message = format!("{},  sMaLL  ", code.to_ascii_uppercase());
                 let (typed_code, reply) = answer::parse(&message).unwrap();
                 let result = answer::receive(
                     &c.state,
@@ -565,6 +602,29 @@ async fn a_telegram_question_after_an_app_message_still_needs_the_exact_private_
                     decided.expires_at - decided.approved_at.unwrap(),
                     chrono::Duration::minutes(10)
                 );
+                for (text, expected) in [
+                    (
+                        "Large",
+                        crate::services::assistant_workspaces::operations::Error::Changed,
+                    ),
+                    (
+                        "small",
+                        crate::services::assistant_workspaces::operations::Error::Unavailable,
+                    ),
+                ] {
+                    assert_eq!(
+                        answer::receive(
+                            &c.state,
+                            owner,
+                            conversation,
+                            Some(&origin),
+                            code,
+                            answer::Reply::Typed(text)
+                        )
+                        .await,
+                        Err(expected)
+                    );
+                }
                 db.collection::<Document>(channel::COLLECTION_NAME)
                     .update_one(
                         doc! {"_id":"bot"},
@@ -579,7 +639,7 @@ async fn a_telegram_question_after_an_app_message_still_needs_the_exact_private_
                         conversation,
                         Some(&origin),
                         code,
-                        answer::Reply::Typed("Exact reply")
+                        answer::Reply::Typed("Small")
                     )
                     .await
                     .is_err()
@@ -592,7 +652,7 @@ async fn a_telegram_question_after_an_app_message_still_needs_the_exact_private_
                         .iter()
                         .filter(|r| r.method == "POST")
                         .count(),
-                    2
+                    4
                 );
                 assert_eq!(c.driver.starts.load(SeqCst), 0);
                 c.close().await;

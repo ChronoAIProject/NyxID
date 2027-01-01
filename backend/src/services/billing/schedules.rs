@@ -759,6 +759,7 @@ fn grants_for_recipients(
             allow_org_transfer: period.allow_org_transfer,
             transfer_origin: None,
             transferred_out: crate::models::credits::Credits::ZERO,
+            written_off_returns: crate::models::credits::Credits::ZERO,
             terminal_amount: Credits::ZERO,
             active_settlement: None,
             created_at: now,

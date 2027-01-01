@@ -37,6 +37,7 @@ export const FEATURE_FLAG = {
   INFERENCE_PLATFORM_MODELS: "inference:platform-models",
   SERVICE_MONITORING: "services:monitoring",
   DIRECT_CHAT_ENGINE: "experimental:direct-chat-engine",
+  MCP_PROGRAMS: "mcp:programs",
   ASSISTANT_VOICE: "assistant:voice",
   VOICE_AGENT_KEY: "assistant:voice-agent-key",
   VOICE_GROK: "assistant:voice-grok",
@@ -58,6 +59,7 @@ export const FEATURE_FLAG = {
   ASSISTANT_WORKSPACES: "assistant:workspaces",
   ASSISTANT_WORKSPACE_SETUP: "assistant:workspace-setup",
   ASSISTANT_WORKSPACE_TEMPLATES: "assistant:workspace-templates",
+  ASSISTANT_WORKSPACE_CONTRACTS: "assistant:workspace-contracts",
   ASSISTANT_WORKSPACE_REQUESTS: "assistant:workspace-requests",
   ASSISTANT_WORKSPACE_CMA_AGENTS: "assistant:workspace-cma-agents",
   // Default off: personalised blob avatars, moods and the avatar editor.

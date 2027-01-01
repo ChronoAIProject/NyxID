@@ -73,6 +73,7 @@ export const creditGrantSchema = z.object({
   target_group_ids: z.array(z.string()).optional(),
   reclaimed: creditsSchema.optional(),
   terminal_amount: creditsSchema.optional(),
+  used: creditsSchema.optional(),
   held: creditsSchema.optional(),
   available: creditsSchema.optional(),
   revoke_requested_at: z.string().nullable().optional(),

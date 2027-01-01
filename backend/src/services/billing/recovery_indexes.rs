@@ -43,12 +43,31 @@ fn push_candidates() -> Document {
     }
 }
 
-pub(crate) fn push_filter(cutoff: bson::DateTime, allow_raw: bool) -> Document {
+fn deliverable() -> Document {
     let mut filter = push_candidates();
     filter.insert(
         "$and",
         vec![doc! {"wallet_id": {"$ne": null}, "quantity": {"$ne": null}}],
     );
+    filter
+}
+
+pub(super) fn raw_push_filter(retry_before: bson::DateTime) -> Document {
+    let mut filter = deliverable();
+    filter.extend(delivery::raw_usage_filter());
+    // Only failures wait. Never delay a new fact behind the ordinary grace.
+    filter.insert(
+        "$or",
+        vec![
+            doc! {"attempt":0},
+            doc! {"updated_at":{"$lte":retry_before}},
+        ],
+    );
+    filter
+}
+
+pub(crate) fn push_filter(cutoff: bson::DateTime, allow_raw: bool) -> Document {
+    let mut filter = deliverable();
     filter.insert("updated_at", doc! {"$lt": cutoff});
     if !allow_raw {
         filter.insert("$nor", vec![delivery::raw_usage_filter()]);

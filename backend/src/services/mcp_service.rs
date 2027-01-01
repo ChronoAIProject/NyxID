@@ -6208,17 +6208,9 @@ pub(crate) fn execute_tool_response_with_outcome<'a>(
             McpToolExecutionOutcome::Response(response) => {
                 if super::lark_attachment_tool::is_upload(endpoint)
                     && matches!(response.origin, ToolResponseOrigin::Downstream)
-                    && let Err(error) = super::lark_attachment_tool::validate_response(
-                        endpoint,
-                        response.status,
-                        &response.text,
-                    )
+                    && let Some(failure) = upload_failure(endpoint, &response)
                 {
-                    return Ok(McpToolExecutionOutcome::ProviderResponseBodyError {
-                        status: response.wire_downstream_status().unwrap_or(response.status),
-                        error_code: "response_validation_failed",
-                        error,
-                    });
+                    return Ok(failure);
                 }
                 Ok(McpToolExecutionOutcome::Response(response))
             }
@@ -6286,10 +6278,49 @@ enum ToolResponseBodyError {
 #[derive(Debug)]
 enum ToolResponseOrigin {
     Downstream,
+    PublicationReceipt,
+    PublicationUnconfirmed,
+    LarkRefusal,
     AssistantPolicy,
 }
 
+fn upload_failure(
+    endpoint: &McpToolEndpoint,
+    response: &ToolResponse,
+) -> Option<McpToolExecutionOutcome> {
+    let error =
+        super::lark_attachment_tool::validate_response(endpoint, response.status, &response.text)
+            .err()?;
+    let status = response.wire_downstream_status().unwrap_or(response.status);
+    if super::service_tool_outcome::program_active()
+        && response.response_body_error_code().is_none()
+        && let Ok(body) = serde_json::from_str(&response.text)
+        && super::lark_attachment_tool::upload_refused(status, &body)
+    {
+        return Some(ToolResponse::lark_refusal(status, error));
+    }
+    Some(McpToolExecutionOutcome::ProviderResponseBodyError {
+        status,
+        error_code: "response_validation_failed",
+        error,
+    })
+}
+
 impl ToolResponse {
+    fn lark_refusal(status: u16, error: AppError) -> McpToolExecutionOutcome {
+        McpToolExecutionOutcome::Response(Self {
+            origin: ToolResponseOrigin::LarkRefusal,
+            ..Self::execution_receipt(
+                status,
+                format!("Tool execution failed: {}", error.public_message()),
+            )
+        })
+    }
+
+    pub(crate) fn is_lark_refusal(&self) -> bool {
+        matches!(self.origin, ToolResponseOrigin::LarkRefusal)
+    }
+
     pub(crate) fn execution_receipt(status: u16, text: String) -> Self {
         Self {
             provider_detail: None,
@@ -6347,6 +6378,18 @@ impl ToolResponse {
 
     pub(crate) fn is_policy_refusal(&self) -> bool {
         matches!(self.origin, ToolResponseOrigin::AssistantPolicy)
+    }
+
+    pub(crate) fn program_settled(&self) -> bool {
+        if matches!(self.origin, ToolResponseOrigin::PublicationUnconfirmed) {
+            return false;
+        }
+        matches!(self.origin, ToolResponseOrigin::PublicationReceipt)
+            || super::service_tool_outcome::program_response_settled(
+                self.wire_downstream_status(),
+                None,
+                self.is_supervisor_write_unconfirmed(),
+            )
     }
 
     pub(crate) fn is_supervisor_write_unconfirmed(&self) -> bool {
@@ -7070,7 +7113,20 @@ fn forward_with_capacity<'a, F>(
 where
     F: std::future::Future<Output = AppResult<McpToolExecutionOutcome>> + Send + 'a,
 {
+    // Mark before constructing any adapter future, including early returns,
+    // protocol-specific forwarding and workers that outlive this request.
+    super::mcp_programs::dispatching();
     Box::pin(hold_tool_capacity(lease, box_mcp_forwarding(make)))
+}
+
+/// Preserve ordinary error mapping outside programs. Only use where the
+/// transport has excluded dispatch for every attempt, including fallbacks.
+fn pre_dispatch_error(error: AppError) -> AppResult<McpToolExecutionOutcome> {
+    if super::service_tool_outcome::program_active() {
+        Ok(McpToolExecutionOutcome::ProviderUnreachable(error))
+    } else {
+        Err(error)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7586,16 +7642,27 @@ async fn execute_tool_resolved_inner(
     let service_lease = service_lease.or_else(|| deferred_lease.clone());
     let capacity = deferred_lease.filter(|_| !managed);
     forward_with_capacity(capacity, move || async move {
+        // Like ? for checks that precede every possible send. Keep ordinary
+        // errors (including any new unclassified failure) fail-closed.
+        macro_rules! before_send {
+            ($check:expr) => {
+                match $check {
+                    Ok(value) => value,
+                    Err(error) => return pre_dispatch_error(error),
+                }
+            };
+        }
+
         if let Some(permit) = &target.execution_permission {
             let mut headers = axum::http::HeaderMap::new();
             for (name, value) in &prepared.parameter_headers {
-                headers.insert(axum::http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| AppError::BadRequest("Invalid header".into()))?,
-                    axum::http::HeaderValue::from_str(value).map_err(|_| AppError::BadRequest("Invalid header".into()))?);
+                headers.insert(before_send!(axum::http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| AppError::BadRequest("Invalid header".into()))),
+                    before_send!(axum::http::HeaderValue::from_str(value).map_err(|_| AppError::BadRequest("Invalid header".into()))));
             }
             if let Some(content_type) = &prepared.body_content_type {
-                headers.insert(axum::http::header::CONTENT_TYPE, content_type.parse().map_err(|_| AppError::BadRequest("Invalid content type".into()))?);
+                headers.insert(axum::http::header::CONTENT_TYPE, before_send!(content_type.parse().map_err(|_| AppError::BadRequest("Invalid content type".into()))));
             }
-            permit.validate_prepared_headers(&headers)?;
+            before_send!(permit.validate_prepared_headers(&headers));
         }
         let PreparedProxyCall {
             service_approval: _,
@@ -7631,16 +7698,19 @@ async fn execute_tool_resolved_inner(
             .then(|| super::cma_operation::submission::agent_from_path(&path))
             .flatten();
 
-        published::prepare_send(db,service,endpoint,&mut body,&mut body_content_type).await?;
+        if let Err(error) = published::prepare_send(db,service,endpoint,&mut body,&mut body_content_type).await {
+            // Image materialization only fetches and decodes input.
+            return pre_dispatch_error(error);
+        }
 
-        proxy_service::validate_protocol_request(
+        before_send!(proxy_service::validate_protocol_request(
             &target,
             &method,
             &path,
             query.as_deref(),
             body.as_deref(),
             node_route.is_some(),
-        )?;
+        ));
 
         // Build identity headers if configured on the service (CR-8)
         let mut identity_headers = crate::models::default_request_header::SecretHeaders::default();
@@ -7658,16 +7728,16 @@ async fn execute_tool_resolved_inner(
             } else {
                 user_id
             };
-            let principal: Option<identity_service::Principal> = match db
+            let principal: Option<identity_service::Principal> = match before_send!(db
                 .collection::<User>(USERS)
                 .find_one(doc! { "_id": subject })
-                .await?
+                .await.map_err(AppError::from))
             {
                 Some(user) => Some(identity_service::Principal::from(&user)),
-                None => db
+                None => before_send!(db
                     .collection::<ServiceAccount>(SERVICE_ACCOUNTS)
                     .find_one(doc! { "_id": subject })
-                    .await?
+                    .await.map_err(AppError::from))
                     .as_ref()
                     .map(identity_service::Principal::from),
             };
@@ -7747,13 +7817,13 @@ async fn execute_tool_resolved_inner(
                 .operation_scopes
                 .is_some_and(|scopes| !scopes.is_empty())
             {
-                return Err(AppError::ApiKeyScopeForbidden(
+                return pre_dispatch_error(AppError::ApiKeyScopeForbidden(
                     "Services that receive a delegation token are unavailable to guests or operation-scoped keys"
                         .into(),
                 ));
             }
-            let subject = uuid::Uuid::parse_str(user_id)
-                .map_err(|_| AppError::Internal("Invalid authenticated MCP subject".into()))?;
+            let subject = before_send!(uuid::Uuid::parse_str(user_id)
+                .map_err(|_| AppError::Internal("Invalid authenticated MCP subject".into())));
             match identity_service::generate_proxy_delegation_token(
                 jwt_keys,
                 config,
@@ -7785,10 +7855,10 @@ async fn execute_tool_resolved_inner(
                 effective_owner_id,
                 ..
             } if node_route.is_none() => {
-                delegation_service::resolve_optional_auto_provision_credentials(
+                before_send!(delegation_service::resolve_optional_auto_provision_credentials(
                     db, encryption_keys, effective_owner_id, user_service_id,
                     catalog_service_id, &target, Some(connection_expiry_notifier),
-                ).await?
+                ).await)
             }
             McpToolSource::UserManaged { .. } | McpToolSource::Internal => Vec::new(),
             McpToolSource::Platform {
@@ -7819,13 +7889,13 @@ async fn execute_tool_resolved_inner(
                         vec![]
                     }
                     Err(e) => {
-                        return Err(delegation_service::dispatch_error(e));
+                        return pre_dispatch_error(delegation_service::dispatch_error(e));
                     }
                 }
             }
         }};
 
-        proxy_service::validate_protocol_delegation(&target, &delegated)?;
+        before_send!(proxy_service::validate_protocol_delegation(&target, &delegated));
 
         // Content-Type header
         let mut req_headers = if is_generic_proxy_endpoint {
@@ -7838,14 +7908,14 @@ async fn execute_tool_resolved_inner(
             }
             h
         } else {
-            build_downstream_request_headers(endpoint, body.is_some())?
+            before_send!(build_downstream_request_headers(endpoint, body.is_some()))
         };
         if attachment_binding.is_some()
             || super::lark_im_tool::kind(endpoint) == Some(super::lark_im_tool::Kind::Image)
         {
             req_headers.insert(reqwest::header::CONTENT_TYPE,
-                body_content_type.as_deref().ok_or_else(super::lark_attachment_tool::refused)?.parse()
-                .map_err(|_|super::lark_attachment_tool::refused())?);
+                before_send!(body_content_type.as_deref().and_then(|s| s.parse().ok())
+                .ok_or_else(super::lark_attachment_tool::refused)));
         }
         let dispatch_caller = super::service_dispatch_registry::DispatchCaller {
             actor_user_id: exec_ctx.actor_user_id.unwrap_or(user_id),
@@ -7862,7 +7932,7 @@ async fn execute_tool_resolved_inner(
         server_owned_headers.push(super::llm_usage_service::identity_encoding_header());
 
         let dispatch_admission = {
-            super::service_dispatch_registry::admit(db,encryption_keys,jwt_keys,config,&dispatch_caller,
+            before_send!(super::service_dispatch_registry::admit(db,encryption_keys,jwt_keys,config,&dispatch_caller,
                 exec_ctx.org_agent_access.is_none()
                     && exec_ctx.actor_user_id.is_none_or(|actor| actor == user_id)
                     && exec_ctx.assistant_chat.is_none_or(|chat| !chat.guest && !super::assistant_service_execution::is_shared_chat(chat))
@@ -7871,11 +7941,11 @@ async fn execute_tool_resolved_inner(
                     let prepared_headers = proxy_service::prepare_delegated_request(&path, query.as_deref(), &delegated)?;
                     let initial = proxy_service::collect_forward_headers_with_defaults(&req_headers, &[target.catalog_headers(), target.user_service_default_headers.as_slice()]);
                     Ok(proxy_service::build_effective_outbound_headers(&target, initial, &identity_headers, &prepared_headers.delegated_headers, &server_owned_headers))
-                },node_route.is_some()).await?
+                },node_route.is_some()).await)
         };
         let auto_connected = billing_context_builder.auto_connected;
         let resource_owner_id = billing_context_builder.effective_owner_id.clone();
-        let billing_ctx = billing_context_builder
+        let billing_ctx = before_send!(billing_context_builder
             .build(
                 exec_ctx.org_agent_access,
                 billing.as_ref(),
@@ -7889,7 +7959,7 @@ async fn execute_tool_resolved_inner(
                 // so it can never select an operation price.
                 (!is_generic_proxy_endpoint).then_some(endpoint.name.as_str()),
             )
-            .await?;
+            .await);
         let billing_ctx = billing_ctx.with_assistant_payer(assistant_chat.as_ref());
         let mut billing_ctx = billing_ctx.with_assistant_provenance(
             assistant_chat.is_some(), false,
@@ -7899,7 +7969,7 @@ async fn execute_tool_resolved_inner(
         if super::assistant_everyday::checks::active() &&
             (billing_ctx.service_platform_billable || billing_ctx.has_billable_layers()
              || billing_ctx.model_tariff.is_some() || proxy_service::protocol::managed_executor(&target).is_some()) {
-            return Err(super::assistant_everyday::checks::billable());
+            return pre_dispatch_error(super::assistant_everyday::checks::billable());
         }
         let attribution = exec_ctx.attribution.clone().unwrap_or_else(|| {
             super::service_insights_activity::RequestAttribution {
@@ -7939,11 +8009,11 @@ async fn execute_tool_resolved_inner(
         if let Some(execute_managed) = proxy_service::protocol::managed_executor(&target) {
 
             if node_route.is_some() || !delegated.is_empty() || has_server_owned_headers {
-                return Err(AppError::BadRequest(
+                return pre_dispatch_error(AppError::BadRequest(
                     "This Telnyx platform operation requires direct managed execution".into(),
                 ));
             }
-            let managed_guard = super::assistant_service_execution::OwnedHttpEgressGuard::for_managed(
+            let managed_guard = before_send!(super::assistant_service_execution::OwnedHttpEgressGuard::for_managed(
                 assistant_admission.as_ref(),
                 None,
                 db,
@@ -7951,7 +8021,7 @@ async fn execute_tool_resolved_inner(
                 &target,
                 (method.as_str(), &path),
                 (&billing_ctx, &resource_owner_id, assistant_chat.as_ref()),
-            )?.after_funding(funded_action);
+            )).after_funding(funded_action);
             destination_audit.dispatch();
             let managed = match box_mcp_forwarding(|| execute_managed(
                 db,
@@ -7973,7 +8043,7 @@ async fn execute_tool_resolved_inner(
                 }
                 Err(super::telnyx_platform_service::ManagedExecutionError::Rejected(error)) => {
                     request_audit.admission_error(&error);
-                    return Err(error);
+                    return pre_dispatch_error(error);
                 }
             };
             destination_audit.complete(managed.status);
@@ -7993,8 +8063,13 @@ async fn execute_tool_resolved_inner(
                     .map_err(|_| AppError::Internal("Invalid managed response encoding".into()))?,
             )));
         }
-        let metered = box_mcp_forwarding(|| fund_action(db,billing,&billing_ctx,assistant_chat.as_ref(),funded_action))
-            .await.inspect_err(|error| request_audit.admission_error(error))?;
+        let metered = match box_mcp_forwarding(|| fund_action(db,billing,&billing_ctx,assistant_chat.as_ref(),funded_action)).await {
+            Ok(metered) => metered,
+            Err(error) => {
+                request_audit.admission_error(&error);
+                return pre_dispatch_error(error);
+            }
+        };
         let request_len = body.as_ref().map(|body| body.len() as i64).unwrap_or(0);
         let node_file_chat = super::assistant_tool_files::eligible(assistant_chat.as_ref())
             .filter(|_| exec_ctx.attachment_owner_key && node_route.is_some());
@@ -8002,16 +8077,16 @@ async fn execute_tool_resolved_inner(
         if let Some(read) = base_attachment_read.as_ref() {
             use super::lark_base_attachment_read as reader;
             return box_mcp_forwarding(|| async move {
-                let admission = assistant_admission.as_ref().ok_or_else(reader::forbidden)?;
-                let chat = assistant_chat.as_ref().ok_or_else(reader::forbidden)?;
+                let admission = before_send!(assistant_admission.as_ref().ok_or_else(reader::forbidden));
+                let chat = before_send!(assistant_chat.as_ref().ok_or_else(reader::forbidden));
                 if !delegated.is_empty() || caller_bearer.is_some() || has_server_owned_headers {
-                    return Err(reader::forbidden());
+                    return pre_dispatch_error(reader::forbidden());
                 }
                 let guard = reader::Guard {
                     db, keys: encryption_keys, admission, target: &target, chat, service,
                     endpoint, path: &path, query: query.as_deref(),
                 };
-                billing.mark_forwarded(&metered).await?;
+                before_send!(billing.mark_forwarded(&metered).await);
                 destination_audit.dispatch();
                 let result = reader::execute(read, &guard, &reader::Transport {
                     tokens: token_exchange_cache, cache: cloud_response_cache, permit: billing_egress_permit,
@@ -8033,8 +8108,8 @@ async fn execute_tool_resolved_inner(
 
         if let Some(publication) = image_publication.as_ref() {
             return box_mcp_forwarding(|| async move {
-                let admission = assistant_admission.as_ref()
-                    .ok_or_else(|| super::image_publication::refused("admission_required"))?;
+                let admission = before_send!(assistant_admission.as_ref()
+                    .ok_or_else(|| super::image_publication::refused("admission_required")));
                 let guard = super::image_publication::Guard {
                     db, keys: encryption_keys, admission, target: &target,
                     service, endpoint, prepared: publication, row: None,
@@ -8051,9 +8126,9 @@ async fn execute_tool_resolved_inner(
                     destination_audit.dispatch();
                 } else {
                     destination_audit.dismiss();
-                    billing.reject_before_send(
+                    before_send!(billing.reject_before_send(
                         &metered, "image_publication_not_dispatched", false,
-                    ).await?;
+                    ).await);
                 }
                 let value = match result {
                     Ok(value) => value,
@@ -8068,6 +8143,7 @@ async fn execute_tool_resolved_inner(
                             request_audit.response(status).await;
                         } else {
                             request_audit.not_dispatched(status);
+                            return pre_dispatch_error(error);
                         }
                         return Err(error);
                     }
@@ -8101,17 +8177,26 @@ async fn execute_tool_resolved_inner(
                     }
                 }
                 let mut response = tool_response(status.tool, Some("application/json"), &text);
+                // A local receipt and a confirmed creation are authoritative
+                // even if the last wire response was a failed verification GET.
                 response.raw_downstream_status = evidence.status();
+                if publication.action == "publish"
+                    && matches!(value["state"].as_str(), Some("unknown" | "dispatching"))
+                {
+                    response.origin = ToolResponseOrigin::PublicationUnconfirmed;
+                } else if !provider_effect || value["state"] == "created" {
+                    response.origin = ToolResponseOrigin::PublicationReceipt;
+                }
                 Ok(McpToolExecutionOutcome::Response(response))
             }).await;
         }
         if let Some(base)=managed_base.as_ref() {
             return box_mcp_forwarding(|| async move {
-            let admission=assistant_admission.as_ref().ok_or_else(|| super::lark_attachment_tool::eligibility::Reason::NotLive.error())?;
-            let guard=super::assistant_service_execution::LarkManagedGuard::new(db,encryption_keys,admission,
-                &target,service,endpoint,base,&path,body.as_deref().unwrap_or_default())?;
-            guard.revalidate().await?;
-            billing.mark_forwarded(&metered).await?;
+            let admission=before_send!(assistant_admission.as_ref().ok_or_else(|| super::lark_attachment_tool::eligibility::Reason::NotLive.error()));
+            let guard=before_send!(super::assistant_service_execution::LarkManagedGuard::new(db,encryption_keys,admission,
+                &target,service,endpoint,base,&path,body.as_deref().unwrap_or_default()));
+            before_send!(guard.revalidate().await);
+            before_send!(billing.mark_forwarded(&metered).await);
             destination_audit.dispatch();
             let result=super::lark_base_writes::execute(db,encryption_keys,base,&guard,
                 super::lark_base_writes::transport::Transport {
@@ -8120,10 +8205,25 @@ async fn execute_tool_resolved_inner(
                 }).await;
             let (status,text)=match result {
                 Ok(value)=>(200,serde_json::to_string(&value).map_err(|_|AppError::Internal("Invalid Base result".into()))?),
-                Err(error)=>{
-                    super::lark_attachment_tool::diagnostics::error(&error);
-                    billing.settle(&metered,mcp_platform_usage_for_path(&[],request_len,&target.service,&path,409),None,None).await?;
-                    return Err(error);
+                Err(failure)=>{
+                    use super::lark_base_writes::RunError;
+                    let (RunError::BeforeWrite(error) | RunError::NotSent(error) | RunError::Refused(_, error) | RunError::Other(error)) = &failure;
+                    super::lark_attachment_tool::diagnostics::error(error);
+                    let settlement = billing.settle(&metered,mcp_platform_usage_for_path(&[],request_len,&target.service,&path,409),None,None).await;
+                    return match failure {
+                        RunError::BeforeWrite(error) => {
+                            before_send!(settlement);
+                            pre_dispatch_error(error)
+                        }
+                        RunError::Refused(status, error) => {
+                            settlement?;
+                            Ok(ToolResponse::lark_refusal(status, error))
+                        }
+                        RunError::NotSent(error) | RunError::Other(error) => {
+                            settlement?;
+                            Err(error)
+                        }
+                    };
                 }
             };
             billing.settle(&metered,mcp_platform_usage_for_path(text.as_bytes(),request_len,&target.service,&path,status),None,None).await?;
@@ -8157,13 +8257,13 @@ async fn execute_tool_resolved_inner(
                 })
                 .collect::<Vec<_>>()
                 .into();
-            super::destination_routing::validate_node_outbound_destination(
+            before_send!(super::destination_routing::validate_node_outbound_destination(
                 &target,
                 method.as_str(),
                 &path,
                 &delegated,
-            )?;
-            let prepared = proxy_service::prepare_node_request(
+            ));
+            let prepared = before_send!(proxy_service::prepare_node_request(
                 &target,
                 &path,
                 query.as_deref(),
@@ -8172,7 +8272,7 @@ async fn execute_tool_resolved_inner(
                 &delegated,
                 caller_bearer,
                 &server_owned_headers,
-            )?;
+            ));
             let node_request = NodeProxyRequest {
                 target_id: target.target_id.clone(),
                 request_id: uuid::Uuid::new_v4().to_string(),
@@ -8209,16 +8309,16 @@ async fn execute_tool_resolved_inner(
                             last_error = Some(e);
                             continue;
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => return pre_dispatch_error(e),
                     }
                 } else {
                     None
                 };
 
                 if target.target_id.is_some() {
-                    node_ws_manager
+                    before_send!(node_ws_manager
                         .require_http_signature_v2(nid, signing_secret.is_some())
-                        .await?;
+                        .await);
                 }
                 destination_audit.dispatch();
                 if let Some(admission) = assistant_admission.as_ref() {
@@ -8228,13 +8328,13 @@ async fn execute_tool_resolved_inner(
                         .revalidate()
                         .await;
                     if let Err(error) = validation {
-                        billing
+                        before_send!(billing
                             .reject_before_send(&metered, "assistant_authority_changed", false)
-                            .await?;
-                        return Err(error);
+                            .await);
+                        return pre_dispatch_error(error);
                     }
                 }
-                billing.mark_forwarded(&metered).await?;
+                before_send!(billing.mark_forwarded(&metered).await);
                 if let Some(admission) = assistant_admission.as_ref()
                     && let Err(error) = admission
                         .http_egress(db, encryption_keys, &target, method.as_str(), &path)
@@ -8242,20 +8342,20 @@ async fn execute_tool_resolved_inner(
                         .revalidate()
                         .await
                 {
-                    billing
+                    before_send!(billing
                         .reject_before_send(&metered, "assistant_authority_changed", false)
-                        .await?;
-                    return Err(error);
+                        .await);
+                    return pre_dispatch_error(error);
                 }
                 if let Some(binding)=attachment_binding.as_ref() {
-                    super::lark_attachment_tool::validate_binding(db,service,endpoint,binding).await?;
+                    before_send!(super::lark_attachment_tool::validate_binding(db,service,endpoint,binding).await);
                 } else if super::lark_im_tool::kind(endpoint).is_some() {
-                    super::lark_attachment_tool::validate_contract(db,service,endpoint).await?;
+                    before_send!(super::lark_attachment_tool::validate_contract(db,service,endpoint).await);
                 }
                 if let Some(context) = &target.execution_request
                     && let Err(error) = context.check_drain().await {
-                        billing.reject_before_send(&metered, "execution_enrollment_changed", false).await?;
-                        return Err(error);
+                        before_send!(billing.reject_before_send(&metered, "execution_enrollment_changed", false).await);
+                        return pre_dispatch_error(error);
                 }
                 if let Some(permit) = &target.execution_permission {
                     let validation = async {
@@ -8263,12 +8363,12 @@ async fn execute_tool_resolved_inner(
                         permit.before_send(&target).await
                     }.await;
                     if let Err(error) = validation {
-                        billing.reject_before_send(&metered, "execution_permission_changed", false).await?;
-                        return Err(error);
+                        before_send!(billing.reject_before_send(&metered, "execution_permission_changed", false).await);
+                        return pre_dispatch_error(error);
                     }
                 }
                 super::assistant_everyday::checks::dispatching();
-        let node_result = node_ws_manager
+                let node_result = node_ws_manager
                     .send_proxy_request_classified(
                         nid,
                         attempt,
@@ -8276,19 +8376,23 @@ async fn execute_tool_resolved_inner(
                         billing_egress_permit,
                     )
                     .await;
-                if matches!(&node_result, Err(failure) if matches!(failure.error, AppError::NodeCredentialDestinationMismatch)) {
+                if let Err(failure) = &node_result
+                    && matches!(failure.error, AppError::NodeCredentialDestinationMismatch) {
+                    if failure.dispatched && super::service_tool_outcome::program_active() {
+                        return Ok(McpToolExecutionOutcome::ProviderOutcomeUnknown(AppError::NodeCredentialDestinationMismatch));
+                    }
                     destination_audit.denied();
-                    if let Some(permit) = &target.execution_permission { permit.node_not_sent().await?; }
-                    billing.reject_before_send(&metered, "node_credential_destination_mismatch", false).await?;
-                    return Err(AppError::NodeCredentialDestinationMismatch);
+                    if let Some(permit) = &target.execution_permission { before_send!(permit.node_not_sent().await); }
+                    before_send!(billing.reject_before_send(&metered, "node_credential_destination_mismatch", false).await);
+                    return pre_dispatch_error(AppError::NodeCredentialDestinationMismatch);
                 }
                 if let Err(failure) = &node_result
                     && !failure.dispatched && !matches!(failure.error, AppError::NodeCredentialMissing(_)) {
                     if let Some(permit) = target.execution_permission.as_ref().filter(|permit| permit.single_dispatch()) {
-                        permit.node_not_sent().await?;
+                        before_send!(permit.node_not_sent().await);
                         destination_audit.denied();
-                        billing.reject_before_send(&metered, "node_not_sent", false).await?;
-                        return Err(AppError::NodeOffline("Nothing was sent to the node".into()));
+                        before_send!(billing.reject_before_send(&metered, "node_not_sent", false).await);
+                        return pre_dispatch_error(AppError::NodeOffline("Nothing was sent to the node".into()));
                     }
                     if !waited && nodes.peek().is_none() && let Some(handover) = &failure.handover
                         && handover.wait(db, node_ws_manager, nid).await {
@@ -8297,7 +8401,13 @@ async fn execute_tool_resolved_inner(
                         continue;
                     }
                 }
-                if let Some(permit) = &target.execution_permission { permit.complete(node_result.is_ok()).await?; }
+                if let Some(permit) = &target.execution_permission
+                    && let Err(error) = permit.complete(node_result.is_ok()).await {
+                    if matches!(&node_result, Err(failure) if !failure.dispatched) {
+                        return pre_dispatch_error(error);
+                    }
+                    return Err(error);
+                }
                 match node_result {
                     Ok(ProxyResponseType::Complete(resp)) => {
                         super::llm_usage_service::warn_node_usage_encoding(&target.service.id, resp.status, &resp.headers);
@@ -8446,7 +8556,7 @@ async fn execute_tool_resolved_inner(
                 last_error.as_ref(),
                 Some(AppError::NodeHttpSignatureUnsupported)
             ) {
-                return Err(AppError::NodeHttpSignatureUnsupported);
+                return pre_dispatch_error(AppError::NodeHttpSignatureUnsupported);
             }
             // All nodes failed. Fall through to direct only when the server
             // holds a decrypt-able credential. node_managed keys and node-only
@@ -8455,11 +8565,11 @@ async fn execute_tool_resolved_inner(
                 if let (Some(chat), Some(admission)) =
                     (assistant_chat.as_ref(), assistant_admission.as_ref())
                 {
-                    admission
+                    before_send!(admission
                         .exhausted_node_routes(db, chat, &node_failure_evidence)
-                        .await?;
+                        .await);
                 }
-                return Err(last_error
+                return pre_dispatch_error(last_error
                     .unwrap_or_else(|| AppError::NodeOffline("All node routes failed".to_string())));
             }
             // else: fall through to direct forward_request
@@ -8476,10 +8586,10 @@ async fn execute_tool_resolved_inner(
                 .revalidate()
                 .await;
             if let Err(error) = validation {
-                billing
+                before_send!(billing
                     .reject_before_send(&metered, "assistant_authority_changed", false)
-                    .await?;
-                return Err(error);
+                    .await);
+                return pre_dispatch_error(error);
             }
         }
         let proof_connection_id = match &service.source {
@@ -8496,11 +8606,11 @@ async fn execute_tool_resolved_inner(
         ).await {
             Ok(proof) => proof,
             Err(error) => {
-                billing.reject_before_send(&metered, "resource_proof_authority_changed", false).await?;
-                return Err(error);
+                before_send!(billing.reject_before_send(&metered, "resource_proof_authority_changed", false).await);
+                return pre_dispatch_error(error);
             }
         };
-        billing.mark_forwarded(&metered).await?;
+        before_send!(billing.mark_forwarded(&metered).await);
         let egress_guard = assistant_admission.as_ref().map(|admission| {
             admission
                 .http_egress(db, encryption_keys, &target, method.as_str(), &path)
@@ -8515,7 +8625,7 @@ async fn execute_tool_resolved_inner(
         if attachment_binding.is_some() {
             super::lark_attachment_tool::diagnostics::outcome(super::lark_attachment_tool::diagnostics::Outcome::Uncertain);
         }
-        let catalog_route = super::lark_attachment_tool::routing::for_call(db, &target, service, endpoint, &path).await?;
+        let catalog_route = before_send!(super::lark_attachment_tool::routing::for_call(db, &target, service, endpoint, &path).await);
         super::assistant_everyday::checks::dispatching();
         let redirects = match redirects {
             proxy_service::Redirects::SameOrigin if !facts.read_only => proxy_service::Redirects::SameOriginChange,
@@ -8550,21 +8660,29 @@ async fn execute_tool_resolved_inner(
                     super::lark_attachment_tool::diagnostics::outcome(super::lark_attachment_tool::diagnostics::Outcome::NotSent);
                     super::lark_attachment_tool::diagnostics::error(&error);
                 }
-                billing
+                before_send!(billing
                     .reject_before_send(&metered, "assistant_authority_changed", false)
-                    .await?;
+                    .await);
                 if matches!(error, AppError::PoolAttemptTransport(crate::errors::PoolAttemptTransportKind::ResolutionUnavailable)) {
                     if let (Some(chat), Some(admission)) = (assistant_chat.as_ref(), assistant_admission.as_ref()) {
-                        admission.record_unavailable(db, chat, "pre_dispatch").await?;
+                        before_send!(admission.record_unavailable(db, chat, "pre_dispatch").await);
                     }
                     return Ok(McpToolExecutionOutcome::ProviderUnreachable(error));
                 }
-                return Err(error);
+                return pre_dispatch_error(error);
             }
-            Err(proxy_service::ForwardRequestError::Application(error)) => {
+            Err(failure @ (proxy_service::ForwardRequestError::Application(_)
+                | proxy_service::ForwardRequestError::Preparation(_)
+                | proxy_service::ForwardRequestError::TokenExchangeRejected(_))) => {
+                let prepared_only = matches!(failure, proxy_service::ForwardRequestError::Preparation(_)
+                    | proxy_service::ForwardRequestError::TokenExchangeRejected(_));
+                let mut error = failure.into_app_error();
                 if attachment_binding.is_some() && matches!(target.auth_method.as_str(), "bearer" | "token_exchange") && target.execution_permission.is_none() && !super::credential_verification::checking() {
                     super::lark_attachment_tool::diagnostics::outcome(super::lark_attachment_tool::diagnostics::Outcome::NotSent);
-                    return Err(super::lark_attachment_tool::diagnostics::Reason::CredentialPreparation.error(error));
+                    error = super::lark_attachment_tool::diagnostics::Reason::CredentialPreparation.error(error);
+                }
+                if prepared_only {
+                    return pre_dispatch_error(error);
                 }
                 return Err(error);
             },
@@ -8585,9 +8703,9 @@ async fn execute_tool_resolved_inner(
                     && let (Some(chat), Some(admission)) =
                         (assistant_chat.as_ref(), assistant_admission.as_ref())
                 {
-                    admission
+                    before_send!(admission
                         .record_unavailable(db, chat, "pre_dispatch")
-                        .await?;
+                        .await);
                 }
                 tracing::warn!(
                     connect = error.is_connect(),
@@ -8894,13 +9012,9 @@ async fn execute_tool_resolved_inner(
         }
         if attachment_binding.is_some()
             && super::lark_attachment_tool::is_upload(endpoint)
-            && let Err(error) = super::lark_attachment_tool::validate_response(endpoint,status, &response.text)
+            && let Some(failure) = upload_failure(endpoint, &response)
         {
-            return Ok(McpToolExecutionOutcome::ProviderResponseBodyError {
-                status,
-                error_code: "response_validation_failed",
-                error,
-            });
+            return Ok(failure);
         }
         request_audit.response(status).await;
         if (200..300).contains(&status)
@@ -9846,6 +9960,39 @@ pub async fn unpublished_tool(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn catalog_argument_signatures_are_bounded() {
+        use crate::services::mcp_signatures::signature;
+        let mut total = 0;
+        let mut records = 0;
+        let mut unknown = 0;
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("specs/catalog");
+        for file in std::fs::read_dir(directory).unwrap() {
+            let path = file.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let spec = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let parsed = super::openapi_parser::parse_hosted_openapi_spec_value(&spec).unwrap();
+            for endpoint in super::parsed_endpoints_to_mcp(parsed).endpoints {
+                let ty = signature(&super::build_input_schema(&endpoint));
+                assert!(ty.len() <= 512, "{path:?} {}: {ty}", endpoint.name);
+                match ty.as_str() {
+                    "Record<string, unknown>" => records += 1,
+                    "unknown" => unknown += 1,
+                    _ => assert!(
+                        ty.starts_with("{ ") && ty.ends_with(" }"),
+                        "{path:?} {}: {ty}",
+                        endpoint.name
+                    ),
+                }
+                total += 1;
+            }
+        }
+        assert!(total > 0);
+        eprintln!("{total} operations, {records} records, {unknown} unknown");
+    }
+
     #[test]
     fn supervisor_unconfirmed_outcome_preserves_wire_status_and_response_validation_failure() {
         let mut response = super::tool_response(200, Some("application/json"), br#"{"code":999}"#);
@@ -18008,6 +18155,129 @@ mod tests {
             ),
             vec![("Idempotency-Key".to_string(), "effect-key".to_string())]
         );
+    }
+
+    #[test]
+    fn program_forwarding_inventory() {
+        // Check the production branch point, including every early return
+        // above the direct proxy. The adjacent test exercises its default.
+        let services = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/services");
+        let source = std::fs::read_to_string(services.join("mcp_service.rs")).unwrap();
+        let resolved = source
+            .split_once("async fn execute_tool_resolved_inner(")
+            .unwrap()
+            .1
+            .split_once("fn mcp_platform_usage(")
+            .unwrap()
+            .0;
+        let (admission, forward) = resolved
+            .split_once("forward_with_capacity(capacity,")
+            .unwrap();
+        // Adding asynchronous work before forwarding requires review even
+        // if the sender has a new spelling and no prior inventory entry.
+        assert_eq!(
+            admission.matches(".await").count(),
+            15,
+            "review pre-dispatch work"
+        );
+        for sender in [
+            "execute_managed(",
+            "reader::execute(",
+            "image_publication::execute(",
+            "lark_base_writes::execute(",
+            ".send_proxy_request_classified(",
+            "proxy_service::forward_request_with_resource_proof(",
+        ] {
+            assert!(!admission.contains(sender), "early sender {sender}");
+            assert_eq!(forward.matches(sender).count(), 1, "{sender}");
+        }
+        let proxy = std::fs::read_to_string(services.join("proxy_service.rs")).unwrap();
+        assert!(proxy.contains("adapter.forward("));
+        let protocol = std::fs::read_to_string(services.join("proxy_service/protocol.rs")).unwrap();
+        for adapter in [".ifttt()", ".ifttt_mcp()", "telnyx_platform_service::"] {
+            assert!(protocol.contains(adapter), "{adapter}");
+        }
+        // Program dispatch enters through the service-only meta handler.
+        // Native and recursive calls must never reach another dispatcher.
+        let handlers = services.parent().unwrap().join("handlers/mcp_transport");
+        let program = std::fs::read_to_string(handlers.join("program.rs")).unwrap();
+        for excluded in [
+            r#"starts_with("nyx__")"#,
+            r#"starts_with("nyxid__")"#,
+            "native_activity_names().contains(tool_name)",
+        ] {
+            assert!(program.contains(excluded), "{excluded}");
+        }
+        let handler = std::fs::read_to_string(handlers.with_extension("rs")).unwrap();
+        let meta = handler
+            .split_once("async fn handle_meta_call_tool(")
+            .unwrap()
+            .1;
+        let (before, _) = meta
+            .split_once("mcp_service::execute_tool_response_with_outcome(")
+            .unwrap();
+        assert!(before.contains("services.retain(|service| !matches!(service.source, mcp_service::McpToolSource::Internal))"));
+        let github = std::fs::read_to_string(handlers.join("github_reads.rs")).unwrap();
+        assert!(github.contains("program::helper_read(mcp_service::execute_tool_response("));
+        // Both a newly inserted and a reused proposal may be dispatched
+        // independently the moment the transaction commits.
+        let proposals = services.join("execution_permission_dispatch/proposals");
+        for file in ["mod.rs", "v2/mod.rs"] {
+            let transactions = std::fs::read_to_string(proposals.join(file)).unwrap();
+            assert_eq!(
+                transactions.matches("mcp_programs::dispatching()").count(),
+                2,
+                "{file}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn program_marks_even_a_new_forwarder_before_it_runs() {
+        use crate::services::service_tool_outcome::{Disposition, PROGRAM_CALL, ProgramCall};
+        use nyxid_service_adapters::{ifttt, test_support};
+        let mut server = test_support::fixture("").await;
+        let mut call = ProgramCall::default();
+        call.result.disposition = Disposition::NotSent;
+        PROGRAM_CALL
+            .scope(std::cell::RefCell::new(call), async {
+                let outcome = forward_with_capacity(None, || async {
+                    PROGRAM_CALL.with(|slot| {
+                        assert!(matches!(
+                            slot.borrow().result.disposition,
+                            Disposition::Failed
+                        ))
+                    });
+                    let result = server
+                        .client
+                        .forward(
+                            ifttt::BASE_URL,
+                            &reqwest::Method::POST,
+                            "trigger/event",
+                            None,
+                            "fixture",
+                            None,
+                            &[],
+                        )
+                        .await;
+                    assert!(matches!(result, Err(ifttt::Error::Transport(_))));
+                    Ok(McpToolExecutionOutcome::ProviderOutcomeUnknown(
+                        AppError::Internal("answer lost".into()),
+                    ))
+                })
+                .await
+                .unwrap();
+                assert!(outcome.into_response().is_err());
+                assert!(server.requests.try_recv().is_ok());
+                assert!(server.requests.try_recv().is_err());
+                PROGRAM_CALL.with(|slot| {
+                    assert!(matches!(
+                        slot.borrow().result.disposition,
+                        Disposition::Failed
+                    ))
+                });
+            })
+            .await;
     }
 
     #[test]

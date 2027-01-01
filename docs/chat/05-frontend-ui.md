@@ -858,6 +858,149 @@ keeps its place in every view. On narrow screens the switch hides its icons
 to keep labels readable. From 1280 px the buttons of a view sit beside the
 name, below that they follow the switch.
 The directory uses a narrower layout.
+
+The optional **Workflows** view (`workflows=1`) requires the
+[workspace contracts flag](14-guild.md#availability). Without it, the link
+opens the ordinary workspace and the tab is absent. The fifth label fits on
+a phone by hiding the icons and allowing the switch to wrap. Reads and
+changes go through the [workspace route](14-guild.md#assistant-workspaces).
+An unavailable service shows a retry action without sample data. A 403
+explains the access denial without offering a retry. A 404 for a workflow,
+version or run identifies the missing record. These rules also apply to
+history verification. A temporary error loading more rows leaves the
+earlier pages visible beside a retry for the same cursor. Recent
+runs come from the newest work, including closed items. Their cursor and
+retry state are separate from the task list. For workflows and recent runs,
+**Load more** appears once a later page contains a row for the current list.
+An older page can contain ordinary tasks or runs of another workflow.
+Each list pauses after five more pages without a match if there is still
+a cursor. If the list has no rows yet, it says more pages remain.
+**Check for more results** searches only that list, shows progress and
+displays the next matching page as soon as it arrives. The list reports
+that it is empty only after the last page. The workspace owner, role, state
+and stop notice remain visible on this tab. The list,
+version and run share the board’s live update status, including reconnection
+and automatic retries at the stream limit.
+Links retain `workspace` and `workflows=1`. Use `run` with a work item ID,
+`contract` with an optional positive `version`, or `builtin` with the library
+key. The optional `example` selects `all_good` or `changes_once`. The
+optional `step` identifies a node of that graph or the run. A run opened
+from a version retains that version as its return destination. A run
+opened from the list returns directly to the list. Opening a page moves
+focus to its heading. The Workflows heading receives focus without a
+visible outline. Changing only the version keeps focus on the selector.
+Closing a page or step restores focus to its row or
+card when available. A run gets its title from its own item even outside
+the recent list.
+The library, directory, recent runs, names, run title, decision version and
+history can load and retry independently.
+
+The list shows origin, approval, a short description, recent runs and
+built-in workflows. A version shows example paths, what can follow each
+state, roles, checks, limits and proven or stated promises. Only an exact
+library version hash enables translation of names, inputs, roles and their
+descriptions, steps, outputs, questions, choices, states and conditions.
+The run header and back button also require the workflow name to match
+the library entry.
+English preserves the library wording. The page uses the state's name even
+when its library block has a separate `phase`. A proven promise gets a short
+heading when its ID and exact wording match the library statement, whoever
+built the version. **What exactly is proven** reveals the original sentence.
+Authors' statements stay literal. A proof covers program behavior, never
+the quality of a review.
+Approval shows the role assignments and owners of check agents. Start
+builds fields from the version's inputs and preserves the types of answers.
+A nonblank number must be a whole decimal integer between −9,007,199,254,740,991
+and 9,007,199,254,740,991 inclusive. Start and assignment drafts stay in
+memory per version while the workflow is open. Closing the form or
+publishing another version keeps them. Success clears the submitted draft.
+The inputs are visible before approval. A new input type uses plain text
+for server validation. Assignments are checked again on each edit. No
+approval can be submitted with an empty candidate list. A pending action
+or verification blocks a second submission immediately.
+Mixed lists mark each promise as proven or unproven. Only a fully proven
+version gets the overall badge. An active workflow opens its approved
+version when the version and approval hashes agree. Archived workflows
+show their state. When a newer version awaits approval, both numbers
+appear in the list. Changing approval affects future runs only. A built
+version can be approved with unproven promises. The approval form counts
+and lists them before submission. When the overall proof is false but
+every promise claims proof, both views mark all promises unproven.
+Departments with unknown routing are unavailable. Guild’s independence
+refusal marks the role it identifies and preserves the other choices.
+Command agents appear only for matching
+checks in assignments. A decision for a person needs an active member with
+at least the effective member role.
+
+The workspace map viewport groups steps by `wave`. Fit respects the same
+20% minimum as manual zoom, including on the work map. On a run, planned
+cards show the planned state alongside the role. Examples show planned
+steps and their assumed outcomes. Order numbers start at one after Start
+at zero. Step details distinguish the outline step and version that issued
+the order. Parallel orders of the same step are separate. Repeats use the
+outline step within its version across waves. A superseded step retains
+its outcome and points to the replacement by node ID. Arrows connect adjacent
+waves, even when a parallel group wraps onto several rows. Longer
+dependencies and repetitions have separate local references. Keyboard
+activation and the unscaled **Step list** expose the same assignments,
+dependencies, parallel steps, check types, waits, repeats, replacements and
+evidence. Checks show the raw output hash, byte count and command hash
+when available, and the short ending commit ID with a full copy action.
+Only explicit `timed_out` shows **Stopped at the time limit** on the card,
+in the list and in the dialog. Exit code 124 alone is an ordinary failure.
+A check ordered for a specific commit also needs a matching ending commit
+to pass.
+
+For an open run, the graph, step dialog and step list match each step to
+the Board's open questions by work item and, when present, question ID.
+They name the person and action and link to the question. Only a recipient
+who can respond sees **Waiting for your decision**.
+
+Run details explain [order counts and run states](14-guild.md#assistant-workspaces).
+History distinguishes workspace stops and resumptions from the end of a run,
+keeps unfamiliar event names as text and shows the object or marks it erased
+when the service sets `erased`.
+**Verify history** reloads the run and graph first. A match requires the current head
+and one result per entry from one through that head, each following the
+chain or erased. A match shows the number of entries checked. The individual
+results open on request and expand automatically for a mismatch.
+A finished step gets a green mark only for a successful
+known outcome. Contradictory evidence overrides a successful outcome.
+A failed state or outcome also takes precedence over positive check or
+review evidence, including in the evidence line itself.
+The evidence line shows **Passed** or **Approved** only for the matching
+outcome. A check must pass with exit code zero and a review must approve.
+A `changes` outcome shows
+**Changes requested**. Open and canceled steps show the command or findings
+without a verdict.
+The list distinguishes sequence, ordering and use of a
+result even where the graph summarizes a long list of connections. Unknown
+step, state, wait and evidence kinds show their label without enabling actions for them.
+
+Question dialogs normally give long Markdown text at least 60% of the
+viewport height. The text scrolls independently of the answer controls.
+On short, narrow screens, including when the keyboard opens, the text
+area shrinks first. The dialog can scroll to keep the choices, text field
+and buttons reachable. Short landscape windows place the controls beside
+the question.
+When a question repeats the work goal exactly, the work page
+shows the text once with the question and keeps any acceptance criteria.
+A closed question offers exact choices as buttons followed by confirmation.
+Other questions allow free text even when suggestions are present. The graph
+and the decision show which answer continues the work when the version and
+a unique outline step identify it. The step number takes precedence over
+the name. If either the step item or graph node omits its outline step
+number, their names must match. Without a number, the outline lookup
+requires a unique name match within the relevant state, role and options.
+Orders from a different version never borrow the current version's release
+or labels. A library hash match enables
+translated decision labels and continuation hints. The reply always uses
+the original choice. Runs, checks and decisions omit the warning about
+unassigned work. A run cannot be assigned or restarted.
+A decision cannot be assigned or resumed. Check assignments stay bound to
+their command. The item editor offers only the title for runs and steps.
+Cancel remains available under the usual rules. Copy creates ordinary work.
+
 The optional `item` opens the goal, result, runs, messages, comments,
 child work (plan parts) and questions. **Facts to report** lists the
 [expected values](14-guild.md#expected-values) of open work with readable
@@ -1062,6 +1205,9 @@ the line shows a future handoff time and the contact's name when available.
 If the contact made the request, the line says when it ends without an answer.
 The line updates at both deadlines without a reload.
 
+A failed task shows its reason under the title in the List and on the Board,
+at most three lines. The task page shows the whole text.
+
 On closed work, **Time taken** measures the interval from the first
 agent’s start to `closed_at`, even after a handoff or restart. The List,
 Board and task page use the optional `first_agent_started_at` on the
@@ -1141,10 +1287,13 @@ signed-in person's click on the button or approval card saves the edit.
 
 On open work with a known reviewer or lead review and a revision, the
 originator, department lead, administrator or owner can **Change reviewer**
-in a writable workspace. The choices exclude the current reviewer, the one
-the item names if the review has moved on, and
-whoever did the work, also from earlier runs. During an open review they
-also exclude paused agents. The dialog identifies the selected agent's owner.
+in a writable workspace. While the dialog is open, read the agent choices
+for this item with `may_start_for`, as for **Assign to**. Both dialogs
+use the owners from the loaded pages and hide choices after a refused
+read. Exclude the current reviewer, the one the item names if the review
+has moved on, and anyone who did the work, including on earlier runs.
+During an open review also exclude paused agents.
+The dialog identifies the selected agent's owner.
 It asks the person to look again if the work changed while it was open.
 A member can choose themselves unless already reviewing. **No review** is
 available only before a result awaits review. See [Review rounds](14-guild.md#review-rounds).
@@ -1177,10 +1326,23 @@ The organization pays for its own agents, and an
 agent's personal owner pays for theirs. The page never displays platform
 administrator controls. Text is plain, including results and comments. Each
 account and login has its own queries. A single stream invalidates views
-without polling. Work events coalesce for 200 ms. The [Board](#board) also
-limits repeated refreshes while work keeps changing. A directory refresh triggered
-by those events waits until the last directory snapshot is ten seconds old.
-A gap requests both immediately. Each connection has 15 seconds to receive
+without polling. Use the [change hints](14-guild.md#assistant-workspaces)
+to refresh only the lists an event concerns. Start the first refresh after
+200 ms and subsequent ones at least two seconds apart per query. Include
+the last change even if a read is still in flight. Only work item, run
+and contract changes narrow the refresh. Any other change in a batch, or a missing or
+invalid hint, refreshes the whole workspace, including open dialogs and
+the directory. A gap does this immediately. A hidden tab starts no reads
+and catches up once on return.
+
+Views share a query for identical reads, keeping different filters and the
+[Team history bound](14-guild.md#map-reads) separate. Start up to six reads
+at a time in arrival order. Retry a GET once on 502, 503 or 504, after
+`Retry-After` of up to five seconds or a random 400–900 ms otherwise.
+Keep visible data during the retry and retain access checks on every read.
+Writes bypass the queue and never retry automatically.
+
+Each connection has 15 seconds to receive
 its first live notice. A silent stream closes and shows Reconnecting while
 the browser retries from the last position. A live stream can stay idle.
 After it ends, reopen at once, at most once a second. Only failed
@@ -1197,6 +1359,10 @@ and refresh the board on success or a stale revision.
 
 ### Personal CMA links
 
+Keep an open **CMA agent** dialog, its draft and any running creation in
+place as workspace connections load. When **Add an agent** replaces the
+standalone button, return focus to **Add an agent** on close.
+
 The [new agent form](14-guild.md#personal-cma-agents) asks for a name, system
 prompt, explicit rules and 1, 7, 14 or 30 days. Trim the name and check for
 controls and both creation limits before confirmation. Allow up to 64
@@ -1208,7 +1374,8 @@ checked and keep **New Sandbox** selectable. Block on a known full quota or
 an occupied place.
 Distinguish a confirmed Sandbox from an earlier creation still holding the
 place. Show that warning on a failed or cancelled job too. Link to the
-catalog management address.
+catalog management address. Refresh the Sandbox list and quota when the
+page regains focus, even within the first minute. Do not poll the list.
 
 Use **In an existing Sandbox** with the Sandbox name. Load its places on
 expansion. Append the place name if there are several. Reserve “workspace”
@@ -1220,15 +1387,27 @@ Explain who pays, owner-only assignment, the connection change if any, the
 rules and chat visibility below. Permission lasts from grant. Unlinking
 leaves the agent in CMA. Keep one request key for the same submission across
 retries and reloads. Release the matching key when progress or history reports
-that job ready. Offer **Create again** with the draft only after a definite
-failure or cancellation with no possible agent. Release only the key from
-that job’s receipt. If the confirmation reply was lost, verify the job ID
-with the saved key on the next matching submission. Start another job only
-after the person saw **Ready** or chose **Create again** for that exact job.
+that job ready. Offer **Create again** with the draft after a definite
+failure or cancellation with no possible agent. There is one exception for
+a known agent. The [worker verifies the agent's own status](14-guild.md#personal-cma-agents)
+before reporting `cma_agent_start_failed`. On this final result at the agent step
+with an ID, no permission and no registration, show the ID and explain that
+CMA could not start the agent and NyxID did not link it. Show
+**Manage Sandboxes in CMA** when the catalog supplies a valid link. Offer
+**Create again** in the original workspace. The person must confirm the new
+creation and the current Sandbox choice must still be available.
+
+Release only the key from that job’s receipt. If the confirmation reply was
+lost, verify the job ID and result with the saved key on the next matching
+submission. Start another job only after the person saw **Ready** or chose
+**Create again** for that exact job.
 Reading history alone preserves an unconfirmed key. Resume running and waiting
 jobs. Automatically open a finished job marked `check_first` only when it is
-the newest request. Older results remain in **Recent requests**. When an
-agent may already exist, warn the person and show **Use one I already have**.
+the newest request. If a new submission after **Create again** is refused,
+keep the draft and the new refusal visible. The previous job stays available
+in **Recent requests** without reopening automatically. When an
+agent may already exist and the result is uncertain, warn the person and
+show **Use one I already have**.
 Show the agent ID on failed or cancelled jobs. When CMA reports an agent
 after cancellation, explain that linking stopped and refresh the inventory.
 Refresh progress if the review reports that the agent was deleted.
@@ -1240,9 +1419,11 @@ preserving the original draft. Refresh the list after cancellation.
 Keep progress in the workspace with elapsed time, observed phase and cancel.
 Use “Creation may still finish in CMA” when cancellation is uncertain and
 there is no agent ID. For a cancelled or expired job with a held place,
-continue [limited progress reads](14-guild.md#personal-cma-agents).
+continue [limited progress reads](14-guild.md#personal-cma-agents) even if
+recovery finds the Sandbox before it reports the agent ID.
 For sign-in open the supplied login link on a click and keep polling the same
 job automatically, including when CMA requires credentials before admission.
+A poll due while the tab is hidden waits for the tab to become visible.
 Keep the elapsed time and **Cancel** visible. Show a fresh review
 with the current workspace, owner, role and place when requested. A long
 sign-in can use up the 30 minutes for permission. After dispatch of permission,
@@ -1265,6 +1446,8 @@ end reason, stopping progress and separate stop and unlink controls. Explain
  again. A permanently closed link directs the person to choose another agent.
  An agent deleted in CMA appears only while its link is active, says that it was
  deleted and offers no link or renewal.
+Only for rows marked `cma: true`, the **Remove from workspace** dialog on the
+workspace page explains that the agent and its Sandbox stay in CMA.
 If the agent was removed from the workspace, explain how to share it again.
 Show **Ended** for an unknown end reason. Allow renewal when an owner-only
 grant has ended and stopping is done. For other unknown values show **Unavailable**.
@@ -1359,8 +1542,10 @@ for the unsent entries. After a decision, a valid `return_to` offers
 A [workspace answer](14-guild.md#answers-from-a-private-chat) shows its
 whole proposed text as plain text. Only **Send this answer** or the
 owner’s exact confirmation with the draft code sends it. A question
-notice with a reply code explains how to send the owner’s own text and
-keeps its link to the question. Show the code and its seven-day lifetime
+notice with a reply code explains how to send a listed choice or the
+owner’s own text and keeps its link to the question. If confirmation
+requires a person, direct them to answer on the workspace page.
+Show the code and its seven-day lifetime
 in all three languages. An expired code or draft links to the question
 when available and otherwise to Workspaces.
 Render only the server’s confirmed outcome as success.
@@ -1632,8 +1817,9 @@ It closes when empty. Each row gives the request, when it arrived, any
 associated work and department, and the lead or coordinator who passed it
 on when known. **Review** opens the same card or answer controls as on the
 Board. The directory shows the count beside each workspace with requests.
-Both use the existing reads and stream refreshes. An incomplete read shows
-a warning and never claims that the list is empty.
+Work changes refresh **Needs you** even without an ask event. Recheck
+counts when the person returns to the directory. An incomplete read
+shows a warning and never claims that the list is empty.
 
 A card names the agent that has claimed the work, also when the work was
 given to a department. It shows the department, the item that it is a part
@@ -1644,8 +1830,9 @@ The Board reads each status on its own (`view=work&status=…`), so that
 finished work never hides older work that is still open. It reads up to four
 pages per open status, one per finished status and five of open questions
 automatically. A **+** beside a count indicates a partial column. **Load
-more** continues the relevant lists. When two lists contain the same item,
-the higher revision wins. A part whose parent is outside the loaded pages
+more** continues the relevant lists. Use the List snapshot for a status
+only until its Board list loads. When two Board lists contain the same
+item, the higher revision wins. A part whose parent is outside the loaded pages
 still shows as a part. Its goal filter names a visible part until the goal
 itself loads. A job running in NyxID counts as in progress even while the
 workspace waits for its result, so the count and pages of **In progress**
@@ -1660,9 +1847,14 @@ parts with their agents and counts the rest. When no part is loaded, it says
 **Waiting for plan parts**. List, work page and Map use the same status.
 **Waiting** therefore also reads the pages of working items.
 
-The stream refreshes the Board after the first 200 ms. During continuous
-changes, start at most one refresh every three seconds and include the
-last change. A stream gap bypasses this delay.
+A work change refreshes the current status list and the working list.
+A move also refreshes the previous status list. When the last part closes,
+a goal can resume without changing its own status. The same applies to
+working parts in the open plan. Refresh Team, **Needs you** and the open
+item, which can depend on its parent's state or its descendants' costs.
+Refresh the changed item's eligibility list while assigning work or
+changing its reviewer. See the
+[refresh rules by view](14-guild.md#assistant-workspaces).
 
 Filters by department, agent and goal apply to every column. **Goals only**
 hides the parts of a goal. On a narrow screen one column shows at a time and

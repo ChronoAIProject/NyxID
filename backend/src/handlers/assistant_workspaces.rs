@@ -595,6 +595,10 @@ fn reply(result: Result<Value, Error>) -> Response {
             );
         }
         Error::Reason(status, reason) | Error::RetryAfter(status, reason, _) => (status, reason),
+        Error::RequestBody { path, reason: "not_independent", .. } => {
+            let problem = json!({"path":path,"reason":"not_independent"});
+            return private((StatusCode::CONFLICT, Json(json!({"error":"not_independent","problems":[problem]}))).into_response());
+        }
         Error::RequestBody { path, reason, expected } => {
             let fix = match reason {
                 "missing_field" => "Supply this required field.",
@@ -686,7 +690,17 @@ fn frame(
     let (name, position) = match notice {
         Notice::Live => ("live", None),
         Notice::Capacity => ("capacity", None),
-        Notice::Changed(seq) => ("changed", Some(seq)),
+        Notice::Changed(seq, hints) => {
+            let event = axum::response::sse::Event::default().event("changed");
+            let event = if !hints.is_empty()
+                && let Ok(id) = serde_json::to_string(&hints)
+            {
+                event.id(id)
+            } else {
+                event
+            };
+            return event.data(String::from(seq));
+        }
         Notice::Progress(seq) => ("progress", Some(seq)),
         Notice::Gap(seq) => ("gap", seq),
         Notice::Refused => ("refused", None),
@@ -741,6 +755,24 @@ mod tests {
     use guild_client::contract::common::Sequence;
 
     #[tokio::test]
+    async fn role_conflict_preserves_status_and_field() {
+        let response = reply(Err(Error::RequestBody {
+            path: "/roles/review_id".into(),
+            reason: "not_independent",
+            expected: Value::Null,
+        }));
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"error":"not_independent","problems":[
+                {"path":"/roles/review_id","reason":"not_independent"}]})
+        );
+    }
+
+    #[tokio::test]
     async fn human_plan_errors_match_tools_and_never_echo_input() {
         let body = json!({"version":1,"digest":"test","plan":{
             "name":"Test","key_prefix":"TEST","goal":"Go","coordinator":"lead",
@@ -785,7 +817,7 @@ mod tests {
         let notices = [
             Notice::Live,
             Notice::Capacity,
-            Notice::Changed(Sequence::new(5).unwrap()),
+            Notice::Changed(Sequence::new(5).unwrap(), Vec::new()),
             Notice::Progress(Sequence::new(6).unwrap()),
             Notice::Gap(Sequence::new(8)),
             Notice::Gap(None),

@@ -45,7 +45,12 @@ fn identify(
     }
     match &ask.body {
         AskBody::Decision { options, .. } => row["options"] = json!(options),
-        AskBody::Question { choices, .. } => {
+        AskBody::Question {
+            choices, closed, ..
+        } => {
+            if *closed {
+                row["closed"] = json!(true);
+            }
             *partial |= choices.len() > 10;
             row["choices"] = json!(
                 choices
@@ -293,7 +298,7 @@ pub(crate) async fn list(
     } else if pos.incomplete {
         "Report the incomplete read. Never infer a unique match or an empty inbox."
     } else if can_answer {
-        "List what waits and the choices. For a requested answer with one clear match call workspace_answer with its IDs, kind and revision for confirmation here. Never send the person to a page for this."
+        "List what waits and the choices. For a closed question use only an exact choice. For a requested answer with one clear match call workspace_answer with its IDs, kind and revision for confirmation here. Never send the person to a page for this."
     } else {
         "For a requested answer with one clear match say in one sentence that chat answers are unavailable and give its answer_url."
     };

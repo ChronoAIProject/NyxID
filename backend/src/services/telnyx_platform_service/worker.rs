@@ -22,6 +22,8 @@ impl Drop for SecretTarget {
 }
 
 pub(super) struct Exchange {
+    // The detached worker does not inherit the caller's task locals.
+    pub program: bool,
     pub db: Database,
     pub billing: Arc<BillingService>,
     pub target: SecretTarget,
@@ -124,7 +126,13 @@ impl Exchange {
             *rejected = Some(error);
             return Err(invalid("authority rejected before dispatch"));
         }
-        managed::admit_dispatch(&self.db, &self.handle).await?;
+        if let Err(error) = managed::admit_dispatch(&self.db, &self.handle).await {
+            if self.program {
+                *rejected = Some(error);
+                return Err(invalid("managed reservation rejected before dispatch"));
+            }
+            return Err(error);
+        }
         #[cfg(test)]
         if let Some(pause) = self.hooks.as_ref().and_then(|h| h.admitted.as_ref()) {
             pause.wait().await;
@@ -166,6 +174,19 @@ impl Exchange {
             Err(ForwardRequestError::PreDispatchRejected(error)) => {
                 *rejected = Some(error);
                 return Err(invalid("authority rejected before dispatch"));
+            }
+            Err(
+                ForwardRequestError::Preparation(error)
+                | ForwardRequestError::TokenExchangeRejected(error),
+            ) if self.program => {
+                *rejected = Some(error);
+                return Err(invalid("request rejected before dispatch"));
+            }
+            Err(ForwardRequestError::Transport(error))
+                if self.program && (error.is_builder() || error.is_connect()) =>
+            {
+                *rejected = Some(invalid("provider unreachable before dispatch"));
+                return Err(invalid("provider unreachable before dispatch"));
             }
             Err(_) => return Err(invalid("provider outcome is pending")),
         };

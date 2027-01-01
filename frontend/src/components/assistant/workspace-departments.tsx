@@ -159,7 +159,7 @@ export function DepartmentDialog({ board, original, archive, departments, agents
   const choices = new Set(initial);
   const archived = new Set<string>();
   for (const a of agents.rows) {
-    if (a.state === "active" || a.state === "paused") choices.add(a.id);
+    if (!a.supports?.includes("commands") && (a.state === "active" || a.state === "paused")) choices.add(a.id);
     else archived.add(a.id);
   }
   const roster = [...choices];

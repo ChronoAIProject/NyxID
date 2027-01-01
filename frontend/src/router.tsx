@@ -928,12 +928,22 @@ const assistantWorkspacesRoute = createRoute({
   getParentRoute: () => assistantLayout,
   beforeLoad: standaloneAuthBeforeLoad,
   validateSearch: withAccountPanelSearch((search: Record<string, unknown>): {
-    workspace?: string; recurring?: string; item?: string; ask?: string; comment?: string; map?: "team" | "work"; tree?: true; activity?: 1; board?: 1; settings?: 1; chat?: string;
+    workspace?: string; recurring?: string; item?: string; ask?: string; comment?: string; map?: "team" | "work"; tree?: true; activity?: 1; workflows?: 1; step?: string; example?: "all_good" | "changes_once"; run?: string; contract?: string; version?: number; builtin?: string; board?: 1; settings?: 1; chat?: string;
   } => ({
     ...(typeof search.chat === "string" && workspaceChatSearch(search.chat) ? { chat: search.chat } : {}),
     ...(typeof search.comment === "string" ? { comment: search.comment } : {}),
     ...(typeof search.ask === "string" ? { ask: search.ask } : {}),
     ...(typeof search.recurring === "string" ? { recurring: search.recurring } : {}),
+    ...(search.workflows === 1 ? {
+      workflows: 1 as const,
+      ...(typeof search.step === "string" && /^[^\p{Cc}\p{Bidi_Control}]{1,256}$/u.test(search.step) ? { step: search.step } : {}),
+      ...(search.example === "all_good" || search.example === "changes_once" ? { example: search.example } : {}),
+      ...(typeof search.run === "string" && /^wrk_[0-7][0-9a-hjkmnp-tv-z]{25}$/.test(search.run) ? { run: search.run } : {}),
+      ...(typeof search.contract === "string" && /^ctr_[0-7][0-9a-hjkmnp-tv-z]{25}$/.test(search.contract)
+          ? { contract: search.contract, ...(typeof search.version === "number" && Number.isSafeInteger(search.version) &&
+            search.version >= 1 && search.version <= 4294967295 ? { version: search.version } : {}) }
+          : !search.run && typeof search.builtin === "string" && /^[a-z0-9_-]{1,64}$/.test(search.builtin) ? { builtin: search.builtin } : {}),
+    } : {}),
     ...(search.activity === 1 ? { activity: 1 as const } : {}),
     ...(search.settings === 1 ? { settings: 1 as const } : {}),
     ...(search.board === 1 ? { board: 1 as const } : {}),

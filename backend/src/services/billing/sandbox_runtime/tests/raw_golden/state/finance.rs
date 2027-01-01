@@ -105,6 +105,7 @@ pub(super) async fn configure(f: &Fixture, config: &mut AppConfig, case_id: &str
 }
 
 async fn install_policy(f: &Fixture, setup: &Value) {
+    crate::services::billing::sandbox_runtime::tests::select_payer(f).await;
     ready_test_replica(&f.db).await;
     let at = setup["effective_at_ms"]
         .as_str()

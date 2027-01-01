@@ -7,6 +7,7 @@ import {
   useSandboxBillingSettings,
   useUpdateSandboxBillingSettings,
 } from "@/hooks/use-sandbox-billing-settings";
+import { useAdminOAuthClients } from "@/hooks/use-admin-oauth-clients";
 import { useServiceAccounts } from "@/hooks/use-service-accounts";
 import {
   sandboxProducerFormSchema,
@@ -16,6 +17,7 @@ import {
 import {
   Form,
   FormControl,
+  FormDescription,
   FormField,
   FormItem,
   FormLabel,
@@ -61,19 +63,44 @@ export function SandboxBillingSettings({
   );
 }
 
+function formValues(settings: Settings): SandboxProducerForm {
+  return {
+    producer: settings.authorized_producer_service_account_id ?? "",
+    receiver: settings.standing_receiver_client_id ?? "",
+    limit: settings.standing_low_limit_credits ?? "",
+  };
+}
+
 function ProducerEditor({ settings }: { readonly settings: Settings }) {
   useUiTranslation();
   const [revision, setRevision] = useState(settings.revision);
   const [search, setSearch] = useState("");
   const accounts = useServiceAccounts(1, 100, search || undefined);
+  const [receiverSearch, setReceiverSearch] = useState("");
+  const clients = useAdminOAuthClients({
+    page: 1,
+    per_page: 100,
+    sort: "client_name",
+    is_active: true,
+    search: receiverSearch || undefined,
+  });
+  const receivers = (clients.data?.clients ?? []).filter(
+    (client) => client.is_active && client.identity_event_url,
+  );
   const mutation = useUpdateSandboxBillingSettings(settings.service_id);
   const form = useAppForm<SandboxProducerForm>({
     resolver: zodResolver(sandboxProducerFormSchema),
-    defaultValues: {
-      producer: settings.authorized_producer_service_account_id ?? "",
-    },
+    mode: "onChange",
+    defaultValues: formValues(settings),
   });
   const selected = form.watch("producer");
+  const receiver = form.watch("receiver");
+  const limit = form.watch("limit");
+  const draftValid = sandboxProducerFormSchema.safeParse({
+    producer: selected,
+    receiver,
+    limit,
+  }).success;
   const eligible = (accounts.data?.service_accounts ?? []).filter((account) => {
     const scopes = account.allowed_scopes.split(/\s+/);
     const paidWindows = scopes.includes("billing:sandbox:write");
@@ -87,24 +114,33 @@ function ProducerEditor({ settings }: { readonly settings: Settings }) {
       (paidWindows || rawEvidence)
     );
   });
+  const producer = eligible.find((account) => account.id === selected);
+  const missingReadScope =
+    !!receiver && !!producer &&
+    !producer.allowed_scopes.split(/\s+/).includes("billing:sandbox-usage:read");
   const stale = revision !== settings.revision;
   async function save(value: SandboxProducerForm) {
+    if (missingReadScope) return;
     try {
       const saved = await mutation.mutateAsync({
         authorized_producer_service_account_id: value.producer || null,
+        ...(value.receiver !== (settings.standing_receiver_client_id ?? "") && {
+          standing_receiver_client_id: value.receiver || null,
+        }),
+        ...(value.limit !== (settings.standing_low_limit_credits ?? "") && {
+          standing_low_limit_credits: value.limit || null,
+        }),
         expected_revision: revision,
       });
       setRevision(saved.revision);
-      form.reset({
-        producer: saved.authorized_producer_service_account_id ?? "",
-      });
-      toast.success(translateUi("Sandbox billing producer saved"));
+      form.reset(formValues(saved));
+      toast.success(translateUi("Sandbox billing settings saved"));
     } catch (error) {
       form.setError("root", {
         message:
           error instanceof Error
             ? error.message
-            : "Could not save Sandbox settings",
+            : translateUi("Could not save Sandbox settings."),
       });
     }
   }
@@ -115,9 +151,7 @@ function ProducerEditor({ settings }: { readonly settings: Settings }) {
           <StaleFormNotice
             onReload={() => {
               setRevision(settings.revision);
-              form.reset({
-                producer: settings.authorized_producer_service_account_id ?? "",
-              });
+              form.reset(formValues(settings));
             }}
           />
         )}
@@ -152,7 +186,9 @@ function ProducerEditor({ settings }: { readonly settings: Settings }) {
                   ))}
                 </NativeSelect>
               </FormControl>
-              <FormMessage />
+              <FormMessage>
+                {missingReadScope && translateUi("Choose a producer with billing:sandbox-usage:read.")}
+              </FormMessage>
             </FormItem>
           )}
         />
@@ -166,6 +202,68 @@ function ProducerEditor({ settings }: { readonly settings: Settings }) {
           </p>
         )}
         <p className="text-13 text-muted-foreground">{translateUi("Active General accounts qualify with billing:sandbox:write for paid windows or with both billing:sandbox-usage:read and billing:sandbox-usage:write for raw evidence. Each API requires its own scope on the token and live account. Saving restricts account and credential management to platform admins. When unset, Sandbox billing requests are refused. Submit evidence for funded windows before replacing the producer. Rotate its credentials to keep the same identity.")}</p>
+        <Label htmlFor="sandbox-receiver-search">
+          {translateUi("Search OAuth clients for a receiver")}
+        </Label>
+        <Input
+          id="sandbox-receiver-search"
+          value={receiverSearch}
+          onChange={(event) => setReceiverSearch(event.target.value)}
+          placeholder={translateUi("Search by name")}
+        />
+        <FormField
+          control={form.control}
+          name="receiver"
+          rules={{ deps: ["producer", "limit"] }}
+          render={({ field }) => (
+            <FormItem>
+              <FormLabel>{translateUi("Credit standing receiver")}</FormLabel>
+              <FormControl>
+                <NativeSelect {...field}>
+                  <option value="">{translateUi("Not configured")}</option>
+                  {receiver && !receivers.some((client) => client.id === receiver) && (
+                    <option value={receiver}>
+                      {receiver}{translateUi(" (current selection)")}
+                    </option>
+                  )}
+                  {receivers.map((client) => (
+                    <option key={client.id} value={client.id}>
+                      {client.client_name} ({client.id})
+                    </option>
+                  ))}
+                </NativeSelect>
+              </FormControl>
+              <FormDescription>
+                {translateUi("Only this OAuth client receives credit standing changes. Leave it unset to disable standing checks and notifications. The producer needs billing:sandbox-usage:read.")}
+              </FormDescription>
+              <FormMessage />
+            </FormItem>
+          )}
+        />
+        {clients.isError && (
+          <p role="alert" className="text-13 text-destructive">
+            {translateUi("Could not load credit standing receivers.")}{" "}
+            <Button type="button" variant="outline" onClick={() => void clients.refetch()}>
+              {translateUi("Retry")}
+            </Button>
+          </p>
+        )}
+        <FormField
+          control={form.control}
+          name="limit"
+          render={({ field }) => (
+            <FormItem>
+              <FormLabel>{translateUi("Low credit limit (credits)")}</FormLabel>
+              <FormControl>
+                <Input {...field} inputMode="decimal" autoComplete="off" />
+              </FormControl>
+              <FormDescription>
+                {translateUi("Set a positive limit when selecting a receiver. Low credit starts at this limit or the last hour’s spending, whichever is higher. A grant about to expire can also trigger it.")}
+              </FormDescription>
+              <FormMessage />
+            </FormItem>
+          )}
+        />
         {form.formState.errors.root && (
           <p role="alert" className="text-13 text-destructive">
             {form.formState.errors.root.message}
@@ -176,12 +274,14 @@ function ProducerEditor({ settings }: { readonly settings: Settings }) {
           type="submit"
           disabled={
             !form.formState.isDirty ||
+            !draftValid ||
+            missingReadScope ||
             mutation.isPending ||
             stale ||
             accounts.isError
           }
         >
-          {mutation.isPending ? translateUi("Saving…") : translateUi("Save Sandbox producer")}
+          {mutation.isPending ? translateUi("Saving…") : translateUi("Save Sandbox settings")}
         </Button>
       </form>
     </Form>
