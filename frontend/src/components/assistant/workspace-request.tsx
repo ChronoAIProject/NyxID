@@ -31,7 +31,13 @@ function reviewWarning(entry: SetupEntry, number: number) {
   } else if (unreadable?.includes("runtime")) {
     messages.push(t("Could not read computer {{id}} for request {{number}}.", { id: computer, number }));
   }
-  if (unreadable?.includes("department")) {
+  if (unreadable?.includes("agent")) messages.push(t("Could not read an agent for request {{number}}.", { number }));
+  if (unreadable?.includes("member")) messages.push(t("Could not read a member for request {{number}}.", { number }));
+  if (unreadable?.includes("trigger")) messages.push(t("Could not review schedule {{id}}.", { id: entry.trigger_id }));
+  if (unreadable?.includes("key")) messages.push(t("Could not verify your agent key for request {{number}}.", { number }));
+  if (unreadable?.includes("department") && !entry.department_id) {
+    messages.push(t("Could not read a department for request {{number}}.", { number }));
+  } else if (unreadable?.includes("department")) {
     messages.push(t("Could not read department {{id}} for request {{number}}.", { id: entry.department_id, number }));
   }
   return messages.join("\n");
@@ -46,7 +52,9 @@ function failure({ reason_code, requests }: WorkspaceRequest) {
     case "selection_unavailable": return t("This specialist or workspace is no longer available for sharing.");
     case "registration_refused": return t("The workspace did not accept this change.");
     case "request_refused": return t("The workspace refused a request.");
-    case "revision_changed": return t("The department has changed since the request was made.");
+    case "revision_changed": return requests.some(e => e.operation === "updateWorkspace" || e.operation === "updateTrigger")
+      ? t("A workspace, department or schedule has changed since the request was made.")
+      : t("The department has changed since the request was made.");
     case "outcome_unknown": return t("NyxID could not confirm the outcome. Check the workspace before trying again.");
   }
 }
@@ -128,7 +136,9 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
           : t("The agent key {{name}} is asking for these changes.", { name: requester.name })}
       </p>
       {compact && waiting && !sharing && <div className="mt-2 space-y-1 type-secondary text-muted-foreground">
-        <p>{t("Setup starts no work. Personal agents use their owner’s credits. The workspace owner pays for workspace agents.")}</p>
+        <p>{requests.some(e => e.operation === "createTrigger" || e.operation === "updateTrigger")
+          ? t("Schedules can start work automatically. Personal agents use their owner’s credits. The workspace owner pays for workspace agents.")
+          : t("Setup starts no work. Personal agents use their owner’s credits. The workspace owner pays for workspace agents.")}</p>
         <p>{t("The requester can read the outcome and each response, including any new signing secret.")}</p>
       </div>}
       <div role="status" className={`${compact ? "mt-3" : "mt-4"} flex flex-wrap items-center gap-x-4 gap-y-1 type-body`}>

@@ -1,10 +1,16 @@
 import type { ReactNode } from "react";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import type { SetupEntry as Entry } from "@/schemas/workspace-request";
+import { assignmentLabels } from "@/lib/assistant/nyxbot-labels";
+import { describeSchedule, localStart } from "./workspace-recurrence";
 import { ASSISTANT_BOX } from "./ui/surfaces";
 
 function operation(entry: Entry) {
   switch (entry.operation) {
+    case "updateWorkspace": return t("Change workspace settings.");
+    case "createTrigger": return t("Schedule recurring work.");
+    case "updateTrigger": return t("Change this schedule.");
+    case "createAgent": return t("Register an agent that signs in by itself.");
     case "createRuntime": return t("Register a computer.");
     case "rotateRuntimeSecret": return t("Replace this computer’s signing secret.");
     case "putConnection": return entry.runtime?.source === "new"
@@ -137,6 +143,108 @@ function BodyField({ name, value }: { name: string; value: unknown }) {
   }
 }
 
+function Schedule({ value }: { value: unknown }) {
+  if (!isRecord(value) || value.type !== "schedule" || typeof value.cron !== "string" || typeof value.time_zone !== "string") {
+    return raw(value);
+  }
+  const { cron, time_zone, missed = "skip", overlap = "skip", ...rest } = value;
+  return <>
+    <p>{describeSchedule(cron)} · <bdi>{time_zone}</bdi></p>
+    <p>{overlap === "allow" ? t("A new item can start while the previous one is open.")
+      : overlap === "skip" ? t("Skip the next start if the previous item is still open.") : raw(overlap)}</p>
+    <p>{missed === "fire_once" ? t("Catch up once after a missed start.")
+      : missed === "skip" ? t("Skip missed starts.") : raw(missed)}</p>
+    {Object.entries(rest).filter(([key]) => key !== "type").map(([key, item]) =>
+      <p key={key}><bdi>{key}</bdi> · {raw(item)}</p>)}
+  </>;
+}
+
+function Work({ value, names }: { value: unknown; names: Pick<Entry, "assignee_name" | "department_name"> }) {
+  if (!isRecord(value)) return raw(value);
+  const { title, goal, assignee, department_id, ...rest } = value;
+  return <>
+    <p className="type-body-strong"><bdi>{raw(title)}</bdi></p>
+    <p dir="auto">{raw(goal)}</p>
+    {department_id !== undefined && <p>{t("Department")} · {target(names.department_name, raw(department_id))}</p>}
+    {assignee !== undefined && <p>{t("Assigned to")} · {target(names.assignee_name, party(assignee))}</p>}
+    {assignee === undefined && department_id === undefined && <p>{t("The coordinator assigns the work.")}</p>}
+    {Object.entries(rest).map(([key, item]) => <p key={key}><bdi>{key}</bdi> · {raw(item)}</p>)}
+  </>;
+}
+
+function ScheduleFields({ entry }: { entry: Entry }) {
+  const { body, current, trigger_name, trigger_id, next_start } = entry;
+  const { name, enabled, source, template, ...rest } = body;
+  const active = enabled ?? current?.enabled ?? (entry.operation === "createTrigger" ? true : undefined);
+  const state = (value: unknown) => value === true ? t("On") : value === false ? t("Off") : raw(value);
+  return <>
+    {trigger_id && <Field label={t("Schedule")}>{target(trigger_name, trigger_id)}</Field>}
+    {name !== undefined && <Field label={t("Name")}>{trigger_name
+      ? t("From {{before}} to {{after}}", { before: trigger_name, after: raw(name) }) : raw(name)}</Field>}
+    {active !== undefined && <Field label={t("State")}>{current && enabled !== undefined
+      ? t("From {{before}} to {{after}}", { before: state(current.enabled), after: state(enabled) }) : state(active)}</Field>}
+    {current && source !== undefined && <Field label={t("Current schedule")}><Schedule value={current.source} /></Field>}
+    {(source !== undefined || current) && <Field label={current && source !== undefined ? t("New schedule") : t("Schedule")}>
+      <Schedule value={source ?? current?.source} />
+    </Field>}
+    {next_start && <Field label={t("Next start in your time zone")}><time dateTime={next_start}>{localStart(next_start)}</time></Field>}
+    {current && template !== undefined && <Field label={t("Current work")}><Work value={current.template} names={current} /></Field>}
+    {(template !== undefined || current) && <Field label={current && template !== undefined ? t("New work") : t("Work")}>
+      <Work value={template ?? current?.template} names={template === undefined && current ? current : entry} />
+    </Field>}
+    {Object.entries(rest).map(([key, item]) => <Field key={key} label={key}>{raw(item)}</Field>)}
+  </>;
+}
+
+function AgentFields({ entry }: { entry: Entry }) {
+  const { agent, key_id, ...extra } = entry.body;
+  if (!isRecord(agent)) return <Field label={t("Agent")}>{raw(entry.body)}</Field>;
+  const { access = "owner", scopes = ["work_perform"], owner, ...other } = agent;
+  const labels = assignmentLabels();
+  return <>
+    <Field label={t("Signs in with this agent key")}>{target(entry.key_name, raw(key_id))}</Field>
+    <Field label={t("Owner")}>{isRecord(owner) && owner.type === "person" && Object.keys(owner).length === 2
+      ? target(t("You"), raw(owner.id)) : raw(owner)}</Field>
+    <Field label={t("Who can assign work")}>{access === "owner" || access === "workspace" || access === "department"
+      ? labels[access] : raw(access)}</Field>
+    <BodyField name="scopes" value={scopes} />
+    {Object.entries(other).map(([key, item]) => <BodyField key={key} name={key} value={item} />)}
+    {Object.entries(extra).map(([key, item]) => <Field key={key} label={key}>{raw(item)}</Field>)}
+  </>;
+}
+
+function WorkspaceFields({ entry }: { entry: Entry }) {
+  const { coordinator_name: name, current_coordinator_name: previous, current_limits, default_limits } = entry;
+  const { coordinator, coordinator_reads_all, limits, ...extra } = entry.body;
+  return <>
+    {entry.current_coordinator && <Field label={t("Current coordinator")}>{target(previous, entry.current_coordinator)}</Field>}
+    {coordinator !== undefined && <Field label={t("Coordinator")}>
+      {coordinator === null ? t("The workspace will have no coordinator.") : <>
+        {name && <p>{previous ? t("{{name}} replaces {{previous}} as coordinator and can read all work in this workspace.", { name, previous })
+          : t("{{name}} will coordinate the team and can read all work in this workspace.", { name })}</p>}
+        <bdi>{raw(coordinator)}</bdi>
+        {coordinator_reads_all === true && <p>{t("The coordinator and the service that runs it can read all work in this workspace.")}</p>}
+      </>}
+    </Field>}
+    {isRecord(limits) && Object.entries(limits).map(([key, limit]) => {
+      const before = current_limits?.[key];
+      return <Field key={key} label={limitLabel(key)}>{before === undefined ? raw(limit) : default_limits?.includes(key)
+        ? t("From {{before}} (default) to {{after}}", { before, after: raw(limit) })
+        : t("From {{before}} to {{after}}", { before, after: raw(limit) })}</Field>;
+    })}
+    {Object.entries(extra).map(([key, item]) => <Field key={key} label={key}>{raw(item)}</Field>)}
+  </>;
+}
+
+function Body({ entry }: { entry: Entry }) {
+  switch (entry.operation) {
+    case "updateWorkspace": return <WorkspaceFields entry={entry} />;
+    case "createAgent": return <AgentFields entry={entry} />;
+    case "createTrigger": case "updateTrigger": return <ScheduleFields entry={entry} />;
+    default: return Object.entries(fields(entry)).map(([name, value]) => <BodyField key={name} name={name} value={value} />);
+  }
+}
+
 export function RequestEntry({ entry, number, warning, compact }: { entry: Entry; number: number; warning?: string; compact?: boolean }) {
   const { runtime, runtime_id, workspace_id, department_id, department_name, revision, current_revision } = entry;
   const status = {
@@ -160,11 +268,11 @@ export function RequestEntry({ entry, number, warning, compact }: { entry: Entry
       {typeof runtime_id === "string" ? <Field label={entry.runtime_name ? t("Computer") : t("Computer ID")}>
         {target(entry.runtime_name, runtime_id)}
       </Field> : runtime_id && <Field label={t("External computer ID")}>{runtime_id.external_id}</Field>}
-      {department_name && <Field label={t("Current department name")}>{department_name}</Field>}
+      {department_id && department_name && <Field label={t("Current department name")}>{department_name}</Field>}
       {department_id && <Field label={t("Department ID")}>{department_id}</Field>}
       {revision && <Field label={t("Requested revision")}>{revision}</Field>}
       {current_revision && <Field label={t("Current revision")}>{current_revision}</Field>}
-      {Object.entries(fields(entry)).map(([name, value]) => <BodyField key={name} name={name} value={value} />)}
+      <Body entry={entry} />
     </dl>
   </article>;
 }

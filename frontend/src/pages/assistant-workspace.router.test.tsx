@@ -970,7 +970,7 @@ describe("workspace setup requests", () => {
     expect(approve()).toBeNull();
   });
 
-  it("shows all five operations in order with full instructions, push address and permissions", async () => {
+  it("shows the original five operations in order with full instructions, push address and permissions", async () => {
     const url = "https://push.example/" + "a".repeat(600) + "?queue=one&group=two";
     const instructions = "Read the whole text.\n" + "x".repeat(10_000) + " End.";
     review.requests = [
@@ -1106,6 +1106,13 @@ describe("workspace setup requests", () => {
 
   it.each<[string, (typeof review.requests)[number], RegExp]>([
     ["missing computer", { ...connection, runtime: { source: "missing" }, unreadable: ["runtime"] }, /desk isn’t registered yet.*can’t approve/i],
+    ["missing agent", { operation: "updateWorkspace", status: "not_sent", workspace_id: "team", revision: 2,
+      body: { coordinator: "editor", coordinator_reads_all: true }, unreadable: ["agent"] }, /Could not read an agent for request 2/],
+    ["missing schedule", { operation: "updateTrigger", status: "not_sent", workspace_id: "team", trigger_id: "daily",
+      revision: 2, body: { enabled: true }, unreadable: ["trigger"] }, /Could not review schedule daily/],
+    ["missing agent key", { operation: "createAgent", status: "not_sent", workspace_id: "team",
+      body: { key_id: "key", agent: { name: "Reporter", owner: { type: "person", id: "me" } } },
+      unreadable: ["key"] }, /Could not verify your agent key for request 2/],
     ["missing digest", computer, /can’t approve/i],
   ])("blocks approval for a %s but still allows decline", async (reason, entry, message) => {
     review.requests = [computer, entry];

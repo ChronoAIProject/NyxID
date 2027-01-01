@@ -29,7 +29,7 @@ it("accepts reviewed names and only the known unreadable targets", () => {
   ] };
   expect(workspaceRequest.parse(ready)).toEqual(ready);
   expect(workspaceRequest.parse(blocked)).toEqual(blocked);
-  for (const extra of [{ workspace_name: 1 }, { runtime_name: null }, { unreadable: "runtime" }, { unreadable: ["agent"] }]) {
+  for (const extra of [{ workspace_name: 1 }, { runtime_name: null }, { unreadable: "runtime" }, { unreadable: ["future"] }]) {
     expect(workspaceRequest.safeParse({ ...review, requests: [{ ...connection, ...extra }] }).success).toBe(false);
   }
 });

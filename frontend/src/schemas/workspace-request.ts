@@ -9,7 +9,8 @@ const runtime = z.discriminatedUnion("source", [
 ]);
 
 const entry = z.strictObject({
-  operation: z.enum(["createRuntime", "rotateRuntimeSecret", "putConnection", "createDepartment", "updateDepartment"]),
+  operation: z.enum(["createRuntime", "rotateRuntimeSecret", "putConnection", "createDepartment", "updateDepartment",
+    "updateWorkspace", "createTrigger", "updateTrigger", "createAgent"]),
   workspace_id: z.string().optional(),
   workspace_name: z.string().optional(),
   runtime_id: z.union([z.string(), z.strictObject({ external_id: z.string() })]).optional(),
@@ -19,7 +20,24 @@ const entry = z.strictObject({
   department_name: z.string().optional(),
   revision: z.number().int().positive().optional(),
   current_revision: z.number().int().positive().optional(),
-  unreadable: z.array(z.enum(["workspace", "runtime", "department"])).max(3).optional(),
+  coordinator_name: z.string().optional(),
+  current_coordinator: z.string().optional(),
+  current_coordinator_name: z.string().optional(),
+  current_limits: z.record(z.string(), z.number().int()).optional(),
+  default_limits: z.array(z.string()).optional(),
+  trigger_id: z.string().optional(),
+  trigger_name: z.string().optional(),
+  assignee_name: z.string().optional(),
+  next_start: z.iso.datetime().optional(),
+  current: z.strictObject({
+    enabled: z.boolean(),
+    source: z.record(z.string(), z.unknown()),
+    template: z.record(z.string(), z.unknown()),
+    assignee_name: z.string().optional(),
+    department_name: z.string().optional(),
+  }).optional(),
+  key_name: z.string().optional(),
+  unreadable: z.array(z.enum(["workspace", "runtime", "department", "agent", "trigger", "key", "member"])).max(7).optional(),
   body: z.record(z.string(), z.unknown()),
   status: z.enum(["not_sent", "in_progress", "sent", "refused", "outcome_unknown"]),
 });

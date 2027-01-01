@@ -1517,18 +1517,29 @@ The page shows permissions in words, push addresses and instructions in
 full, and unfamiliar fields by name with their original values. It receives
 no signing secrets or workspace responses.
 
+A coordinator change names the agent and explains that it and the service
+that runs it can read all work in the workspace. Removal leaves the
+workspace without a coordinator. Each workspace limit shows the current
+and proposed values and marks a default. A schedule shows the time and
+zone, the next start in the person's own zone from the server instant,
+the title, goal and recipient. Show the current and proposed settings on
+a change, including whether the schedule will run. For an agent that signs
+in by itself, show its name, description, key name, access and permissions.
+
 Department limits use readable labels with units for time and spending.
 Creating a department without a simultaneous run limit shows the default
 of 10. An update shows only the changes requested, including explicit
 `null` values that remove limits.
 
 While the request waits, **Approve** and **Decline** apply to the entire
-list. Waiting requests expire after 24 hours. If a workspace, computer or
-department cannot be read, the affected request identifies each unreadable
-target by ID. A missing registration shows the external computer ID.
+list. Waiting requests expire after 24 hours. If a workspace, computer,
+department, agent, member, schedule or key cannot be read, the affected
+request names the kind of target and shows its ID when available.
+A missing registration shows the external computer ID.
 In either case, or whenever the review has no digest, the page offers
-**Reload** and **Decline** only. A confirmed change to a department’s
-revision ends the request as **Failed** with neither decision available.
+**Reload** and **Decline** only. A confirmed change to a workspace,
+schedule or department revision ends the request as **Failed** with
+neither decision available.
 
 Approval sends the digest of the visible review. Both buttons stay disabled
 while the decision is in flight. A changed review loads again and needs a
