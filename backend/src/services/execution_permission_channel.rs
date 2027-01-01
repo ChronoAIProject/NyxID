@@ -442,7 +442,10 @@ async fn validate_inner(
         .chain(std::iter::once(c.route_api_key_id.as_str()))
         .chain(c.agent_api_key_id.as_deref())
     {
-        let _:Document=load(db,tx,"api_keys",doc!{"_id":key,"user_id":&s.actor_user_id,"is_active":true,"$or":[{"expires_at":null},{"expires_at":{"$gt":bson::DateTime::now()}}]},fence).await?;
+        let row:Document=load(db,tx,"api_keys",doc!{"_id":key,"user_id":&s.actor_user_id,"is_active":true,"$or":[{"expires_at":null},{"expires_at":{"$gt":bson::DateTime::now()}}]},fence).await?;
+        if !crate::services::key_service::client_keys::allowed(db, &row, Some(&mut *tx)).await? {
+            return Err(refused());
+        }
     }
     Ok(r)
 }

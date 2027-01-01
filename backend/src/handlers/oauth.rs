@@ -3634,12 +3634,17 @@ struct DirectoryAnswer {
     role: Option<&'static str>,
 }
 
+pub(crate) mod client_keys;
+
 pub async fn organization_memberships(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Result<Json<DirectoryRequest>, JsonRejection>,
 ) -> Response {
-    let mut response = directory_response(&state, &headers, body).await;
+    no_store(directory_response(&state, &headers, body).await)
+}
+
+fn no_store(mut response: Response) -> Response {
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
@@ -3657,24 +3662,26 @@ fn invalid_client() -> Response {
         .into_response()
 }
 
-async fn directory_response(
+fn error(status: StatusCode, code: &'static str) -> Response {
+    (status, Json(serde_json::json!({"error":code}))).into_response()
+}
+
+fn unavailable() -> Response {
+    error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
+}
+
+async fn confidential_client(
     state: &AppState,
     headers: &HeaderMap,
-    body: Result<Json<DirectoryRequest>, JsonRejection>,
-) -> Response {
-    let error = |status, code: &'static str| {
-        (status, Json(serde_json::json!({"error":code}))).into_response()
-    };
-    let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
-    let invalid = || error(StatusCode::BAD_REQUEST, "invalid_request");
+) -> Result<crate::models::oauth_client::OauthClient, Response> {
     let Ok(Some((id, secret))) = parse_basic_client_credentials(headers) else {
-        return invalid_client();
+        return Err(invalid_client());
     };
     if id.is_empty()
         || secret.is_empty()
         || headers.get_all(header::AUTHORIZATION).iter().count() != 1
     {
-        return invalid_client();
+        return Err(invalid_client());
     }
     let client = match tokio::time::timeout(
         std::time::Duration::from_secs(3),
@@ -3683,30 +3690,46 @@ async fn directory_response(
     .await
     {
         Ok(Ok(client)) if client.client_type == "confidential" => client,
-        Ok(Ok(_) | Err(AppError::Unauthorized(_))) => return invalid_client(),
-        _ => return unavailable(),
+        Ok(Ok(_) | Err(AppError::Unauthorized(_))) => return Err(invalid_client()),
+        _ => return Err(unavailable()),
     };
-    let permitted = client.organization_directory_enabled
-        || matches!(&body, Ok(Json(request)) if request.asks_only_own_service_accounts(&client));
-    if !permitted {
-        return error(StatusCode::FORBIDDEN, "access_denied");
-    }
-    let limiter = crate::mw::rate_limit::PerKeyRateLimiter::with_db(
-        state.db.clone(),
-        "oauth_organization_memberships",
-        60,
-        1,
-    );
-    match limiter.check_shared_with_retry(&id).await {
+    Ok(client)
+}
+
+async fn limit_client(state: &AppState, id: &str, bucket: &'static str) -> Result<(), Response> {
+    let limiter =
+        crate::mw::rate_limit::PerKeyRateLimiter::with_db(state.db.clone(), bucket, 60, 1);
+    match limiter.check_shared_with_retry(id).await {
         Ok((true, _)) => {}
         Ok((false, delay)) => {
             let mut response = error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
             response
                 .headers_mut()
                 .insert(header::RETRY_AFTER, delay.into());
-            return response;
+            return Err(response);
         }
-        Err(_) => return unavailable(),
+        Err(_) => return Err(unavailable()),
+    }
+    Ok(())
+}
+
+async fn directory_response(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: Result<Json<DirectoryRequest>, JsonRejection>,
+) -> Response {
+    let invalid = || error(StatusCode::BAD_REQUEST, "invalid_request");
+    let client = match confidential_client(state, headers).await {
+        Ok(client) => client,
+        Err(response) => return response,
+    };
+    let permitted = client.organization_directory_enabled
+        || matches!(&body, Ok(Json(request)) if request.asks_only_own_service_accounts(&client));
+    if !permitted {
+        return error(StatusCode::FORBIDDEN, "access_denied");
+    }
+    if let Err(response) = limit_client(state, &client.id, "oauth_organization_memberships").await {
+        return response;
     }
     let Ok(Json(DirectoryRequest {
         checks,
@@ -5197,6 +5220,7 @@ mod tests {
             broker_capability_enabled: false,
             first_party_management: false,
             organization_directory_enabled: false,
+            client_key_renewal_enabled: false,
             identity_event_url: None,
             identity_event_secret_encrypted: None,
             identity_event_generation: None,
@@ -9043,6 +9067,7 @@ mod tests {
                 broker_capability_enabled: false,
                 first_party_management: false,
                 organization_directory_enabled: false,
+                client_key_renewal_enabled: false,
                 identity_event_url: None,
                 identity_event_secret_encrypted: None,
                 identity_event_generation: None,
@@ -9879,6 +9904,7 @@ mod tests {
             broker_capability_enabled: false,
             first_party_management: false,
             organization_directory_enabled: false,
+            client_key_renewal_enabled: false,
             identity_event_url: None,
             identity_event_secret_encrypted: None,
             identity_event_generation: None,

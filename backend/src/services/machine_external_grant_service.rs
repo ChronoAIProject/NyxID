@@ -573,7 +573,9 @@ async fn load_key(
         .session(&mut *session)
         .await?
         .ok_or(AppError::MachineNotAllowed)?;
-    if !key_eligible(&key, user) {
+    if !key_eligible(&key, user)
+        || !super::key_service::client_keys::allowed(db, &key, Some(&mut *session)).await?
+    {
         return Err(AppError::MachineNotAllowed);
     }
     if key_has_chat_binding(db, id, session).await? {
@@ -2042,6 +2044,8 @@ async fn source_status_in_session(
                 {
                     invalid_status(ValidityReason::Expired)
                 } else if !key_eligible(&key, user)
+                    || !super::key_service::client_keys::allowed(db, &key, Some(&mut *session))
+                        .await?
                     || key_has_chat_binding(db, api_key_id, session).await?
                 {
                     invalid_status(ValidityReason::Ineligible)
