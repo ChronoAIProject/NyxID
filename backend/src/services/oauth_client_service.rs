@@ -1637,6 +1637,22 @@ pub async fn admin_update_client(
                     "Client key renewal requires a confidential client with a secret".into(),
                 ));
             }
+            if enabled {
+                if client.client_key_renewal_enabled {
+                    // A concurrent disable must not turn a no-op into an enable.
+                    filter.insert("client_key_renewal_enabled", true);
+                } else {
+                    use super::security_readiness_service as readiness;
+                    readiness::require_serving(db, readiness::CLIENT_KEY_RENEWAL)
+                        .await
+                        .map_err(|e| match e {
+                            AppError::SecurityReadinessUnavailable => AppError::ValidationError(
+                                "Wait until all servers support client key renewal before enabling it.".into(),
+                            ),
+                            other => other,
+                        })?;
+                }
+            }
             filter.insert("client_type", "confidential");
             filter.insert("client_secret_hash", client.client_secret_hash);
             set_doc.insert("client_key_renewal_enabled", enabled);

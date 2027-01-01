@@ -414,13 +414,36 @@ async fn client_key_renewal_is_audited_and_requires_a_confidential_client_and_hu
         f.request("PATCH", &path, &f.oauth, patch.clone()).await.0,
         StatusCode::FORBIDDEN
     );
-    let (status, body) = f.request("PATCH", &path, &f.human, patch).await;
+    use crate::services::security_readiness_service as readiness;
+    readiness::ready_test_replica(&f.db).await;
+    let (status, body) = f.request("PATCH", &path, &f.human, patch.clone()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["client_key_renewal_enabled"], true);
     assert!(f.db.collection::<Document>(crate::models::security_effect_intent::COLLECTION_NAME)
         .find_one(doc!{"event.event_type":"admin_oauth_client_updated","event.event_data.client_id":&app.id,
             "event.event_data.client_key_renewal_enabled":true})
         .await.unwrap().is_some());
+
+    let other = readiness::overlapping_test_replica(&f.db).await;
+    readiness::remove_test_replica_capability(&f.db, &other, readiness::CLIENT_KEY_RENEWAL).await;
+    for change in [patch.clone(), json!({"client_key_renewal_enabled":false})] {
+        assert_eq!(
+            f.request("PATCH", &path, &f.human, change).await.0,
+            StatusCode::OK
+        );
+    }
+    let (status, body) = f.request("PATCH", &path, &f.human, patch).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body.to_string()
+            .contains("all servers support client key renewal")
+    );
+    assert!(
+        !oauth_client_service::get_client(&f.db, &app.id)
+            .await
+            .unwrap()
+            .client_key_renewal_enabled
+    );
     f.db.drop().await.unwrap();
 }
 
