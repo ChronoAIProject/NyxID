@@ -480,7 +480,21 @@ async fn end(db: &Database, tx: &mut ClientSession, key: &ApiKey) -> AppResult<D
     if let Some(t) = ownership(key)?.ended_at {
         return Ok(t);
     }
-    delete_api_key_in_session(db, &key.user_id, &key.id, None, Some(&mut *tx)).await?;
+    if key.is_active {
+        delete_api_key_in_session(db, &key.user_id, &key.id, None, Some(&mut *tx)).await?;
+    } else {
+        // A bulk revocation can switch off the row without completing the
+        // client lifecycle. Finish it without revoking the same source twice.
+        api_key_credential_service::revoke_children_audited(
+            db,
+            &key.id,
+            CredentialRevokedReason::ParentRevoked,
+            Some(&mut *tx),
+        )
+        .await?;
+        finish_deactivation(db, &key.user_id, &key.id, false, tx).await?;
+        clear_deactivated_key_bindings(db, &key.user_id, &key.id, Some(&mut *tx)).await?;
+    }
     let ended = db
         .collection::<ApiKey>(API_KEYS)
         .find_one(doc! {"_id":&key.id})
@@ -572,18 +586,7 @@ async fn deactivate_related(
         tx,
     )
     .await?;
-    crate::services::assistant_agent_credential_service::invalidate_for_key(
-        db,
-        user,
-        id,
-        Some(&mut *tx),
-    )
-    .await?;
-    db.collection::<AgentServiceBinding>(AGENT_BINDINGS)
-        .delete_many(doc! {"api_key_id":id,"user_id":user})
-        .session(tx)
-        .await?;
-    Ok(())
+    clear_deactivated_key_bindings(db, user, id, Some(tx)).await
 }
 
 async fn audit(

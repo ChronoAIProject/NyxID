@@ -943,6 +943,18 @@ async fn delete_api_key_prepared(
             .map_err(key_mutations::map_transaction_error)?
     };
 
+    clear_deactivated_key_bindings(db, user_id, key_id, session).await?;
+    tracing::info!(key_id = %key_id, user_id = %user_id, "API key deactivated");
+
+    Ok(children)
+}
+
+async fn clear_deactivated_key_bindings(
+    db: &mongodb::Database,
+    user_id: &str,
+    key_id: &str,
+    mut session: Option<&mut mongodb::ClientSession>,
+) -> AppResult<()> {
     super::assistant_agent_credential_service::invalidate_for_key(
         db,
         user_id,
@@ -956,9 +968,7 @@ async fn delete_api_key_prepared(
         Some(session) => cleanup.session(session).await?,
         None => cleanup.await?,
     };
-    tracing::info!(key_id = %key_id, user_id = %user_id, "API key deactivated");
-
-    Ok(children)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -162,9 +162,7 @@ fn issued(reply: Reply) -> (String, String) {
     (id, secret)
 }
 
-#[tokio::test]
-async fn renewed_201_carries_scopes_bindings_and_both_rule_members_until_confirm() {
-    let f = Fixture::new().await;
+async fn add_rule_and_binding(f: &Fixture) -> mongodb::Collection<AgentServiceBinding> {
     f.db.collection::<bson::Document>(POLICIES).insert_one(doc!{"_id":"policy","user_id":&f.user,"service_id":&f.service,"rules":[{"api_key_ids":[&f.old.id]}]}).await.unwrap();
     let bindings = f.db.collection::<AgentServiceBinding>(AGENT_BINDINGS);
     bindings
@@ -179,6 +177,13 @@ async fn renewed_201_carries_scopes_bindings_and_both_rule_members_until_confirm
         })
         .await
         .unwrap();
+    bindings
+}
+
+#[tokio::test]
+async fn renewed_201_carries_scopes_bindings_and_both_rule_members_until_confirm() {
+    let f = Fixture::new().await;
+    let bindings = add_rule_and_binding(&f).await;
     let before = f.row(&f.old.id).await;
     let (id, secret) = issued(f.renew(1).await);
     let next = f.row(&id).await;
@@ -554,9 +559,7 @@ async fn first_use_and_replacement_cannot_both_win() {
     f.db.drop().await.unwrap();
 }
 
-#[tokio::test]
-async fn withdrawal_and_renewal_leave_no_client_or_child_key() {
-    let f = Fixture::new().await;
+async fn issue_child(f: &Fixture) -> String {
     let child_id = Uuid::new_v4().to_string();
     let secret = api_key_credential_service::generate_secret();
     let mut tx = transaction_service::begin_journaled(&f.db).await.unwrap();
@@ -573,6 +576,13 @@ async fn withdrawal_and_renewal_leave_no_client_or_child_key() {
     .await
     .unwrap();
     transaction_service::commit(&mut tx).await.unwrap();
+    child_id
+}
+
+#[tokio::test]
+async fn withdrawal_and_renewal_leave_no_client_or_child_key() {
+    let f = Fixture::new().await;
+    let child_id = issue_child(&f).await;
     let (renewed, revoked) = tokio::join!(
         f.renew(1),
         consent_service::revoke_consent(&f.db, &f.user, &f.client.id)
@@ -793,5 +803,52 @@ async fn confirm_after_first_use_and_end_audit_each_change_once() {
     };
     assert!(matches!(f.call(Operation::End(id.clone())).await, Reply::Ended(t) if t == at));
     assert_eq!(f.events(&id, "client_key_ended").await, 1);
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn end_completes_bulk_deactivation_and_returns_one_stable_timestamp() {
+    let f = Fixture::new().await;
+    let bindings = add_rule_and_binding(&f).await;
+    let child_id = issue_child(&f).await;
+    let (pending, _) = issued(f.renew(1).await);
+    key_mutations::update_many(
+        &f.db,
+        doc! {"_id":{"$in":[&f.old.id]}},
+        doc! {"$set":{"is_active":false}},
+        None,
+    )
+    .await
+    .unwrap();
+    let off = f.row(&f.old.id).await;
+    assert!(!off.is_active);
+    assert!(ownership(&off).unwrap().ended_at.is_none());
+
+    let op = || Operation::End(f.old.id.clone());
+    let Reply::Ended(at) = f.call(op()).await else {
+        panic!("expected end after a bulk revocation")
+    };
+    let ended = f.row(&f.old.id).await;
+    assert_eq!(ownership(&ended).unwrap().ended_at, Some(at));
+    assert!(matches!(f.call(op()).await, Reply::Ended(t) if t == at));
+    assert_eq!(f.row(&f.old.id).await.state_version, ended.state_version);
+    assert_eq!(f.events(&f.old.id, "client_key_ended").await, 1);
+    assert_eq!(
+        ownership(&f.row(&pending).await).unwrap().ended_at,
+        Some(at)
+    );
+    f.active(0).await;
+    assert!(f.policy().await.get_bool("disabled").unwrap());
+    assert_eq!(bindings.count_documents(doc! {}).await.unwrap(), 0);
+    let child =
+        f.db.collection::<ApiKeyCredential>(API_KEY_CREDENTIALS)
+            .find_one(doc! {"_id":child_id})
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        child.revoked_reason,
+        Some(CredentialRevokedReason::ParentRevoked)
+    );
     f.db.drop().await.unwrap();
 }
