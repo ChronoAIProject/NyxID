@@ -21,7 +21,8 @@ function phaseLabel(phase: Progress["phase"]) {
   switch (phase) {
     case "sandbox_creation": return t("Creating the Sandbox.");
     case "sandbox_startup": return t("Starting the Sandbox.");
-    case "sandbox_ready": return t("The Sandbox is ready.");
+    // CMA names the step that it works on, not the last one that it finished.
+    case "sandbox_ready": return t("Preparing the Sandbox.");
     case "workspace_creation": return t("Preparing a place in the Sandbox.");
     case "agent_creation": return t("Creating the agent.");
     case "agent_startup": return t("Starting the agent.");

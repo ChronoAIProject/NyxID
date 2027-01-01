@@ -3447,6 +3447,31 @@ it.each(["member", "owner"])("guides a %s through an empty assignment picker wit
   expect(picker.getByRole("button", { name: "Assign work" })).toBeDisabled();
 });
 
+it("keeps the open CMA dialog when the first agent joins the workspace", async () => {
+  role = "owner";
+  const profile = useAuthStore.getState().user!;
+  useAuthStore.setState({ user: { ...profile, capabilities: { ...profile.capabilities!,
+    enabled_features: ["assistant:workspaces", "assistant:guild", "assistant:workspace-cma-agents"],
+  } } });
+  let joined = false;
+  mapResponses(view => {
+    if (view === "work") return { items: [], as_of: position };
+    if (view === "agents") return { items: joined ? [{ ...pixel, owner: person, cma: true }] : [], as_of: position };
+  });
+  const user = userEvent.setup();
+  show();
+  expect(await screen.findByText("No agents in this workspace.")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "CMA agent" }));
+  const dialog = await screen.findByRole("dialog", { name: "CMA agent" });
+  joined = true;
+  await act(async () => { await client.invalidateQueries(); });
+  await waitFor(() => expect(screen.queryByText("No agents in this workspace.")).toBeNull());
+  expect(screen.getByRole("dialog", { name: "CMA agent" })).toBe(dialog);
+  await user.keyboard("{Escape}");
+  const button = await screen.findByRole("button", { name: "CMA agent" });
+  await waitFor(() => expect(button).toHaveFocus());
+});
+
 it.each([true, false])("replaces setup with an account explanation when flags are off (stale flags %s)", async (stale) => {
   role = "admin";
   if (stale) enableSharing();
