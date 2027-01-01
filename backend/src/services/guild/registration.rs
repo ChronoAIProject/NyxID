@@ -1303,6 +1303,9 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             )
             .await?;
         }
+        if row.generation > 0 && (!row.desired || !same_identity) {
+            row.ended_generation = Some(row.generation);
+        }
         row.organization = consent;
         row.generation += 1;
         if let Some(Review::Reconnect(review)) = &change.review {

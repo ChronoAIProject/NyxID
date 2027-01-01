@@ -44,24 +44,42 @@ async fn add_role(state: &AppState, row: &Run, work: &mut Value) -> AppResult<()
     Ok(())
 }
 
-impl ClaimInput {
-    pub(in crate::services::guild) async fn continuation(
-        state: &AppState,
-        row: &Run,
-        text: String,
-    ) -> AppResult<(String, Option<String>)> {
+pub(in crate::services::guild) struct Continuation {
+    prefix: String,
+}
+
+impl Continuation {
+    pub(in crate::services::guild) async fn load(state: &AppState, row: &Run) -> AppResult<Self> {
         let mut work = json!({});
         add_role(state, row, &mut work).await?;
-        if work.get("role_guidance").is_none() {
-            return Ok((text, None));
-        }
-        let input = format!("{ROLE_GUIDANCE}{}\n{text}", json!({"work":work}));
-        if input.len() > limits::MAX_INPUT_BYTES {
-            return Err(invalid());
-        }
-        Ok((input, Some(text)))
+        let prefix = if work.get("role_guidance").is_some() {
+            format!("{ROLE_GUIDANCE}{}\n", json!({"work":work}))
+        } else {
+            String::new()
+        };
+        Ok(Self { prefix })
     }
 
+    pub(in crate::services::guild) fn budget(&self) -> usize {
+        limits::MAX_INPUT_BYTES.saturating_sub(self.prefix.len())
+    }
+
+    pub(in crate::services::guild) fn finish(
+        mut self,
+        text: String,
+    ) -> AppResult<(String, Option<String>)> {
+        if self.prefix.len() + text.len() > limits::MAX_INPUT_BYTES {
+            return Err(invalid());
+        }
+        if self.prefix.is_empty() {
+            return Ok((text, None));
+        }
+        self.prefix.push_str(&text);
+        Ok((self.prefix, Some(text)))
+    }
+}
+
+impl ClaimInput {
     /// No child or card can authorize this path. Admission must consume a
     /// pending result correction on the same live run in its transaction.
     pub(crate) fn correction(&self) -> bool {

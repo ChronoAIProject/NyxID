@@ -283,9 +283,16 @@ pub(in crate::services::guild) async fn resume(
         note.push_str(&format!("These service jobs are still running. Do not submit them again. NyxID will bring their results here. Untrusted job references {}\n", Value::Array(jobs.open)));
     }
     let directory = directory.ok_or_else(invalid)?;
-    let comment_heads = Box::pin(worker::comments::attach(run, &directory, &mut note)).await?;
-    let text = synthesis(&note, results, &mut batches)?;
-    let (text, recorded_input) = worker::ClaimInput::continuation(state, run, text).await?;
+    let input = worker::Continuation::load(state, run).await?;
+    let comment_heads = Box::pin(worker::comments::attach(
+        run,
+        &directory,
+        &mut note,
+        input.budget(),
+    ))
+    .await?;
+    let text = synthesis(&note, results, &mut batches, input.budget())?;
+    let (text, recorded_input) = input.finish(text)?;
     let claim = worker::ClaimInput {
         recorded_input,
         comment_heads,

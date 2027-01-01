@@ -3344,13 +3344,16 @@ does not replace an approval.
 For a personal specialist, include the reviewed private instructions in
 `work.role_guidance` beside `department_guidance`. Use the revision for
 the run's original share across resumes, automatic repeats, corrections and
-child results. This text applies only to that agent's work in that workspace.
+child results. If the share ends and the owner shares the same specialist
+again, a new claim uses the new share's instructions. This text applies
+only to that agent's work in that workspace.
 Private chats and other workspaces do not receive it. Both kinds of
 guidance are subject to NyxID rules and grant no service, operation, tool
 or spending authority.
 Omit private role text from the stored conversation event. Count the
-complete escaped text toward the 96 KiB input limit. Fail an
-oversized input without truncating the instructions.
+complete escaped text, heading and separators toward the 96 KiB input
+limit before shortening child results or omitting a previous answer from
+a correction. Fail an oversized input without truncating the instructions.
 
 From the claim briefing, include answered questions, reviews, routing and
 decisions for the held item in answer order, newest last. Quote the answer

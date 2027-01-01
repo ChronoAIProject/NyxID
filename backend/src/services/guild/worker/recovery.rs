@@ -157,6 +157,11 @@ pub(super) async fn prepare(db: &Database, row: &Run) -> AppResult<Run> {
         && prior.runtime_id == row.runtime_id
         && prior.remote_id == row.remote_id
         && input::role_generation(&prior) < input::role_generation(row)
+        && store::observed(db, row).await?.is_some_and(|share| {
+            share
+                .ended_generation
+                .is_none_or(|end| end < input::role_generation(&prior))
+        })
     {
         fields.insert("role_generation", input::role_generation(&prior));
     }
