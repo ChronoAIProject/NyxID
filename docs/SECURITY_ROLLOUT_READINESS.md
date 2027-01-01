@@ -302,6 +302,16 @@ verified, including the database-clock purge grace of two minutes and TTL lag.
 Keep the receipt indexes available during recovery. D16 defines the
 [saved-login retry window](MACHINE_NODES.md#d16-saved-logins-agents-sign-in-without-ever-seeing-the-password).
 
+### OAuth client keys
+
+Turning on [client key renewal](OIDC.md#client-keys) for a confidential
+app requires recorded activation and live serving support for
+`oauth:client-key-renewal-v1`. This per-app setting starts off. An admin
+can leave it enabled or turn it off while readiness is unavailable.
+Follow the rollback instructions in the client key guide before downgrading.
+
+### Feature flag activation
+
 Admin activation (`enabled=true`, global/user/org override) of the following
 feature flags requires deployment readiness:
 

@@ -25,6 +25,8 @@ use crate::services::{
     api_key_scope_service::{self, ScopeAuthorization},
 };
 
+pub(crate) mod client_keys;
+
 /// Result returned when a new API key is created.
 /// The `full_key` is shown once and never stored.
 pub struct CreatedApiKey {
@@ -80,6 +82,7 @@ impl fmt::Debug for CreatedApiKey {
 
 #[derive(Debug)]
 #[allow(dead_code)]
+#[allow(clippy::large_enum_variant)] // One returned value, this is not a collection.
 pub enum ApiKeyRotationOutcome {
     Created(CreatedApiKey),
     AlreadyCommitted(ApiKey),
@@ -305,6 +308,7 @@ pub async fn create_api_key_with_scope_authorization(
         false,
         Default::default(),
         None,
+        None,
     )
     .await
 }
@@ -357,6 +361,7 @@ pub async fn create_api_key_with_scope_authorization_and_id(
         false,
         Default::default(),
         None,
+        None,
     )
     .await
 }
@@ -406,6 +411,7 @@ pub async fn create_api_key_with_security_class(
         scheduled_write_enabled,
         Default::default(),
         None,
+        None,
     )
     .await
 }
@@ -443,6 +449,7 @@ pub async fn create_login_api_key(
         ApiKeyPurpose::General,
         false,
         Default::default(),
+        None,
         Some(session),
     )
     .await
@@ -537,7 +544,8 @@ pub(crate) async fn create_api_key_with_security_class_and_id(
     purpose: ApiKeyPurpose,
     scheduled_write_enabled: bool,
     initial_scopes: crate::models::agent_operation_scope::OperationScopes,
-    session: Option<&mut mongodb::ClientSession>,
+    mut client_ownership: Option<crate::models::api_key::ClientOwnership>,
+    mut session: Option<&mut mongodb::ClientSession>,
 ) -> AppResult<CreatedApiKey> {
     require_ordinary_purpose(purpose)?;
     if name.is_empty() || name.len() > 200 {
@@ -609,7 +617,22 @@ pub(crate) async fn create_api_key_with_security_class_and_id(
         .await?;
     }
 
-    // Validate service/node IDs if restricted
+    if client_ownership.is_some() {
+        let tx = session
+            .as_deref_mut()
+            .ok_or_else(|| AppError::Internal("Client key needs a transaction".into()))?;
+        if all_svcs
+            || all_nodes
+            || allow_auto_connected_services == Some(true)
+            || scope_actor_user_id != Some(user_id)
+            || !client_keys::exact_scopes(scopes)
+            || !client_keys::live_resources(db, tx, user_id, &svc_ids, &node_ids).await?
+        {
+            return Err(AppError::ValidationError("Invalid client key scope".into()));
+        }
+    }
+    // Keep ordinary inventory visibility (including catalog retirement) in
+    // addition to checking exact membership in the issuance snapshot.
     if !all_svcs {
         api_key_scope_service::validate_service_ids(
             db,
@@ -628,7 +651,6 @@ pub(crate) async fn create_api_key_with_security_class_and_id(
         )
         .await?;
     }
-
     let scoped = is_scoped_key(all_svcs, all_nodes);
     let (prefix, full_key, key_hash) = if scoped {
         generate_scoped_api_key()
@@ -645,7 +667,17 @@ pub(crate) async fn create_api_key_with_security_class_and_id(
         None => Uuid::new_v4().to_string(),
     };
     let now = Utc::now();
-    let expires_at = expires_at.into().resolve_for_storage(now)?;
+    let (created_at, expiry) = if let Some(own) = &mut client_ownership {
+        let tx = session
+            .as_deref_mut()
+            .ok_or_else(|| AppError::Internal("Client key needs a transaction".into()))?;
+        let created = client_keys::creation_time(db, tx, &own.client_id, user_id, now).await?;
+        own.issued_at = (created != now).then_some(now);
+        (created, NewKeyExpiry::At(now + client_keys::LIFETIME))
+    } else {
+        (now, expires_at.into())
+    };
+    let expires_at = expiry.resolve_for_storage(now)?;
 
     let new_key = ApiKey {
         permission_policy_id: None,
@@ -658,8 +690,9 @@ pub(crate) async fn create_api_key_with_security_class_and_id(
         last_used_at: None,
         expires_at,
         is_active: true,
-        created_at: now,
+        created_at,
         rotation_predecessor_id: None,
+        client_ownership,
         machine_external_grants_present: false,
         state_version: 1,
         updated_at: Some(now),
@@ -696,7 +729,7 @@ pub(crate) async fn create_api_key_with_security_class_and_id(
         key_prefix: prefix,
         full_key,
         scopes: scopes.to_string(),
-        created_at: now,
+        created_at,
         expires_at,
         rotation_predecessor_id: None,
         state_version: 1,
@@ -790,7 +823,7 @@ pub async fn active_auto_connected_service_ids(
 
 /// List all API keys for a user (without exposing the full key).
 pub async fn list_api_keys(db: &mongodb::Database, user_id: &str) -> AppResult<Vec<ApiKey>> {
-    let keys: Vec<ApiKey> = db
+    let mut keys: Vec<ApiKey> = db
         .collection::<ApiKey>(API_KEYS)
         .find(doc! { "user_id": user_id, "is_active": true, "purpose": {"$nin": ["public_nyxbot", "shared_entry_transport"]} })
         .sort(doc! { "created_at": -1 })
@@ -798,15 +831,20 @@ pub async fn list_api_keys(db: &mongodb::Database, user_id: &str) -> AppResult<V
         .try_collect()
         .await?;
 
+    client_keys::retain_current(db, &mut keys, None).await?;
     Ok(keys)
 }
 
 /// Get a single API key by ID, verifying ownership.
 pub async fn get_api_key(db: &mongodb::Database, user_id: &str, key_id: &str) -> AppResult<ApiKey> {
-    db.collection::<ApiKey>(API_KEYS)
+    let key = db.collection::<ApiKey>(API_KEYS)
         .find_one(doc! { "_id": key_id, "user_id": user_id, "is_active": true, "purpose": {"$nin": ["public_nyxbot", "shared_entry_transport"]} })
         .await?
-        .ok_or_else(|| AppError::NotFound("API key not found".to_string()))
+        .ok_or_else(|| AppError::NotFound("API key not found".to_string()))?;
+    if !client_keys::allowed(db, &key, None).await? {
+        return Err(AppError::NotFound("API key not found".into()));
+    }
+    Ok(key)
 }
 
 /// Delete (deactivate) an API key.
@@ -875,6 +913,7 @@ async fn delete_api_key_prepared(
         filter.insert("state_version", expected);
     }
 
+    let client_owned = key.client_ownership.is_some();
     let children = if let Some(session) = session.as_deref_mut() {
         deactivate_with_children(
             db,
@@ -882,6 +921,7 @@ async fn delete_api_key_prepared(
             key_id,
             expected_state_version,
             &filter,
+            client_owned,
             intent,
             session,
         )
@@ -903,6 +943,7 @@ async fn delete_api_key_prepared(
                         &key_id,
                         expected_state_version,
                         &filter,
+                        client_owned,
                         intent.as_ref(),
                         tx,
                     )
@@ -913,6 +954,18 @@ async fn delete_api_key_prepared(
             .map_err(key_mutations::map_transaction_error)?
     };
 
+    clear_deactivated_key_bindings(db, user_id, key_id, session).await?;
+    tracing::info!(key_id = %key_id, user_id = %user_id, "API key deactivated");
+
+    Ok(children)
+}
+
+async fn clear_deactivated_key_bindings(
+    db: &mongodb::Database,
+    user_id: &str,
+    key_id: &str,
+    mut session: Option<&mut mongodb::ClientSession>,
+) -> AppResult<()> {
     super::assistant_agent_credential_service::invalidate_for_key(
         db,
         user_id,
@@ -926,12 +979,37 @@ async fn delete_api_key_prepared(
         Some(session) => cleanup.session(session).await?,
         None => cleanup.await?,
     };
-    tracing::info!(key_id = %key_id, user_id = %user_id, "API key deactivated");
+    Ok(())
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn deactivate_with_children(
+    db: &mongodb::Database,
+    user_id: &str,
+    key_id: &str,
+    expected_state_version: Option<i64>,
+    filter: &bson::Document,
+    client_owned: bool,
+    intent: Option<&crate::models::security_effect_intent::SecurityEffectIntent>,
+    session: &mut mongodb::ClientSession,
+) -> AppResult<Vec<ApiKeyCredential>> {
+    let children = deactivate_one(
+        db,
+        user_id,
+        key_id,
+        expected_state_version,
+        filter,
+        intent,
+        session,
+    )
+    .await?;
+    if client_owned {
+        client_keys::finish_deactivation(db, user_id, key_id, false, session).await?;
+    }
     Ok(children)
 }
 
-async fn deactivate_with_children(
+async fn deactivate_one(
     db: &mongodb::Database,
     user_id: &str,
     key_id: &str,
@@ -1266,6 +1344,9 @@ async fn rotate_api_key_with_scope_authorization_and_id_inner(
                         existing_successor.id
                     )));
                 }
+                if old_key.client_ownership.is_some() && old_key.expires_at.is_none_or(|t| t <= Utc::now()) {
+                    return Err(AppError::Conflict("An expired app key cannot be rotated".into()));
+                }
                 if reviewed_version.is_some_and(|expected| old_key.state_version != expected
                     || old_key.purpose != ApiKeyPurpose::General
                     || old_key.expires_at.is_some_and(|t| t <= Utc::now())
@@ -1277,6 +1358,9 @@ async fn rotate_api_key_with_scope_authorization_and_id_inner(
                     return Err(AppError::NotFound("API key not found".to_string()));
                 }
 
+                if old_key.client_ownership.is_some() {
+                    client_keys::fence_use(&db, &old_key, session).await?;
+                }
                 let mut cursor = db
                     .collection::<AgentServiceBinding>(AGENT_BINDINGS)
                     .find(doc! { "api_key_id": &old_key.id, "user_id": &user_id })
@@ -1326,6 +1410,7 @@ async fn rotate_api_key_with_scope_authorization_and_id_inner(
                     is_active: true,
                     created_at: rotation_material.created_at,
                     rotation_predecessor_id: Some(old_key.id.clone()),
+                    client_ownership: None,
                     machine_external_grants_present: false,
                     state_version: 1,
                     updated_at: Some(rotation_material.created_at),
@@ -1369,6 +1454,9 @@ async fn rotate_api_key_with_scope_authorization_and_id_inner(
                     &mut *session,
                 )
                 .await?;
+                if old_key.client_ownership.is_some() {
+                    client_keys::finish_deactivation(&db,&user_id,&old_key.id,true,session).await?;
+                }
                 let assistant_managed =
                     super::assistant_agent_credential_service::adopt_rotated_key(
                         &db,
@@ -1657,6 +1745,17 @@ pub async fn update_api_key_scope_with_expected_state_version(
         return Err(stale_api_key_conflict());
     }
 
+    client_keys::require_current(db, &existing).await?;
+    if existing.client_ownership.is_some()
+        && (scopes.is_some_and(|s| !client_keys::exact_scopes(s))
+            || allow_all_services == Some(true)
+            || allow_auto_connected_services == Some(true)
+            || allow_all_nodes == Some(true))
+    {
+        return Err(AppError::Forbidden(
+            "App keys require exact service and node lists and proxy or read scopes".into(),
+        ));
+    }
     if existing.purpose == ApiKeyPurpose::PermissionBound {
         return Err(AppError::Forbidden("Permission-bound key authority is immutable; use /permission-keys to pause or reissue it".into()));
     }
@@ -1870,7 +1969,16 @@ pub(crate) async fn validate_api_key_for_channel(
     exact_channel_reply: bool,
 ) -> AppResult<(String, ApiKey, Option<String>)> {
     let (user_id, key, credential_id) =
-        observe_api_key_for_channel(db, raw_key, exact_channel_reply).await?;
+        load_api_key_for_channel(db, raw_key, exact_channel_reply).await?;
+    if key
+        .client_ownership
+        .as_ref()
+        .is_some_and(|app| app.confirmed_at.is_none())
+    {
+        client_keys::first_use(db, &key).await?;
+    } else {
+        client_keys::require_current(db, &key).await?;
+    }
     // Update last_used_at
     let now = Utc::now();
     key_mutations::update_one(
@@ -1897,10 +2005,12 @@ pub(crate) async fn observe_api_key(
     db: &mongodb::Database,
     raw_key: &str,
 ) -> AppResult<(String, ApiKey, Option<String>)> {
-    observe_api_key_for_channel(db, raw_key, false).await
+    let result = load_api_key_for_channel(db, raw_key, false).await?;
+    client_keys::require_current(db, &result.1).await?;
+    Ok(result)
 }
 
-async fn observe_api_key_for_channel(
+async fn load_api_key_for_channel(
     db: &mongodb::Database,
     raw_key: &str,
     exact_channel_reply: bool,

@@ -67,6 +67,7 @@ pub async fn introspect(
         .await?
         .ok_or_else(refused)?;
     let rbac = rbac_helpers::resolve_rbac_from_ids(db, &owner.role_ids, &owner.group_ids).await?;
+    let created_at = key.issued_at();
     Ok(Evidence {
         principal: service.identity_include_principal.then(|| {
             Box::new(super::identity_service::PrincipalClaims::key(
@@ -81,7 +82,7 @@ pub async fn introspect(
         key_id: key.id,
         scope: key.scopes,
         expires_at,
-        created_at: key.created_at,
+        created_at,
         permissions: rbac.permissions,
     })
 }

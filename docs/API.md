@@ -1559,6 +1559,18 @@ curl -X PUT http://localhost:3001/api/v1/users/me \
 
 List all API keys for the authenticated user. The full key value is never returned after creation.
 
+For a [key created by an app](OIDC.md#client-keys), `created_by_app` gives
+the app's `client_id` and `name`. A replacement also includes
+`created_by_app.predecessor_id`, the old key's ID. NyxID sets these fields.
+An unended key with no confirmed successor has `renewable_until` only
+while renewal is enabled for its app. The deadline is the UTC time 90 days
+after `expires_at`. NyxID checks the app setting, membership, account and
+consent when the app asks to renew.
+
+Rotating a live app key creates an ordinary personal key. The app can no
+longer renew the old key or manage the replacement. Rotation of an expired
+app key returns `409`. The owner can still list and revoke it after expiry.
+
 **Auth:** Required
 
 **Response (200):**
@@ -7871,6 +7883,7 @@ Update an OAuth client by `_id` as a platform admin, including ownerless Dynamic
 
 | Field                       | Type     | Description                                                  |
 |-----------------------------|----------|--------------------------------------------------------------|
+| `client_key_renewal_enabled` | boolean | Allows [client keys](OIDC.md#client-keys). Off by default. Only a platform admin in a first-party session can change this setting. The client must be confidential and have a secret. Enabling requires support on all serving replicas. NyxID audits each change. Turning it off stops creation, renewal and explicit confirmation immediately. Ordinary use and ending a key still work. |
 | `organization_directory_enabled` | boolean | First-party platform-admin approval for [membership checks](#post-oauthorganization-memberships) and [extended UserInfo](OIDC.md#organization-memberships). Defaults to false. |
 | `identity_event_url` | string | A first-party platform admin sets the full public HTTPS [identity event](SECURITY.md#identity-events) endpoint (up to 2,048 bytes, without credentials, query or fragment). Setting it generates a fresh signing secret, including for the same address. Send an empty string to disable and erase the secret. Omit to preserve. |
 | `token_issuer` | string or null | Fixed issuer from `available_issuers` for client access and ID tokens. Null follows the address the app uses. |
@@ -9752,7 +9765,7 @@ Creates or updates a per-service approval override. When set, this value takes p
 | --- | --- | --- |
 | `approval_required` | boolean, optional | Legacy fallback for a policy with no rules/default. |
 | `approval_mode` | `per_request` or `grant` | Default approval mode; omitted preserves it. |
-| `rules` | ordered array | Whole ordered list of `effect`, `methods`, `resource_pattern`, `verbs`, `mode` and optional `api_key_ids` (maximum 20 IDs per rule, 50 rules). Empty key IDs mean all callers; scoped rules match only the calling NyxID key. |
+| `rules` | ordered array | Whole ordered list of `effect`, `methods`, `resource_pattern`, `verbs`, `mode` and optional `api_key_ids` (maximum 20 keys per rule, 50 rules). An app key and its renewal count as one when both IDs are selected. Empty key IDs mean all callers. Scoped rules match only the calling NyxID key. |
 | `default_effect` | `auto_allow`, `require_approval`, `deny` or null | Unmatched fallback. Omitted preserves. Null restores the legacy/no-opinion behavior only together with `expected_revision`; without it (older clients), null leaves the stored fallback unchanged and a default-only body still creates a policy. |
 | `grant_expiry_days` | integer 1–365 or null | New remembered approvals use these days. Omitted preserves; null uses the account default. Existing grants retain identity and expiry. |
 | `disabled` | boolean, personal only | Suspend the override without rewriting rules; normal global/account fallback applies. |

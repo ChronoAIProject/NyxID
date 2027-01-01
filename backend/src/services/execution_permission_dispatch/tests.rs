@@ -517,6 +517,51 @@ async fn revoked_and_explicit_deny_are_prohibited_before_cards_or_provider_effec
 }
 
 #[tokio::test]
+async fn held_request_checks_consent_when_released() {
+    use crate::services::{consent_service, key_service::client_keys};
+    let f = Fixture::new("execution_client_key").await;
+    let db = &f.state.db;
+    let client =
+        client_keys::tests::bind_client(db, &f.owner, &f.key, vec![f.connection.clone()]).await;
+    f.enroll(true).await;
+    f.store(&f.grant().await).await;
+    let target = f.target().await;
+    let context = RequestContext::enrolled(Some(1), &f.owner, &f.key, None).unwrap();
+    let permit = f.prepare(&context, &target).await;
+    permit.revalidate(&target).await.unwrap();
+    permit.reserve().await.unwrap();
+    consent_service::revoke_consent(db, &f.owner, &client)
+        .await
+        .unwrap();
+    for cleanup in [false, true] {
+        if cleanup {
+            client_keys::clean_withdrawn(db, &mut String::new())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            db.collection::<ApiKey>("api_keys")
+                .find_one(doc! {"_id":&f.key})
+                .await
+                .unwrap()
+                .unwrap()
+                .is_active,
+            !cleanup
+        );
+        let mut session = db.client().start_session().await.unwrap();
+        session.start_transaction().await.unwrap();
+        assert!(matches!(
+            permit.claim_in_session(&mut session, true).await,
+            Err(AppError::Forbidden(_))
+        ));
+        session.abort_transaction().await.unwrap();
+        assert!(permit.before_send(&target).await.is_err());
+    }
+    assert!(f.server.received_requests().await.unwrap().is_empty());
+    f.cleanup().await;
+}
+
+#[tokio::test]
 async fn disable_and_account_replacement_fence_an_admitted_reusable_permission() {
     let f = Fixture::new("execution_egress_drain").await;
     f.enroll(true).await;

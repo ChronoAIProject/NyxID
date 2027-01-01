@@ -175,6 +175,32 @@ pub fn grant_scope_covers(scope: Option<&str>, descriptor: &OperationDescriptor)
         && resource_pattern_matches(parsed.resource_pattern, descriptor)
 }
 
+/// Count selected predecessor/successor edges once, including longer chains.
+/// Only the server's live rows for this owner supply these edges.
+pub(super) fn validate_key_limit(
+    rules: &[ApprovalRule],
+    parents: &HashMap<String, String>,
+) -> Result<(), String> {
+    for (idx, rule) in rules.iter().enumerate() {
+        if rule.api_key_ids.len() <= MAX_RULE_API_KEYS {
+            continue;
+        }
+        let ids: std::collections::HashSet<_> =
+            rule.api_key_ids.iter().map(String::as_str).collect();
+        let overlaps = parents
+            .iter()
+            .filter(|(key, old)| ids.contains(key.as_str()) && ids.contains(old.as_str()))
+            .count();
+        if rule.api_key_ids.len() - overlaps > MAX_RULE_API_KEYS {
+            return Err(format!(
+                "approval rule {idx} cannot list more than {MAX_RULE_API_KEYS} API keys"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate the rule shape. Key counts need the membership snapshot at save.
 pub fn validate_rules(rules: &[ApprovalRule]) -> Result<(), String> {
     if rules.iter().any(|rule| rule.mandatory_review) {
         return Err(
@@ -201,11 +227,6 @@ pub fn validate_rules(rules: &[ApprovalRule]) -> Result<(), String> {
             ));
         }
         validate_methods(idx, &rule.methods)?;
-        if rule.api_key_ids.len() > MAX_RULE_API_KEYS {
-            return Err(format!(
-                "approval rule {idx} cannot list more than {MAX_RULE_API_KEYS} API keys"
-            ));
-        }
         if rule
             .api_key_ids
             .iter()
@@ -825,7 +846,12 @@ mod tests {
             .map(|i| format!("key-{i}"))
             .collect();
         let too_many = keyed(ok, &many.iter().map(String::as_str).collect::<Vec<_>>());
-        assert!(validate_rules(&[too_many]).is_err());
+        let rules = [too_many];
+        assert!(validate_key_limit(&rules, &HashMap::new()).is_err());
+        let mut parents = HashMap::from([("key-1".to_string(), "unselected".to_string())]);
+        assert!(validate_key_limit(&rules, &parents).is_err());
+        parents.insert("key-1".to_string(), "key-0".to_string());
+        assert!(validate_key_limit(&rules, &parents).is_ok());
     }
 
     #[test]

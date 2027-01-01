@@ -124,6 +124,7 @@ pub async fn deliver(
                 .is_none_or(|expiry| expiry > chrono::Utc::now())
         })
         .ok_or_else(retry_later)?;
+    super::key_service::client_keys::require_current(db, &retained_key.key).await?;
     let api_key = &retained_key.key;
     let callback_url = api_key
         .callback_url

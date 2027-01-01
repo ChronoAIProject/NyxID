@@ -11,6 +11,7 @@ how to configure NyxID as an OIDC provider and integrate it with relying parties
 - [Resource Indicators](#resource-indicators)
 - [Token Types](#token-types)
 - [Scopes and Claims](#scopes-and-claims)
+- [Client keys](#client-keys)
 - [JWKS and Signature Verification](#jwks-and-signature-verification)
 - [Token Introspection](#token-introspection)
 - [Token Revocation](#token-revocation)
@@ -477,6 +478,139 @@ rules](security/OAUTH_AUTHORITY_ROLLOUT.md). NyxID cannot end an application's
 local session. For immediate enforcement, recheck UserInfo before each
 protected action and deny access on failure or a missing match. Otherwise
 bound the session or revalidation interval to the acceptable delay.
+
+---
+
+## Client keys
+
+A confidential app can create an Agent Key for a person and renew keys it
+created. A platform admin must [enable client key renewal](API.md#patch-apiv1adminoauth-clientsclient_id)
+first. The setting starts off. Enabling it requires support on every
+serving replica. Switching it off stops creation, renewal and explicit
+confirmation. Existing keys still work until they expire or end, and the
+app can still end them.
+
+Before rolling back to older servers, disable renewal for every app, end
+all app keys and let cleanup finish, then verify that no app key or child
+credential remains active.
+
+Use HTTP Basic with the app's client ID and secret on all four calls. Send
+JSON for creation and renewal. Include one nonempty `Idempotency-Key` header
+and a positive integer `attempt` on both. Start at 1. Use a fresh header for
+each new key and each new renewal. Keep that header for retries.
+
+### Create a key
+
+`POST /oauth/client-keys` takes these fields.
+
+| Field | Meaning |
+|---|---|
+| `token` | The person's ordinary access token. It can come from another app. |
+| `attempt` | The attempt number for this creation. |
+| `name` | The name to show in the key list. |
+| `scopes` | A space-separated list of the requested key scopes. Use `proxy`, `read` or both, for example `proxy read`. |
+| `allowed_service_ids` | An array of exact UserService IDs. |
+| `allowed_node_ids` | An optional array of exact node IDs. It defaults to an empty list. |
+
+Optional fields are `description`, `platform`, `rate_limit_per_second` and
+`rate_limit_burst`. An empty list grants nothing. There is no option to add
+all services, all nodes or automatically connected services.
+
+The token must allow the person to create an ordinary key. Agent Keys,
+delegated tokens, service account tokens and channel relay or callback
+tokens do not qualify. Each service must be available to the person and
+covered by both the token and the person's consent to the calling app.
+The node list must also fit the token and the person's access. NyxID
+refuses the entire request if any selection fails.
+
+NyxID records the calling app as the creator. The activity entry also
+names the app that issued the person's token when it has a client ID.
+Requests cannot set or change the creator.
+
+### Renew a key
+
+Send `POST /oauth/client-keys/{key_id}/renew` with `{"attempt": 1}`. A key
+can be renewed for 90 days after expiry. An ended key cannot be renewed.
+
+The new key belongs to the same person. It keeps the services, nodes,
+scopes, operation permissions, bindings, name, description, platform and
+rate limits. Both keys follow the same personal approval rules during
+the overlap. A key and its successor together count as one of the 20
+keys allowed in a personal approval rule, even before first use. Each key
+lasts 30 days at most and never longer than the original lifetime.
+
+Renewal and confirmation keep both lists intact. Removed or inactive
+entries grant no access. NyxID checks access to active services and nodes.
+A lost required membership returns `key_ended` before the account check.
+An inactive account returns `account_inactive` before the consent check.
+Consent must still cover switched-off services because they can return.
+Only deleted services can be omitted.
+
+### Save the answer and retry
+
+Creation and renewal return `201` with `key_id`, `key`, `expires_at` and
+`attempt`. Save the full `key` securely. It appears only once. Times are
+in UTC. If the answer is lost, use the same header and increase `attempt`.
+A higher number replaces an unconfirmed key. The latest attempt wins.
+Creation groups attempts by app, person and header. Renewal groups them
+by the old key's ID.
+
+Errors have an `error` field. The following answers apply to renewal.
+Creation uses the same attempt and consent rules.
+
+| HTTP | Error | Meaning |
+|---|---|---|
+| 409 | `attempt_used` | The latest attempt was answered and remains unconfirmed. Try a higher number. |
+| 409 | `attempt_superseded` | The number is below `last_attempt`. This is the only additional field, even after confirmation or End. |
+| 409 | `renewal_confirmed` | For the latest or a higher number, the confirmed key still counts. The reply includes its `key_id`, `expires_at` and `attempt`. |
+| 409 | `idempotency_key_mismatch` | A renewal is still open. Use its original header. |
+| 409 | `consent_required` | Consent is missing or access is incomplete. See the IDs in `services`. |
+| 409 | `key_ended` | The key ended, the confirmed replacement has since ended, or a required membership was lost. Stop using the key. |
+| 409 | `account_inactive` | The person is inactive. |
+| 410 | `renewal_window_over` | The 90 days have passed. |
+| 403 | `renewal_not_allowed` | The setting is off. |
+| 404 | `key_not_found` | The key is missing or belongs to someone else. |
+
+A malformed request, including a missing or repeated `Idempotency-Key`
+on creation or renewal, returns `400 invalid_request`. A refused personal
+token returns `401 invalid_token`. All four calls can return
+`401 invalid_client`, `429 rate_limited` with `Retry-After`, or
+`503 temporarily_unavailable`. A 503 leaves the outcome unknown.
+Retry later.
+
+### Confirm or end a key
+
+After saving the new key, send `POST /oauth/client-keys/{new_key_id}/confirm`.
+It returns `200` with `{}` and ends the old key immediately, including
+its child credentials and bindings. Repeating the call returns the same
+answer. A replaced key returns `409 attempt_superseded`.
+
+First use also confirms the new key. Renewing an unused key counts as
+its first use. Its predecessor then works for up to ten minutes or until
+its original expiry, whichever comes first. First use can move the old
+key's `expires_at` earlier, never later. Explicit confirmation ends the
+overlap immediately. Reading key details does not count as use.
+
+`DELETE /oauth/client-keys/{key_id}` returns `200` with `ended_at`. It also
+ends any unconfirmed successor. This works after expiry and needs no
+consent. Repeating the call returns the same time.
+
+Ending a confirmed key also ends its predecessor during the overlap.
+This applies when the person deletes or rotates the key and when the app
+ends it. Ending an unconfirmed key leaves its predecessor alone.
+
+**Withdrawing consent ends every key the app created for that person
+and all their child credentials immediately.** Deactivating the app
+does the same for every person. Granting consent again or reactivating
+the app never restores these keys. Create a fresh key with a new header.
+A request already in progress may finish. An app that needs to stop a
+running response should do so when it sees `key_ended`.
+
+NyxID records a cutoff for the app or for the person and app together.
+It refuses keys created at or before that time, including while cleanup
+is paused. The cleanup worker checks up to 64 active app keys per pass
+and retires withdrawn keys in separate transactions. A separate pass
+retires up to 64 predecessors whose overlap has ended.
 
 ---
 
