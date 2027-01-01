@@ -6,18 +6,21 @@ import { DialogFooter } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { translateUi as t } from "@/i18n/use-ui-translation";
-import type { WorkflowAction } from "@/hooks/use-workflows";
+import { workflowMessage, type Section, type WorkflowAction } from "@/hooks/use-workflows";
 import { binding, provenPromises, knownInput, type Candidate, type Inputs, type Need, type Version } from "@/schemas/workspace-contracts";
 import { AssistantButton as Button } from "../ui/button";
-import { isolate, labels, nameOf } from "./words";
+import { SectionState } from "./section";
+import { candidateName, isolate, labels, nameOf } from "./words";
 
 export type Draft = {
+  assign?: string;
   start?: { title: string; inputs: string[] };
   approve?: { roles: string[]; checks: string[] };
 };
 
 type Props = {
   template?: boolean;
+  busy?: boolean;
   draft?: Draft;
   roleConflict?: boolean;
   version: Version;
@@ -100,22 +103,68 @@ export function StartForm({ version: v, template, submit, field, draft, onEdit, 
         </FieldHelp>}
       </div>;
     })}
-    <Footer {...rest} label={t("Start workflow")} busy={form.formState.isSubmitting} />
+    <Footer {...rest} label={t("Start workflow")} busy={rest.busy || form.formState.isSubmitting} />
   </form>;
 }
 
-export function ApproveForm({ version: v, template, people, submit, field, draft, roleConflict, onEdit, ...rest }: Props & { people: Candidate[] }) {
+function Choices({ options }: { options: Candidate[] }) {
+  const groups = new Map<string, { name: string; agents: Candidate[] }>();
+  const others: Candidate[] = [];
+  for (const p of options) {
+    if (p.type !== "agent") continue;
+    const department = p.departments?.[0];
+    if (!department) others.push(p);
+    else {
+      const group = groups.get(department.id) ?? { name: department.name, agents: [] };
+      group.agents.push(p);
+      groups.set(department.id, group);
+    }
+  }
+  const group = (id: string, label: string, rows: Candidate[]) => rows.length > 0 &&
+    <optgroup key={id} label={label}>{rows.map(p => <option key={p.id} value={p.id}>{candidateName(p)}</option>)}</optgroup>;
+  return <>
+    {group("people", t("People"), options.filter(p => p.type === "member"))}
+    {Array.from(groups, ([id, g]) => group(id, g.name, g.agents))}
+    {group("agents", t("Agents without a department"), others)}
+    {group("departments", t("Departments"), options.filter(p => p.type === "department"))}
+  </>;
+}
+
+function About({ person, people }: { person: Candidate; people: Candidate[] }) {
+  if (person.type === "member") return person.role;
+  if (person.type === "department") {
+    const { leader, members } = person;
+    return <>
+      <span className="block">{!leader ? t("No leader") : leader.type === "unknown" ? t("Lead · Someone else") :
+        t("Lead · {{name}}", { name: nameOf(people, leader) })}</span>
+      <span className="block">{t("Members")} · {members?.map(m => isolate(nameOf(people, m))).join(", ") || t("None")}</span>
+    </>;
+  }
+  return <>
+    <span className="block">{person.departments?.length
+      ? t("Department · {{name}}", { name: person.departments.map(d => isolate(d.name)).join(", ") }) : t("No department")}</span>
+    {person.description && <bdi className="line-clamp-2">{person.description}</bdi>}
+    {person.owner && <span className="block text-faint">{t("Owned by {{name}}", { name: isolate(person.owner) })}</span>}
+  </>;
+}
+
+export function ApproveForm({ version: v, template, people, roster, prepared, submit, field, draft, roleConflict, onEdit, ...rest }: Props & {
+  people: Candidate[]; roster?: Section; prepared?: Map<string, string>;
+}) {
   const label = labels(template);
   const { roles, commands } = v.outline;
   const proven = provenPromises(v);
   const unproven = v.promises.filter(p => !proven.includes(p));
   const approval = v.approval?.hash === v.hash ? v.approval : undefined;
-  const form = useAppForm({ defaultValues: draft?.approve ?? {
+  const form = useAppForm({ defaultValues: draft?.approve ?? (prepared ? {
+    roles: roles.map(r => prepared.get(r.name) ?? ""),
+    checks: commands.map(c => prepared.get("check-" + c) ?? ""),
+  } : {
     roles: roles.map(r => approval?.roles[r.name]?.id ?? ""),
     checks: commands.map(c => approval?.checks[c] ?? ""),
-  } });
+  }) });
   const group = useId();
-  const [attempted, setAttempted] = useState(false);
+  const [attempted, setAttempted] = useState(!!prepared);
   const available = people.filter(p => p.eligible);
   const fields = [
     ...roles.map((role, i) => ({
@@ -133,6 +182,7 @@ export function ApproveForm({ version: v, template, people, submit, field, draft
     const errors = picked.map((person, i) => {
       const role = roles[i];
       const command = commands[i - roles.length];
+      if (roster) return;
       if (!fields[i]!.options.length) {
         if (command) return t("No shared agent in this workspace can run {{command}}.", { command });
         return role?.person ? t("No active workspace member is available for this role.") : t("Nobody available for this assignment.");
@@ -151,7 +201,9 @@ export function ApproveForm({ version: v, template, people, submit, field, draft
     return { picked, errors };
   };
   const current = assignments([...form.watch("roles"), ...form.watch("checks")]);
+  const placeholder = roster ? roster.loading ? t("Loading…") : workflowMessage(roster.error) : t("Choose an option");
   const approve = form.handleSubmit(async values => {
+    if (roster) return;
     setAttempted(true);
     const { picked, errors } = assignments([...values.roles, ...values.checks]);
     if (errors.some(Boolean)) return;
@@ -162,7 +214,9 @@ export function ApproveForm({ version: v, template, people, submit, field, draft
     await submit({ kind: "approve", id: v.contract_id!, number: v.number, binding: result });
   });
   return <form onChange={() => onEdit?.({ approve: form.getValues() })} className="space-y-4" onSubmit={event => void approve(event)} noValidate>
+    {prepared && <p className="type-body-strong">{t("Someone prepared these choices for you, so check them before you approve.")}</p>}
     <p className="type-body">{t("Choose who handles each role when a member starts this version. Approving lets members start new runs, and nothing runs yet.")}</p>
+    <SectionState section={roster} label={t("Roles")} />
     {fields.map(({ name, title, help, options }, i) => {
       const refused = field === (i < roles.length ? "/roles/" + roles[i]!.name : "/checks/" + commands[i - roles.length]);
       const person = current.picked[i];
@@ -171,13 +225,15 @@ export function ApproveForm({ version: v, template, people, submit, field, draft
         : (attempted || !options.length) && current.errors[i];
       return <div key={name} className="space-y-1.5">
         <Label htmlFor={id} className="block text-foreground"><bdi>{title}</bdi></Label>
-        <FieldHelp id={id + "-help"} className="block"><bdi>{help}</bdi></FieldHelp>
-        <NativeSelect id={id} required disabled={!options.length} {...form.register(name)} aria-invalid={!!error}
-          aria-describedby={[id + "-help", person?.owner && id + "-owner", error && id + "-error"].filter(Boolean).join(" ")}>
-          <option value="">{t("Choose an option")}</option>
-          {options.map(p => <option key={p.id} value={p.id}>{nameOf(people, p)}</option>)}
+        <FieldHelp id={id + "-help"} className="block"><bdi>{help}</bdi>
+          {roster && !options.length && <span className="sr-only"> {placeholder}</span>}
+        </FieldHelp>
+        <NativeSelect id={id} required disabled={rest.busy || !!roster || !options.length} {...form.register(name)} value={person?.id ?? ""} aria-invalid={!!error}
+          aria-describedby={[id + "-help", person && id + "-about", error && id + "-error"].filter(Boolean).join(" ")}>
+          <option value="">{placeholder}</option>
+          <Choices options={options} />
         </NativeSelect>
-        {person?.owner && <FieldHelp id={id + "-owner"} className="block text-faint">{t("Owned by {{name}}", { name: isolate(person.owner) })}</FieldHelp>}
+        {person && <FieldHelp id={id + "-about"} className="block"><About person={person} people={people} /></FieldHelp>}
         {error && <FieldHelp id={id + "-error"} role="alert" className="block text-stop">{error}</FieldHelp>}
       </div>;
     })}
@@ -185,6 +241,6 @@ export function ApproveForm({ version: v, template, people, submit, field, draft
       <p className="type-body-strong">{t("Promises not proven · {{total}}", { total: unproven.length })}</p>
       <ul className="list-disc pl-5">{unproven.map(p => <li key={p.id}><bdi>{p.text}</bdi></li>)}</ul>
     </div>}
-    <Footer {...rest} label={t("Approve version")} disabled={fields.some(f => !f.options.length)} busy={form.formState.isSubmitting} />
+    <Footer {...rest} label={t("Approve version")} disabled={!!roster || fields.some(f => !f.options.length)} busy={rest.busy || form.formState.isSubmitting} />
   </form>;
 }
