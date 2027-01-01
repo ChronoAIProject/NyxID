@@ -325,7 +325,7 @@ async fn lose_membership_after_renewal(f: &Fixture) -> String {
 }
 
 #[tokio::test]
-async fn account_inactive_409_before_lost_membership_for_renew_and_confirm() {
+async fn lost_membership_409_before_inactive_account_for_renew_and_confirm() {
     let f = Fixture::new().await;
     let id = lose_membership_after_renewal(&f).await;
     f.db.collection::<User>(USERS)
@@ -333,10 +333,10 @@ async fn account_inactive_409_before_lost_membership_for_renew_and_confirm() {
         .await
         .unwrap();
     assert!(matches!(f.renew(1).await, Reply::Used));
-    assert!(matches!(f.renew(2).await, Reply::Inactive));
+    assert!(matches!(f.renew(2).await, Reply::KeyEnded));
     assert!(matches!(
         f.call(Operation::Confirm(id.clone())).await,
-        Reply::Inactive
+        Reply::KeyEnded
     ));
     assert!(ownership(&f.row(&id).await).unwrap().confirmed_at.is_none());
     f.active(2).await;
@@ -851,4 +851,19 @@ async fn end_completes_bulk_deactivation_and_returns_one_stable_timestamp() {
         Some(CredentialRevokedReason::ParentRevoked)
     );
     f.db.drop().await.unwrap();
+}
+
+#[test]
+fn attempt_table() {
+    use Attempt::*;
+    for (confirmed, ended, expected) in [
+        (None, false, [Superseded, Used, Replace]),
+        (None, true, [Superseded, Ended, Ended]),
+        (Some(2), false, [Superseded, Confirmed, Confirmed]),
+        (Some(2), true, [Superseded, Ended, Ended]),
+    ] {
+        for (asked, answer) in (1..=3).zip(expected) {
+            assert_eq!(decide_attempt(asked, 2, confirmed, ended), answer);
+        }
+    }
 }

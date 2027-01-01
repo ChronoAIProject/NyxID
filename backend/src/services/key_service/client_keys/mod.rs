@@ -81,23 +81,58 @@ async fn latest(db: &Database, tx: &mut ClientSession, slot: &str) -> AppResult<
         .await?)
 }
 
-fn retry_answer(last: &ApiKey, attempt: i64, hash: &str) -> AppResult<Option<Reply>> {
-    let own = ownership(last)?;
-    Ok(if own.confirmed_at.is_some() {
-        Some(Reply::AlreadyConfirmed {
-            id: last.id.clone(),
-            expiry: last.expires_at.ok_or_else(inconsistent)?,
-            attempt: own.attempt,
-        })
-    } else if last.is_active && hash != own.idempotency_hash {
-        Some(Reply::Mismatch)
-    } else if attempt == own.attempt {
-        Some(Reply::Used)
-    } else if attempt < own.attempt {
-        Some(Reply::Superseded(own.attempt))
+#[derive(Debug, PartialEq, Eq)]
+enum Attempt {
+    Superseded,
+    Ended,
+    Confirmed,
+    Used,
+    Replace,
+}
+
+fn decide_attempt(asked: i64, highest: i64, confirmed: Option<i64>, ended: bool) -> Attempt {
+    if asked < highest {
+        Attempt::Superseded
+    } else if ended {
+        Attempt::Ended
+    } else if confirmed == Some(highest) {
+        Attempt::Confirmed
+    } else if asked == highest {
+        Attempt::Used
     } else {
-        None
-    })
+        Attempt::Replace
+    }
+}
+
+fn retry_answer(
+    last: &ApiKey,
+    attempt: i64,
+    hash: &str,
+    source_ended: bool,
+) -> AppResult<Option<Reply>> {
+    let own = ownership(last)?;
+    let confirmed = own.confirmed_at.map(|_| own.attempt);
+    // A confirmed winner outlives its source. Ending just a pending
+    // successor still lets the live source issue a higher attempt.
+    let ended = if confirmed.is_some() {
+        !last.is_active
+    } else {
+        source_ended
+    };
+    Ok(
+        match decide_attempt(attempt, own.attempt, confirmed, ended) {
+            Attempt::Superseded => Some(Reply::Superseded(own.attempt)),
+            Attempt::Ended => Some(Reply::KeyEnded),
+            Attempt::Confirmed => Some(Reply::AlreadyConfirmed {
+                id: last.id.clone(),
+                expiry: last.expires_at.ok_or_else(inconsistent)?,
+                attempt: own.attempt,
+            }),
+            _ if last.is_active && hash != own.idempotency_hash => Some(Reply::Mismatch),
+            Attempt::Used => Some(Reply::Used),
+            Attempt::Replace => None,
+        },
+    )
 }
 
 struct Request<'a> {
@@ -158,18 +193,12 @@ impl Request<'_> {
         let pending = match &self.op {
             Operation::Renew { attempt, hash, .. } => {
                 let last = latest(db, tx, id).await?;
-                if !key.is_active
-                    && last
-                        .as_ref()
-                        .and_then(|k| k.client_ownership.as_ref()?.confirmed_at)
-                        .is_none()
-                {
+                if let Some(previous) = &last {
+                    if let Some(answer) = retry_answer(previous, *attempt, hash, !key.is_active)? {
+                        return Ok(answer);
+                    }
+                } else if !key.is_active {
                     return Ok(Reply::KeyEnded);
-                }
-                if let Some(previous) = &last
-                    && let Some(answer) = retry_answer(previous, *attempt, hash)?
-                {
-                    return Ok(answer);
                 }
                 last
             }
@@ -328,18 +357,6 @@ async fn authorize(
     user: &str,
     access: Access<'_>,
 ) -> AppResult<Option<Reply>> {
-    let users = db.collection::<User>(USERS);
-    let filter = doc! {"_id":user,"is_active":true,"platform_personal_deleting":{"$ne":true}};
-    if !users
-        .find_one(filter.clone())
-        .session(&mut *tx)
-        .await?
-        .is_some_and(|u| u.user_type.is_person())
-    {
-        return Ok(Some(Reply::Inactive));
-    }
-    // A disabled person may regain access. Check that before treating a
-    // missing membership on a live resource as a permanent refusal.
     let live;
     let (services, token) = match access {
         Access::Creation(input) => (input.selection.services.as_slice(), Some(&input.auth)),
@@ -364,6 +381,16 @@ async fn authorize(
             (live.as_slice(), None)
         }
     };
+    let users = db.collection::<User>(USERS);
+    let filter = doc! {"_id":user,"is_active":true,"platform_personal_deleting":{"$ne":true}};
+    if !users
+        .find_one(filter.clone())
+        .session(&mut *tx)
+        .await?
+        .is_some_and(|u| u.user_type.is_person())
+    {
+        return Ok(Some(Reply::Inactive));
+    }
     let consents = db.collection::<Consent>(CONSENTS);
     let consent = consents
         .find_one(doc! {"user_id":user,"client_id":client})

@@ -40,13 +40,10 @@ impl Creation {
         // UUIDs cannot collide with this structured, hashed creation slot.
         let slot = hash_token(&json!([client, user, self.hash]).to_string());
         let pending = latest(db, tx, &slot).await?;
-        if let Some(last) = &pending {
-            if !last.is_active && ownership(last)?.confirmed_at.is_none() {
-                return Ok(Reply::KeyEnded);
-            }
-            if let Some(answer) = retry_answer(last, self.attempt, &self.hash)? {
-                return Ok(answer);
-            }
+        if let Some(last) = &pending
+            && let Some(answer) = retry_answer(last, self.attempt, &self.hash, !last.is_active)?
+        {
+            return Ok(answer);
         }
         if let Some(refusal) = authorize(db, tx, client, &user, Access::Creation(self)).await? {
             return Ok(refusal);
