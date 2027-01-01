@@ -2,7 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { join } from "node:path";
 
 const workspace = "wsp_00000000000000000000000000";
-async function open(page: Page, theme: string, language = "en", target?: string, published = false) {
+async function open(page: Page, theme: string, language = "en", target?: string, scenario?: "published" | "text" | "choices") {
   if (!target) await page.route(/^https?:\/\/(?!localhost:)/, route => route.abort());
   if (!target) await page.route("**/api/v1/assistant/nyxagent/**", route => route.fulfill({ json: null }));
   if (!target) await page.addInitScript(({ theme, language }) => {
@@ -12,15 +12,16 @@ async function open(page: Page, theme: string, language = "en", target?: string,
   }, { theme, language });
   await page.goto(target ?? "/assistant/workspaces?mock=1&workflows=1&workspace=" + workspace, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => window.__nyxApp?.authStore.getState().user && !!globalThis.__nyxidAssistantHttpMock);
-  await page.evaluate(async ({ workspace, published }) => {
+  await page.evaluate(async ({ workspace, scenario }) => {
     const file = "/src/test/fixtures/workflows.ts";
     const { workflowExamples, waitingHarness } = await import(file) as typeof import("../src/test/fixtures/workflows");
     const data = workflowExamples(workspace);
-    if (published) {
+    if (scenario === "published") {
       const source = "/src/test/fixtures/workflow-library.ts";
       waitingHarness(data, (await import(source)).harness);
     }
     const { contracts, library, versions, people, runs } = data;
+    const decision = runs[0]!.graph.nodes.at(-1)!;
     contracts[0]!.newest_version = 2;
     versions.push({ ...versions[0]!, number: 2, approval: undefined, examples: [] });
     let added = false;
@@ -42,7 +43,9 @@ async function open(page: Page, theme: string, language = "en", target?: string,
         const contract = contracts[1]!;
         const version = versions[1]!;
         const invalid = () => Response.json({ error: "invalid_request" }, { status: 400 });
-        if (target !== workspace || !key || action.kind !== "workflow") return invalid();
+        if (target !== workspace || !key) return invalid();
+        if (action.kind === "answer" && action.ask === decision.ask_id && action.text === "Approve") return Response.json({ ok: true });
+        if (action.kind !== "workflow") return invalid();
         if (command.kind === "add") {
           if (command.built_in !== "chrono-harness-engineering") return invalid();
           added = true;
@@ -68,7 +71,6 @@ async function open(page: Page, theme: string, language = "en", target?: string,
       }
       const current = runs.find(r => r.info.work_item_id === url.searchParams.get("item"));
       const id = url.searchParams.get("contract");
-      const decision = runs[0]!.graph.nodes.at(-1)!;
       if (url.searchParams.get("item") === decision.work_item_id) {
         const start = "## Publish the reading room guide?\n\nThe revised guide includes weekend hours and directions to the accessible entrance.\n\n" +
           "| Check | Result |\n| --- | --- |\n| Opening hours | Verified |\n| Links | Passed |\n\n" +
@@ -86,7 +88,7 @@ async function open(page: Page, theme: string, language = "en", target?: string,
         });
         if (url.searchParams.get("view") === "questions") return listing([{
           id: decision.ask_id, from: { type: "system" }, to: decision.who, state: "open",
-          body: { kind: "question", text, closed: true, choices: decision.options },
+          body: scenario === "text" ? { kind: "question", text } : { kind: "question", text, closed: true, choices: decision.options },
         }]);
       }
       switch (url.searchParams.get("view")) {
@@ -117,8 +119,45 @@ async function open(page: Page, theme: string, language = "en", target?: string,
     authStore.setState({ user: { ...user, display_name: "Workspace owner", email: "owner@example.org", capabilities: { ...user.capabilities,
       enabled_features: ["assistant:workspaces", "assistant:workspace-contracts"],
     } } });
-  }, { workspace, published });
+  }, { workspace, scenario });
 }
+
+for (const [width, height] of [[320, 285], [390, 300], [390, 340], [390, 640]] as const) test.describe(`answer at ${width}x${height}`, () => {
+  test.use({ isMobile: true, hasTouch: true, viewport: { width, height: 844 } });
+  for (const mode of ["choices", "text"] as const) test(`can go back and submit with ${mode}`, async ({ page }) => {
+    await open(page, "light", "en", undefined, mode);
+    await page.addStyleTag({ content: ":root { --sat: 47px; --sab: 34px; }" });
+    await page.getByRole("button", { name: /Reading room guide/ }).tap();
+    await page.getByRole("link", { name: "Waiting for your decision" }).tap();
+    const dialog = page.getByRole("dialog", { name: "Answer" });
+    const answer = dialog.getByRole("button", { name: "Answer" });
+    const back = dialog.getByRole("button", { name: "Back" });
+    const field = dialog.getByRole("textbox");
+    const approve = dialog.getByRole("button", { name: "Approve", exact: true });
+    await expect(dialog).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    if (mode === "text") await field.tap();
+    await page.setViewportSize({ width, height });
+    await expect(mode === "text" ? field : approve).toBeInViewport({ ratio: 1 });
+    if (mode === "text") await expect(field).toBeFocused();
+    else await dialog.getByRole("button", { name: "Stop", exact: true }).tap();
+    if (height === 640) {
+      const question = dialog.getByRole("region", { name: "Question" });
+      expect(await question.evaluate(el => el.clientHeight / window.innerHeight)).toBeGreaterThanOrEqual(0.6);
+    }
+    for (const button of [back, answer]) {
+      await expect(button).toBeInViewport({ ratio: 1 });
+      expect(await button.evaluate(el => el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(height - 34);
+    }
+    await back.tap();
+    await expect(dialog).toBeHidden();
+    await page.getByRole("button", { name: "Answer", exact: true }).tap();
+    if (mode === "text") await field.fill("Approve");
+    else await approve.tap();
+    await answer.tap();
+    await expect(dialog).toBeHidden();
+  });
+});
 
 for (const width of [1440, 390]) test.describe(width + "px", () => {
   test.use({ viewport: { width, height: width === 390 ? 844 : 990 }, isMobile: width === 390, hasTouch: width === 390 });
@@ -161,7 +200,7 @@ for (const width of [1440, 390]) test.describe(width + "px", () => {
 
   for (const theme of ["light", "dark"]) test("published harness and human decision in " + theme, async ({ page }) => {
     await page.setViewportSize({ width, height: 1260 });
-    await open(page, theme, "en", undefined, true);
+    await open(page, theme, "en", undefined, "published");
     const capture = async (scene: string) => {
       await page.evaluate(() => document.fonts.ready);
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);

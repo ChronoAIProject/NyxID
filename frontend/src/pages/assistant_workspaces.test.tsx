@@ -1978,12 +1978,15 @@ it("hides Load more after a full page when the next pages contain no workflows o
   expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
 });
 
+function workflowRuns() {
+  return workflowExamples(workspace).runs.map(({ info, title }) => ({ ...entry, id: info.work_item_id, title,
+    contract: { ...info, head: info.head.number } }));
+}
+
 it("offers another run only after finding it beyond ordinary work", async () => {
   enableWorkflows();
   location.workflows = 1;
-  const { runs } = workflowExamples(workspace);
-  const [first, last] = runs.map(({ info, title }) => ({ ...entry, id: info.work_item_id, title,
-    contract: { ...info, head: info.head.number } }));
+  const [first, last] = workflowRuns();
   mapResponses((view, params) => {
     if (view !== "work") return;
     switch (params.get("cursor")) {
@@ -2019,22 +2022,81 @@ it("offers a returned page of workflows and stops at the end", async () => {
 it("pauses after five pages of unrelated work and can look further for a run", async () => {
   enableWorkflows();
   location.workflows = 1;
-  const { info, title } = workflowExamples(workspace).runs[0]!;
+  const [run] = workflowRuns();
   const pages: number[] = [];
   mapResponses((view, params) => {
     if (view !== "work") return;
     const page = Number(params.get("cursor"));
     pages.push(page);
-    return page === 6 ? { items: [{ ...entry, id: info.work_item_id, title, contract: { ...info, head: info.head.number } }] }
-      : { items: [entry], next_cursor: String(page + 1) };
+    return page === 6 ? { items: [run] } : { items: [entry], next_cursor: String(page + 1) };
   });
   show();
   const search = await screen.findByRole("button", { name: "Check for more results" });
   expect(pages).toEqual([0, 1, 2, 3, 4, 5]);
+  expect(screen.queryByText("No recent runs.")).toBeNull();
+  expect(screen.getByText("No runs found so far. There are more pages to check.")).toBeVisible();
   expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
   await userEvent.click(search);
-  expect(await screen.findByText(title)).toBeVisible();
+  expect(await screen.findByText(run!.title)).toBeVisible();
   expect(screen.queryByRole("button", { name: "Check for more results" })).toBeNull();
+});
+
+it("keeps a resumed search busy until the last page rules out any runs", async () => {
+  enableWorkflows();
+  location.workflows = 1;
+  let finish!: (response: Response) => void;
+  const last = new Promise<Response>(resolve => { finish = resolve; });
+  mapResponses((view, params) => {
+    if (view !== "work") return;
+    const page = Number(params.get("cursor"));
+    return page === 7 ? last : { items: [entry], next_cursor: String(page + 1) };
+  });
+  show();
+  const search = { name: "Check for more results" };
+  await userEvent.click(await screen.findByRole("button", search));
+  await waitFor(() => expect(seen.some(path => path.includes("cursor=7"))).toBe(true));
+  expect(screen.getByRole("button", search)).toHaveAttribute("aria-busy", "true");
+  expect(screen.queryByText("No recent runs.")).toBeNull();
+  finish(Response.json({ items: [] }));
+  expect(await screen.findByText("No recent runs.")).toBeVisible();
+  expect(screen.queryByRole("button", search)).toBeNull();
+});
+
+it("shows the next run after a paused search even when the first page had a run", async () => {
+  enableWorkflows();
+  location.workflows = 1;
+  const [first, last] = workflowRuns();
+  mapResponses((view, params) => {
+    if (view !== "work") return;
+    const page = Number(params.get("cursor"));
+    return page === 6 ? { items: [last] } : { items: [page ? entry : first], next_cursor: String(page + 1) };
+  });
+  show();
+  await userEvent.click(await screen.findByRole("button", { name: "Check for more results" }));
+  expect(await screen.findByText(last!.title)).toBeVisible();
+  expect(screen.getByText(first!.title)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+});
+
+it("keeps a paused workflow search separate from more runs and reports an empty directory only at the end", async () => {
+  enableWorkflows();
+  location.workflows = 1;
+  const [first, last] = workflowRuns();
+  mapResponses((view, params) => {
+    const page = Number(params.get("cursor"));
+    if (view === "contracts") return { items: [], next_cursor: page < 6 ? String(page + 1) : null };
+    if (view === "work") return page ? { items: [last] } : { items: [first], next_cursor: "1" };
+  });
+  show();
+  const more = await screen.findByRole("button", { name: "Load more" });
+  const search = await screen.findByRole("button", { name: "Check for more results" });
+  expect(screen.queryByText("No workflows in this workspace yet.")).toBeNull();
+  expect(screen.getByText("No workflows found so far. There are more pages to check.")).toBeVisible();
+  await userEvent.click(search);
+  expect(await screen.findByText("No workflows in this workspace yet.")).toBeVisible();
+  expect(screen.queryByText(last!.title)).toBeNull();
+  await userEvent.click(more);
+  expect(await screen.findByText(last!.title)).toBeVisible();
 });
 
 it("keeps a failed task list cursor out of Workflows", async () => {
@@ -4503,7 +4565,7 @@ function mapResponses(fixture: (view: string, params: URLSearchParams) => unknow
     const data = fixture(params.get("view") ?? "", params);
     if (data === undefined) return request(args);
     seen.push(args.endpoint);
-    return data instanceof Response ? data : Response.json(data);
+    return data instanceof Response || data instanceof Promise ? data : Response.json(data);
   };
 }
 
