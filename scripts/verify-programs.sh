@@ -24,12 +24,14 @@ printf '%s  %s\n' "$sum" "$work/verus.zip" | shasum -a 256 -c -
 unzip -q "$work/verus.zip" -d "$work"
 
 export VERUS="$PWD/$work/verus-$platform/verus"
-"$VERUS" --crate-type lib --crate-name program_rules --edition 2024 \
-	--no-cheating --no-external-by-default --output-json crates/nyxid-programs/src/rules/mod.rs >"$work/results.json"
+crate=crates/nyxid-programs
 if [ "${1-}" = --controls ]; then
-	python3 scripts/check_programs_proofs.py "$work/results.json" "$2/coverage.json"
-	"$2/openchrono" gates proof-controls --root crates/nyxid-programs --config proof-controls.json >"$2/controls.json"
-	cat "$2/controls.json"
+	crate="$2/crate"
+fi
+"$VERUS" --crate-type lib --crate-name program_rules --edition 2024 \
+	--no-cheating --no-external-by-default --output-json "$crate/src/rules/mod.rs" >"$work/results.json"
+if [ "${1-}" = --controls ]; then
+	python3 scripts/check_programs_proofs.py "$work/results.json" --controls "$2"
 else
 	python3 scripts/check_programs_proofs.py "$work/results.json"
 fi

@@ -1,16 +1,25 @@
 #!/usr/bin/env python3
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+from check_programs_proofs import check_edit
 from openchrono import run_check
 
 
 def prove(binary):
     crate = Path("crates/nyxid-programs")
+    work = binary.parent
+    snapshot = work / "crate"
+    shutil.copytree(crate / "src", snapshot / "src")
+    shutil.copyfile(crate / "proof-controls.json", snapshot / "proof-controls.json")
     root = "src/rules/mod.rs"
-    controls = json.loads((crate / "proof-controls.json").read_text())["proof_controls"]
+    controls = json.loads((snapshot / "proof-controls.json").read_text())["proof_controls"]
+    names = [c["id"] for c in controls]
+    if not names or not all(names) or len(set(names)) != len(names):
+        sys.exit("Proof control IDs must be unique and nonempty")
     targets = set()
     for control in controls:
         if (control["root"] != root or "verus" in control
@@ -19,17 +28,16 @@ def prove(binary):
         source = Path(control["source"])
         if source.parent != Path(root).parent or source.suffix != ".rs":
             sys.exit(f"{control['id']}: control source must be in the rules module")
+        check_edit(control, (snapshot / source).read_text())
         module = "" if source.name == "mod.rs" else source.stem + "::"
         targets.add(f"program_rules::{module}{control['function']}")
 
-    work = binary.parent
     subprocess.run(["scripts/verify-programs.sh", "--controls", work], check=True)
     coverage = json.loads((work / "coverage.json").read_text())
     rules, lemmas = set(coverage["rules"]), set(coverage["lemmas"])
-    result = json.loads((work / "controls.json").read_text())
-    rejected = result["results"]["proof_controls"]["controls_verified"]
-    if result["status"] != "passed" or rejected != len(controls):
-        sys.exit("OpenChrono did not verify every proof control")
+    rejected = json.loads((work / "controls.json").read_text())
+    if rejected != names:
+        sys.exit(f"Expected proof controls {names}, verified {rejected}")
     if unknown := targets - rules - lemmas:
         sys.exit(f"Unverified control targets: {sorted(unknown)}")
     missing_rules, missing_lemmas = rules - targets, lemmas - targets
@@ -44,10 +52,11 @@ def prove(binary):
     unproved = sorted(p["name"] for p in metadata["packages"] if p["name"] != crate.name)
     return [
         f"proved={crate / root}:{len(rules)}+{len(lemmas)}",
-        f"rejected={rejected}:" + ",".join(c["id"] for c in controls),
+        f"rejected={len(rejected)}:" + ",".join(rejected),
         f"unchallenged=rules:{len(missing_rules)},lemmas:{len(missing_lemmas)}",
         "unproved=" + (",".join(unproved) or "none"),
     ]
 
 
-run_check("prove", prove)
+if __name__ == "__main__":
+    run_check("prove", prove)

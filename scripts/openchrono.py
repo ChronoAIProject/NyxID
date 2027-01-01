@@ -17,6 +17,9 @@ BINARIES = {
 
 
 def read_checkout():
+    top = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True)
+    if Path(top.rstrip("\n")).resolve() != Path(__file__).resolve().parents[1]:
+        sys.exit("The scripts must belong to the root of the checked Git worktree")
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     changes = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=normal"])
     if "CHECK_COMMIT" in os.environ:
@@ -32,6 +35,11 @@ def run_check(name, check):
         print(f"usage: scripts/{name}", file=sys.stderr)
         sys.exit(2)
     os.chdir(Path(__file__).resolve().parents[1])
+    # Git's local variable list omits configuration overrides and discovery
+    # settings. Start Git and all subprocesses in the same checkout context.
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            del os.environ[key]
     os.environ["RUSTUP_TOOLCHAIN"] = "1.100.1"
     try:
         head, changed = read_checkout()

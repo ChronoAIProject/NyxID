@@ -3,6 +3,7 @@
 
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -19,31 +20,84 @@ CONTRACT = re.compile(
 )
 
 
+def block_end(text, start, opening, closing):
+    depth = 1
+    for index in range(start, len(text)):
+        depth += {opening: 1, closing: -1}.get(text[index], 0)
+        if not depth:
+            return index + 1
+    raise ValueError(f"unclosed {opening}")
+
+
+def executable_body(text, start, end):
+    """Locate an edit in the same restricted Rust subset as inventory()."""
+    # Preserve offsets while hiding comments, whole proof blocks and all
+    # attributes (including loop contracts nested inside a function body).
+    def hide(match):
+        if match.start() < end and start < match.end():
+            raise ValueError("edit touches a comment")
+        return " " * len(match[0])
+
+    text = re.sub(r"//[^\n]*", hide, text)
+    if re.search(r"""["']|/\*""", text):
+        raise ValueError("unsupported literal or block comment")
+    while True:
+        ghost = GHOST.search(text)
+        attr = re.search(r"#!?\[", text)
+        if not attr:
+            break
+        if ghost and ghost.start() == attr.start():
+            stop = block_end(text, ghost.end(), "{", "}")
+        else:
+            stop = block_end(text, attr.end(), "[", "]")
+        if attr.start() < end and start < stop:
+            raise ValueError("edit touches a contract or proof")
+        text = text[:attr.start()] + " " * (stop - attr.start()) + text[stop:]
+
+    if FORBIDDEN.search(text) or re.search(
+            r"\b(requires|ensures|invariant\w*|decreases|spec|proof|verus|assert|reveal|hide)\b", text):
+        raise ValueError("unexpected specification or proof in executable code")
+    for function in FUNCTION.finditer(text):
+        body = text.index("{", function.end()) + 1
+        stop = block_end(text, body, "{", "}")
+        if body <= start < stop - 1 and end <= stop:
+            return text[:body], text[stop - 1:]
+    raise ValueError("edit must be inside one executable function")
+
+
+def check_edit(control, text):
+    find, replace = control["find"], control["replace"]
+    try:
+        if not find or text.count(find) != 1 or find == replace:
+            raise ValueError("expected one unique executable change")
+        start = text.index(find)
+        original = executable_body(text, start, start + len(find))
+        changed = text.replace(find, replace, 1)
+        if executable_body(changed, start, start + len(replace)) != original:
+            raise ValueError("edit changed the function boundary")
+    except ValueError as error:
+        sys.exit(f"{control['id']}: {error}")
+
+
 def inventory(file, prefix):
     """Accept a small Rust subset so flags, macros or strings cannot hide a body."""
     source = re.sub(r"//.*", "", file.read_text())
     if '"' in source or "'" in source or "/*" in source:
         sys.exit(f"{file}: use line comments and keep literals containing delimiters out of rules")
     source = source.replace("#[cfg(verus_only)]\nuse vstd::prelude::*;", "")
-    if file == ROOT / "mod.rs":
+    if file.name == "mod.rs":
         source = source.replace("#![cfg_attr(verus_only, feature(proc_macro_hygiene))]", "")
 
     proofs = set()
     while block := GHOST.search(source):
-        depth = 1
-        for end in range(block.end(), len(source)):
-            depth += {"{": 1, "}": -1}.get(source[end], 0)
-            if not depth:
-                break
-        else:
-            sys.exit(f"{file}: unfinished proof block")
-        body = source[block.end():end]
+        end = block_end(source, block.end(), "{", "}")
+        body = source[block.end():end - 1]
         if bad := FORBIDDEN.search(body):
             sys.exit(f"{file}: forbidden in proofs: {bad[0]}")
         if FUNCTION.findall(body) != re.findall(r"\b(?:spec|proof)\s+fn\s+(\w+)", body):
             sys.exit(f"{file}: move executable functions outside proof blocks")
         proofs.update(re.findall(r"\bproof\s+fn\s+(\w+)", body))
-        source = source[:block.start()] + source[end + 1:]
+        source = source[:block.start()] + source[end:]
 
     rules = FUNCTION.findall(source)
     if rules != CONTRACT.findall(source) or len(set(rules)) != len(rules):
@@ -93,7 +147,34 @@ def check(report):
     return {"rules": sorted(rules), "lemmas": sorted(proofs)}
 
 
+def challenge(work):
+    # OpenChrono v0.5.7 reports a count only. Give it one named control
+    # per invocation, recording the ID only after that control succeeds.
+    crate = work / "crate"
+    manifest = json.loads((crate / "proof-controls.json").read_text())
+    config = crate / "one-control.json"
+    verified = []
+    for control in manifest["proof_controls"]:
+        config.write_text(json.dumps({**manifest, "proof_controls": [control]}))
+        output = subprocess.run([work / "openchrono", "gates", "proof-controls",
+                                 "--root", crate, "--config", config.name],
+                                stdout=subprocess.PIPE, text=True)
+        if output.returncode:
+            sys.exit(f"{control['id']}: {output.stdout}")
+        result = json.loads(output.stdout)
+        if result["status"] != "passed" or result["results"]["proof_controls"]["controls_verified"] != 1:
+            sys.exit(f"{control['id']}: expected one verified control")
+        verified.append(control["id"])
+    (work / "controls.json").write_text(json.dumps(verified))
+
+
 if __name__ == "__main__":
+    if sys.argv[2:3] == ["--controls"]:
+        work = Path(sys.argv[3])
+        ROOT = work / "crate/src/rules"
     coverage = check(json.loads(Path(sys.argv[1]).read_text()))
-    if len(sys.argv) == 3:
+    if sys.argv[2:3] == ["--controls"]:
+        (work / "coverage.json").write_text(json.dumps(coverage))
+        challenge(work)
+    elif len(sys.argv) == 3:
         Path(sys.argv[2]).write_text(json.dumps(coverage))

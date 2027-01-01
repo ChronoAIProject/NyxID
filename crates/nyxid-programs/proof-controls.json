@@ -122,6 +122,16 @@
       "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
     },
     {
+      "id": "next_mislabels_drain",
+      "source": "src/rules/schedule.rs",
+      "root": "src/rules/mod.rs",
+      "function": "next",
+      "find": "if blocked || start == calls.len() {",
+      "replace": "if blocked { return Action::Mismatch; }\n    if start == calls.len() {",
+      "expect_output": "postcondition not satisfied",
+      "extra_args": ["--crate-name", "program_rules", "--edition", "2024"]
+    },
+    {
       "id": "resume",
       "source": "src/rules/transition.rs",
       "root": "src/rules/mod.rs",
