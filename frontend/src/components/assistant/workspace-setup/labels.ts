@@ -6,6 +6,7 @@ import type { Proposal, PlanAgent, ResolvedAgent } from "@/schemas/workspace-set
 export function kindName(kind: PlanAgent["kind"]) {
   switch (kind) {
     case "specialist": return t("Specialist");
+    case "workspace_agent": return t("Workspace agent");
     case "nyxbot": return t("NyxBot");
     case "new_specialist": return t("New specialist");
     case "connected": return t("Connected agent");
@@ -33,6 +34,7 @@ export function reasonText(reason: ResolvedAgent["reason"]) {
 export function payerName(card: Proposal, owner: string, agent: Pick<ResolvedAgent, "kind" | "payer">) {
   // A connected agent runs in the person's own program, outside NyxID's credits.
   if (agent.kind === "connected") return t("Own AI plan");
+  if (agent.kind === "workspace_agent") return agent.payer === owner ? t("You") : t("Its owner");
   const id = agent.payer;
   if (id === owner) return t("You · Personal credits");
   return id === card.plan.organization_id ? card.audience.name : t("Unknown");

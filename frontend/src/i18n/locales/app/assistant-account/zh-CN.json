@@ -302,6 +302,7 @@
   "Incomplete · cost missing for {{total}} runs": "不完整 · {{total}} 次运行未报告费用",
   "Incomplete · counting began {{time}}.": "不完整 · 从 {{time}} 开始统计。",
   "It can look up agents, read work and assign parts of its tasks to other agents.": "它可以查找智能体、阅读工作内容，并将部分任务分配给其他智能体。",
+  "Its owner": "智能体的所有者",
   "Its parts": "子任务",
   "Job required": "请填写职责",
   "Join department": "加入部门",

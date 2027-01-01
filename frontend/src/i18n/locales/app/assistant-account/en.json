@@ -302,6 +302,7 @@
   "Incomplete · cost missing for {{total}} runs": "Incomplete · cost missing for {{total}} runs",
   "Incomplete · counting began {{time}}.": "Incomplete · counting began {{time}}.",
   "It can look up agents, read work and assign parts of its tasks to other agents.": "It can look up agents, read work and assign parts of its tasks to other agents.",
+  "Its owner": "Its owner",
   "Its parts": "Its parts",
   "Job required": "Job required",
   "Join department": "Join department",

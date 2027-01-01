@@ -42,6 +42,25 @@ fn only_the_coordinator_in_an_existing_workspace_can_be_a_workspace_agent() {
         assert_eq!(path, format!("agents[0].{field}"));
         assert!(schema::diagnostic("draft_workspace", &path, reason)["fix"].is_string());
     }
+    for (field, value) in [
+        ("access", Value::Null),
+        ("services", json!([])),
+        ("machine_ids", json!([])),
+        ("skill_ids", json!([])),
+    ] {
+        let mut edit = json!({"version":1,"digest":"digest","plan":valid});
+        edit["plan"]["agents"][0][field] = value;
+        if field != "access" {
+            let problem = invalid_shape("draft_workspace", &json!({"plan":edit["plan"]}));
+            assert_eq!(problem["path"], "agents[0]");
+            assert_eq!(
+                problem["expected"]["allowed_fields"],
+                json!(["ref", "kind", "id", "job"])
+            );
+        }
+        let raw = RawValue::from_string(edit.to_string()).unwrap();
+        assert!(matches!(Edit::parse(&raw), Err(Error::Plan {path,..}) if path == "agents[0]"));
+    }
     let mut new = body()["plan"].take();
     new["agents"] = valid["agents"].clone();
     new["coordinator"] = json!("chief");
@@ -85,10 +104,10 @@ fn candidate(f: &fixtures::Fixture, records: &Mutex<Receiver>) {
     incumbent(f, records);
     let mut r = records.lock().unwrap();
     r.member_role = Some("admin".into());
+    r.agents[0]["key_ids"] = json!([]);
     let mut row = r.agents[0].clone();
     row["id"] = json!(CANDIDATE);
     row["runtime_id"] = json!(PRIVATE);
-    row["key_ids"] = json!([]);
     row["external_id"] = json!("external");
     row["owner"]["id"] = json!("mem_00000000000000000000000003");
     row["name"] = json!("Planner");
@@ -266,7 +285,7 @@ async fn workspace_agent_needs_fleet_support_at_draft_and_dispatch() {
     security_readiness_service::remove_test_replica_capability(
         db,
         &replica,
-        "assistant:workspace-plan-any-coordinator-v1",
+        plans::ANY_COORDINATOR_READY,
     )
     .await;
     assert!(matches!(
@@ -303,7 +322,10 @@ async fn removal_after_a_paused_mixed_plan_leaves_the_workspace_agent_unchanged(
     candidate(&f, &records);
     let mut input = mixed_appointment();
     input["plan"]["agents"][0] = appointment()["plan"]["agents"][0].take();
+    input["plan"]["agents"][1]["tools"] = json!("read");
     let card = card(&f, person, &input).await;
+    assert_eq!(card["agents"][1]["assigners"], json!([]));
+    assert_eq!(card["agents"][1]["sharing"]["tools"], "read");
     let (head, _, _, _) = Box::pin(advance_to(&f, person, &card, "hire_ready")).await;
     let before = records.lock().unwrap().agents[1].clone();
     records.lock().unwrap().start_decision = Some(json!({"allowed":false,"obstacles":[]}));

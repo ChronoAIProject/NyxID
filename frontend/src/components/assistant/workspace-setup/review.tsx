@@ -164,11 +164,11 @@ export function TeamAccess({ card, owner }: { card: Proposal; owner: string }) {
             : agent.appointment.replaces_unnamed
               ? t("{{name}} replaces the current coordinator and can read all work in this workspace.", { name: agent.name })
               : t("{{name}} will coordinate the team and can read all work in this workspace.", { name: agent.name })}</p>
-          <p>{t("The coordinator can create work and give it to other agents.")}</p>
+          {kind !== "workspace_agent" && <p>{t("The coordinator can create work and give it to other agents.")}</p>}
         </>}
         {agent.department && <p>{t("Department")} · <bdi>{agent.department.name}</bdi></p>}
         {kind === "nyxbot" && <p>{t("NyxBot can use your account and give work to other agents.")}</p>}
-        {kind === "cma" ? agent.cma_preset && <CmaTerms preset={agent.cma_preset} /> : <>
+        {kind === "workspace_agent" ? null : kind === "cma" ? agent.cma_preset && <CmaTerms preset={agent.cma_preset} /> : <>
           <WorkspaceAssignment organization={!!agent.organization} nyxbot={kind === "nyxbot"} value={agent.access ?? "owner"} />
           {assigners.length > 0 && <p>{t("Agents who can assign work")} · {assigners.join(" · ")}</p>}
           {agent.department ? <HireTools value={agent.sharing?.tools ?? "off"} />
@@ -187,7 +187,7 @@ export function TeamAccess({ card, owner }: { card: Proposal; owner: string }) {
         {agent.mode === "autopilot" && <p className="text-ask">
           {t("For incoming workspace work, this agent can use its permissions and spend credits without asking you first, even when another agent assigns the work. Protected connections can still require approval.")}
         </p>}
-        {kind !== "cma" && <div className="flex flex-wrap gap-3 text-foreground">
+        {kind !== "cma" && kind !== "workspace_agent" && <div className="flex flex-wrap gap-3 text-foreground">
           <div className="min-w-0 grow basis-64"><Grants title={t("Existing access")} access={agent.existing} /></div>
           <div className="min-w-0 grow basis-64"><Grants title={t("Requested access")} access={agent.added} selectedSkillIds={planned.skill_ids} /></div>
         </div>}

@@ -315,11 +315,6 @@ pub(super) async fn save(
                     return Err(Error::Missing);
                 }
                 next.from_template = Some(true);
-            } else if payload["plan"]["departments"]
-                .as_array()
-                .is_some_and(|d| d.len() > 12)
-            {
-                security_readiness_service::require_serving(&state.db, templates::READY).await?;
             }
             if next.generation >= MAX_VERSIONS {
                 return Err(schema::issue("version", "version_limit"));
@@ -335,29 +330,9 @@ pub(super) async fn save(
             {
                 security_readiness_service::require_serving(&state.db, plans::READY).await?;
             }
-            if payload["plan"]["workspace_id"].is_string()
-                && payload["plan"]["coordinator"].is_string()
-                || payload["plan"]["agents"].as_array().is_some_and(|rows| {
-                    rows.iter().any(|a| {
-                        a["job"]
-                            .as_str()
-                            .is_some_and(|job| job.chars().count() > 240)
-                    })
-                })
-            {
-                security_readiness_service::require_serving(&state.db, plans::COORDINATOR_READY)
-                    .await?;
-            }
-            if payload["plan"]["workspace_id"].is_string() {
-                let mut required = Vec::new();
-                if payload["plan"]["agents"]
-                    .as_array()
-                    .is_some_and(|rows| rows.iter().any(|a| a.get("tools").is_some()))
-                {
-                    required.push(plans::HIRE_ACCESS_READY);
-                }
-                plans::hire_ready_with(state, &old.user_id, required).await?;
-            }
+            let plan: Plan =
+                serde_json::from_value(payload["plan"].clone()).map_err(|_| Error::Invalid)?;
+            templates::review_ready(state, &plan, &old.user_id).await?;
             if old.generation > 0 && payload["receipt"].is_null() {
                 // A private edit is a new plan. Never send its results to the app.
                 next.app_plan = None;

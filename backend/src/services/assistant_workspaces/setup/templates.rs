@@ -49,6 +49,7 @@ pub(crate) async fn visible_in(db: &mongodb::Database, keys: &[String]) -> bool 
 #[derive(Clone, Copy, Default)]
 pub(super) struct PlanRequirements {
     coordinator: bool,
+    any_coordinator: bool,
     hire_access: bool,
     department: bool,
     large_team: bool,
@@ -59,6 +60,14 @@ impl PlanRequirements {
         let hire_access = plan.has_hire_access();
         Self {
             coordinator: plan.appoints() || plan.agents.iter().any(|a| a.job.chars().count() > 240),
+            any_coordinator: plan.appoints()
+                && plan.agents.iter().any(|a| {
+                    a.reference == plan.coordinator
+                        && !matches!(
+                            a.kind,
+                            schema::Kind::NewSpecialist | schema::Kind::Specialist
+                        )
+                }),
             hire_access,
             department: hire_access
                 && plan
@@ -79,6 +88,9 @@ impl PlanRequirements {
         }
         if self.coordinator {
             required.push(plans::COORDINATOR_READY);
+        }
+        if self.any_coordinator {
+            required.push(plans::ANY_COORDINATOR_READY);
         }
         if self.large_team {
             required.push(READY);

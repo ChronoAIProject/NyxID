@@ -1608,6 +1608,16 @@ it.each([
   }
 });
 
+it("refreshes an appointment using only the four workspace agent fields", async () => {
+  current = workspaceAgent("Planner", "agent_owner");
+  current.refresh_required = true;
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Refresh review" }));
+  expect(writes[0]?.data.plan).toHaveProperty("agents", [{
+    ref: "chief", kind: "workspace_agent", id: "agt_00000000000000000000000003", job: "Coordinate the team",
+  }]);
+});
+
 it("identifies an unnamed workspace agent without offering or claiming new grants", async () => {
   current = workspaceAgent(null, owner);
   const u = mount();

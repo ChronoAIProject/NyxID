@@ -302,6 +302,7 @@
   "Incomplete · cost missing for {{total}} runs": "不完整 · {{total}} 次執行未回報費用",
   "Incomplete · counting began {{time}}.": "不完整 · 從 {{time}} 開始統計。",
   "It can look up agents, read work and assign parts of its tasks to other agents.": "它可以查詢代理程式、閱讀工作內容，並將部分任務指派給其他代理程式。",
+  "Its owner": "代理程式的擁有者",
   "Its parts": "子工作",
   "Job required": "請填寫職責",
   "Join department": "加入部門",

@@ -18,7 +18,7 @@ import { Problem } from "./common";
 function StepList({ card, show = "all" }: { card: Proposal; show?: "all" | "done" | "left" }) {
   const names = {
     cma_permission: t("Link CMA agent"), cma_registration: t("Check availability"),
-    department_membership: t("Join department"), hire_ready: t("Check availability"),
+    workspace_agent: t("Check availability"), department_membership: t("Join department"), hire_ready: t("Check availability"),
     workspace: card.plan.workspace_id ? t("Check workspace access") : t("Create workspace"), connection: t("Connect NyxID"), agent: t("Set up agent"),
     consent: t("Share agent"), share: t("Check availability"), runtime: t("Set up private runner"),
     connect_runtime: t("Connect private runner"), register: t("Register agent"), bind: t("Link agent key"),

@@ -96,7 +96,7 @@ fn authorize_agent(
     Ok(())
 }
 
-async fn find_agent(
+pub(super) async fn find_agent(
     facts: &delegated::WorkspaceFacts<'_>,
     id: &AgentId,
 ) -> Result<guild_client::contract::runtime::Agent> {
