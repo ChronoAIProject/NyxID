@@ -700,6 +700,58 @@ mod tests {
     }
 
     #[test]
+    fn person_principal_names_the_oauth_client() {
+        let mut auth = crate::test_utils::test_auth_user(&Uuid::new_v4().to_string());
+        auth.auth_method = AuthMethod::AccessToken;
+        auth.oauth_client_id = Some("client-alpha".to_string());
+
+        let claims = serde_json::to_value(PrincipalClaims::from_auth(&auth)).unwrap();
+
+        assert_eq!(
+            claims,
+            serde_json::json!({
+                "principal_kind": "person",
+                "client_id": "client-alpha",
+            })
+        );
+    }
+
+    #[test]
+    fn only_an_oauth_person_principal_names_a_client() {
+        for method in [
+            AuthMethod::Session,
+            AuthMethod::ApiKey,
+            AuthMethod::Relay,
+            AuthMethod::ServiceAccount,
+            AuthMethod::Delegated,
+        ] {
+            let mut auth = crate::test_utils::test_auth_user(&Uuid::new_v4().to_string());
+            auth.auth_method = method;
+            auth.oauth_client_id = Some("client-alpha".to_string());
+
+            let claims = serde_json::to_value(PrincipalClaims::from_auth(&auth)).unwrap();
+            assert!(claims.get("client_id").is_none(), "{claims}");
+        }
+    }
+
+    #[test]
+    fn person_without_an_oauth_client_keeps_the_existing_shape() {
+        let legacy = r#"{"principal_kind":"person"}"#;
+        let caller: PrincipalClaims = serde_json::from_str(legacy).unwrap();
+        assert_eq!(serde_json::to_string(&caller).unwrap(), legacy);
+
+        let mut auth = crate::test_utils::test_auth_user(&Uuid::new_v4().to_string());
+        auth.auth_method = AuthMethod::AccessToken;
+        for client in [None, Some(""), Some("  ")] {
+            auth.oauth_client_id = client.map(str::to_owned);
+            assert_eq!(
+                serde_json::to_string(&PrincipalClaims::from_auth(&auth)).unwrap(),
+                legacy
+            );
+        }
+    }
+
+    #[test]
     fn service_account_headers_omit_email_even_when_requested() {
         let mut svc = dummy_service();
         svc.identity_propagation_mode = "headers".to_string();

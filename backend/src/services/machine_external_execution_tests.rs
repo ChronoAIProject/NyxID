@@ -462,6 +462,14 @@ async fn external_real_oauth_jwt_mcp_auth_preserves_consent_and_client_through_d
         .await
         .unwrap();
     assert_eq!(auth.oauth_client_id.as_deref(), Some(client.id.as_str()));
+    let claims = crate::services::identity_service::signed_test_claims(
+        &f.state,
+        &f.owner,
+        &crate::services::identity_service::PrincipalClaims::from_auth(&auth),
+    )
+    .await;
+    assert_eq!(claims["principal_kind"], "person");
+    assert_eq!(claims["client_id"], client.id.as_str());
     assert!(auth.api_key_id.is_none());
     assert!(auth.assistant_chat.is_none());
     // Recovery uses only the persisted binding, so a cache-empty replica or a

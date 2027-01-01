@@ -1,5 +1,6 @@
 //! Real tools/call, REST proxy, and node-wire regression for repository paths.
 use super::*;
+use crate::models::approval_request::{ApprovalRequest, COLLECTION_NAME as REQUESTS};
 use crate::services::{catalog_spec_registry, mcp_service, openapi_parser};
 
 #[tokio::test]
@@ -368,7 +369,14 @@ async fn mcp_proxy_approvals_path_and_digests_match_published_contract() {
     assert!(crate::services::proxy_service::validate_requested_proxy_path(&old_path).is_err());
 }
 
-async fn exact_request(f: &Fixture, path: &str, method: &str, body: Value) -> Value {
+async fn exact_request(
+    f: &Fixture,
+    headers: &HeaderMap,
+    path: &str,
+    method: &str,
+    body: Value,
+    expected: StatusCode,
+) -> Value {
     use crate::handlers::exact_service_approvals as routes;
     let router = Router::new()
         .route("/exact", post(routes::create_request))
@@ -384,7 +392,7 @@ async fn exact_request(f: &Fixture, path: &str, method: &str, body: Value) -> Va
         .uri(path)
         .body(Body::from(body.to_string()))
         .unwrap();
-    *request.headers_mut() = f.key_headers();
+    *request.headers_mut() = headers.clone();
     request
         .headers_mut()
         .insert("content-type", "application/json".parse().unwrap());
@@ -392,15 +400,12 @@ async fn exact_request(f: &Fixture, path: &str, method: &str, body: Value) -> Va
     let status = response.status();
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 32768).await.unwrap()).unwrap();
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(status, expected, "{body}");
     body
 }
 
-#[tokio::test]
-async fn mcp_proxy_approvals_multisegment_redeem_keeps_authority_fences() {
-    use crate::models::approval_request::{ApprovalRequest, COLLECTION_NAME};
+async fn approve_request(f: &Fixture, headers: &HeaderMap) -> (Value, ApprovalRequest) {
     use crate::services::approval_service;
-    let f = Box::pin(github_fixture()).await;
     let catalog = mcp_service::load_operation_catalog(
         &f.state.db,
         f.state.node_ws_manager.as_ref(),
@@ -430,30 +435,24 @@ async fn mcp_proxy_approvals_multisegment_redeem_keeps_authority_fences() {
     .unwrap();
     let args = json!({"path":"backend/src", "owner":"ChronoAIProject", "repo":"NyxID"});
     let digest = mcp_service::exact_operation_digest(&f.service, endpoint, &args);
-    let created = Box::pin(exact_request(&f, "/exact", "POST", json!({
+    let created = Box::pin(exact_request(f, headers, "/exact", "POST", json!({
         "user_service_id":f.service, "endpoint_id":endpoint.endpoint_id,
         "catalog_digest":mcp_service::operation_catalog_digest(&catalog.services),
         "exact_view_digest":mcp_service::exact_operation_view_digest(&mcp_service::exact_operation_view(&catalog.services)),
         "endpoint_contract_digest":mcp_service::endpoint_contract_digest(endpoint),
         "operation_digest":digest, "operation_id":endpoint.endpoint_id,
         "idempotency_key":uuid::Uuid::new_v4().to_string(), "arguments":args,
-    }))).await;
+    }), StatusCode::OK)).await;
     assert_eq!(created["state"], "pending");
+    assert_eq!(created["operation_digest"], digest);
     let id = created["request_id"].as_str().unwrap();
     let row = f
         .state
         .db
-        .collection::<ApprovalRequest>(COLLECTION_NAME)
+        .collection::<ApprovalRequest>(REQUESTS)
         .find_one(doc! {"_id":id})
         .await
         .unwrap()
-        .unwrap();
-    let authority = row
-        .exact_service
-        .as_ref()
-        .unwrap()
-        .execution_authority_binding
-        .clone()
         .unwrap();
     Box::pin(approval_service::process_decision(
         &f.state.db,
@@ -469,23 +468,43 @@ async fn mcp_proxy_approvals_multisegment_redeem_keeps_authority_fences() {
     ))
     .await
     .unwrap();
+    (created, row)
+}
+
+#[tokio::test]
+async fn mcp_proxy_approvals_multisegment_redeem_keeps_authority_fences() {
+    let f = Box::pin(github_fixture()).await;
+    let headers = f.key_headers();
+    let (created, row) = Box::pin(approve_request(&f, &headers)).await;
+    let id = created["request_id"].as_str().unwrap();
+    let authority = row
+        .exact_service
+        .as_ref()
+        .unwrap()
+        .execution_authority_binding
+        .clone()
+        .unwrap();
     let observed = Box::pin(exact_request(
         &f,
+        &headers,
         &format!("/exact/{id}"),
         "GET",
         Value::Null,
+        StatusCode::OK,
     ))
     .await;
     assert_eq!(observed["state"], "approved", "{observed}");
     let result = Box::pin(exact_request(
         &f,
+        &headers,
         &format!("/exact/{id}/redeem"),
         "POST",
         created.clone(),
+        StatusCode::OK,
     ))
     .await;
     assert_eq!(result["state"], "redeemed", "{result}");
-    assert_eq!(result["operation_digest"], digest);
+    assert_eq!(result["operation_digest"], created["operation_digest"]);
     assert_eq!(
         f.paths.lock().unwrap().pop().unwrap(),
         "/repos/ChronoAIProject/NyxID/contents/backend/src"
@@ -493,7 +512,7 @@ async fn mcp_proxy_approvals_multisegment_redeem_keeps_authority_fences() {
     let row = f
         .state
         .db
-        .collection::<ApprovalRequest>(COLLECTION_NAME)
+        .collection::<ApprovalRequest>(REQUESTS)
         .find_one(doc! {"_id":id})
         .await
         .unwrap()
@@ -507,4 +526,70 @@ async fn mcp_proxy_approvals_multisegment_redeem_keeps_authority_fences() {
         .unwrap();
     assert_eq!(after.digest, authority.digest);
     assert_eq!(after.projection_version, authority.projection_version);
+}
+
+#[tokio::test]
+async fn approved_call_names_only_the_app_bound_to_the_request() {
+    let f = Box::pin(github_fixture()).await;
+    f.signed_identity(true).await;
+    let (client, app) = f.app_headers().await;
+    let (_, other) = f.app_headers().await;
+    let session = crate::services::token_service::create_session(&f.state.db, &f.owner, None, None)
+        .await
+        .unwrap();
+    let mut cookie = HeaderMap::new();
+    cookie.insert(
+        "cookie",
+        format!("nyx_session={}", session.session_token)
+            .parse()
+            .unwrap(),
+    );
+    for (headers, expected_client) in [(&cookie, None), (&app, Some(client.as_str()))] {
+        let (created, row) = Box::pin(approve_request(&f, headers)).await;
+        let path = format!("/exact/{}/redeem", row.id);
+        if let Some(client) = expected_client {
+            assert_eq!(row.requester_type, "access_token");
+            assert_eq!(row.requester_id, client);
+            for wrong in [&other, &cookie] {
+                let denied = Box::pin(exact_request(
+                    &f,
+                    wrong,
+                    &path,
+                    "POST",
+                    created.clone(),
+                    StatusCode::FORBIDDEN,
+                ))
+                .await;
+                assert_eq!(
+                    denied["message"],
+                    "Forbidden: exact_service_request_binding_mismatch"
+                );
+                assert!(f.headers.lock().unwrap().is_empty());
+            }
+        }
+        let result = Box::pin(exact_request(
+            &f,
+            headers,
+            &path,
+            "POST",
+            created,
+            StatusCode::OK,
+        ))
+        .await;
+        assert_eq!(result["state"], "redeemed", "{result}");
+        let sent = f.headers.lock().unwrap().pop().unwrap();
+        let claims = crate::services::identity_service::verified_assertion(
+            &f.state,
+            &sent,
+            proxy_parity::AUDIENCE,
+        );
+        assert_eq!(claims["principal_kind"], "person");
+        if expected_client.is_some() {
+            assert_eq!(claims["client_id"], row.requester_id);
+        } else {
+            assert_eq!(row.requester_type, "session");
+            f.assert_legacy_identity(&sent, &claims, true);
+        }
+    }
+    f.state.db.drop().await.unwrap();
 }

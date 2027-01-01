@@ -16753,12 +16753,16 @@ pub(crate) mod proxy_resolution_integration_tests {
         let mut state = test_app_state(db.clone());
         state.config.domain_aliases.base_urls = vec![issuer_address.clone()];
         state.config.domain_aliases.issuer_url = Some(issuer_address.clone());
-        for (slug, server, at_catalog, selected) in [
-            ("own", &own, true, false),
-            ("other", &other, false, false),
-            ("own-new", &own, true, true),
-            ("other-new", &other, false, true),
+        for (slug, server, at_catalog, selected, client) in [
+            ("own", &own, true, false, None),
+            ("other", &other, false, false, None),
+            ("own-app", &own, true, false, Some("proxy-client")),
+            ("other-app", &other, false, false, Some("proxy-client")),
+            ("own-new", &own, true, true, None),
+            ("other-new", &other, false, true, None),
         ] {
+            let mut auth = access_token_auth(&member_id);
+            auth.oauth_client_id = client.map(str::to_owned);
             if selected {
                 db.collection::<bson::Document>(crate::models::downstream_service::COLLECTION_NAME)
                     .update_one(
@@ -16788,7 +16792,7 @@ pub(crate) mod proxy_resolution_integration_tests {
                 .insert("x-nyxid-identity-token", "from-client".parse().unwrap());
             let response = proxy_request_by_slug_inner(
                 &state,
-                &access_token_auth(&member_id),
+                &auth,
                 slug,
                 "status",
                 request,
@@ -16827,10 +16831,17 @@ pub(crate) mod proxy_resolution_integration_tests {
             if at_catalog {
                 assert_eq!(claims["nyx_service_id"], catalog.id);
                 assert_eq!(claims["principal_kind"], "person");
-                crate::client_contract::assert_matches("/identity/person", &claims);
+                if let Some(client_id) = client {
+                    crate::client_contract::assert_matches("/identity/person_with_app", &claims);
+                    assert_eq!(claims["client_id"], client_id);
+                } else {
+                    crate::client_contract::assert_matches("/identity/person", &claims);
+                    assert!(claims.get("client_id").is_none());
+                }
             } else {
                 assert_eq!(claims["nyx_service_id"], service.id);
                 assert!(claims.get("principal_kind").is_none());
+                assert!(claims.get("client_id").is_none());
                 crate::client_contract::assert_matches("/identity/unstated", &claims);
             }
         }
