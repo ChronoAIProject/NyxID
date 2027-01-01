@@ -464,8 +464,10 @@ latest allowed starts and the minimum buffer. It writes nothing.
 The preview lists up to 1,000 validated allocated streams for the person,
 current producer account and namespace. The most recently accepted usage
 comes first. Each stream includes its validated position. When the page
-reports a shortened list, the API can include older streams by ID with
-their validated sequence and digest. The same 1,000-stream limit applies.
+reports a shortened list, no admin endpoint returns the sequence and digest
+for the omitted streams. Publication can include an older stream only if
+you already know its ID, validated sequence and digest. NyxID checks each
+position and accepts at most 1,000 streams per publication.
 
 Publication gives a separate reason for each refusal.
 
@@ -486,7 +488,10 @@ list. Compare the preview with the latest version after adding Sandboxes.
 The audit entry counts all omitted eligible streams, including those outside
 the preview. Listing a stream later never bills its earlier usage. Settings
 reject a change that clears the low limit or lowers it below the buffer of
-the version in effect or of a scheduled version.
+the version in effect or of a scheduled version. After a smaller buffer takes
+effect, wait for late usage to settle before lowering the low limit because
+earlier usage still needs the larger buffer and stays on hold until the
+limit covers it.
 
 Upgrade every server before the first publication. **Turn debit off on every
 server before going back to an older version.** Follow the
@@ -496,15 +501,25 @@ saving settings. To recover, upgrade every server, restore a low limit that
 covers the effective and every scheduled buffer, and publish the next version
 for the same person with the full stream list if the selection was lost.
 
-Debit-enabled startup checks the [first epoch cutoff](#rollout-and-remaining-launch-work)
-on the payer's service timeline. If the payer selection is missing or the
-low limit is insufficient, startup still requires an unambiguous published
-timeline, the effective prepaid policy and the usual wallet and provider
-checks for the latest effective epoch in the current namespace. The server
-logs the pause and starts without charging anyone. Accepted usage stays
-on hold. The worker checks selection again before booking each charge and
-automatically retries held usage when the payer becomes available. The server
-logs changes in payer availability.
+With debit enabled, invalid local settings prevent startup. Enable ingest
+and billing, set the producer namespace and a positive reconciliation
+interval, configure a Lago client and keep `BILLING_FAIL_CLOSED=false`.
+
+If a database or provider check fails, the server starts with Sandbox debit
+paused on that server. It logs the reason once. The application worker retries
+the full check on the first pass at least one second after each failed check.
+It verifies the usage schema, exact accounting migration, active CMA catalog
+entry, payer selection, fleet activation and [first epoch cutoff](#rollout-and-remaining-launch-work).
+It also checks the synced rate card and plan, the prepaid policy for the
+latest effective epoch in this producer namespace, the wallet and provider
+prices. Both payer reads must succeed and the low limit must cover both the
+effective buffer and the buffer at that epoch.
+
+During the pause the worker leaves usage events untouched and sends no
+Sandbox charges. When all checks pass, the server logs recovery once and
+the worker starts processing usage in that same pass. Each charge still
+requires its own checks. If the selection disappears later, affected usage
+goes on hold and retries automatically.
 
 Both raw usage switches default off. Before opting in, run the one-shot
 `nyxid-server migrate-sandbox-usage` command. It installs the versioned indexes
@@ -1114,8 +1129,8 @@ alone leaves the revision and hint count unchanged.
 
 A stop that ended before activation leaves no period. The first pricing
 epoch for each account and service must take effect at least ten minutes
-after durable v5 activation. Debit-enabled startup refuses a missing activation
-or an earlier first epoch, even if a later epoch uses a new producer namespace.
+after durable v5 activation. A missing activation or an earlier first epoch
+pauses debit at startup, even if a later epoch uses a new producer namespace.
 
 1. Deploy v5 everywhere with debit off. Wait for the complete fleet to be
    ready and for `billing:sandbox-raw-finance-v5` to show `activated=true`
