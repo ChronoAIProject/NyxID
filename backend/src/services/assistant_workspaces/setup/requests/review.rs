@@ -1,6 +1,10 @@
 use super::*;
 use futures::future::try_join_all;
-use guild_client::contract::common::{ExternalIdQuery, HIGHEST};
+use guild_client::contract::{
+    common::{Assignee, ExternalIdQuery, HIGHEST, Page, PageQuery, WorkspaceLimits},
+    ids::MemberId,
+    trigger::{TriggerSource, WorkTemplate},
+};
 use operations::Resource;
 use std::collections::HashMap;
 
@@ -46,7 +50,11 @@ async fn name(
 
 fn workspace(entry: &Entry) -> Option<&WorkspaceId> {
     match &entry.target {
-        Target::PutConnection { workspace_id, .. }
+        Target::UpdateWorkspace { workspace_id, .. }
+        | Target::CreateTrigger { workspace_id }
+        | Target::UpdateTrigger { workspace_id, .. }
+        | Target::CreateAgent { workspace_id }
+        | Target::PutConnection { workspace_id, .. }
         | Target::CreateDepartment { workspace_id }
         | Target::UpdateDepartment { workspace_id, .. } => Some(workspace_id),
         _ => None,
@@ -61,11 +69,16 @@ async fn resolve_all(state: &AppState, person: Person, entries: &mut [Entry]) ->
         .filter_map(workspace)
         .map(|id| (id.as_str().to_owned(), id.clone()))
         .collect();
-    let names: HashMap<String, Option<String>> =
+    let names: HashMap<String, Option<Value>> =
         try_join_all(ids.into_iter().map(|(key, id)| async move {
             let call = operations::call(state, "getWorkspace", Some(&id), None)?;
-            let name = name(state, person, call, &key).await?;
-            Ok::<_, Error>((key, name))
+            let workspace = read::<Value>(state, person, call).await?.filter(|w| {
+                w["id"] == key
+                    && w["name"]
+                        .as_str()
+                        .is_some_and(|n| schema::visible_name(n, 100))
+            });
+            Ok::<_, Error>((key, workspace))
         }))
         .await?
         .into_iter()
@@ -79,20 +92,260 @@ async fn resolve_all(state: &AppState, person: Person, entries: &mut [Entry]) ->
     Ok(())
 }
 
+async fn agent_name(
+    state: &AppState,
+    person: Person,
+    ws: &WorkspaceId,
+    id: &AgentId,
+) -> Result<Option<String>> {
+    let call = operations::call(state, "getAgent", Some(ws), Some(Resource::Agent(id)))?;
+    name(state, person, call, id.as_str()).await
+}
+
+async fn member_name(
+    state: &AppState,
+    person: Person,
+    ws: &WorkspaceId,
+    id: &MemberId,
+) -> Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct Member {
+        id: MemberId,
+        display_name: String,
+    }
+    let mut query = PageQuery {
+        limit: Some(200),
+        cursor: None,
+    };
+    for _ in 0..32 {
+        let mut call = operations::call(state, "listMembers", Some(ws), None)?;
+        call.request = call.request.query(&query);
+        let Some(page) = read::<Page<Member>>(state, person, call).await? else {
+            break;
+        };
+        if let Some(m) = page.items.into_iter().find(|m| m.id == *id) {
+            return Ok(schema::visible_name(&m.display_name, 100).then_some(m.display_name));
+        }
+        if page
+            .next_cursor
+            .as_ref()
+            .is_none_or(|c| c.is_empty() || c.len() > 512 || Some(c) == query.cursor.as_ref())
+        {
+            break;
+        }
+        query.cursor = page.next_cursor;
+    }
+    Ok(None)
+}
+
+async fn template_names(
+    state: &AppState,
+    person: Person,
+    ws: &WorkspaceId,
+    template: &WorkTemplate,
+    review: &mut Value,
+    unreadable: &mut Vec<&'static str>,
+) -> Result<()> {
+    let department = template.department_id.clone().map(Assignee::from);
+    for (field, target) in [
+        ("assignee_name", template.assignee.as_ref()),
+        ("department_name", department.as_ref()),
+    ] {
+        let (kind, found) = match target {
+            None => continue,
+            Some(Assignee::Agent(id)) => ("agent", agent_name(state, person, ws, id).await?),
+            Some(Assignee::Department { id, .. }) => (
+                "department",
+                name(
+                    state,
+                    person,
+                    operations::call(
+                        state,
+                        "getDepartment",
+                        Some(ws),
+                        Some(Resource::Department(id)),
+                    )?,
+                    id.as_str(),
+                )
+                .await?,
+            ),
+            Some(Assignee::Member(id)) => ("member", member_name(state, person, ws, id).await?),
+        };
+        if let Some(n) = found {
+            review[field] = json!(n);
+        } else {
+            unreadable.push(kind);
+        }
+    }
+    Ok(())
+}
+
+fn next_start(source: &Value) -> Option<chrono::DateTime<Utc>> {
+    use crate::models::trigger_schedule::{ScheduleKind, ScheduleSpec};
+    let spec = ScheduleSpec {
+        timing: ScheduleKind::Cron {
+            expression: source["cron"].as_str()?.to_owned(),
+            timezone: source["time_zone"].as_str()?.to_owned(),
+        },
+        start: None,
+        end: None,
+        max_runs: None,
+        grace_seconds: None,
+    };
+    crate::services::trigger_schedule::compute::next(&spec, Utc::now())
+        .ok()
+        .flatten()
+}
+
 async fn resolve(
     state: &AppState,
     person: Person,
     entry: &mut Entry,
-    names: &HashMap<String, Option<String>>,
+    names: &HashMap<String, Option<Value>>,
 ) -> Result<()> {
     let mut unreadable = Vec::new();
-    if let Some(id) = workspace(entry) {
-        match names.get(id.as_str()).cloned().flatten() {
-            Some(name) => entry.review["workspace_name"] = json!(name),
-            None => unreadable.push("workspace"),
-        }
+    let current = workspace(entry).and_then(|id| names.get(id.as_str())?.as_ref());
+    if let Some(w) = current {
+        entry.review["workspace_name"] = w["name"].clone();
+    } else if workspace(entry).is_some() {
+        unreadable.push("workspace");
     }
     match &entry.target {
+        Target::UpdateWorkspace { workspace_id, .. } => {
+            let body: Value = serde_json::from_str(&entry.body).map_err(|_| Error::Unavailable)?;
+            if let Some(w) = current {
+                if let Some(revision) = w["revision"].as_u64().filter(|n| (1..=HIGHEST).contains(n))
+                {
+                    entry.review["current_revision"] = json!(revision);
+                } else {
+                    unreadable.push("workspace");
+                }
+                if let Some(changes) = body["limits"].as_object() {
+                    if let Ok(stored) =
+                        serde_json::from_value::<WorkspaceLimits>(w["limits"].clone())
+                    {
+                        let limits = json!(stored);
+                        let defaults = json!(WorkspaceLimits::DEFAULTS);
+                        let mut used = Vec::new();
+                        for key in changes.keys() {
+                            let value = limits.get(key).unwrap_or_else(|| {
+                                used.push(key);
+                                &defaults[key]
+                            });
+                            if value.as_u64().is_none_or(|n| n > HIGHEST) {
+                                unreadable.push("workspace");
+                                break;
+                            }
+                            entry.review["current_limits"][key] = value.clone();
+                        }
+                        entry.review["default_limits"] = json!(used);
+                    } else {
+                        unreadable.push("workspace");
+                    }
+                }
+            }
+            for (field, value) in [
+                ("coordinator_name", &body["coordinator"]),
+                (
+                    "current_coordinator_name",
+                    &current.unwrap_or(&Value::Null)["coordinator"],
+                ),
+            ] {
+                if value.is_null() {
+                    continue;
+                }
+                let Ok(id) = serde_json::from_value::<AgentId>(value.clone()) else {
+                    unreadable.push("agent");
+                    continue;
+                };
+                if field == "current_coordinator_name" {
+                    entry.review["current_coordinator"] = json!(id);
+                }
+                if let Some(n) = agent_name(state, person, workspace_id, &id).await? {
+                    entry.review[field] = json!(n);
+                } else {
+                    unreadable.push("agent");
+                }
+            }
+        }
+        Target::CreateAgent { .. } => {
+            let body: Value = serde_json::from_str(&entry.body).map_err(|_| Error::Unavailable)?;
+            let id = body["key_id"].as_str().ok_or(Error::Unavailable)?;
+            if let Some(key) = inventory::connected(&state.db, &person.user.to_string())
+                .await
+                .ok()
+                .and_then(|mut keys| keys.remove(id))
+                && key.agent_key()
+                && schema::visible_name(&key.name, 100)
+            {
+                entry.review["key_name"] = json!(key.name);
+            } else {
+                unreadable.push("key");
+            }
+        }
+        Target::CreateTrigger { workspace_id } | Target::UpdateTrigger { workspace_id, .. } => {
+            let body: Value = serde_json::from_str(&entry.body).map_err(|_| Error::Unavailable)?;
+            if let Target::UpdateTrigger { trigger_id, .. } = &entry.target {
+                let call = operations::call(
+                    state,
+                    "getTrigger",
+                    Some(workspace_id),
+                    Some(Resource::Trigger(trigger_id)),
+                )?;
+                #[derive(Deserialize)]
+                struct Schedule {
+                    id: TriggerId,
+                    revision: Revision,
+                    name: String,
+                    enabled: bool,
+                    source: TriggerSource,
+                    template: WorkTemplate,
+                }
+                if let Some(old) = read::<Schedule>(state, person, call).await?
+                    && old.id == *trigger_id
+                    && schema::visible_name(&old.name, 100)
+                    && (1..=HIGHEST).contains(&old.revision.0)
+                {
+                    entry.review["trigger_name"] = json!(old.name);
+                    entry.review["current_revision"] = json!(old.revision);
+                    let mut previous =
+                        json!({"enabled":old.enabled,"source":old.source,"template":old.template});
+                    if input::validate_schedule(&previous["source"]).is_err()
+                        || !input::reviewable(&previous)
+                        || previous.to_string().contains("whsec_")
+                        || !schema::visible_name(&old.template.title, 200)
+                    {
+                        unreadable.push("trigger");
+                    } else {
+                        template_names(
+                            state,
+                            person,
+                            workspace_id,
+                            &old.template,
+                            &mut previous,
+                            &mut unreadable,
+                        )
+                        .await?;
+                        entry.review["current"] = previous;
+                    }
+                } else {
+                    unreadable.push("trigger");
+                }
+            }
+            if let Some(template) = body.get("template") {
+                let template: WorkTemplate =
+                    serde_json::from_value(template.clone()).map_err(|_| Error::Unavailable)?;
+                template_names(
+                    state,
+                    person,
+                    workspace_id,
+                    &template,
+                    &mut entry.review,
+                    &mut unreadable,
+                )
+                .await?;
+            }
+        }
         Target::RotateRuntimeSecret { runtime_id }
         | Target::PutConnection {
             runtime_id: RuntimeRef::Id(runtime_id),
@@ -180,6 +433,8 @@ async fn resolve(
         _ => {}
     }
     if !unreadable.is_empty() {
+        let mut seen = std::collections::HashSet::new();
+        unreadable.retain(|kind| seen.insert(*kind));
         entry.review["unreadable"] = json!(unreadable);
     }
     Ok(())
@@ -198,6 +453,15 @@ fn view(row: &Approval, data: &Payload, link: Option<&str>) -> Result<Value> {
             "current_revision",
             "department_name",
             "unreadable",
+            "coordinator_name",
+            "current_coordinator",
+            "current_coordinator_name",
+            "current_limits",
+            "default_limits",
+            "trigger_name",
+            "current",
+            "assignee_name",
+            "key_name",
         ] {
             if let Some(value) = entry.review.get(field) {
                 item[field] = value.clone();
@@ -220,6 +484,23 @@ fn view(row: &Approval, data: &Payload, link: Option<&str>) -> Result<Value> {
             .any(|e| e.review.get("unreadable").is_some())
     {
         view["digest"] = json!(canonical_digest(&view));
+    }
+    for item in view["requests"].as_array_mut().unwrap() {
+        if matches!(
+            item["operation"].as_str(),
+            Some("createTrigger" | "updateTrigger")
+        ) && item["body"]
+            .get("enabled")
+            .or_else(|| item["current"].get("enabled"))
+            .and_then(Value::as_bool)
+            != Some(false)
+            && let Some(source) = item["body"]
+                .get("source")
+                .or_else(|| item["current"].get("source"))
+            && let Some(next) = next_start(source)
+        {
+            item["next_start"] = json!(next);
+        }
     }
     Ok(view)
 }
@@ -276,7 +557,7 @@ pub(super) async fn decide(
         resolve_all(state, person, &mut data.entries).await?;
         let mut changed = false;
         for entry in &data.entries {
-            if let Target::UpdateDepartment { revision, .. } = &entry.target
+            if let Some(revision) = entry.target.revision()
                 && let Some(current) = entry.review["current_revision"].as_u64()
                 && current != revision.0
             {

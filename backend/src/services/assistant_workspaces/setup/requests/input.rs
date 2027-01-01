@@ -1,8 +1,11 @@
 use super::*;
 use guild_client::contract::{
     common::{Extensions, HIGHEST, name_problem},
-    org::{CreateDepartment, Lifecycle, Routing, UpdateDepartment},
-    runtime::{CreateRuntime, Delivery, PutConnection, RotateSecret, RuntimeVisibility, Scope},
+    org::{CreateDepartment, Lifecycle, Routing, UpdateDepartment, UpdateWorkspace},
+    runtime::{
+        CreateAgent, CreateRuntime, Delivery, PutConnection, RotateSecret, RuntimeVisibility, Scope,
+    },
+    trigger::{CreateTrigger, UpdateTrigger, WorkTemplate},
 };
 
 #[derive(Deserialize)]
@@ -15,6 +18,21 @@ pub(super) struct Submission {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "camelCase", deny_unknown_fields)]
 pub(super) enum Target {
+    UpdateWorkspace {
+        workspace_id: WorkspaceId,
+        revision: Revision,
+    },
+    CreateTrigger {
+        workspace_id: WorkspaceId,
+    },
+    UpdateTrigger {
+        workspace_id: WorkspaceId,
+        trigger_id: TriggerId,
+        revision: Revision,
+    },
+    CreateAgent {
+        workspace_id: WorkspaceId,
+    },
     CreateRuntime {},
     RotateRuntimeSecret {
         runtime_id: RuntimeId,
@@ -42,7 +60,7 @@ pub(super) enum RuntimeRef {
 
 // Check the submitted JSON before typed readers or URL parsing can normalize it.
 // Never include caller-defined keys (especially extension keys) in diagnostics.
-fn reviewable(value: &Value) -> bool {
+pub(super) fn reviewable(value: &Value) -> bool {
     let safe = |s: &str| schema::visible_text(s, usize::MAX);
     match value {
         Value::String(s) => safe(s),
@@ -71,14 +89,94 @@ fn omit_nulls(spec: &mut Value) {
     if let Some(fields) = spec.get_mut("properties").and_then(Value::as_object_mut) {
         fields.values_mut().for_each(omit_nulls);
     }
+    if let Some(items) = spec.get_mut("items") {
+        omit_nulls(items);
+    }
     if let Some(choices) = spec.get_mut("oneOf").and_then(Value::as_array_mut) {
         choices.iter_mut().for_each(omit_nulls);
+    }
+}
+
+const LIMITS: &[(&str, u64, u64)] = &[
+    ("max_depth", 0, 10),
+    ("max_children", 0, 100),
+    ("max_descendants", 0, 500),
+    ("max_handoffs", 0, 100),
+    ("max_messages", 0, 2000),
+    ("max_asks", 0, 500),
+    ("max_follow_ups", 0, 100),
+    ("max_revisions", 0, 10),
+    ("max_attempts", 1, 20),
+    ("max_returns", 0, 100),
+    ("max_unclaimed_seconds", 60, 604800),
+    ("max_runs_per_period", 0, u32::MAX as u64),
+    ("period_seconds", 60, 2678400),
+    ("max_spend_micros_per_period", 0, HIGHEST),
+    ("max_spend_micros_per_root", 0, HIGHEST),
+];
+
+pub(super) fn validate_schedule(source: &Value) -> std::result::Result<(), &'static str> {
+    if source["type"] != "schedule" {
+        return Err("body.source.type");
+    }
+    let cron = source["cron"].as_str().ok_or("body.source.cron")?;
+    crate::services::trigger_schedule::compute::cron(cron).map_err(|_| "body.source.cron")?;
+    let zone = source["time_zone"]
+        .as_str()
+        .ok_or("body.source.time_zone")?;
+    crate::services::trigger_schedule::compute::timezone(zone)
+        .map_err(|_| "body.source.time_zone")?;
+    Ok(())
+}
+
+fn validate_template(template: &WorkTemplate) -> std::result::Result<(), &'static str> {
+    if !schema::visible_name(&template.title, 200) {
+        return Err("body.template.title");
+    }
+    if template
+        .labels
+        .iter()
+        .any(|label| !schema::visible_name(label, 50))
+    {
+        return Err("body.template.labels");
+    }
+    if template
+        .resources
+        .iter()
+        .any(|r| !schema::visible_name(&r.name, 200))
+    {
+        return Err("body.template.resources");
+    }
+    if template.expected_values.iter().any(|v| {
+        matches!(
+            v.kind,
+            guild_client::contract::values::ValueType::Unknown(_)
+        )
+    }) {
+        return Err("body.template.expected_values");
+    }
+    Ok(())
+}
+
+fn unchanged(input: &Value, typed: &Value) -> bool {
+    match (input, typed) {
+        (Value::Object(fields), Value::Object(out)) => fields
+            .iter()
+            .all(|(k, v)| out.get(k).is_some_and(|other| unchanged(v, other))),
+        (Value::Array(items), Value::Array(out)) => {
+            items.len() == out.len() && items.iter().zip(out).all(|(a, b)| unchanged(a, b))
+        }
+        _ => input == typed,
     }
 }
 
 impl Target {
     pub(super) fn operation(&self) -> &'static str {
         match self {
+            Self::UpdateWorkspace { .. } => "updateWorkspace",
+            Self::CreateTrigger { .. } => "createTrigger",
+            Self::UpdateTrigger { .. } => "updateTrigger",
+            Self::CreateAgent { .. } => "createAgent",
             Self::CreateRuntime {} => "createRuntime",
             Self::RotateRuntimeSecret { .. } => "rotateRuntimeSecret",
             Self::PutConnection { .. } => "putConnection",
@@ -87,11 +185,24 @@ impl Target {
         }
     }
 
-    fn body_problem(&self, index: usize, body: &Value, field: &str) -> Error {
+    pub(super) fn revision(&self) -> Option<Revision> {
+        match self {
+            Self::UpdateDepartment { revision, .. }
+            | Self::UpdateWorkspace { revision, .. }
+            | Self::UpdateTrigger { revision, .. } => Some(*revision),
+            _ => None,
+        }
+    }
+
+    fn body_spec(&self) -> Value {
         let mut generator = schemars::generate::SchemaSettings::default()
             .with(|settings| settings.inline_subschemas = true)
             .into_generator();
         let mut spec: Value = match self {
+            Self::UpdateWorkspace { .. } => generator.subschema_for::<UpdateWorkspace>(),
+            Self::CreateTrigger { .. } => generator.subschema_for::<CreateTrigger>(),
+            Self::UpdateTrigger { .. } => generator.subschema_for::<UpdateTrigger>(),
+            Self::CreateAgent { .. } => generator.subschema_for::<CreateAgent>(),
             Self::CreateRuntime {} => generator.subschema_for::<CreateRuntime>(),
             Self::RotateRuntimeSecret { .. } => generator.subschema_for::<RotateSecret>(),
             Self::PutConnection { .. } => generator.subschema_for::<PutConnection>(),
@@ -99,10 +210,43 @@ impl Target {
             Self::UpdateDepartment { .. } => generator.subschema_for::<UpdateDepartment>(),
         }
         .into();
-        if matches!(self, Self::CreateRuntime {} | Self::CreateDepartment { .. }) {
-            omit_nulls(&mut spec);
+        match self {
+            Self::UpdateWorkspace { .. } => {
+                let fields = spec["properties"].as_object_mut().unwrap();
+                fields.retain(|k, _| {
+                    matches!(
+                        k.as_str(),
+                        "coordinator" | "coordinator_reads_all" | "limits"
+                    )
+                });
+                fields.get_mut("coordinator").unwrap()["type"] = json!(["string", "null"]);
+                let limits = fields.get_mut("limits").unwrap();
+                omit_nulls(limits);
+                for &(key, min, max) in LIMITS {
+                    limits["properties"][key] =
+                        json!({"type":"integer","minimum":min,"maximum":max});
+                }
+            }
+            Self::CreateTrigger { .. } | Self::UpdateTrigger { .. } => {
+                omit_nulls(&mut spec);
+                spec["properties"]["source"]["oneOf"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|s| s["properties"]["type"]["const"] == "schedule");
+            }
+            Self::CreateAgent { .. } | Self::CreateRuntime {} | Self::CreateDepartment { .. } => {
+                omit_nulls(&mut spec)
+            }
+            _ => {}
         }
-        let (field, reason) = if field == "body" || (field == "body.limits" && reviewable(body)) {
+        spec
+    }
+
+    fn body_problem(&self, index: usize, body: &Value, field: &str) -> Error {
+        let spec = self.body_spec();
+        let (field, reason) = if field == "body"
+            || (field == "body.limits" && reviewable(body) && body["limits"] != json!({}))
+        {
             schema::shape_error(body, &spec)
         } else {
             (
@@ -129,7 +273,7 @@ impl Target {
         }
     }
 
-    fn validate(&self, body: &Value) -> std::result::Result<(), &'static str> {
+    fn validate(&self, body: &Value, owner: &str) -> std::result::Result<(), &'static str> {
         let fields = body.as_object().ok_or("body")?;
         for (key, value) in fields {
             if !reviewable(value) {
@@ -143,6 +287,10 @@ impl Target {
                     "delivery" => "body.delivery.url",
                     "extensions" => "body.extensions",
                     "limits" => "body.limits",
+                    "key_id" => "body.key_id",
+                    "source" => "body.source",
+                    "template" => "body.template",
+                    "agent" => "body.agent",
                     _ => "body",
                 });
             }
@@ -163,6 +311,77 @@ impl Target {
             return Err("body.external_id");
         }
         let checked = match self {
+            Self::UpdateWorkspace { .. } => {
+                let v: UpdateWorkspace =
+                    serde_json::from_value(body.clone()).map_err(|_| "body")?;
+                if v.coordinator.is_none() && fields.contains_key("coordinator_reads_all")
+                    || v.coordinator.as_ref().is_some_and(Option::is_some)
+                        && !v.coordinator_reads_all
+                {
+                    return Err("body.coordinator_reads_all");
+                }
+                if v.coordinator.is_none() && v.limits.is_none() {
+                    return Err("body");
+                }
+                if body["limits"].as_object().is_some_and(|m| m.is_empty()) {
+                    return Err("body.limits");
+                }
+                json!(v)
+            }
+            Self::CreateTrigger { .. } => {
+                let v: CreateTrigger = serde_json::from_value(body.clone()).map_err(|_| "body")?;
+                validate_schedule(&body["source"])?;
+                validate_template(&v.template)?;
+                json!(v)
+            }
+            Self::UpdateTrigger { .. } => {
+                if fields.is_empty() {
+                    return Err("body");
+                }
+                let v: UpdateTrigger = serde_json::from_value(body.clone()).map_err(|_| "body")?;
+                if let Some(source) = body.get("source") {
+                    validate_schedule(source)?;
+                }
+                if let Some(template) = &v.template {
+                    validate_template(template)?;
+                }
+                json!(v)
+            }
+            Self::CreateAgent { .. } => {
+                let v: CreateAgent = serde_json::from_value(body.clone()).map_err(|_| "body")?;
+                if body["agent"]["owner"] != json!({"type":"person","id":owner}) {
+                    return Err("body.agent.owner");
+                }
+                if !schema::visible_name(&v.key_id, 128) {
+                    return Err("body.key_id");
+                }
+                if !schema::visible_name(&v.agent.name, 100) {
+                    return Err("body.agent.name");
+                }
+                if v.agent.scopes.as_ref().is_some_and(|s| {
+                    s.is_empty()
+                        || s.contains(&Scope::Unknown)
+                        || s.contains(&Scope::AgentsManage)
+                        || !s.contains(&Scope::WorkPerform)
+                }) {
+                    return Err("body.agent.scopes");
+                }
+                if v.agent
+                    .skills
+                    .iter()
+                    .any(|s| !schema::visible_name(&s.name, 100))
+                {
+                    return Err("body.agent.skills");
+                }
+                if v.agent
+                    .resources
+                    .iter()
+                    .any(|s| !schema::visible_name(&s.name, 200))
+                {
+                    return Err("body.agent.resources");
+                }
+                json!(v)
+            }
             Self::CreateRuntime {} => {
                 let v: CreateRuntime = serde_json::from_value(body.clone()).map_err(|_| "body")?;
                 if v.principal
@@ -234,10 +453,7 @@ impl Target {
                 }
                 json!(v)
             }
-            Self::UpdateDepartment { revision, .. } => {
-                if !(1..=HIGHEST).contains(&revision.0) {
-                    return Err("revision");
-                }
+            Self::UpdateDepartment { .. } => {
                 let v: UpdateDepartment =
                     serde_json::from_value(body.clone()).map_err(|_| "body")?;
                 if v.leader
@@ -255,13 +471,27 @@ impl Target {
                 json!(v)
             }
         };
-        // Several nested contract readers ignore unknown fields or accept future enum values.
-        for (key, value) in fields {
-            if checked.get(key) != Some(value) {
-                return Err(match (self, key.as_str()) {
-                    (Self::CreateDepartment { .. }, "extensions") => "body.extensions",
-                    _ => "body",
-                });
+        // Contract readers add defaults to nested objects and can ignore unknown fields.
+        if matches!(
+            self,
+            Self::UpdateWorkspace { .. }
+                | Self::CreateTrigger { .. }
+                | Self::UpdateTrigger { .. }
+                | Self::CreateAgent { .. }
+        ) {
+            if !unchanged(body, &checked)
+                || !crate::services::assistant_team_tools::matches_spec(body, &self.body_spec())
+            {
+                return Err("body");
+            }
+        } else {
+            for (key, value) in fields {
+                if checked.get(key) != Some(value) {
+                    return Err(match (self, key.as_str()) {
+                        (Self::CreateDepartment { .. }, "extensions") => "body.extensions",
+                        _ => "body",
+                    });
+                }
             }
         }
         for (field, max, path) in [
@@ -284,21 +514,7 @@ impl Target {
         {
             return Err("body.max_concurrent_runs");
         }
-        for (key, min, max) in [
-            ("max_depth", 0, 10),
-            ("max_children", 0, 100),
-            ("max_descendants", 0, 500),
-            ("max_handoffs", 0, 100),
-            ("max_messages", 0, 2000),
-            ("max_asks", 0, 500),
-            ("max_follow_ups", 0, 100),
-            ("max_revisions", 0, 10),
-            ("max_attempts", 1, 20),
-            ("max_returns", 0, 100),
-            ("max_unclaimed_seconds", 60, 604800),
-            ("max_spend_micros_per_period", 0, HIGHEST),
-            ("max_spend_micros_per_root", 0, HIGHEST),
-        ] {
+        for &(key, min, max) in LIMITS {
             if body["limits"][key]
                 .as_u64()
                 .is_some_and(|n| !(min..=max).contains(&n))
@@ -306,7 +522,12 @@ impl Target {
                 return Err("body.limits");
             }
         }
-        if let Some(fields) = body["extensions"].as_object() {
+        let extensions = if matches!(self, Self::CreateAgent { .. }) {
+            &body["agent"]["extensions"]
+        } else {
+            &body["extensions"]
+        };
+        if let Some(fields) = extensions.as_object() {
             static KEY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
                 regex::Regex::new(
                     r"^[a-z0-9]([a-z0-9.-]{0,61}[a-z0-9])?/[a-z0-9][a-z0-9._-]{0,62}$",
@@ -316,18 +537,41 @@ impl Target {
             let update = matches!(self, Self::UpdateDepartment { .. });
             if fields.len() > Extensions::MOST * if update { 2 } else { 1 }
                 || fields.keys().any(|k| !KEY.is_match(k))
-                || (!update && body["extensions"].to_string().len() > 16 * 1024)
+                || (!update && extensions.to_string().len() > 16 * 1024)
             {
-                return Err("body.extensions");
+                return Err(if matches!(self, Self::CreateAgent { .. }) {
+                    "body.agent.extensions"
+                } else {
+                    "body.extensions"
+                });
             }
         }
         Ok(())
     }
 }
 
-pub(super) fn entries(requests: Vec<Value>) -> Result<Vec<Entry>> {
+pub(super) async fn entries(
+    state: &AppState,
+    owner: &str,
+    requests: Vec<Value>,
+) -> Result<Vec<Entry>> {
     if !(1..=10).contains(&requests.len()) {
         return Err(schema::issue("requests", "invalid_value"));
+    }
+    if let Some(index) = requests.iter().position(|entry| {
+        matches!(
+            entry["operation"].as_str(),
+            Some("updateWorkspace" | "createTrigger" | "updateTrigger" | "createAgent")
+        )
+    }) && (security_readiness_service::require_serving(&state.db, EXPANDED_READY)
+        .await
+        .is_err()
+        || !operations::contract::setup_requests(state).await)
+    {
+        return Err(schema::issue(
+            format!("requests[{index}].operation"),
+            "invalid_value",
+        ));
     }
     let mut new = std::collections::HashMap::new();
     for (i, r) in requests.iter().enumerate() {
@@ -344,6 +588,8 @@ pub(super) fn entries(requests: Vec<Value>) -> Result<Vec<Entry>> {
         }
     }
     let mut departments = std::collections::HashSet::new();
+    let mut workspaces = std::collections::HashSet::new();
+    let mut triggers = std::collections::HashSet::new();
     requests
         .into_iter()
         .enumerate()
@@ -356,12 +602,31 @@ pub(super) fn entries(requests: Vec<Value>) -> Result<Vec<Entry>> {
                 .unwrap_or_default();
             let target: Target =
                 serde_json::from_value(request).map_err(|_| invalid("operation"))?;
-            if let Target::UpdateDepartment { department_id, .. } = &target
-                && !departments.insert(department_id.clone())
-            {
-                return Err(invalid("department_id"));
+            match &target {
+                Target::UpdateDepartment { department_id, .. }
+                    if !departments.insert(department_id.clone()) =>
+                {
+                    return Err(invalid("department_id"));
+                }
+                Target::UpdateWorkspace { workspace_id, .. }
+                    if !workspaces.insert(workspace_id.clone()) =>
+                {
+                    return Err(invalid("workspace_id"));
+                }
+                Target::UpdateTrigger { trigger_id, .. }
+                    if !triggers.insert(trigger_id.clone()) =>
+                {
+                    return Err(invalid("trigger_id"));
+                }
+                _ => {}
             }
-            target.validate(&body).map_err(|field| {
+            if target
+                .revision()
+                .is_some_and(|r| !(1..=HIGHEST).contains(&r.0))
+            {
+                return Err(invalid("revision"));
+            }
+            target.validate(&body, owner).map_err(|field| {
                 if field.starts_with("body") {
                     target.body_problem(i, &body, field)
                 } else {

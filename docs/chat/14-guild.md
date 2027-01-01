@@ -1340,6 +1340,25 @@ Require Workspaces, setup, NyxAgent, Guild, the
 [app API](../API.md#workspace-setup-requests) prepares an ordered list for
 one person. No conversation, model turn or agent decision is involved.
 
+Only new submissions that include `updateWorkspace`, `createTrigger`,
+`updateTrigger` or `createAgent` require the expanded serving capability
+and compatible Guild contract 1.1.0 or later. If either is missing, reject
+the first new operation as unknown. The five original operations retain
+their sealed form, page fields and digest during upgrades.
+
+Allow one update per workspace, trigger or department with its revision.
+Combine coordinator and limit changes for a workspace. An appointment
+requires `coordinator_reads_all: true`. Null removes the coordinator.
+Reject the acknowledgement alone, other workspace fields, empty changes
+and empty limits. Each limit must be a number in the contract range.
+Reject null even though a direct workspace edit can remove a ceiling.
+Allow only schedules with five cron fields and a known time zone. A
+schedule edit needs at least one field. A self-calling agent needs the
+approving person's user ID as its person owner and a single-line key ID.
+Check nested fields and enum values against the contract. Every submitted
+field must survive a typed round trip unchanged. Keep omitted defaults out
+of the sealed body.
+
 For a missing or invalid body field, the app receives its indexed path
 and the operation's type, choices or limits in `expected`. When an optional
 field rejects `null`, the path names the field to omit. An invalid member
@@ -1360,13 +1379,21 @@ stricter single-line checks for names. The shared check also covers setup
 plan department descriptions and instructions, direct instruction edits
 and template attribution.
 
-Bind the caller’s kind, ID and name at submission. Seal the targets, exact
-body bytes, return link and later results together in `workspace_requests`.
+Bind the caller’s kind, ID and name at submission. Serialize each submitted
+body as compact JSON. Seal the targets, those exact bytes, the return link
+and later results together in `workspace_requests`.
 Render the review from the sealed bytes. Resolve external IDs only from a
 preceding registration or the signed-in person’s own runtime. Read workspace,
 runtime and department names with the owner’s sign-in and verify the IDs.
-Read each workspace once and all other targets concurrently.
-Bind the names and current department revision into the review digest.
+Read each workspace once and resolve the entries concurrently.
+Resolve both coordinators, schedule assignees and departments with that
+sign-in. Verify the key against the owner's personal agent key inventory.
+An unreadable key or a trigger whose current source is not a schedule
+blocks approval. Bind names, current workspace, trigger and department
+revisions, schedule settings and each requested limit's current value
+and default status into the review digest. Use `WorkspaceLimits::DEFAULTS`
+for absent limits. Compute the next schedule instant after the digest on
+every read so time alone cannot change the decision.
 An unreadable target blocks approval until a fresh review succeeds. Only
 a verified revision mismatch ends review. Resolve the targets again and
 compare the digest at approval. Fence the decision against erasure and recheck the
@@ -1421,8 +1448,14 @@ seven days after approval. Issue each first token before that cutoff and
 save the in-progress entry before sending it. A restart resumes
 the first unresolved entry with a fresh token, identical bytes and key.
 A transport failure, HTTP 401 or 429, server failure or `idempotency_in_flight`
-leaves the entry in progress. Reserve the final hour of the seven-day
-replay window to avoid sending a repeat after Guild forgets the key.
+leaves the entry in progress. A 401 uses the ordinary retry interval.
+Honor `Retry-After` for 429, 5xx and `idempotency_in_flight`. After those
+checks a known refusal needs its matching 4xx status. An unknown code
+with a 4xx status other than 401 or 429 ends delivery with entry error
+`unknown`. A revision mismatch ends the list with `revision_changed`.
+Other definite refusals end it with `request_refused`.
+Reserve the final hour of the seven-day replay window to avoid sending
+a repeat after Guild forgets the key.
 Keep the entry in progress until the full seven days from its first
 token have elapsed, then stop with an unknown outcome. If the cutoff
 passes before the next entry starts, keep all completed answers and
@@ -1434,8 +1467,14 @@ answer that arrives after the cutoff counts as completion.
 Late cleanup never restarts retention. Never dispatch later entries after
 a refusal or an unknown outcome. Guild checks access at each attempt.
 It refuses approved department updates that raise or remove ceilings,
-and creation with more than ten concurrent runs. Account erasure removes
-the document even during delivery. A late response cannot recreate it.
+and creation with more than ten concurrent runs. At delivery Guild accepts
+workspace limits set for the first time, kept or lowered. A raised or
+removed limit receives 403 `person_required` for the entire update,
+including any coordinator change.
+Guild does not retain that refusal under the delivery key. NyxID leaves
+later entries `not_sent` and keeps the failure in the receipt.
+Account erasure removes the document even during delivery. A late
+response cannot recreate it.
 
 ### Workspace setup in chat
 

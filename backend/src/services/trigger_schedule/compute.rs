@@ -17,7 +17,7 @@ pub fn timezone(value: &str) -> AppResult<Tz> {
     value.parse().map_err(|_| invalid("Unknown IANA timezone"))
 }
 
-fn cron(expression: &str) -> AppResult<Cron> {
+pub(crate) fn cron(expression: &str) -> AppResult<Cron> {
     if expression.len() > 256 || expression.split_whitespace().count() != 5 {
         return Err(invalid(
             "Cron must have five fields: minute hour day month weekday",

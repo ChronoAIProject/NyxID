@@ -16,6 +16,7 @@ fn supports(version: Option<&str>) -> bool {
 pub(in crate::services::assistant_workspaces) struct Support {
     basic: bool,
     changes: bool,
+    setup_requests: bool,
 }
 
 // Builds of draft.10 that served before it had conditional work changes and
@@ -38,7 +39,13 @@ fn support(version: Option<&str>, header: Option<&str>) -> Support {
                             && !EARLY_DRAFT_TEN.iter().any(|early| build.starts_with(early))
                     })
         });
-    Support { basic, changes }
+    let setup_requests = basic
+        && version.is_some_and(|v| Version::parse(v).is_ok_and(|v| v >= Version::new(1, 1, 0)));
+    Support {
+        basic,
+        changes,
+        setup_requests,
+    }
 }
 
 async fn fetch(state: &AppState) -> Result<Support> {
@@ -87,6 +94,10 @@ async fn supported(state: &AppState, has: fn(Support) -> bool) -> bool {
 
 pub(in crate::services::assistant_workspaces) async fn available(state: &AppState) -> bool {
     supported(state, |caps| caps.basic).await
+}
+
+pub(in crate::services::assistant_workspaces) async fn setup_requests(state: &AppState) -> bool {
+    supported(state, |caps| caps.setup_requests).await
 }
 
 pub(super) async fn changes(state: &AppState) -> bool {
