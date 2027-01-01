@@ -55,11 +55,13 @@ export function BillingFundingChart({ rows }: { rows: BillingUsageRow[] }) {
     estimated.unknown,
     ...values.map((lane) => lane.display.unknown),
   );
-  const hasFundingShares = totalKnown > 0n;
+  const hasFundingShares =
+    totalKnown > 0n &&
+    values.every((lane) => lane.known.sum >= 0n && !lane.known.unpricedReturn);
   const describedLanes = values.filter((lane) =>
     hasFundingShares
       ? lane.known.sum > 0n
-      : totalKnown === 0n && lane.known.unknown < rows.length,
+      : !lane.known.unpricedReturn && lane.known.unknown < rows.length,
   );
   const barLabel = describedLanes.length > 0
     ? describedLanes
@@ -95,7 +97,7 @@ export function BillingFundingChart({ rows }: { rows: BillingUsageRow[] }) {
         role="img"
         aria-label={t("{{value}}: {{barLabel}}", { value: incomplete > 0 ? t("Known funding") : t(BILLING_FIELD_LABELS.funding), barLabel: barLabel })}
       >
-        {values.map((lane) => (
+        {hasFundingShares && values.map((lane) => (
           <span
             aria-hidden="true"
             className="funding-segment"

@@ -786,6 +786,14 @@ pub(crate) async fn list_user_services_with_sources_selected_in_group(
         selection,
     )
     .await?;
+    retain_current_catalogs(db, &mut services).await?;
+    Ok(services)
+}
+
+async fn retain_current_catalogs(
+    db: &Database,
+    services: &mut Vec<UserServiceWithSource>,
+) -> AppResult<()> {
     let retired = retired_catalog_ids(db, services.iter().map(|row| &row.service)).await?;
     services.retain(|row| {
         row.service
@@ -793,7 +801,20 @@ pub(crate) async fn list_user_services_with_sources_selected_in_group(
             .as_ref()
             .is_none_or(|id| !retired.contains(id))
     });
-    Ok(services)
+    Ok(())
+}
+
+/// The personal tier has already been exhausted. Keep the inventory's
+/// membership, role, visibility, ordering and catalog retirement rules.
+pub(crate) async fn organization_catalog_candidates(
+    db: &Database,
+    memberships: &[crate::models::org_membership::OrgMembership],
+    catalog: &str,
+) -> AppResult<Vec<UserServiceWithSource>> {
+    let mut rows =
+        organization_candidates(db, false, false, memberships, None, Some(catalog)).await?;
+    retain_current_catalogs(db, &mut rows).await?;
+    Ok(rows)
 }
 
 async fn scoped_service_candidates(
@@ -823,6 +844,29 @@ async fn scoped_service_candidates(
     })
     .collect();
 
+    out.extend(
+        organization_candidates(
+            db,
+            include_scope_denied,
+            include_disabled,
+            memberships,
+            selected,
+            catalog_service_id,
+        )
+        .await?,
+    );
+    Ok(out)
+}
+
+async fn organization_candidates(
+    db: &Database,
+    include_scope_denied: bool,
+    include_disabled: bool,
+    memberships: &[crate::models::org_membership::OrgMembership],
+    selected: Option<&[String]>,
+    catalog_service_id: Option<&str>,
+) -> AppResult<Vec<UserServiceWithSource>> {
+    let mut out = Vec::new();
     // Bound the owner and role predicates even for unfiltered inventory reads.
     // A member has at most one membership per org (unique compound index).
     const ORG_BATCH_SIZE: usize = 100;

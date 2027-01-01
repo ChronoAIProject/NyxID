@@ -280,6 +280,32 @@ async fn a_comment_naming_an_agent_has_no_work_or_turn_route() {
 }
 
 #[tokio::test]
+async fn contract_changes_require_the_contract_subject_and_only_create_a_receipt() {
+    let (db, app) = setup().await;
+    let mut change = event(1);
+    let id = format!("ctr_{:026}", 1);
+    change["type"] = json!("contract.changed");
+    change["dataschema"] = json!(format!("{SCHEMA_BASE}/contract.changed.json"));
+    change["data"] = json!({"id":id,"revision":2,"fields":["approval"],"newest_version":1});
+    check(
+        &app,
+        batch(std::slice::from_ref(&change)),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    change["subject"] = json!(id);
+    check(&app, batch(&[change]), StatusCode::ACCEPTED).await;
+    let rows = db.collection::<Document>(COLLECTION_NAME);
+    assert_eq!(
+        rows.count_documents(doc! {"event_type":"contract.changed","route":null})
+            .await
+            .unwrap(),
+        1
+    );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn coordinator_asks_use_the_ask_subject_without_routing_to_work() {
     let (db, app) = setup().await;
     let mut events = vec![event(1)];

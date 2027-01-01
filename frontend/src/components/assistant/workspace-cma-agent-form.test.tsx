@@ -3,10 +3,13 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { z } from "zod";
-import { accountKey } from "@/hooks/use-assistant-workspaces";
+import { accountKey, useWorkspaceChange, useWorkspacePages } from "@/hooks/use-assistant-workspaces";
+import { changes, workspaceRefresh } from "@/hooks/workspace-refresh";
 import { appI18n } from "@/i18n";
 import { getAssistantIdentityRevision, transitionAssistantIdentity } from "@/lib/assistant/identity";
+import { connection } from "@/schemas/assistant_workspaces";
 import { useAuthStore } from "@/stores/auth-store";
+import { PersonalWorkspaceAgents } from "./workspace-agents";
 import { WorkspaceCmaAgents } from "./workspace-cma-agents";
 import { catalog, type places, type Progress, type Review } from "./workspace-cma-creation";
 
@@ -42,11 +45,11 @@ const button = (name: string) => screen.getByRole("button", { name });
 const create = () => button("Create and link agent");
 const radio = (name: RegExp) => screen.getByRole("radio", { name });
 
-function show() {
-  render(<QueryClientProvider client={client}>
+function show(trigger = "CMA agent", queryClient = client) {
+  render(<QueryClientProvider client={queryClient}>
     <WorkspaceCmaAgents board={{ user: "owner", revision: getAssistantIdentityRevision(), workspace }} name="Studio" stopped={false} />
   </QueryClientProvider>);
-  fireEvent.click(button("CMA agent"));
+  fireEvent.click(button(trigger));
 }
 
 async function fill(rules = true) {
@@ -65,7 +68,7 @@ async function fillFields(rules = true) {
 beforeEach(() => {
   transitionAssistantIdentity("owner");
   useAuthStore.setState({ user: { id: "owner", capabilities: { enabled_features: [
-    "assistant:workspaces", "assistant:workspace-cma-agents", "assistant:workspace-setup", "assistant:nyxagent-engine",
+    "assistant:workspaces", "assistant:guild", "assistant:workspace-cma-agents", "assistant:workspace-setup", "assistant:nyxagent-engine",
   ] } } as never });
   catalogData = { ...destination, slot: { used: 0, limit: 1 }, quota: { used: 5, limit: 8, free: 3 },
     choices: [{ parent: { kind: "new" }, label: "New Sandbox", blocked_by: [], review: "fresh" }],
@@ -117,6 +120,64 @@ afterEach(async () => {
   globalThis.__nyxidAssistantHttpMock = undefined;
   useAuthStore.setState({ user: null });
   await appI18n.changeLanguage("en");
+});
+
+it("refreshes the open CMA inventory and creation choices on a connection change", async () => {
+  await fill();
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  reads.length = 0;
+  const account = accountKey({ user: "owner", revision: getAssistantIdentityRevision() });
+  const refresh = workspaceRefresh(client, account, workspace, () => false);
+  refresh.request(changes(JSON.stringify([{ kind: "connection.updated" }])));
+  await waitFor(() => expect(reads).toEqual(expect.arrayContaining([
+    base.replace("creations", "agents") + "?workspace=" + workspace,
+    base + "?workspace=" + workspace,
+  ])));
+  expect(screen.getByLabelText("Name")).toHaveValue("Writer");
+});
+
+it("keeps the CMA dialog and draft as connections load and the running job when sharing becomes ready", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const board = { user: "owner", revision: getAssistantIdentityRevision(), workspace };
+  const runtime = "rtm_00000000000000000000000000";
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  let finish!: (reply: Response) => void;
+  const pending = new Promise<Response>(resolve => { finish = resolve; });
+  globalThis.__nyxidAssistantHttpMock = args => args.endpoint.includes("view=connections") ? pending : request(args);
+  function Sharing() {
+    const connections = useWorkspacePages({ ...board, view: "connections" }, connection);
+    const connect = useWorkspaceChange(board);
+    return <PersonalWorkspaceAgents board={board} workspace={{ id: workspace, name: "Studio", state: "active",
+      revision: 1, owner: { type: "person", id: board.user }, nyxid_runtime: runtime, spend_unit: "credit" }}
+      connections={connections.rows} complete={connections.isSuccess && !connections.hasNextPage}
+      connect={connect} empty manage onShare={vi.fn()} />;
+  }
+  render(<QueryClientProvider client={client}><Sharing /></QueryClientProvider>);
+  expect(screen.getByText("Load the remaining connections to check sharing.")).toBeVisible();
+  fireEvent.click(button("CMA agent"));
+  await fillFields();
+  const dialog = screen.getByRole("dialog");
+  finish(Response.json({ items: [] }));
+  await screen.findByText("Turn on agents");
+  expect(screen.queryByRole("dialog")).toBe(dialog);
+  expect(screen.getByLabelText("Name")).toHaveValue("Writer");
+  fireEvent.click(radio(/New Sandbox/));
+  fireEvent.click(create());
+  await screen.findByText(/Starting the Sandbox/);
+  globalThis.__nyxidAssistantHttpMock = args => args.endpoint.includes("view=connections")
+    ? Response.json({ items: [{ runtime_id: runtime, delivery_state: "healthy", scopes: ["work_create", "work_perform", "agents_manage"] }] })
+    : request(args);
+  await act(() => client.invalidateQueries({ queryKey: [...accountKey(board), workspace, "connections"] }));
+  await screen.findByText("Add an agent");
+  expect(screen.queryByRole("button", { name: "CMA agent", hidden: true })).toBeNull();
+  expect(screen.queryByRole("dialog")).toBe(dialog);
+  current = ready;
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  expect(await screen.findByText("Your agent is ready to take work.")).toBeVisible();
+  expect(writes).toHaveLength(1);
+  vi.useRealTimers();
+  fireEvent.click(button("Close"));
+  await waitFor(() => expect(button("Add an agent")).toHaveFocus());
 });
 
 it("requires an explicit rules choice and submits exactly the reviewed new Sandbox", async () => {
@@ -174,6 +235,26 @@ it.each([
   await waitFor(() => expect(writes).toHaveLength(1));
   expect(writes[0]?.body).toEqual({ workspace, parent: place("Tools").parent, review: "use-Tools",
     name: "Writer", system_prompt: "Review changes.", preset: "guarded", duration_days: 7, payer: "self", connects: true });
+});
+
+it("refreshes the Sandbox list and quota on return from CMA within the default minute", async () => {
+  const appClient = new QueryClient({ defaultOptions: { queries: { staleTime: 60000 } } });
+  catalogData.quota = { used: 8, limit: 8, free: 0 };
+  show("CMA agent", appClient);
+  await fillFields();
+  expect(screen.queryByText("New Sandbox")).toBeNull();
+  expect(screen.getByRole("link", { name: "Manage Sandboxes in CMA" })).toHaveAttribute("target", "_blank");
+  focusManager.setFocused(false);
+  catalogData.quota = { used: 7, limit: 8, free: 1 };
+  catalogData.sandboxes = [];
+  focusManager.setFocused(true);
+  expect(await screen.findByText("New Sandbox")).toBeVisible();
+  expect(screen.queryByText(/You’ve reached your CMA Sandbox limit/)).toBeNull();
+  expect(screen.queryByText("In an existing Sandbox")).toBeNull();
+  expect(screen.getByLabelText("Name")).toHaveValue("Writer");
+  expect(reads.filter(p => p === base + "?workspace=" + workspace)).toHaveLength(2);
+  expect(reads.filter(p => p.includes("/jobs?"))).toHaveLength(1);
+  expect(writes).toHaveLength(0);
 });
 
 it("requires a named place when there are several and never changes it after a stale review", async () => {
@@ -333,11 +414,16 @@ it("polls at the observed delay, pauses on Escape and resumes through sign-in to
   expect(screen.getByRole("heading", { name: "Sign in to CMA" })).toHaveFocus();
   expect(polls()).toBe(1);
   focusManager.setFocused(false);
-  await tick(5999);
-  expect(polls()).toBe(1);
-  await tick(1);
-  expect(polls()).toBe(2);
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+  try {
+    await tick(6000);
+    expect(polls()).toBe(1);
+  } finally {
+    hidden.mockRestore();
+    document.dispatchEvent(new Event("visibilitychange"));
+  }
   focusManager.setFocused(true);
+  await waitFor(() => expect(polls()).toBe(2));
   await user.keyboard("{Escape}");
   expect(screen.queryByRole("dialog")).toBeNull();
   await tick(60000);
@@ -453,10 +539,7 @@ it.each([
   ["zh-TW", "CMA 代理程式", "新 CMA 代理程式", "使用現有的代理程式", "新沙箱"],
 ])("keeps the form before the existing link path in %s", async (lang, trigger, title, existing, box) => {
   await appI18n.changeLanguage(lang);
-  render(<QueryClientProvider client={client}>
-    <WorkspaceCmaAgents board={{ user: "owner", revision: getAssistantIdentityRevision(), workspace }} name="Studio" stopped={false} />
-  </QueryClientProvider>);
-  fireEvent.click(button(trigger));
+  show(trigger);
   await screen.findByText(box);
   const headings = screen.getAllByRole("heading").map(h => h.textContent);
   expect(headings).toEqual([trigger, title, existing]);
@@ -606,6 +689,254 @@ it.each([false, true])("cancels during CMA sign-in and retries only a certain re
   expect(writes[2]?.body).toEqual(writes[0]?.body);
   expect(writes[2]?.key).toMatch(/^[\da-f-]{36}$/);
   expect(writes[2]?.key === writes[0]?.key).toBe(false);
+});
+
+async function startCredentialWait() {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  current = { ...running, status: "waiting", action: "sign_in", phase: null,
+    reason: "sandbox_credential_setup_required", login_url: "https://cma.example/auth/login" };
+  await fill();
+  fireEvent.click(radio(/New Sandbox/));
+  fireEvent.click(create());
+  await screen.findByRole("link", { name: "Sign in to CMA" });
+}
+
+async function cancelHeld() {
+  await startCredentialWait();
+  current = { ...running, status: "cancelled", phase: null, can_cancel: false, poll_after_seconds: null,
+    reason: "creation_cancellation_unavailable", slot_reason: "cma_sandbox_slot_held", check_first: true };
+  fireEvent.click(button("Cancel"));
+  await screen.findByText(/An earlier creation still holds/);
+  expect(screen.queryByText("Create again")).toBeNull();
+  expect(writes.map(w => w.path)).toEqual([base, base + "/job/cancel"]);
+}
+
+async function createWithFreshKey() {
+  fireEvent.click(await screen.findByRole("button", { name: "Create again" }));
+  await waitFor(() => expect(create()).toBeEnabled());
+  post = () => Response.json({ ...running, job: "second" }, { status: 202 });
+  fireEvent.click(create());
+  await screen.findByText(/Starting the Sandbox/);
+  expect(writes.at(-1)?.body).toEqual(writes[0]?.body);
+  expect(writes.at(-1)?.key).toMatch(/^[\da-f-]{36}$/);
+  expect(writes.at(-1)?.key).not.toBe(writes[0]?.key);
+}
+
+const progressReads = () => reads.filter(path => path === base + "/job").length;
+
+it("reads a held cancellation slowly until recovery proves absence without a second cancel", async () => {
+  await cancelHeld();
+  await act(() => vi.advanceTimersByTimeAsync(59999));
+  expect(progressReads()).toBe(0);
+  await act(() => vi.advanceTimersByTimeAsync(1));
+  expect(progressReads()).toBe(1);
+  expect(screen.queryByText("Create again")).toBeNull();
+  current = { ...current, reason: null, slot_reason: null, check_first: false };
+  await act(() => vi.advanceTimersByTimeAsync(60000));
+  await screen.findByRole("button", { name: "Create again" });
+  expect(screen.queryByText(/An agent may already exist/)).toBeNull();
+  await act(() => vi.advanceTimersByTimeAsync(120000));
+  expect(progressReads()).toBe(2);
+  expect(writes).toHaveLength(2);
+  await createWithFreshKey();
+  expect(writes).toHaveLength(3);
+});
+
+it("keeps reading when recovery binds the Sandbox before reporting the agent ID", async () => {
+  await cancelHeld();
+  current = { ...current, slot_reason: null };
+  await act(() => vi.advanceTimersByTimeAsync(60000));
+  await waitFor(() => expect(screen.queryByText(/An earlier creation still holds/)).toBeNull());
+  expect(progressReads()).toBe(1);
+  expect(screen.getByText(/An agent may already exist/)).toBeVisible();
+  expect(screen.queryByText("Create again")).toBeNull();
+  current = { ...current, agent_id: "writer" };
+  await act(() => vi.advanceTimersByTimeAsync(60000));
+  expect(progressReads()).toBe(2);
+  expect(await screen.findByText("writer")).toBeVisible();
+  expect(screen.getByText("CMA reported an agent. Linking stopped.")).toBeVisible();
+  await act(() => vi.advanceTimersByTimeAsync(120000));
+  expect(progressReads()).toBe(2);
+  expect(writes).toHaveLength(2);
+});
+
+it.each([false, true])("stops after fifteen slow reads across recovery (Sandbox bound = %s)", async bound => {
+  await cancelHeld();
+  await act(() => vi.advanceTimersByTimeAsync(60000));
+  if (bound) current = { ...current, slot_reason: null };
+  for (let i = 1; i < 15; i++) await act(() => vi.advanceTimersByTimeAsync(60000));
+  expect(progressReads()).toBe(15);
+  await act(() => vi.advanceTimersByTimeAsync(300000));
+  expect(progressReads()).toBe(15);
+  expect(screen.queryByText("Create again")).toBeNull();
+  expect(writes).toHaveLength(2);
+});
+
+it.each([false, true])("keeps the agent and link controls after cancellation (later recovery = %s)", async recovered => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  await fill();
+  fireEvent.click(radio(recovered ? /New Sandbox/ : /Build/));
+  await waitFor(() => expect(create()).toBeEnabled());
+  fireEvent.click(create());
+  await screen.findByText(/Starting the Sandbox/);
+  current = { ...running, status: "cancelled", phase: null, can_cancel: false, poll_after_seconds: null,
+    reason: recovered ? null : "creation_cancellation_unavailable", check_first: true,
+    slot_reason: recovered ? "cma_sandbox_slot_held" : null,
+    agent_id: recovered ? null : "writer" };
+  fireEvent.click(button("Cancel"));
+  if (recovered) {
+    await screen.findByText(/An earlier creation still holds/);
+    current = { ...current, slot_reason: null, agent_id: "writer" };
+    await act(() => vi.advanceTimersByTimeAsync(60000));
+  }
+  expect(await screen.findByText("writer")).toBeVisible();
+  expect(screen.getByText("CMA reported an agent. Linking stopped.")).toBeVisible();
+  expect(screen.queryByText(/Creation may still finish/)).toBeNull();
+  expect(screen.getByText(/CMA agent ID/)).toBeVisible();
+  expect(screen.getByText("Use one I already have")).toBeVisible();
+  expect(screen.queryByText("Create again")).toBeNull();
+  await act(() => vi.advanceTimersByTimeAsync(120000));
+  expect(progressReads()).toBe(recovered ? 1 : 0);
+  expect(writes.map(w => w.path)).toEqual([base, base + "/job/cancel"]);
+});
+
+it("waits for a held expired job to prove absence before offering a fresh confirmation", async () => {
+  await startCredentialWait();
+  current = { ...running, status: "failed", phase: null, reason: "expired", check_first: true,
+    can_cancel: false, poll_after_seconds: null, slot_reason: "cma_sandbox_slot_held" };
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  await screen.findByText(/An earlier creation still holds/);
+  expect(screen.queryByText("Create again")).toBeNull();
+  current = { ...current, slot_reason: null, check_first: false };
+  await act(() => vi.advanceTimersByTimeAsync(60000));
+  await screen.findByText("Request expired");
+  await act(() => vi.advanceTimersByTimeAsync(120000));
+  expect(progressReads()).toBe(2);
+  expect(screen.queryByText(/An agent may already exist/)).toBeNull();
+  await createWithFreshKey();
+  expect(writes).toHaveLength(2);
+});
+
+it.each([false, true])("keeps the expiry warning only for an uncertain sign-in wait (%s)", async uncertain => {
+  await startCredentialWait();
+  current = { ...running, status: "failed", phase: null, reason: "expired", check_first: uncertain,
+    can_cancel: false, poll_after_seconds: null };
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  if (uncertain) {
+    expect(await screen.findByRole("alert")).toHaveTextContent("The request expired. Check CMA before trying again.");
+    expect(screen.getByText(/An agent may already exist/)).toBeVisible();
+    expect(screen.queryByText("Create again")).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(120000));
+    expect(progressReads()).toBe(1);
+    return;
+  }
+  expect(await screen.findByText("Request expired")).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByText(/An agent may already exist/)).toBeNull();
+  await createWithFreshKey();
+  expect(writes).toHaveLength(2);
+});
+
+const startFailed: Progress = { ...running, status: "failed", reason: "cma_agent_start_failed", phase: null,
+  agent_id: "failed-agent", poll_after_seconds: null, can_cancel: false, check_first: true };
+
+it("offers a new key after a final CMA start failure and keeps the unlinked agent ID", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  await fill();
+  fireEvent.click(radio(/Build/));
+  await waitFor(() => expect(create()).toBeEnabled());
+  fireEvent.click(create());
+  await screen.findByText(/Starting the Sandbox/);
+  current = startFailed;
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  expect(await screen.findByText("failed-agent")).toBeVisible();
+  expect(screen.getByRole("alert")).toHaveTextContent("CMA couldn’t start this agent. It wasn’t linked to this workspace.");
+  expect(screen.queryByText(/An agent may already exist/)).toBeNull();
+  expect(await screen.findByRole("link", { name: "Manage Sandboxes in CMA" })).toHaveAttribute("href", catalogData.manage_url);
+  expect(writes).toHaveLength(1);
+  await createWithFreshKey();
+  expect(writes).toHaveLength(2);
+});
+
+it.each([
+  ["zh-CN", "CMA 智能体", "CMA 无法启动此智能体。它没有关联到此工作区。"],
+  ["zh-TW", "CMA 代理程式", "CMA 無法啟動此代理程式。它並未連結到此工作區。"],
+] as const)("shows a final CMA start failure without a valid catalog link in %s", async (language, trigger, message) => {
+  current = startFailed;
+  jobs = [current];
+  catalogData.manage_url = "javascript:invalid";
+  await appI18n.changeLanguage(language);
+  show(trigger);
+  expect(await screen.findByText(message)).toBeVisible();
+  await waitFor(() => expect(reads).toContain(base + "?workspace=" + workspace));
+  expect(screen.queryByRole("link")).toBeNull();
+  expect(screen.getByText("failed-agent")).toBeVisible();
+});
+
+it("keeps the draft and refusal visible after Create again while the previous job is still newest", async () => {
+  await fill();
+  fireEvent.click(radio(/New Sandbox/));
+  current = startFailed;
+  jobs = [current];
+  fireEvent.click(create());
+  fireEvent.click(await screen.findByRole("button", { name: "Create again" }));
+  await screen.findByRole("button", { name: /Writer.*Failed/ });
+  await waitFor(() => expect(create()).toBeEnabled());
+  post = () => Response.json({ error: "cma_sandbox_account_slot_occupied" }, { status: 409 });
+  fireEvent.click(create());
+  await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("NyxID has already created a Sandbox for you."));
+  expect(screen.getByLabelText("Name")).toHaveValue("Writer");
+  expect(screen.getByLabelText("What should it do?")).toHaveValue("Review changes.");
+  expect(screen.queryByText("failed-agent")).toBeNull();
+  expect(progressReads()).toBe(0);
+  expect(writes).toHaveLength(2);
+  expect(writes[1]?.key).not.toBe(writes[0]?.key);
+  fireEvent.click(screen.getByRole("button", { name: /Writer.*Failed/ }));
+  expect(await screen.findByText("failed-agent")).toBeVisible();
+});
+
+it.each(["same", "different", "uncertain"])("verifies a lost confirmation after a final CMA start failure (%s replay)", async replay => {
+  await fill();
+  fireEvent.click(radio(/New Sandbox/));
+  post = () => {
+    current = startFailed;
+    jobs = [current];
+    throw new Error("lost");
+  };
+  fireEvent.click(create());
+  fireEvent.click(await screen.findByRole("button", { name: "Create again" }));
+  await waitFor(() => expect(create()).toBeEnabled());
+  expect(writes).toHaveLength(1);
+  if (replay === "different") current = { ...current, job: "other" };
+  if (replay === "uncertain") current = { ...current, reason: "expired" };
+  post = () => writes.at(-1)?.key === writes[0]?.key
+    ? Response.json(current)
+    : Response.json({ ...running, job: "second" }, { status: 202 });
+  fireEvent.click(create());
+  if (replay !== "same") {
+    await screen.findByText("failed-agent");
+    expect(writes).toHaveLength(2);
+    expect(writes[1]).toEqual(writes[0]);
+    return;
+  }
+  await screen.findByText(/Starting the Sandbox/);
+  expect(writes).toHaveLength(3);
+  expect(writes[1]).toEqual(writes[0]);
+  expect(writes[2]?.body).toEqual(writes[0]?.body);
+  expect(writes[2]?.key).not.toBe(writes[0]?.key);
+});
+
+it.each([
+  { permission: "unknown" }, { permission: "granted" }, { registration_id: "registration" },
+  { status: "cancelled" }, { step: "cma_permission" }, { agent_id: null },
+] as const)("guards a conflicting final CMA start failure (%j)", async override => {
+  current = { ...startFailed, ...override };
+  jobs = [current];
+  show();
+  await screen.findByRole("heading", { name: current.status === "cancelled" ? "Cancelled" : "Failed" });
+  expect(screen.queryByText("Create again")).toBeNull();
+  expect(screen.queryByText(/It wasn’t linked/)).toBeNull();
+  expect(writes).toHaveLength(0);
 });
 
 it("shows the ID from a failed operation before another creation", async () => {

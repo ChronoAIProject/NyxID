@@ -213,16 +213,18 @@ async fn capped_scheduled_grant_transfer_preserves_ceilings_and_root_reclaim() {
             .unwrap(),
         1
     );
-    let reclaimed = super::super::grants::request_revoke_grant(&db, &grant, Some("issuer"))
-        .await
-        .unwrap();
+    let (reclaimed, changed) =
+        super::super::grants::request_revoke_grant(&db, &grant, Some("issuer"))
+            .await
+            .unwrap();
+    assert!(changed);
     let root_before_replay = grants.find_one(doc! {"_id":&grant}).await.unwrap().unwrap();
     assert_eq!(root_before_replay.get_i64("reclaim_revision").unwrap(), 1);
     assert_eq!(
         super::super::grants::request_revoke_grant(&db, &grant, Some("other"))
             .await
             .unwrap(),
-        reclaimed
+        (reclaimed, false)
     );
     assert_eq!(
         grants.find_one(doc! {"_id":&grant}).await.unwrap().unwrap(),
@@ -264,9 +266,10 @@ async fn immediate_reclaim_of_consumed_parent_revokes_active_transferred_child()
     )
     .await
     .unwrap();
-    let root = super::super::grants::revoke_grant_immediate(&db, &grant)
+    let (root, changed) = super::super::grants::revoke_grant_immediate(&db, &grant)
         .await
         .unwrap();
+    assert!(changed);
     assert_eq!(root.status, CreditGrantStatus::Consumed);
     assert!(root.revoke_requested_at.is_none());
     let root_before_replay = db
@@ -294,7 +297,7 @@ async fn immediate_reclaim_of_consumed_parent_revokes_active_transferred_child()
         super::super::grants::request_revoke_grant(&db, &grant, Some("other"))
             .await
             .unwrap(),
-        root
+        (root, false)
     );
     assert_eq!(
         db.collection::<Document>(GRANTS)
@@ -304,6 +307,45 @@ async fn immediate_reclaim_of_consumed_parent_revokes_active_transferred_child()
             .unwrap(),
         root_before_replay
     );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn reclaim_includes_a_child_finalized_on_retry() {
+    let (db, actor, org, grant) = fixture().await;
+    let (transfer, _) = submit_grant(
+        &db,
+        &actor,
+        input(&org, &grant, "10", "held-child-reclaim"),
+        true,
+    )
+    .await
+    .unwrap();
+    let child = transfer.destination_grant_id.unwrap();
+    let grants = db.collection::<CreditGrant>(GRANTS);
+    grants
+        .update_one(
+            doc! {"_id": &child},
+            doc! {"$set":{"reserved":Credits::from_whole(1)}},
+        )
+        .await
+        .unwrap();
+    let request = || super::super::grants::request_revoke_grant(&db, &grant, Some("issuer"));
+    let (root, changed) = request().await.unwrap();
+    assert!(changed);
+    assert_eq!(root.status, CreditGrantStatus::Consumed);
+    assert_eq!(request().await.unwrap(), (root.clone(), false));
+    grants
+        .update_one(
+            doc! {"_id": &child},
+            doc! {"$set":{"reserved":Credits::ZERO}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(request().await.unwrap(), (root.clone(), true));
+    assert_eq!(request().await.unwrap(), (root, false));
+    let child = grants.find_one(doc! {"_id":child}).await.unwrap().unwrap();
+    assert_eq!(child.status, CreditGrantStatus::Revoked);
     db.drop().await.unwrap();
 }
 
@@ -337,7 +379,7 @@ async fn deferred_reclaim_of_terminal_grants_is_unchanged_and_missing_grants_are
             super::super::grants::request_revoke_grant(&db, &grant, Some("other"))
                 .await
                 .unwrap(),
-            expected
+            (expected, false)
         );
         assert_eq!(
             grants.find_one(doc! {"_id":&grant}).await.unwrap().unwrap(),
@@ -928,6 +970,8 @@ async fn paid_transfer_readback_recovers_without_double_debit_and_preserves_ages
     let (same, reused) = wallet::submit(&db, &lago, &actor, request).await.unwrap();
     assert_eq!(same.id, held.id);
     assert!(reused);
+    use crate::services::billing::sandbox_standing::pair_fixture;
+    pair_fixture::seed(&db, &[&actor, &org]).await;
     wallet::recover(&db, &lago, now + chrono::Duration::minutes(3))
         .await
         .unwrap();
@@ -938,6 +982,7 @@ async fn paid_transfer_readback_recovers_without_double_debit_and_preserves_ages
         .unwrap()
         .unwrap();
     assert_eq!(final_row.status, CreditTransferStatus::Completed);
+    pair_fixture::assert_removed(&db, &[&actor, &org]).await;
     assert_eq!(lago.calls.load(Ordering::SeqCst), 1);
     let source = db
         .collection::<BillingWallet>(WALLETS)

@@ -76,6 +76,7 @@ fn executing(row: &Job) -> &'static str {
 
 fn ended() -> Document {
     doc! {"phase":"ended","credit_wait":false,"credit_need":null,"local_wait":null,"wait_signal":Wait::clear_signal(),"lease_until":null,"due_at":null,"sealed":null,
+    "refused_routes":"$$REMOVE",
     "expires_at":DateTime::from_chrono(Utc::now()+limits::RECEIPT_TTL)}
 }
 
@@ -276,6 +277,28 @@ pub(super) async fn requeue(db: &Database, row: &Job, at: DateTime) -> AppResult
         return Ok(Some(at));
     }
     Ok(None)
+}
+
+// Retire the refused envelope before another worker can take the lease.
+// Keep the original start, deadline and every turn for cumulative metering.
+pub(super) async fn reroute(
+    db: &Database,
+    row: &Job,
+    target: Assignee,
+) -> AppResult<Option<DateTime>> {
+    let id = match &target {
+        Assignee::Agent(id) => id.as_str(),
+        Assignee::Department { id, .. } => id.as_str(),
+        Assignee::Member(id) => id.as_str(),
+    };
+    let mut filter = continued(row);
+    filter.insert("phase", "sending");
+    let at = DateTime::now();
+    let result = jobs(db).update_one(filter, doc! {
+        "$push":{"refused_routes":super::super::routing::digest(id)},
+        "$set":{"phase":"pending","sealed":null,"pending_meter":false,"slot_wait":false,"lease_until":null,"due_at":at}
+    }).await?;
+    Ok((result.matched_count == 1).then_some(at))
 }
 
 pub(super) async fn renew(db: &Database, row: &Job) -> AppResult<Job> {
@@ -575,7 +598,7 @@ pub(super) async fn seal(
     let saved = jobs(db)
         .find_one_and_update(
             filter,
-            vec![doc! {"$set":{"phase":"sending","pending_meter":pending_meter,"credit_wait":false,"credit_need":null,"local_wait":null,"wait_signal":Wait::clear_signal(),"sealed":sealed}}],
+            vec![doc! {"$set":{"phase":"sending","pending_meter":pending_meter,"credit_wait":false,"credit_need":null,"local_wait":null,"wait_signal":Wait::clear_signal(),"sealed":sealed,"deadline":row.deadline}}],
         )
         .return_document(ReturnDocument::After)
         .await?

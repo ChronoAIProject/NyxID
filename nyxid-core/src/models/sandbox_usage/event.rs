@@ -26,6 +26,10 @@ pub struct EventRecord {
     pub financial_status: FinancialStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_delay_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untried_siblings: Option<bool>,
     pub next_attempt_at: DateTime,
     #[serde(default)]
     pub next_application_fact: u32,

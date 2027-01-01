@@ -134,12 +134,11 @@ function QuantityPanel({
     (currentPage + 1) * POINTS_PER_PAGE,
   );
   const label = empty ? translateUi("Quantity") : billingMetricLabel(unit);
-  const yMax = Math.max(
-    1,
-    ...points.flatMap((point) =>
-      Object.values(point.values).map((value) => value ?? 0),
-    ),
+  const values = points.flatMap((point) =>
+    Object.values(point.values).map((value) => value ?? 0),
   );
+  const yMin = Math.min(0, ...values);
+  const yMax = Math.max(yMin < 0 ? 0 : 1, ...values);
   return (
     <section className="quantity-unit-panel" aria-label={translateUi("{{value1}} comparison", { value1: label })}>
       {!empty && (
@@ -212,7 +211,7 @@ function QuantityPanel({
                     ? false
                     : { fontSize: tokenSize, fill: "var(--color-muted-foreground)" }
                 }
-                domain={[0, empty ? 1 : yMax]}
+                domain={[yMin, yMax]}
                 ticks={empty ? [0, 0.25, 0.5, 0.75, 1] : undefined}
               />
               {!empty && (

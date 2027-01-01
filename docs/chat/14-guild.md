@@ -31,11 +31,18 @@ no database commands.
 The page and chat setup take their defaults from `assistant:guild`, person by
 person. A global, organization or personal
 override of one of these flags wins over that default, so a global off still
-turns one part off for everyone without an override of their own. Add a new
-workspace flag to `FOLLOWED_FLAGS` in `feature_flag_service.rs`. The independent
+turns one part off for everyone without an override of their own. Only flags in
+[`FOLLOWED_FLAGS`](../../backend/src/services/feature_flag_service.rs)
+inherit this default. The independent
 [CMA link switch](#personal-cma-agents) stays outside this list until CMA supports
 the required identity in the target environment. A followed flag never replaces the readiness or configuration
 that a part needs.
+
+The personal flag `assistant:workspace-contracts` is off by default and
+independent of `assistant:guild`. It enables the [Workflows pages](05-frontend-ui.md#workspaces)
+and their workspace operations. Both require
+[`assistant:workspaces`](#assistant-workspaces). A disabled contract operation
+returns not found.
 
 [Readiness](../SECURITY_ROLLOUT_READINESS.md) advertises `assistant:guild-v1`
 for personal registration and doing assigned work, including receiving input
@@ -85,6 +92,58 @@ runtime. It checks the owner turn again before returning the projection.
 The receiver verifies each candidate and returns accessible workspaces,
 effective roles, entry state and organizations eligible for creation. NyxID
 supplies organization names. No browser input selects the subject or candidates.
+
+The [Workflows page](05-frontend-ui.md#workspaces) uses the same personal
+session, bounded transport and pinned operation table as the other
+[workspace calls](../API.md). The library is readable by a signed-in subject.
+Workspace and run reads require viewer and item access as applicable.
+Members with permission to create work can add a built-in, publish a built-in
+version or start a run. The server uses a request key for those three calls.
+It supplies the same root attribution as ordinary work created by the page
+and sends no acting run. Approval and revocation require a person with
+administrator access and are naturally idempotent. The service enforces the
+current rights. No source files cross the browser boundary.
+
+Only a live workspace or library version with a matching build and source
+hash, a positive proof result and a nonempty list of entirely proven
+promises gets **Proven**. Mixed lists show each result separately.
+A shared copy needs its own build in the destination workspace. Approval
+binds the exact version hash to roles and checks. Guild decides whether
+the assignments are independent. On a 409 `not_independent` the workspace
+route passes through a validated role pointer, omitting Guild’s message.
+People making a decision must be active members or higher. Command agents
+need both `commands` in `supports` and the exact `command:<name>` capability.
+They cannot fill ordinary roles or appear in routing choices or the
+coordinator’s roster. Closed questions require one exact choice.
+When a question omits `closed` or sets it to false, the person can answer
+in their own words even if the question suggests choices.
+Private chat uses the existing confirmed answer path. A person-only
+refusal directs the person to the workspace page.
+
+A run's `steps.ordered` counts orders carried out, including End. Refused
+turns appear only in history. `steps.open` counts unanswered steps while
+the run is open, excludes End and falls to zero when the run ends.
+`steps.limit` comes from the outline. A `running` run stays open while its
+workspace is stopped. History records `stopped` and `continued` for the
+workspace. A run ends with a result (`done`), without one or when the person
+assigned to a decision leaves (`stopped`), on a fault (`failed`) or when
+someone closes the run item (`canceled`). End carries outcome `canceled`
+when the contract ends without a result.
+
+Graph nodes and step items use `number` for the order, `step` for the outline
+step and `version` for the issuing version. Older replies can omit the last
+two. A graph node defaults to the graph version. Start and End omit `step`.
+The graph uses `state` for status and `ordered_in` for the outline state number.
+A replaced result and checks or reviews of that result become `stale` with
+the original outcome and the replacement node ID in `replaced_by`.
+The outline preserves each state's optional library `phase` and each step's
+`gives`, including URL and commit fields. Check evidence can include
+`timed_out`, the command and arguments hash (`argv_sha256`) and the raw byte
+count (`output_bytes`) alongside the raw output hash. A mismatched graph
+or verification cannot describe the current run. History preserves unknown
+kind names and object bodies, including fields added by later services. Erasure leaves the hash and
+`erased` marker without the body. Verification comes from the service.
+The page checks coverage and the current head before reporting a match.
 
 The [workspace chat panel](05-frontend-ui.md#workspaces) can identify the
 open workspace and work item for one private, first-party owner message.
@@ -156,8 +215,10 @@ part can start again.
 Members can use closed work as new work. Read the source item again as
 the person and match workspace, ID, terminal status and the revision
 they reviewed. Start an independent root with the original title,
-acceptance criteria, expected values, review and revision limit. The
-page's `copy` action keeps the original goal unless the person supplies
+acceptance criteria, expected values, review and revision limit.
+**Use as new work** preserves the expected values unchanged, including
+`url` and `commit` fields.
+The page's `copy` action keeps the original goal unless the person supplies
 `goal`. As on creation, require nonblank text of at most 20,000 characters
 and preserve it exactly. Keep a lead review in the department of the
 new recipient or, for a direct assignment, the original department.
@@ -261,8 +322,28 @@ Reads start with the board snapshot position. The browser reconnects after
 503 or disconnection and resumes after the last sequence. A jump,
 undecodable frame or expired cursor triggers a fresh read.
 Each chunk advances to its last position in one notice, preserving any gap.
-The page receives no upstream event bodies. At the per-person or replica
-limit the stream returns 429 `stream_limit`. The page explains the limit and
+The page receives no upstream event bodies. A `changed` notice keeps its
+sequence in `data`. Its optional SSE `id` carries a JSON array of change
+hints for the chunk. Project only known kinds, work item IDs from the
+subscribed workspace and recognized work states. Match the event source
+and workspace and check item IDs against the event subject. Never forward
+names, text, actor details or unknown values. If any change cannot be
+projected or the chunk exceeds 64 distinct changes, omit the hints for
+the whole notice. A gap takes precedence over every hint. The browser
+uses only the sequence for resume.
+
+Work hints use `work_item.created`, `work_item.updated` or `work_item.moved`
+with `item` and `status`. A move also includes `from`. A run change on the
+same item adds `run.changed` for the holder and run views. Progress alone
+keeps its own notice. Chunks of work changes and progress include
+`run.progressed` once. A `contract.changed` hint carries only its kind after
+the service checks the workspace, source, contract ID and subject. Any
+other event in a chunk requires a full refresh.
+Omit hints for the entire chunk in that case. The page also treats any
+other hint from a different server version as a full refresh.
+
+At the per-person or replica limit the stream returns 429 `stream_limit`.
+The page explains the limit and
 backs off with jitter. Suspend retries in hidden tabs and reconnect when visible.
 Refresh the board and directory when the stream recovers. A live page does no
 periodic list reads.
@@ -270,6 +351,58 @@ A local capacity change sends a workspace-scoped `capacity` hint without
 a position. Refresh the board without moving the cursor or rereading the
 directory. Refresh again after a browser disconnect to recover missed local
 hints. An upstream renewal with a known position needs no reload.
+
+The [Workspaces page](05-frontend-ui.md#workspaces) shares reads with the
+same filters. It combines notices for 200 ms, then starts refreshes of
+each query at least two seconds apart. A change during a read gets a
+trailing refresh. Only enabled queries fetch. A **full refresh** covers
+the workspace, its workspace-scoped dialogs and the directory. A gap triggers one
+immediately. Changes to asks, guidance, comments, access, settings and
+triggers all require a full refresh, as do missing or invalid hints.
+
+In the table, **work** means creation, update or move. The work item
+events `blockers_changed`, `offered`, `overdue`, `unclaimed` and `unrouted`
+count as updates. A move includes both states. A change
+carrying a run also sends `run.changed`. Progress alone refreshes only
+`runs`. The table lists the dependencies of each read in addition to the
+full refresh and local capacity rules above.
+
+| View | Facts shown | What changes them and when to read again |
+| --- | --- | --- |
+| `mine` | Workspaces, roles, organizations and counts of distinct inbox asks and verified tool permissions | Membership, workspace and ask changes trigger a full refresh. A move can add or remove a permission without an ask. Recheck counts on entry to the directory. |
+| `workspace` | Owner, name, revision, state, stop, limits, coordinator, available runtimes and sharing issues | Workspace, configuration, connection and sharing changes trigger a full refresh. |
+| `identity`, `members` | The viewer's membership, people's names and membership state | Joining, leaving, removal and member changes trigger a full refresh. |
+| `departments` | Leads, members, routing, instructions and limits | Department, membership, agent and limit changes trigger a full refresh. |
+| `connections` | Connected runtimes, scopes and availability | Linking, revocation and connection changes trigger a full refresh. |
+| `roles`, `leave`, `invitations` | Roles and allowed changes, possible successors, archive eligibility and pending invitations | Changes to members, roles, ownership and invitations trigger a full refresh. |
+| `agent_keys` | Linked and available keys, names and service access | Read on open and after linking or removing a key. Agent changes trigger a full refresh. |
+| `computer` | Computer options, settings, keys and last contact | Read on open and after setup. Agent and connection changes trigger a full refresh. |
+| `agents` | Names, owners, sharing, model, state, leadership, capacity and permission to start work | Agent, connection and department changes trigger a full refresh. Work refreshes the matching `may_start_for` item while **Assign to** or **Change reviewer** is open. The roster and decisions for `new` are independent of that item. |
+| `work` | List, search, Board, Team history and Work map rows, including status, assignment, holds, approvals and waits | Work refreshes List, search and Team's bounded history. Board refreshes `status`, `from` and always `working` because a goal may stop waiting for parts. Board and item detail defer the idle List snapshot until it is needed again. |
+| `item` | Work text and revision, controls, guidance availability, department lead, parent state, costs including descendants and local waits | Any work can affect the item, its parent or its descendants. Guidance and department changes trigger a full refresh. |
+| `parts` | Direct children and their waits, including waits for their own parts | Refresh on creation or a change to a loaded child. Any work can affect a working child. Refresh on any work while the page is unresolved or fetching. |
+| `team` | Agents, holders, active work and titles, open requests, leads, chat availability and waits | Work and `run.changed` refresh Team. Agent, department and ask changes trigger a full refresh. |
+| `work_tree` | Goal, parts, handoffs, asks, blockers outside the tree and local waits | Any work can affect the tree. Ask changes trigger a full refresh. The selected goal's costs come from `item`. |
+| `waits` | Open asks and **Needs you**, including permissions, work titles and departments | Any work can change a permission or the work named in a request. Ask changes and department changes trigger a full refresh. |
+| `contracts`, `contract`, `contract_versions`, `contract_version` | Directory, version and approval | Refresh on `contract.changed`. Read the built-in library on entry. |
+| `contract_run`, `contract_graph`, `contract_history` | Run state, steps, evidence and history | Refresh on an update or move of the run item, including a change to its `contract` field. Verification stays bound to its head and is requested explicitly. |
+| `runs` | Run history, holder, model, state, progress and result | Refresh for a move or `run.changed` on that item and for `run.progressed`. |
+| `messages` | Guidance, author, recipient and pickup | Sending or picking up guidance triggers a full refresh. |
+| `questions` | Open and previous asks, linked requests, recipients, answers and local waits | Opening, passing, answering or closing an ask triggers a full refresh. |
+| `comments` | Discussion, mentions, search results and linked comments | Comment changes trigger a full refresh. |
+| `activity` | Filtered history, current work titles, assignments and waits | Any work refreshes history. Ask, guidance, access and limit changes trigger a full refresh. |
+| `usage` | Runs, spending and credits by workspace, agent, department or goal | Moves refresh all breakdowns. Updates refresh `by=root` for goal names. Agent and department changes trigger a full refresh. |
+| `work_stats` | Counts and completion times by agent and department | Moves refresh both breakdowns. Agent and department changes trigger a full refresh. |
+| `period_use` | Deployment, workspace and department run and spending meters and reset times | Moves refresh the meters. Limit changes trigger a full refresh. |
+| `recurring`, `github_issues` | Schedules, issue triggers, latest firing and the resulting work | Work refreshes the outcome. Creating, editing or firing a trigger causes a full refresh. Read a proposed schedule change by proposal on open. |
+| `github_connections` | Available GitHub connections | Read when setting up a trigger. Connection changes trigger a full refresh. |
+| `cma-agents` | Available agents, sharing, grant limits, today's starts, expiry and readiness | Moves refresh the inventory while the dialog is open. Grant and sharing changes refresh it after the action or on a full refresh. |
+| `cma-creations` | Creation options, available places, review and job progress | Creation actions and job checks update progress. Returning to the window rechecks places. Workspace changes trigger a full refresh. |
+| `personal-agents` | The person's agents available to share | Read this account list on opening the sharing dialog. The workspace stream covers the resulting shares through `agents`. |
+| `workspace-review` | Organization agent, request details and version for a permission decision | Read the exact card on open. Work and capacity changes refresh its reference through the item, list or `waits`. The server checks the reviewed version on submission. |
+| Account proposals for `workspace_action`, `start_limit`, `roles`, `leave` and `computer` | The exact change offered for approval | Read by proposal on open, outside the workspace stream. The server checks the proposal again at submission. |
+| Pending setups and templates | Setup progress, template library and sharing | Account and chat reads follow setup actions, job progress, template changes and chat resyncs independently of work hints. |
+| `workspace-share-return` | Registered client and return address | Check the client and address when opening the sharing link, independently of workspace events. |
 
 ### Messages to a working agent
 
@@ -375,9 +508,11 @@ In a private owner message, including a verified private channel, NyxBot
 uses `nyxid__workspace_recurring`. Recheck the live personal NyxBot, key,
 source and channel binding. Exclude guests, groups, events, workers, reports
 and automation. Use a [delegated read](../OIDC.md#first-party-workspaces-token)
-for the owner's entered memberships and schedule information. Never add
-runtime scopes. Treat all returned names and text as data. Changes only
-prepare an encrypted, ten-minute owner proposal bound to the workspace,
+for the owner's entered memberships and schedule information. Exclude
+command agents from the list of assignees and recheck the selected agent
+when preparing or confirming the change. Never add runtime scopes. Treat
+all returned names and text as data. Changes only prepare an encrypted,
+ten-minute owner proposal bound to the workspace,
 deployment and exact change. A link contains just the workspace and opaque
 proposal ID. The browser shows a fresh review. Bind confirmation to the
 session and review, claim once before dispatch and recheck membership,
@@ -651,9 +786,34 @@ or role changed. A timeout, throttle or upstream server error retries with
 backoff. On the first dispatch into an existing workspace, CMA's exact
 `agent_limit_reached` problem with status 429 and no IDs ends setup with
 `cma_parent_unavailable`. If any earlier send is uncertain, this answer is
-inconclusive. Only a successful receipt identifies the agent for permission. A failed or
-cancelled operation can name an agent that already exists. Keep that ID for
-display, set `check_first` and end setup without linking or granting access.
+inconclusive. Only a successful receipt identifies the agent for permission.
+CMA accepts owner cancellation only before allocation. NyxID can stop linking
+after allocation, and even a failed lifecycle can name an agent. Show any
+agent ID from the exact cancellation reply or recovered creation journal
+with `check_first`. This ID is for display only. Offer **Use one I already have**
+unless the agent failed to start as described below.
+
+A failed operation can leave an agent starting or able to restart. When the
+exact operation ends as `failed` with a valid agent ID, read that agent once
+with the owner's session. This applies to lifecycle GET 200 and creation
+POST 409 or 429. Report `cma_agent_start_failed` only at the agent step,
+before permission or registration, when the ID, owner and parent match
+and the agent is `failed`, `deleting` or `deleted`. Check the selected
+workspace and Sandbox or, for a new Sandbox, any recorded binding. Any
+other status (including `starting` and `stopped`), mismatch, read error
+or timeout ends the job with the original failure reason and warning.
+This check never schedules a retry.
+
+Keep `check_first: true` so the owner sees the result. Only for
+`cma_agent_start_failed`, the [form](05-frontend-ui.md#personal-cma-links)
+explains that the agent was never linked and offers **Create again** with
+a fresh key after explicit confirmation. The failed receipt cannot authorize
+a link or release a Sandbox reservation. A CMA `cancelled` result, an older
+failure without this reason, a lost reply and expiry do not qualify for this
+exception.
+
+A stopped job keeps the warning while its own key holds a place or has a
+bound Sandbox, even before recovery can identify the agent.
 A matching name or an early ID cannot identify success. No model, app, key
 or ordinary setup proposal can authorize the worker to grant access.
 
@@ -668,6 +828,12 @@ preserve the original deadlines and cancellation.
 For a new Sandbox without outcome lookup, an exact first
 [`connection_required` refusal](12-cma-sessions.md#sandbox-creation-refusals)
 releases the place during sign-in. Each retry must acquire the place again.
+Reserving or reacquiring the place writes its generation to the live leased
+job in the same transaction as the Sandbox and creation journal. A stop
+that commits first blocks reservation. A stop that follows reservation can
+withdraw the undispatched journal. Withdrawing a retry after a legacy 409
+leaves any earlier lost reply unresolved. Only dispatch records a send and
+consumes the credential retry flag.
 If another creation occupies it, retry with backoff until the place is free
 or the original 24 hours end. For a covered key, keep the place until CMA
 confirms the outcome, even after cancellation. A pending creation with no
@@ -678,6 +844,19 @@ was refused for missing credentials before admission and no place remains
 held, return `cancelled` with no reason and `check_first: false`. The person
 can confirm again with a new key. A later credential refusal cannot resolve
 an earlier lost reply. Keep `check_first: true` while the outcome is uncertain.
+After cancellation or expiry, job detail and history can confirm absence
+from the exact journal and released Sandbox generation. The evidence can
+come from a covered outcome. For a new Sandbox without outcome lookup,
+only an exact late [HTTP 422 `connection_required` refusal](12-cma-sessions.md#sandbox-creation-refusals)
+can confirm absence, and only if every send is accounted for. A late legacy
+409 leaves the outcome uncertain. The stored stop or expiry stays unchanged.
+Neither read contacts CMA. An inventory release alone cannot prove absence.
+
+When a cancelled or expired job holds the place, the open progress view
+reads it once a minute for up to 15 reads. A longer server retry delay takes
+precedence. Once the hold clears, continue within the same limit while
+`check_first` is true and the agent ID is missing. Recovery can bind the
+Sandbox before it reports the agent. Closing the view stops these reads.
 
 The job stores the confirming session ID. Before each call, check the live
 session, including revocation and MFA. Recheck the exact agent and active
@@ -721,7 +900,11 @@ permission, the active mapping remains. It grants no access. A fresh review
 of a waiting job reuses that mapping. The owner can manage it through the
 existing link controls or end it with Unlink.
 
-The job expires after 24 hours. Terminal records remain for seven days.
+The job expires after 24 hours. When every send was refused before admission
+and no place remains held, keep `expired` and return `check_first: false`.
+Show the expiry without a warning and offer **Create again** with a fresh
+key. Keep the warning for a lost answer or a known agent.
+Terminal records remain for seven days.
 Cancellation withdraws unspent consent before asking CMA to cancel. Creation
 may finish after allocation. Cancellation never deletes an agent or disconnects
 CMA. Once dispatch wins, use the existing stop and unlink controls.
@@ -1837,10 +2020,11 @@ order from one workspace. Gaps are normal. Reject inconsistent subjects,
 malformed known events and invalid envelopes. A future type with a valid
 envelope receives a receipt only. The `work_item.unrouted` and
 `work_item.unclaimed` notices require the exact item ID as subject and
-produce receipts without a route or offer. A `limit.reached` receipt has
-no route. A period limit names the department in the event if present,
-otherwise the batch workspace. A root limit names the triggering work
-item, which can differ from the root.
+produce receipts without a route or offer. A `contract.changed` notice
+requires the exact contract ID as subject and produces only a receipt.
+A `limit.reached` receipt has no route. A period limit names the
+department in the event if present, otherwise the batch workspace. A root
+limit names the triggering work item, which can differ from the root.
 
 One journaled majority transaction records the batch in `guild_events`.
 Each event ID is unique, as is each runtime, workspace and sequence position.
@@ -1876,7 +2060,7 @@ on that part share one receipt in the destination chat.
 
 Only the owner in the original private chat can answer. A human
 reply to the exact question notice or a new message starting with its
-code supplies the question answer verbatim. The server handles it before
+code supplies the question answer. The server handles it before
 model admission. No mode or approval is involved. Exclude guest, group,
 forwarded, automated, truncated and media input. A code binds one notice
 to its chat and, for a channel, its live private destination. Verify the
@@ -1884,9 +2068,15 @@ message origin and the original binding. The last place the owner wrote
 in the shared home thread does not change where a code works.
 
 A question notice carries a Q code for seven days. It holds no decision.
-Accept a space, newline, colon or comma immediately after the code and
-keep everything after that separator verbatim. On expiry link back to the
-question, or to Workspaces if the record has gone.
+Accept a space, newline, colon or comma immediately after the code. Keep
+everything after that separator verbatim for a free-text question. For a
+closed question, seal the choices with the notice. Prefer an exact match,
+then accept a unique match ignoring case and surrounding whitespace.
+For that comparison, treat inner curly double quotes like the straight
+quotes shown in the notice. Send the original listed choice. If the reply does not identify one choice,
+show the choices and keep the code and expiry unchanged. No decision or
+request is made. On expiry link back to the question, or to Workspaces
+if the record has gone.
 
 If an otherwise private NyxBot chat has a report target, a run ID or
 additional delivery destinations, a browser reply with a code records
@@ -1962,6 +2152,8 @@ A changed revision requires fresh review. The server alone sends the
 [one-answer token](../OIDC.md) and the stored bytes, with the confirmation
 ID as the request key. Retry an unknown result only with those bytes and
 key and a fresh token. Report success only on a matching Guild receipt.
+If the service requires a person, the chat reply and confirmation button
+both direct the owner to answer on the workspace page.
 
 ## Answering workspace asks
 
@@ -2069,10 +2261,11 @@ For a paused question target, including a refusal with conflict status
 `paused`, name the agent and suggest giving work or asking someone else.
 Do not retry the refusal. All other later revisions revoke older work.
 An expiring database lease fences every transition. Allow at most two
-tool-free attempts per revision. The second attempt can replace an interrupted
-generation, recover from a lost lease or correct an approval. Persist the
-answer or escalation and cumulative usage in an encrypted envelope before
-sending. Both `answerAsk` and `passAsk` require the exact revision in
+tool-free model attempts per revision. The second attempt can replace an
+interrupted generation, recover from a lost lease, correct an approval or
+choose another worker after a routing refusal. Persist the answer or
+escalation and cumulative usage in an encrypted envelope before sending.
+Both `answerAsk` and `passAsk` require the exact revision in
 `If-Match` and a stable key per operation. Retry transient reads and writes
 within the deadline. An uncertain write reuses the encrypted payload and key.
 A revision mismatch requires a fresh read. The old revision never transfers
@@ -2102,8 +2295,8 @@ Count the first model admission for each question revision under the same
 owner fence, separately from work starts. Allow 4,000 per person in the
 preceding hour and 40,000 in the preceding 24 hours. For an organization
 allow 16,000 and 160,000 respectively. Of those, at most 1,000 may be for the
-same workspace root in 24 hours. A replacement or review correction keeps
-the same start and has its own turn receipt.
+same workspace root in 24 hours. A second model attempt shares the first
+start and has its own turn receipt.
 Wait for a rolling slot only if it opens before the deadline. Otherwise
 pass the question on with the limit reason. A direct answer consumes no
 model start. The answering agent's owner pays.
@@ -2111,16 +2304,19 @@ Report cumulative spend rounded up once, leaving spend to a designated
 external reporter when present.
 
 Treat all supplied text as data. Offer only agents the service allows for
-this work. Put the lead’s department first and show which agents have to wait.
-The service checks the giver, originator and independent reviewers.
+this work. The service checks the giver, originator and independent
+reviewers and marks who may not take a workflow step. Put department
+members first only when the lead's own department is known. Keep other
+eligible workers on the list and show which agents have to wait.
 Routing and questions have 16,000 input characters each. Shorten option
 descriptions to 300 characters and include up to 12 capability and skill
 names combined. If necessary, remove options from the end and mark the
 list incomplete. Mark any shortened goal. Only shown indices are valid.
 Accept a single JSON object, optionally in one code fence. Ignore extra
 fields and validate every selection, verdict and outgoing text.
-Only a coordinator routing unassigned work can name a department. If the
-lead alone qualifies, answer directly without a model. Choose the closest
+Only a coordinator routing ordinary unassigned work can choose a department,
+because a workflow step requires a worker by name. If the lead alone
+qualifies, answer directly without a model. Choose the closest
 option when no card matches exactly. Return the work to a person only if
 it clearly needs something every option lacks, such as a computer. Self-assignment
 returns through the ordinary offer and claim. Answering needs no card in
@@ -2134,6 +2330,28 @@ named assignments and open questions. Match questions to visible items.
 Use work keys and public names, omitting internal IDs and private resources.
 Mark missing names, shortened text, incomplete pages or omitted rows partial.
 Keep the question and agent role intact when shortening the lists.
+
+For each open question revision, the agent can make up to two model
+calls and up to two fresh routing decisions after definitive refusals.
+The third choice can use the second model call if the first two choices
+used only one. If a third call is needed or Guild refuses the third
+choice, pass on with `cannot_judge`. If the chosen worker's access changes
+during assignment and Guild returns HTTP 403, leave escalation to Guild's
+own timer.
+
+Before choosing again, discard the refused answer, record a digest of
+the rejected choice and queue a fresh read in one write. Read the ask,
+work item and eligible workers again. Exclude every refused choice even
+if it still appears on the list. Take a sole remaining worker directly.
+With no candidates, record `NoCandidate` and pass on with `cannot_judge`.
+
+Keep the original deadline even if the workspace stops and resumes
+between choices. Keep the payer and cumulative usage. Each new choice
+has its own key. An uncertain send repeats the saved answer with the
+same key. A pass has a separate key. Refused answers to questions and reviews
+pass on immediately. Until all serving replicas support
+`assistant:workspace-routing-retry-v1`, routing refusals also pass on
+immediately.
 
 A review includes the item's complete structured `input` as untrusted data
 alongside its title, goal, criteria, labels and expected values. Questions

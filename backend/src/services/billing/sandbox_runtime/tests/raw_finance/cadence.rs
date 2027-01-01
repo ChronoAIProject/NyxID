@@ -139,11 +139,32 @@ async fn raw_application_runs_multiple_bounded_batches_before_maintenance() {
     let pending = events.find_one(key.clone()).await.unwrap().unwrap();
     assert_eq!(pending.validation_status, ValidationStatus::Validated);
     assert_eq!(pending.financial_status, FinancialStatus::Pending);
+    // An older request with the same operation must wait for maintenance.
+    let ordinary = super::super::raw_delivery_classification::delivery_row(
+        &wallet(&f).await,
+        BillingMetric::Requests,
+    );
+    let rows = f.db.collection::<Document>(USAGE);
+    rows.insert_one(ordinary.clone()).await.unwrap();
     let accepted_at = tokio::time::Instant::now();
     idle_pass.send(()).unwrap();
     let first_pass = next_pass(&mut passes, true).await;
     let first = events.find_one(key.clone()).await.unwrap().unwrap();
     assert_eq!(first.next_application_fact, 32);
+    assert_eq!(f.provider.events.lock().unwrap().len(), 64);
+    assert_eq!(
+        rows.count_documents(doc! {"lago_acked":true})
+            .await
+            .unwrap(),
+        64
+    );
+    assert_eq!(
+        rows.find_one(doc! {"_id":ordinary.get_str("_id").unwrap()})
+            .await
+            .unwrap()
+            .unwrap(),
+        ordinary
+    );
     assert_eq!(first.financial_status, FinancialStatus::Pending);
     let exposure = wallet(&f).await.pending_lago_debits;
     assert!(exposure > Credits::ZERO);
@@ -153,6 +174,11 @@ async fn raw_application_runs_multiple_bounded_batches_before_maintenance() {
     let second_pass = next_pass(&mut passes, true).await;
     let complete = events.find_one(key).await.unwrap().unwrap();
     assert_eq!(complete.next_application_fact, FACTS);
+    assert_eq!(f.provider.events.lock().unwrap().len(), 66);
+    assert_eq!(f.provider.attempts.load(Ordering::SeqCst), 66);
+    rows.delete_one(doc! {"_id":ordinary.get_str("_id").unwrap()})
+        .await
+        .unwrap();
     assert_eq!(complete.financial_status, FinancialStatus::Applied);
     assert!(wallet(&f).await.pending_lago_debits > exposure);
     assert!(accepted_at.elapsed() < Duration::from_secs(120));

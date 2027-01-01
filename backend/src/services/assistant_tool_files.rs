@@ -179,6 +179,16 @@ pub(crate) async fn response_text(
             omitted("attachment_storage_or_authority_unavailable")
         }
     };
+    if super::service_tool_outcome::program_active() {
+        return Some(if attachment_extraction::is_pdf(bytes) {
+            String::new()
+        } else {
+            legacy_text
+                .or_else(|| std::str::from_utf8(bytes).ok())
+                .unwrap_or_default()
+                .to_owned()
+        });
+    }
     // PDF source is not extracted document text, even when it decodes as UTF-8.
     Some(file_response_text(
         legacy_text.filter(|_| !attachment_extraction::is_pdf(bytes)),
@@ -427,6 +437,9 @@ async fn retain_file(
             let _ = session.abort_transaction().await;
             return Err(error);
         }
+    }
+    if cma_readiness.is_some() && super::service_tool_outcome::program_active() {
+        return Ok((true, String::new()));
     }
     let handle = json!({"attachment_id":meta.id,"name":meta.label,"type":meta.content_type,"size":meta.size});
     if let Some(readiness) = cma_readiness {

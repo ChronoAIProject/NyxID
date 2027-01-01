@@ -94,6 +94,11 @@ pub(super) fn price(
         };
         priced.push(PricedQuantity {
             price: segment,
+            grants: Vec::new(),
+            wallet_base: None,
+            gross_waived_base: None,
+            gross_waived_tax: None,
+            waived_reason: None,
             quantity,
             base,
             tax,

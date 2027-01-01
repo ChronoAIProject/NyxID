@@ -1,3 +1,5 @@
+import { Navigate } from "@tanstack/react-router";
+import { returnOfferId } from "@/lib/credit-offer-url";
 import { ConfirmDisplayName } from "@/components/auth/confirm-display-name";
 import { AuthFlow } from "@/components/auth/auth-flow";
 import { MfaVerifyForm } from "@/components/auth/mfa-verify-form";
@@ -25,6 +27,8 @@ export function RegisterPage() {
   if (confirmation === "provider" || confirmation === "empty") {
     if (isLoading) return null;
     if (user?.social_provider) {
+      const id = returnOfferId(returnTo);
+      if (id) return <Navigate to="/credits/offers/$id" params={{ id }} replace />;
       return (
         <ConfirmDisplayName
           key={user.id}

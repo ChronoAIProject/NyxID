@@ -38,10 +38,11 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
   const draft = form.watch();
   const list = draft.criteria.map(row => row.text);
   const titleChanged = draft.title !== opened?.title;
-  const goalChanged = draft.goal !== opened?.goal;
-  const listChanged = list.length !== opened?.acceptance_criteria.length || list.some((v, i) => v !== opened.acceptance_criteria[i]);
-  const valid = !!draft.title.trim() && [...draft.title].length <= 200 && !!draft.goal.trim() && [...draft.goal].length <= 20000 &&
-    list.every(text => text.trim() && [...text].length <= 1000);
+  const titleOnly = !!(item.step || item.contract);
+  const goalChanged = !titleOnly && draft.goal !== opened?.goal;
+  const listChanged = !titleOnly && (list.length !== opened?.acceptance_criteria.length || list.some((v, i) => v !== opened.acceptance_criteria[i]));
+  const valid = !!draft.title.trim() && [...draft.title].length <= 200 && (titleOnly ||
+    (!!draft.goal.trim() && [...draft.goal].length <= 20000 && list.every(text => text.trim() && [...text].length <= 1000)));
   const matchesDraft = sameText(item, { title: draft.title, goal: draft.goal, acceptance_criteria: list });
   const retry = recovery === "review" ? undefined : recovery;
   if (retry && item.revision !== retry.action.revision && !matchesDraft) {
@@ -52,7 +53,7 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
   }
   const failed = submit.isError && submit.variables?.kind === "edit_work" && submit.variables.revision === opened?.revision;
   const stale = !submit.isPending && (item.revision !== opened?.revision || recovery === "review");
-  const restart = retry ? retry.action.restart : opened?.edit_work === "active" && draft.restart;
+  const restart = retry ? retry.action.restart : !titleOnly && opened?.edit_work === "active" && draft.restart;
   const cannotHear = retry?.outcome === "cannot_hear";
   const changed = titleChanged || goalChanged || listChanged;
   const canSubmit = allowed && valid && !stale && !submit.isPending;
@@ -76,7 +77,8 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
         }
       },
       onSuccess: outcome => {
-        if (outcome === "cannot_hear") setRecovery({ action: { ...action, restart: true }, outcome });
+        if (titleOnly) close();
+        else if (outcome === "cannot_hear") setRecovery({ action: { ...action, restart: true }, outcome });
         else if (outcome === "not_told") setRecovery({ action, outcome });
         else close();
       },
@@ -116,7 +118,7 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
         <DialogTitle>{t("Edit work")}</DialogTitle>
         <DialogDescription role={cannotHear ? "alert" : undefined}>{cannotHear
           ? t("The new text was saved. This agent can’t take messages while it works. It will keep using the old text unless you start again.")
-          : restart ? t("The agent stops and starts again with the new text.")
+          : titleOnly ? t("Title") : restart ? t("The agent stops and starts again with the new text.")
           : opened?.edit_work === "paused" ? t("The work stays paused. The agent gets the new text on its next run.")
           : opened?.edit_work !== "active" || opened.accepts_guidance === false ? t("The next run uses the new text.")
           : opened.guidance ? t("The agent will get the new text and continue working.")
@@ -141,6 +143,7 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
           <fieldset disabled={submit.isPending} className="min-w-0 space-y-3">
             {stale && <Label asChild><legend>{t("Your draft")}</legend></Label>}
             <Label className="block space-y-1"><span>{t("Title")}</span><Input required {...form.register("title")} /></Label>
+            {!titleOnly && <>
             <Label className="block space-y-1"><span>{t("Goal")}</span><Textarea required rows={10} {...form.register("goal")} /></Label>
             <p className="type-secondary-emphasis">{t("Acceptance criteria")}</p>
             {criteria.fields.map((row, i) => <div key={row.id} className="flex items-start gap-2">
@@ -158,7 +161,8 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
                 {t("This agent can’t take messages while it works. Start again to use the new text now.")}
               </p>}
             </div>}
-            {!valid && <p className="type-secondary text-destructive">{t("Use 1–200 characters for the title, 1–20,000 for the goal and 1–1,000 for each criterion.")}</p>}
+            </>}
+            {!valid && <p className="type-secondary text-destructive">{titleOnly ? t("Enter a valid value.") : t("Use 1–200 characters for the title, 1–20,000 for the goal and 1–1,000 for each criterion.")}</p>}
           </fieldset>
           {stale && item.revision !== opened?.revision && <section className="min-w-0 space-y-3 whitespace-pre-wrap break-words rounded-lg bg-muted p-3 type-body">
             <h3 className="type-body-strong">{t("Latest version")}</h3>

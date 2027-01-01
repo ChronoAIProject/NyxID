@@ -58,7 +58,7 @@ impl BillingReconciler {
             let completed = failures
                 .unit(async {
                     let wallet: BillingWallet = recovery_batch::decode(&raw)?;
-                    let balance = webhook::provider_effective_balance(lago, &wallet).await;
+                    let balance = webhook::provider_snapshot(lago, &wallet).await;
                     // No write has begun; a lost pass can discard this read.
                     if !continue_reconcile() {
                         return Ok(false);

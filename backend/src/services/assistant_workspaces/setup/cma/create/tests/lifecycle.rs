@@ -26,6 +26,7 @@ struct Remote {
     signed_in: bool,
     created: std::collections::HashSet<String>,
     lose_creation: bool,
+    background_recovery: bool,
     changed: bool,
     waiting: bool,
     hide_grant: bool,
@@ -208,7 +209,12 @@ impl Case {
                 {
                     let claims = verified_assertion(&state, &r.headers, &audience);
                     assert_eq!(claims["sub"], user);
-                    assert_eq!(claims["principal_kind"], "person");
+                    if answer.lock().unwrap().background_recovery {
+                        assert_eq!(r.method.as_str(), "GET");
+                        assert_eq!(claims["principal_kind"], "agent");
+                    } else {
+                        assert_eq!(claims["principal_kind"], "person");
+                    }
                 }
                 assert!(!r.headers.contains_key("authorization"));
                 answer.lock().unwrap().answer(&user, r)
@@ -355,7 +361,6 @@ impl Case {
         let h = self.leased(id, doc! {}).await;
         let (_, payload) = store::open(&self.state, &h, 1).await.unwrap();
         let form = serde_json::from_value(payload["form"].clone()).unwrap();
-        let ticket = Ticket::lease(&h, parts(&h).unwrap().0, 1, self.p);
         let mut set = Document::new();
         let id_from_receipt = Box::pin(worker::create(
             &self.state,
@@ -363,7 +368,7 @@ impl Case {
             &h,
             &form,
             &payload,
-            &ticket,
+            tokio::time::Instant::now() + Duration::from_secs(79),
             &mut set,
         ))
         .await

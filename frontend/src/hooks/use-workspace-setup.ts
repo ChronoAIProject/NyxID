@@ -1,3 +1,4 @@
+import { workspaceRead } from "@/hooks/workspace-read";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "@/lib/api-error";
 import { assistantJson } from "@/lib/assistant/assistant-http";
@@ -67,10 +68,11 @@ export function guard(scope: Session, listing = false) {
 async function request(scope: Session, path: string, signal?: AbortSignal, body?: unknown) {
   const listing = !body && path.startsWith("?conversation_id=");
   try {
-    return await assistantJson<unknown>(base + path, {
+    const send = () => assistantJson<unknown>(base + path, {
       signal, authorityGuard: () => guard(scope, listing), reportErrors: false,
       ...(body ? { method: "POST", body } : {}),
     });
+    return await (body ? send() : workspaceRead(send, signal));
   } catch (error) {
     // Keep untrusted response text and request data out of UI and diagnostics.
     guard(scope, listing);

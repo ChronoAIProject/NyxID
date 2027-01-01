@@ -14,7 +14,7 @@ it("keeps estimated usage visible while the funding labels are pending", () => {
 
 describe("knownTotal", () => {
   it("is zero with nothing unknown for no rows", () => {
-    expect(knownTotal([], estimated)).toEqual({ sum: 0n, unknown: 0 });
+    expect(knownTotal([], estimated)).toEqual({ sum: 0n, unknown: 0, unpricedReturn: false });
   });
   it("sums priced rows and counts null or missing values as unknown", () => {
     const rows = [
@@ -26,7 +26,7 @@ describe("knownTotal", () => {
     ];
     expect(knownTotal(rows, estimated)).toEqual({
       sum: 1_500_250_000_000n,
-      unknown: 2,
+      unknown: 2, unpricedReturn: false,
     });
   });
   it("prefers exact decimal strings and treats an exact null as unknown", () => {
@@ -38,18 +38,18 @@ describe("knownTotal", () => {
     ];
     expect(knownTotal(rows, estimated)).toEqual({
       sum: 1_600_000n,
-      unknown: 1,
+      unknown: 1, unpricedReturn: false,
     });
   });
   it("reads only the requested field", () => {
     const rows = [row({ wallet_credits_micros: null })];
     expect(knownTotal(rows, "wallet_credits_micros")).toEqual({
       sum: 0n,
-      unknown: 1,
+      unknown: 1, unpricedReturn: false,
     });
     expect(knownTotal(rows, "grant_credits_micros")).toEqual({
       sum: 2_440_000_000n,
-      unknown: 0,
+      unknown: 0, unpricedReturn: false,
     });
   });
 });
@@ -71,6 +71,15 @@ describe("creditsLabel", () => {
       text: "Unavailable",
       partial: false,
       unknown: 2,
+    });
+  });
+  it("leaves the total unavailable when an unpriced return could reduce it", () => {
+    const rows = [
+      row({ estimated_credits: "10" }),
+      row({ metric: "sandbox_cpu_millis_seconds", quantity: -1, estimated_credits: null }),
+    ];
+    expect(creditsLabel(rows, estimated)).toEqual({
+      text: "Unavailable", partial: false, unknown: 1,
     });
   });
   it("marks a partial sum as a lower bound", () => {

@@ -566,6 +566,7 @@ async fn password_handler_keeps_default_gate_and_public_signup_does_not_touch_in
     let request = |email: &str, code: Option<String>| {
         Json(RegisterRequest {
             from_mobile: false,
+            offer_id: None,
             email: email.into(),
             password: crate::crypto::token::generate_random_token(),
             display_name: None,

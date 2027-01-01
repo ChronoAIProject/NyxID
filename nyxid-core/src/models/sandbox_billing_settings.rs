@@ -11,6 +11,14 @@ pub struct SandboxBillingSettings {
     #[serde(rename = "_id")]
     pub service_id: String,
     pub authorized_producer_service_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing_receiver_client_id: Option<String>,
+    #[serde(
+        default,
+        with = "super::credits::whole::optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub standing_low_limit_credits: Option<super::credits::Credits>,
     pub revision: i64,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
     pub updated_at: DateTime<Utc>,

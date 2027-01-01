@@ -227,7 +227,9 @@ async fn registry_matrix_preserves_bson_and_traffic_on_current_historical_absent
     reader.set_allow_legacy_record_reads(false);
     let mut seen = BTreeSet::new();
     for f in families().filter(|f| {
-        super::protocols::source_companions(f.entry).is_none()
+        // Program records are v3-only and have a separate positional matrix.
+        !matches!(f.entry.adapter, Adapter::McpProgramRun)
+            && super::protocols::source_companions(f.entry).is_none()
             && super::channels::source_companions(f.entry).is_none()
             && super::retained::source_companions(f.entry).is_none()
             && super::deliveries::source_companions(f.entry).is_none()
@@ -533,3 +535,78 @@ mod deliveries;
 mod nested;
 mod protocols;
 mod retained;
+
+#[tokio::test]
+async fn mcp_program_run_observes_each_envelope_and_its_position_on_the_previous_key() {
+    let mut config = test_app_config();
+    let old_key = "22".repeat(32);
+    config.encryption_key_previous = Some(old_key.clone());
+    let reader = EncryptionKeys::from_config(&config);
+    config.encryption_key = Some(old_key);
+    config.encryption_key_previous = None;
+    let old = EncryptionKeys::from_config(&config);
+    let f = family("mcp_program_runs", "program.ciphertext");
+    let envelope = async |field: &str, n: &str| {
+        let bytes = seal(
+            &old,
+            f.collection(),
+            "run",
+            "owner",
+            &[field, "run", n, "7"],
+            b"payload",
+        )
+        .await;
+        doc! {"revision":7_i64,"ciphertext":bin(bytes)}
+    };
+    let mut row = doc! {"_id":"run","owner_id":"owner",
+    "journal":[{"payload":envelope("journal","1").await},{"payload":envelope("journal","2").await}],
+    "replays":[envelope("replay","1").await, envelope("replay","2").await]};
+    for field in ["program", "input", "checkpoint", "final_answer"] {
+        row.insert(field, envelope(field, "0").await);
+    }
+    let observed = inspect(&f, &reader, &row).await;
+    assert!(observed.findings.is_empty());
+    assert_eq!(materials(&observed).count(), 8);
+    assert!(
+        materials(&observed).all(|(_, marker, e)| marker == Marker::ImplicitV3
+            && e.route == Route::Primary(Slot::Previous, LogicalKey::Local))
+    );
+    use super::super::{field_has_material, has_material, migrate, verify};
+    let cleared = doc! {"_id":"run","owner_id":"owner","program":null,"replays":[],"journal":[{"payload":null}]};
+    assert!(!has_material(f.entry, &cleared));
+    assert!(inspect(&f, &reader, &cleared).await.findings.is_empty());
+    assert!(
+        f.entry
+            .fields
+            .iter()
+            .all(|field| field_has_material(f.entry, &row, field))
+    );
+    let bad_row = doc! {"_id":"run","owner_id":"owner","journal":[{"payload":{"revision":1_i64}}]};
+    assert!(has_material(f.entry, &bad_row));
+    assert!(!inspect(&f, &reader, &bad_row).await.findings.is_empty());
+    let db = crate::test_utils::connect_transaction_test_database("program_rewrap").await;
+    let runs = db.collection::<Document>(f.collection());
+    runs.insert_one(&row).await.unwrap();
+    assert!(verify(f.entry, &db, &reader, &row).await.is_err());
+    runs.update_one(doc! {"_id":"run"}, doc! {"$set":{"generation":2_i64}})
+        .await
+        .unwrap();
+    assert!(!migrate(f.entry, &db, &reader, &row).await.unwrap());
+    row.insert("generation", 2_i64);
+    assert!(migrate(f.entry, &db, &reader, &row).await.unwrap());
+    let current = runs.find_one(doc! {"_id":"run"}).await.unwrap().unwrap();
+    verify(f.entry, &db, &reader, &current).await.unwrap();
+    assert!(!migrate(f.entry, &db, &reader, &current).await.unwrap());
+    let rewrapped = inspect(&f, &reader, &current).await;
+    assert!(rewrapped.findings.is_empty());
+    assert_eq!(materials(&rewrapped).count(), 8);
+    assert!(
+        materials(&rewrapped)
+            .all(|(_, _, e)| e.route == Route::Primary(Slot::Current, LogicalKey::Local))
+    );
+    db.drop().await.unwrap();
+    row.get_array_mut("journal").unwrap().swap(0, 1);
+    let damaged = inspect(&f, &reader, &row).await;
+    assert_eq!(damaged.findings.len(), 2);
+    assert_eq!(materials(&damaged).count(), 6);
+}

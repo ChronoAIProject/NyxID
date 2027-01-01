@@ -396,14 +396,23 @@ pub(crate) async fn cancel_covered(
     }
     let operation = creation.operation_id.as_deref().ok_or_else(drift)?;
     verify_effect(gateway, &creation).await?;
-    let result = gateway.cancel_creation(owner, operation).await;
+    let result = match gateway.cancel_creation(owner, operation).await {
+        Ok(Some(agent)) => {
+            record_cancel_agent(db, &creation, operation, agent).await?;
+            return Ok(sandboxes::SandboxCommandDto {
+                sandbox: sandboxes::owner_dto(db, &parent).await?,
+                pending: true,
+            });
+        }
+        other => other,
+    };
     // Even an uncertain HTTP reply may have committed cancellation. The lookup
     // remains the authority, and both original revisions fence settlement.
     let outcome = recover_covered(db, gateway, &parent, &creation).await;
     let after = sandboxes::get_owned(db, owner, id).await?;
     sandboxes::require_generation(&after, generation)?;
     if after.occupies_account_slot {
-        result?;
+        let _ = result?;
         outcome?;
     }
     Ok(sandboxes::SandboxCommandDto {

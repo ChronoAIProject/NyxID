@@ -64,6 +64,7 @@ fn grant_and_allowance_target_dtos_preserve_new_fields_and_legacy_defaults() {
             revoke_requested_by: None,
             id: "grant".into(),
             batch_id: "batch".into(),
+            offer_id: None,
             schedule_origin: None,
             recipient_user_id: "person".into(),
             target_kind: grant.target_kind,
@@ -86,6 +87,7 @@ fn grant_and_allowance_target_dtos_preserve_new_fields_and_legacy_defaults() {
             allow_org_transfer: false,
             transfer_origin: None,
             transferred_out: crate::models::credits::Credits::ZERO,
+            written_off_returns: crate::models::credits::Credits::ZERO,
             terminal_amount: crate::models::credits::Credits::from_micros(0),
             active_settlement: None,
             created_at: now,
@@ -101,8 +103,18 @@ fn grant_and_allowance_target_dtos_preserve_new_fields_and_legacy_defaults() {
         assert!(legacy.target_org_ids.is_empty());
         assert!(legacy.target_group_ids.is_empty());
         let response =
-            serde_json::to_value(grant_response(grant.clone(), None, None).unwrap()).unwrap();
+            serde_json::to_value(grant_response(grant.clone(), None, None, now).unwrap()).unwrap();
         assert_eq!(response["target_kind"], kind);
+        assert_eq!(response["used"], "0");
+        let mut closed = legacy;
+        closed.remaining = crate::models::credits::Credits::ZERO;
+        closed.status = CreditGrantStatus::Revoked;
+        closed.transferred_out = "0.1".parse().unwrap();
+        closed.terminal_amount = "0.4".parse().unwrap();
+        closed.written_off_returns = "0.000000000001".parse().unwrap();
+        let closed = grant_response(closed, None, None, now).unwrap();
+        assert_eq!(closed.used, "0.499999999999");
+        assert_eq!(closed.reclaimed, "0.4");
         assert_eq!(response["target_org_ids"], json!(orgs));
         assert_eq!(response["target_group_ids"], json!(groups));
         let response = serde_json::to_value(IssueGrantResponse {

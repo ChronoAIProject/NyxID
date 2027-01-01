@@ -97,6 +97,7 @@ pub(in crate::services::guild) struct Remote {
     pub refused: AtomicUsize,
     pub ask_writes: Mutex<Vec<Value>>,
     pub ask_status: AtomicUsize,
+    pub independent_reviews: std::sync::atomic::AtomicBool,
     pub stopped: std::sync::atomic::AtomicBool,
     pub team_unavailable: std::sync::atomic::AtomicBool,
     pub part_data: Mutex<std::collections::HashMap<String, Value>>,
@@ -722,7 +723,24 @@ impl Remote {
             .unwrap();
             body["key"] = json!(key.unwrap());
             body["revision"] = json!(original);
-            self.ask_writes.lock().unwrap().push(body.clone());
+            let mut writes = self.ask_writes.lock().unwrap();
+            let duplicate = self.independent_reviews.load(SeqCst)
+                && body["answer"]["kind"] == "routing"
+                && writes.iter().any(|w| {
+                    w["key"] != body["key"] && w["answer"]["assignee"] == body["answer"]["assignee"]
+                });
+            writes.push(body.clone());
+            drop(writes);
+            if duplicate {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(
+                        json!({"type":"about:blank","title":"With another reviewer","status":409,
+                        "code":"not_independent","detail":"","request_id":"test"}),
+                    ),
+                )
+                    .into_response();
+            }
             let status = self.ask_status.swap(0, SeqCst);
             if status == 400 {
                 return (

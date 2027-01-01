@@ -303,7 +303,48 @@ async fn authorize_inner(
         created_at: now,
         updated_at: now,
     };
-    if let Err(error) = rows.insert_one(&row).await {
+    let inserted = if super::service_tool_outcome::program_active() {
+        let mut retry =
+            super::service_history::transaction::Retry::within(std::time::Duration::from_secs(10));
+        loop {
+            let mut tx = super::transaction_service::begin_journaled(db).await?;
+            let result = async {
+                let inserted = rows.insert_one(&row).session(&mut tx).await?;
+                Box::pin(super::mcp_programs::bind_card(
+                    &mut tx,
+                    nyxid_programs::Reason::SharedConnectionConsentRequired,
+                    &row.id,
+                    row.expires_at.ok_or_else(sharing::missing)?,
+                    false,
+                ))
+                .await?;
+                Ok::<_, AppError>(inserted)
+            }
+            .await;
+            match result {
+                Ok(inserted) => {
+                    if super::service_history::transaction::commit(&mut tx, &mut retry).await? {
+                        break Ok(inserted);
+                    }
+                }
+                Err(AppError::DatabaseError(error)) => {
+                    let _ = tx.abort_transaction().await;
+                    if !super::service_history::transaction::retryable(&error)
+                        || !retry.pause().await
+                    {
+                        break Err(error);
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.abort_transaction().await;
+                    return Err(error);
+                }
+            }
+        }
+    } else {
+        rows.insert_one(&row).await
+    };
+    if let Err(error) = inserted {
         if super::service_pool_service::is_duplicate_key(&error) {
             let existing = rows.find_one(pending).await?.ok_or_else(|| {
                 AppError::Conflict("Consent changed concurrently; retry the request".into())
@@ -322,6 +363,13 @@ async fn activity_card(
 ) -> AppResult<Value> {
     super::assistant_activity_decision::bind(db, chat, "shared_consent", &row.id, false, None)
         .await?;
+    if let Some(expires_at) = row.expires_at.filter(|at| *at > Utc::now()) {
+        super::service_tool_outcome::pending_decision(
+            "shared_connection_consent_required",
+            &row.id,
+            expires_at,
+        );
+    }
     Ok(card(row))
 }
 

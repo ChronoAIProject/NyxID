@@ -151,6 +151,174 @@ async fn owner_selection_rejects_changed_catalog_but_leaves_other_families_unpin
 }
 
 #[tokio::test]
+async fn missing_preferred_endpoint_does_not_admit_another_account() {
+    let mut f = orchestrator_fixture("missing_preferred_endpoint").await;
+    let db = f.state.db.clone();
+    let catalog = catalog(&f).await;
+    let first = connection(&f, &f.owner, "first", Some(&catalog)).await;
+    let second = connection(&f, &f.owner, "second", Some(&catalog)).await;
+    let org = org(&f).await;
+    let third = connection(&f, &org, "third", Some(&catalog)).await;
+    db.collection::<Document>("service_preferences").insert_one(doc! {
+        "_id":&f.owner,"ordered":[&first,&second,&third],"created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
+    }).await.unwrap();
+    let service = crate::services::user_service_service::find_user_service_by_id(&db, &first)
+        .await
+        .unwrap()
+        .unwrap();
+    db.collection::<Document>("user_endpoints")
+        .delete_one(doc! {"_id":service.endpoint_id})
+        .await
+        .unwrap();
+    for (id, owner, idle) in [
+        (&second, f.owner.clone(), false),
+        (&third, org, false),
+        (&second, f.owner.clone(), true),
+    ] {
+        if idle {
+            compatibility::flag(&f, false).await;
+            compatibility::idle(&mut f).await;
+        }
+        let decision = check(
+            &db,
+            &f.state.node_ws_manager,
+            &f.chat,
+            id,
+            &owner,
+            &json!({"kind":"raw_inference","model":"m","provider":catalog}),
+            acks::ActionFacts::of(acks::OwnerActionClass::Read),
+            None,
+            "model",
+            false,
+            None,
+            false,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(decision, Err(AppError::NotFound(message)) if message == "Service destination unavailable")
+        );
+    }
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn retained_user_keys_never_rank_or_disqualify_platform_routes() {
+    use crate::services::user_api_key_service::{CreateApiKeyParams, create_api_key};
+    let f = orchestrator_fixture("retained_user_key").await;
+    let catalog = catalog(&f).await;
+    let id = connection(&f, &f.owner, "platform-route", Some(&catalog)).await;
+    let credential = create_api_key(
+        &f.state.db,
+        &f.state.encryption_keys,
+        &f.owner,
+        CreateApiKeyParams {
+            label: "retained",
+            credential_type: "bearer",
+            credential: "test-only-retained",
+            access_token: None,
+            refresh_token: None,
+            token_scopes: None,
+            expires_at: None,
+            provider_config_id: None,
+            connection_id: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            status: "active",
+            source: None,
+            source_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let db = &f.state.db;
+    db.collection::<Document>("user_api_keys")
+        .update_one(
+            doc! {"_id":&credential.id},
+            doc! {"$set":{"status":"revoked"}},
+        )
+        .await
+        .unwrap();
+    let operation = json!({"kind":"raw_inference","model":"m"});
+    let services = db.collection::<UserService>("user_services");
+    for (binding, unavailable) in [("platform", false), ("user", true)] {
+        services
+            .update_one(
+                doc! {"_id":&id},
+                doc! {"$set":{
+                    "api_key_id":&credential.id,"credential_binding":binding,"auth_method":"bearer"
+                }},
+            )
+            .await
+            .unwrap();
+        let service = services.find_one(doc! {"_id":&id}).await.unwrap().unwrap();
+        let mut other = service.clone();
+        other.id = Uuid::new_v4().to_string();
+        other.credential_binding = Some("user".into());
+        assert_eq!(equivalent(&service, &other, false), binding == "user");
+        let nodes = &f.state.node_ws_manager;
+        assert_eq!(
+            verified_unavailable(db, nodes, &f.chat, &service, &operation)
+                .await
+                .unwrap(),
+            unavailable
+        );
+        assert_eq!(
+            availability::unavailable_for_selection(db, nodes, &f.chat, &service, &operation)
+                .await
+                .unwrap(),
+            unavailable
+        );
+    }
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn selection_outage_requires_current_binding_and_cannot_exempt_an_exact_call() {
+    let f = orchestrator_fixture("selection_evidence").await;
+    let db = &f.state.db;
+    let id = connection(&f, &f.owner, "inference", None).await;
+    let service = crate::services::user_service_service::find_user_service_by_id(db, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    let input = json!({"kind":"raw_inference","model":"m","input_admission":"original"});
+    let selection = json!({"kind":"raw_inference","model":"m"});
+    let nodes = &f.state.node_ws_manager;
+    let unavailable = async || {
+        availability::unavailable_for_selection(db, nodes, &f.chat, &service, &selection)
+            .await
+            .unwrap()
+    };
+    assert!(!unavailable().await);
+    let admission = gate(&f, &id, &f.owner, &input, None)
+        .await
+        .admission
+        .unwrap();
+    admission
+        .record_unavailable(db, &f.chat, "pre_dispatch")
+        .await
+        .unwrap();
+    assert!(unavailable().await);
+    assert!(
+        verified_unavailable(db, nodes, &f.chat, &service, &input)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !verified_unavailable(db, nodes, &f.chat, &service, &selection)
+            .await
+            .unwrap()
+    );
+    db.collection::<Document>("user_services")
+        .update_one(doc! {"_id":&id}, doc! {"$inc":{"state_version":1_i64}})
+        .await
+        .unwrap();
+    assert!(!unavailable().await);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn concurrent_outages_are_deduplicated_and_atomically_bounded() {
     let f = orchestrator_fixture("atomic_outage_bound").await;
     let id = connection(&f, &f.owner, "service", None).await;
@@ -266,6 +434,40 @@ async fn held_admission_expires_with_elapsed_key_or_current_turn_stop() {
         }
         assert!(admission.revalidate(&f.state.db, &id, None).await.is_err());
     }
+}
+
+#[tokio::test]
+async fn exact_priority_uses_live_service_allowlist_before_ranking() {
+    let f = orchestrator_fixture("priority_live_allowlist").await;
+    let db = &f.state.db;
+    let c = catalog(&f).await;
+    let first = connection(&f, &f.owner, "first", Some(&c)).await;
+    let second = connection(&f, &f.owner, "second", Some(&c)).await;
+    db.collection::<Document>("service_preferences").insert_one(doc! {
+        "_id":&f.owner,"ordered":[&first,&second],"created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
+    }).await.unwrap();
+    let op = json!({"kind":"inference","model":"m","provider":c});
+    let keys = db.collection::<Document>("api_keys");
+    let key = doc! {"_id":&f.chat.api_key_id};
+    keys.update_one(key.clone(), doc! {"$set":{
+        "allow_all_services":false,"allow_auto_connected_services":false,"allowed_service_ids":[&second]
+    }}).await.unwrap();
+    assert!(
+        gate(&f, &second, &f.owner, &op, None)
+            .await
+            .admission
+            .is_some()
+    );
+    keys.update_one(key, doc! {"$addToSet":{"allowed_service_ids":&first}})
+        .await
+        .unwrap();
+    let refusal = gate(&f, &second, &f.owner, &op, None)
+        .await
+        .refusal
+        .unwrap();
+    assert_eq!(refusal["error"], "service_priority_required");
+    assert_eq!(refusal["preferred_connection_id"], first);
+    db.drop().await.unwrap();
 }
 
 #[tokio::test]
@@ -743,7 +945,7 @@ async fn model_2142_consent_survives_access_mode_change_without_changing_action_
         .await
         .unwrap();
     mode(&f, AccessMode::Nyxmode).await;
-    let decision = check(
+    let decision = check_inner(
         &f.state.db,
         &f.state.node_ws_manager,
         &f.chat,
@@ -755,20 +957,23 @@ async fn model_2142_consent_survives_access_mode_change_without_changing_action_
         "model",
         false,
         None,
-        true,
+        ModelConsent::Stored(cached_binding.clone()),
+        None,
+        false,
+        false,
         None,
     )
     .await
     .unwrap();
-    assert!(
-        super::super::http::validate_model_consent_snapshot(
-            &f.state.db,
-            decision.admission.as_ref(),
-            &cached_binding
-        )
-        .await
-        .is_ok()
+    let admission = decision.admission.unwrap();
+    assert_ne!(admission.binding, cached_binding);
+    assert_eq!(
+        admission.binding,
+        connection_binding(&f.state.db, &id, &f.chat.api_key_id)
+            .await
+            .unwrap()
     );
+    f.state.db.drop().await.unwrap();
 }
 
 #[tokio::test]
@@ -1202,6 +1407,224 @@ async fn personal_model_revalidation_reloads_each_turn_and_fences_the_original_k
 }
 
 #[tokio::test]
+async fn shared_model_consent_rejects_confirmation_mode_change() {
+    use crate::services::{
+        assistant_settings_service as settings, org_agent_tests, shared_agent_tests,
+    };
+    let f = org_agent_tests::Fixture::new("shared_model_mode").await;
+    let agent = shared_agent_tests::publish(&f, false).await;
+    let (chat, id) = shared_agent_tests::shared_service_chat(&f, &agent).await;
+    assert!(is_shared_chat(&chat));
+    let db = &f.state.db;
+    let set_mode = async |mode| {
+        settings::update(
+            db,
+            &f.outsider,
+            settings::Update {
+                access_mode: Some(mode),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    };
+    set_mode(AccessMode::Autopilot).await;
+    let stored = connection_binding(db, &id, &chat.api_key_id).await.unwrap();
+    let consent = ModelConsent::Stored(stored.clone());
+    let (binding, _) = authority::admission_bindings(db, &chat, &id, &consent, false)
+        .await
+        .unwrap();
+    assert_eq!(binding, stored);
+    let before = authority::model_resolution_digest(db, &id, &chat)
+        .await
+        .unwrap();
+    assert_eq!(before, stored);
+    assert!(
+        authority::model_bindings_match(db, &id, &chat, &[&stored])
+            .await
+            .unwrap()
+    );
+    set_mode(AccessMode::Nyxmode).await;
+    assert_ne!(
+        authority::model_resolution_digest(db, &id, &chat)
+            .await
+            .unwrap(),
+        before
+    );
+    assert!(
+        !authority::model_bindings_match(db, &id, &chat, &[&stored])
+            .await
+            .unwrap()
+    );
+    assert_ne!(
+        connection_binding(db, &id, &chat.api_key_id).await.unwrap(),
+        stored
+    );
+    assert!(matches!(
+        authority::admission_bindings(db, &chat, &id, &consent, false).await,
+        Err(AppError::AssistantModelAuthorityChanged)
+    ));
+    db.drop().await.unwrap();
+}
+
+fn route_node(n: i32, catalog: &str, owner: &str) -> Document {
+    doc! {"_id": format!("route-{n}"),"node_id":format!("node-{n}"),
+    "service_id":catalog,"user_id":owner,"is_active":true,"priority":n,
+    "created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()}
+}
+
+#[tokio::test]
+async fn joined_execution_checks_current_user_credential_and_stored_consent() {
+    use crate::services::user_api_key_service::{CreateApiKeyParams, create_api_key};
+    let f = orchestrator_fixture("joined_user_credential").await;
+    let catalog = catalog(&f).await;
+    let id = connection(&f, &f.owner, "catalog-key", Some(&catalog)).await;
+    let credential = create_api_key(
+        &f.state.db,
+        &f.state.encryption_keys,
+        &f.owner,
+        CreateApiKeyParams {
+            label: "model route",
+            credential_type: "bearer",
+            credential: "test-only-model-key",
+            access_token: None,
+            refresh_token: None,
+            token_scopes: None,
+            expires_at: None,
+            provider_config_id: None,
+            connection_id: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            status: "active",
+            source: None,
+            source_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    f.state.db.collection::<Document>("user_services").update_one(doc! {"_id":&id},
+        doc! {"$set":{"api_key_id":&credential.id,"auth_method":"bearer","credential_binding":"user"}}).await.unwrap();
+    let db = &f.state.db;
+    let stored = connection_binding(db, &id, &f.chat.api_key_id)
+        .await
+        .unwrap();
+    // Check actual commands for the user-credential comparison, independently
+    // of whether the two digest calculations happen to agree.
+    use mongodb::event::{EventHandler, command::CommandEvent};
+    use std::sync::{Arc, Mutex};
+    let counts = Arc::new(Mutex::new([0usize; 3]));
+    let observed = counts.clone();
+    let mut options =
+        mongodb::options::ClientOptions::parse(test_utils::selected_test_database_uri())
+            .await
+            .unwrap();
+    options.command_event_handler = Some(EventHandler::callback(move |event| {
+        if let CommandEvent::Started(e) = event {
+            let mut n = observed.lock().unwrap();
+            match (
+                e.command_name.as_str(),
+                e.command.get_str(&e.command_name).unwrap_or(""),
+            ) {
+                ("aggregate", "downstream_services") => n[0] += 1,
+                ("find", "user_api_keys") => n[1] += 1,
+                (
+                    "find",
+                    "user_endpoints"
+                    | "agent_service_bindings"
+                    | "node_service_bindings"
+                    | "downstream_services",
+                ) => n[2] += 1,
+                _ => {}
+            }
+        }
+    }));
+    let observed_db = mongodb::Client::with_options(options)
+        .unwrap()
+        .database(db.name());
+    assert!(
+        authority::model_bindings_match(&observed_db, &id, &f.chat, &[&stored])
+            .await
+            .unwrap()
+    );
+    assert_eq!(*counts.lock().unwrap(), [1, 1, 0]);
+    let consent = ModelConsent::Stored(stored.clone());
+    assert_eq!(
+        authority::admission_bindings(db, &f.chat, &id, &consent, false)
+            .await
+            .unwrap(),
+        (stored.clone(), stored.clone())
+    );
+    // The bounded join must fall back without losing the actor's credential
+    // or ignoring routes beyond the first 64 entries.
+    let nodes = db.collection::<Document>("node_service_bindings");
+    nodes
+        .insert_many((1..=65).map(|n| route_node(n, &catalog, &f.owner)))
+        .await
+        .unwrap();
+    *counts.lock().unwrap() = [0; 3];
+    let full = connection_binding(db, &id, &f.chat.api_key_id)
+        .await
+        .unwrap();
+    assert_ne!(full, stored);
+    assert!(
+        authority::model_bindings_match(&observed_db, &id, &f.chat, &[&full])
+            .await
+            .unwrap()
+    );
+    assert_eq!(*counts.lock().unwrap(), [1, 1, 4]);
+    let overflow_consent = ModelConsent::Stored(full.clone());
+    authority::admission_bindings(db, &f.chat, &id, &overflow_consent, false)
+        .await
+        .unwrap();
+    nodes
+        .update_one(
+            doc! {"_id":"route-65"},
+            doc! {"$set":{"node_id":"last-replaced"}},
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        connection_binding(db, &id, &f.chat.api_key_id)
+            .await
+            .unwrap(),
+        full
+    );
+    assert!(matches!(
+        authority::admission_bindings(db, &f.chat, &id, &overflow_consent, false).await,
+        Err(AppError::AssistantModelAuthorityChanged)
+    ));
+    nodes.delete_many(doc! {"user_id":&f.owner}).await.unwrap();
+    assert_eq!(
+        connection_binding(db, &id, &f.chat.api_key_id)
+            .await
+            .unwrap(),
+        stored
+    );
+    let keys = db.collection::<Document>("user_api_keys");
+    keys.update_one(
+        doc! {"_id":&credential.id},
+        doc! {"$inc":{"credential_epoch":1_i64}},
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        authority::admission_bindings(db, &f.chat, &id, &consent, false).await,
+        Err(AppError::AssistantModelAuthorityChanged)
+    ));
+    keys.update_one(
+        doc! {"_id":&credential.id},
+        doc! {"$set":{"user_id":"other-owner"}},
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        connection_binding(db, &id, &f.chat.api_key_id).await,
+        Err(AppError::NotFound(_))
+    ));
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn joined_model_inputs_preserve_binding_and_recheck_routes() {
     let f = orchestrator_fixture("joined_model_inputs").await;
     let db = &f.state.db;
@@ -1222,11 +1645,7 @@ async fn joined_model_inputs_preserve_binding_and_recheck_routes() {
         .await
         .unwrap();
     let nodes = db.collection::<Document>("node_service_bindings");
-    let node = |n: i32| {
-        doc! {"_id": format!("route-{n}"),"node_id":format!("node-{n}"),
-        "service_id":&catalog,"user_id":&f.owner,"is_active":true,"priority":n,
-        "created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()}
-    };
+    let node = |n| route_node(n, &catalog, &f.owner);
     nodes.insert_many([node(2), node(1)]).await.unwrap();
     let legacy = connection_binding(db, &id, key).await.unwrap();
     let before = authority::model_resolution_digest(db, &id, &f.chat)

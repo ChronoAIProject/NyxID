@@ -417,7 +417,7 @@ fn describe(body: &EventBody) -> Option<(Kind, Option<&WorkItemId>, Option<Assig
         B::LimitReached(e) => (
             Kind::Limit,
             e.root_id.as_ref(),
-            e.department_id.clone().map(Assignee::Department),
+            e.department_id.clone().map(Assignee::from),
         ),
         B::MemberUpdated(e) => (
             Kind::Access,
@@ -437,7 +437,7 @@ fn describe(body: &EventBody) -> Option<(Kind, Option<&WorkItemId>, Option<Assig
         B::DepartmentCreated(e) => (
             Kind::Created,
             None,
-            Some(Assignee::Department(e.change.id.clone())),
+            Some(Assignee::from(e.change.id.clone())),
         ),
         _ => return None,
     };

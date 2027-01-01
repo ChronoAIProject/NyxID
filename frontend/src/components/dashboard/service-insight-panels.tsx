@@ -145,7 +145,7 @@ function fundingParts(source: {
       ["Free credit grants", source.grant],
       ["Wallet", source.wallet],
     ] as const
-  ).filter(([, value]) => hasCredits(value));
+  ).filter(([, value]) => parseCredits(value) !== 0n);
 }
 
 function UsageDayTooltip({
@@ -172,7 +172,7 @@ function UsageDayTooltip({
       {day.charged == null ? (
         <p className="text-muted-foreground">{translateUi("Credits still being calculated")}</p>
       ) : (
-        hasCredits(day.charged) && (
+        parseCredits(day.charged) !== 0n && (
           <p className="text-muted-foreground tabular-nums">
             {formatExactCredits(day.charged)}{translateUi(" credits")}</p>
         )
@@ -303,24 +303,26 @@ function FundingBar({ summary }: { readonly summary: ServiceUsageSummary }) {
     pico: parseCredits(value),
   }));
   const total = parts.reduce((sum, part) => sum + part.pico, 0n);
-  if (total === 0n) return null;
+  const showShares = total > 0n && parts.every((part) => part.pico > 0n);
   return (
     <div className="space-y-1.5">
       <p className="text-muted-foreground">{translateUi("Where the credits came from")}</p>
-      <div
-        className="flex h-2 overflow-hidden rounded-full bg-muted"
-        aria-hidden="true"
-      >
-        {parts.map((part) => (
-          <div
-            key={part.label}
-            style={{
-              width: `${Number((part.pico * 10_000n) / total) / 100}%`,
-              background: FUNDING_COLORS[part.label],
-            }}
-          />
-        ))}
-      </div>
+      {showShares && (
+        <div
+          className="flex h-2 overflow-hidden rounded-full bg-muted"
+          aria-hidden="true"
+        >
+          {parts.map((part) => (
+            <div
+              key={part.label}
+              style={{
+                width: `${Number((part.pico * 10_000n) / total) / 100}%`,
+                background: FUNDING_COLORS[part.label],
+              }}
+            />
+          ))}
+        </div>
+      )}
       <ul className="flex flex-wrap gap-x-4 gap-y-1 text-13">
         {parts.map((part) => (
           <li key={part.label} className="inline-flex items-center gap-1.5">
@@ -331,12 +333,12 @@ function FundingBar({ summary }: { readonly summary: ServiceUsageSummary }) {
             />
             {part.label}{" "}
             <span className="tabular-nums text-muted-foreground">
-              {formatExactCredits(part.value)} (
-              {Math.round(Number((part.pico * 1000n) / total) / 10)}%)
+              {formatExactCredits(part.value)}
+              {showShares && ` (${Math.round(Number((part.pico * 1000n) / total) / 10)}%)`}
             </span>
           </li>
         ))}
-        {!hasCredits(summary.wallet) && (
+        {parseCredits(summary.wallet) === 0n && (
           <li className="text-muted-foreground">{translateUi("Nothing from your wallet")}</li>
         )}
       </ul>
