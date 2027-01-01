@@ -7,7 +7,7 @@ import { assistantJson } from "@/lib/assistant/assistant-http";
 import { ApiError } from "@/lib/api-error";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { departmentTree } from "@/lib/assistant/department-tree";
-import { workspaceLabels } from "@/lib/assistant/workspace-labels";
+import { candidateName, workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { workItem, agent, member, department, itemId, type Item } from "@/schemas/assistant_workspaces";
 import type { Wait } from "@/schemas/workspace-map";
 import { releaseFor, builtIn, canHaveQuestion, contract, contractId, entry, graph, run, verification, version,
@@ -165,6 +165,28 @@ function duplicates(values: string[]) {
   return repeated;
 }
 
+function latestRows<T extends { id: string; revision?: number }>(rows: T[]) {
+  const latest = new Map<string, T>();
+  for (const row of rows) {
+    const previous = latest.get(row.id);
+    if (!previous || (row.revision ?? 0) >= (previous.revision ?? 0)) latest.set(row.id, row);
+  }
+  return [...latest.values()];
+}
+
+function distinguish(choices: Candidate[]) {
+  const names = choices.map(p => p.name);
+  const limit = Math.max(...choices.map(p => p.id.length));
+  for (let length = 4; length <= limit; length++) {
+    const visible = choices.map(p => candidateName(p).replace(/\p{Bidi_Control}/gu, "").replace(/\s+/g, " ").trim());
+    const alike = duplicates(visible);
+    if (!alike.size) break;
+    choices.forEach((p, i) => {
+      if (alike.has(visible[i]!)) p.name = names[i] + " · " + p.id.slice(-length);
+    });
+  }
+}
+
 function candidates(members: z.infer<typeof member>[], agents: z.infer<typeof agent>[],
   departments: z.infer<typeof department>[], workspace: string, organization?: string): Candidate[] {
   const labels = workspaceLabels(agents, members, undefined, organization);
@@ -193,22 +215,18 @@ function candidates(members: z.infer<typeof member>[], agents: z.infer<typeof ag
     const owner = shared ? labels.lines.get(a.id) : labels.people.get(a.owner.id ?? "");
     const groups = memberships.get(a.id) ?? [];
     return { type: "agent" as const, id: a.id, name: a.name, owner: owner || t("Name unavailable"),
-      ownerId: shared ? workspace : a.owner.id, eligible: !!owner && !a.removed && a.enabled && a.state === "active",
+      ownerId: shared ? workspace : a.owner.id, eligible: !!owner && !a.removed && !a.switched_off && a.enabled && a.state === "active",
       description: a.description, departments: groups.sort((a, b) => depth.get(b.id)! - depth.get(a.id)!),
       supports: a.supports, capabilities: a.capabilities };
   });
-  const choices = [...people, ...workers];
-  const key = (p: Candidate) => JSON.stringify([p.name, p.owner]);
-  const alike = duplicates(choices.map(key));
-  for (const p of choices) {
-    if (alike.has(key(p))) p.name += " · " + p.id.slice(-4);
-  }
-  return [
-    ...choices,
+  const choices = [
+    ...people, ...workers,
     ...departments.map(d => ({ type: "department" as const, id: d.id, name: d.name,
       leader: d.leader, members: d.members,
       eligible: d.state === "active" && d.routing !== "unknown" })),
   ];
+  distinguish(choices);
+  return choices;
 }
 
 function useGraphVersion(board: Board, g?: Graph) {
@@ -301,7 +319,7 @@ export function useWorkflows(board: Board, page: Page, work: Item[], organizatio
     error: issues.length || mismatch || interrupted ? primaryError(issues) : undefined,
     data: queries.some(q => !q.isSuccess && !retained(q)) ? undefined : {
       contracts: contractRows, versions: rows, library: loaded(library), recent,
-      people: candidates(loaded(members), loaded(agents), loaded(departments), board.workspace, organization),
+      people: candidates(latestRows(loaded(members)), latestRows(loaded(agents)), latestRows(loaded(departments)), board.workspace, organization),
       current: info.data && map.data && {
         info: info.data, graph: map.data, history: loaded(history), version: runVersion.version,
         waits: loaded(waits),

@@ -987,3 +987,99 @@ it("groups each agent once and describes the agent, department and person as tex
   expect(fields[2]).toHaveAccessibleDescription(/Lead.*Builder.*Members.*Writer.*Editor/);
   expect(fields[3]).toHaveAccessibleDescription(/Administrator/);
 });
+
+it.each([false, true])("never restores a prepared draft by hand (approved %s)", async approved => {
+  const { source, ui, roles, assign } = preparedVersion();
+  const v = source.data.versions[1]!;
+  if (approved) {
+    source.data.contracts[1]!.approved_version = v.number;
+    v.approval = { ...source.data.versions[0]!.approval!, hash: v.hash,
+      roles: { planner: { type: "agent", id: roles.builder.id } } };
+  }
+  const { rerender } = render(ui(assign));
+  const fields = () => within(screen.getByRole("dialog")).getAllByRole("combobox");
+  await userEvent.selectOptions(fields()[0]!, roles.tester.id);
+  await userEvent.click(button("Back"));
+  rerender(ui());
+  await userEvent.click(button(approved ? "Change assignments" : "Approve"));
+  expect(fields()[0]).toHaveValue(approved ? roles.builder.id : "");
+  expect(fields()[1]).toHaveValue("");
+  expect(fields().at(-1)).toHaveValue("");
+});
+
+function holdChange(source: WorkflowService) {
+  let finish!: (target?: string) => void;
+  let fail!: (error: Error) => void;
+  const pending = new Promise<string | undefined>((resolve, reject) => { finish = resolve; fail = reject; });
+  source.change = vi.fn(() => pending);
+  return { finish, fail };
+}
+
+it.each(["success", "failure"])("keeps one approval busy through a live revision and delivers its %s", async outcome => {
+  const { source, ui, assign, open, page } = preparedVersion();
+  const { finish, fail } = holdChange(source);
+  const { rerender } = render(ui(assign));
+  await userEvent.click(button("Approve version"));
+  const v = source.data.versions[1]!;
+  v.approval = { ...source.data.versions[0]!.approval!, hash: v.hash };
+  source.data.contracts[1]!.approved_version = v.number;
+  rerender(ui(assign));
+  const approve = button("Approve version");
+  expect(approve).toBeDisabled();
+  expect(button("Back")).toBeDisabled();
+  await act(async () => { fireEvent.submit(approve.closest("form")!); });
+  expect(source.change).toHaveBeenCalledOnce();
+  if (outcome === "failure") {
+    await act(async () => fail(new Error()));
+    expect(screen.getByRole("alert")).toHaveTextContent(/Couldn’t save/);
+    expect(button("Approve version")).toBeEnabled();
+    expect(open).not.toHaveBeenCalled();
+  } else {
+    await act(async () => finish());
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(open).toHaveBeenCalledWith({ ...page, assign: undefined });
+  }
+});
+
+it.each(["workspace", "workflow", "version", "link"])("ignores a late approval after changing the %s", async change => {
+  const { source, ui, assign, open, page, roles } = preparedVersion();
+  const { finish } = holdChange(source);
+  const { rerender } = render(ui(assign));
+  await userEvent.click(button("Approve version"));
+  expect(source.change).toHaveBeenCalledOnce();
+  const next = { ...page, assign };
+  if (change === "workflow") next.id = source.data.contracts[0]!.id;
+  if (change === "link") next.assign = assign.replace(roles.planner.id, roles.tester.id);
+  if (change === "version") {
+    next.version++;
+    source.data.versions.push({ ...source.data.versions[1]!, number: next.version });
+  }
+  rerender(<WorkflowPages {...props} workspace={change === "workspace" ? "other" : workspace}
+    service={source} page={next} open={open} access={{ manage: true, write: true }} />);
+  await act(async () => finish());
+  expect(open).not.toHaveBeenCalled();
+});
+
+it.each(["add", "start"])("only opens the %s result on the page that sent the request", async action => {
+  const { source, open } = preparedVersion();
+  const v = source.data.versions[0]!;
+  v.outline.needs = [];
+  const start = action === "start";
+  const page = start ? { id: v.contract_id, version: v.number } : { builtin: source.data.library[0]!.key };
+  const ui = (workspace: string) => <WorkflowPages {...props} workspace={workspace} open={open}
+    service={source} page={page} access={{ manage: true, write: true }} />;
+  const name = start ? "Start workflow" : "Add to workspace";
+  const target = start ? source.data.runs[0]!.info.work_item_id : source.data.contracts[1]!.id;
+  for (const leave of [true, false]) {
+    const { finish } = holdChange(source);
+    const { rerender, unmount } = render(ui(workspace));
+    await userEvent.click(button(name));
+    await userEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name }));
+    expect(source.change).toHaveBeenCalledOnce();
+    if (leave) rerender(ui("other"));
+    await act(async () => finish(target));
+    if (leave) expect(open).not.toHaveBeenCalled();
+    else expect(open).toHaveBeenCalledExactlyOnceWith(start ? { ...page, run: target } : { id: target });
+    unmount();
+  }
+});

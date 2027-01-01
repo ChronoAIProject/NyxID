@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
+import { candidateName } from "@/components/assistant/workspace-workflows/words";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { useAuthStore } from "@/stores/auth-store";
 import { workflowExamples } from "@/test/fixtures/workflows";
@@ -105,4 +106,39 @@ it("stops at ten pages with a cursor and reloads from the start on retry", async
   act(() => result.current.roster!.retry());
   await waitFor(() => expect(result.current.roster).toBeUndefined());
   expect(count).toBe(11);
+});
+
+it("distinguishes displayed names after direction marks and matching ID endings", async () => {
+  const endings = ["10000", "20000"];
+  const result = detail(view => {
+    if (view === "agents") return { items: endings.map((end, i) => ({
+      ...agents[0], name: i ? "Wri\u202eter" : "Writer", id: "agt_" + end.padStart(26, "0"),
+    })) };
+    if (view === "members") return { items: endings.map(end => ({
+      id: "mem_" + end.padStart(26, "0"), display_name: "Alex", active: true, effective_role: "member",
+    })) };
+  });
+  await waitFor(() => expect(result.current.data?.people).toHaveLength(4));
+  const names = result.current.data!.people.map(p => candidateName(p).replace(/\p{Bidi_Control}/gu, ""));
+  expect(names).toEqual(["Alex · Member · 10000", "Alex · Member · 20000",
+    "Writer · 10000, owned by the workspace", "Writer · 20000, owned by the workspace"]);
+});
+
+it("uses the newest roster revision and the later page for ties before checking eligibility", async () => {
+  const result = detail((view, cursor) => {
+    const member = { id: "mem_" + "0".repeat(26), display_name: "Alex", active: !cursor, effective_role: "member" };
+    const team = { id: "dep_" + "0".repeat(26), name: "Review", description: "", members: [], routing: "open",
+      revision: cursor ? 1 : 2, state: cursor ? "active" : "archived" };
+    const items = view === "members" ? [member] : view === "departments" ? [team] : view === "agents" ? [
+      { ...agents[0], revision: cursor ? 2 : 1, enabled: !cursor },
+      { ...agents[1], revision: cursor ? 1 : 2, enabled: !!cursor },
+      { ...agents[2], revision: 1, enabled: !cursor },
+    ] : [];
+    return { items, next_cursor: !cursor && items.length ? "more" : null };
+  });
+  await waitFor(() => expect(result.current.data).toBeDefined());
+  await waitFor(() => expect(result.current.roster).toBeUndefined());
+  const people = result.current.data!.people;
+  expect(people).toHaveLength(5);
+  expect(people.filter(p => p.eligible)).toEqual([]);
 });

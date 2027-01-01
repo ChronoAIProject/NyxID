@@ -1,12 +1,10 @@
 import { translateUi as t } from "@/i18n/use-ui-translation";
+import { candidateName, isolate } from "@/lib/assistant/workspace-labels";
 import type { WorkflowData } from "@/hooks/use-workflows";
 import type { Actor } from "@/schemas/assistant_workspaces";
 import type { Candidate, Graph, Version } from "@/schemas/workspace-contracts";
 
-// Isolate interpolated labels and remove embedded direction controls from display text only.
-export function isolate(value: string) {
-  return "\u2068" + value.replace(/\p{Bidi_Control}/gu, "") + "\u2069";
-}
+export { candidateName, isolate };
 
 export function choiceLabel(choice: string, template?: boolean) {
   return isolate(template ? words(choice) : choice);
@@ -22,10 +20,6 @@ export function nameOf(people: Candidate[], actor?: Actor) {
   const person = people.find(p => p.id === actor.id && p.type === actor.type);
   if (!person) return t("Name unavailable");
   return candidateName(person);
-}
-
-export function candidateName(person: Candidate) {
-  return person.owner ? t("{{agent}}, owned by {{owner}}", { agent: isolate(person.name), owner: isolate(person.owner) }) : person.name;
 }
 
 export function status(value: string) {

@@ -20,6 +20,7 @@ export type Draft = {
 
 type Props = {
   template?: boolean;
+  busy?: boolean;
   draft?: Draft;
   roleConflict?: boolean;
   version: Version;
@@ -102,7 +103,7 @@ export function StartForm({ version: v, template, submit, field, draft, onEdit, 
         </FieldHelp>}
       </div>;
     })}
-    <Footer {...rest} label={t("Start workflow")} busy={form.formState.isSubmitting} />
+    <Footer {...rest} label={t("Start workflow")} busy={rest.busy || form.formState.isSubmitting} />
   </form>;
 }
 
@@ -227,7 +228,7 @@ export function ApproveForm({ version: v, template, people, roster, prepared, su
         <FieldHelp id={id + "-help"} className="block"><bdi>{help}</bdi>
           {roster && !options.length && <span className="sr-only"> {placeholder}</span>}
         </FieldHelp>
-        <NativeSelect id={id} required disabled={!!roster || !options.length} {...form.register(name)} value={person?.id ?? ""} aria-invalid={!!error}
+        <NativeSelect id={id} required disabled={rest.busy || !!roster || !options.length} {...form.register(name)} value={person?.id ?? ""} aria-invalid={!!error}
           aria-describedby={[id + "-help", person && id + "-about", error && id + "-error"].filter(Boolean).join(" ")}>
           <option value="">{placeholder}</option>
           <Choices options={options} />
@@ -240,6 +241,6 @@ export function ApproveForm({ version: v, template, people, roster, prepared, su
       <p className="type-body-strong">{t("Promises not proven · {{total}}", { total: unproven.length })}</p>
       <ul className="list-disc pl-5">{unproven.map(p => <li key={p.id}><bdi>{p.text}</bdi></li>)}</ul>
     </div>}
-    <Footer {...rest} label={t("Approve version")} disabled={!!roster || fields.some(f => !f.options.length)} busy={form.formState.isSubmitting} />
+    <Footer {...rest} label={t("Approve version")} disabled={!!roster || fields.some(f => !f.options.length)} busy={rest.busy || form.formState.isSubmitting} />
   </form>;
 }
