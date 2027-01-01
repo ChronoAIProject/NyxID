@@ -1513,6 +1513,23 @@ it("requires a separate access decision for a hire with private instructions", a
   expect(writes[1]?.data).not.toHaveProperty("confirm_team");
 });
 
+it("offers the full instructions from a vacancy and explains where they apply", async () => {
+  const original = "文".repeat(8001);
+  current = hiring();
+  current = proposal.parse({ ...current, agents: [
+    { ...current.agents[0], instructions_too_long: true, template_instructions: original },
+  ] });
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Edit access" }));
+  const field = screen.getByLabelText("Private instructions for this workspace");
+  expect(field).toHaveValue(original);
+  expect(field).toHaveAccessibleDescription("These instructions apply to assigned work and don’t yet cover reviews.");
+  await u.clear(field);
+  await u.type(field, "Read the draft.");
+  await u.click(click("Refresh review"));
+  await waitFor(() => expect(writes[0]?.data).toHaveProperty("plan.agents[0].instructions", "Read the draft."));
+});
+
 it("reviews an existing department and billing before one create and share decision", async () => {
   current = hiring();
   const u = mount();

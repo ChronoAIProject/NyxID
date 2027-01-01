@@ -83,29 +83,25 @@ async fn workspace_role_instructions_need_all_readers_and_fresh_personal_review(
     );
 }
 
-#[tokio::test]
-async fn workspace_role_instructions_require_individual_consent_for_hires() {
-    let (mut f, person) = fixture().await;
-    let (_server, records) = serve(&mut f).await;
+async fn hire_writer(f: &fixtures::Fixture, person: Person) -> String {
     guild::ensure_indexes(&f.state.db).await.unwrap();
-    studio(&f, &records);
-    let auth = app(&f).await;
+    let auth = app(f).await;
     let mut request = hire();
     request["plan"]["agents"][0]["instructions"] = json!("Keep the checklist private.");
-    let receipt = send(&f, &auth, "role", &request).await.unwrap();
+    let receipt = send(f, &auth, "role", &request).await.unwrap();
     let id = receipt["id"].as_str().unwrap();
-    let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    let card = signed(f, person, id, Request::Read(None)).await.unwrap();
     assert_eq!(card["confirm_team"], false);
     assert_eq!(
-        signed(&f, person, id, confirm_hire(&card)).await,
+        signed(f, person, id, confirm_hire(&card)).await,
         Err(Error::Conflict)
     );
     assert_eq!(
-        signed(&f, person, id, creation(&card, false)).await,
+        signed(f, person, id, creation(&card, false)).await,
         Err(Error::Conflict)
     );
     let ready = signed(
-        &f,
+        f,
         person,
         id,
         confirm_agent(&card, &card["plan"]["agents"][0]),
@@ -117,12 +113,30 @@ async fn workspace_role_instructions_require_individual_consent_for_hires() {
         unreachable!()
     };
     create.confirm_team = false;
-    signed(&f, person, id, Request::Create(create))
+    signed(f, person, id, Request::Create(create))
         .await
         .unwrap();
-    Box::pin(finish_hire(&f, id)).await;
+    Box::pin(finish_hire(f, id)).await;
     let result = plans::get(&f.state, &auth, id).await.unwrap();
     assert!(!result.to_string().contains("checklist"));
+    id.to_owned()
+}
+
+#[tokio::test]
+async fn workspace_role_instructions_require_individual_consent_for_hires() {
+    appoint_writer(false).await;
+}
+
+#[tokio::test]
+async fn workspace_role_instructions_can_be_cleared_for_future_work() {
+    appoint_writer(true).await;
+}
+
+async fn appoint_writer(clear: bool) {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    studio(&f, &records);
+    Box::pin(hire_writer(&f, person)).await;
 
     let agent = records.lock().unwrap().agents[0]["external_id"]
         .as_str()
@@ -142,28 +156,232 @@ async fn workspace_role_instructions_require_individual_consent_for_hires() {
     let id = proposal_id(&draft);
     let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
     assert_eq!(card["confirm_team"], false);
-    signed(
-        &f,
-        person,
-        id,
-        confirm_agent(&card, &card["plan"]["agents"][0]),
-    )
-    .await
-    .unwrap();
-    signed(&f, person, id, creation(&card, false))
+    if clear {
+        let mut plan = card["plan"].clone();
+        plan["agents"][0]["instructions"] = json!("");
+        let cleared = signed(&f, person, id, edit(&card, plan)).await.unwrap();
+        assert!(cleared["plan"]["agents"][0].get("instructions").is_none());
+        signed(&f, person, id, click(&cleared, false))
+            .await
+            .unwrap();
+    } else {
+        signed(
+            &f,
+            person,
+            id,
+            confirm_agent(&card, &card["plan"]["agents"][0]),
+        )
         .await
         .unwrap();
+        signed(&f, person, id, creation(&card, false))
+            .await
+            .unwrap();
+    }
     Box::pin(finish_hire(&f, id)).await;
     for (generation, expected) in [
-        (1, "Keep the checklist private."),
-        (2, "Check the schedule."),
+        (1, Some("Keep the checklist private.")),
+        (2, (!clear).then_some("Check the schedule.")),
     ] {
         let mut work = json!({});
         templates::role::add_to_brief(&f.state, &f.owner, &agent, WS, generation, &mut work)
             .await
             .unwrap();
-        assert_eq!(work["role_guidance"], expected);
+        assert_eq!(work["role_guidance"].as_str(), expected);
     }
+}
+
+#[tokio::test]
+async fn workspace_role_instructions_end_with_the_share() {
+    use crate::models::{guild_share, workspace_template};
+    use guild::registration;
+    for end in [
+        "withdraw",
+        "depart",
+        "disable",
+        "destroy",
+        "workspace",
+        "member",
+    ] {
+        let (mut f, person) = fixture().await;
+        let (_server, records) = serve(&mut f).await;
+        studio(&f, &records);
+        let id = Box::pin(hire_writer(&f, person)).await;
+        let db = &f.state.db;
+        let shares = db.collection::<guild_share::Share>(guild_share::COLLECTION_NAME);
+        let share = shares
+            .find_one(doc! {"workspace_id":WS,"desired":true})
+            .await
+            .unwrap()
+            .unwrap();
+        let agent = &share.agent_id;
+        let auth = test_auth_user(&f.owner);
+        let rows = db.collection::<Document>(workspace_template::COLLECTION_NAME);
+        let scope = doc! {"phase":templates::role::PHASE,"user_id":&f.owner};
+        assert_eq!(rows.count_documents(scope.clone()).await.unwrap(), 1);
+        let before = signed(&f, person, &id, Request::Read(None)).await.unwrap();
+        assert_eq!(
+            before["plan"]["agents"][0]["instructions"],
+            "Keep the checklist private."
+        );
+        match end {
+            "withdraw" => registration::withdraw(
+                &f.state,
+                &auth,
+                agent,
+                WS.to_owned().try_into().unwrap(),
+                share.generation,
+            )
+            .await
+            .unwrap(),
+            "depart" => registration::departed(db, &f.owner, &WS.to_owned().try_into().unwrap())
+                .await
+                .unwrap(),
+            "disable" => {
+                Box::pin(crate::services::admin_user_service::set_user_active(
+                    db,
+                    &Uuid::new_v4().to_string(),
+                    &f.owner,
+                    false,
+                ))
+                .await
+                .unwrap();
+            }
+            "destroy" => {
+                Box::pin(assistant_team_service::destroy(db, &f.owner, agent))
+                    .await
+                    .unwrap();
+            }
+            "workspace" => {
+                let fence = doc! {"_id":&share.id, "generation":share.generation};
+                let update =
+                    doc! {"$set":{"ended_generation":share.generation, "status":"blocked"}};
+                let written = transaction_service::run_db_only(
+                    db,
+                    &(db, &share, fence, update),
+                    |tx, (db, share, fence, update)| {
+                        Box::pin(registration::settle_in_session(
+                            db, tx, share, fence, update,
+                        ))
+                    },
+                )
+                .await
+                .unwrap();
+                assert!(written);
+            }
+            "member" => {
+                shares
+                    .update_one(
+                        doc! {"_id":&share.id},
+                        doc! {"$set":{"member_id":"mem_00000000000000000000000009"}},
+                    )
+                    .await
+                    .unwrap();
+                let choice = serde_json::from_value(
+                    json!({"workspace_id":WS, "generation":share.generation}),
+                )
+                .unwrap();
+                registration::update(&f.state, &auth, agent, Some(choice))
+                    .await
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(rows.count_documents(scope).await.unwrap(), 0, "{end}");
+        let head = store::current(db, &f.owner, &id).await.unwrap();
+        assert_eq!(progress(&head)["status"], "complete");
+        let (_, payload) = store::open(&f.state, &head, head.generation).await.unwrap();
+        assert!(!payload.to_string().contains("checklist"), "{end}");
+    }
+}
+
+#[tokio::test]
+async fn workspace_role_instructions_are_reviewed_when_a_vacancy_is_filled_later() {
+    use crate::services::assistant_workspaces::setup::tests::flag;
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    flag(&f, flags::WORKSPACE_TEMPLATES_FLAG_KEY, true).await;
+    let text = "Keep the draft private.\nRead the checklist.";
+    let content = json!({"plan":{"name":"Studio","key_prefix":"ST","coordinator":"chief",
+        "agents":[{"ref":"chief","kind":"nyxbot","title":"Lead","job":"Coordinate"},
+            {"ref":"lead","kind":"specialist","title":"Editor","job":"Edit"},
+            {"ref":"writer","kind":"specialist","title":"Writer","job":"Write copy","instructions":text}],
+        "departments":[{"name":"Design","lead":"lead","agents":["writer"]}]}});
+    let preview = template(&f, person, json!({"action":"preview","content":content}))
+        .await
+        .unwrap();
+    let saved = template(&f, person, save_template(&preview)).await.unwrap();
+    let draft = template(
+        &f,
+        person,
+        json!({"action":"use","template_id":saved["template_id"],"version":1}),
+    )
+    .await
+    .unwrap();
+    let id = proposal_id(&draft);
+    let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    let mut plan = card["plan"].clone();
+    plan["agents"][1]["kind"] = json!("new_specialist");
+    plan["agents"][1]["name"] = json!("Editor");
+    let card = signed(&f, person, id, edit(&card, plan)).await.unwrap();
+    for agent in ["chief", "lead"] {
+        signed(&f, person, id, confirm(&card, agent)).await.unwrap();
+    }
+    signed(&f, person, id, creation(&card, false))
+        .await
+        .unwrap();
+    Box::pin(finish_hire(&f, id)).await;
+    {
+        let mut r = records.lock().unwrap();
+        r.place["entered"] = json!(true);
+        r.place["role"] = json!("owner");
+    }
+    let open = templates::vacancies(&f.state, &f.owner, WS).await.unwrap();
+    assert!(!open.to_string().contains("checklist"));
+    let request = hire();
+    let draft = Box::pin(propose(
+        &f.state,
+        &f.chat,
+        "draft_workspace",
+        &json!({"plan":request["plan"]}),
+    ))
+    .await
+    .unwrap();
+    let id = proposal_id(&draft);
+    let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    assert_eq!(card["plan"]["agents"][0]["instructions"], text);
+    assert_eq!(
+        signed(&f, person, id, confirm_hire(&card)).await,
+        Err(Error::Conflict)
+    );
+    let mut plan = card["plan"].clone();
+    plan["agents"][0]["instructions"] = json!("Revised checklist.");
+    let revised = signed(&f, person, id, edit(&card, plan)).await.unwrap();
+    assert_ne!(revised["digest"], card["digest"]);
+    assert_eq!(
+        revised["plan"]["agents"][0]["instructions"],
+        "Revised checklist."
+    );
+    let confirmed = signed(
+        &f,
+        person,
+        id,
+        confirm_agent(&revised, &revised["plan"]["agents"][0]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(confirmed["can_approve"], true);
+    let auth = app(&f).await;
+    let receipt = send(&f, &auth, "fill", &request).await.unwrap();
+    let card = signed(
+        &f,
+        person,
+        receipt["id"].as_str().unwrap(),
+        Request::Read(None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(card["plan"]["agents"][0]["instructions"], text);
+    assert_eq!(card["confirm_team"], false);
 }
 
 #[tokio::test]
