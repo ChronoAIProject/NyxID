@@ -1338,8 +1338,10 @@ and refresh the board on success or a stale revision.
 ### Personal CMA links
 
 Keep an open **CMA agent** dialog, its draft and any running creation in
-place as workspace connections load. When **Add an agent** replaces the
-standalone button, return focus to **Add an agent** on close.
+place as workspace connections load and when the first agent joins. On
+close, return focus to the **CMA agent** button, or to **Add an agent**
+when that replaces it. Progress names the step that CMA is working on, so
+say “Preparing the Sandbox.” until the next step starts.
 
 The [new agent form](14-guild.md#personal-cma-agents) asks for a name, system
 prompt, explicit rules and 1, 7, 14 or 30 days. Trim the name and check for

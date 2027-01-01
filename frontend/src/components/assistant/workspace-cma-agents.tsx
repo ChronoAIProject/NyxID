@@ -1,5 +1,5 @@
 import { workspaceRead } from "@/hooks/workspace-read";
-import { useState } from "react";
+import { useState, type ComponentProps } from "react";
 import { useInfiniteQuery, useMutation } from "@tanstack/react-query";
 import { z } from "zod";
 import { Button } from "@/components/ui/button";
@@ -38,6 +38,8 @@ const connected = z.object({ ok: z.literal(true) });
 type Agent = z.infer<typeof row>;
 type Action = "link" | "renew" | "stop" | "unlink";
 type Props = { board: Board; name: string; stopped: boolean; hideTrigger?: boolean };
+// A page that moves its button keeps the dialog in one place and opens it from there.
+type Control = { open: boolean; onOpenChange: (open: boolean) => void };
 
 function renewalNotice(grant: NonNullable<Agent["grant"]>) {
   return t("Permission ends {{date}}. You can renew after it ends or after you choose Stop taking work. Stopping interrupts ongoing work.", { date: when(grant.expires_at) });
@@ -195,7 +197,11 @@ function Inventory({ board, stopped }: Props) {
   </div>;
 }
 
-export function WorkspaceCmaAgents(props: Props) {
+export function CmaAgentsButton(props: ComponentProps<typeof Button>) {
+  return <Button className="mb-3" variant="secondary" size="sm" {...props}>{t("CMA agent")}</Button>;
+}
+
+export function WorkspaceCmaAgents(props: Props & { control?: Control }) {
   const enabled = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_CMA_AGENTS);
   const setup = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP);
   const engine = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
@@ -205,18 +211,20 @@ export function WorkspaceCmaAgents(props: Props) {
     create={setup && engine && !props.stopped} />;
 }
 
-function CmaDialog({ create, hideTrigger, ...props }: Props & { create: boolean }) {
-  const [open, setOpen] = useState(false);
+function CmaDialog({ create, hideTrigger, control, ...props }: Props & { create: boolean; control?: Control }) {
+  const [own, setOwn] = useState(false);
+  const open = control?.open ?? own;
+  const setOpen = control?.onOpenChange ?? setOwn;
   const creation = useCreation(props.board);
   return <Dialog open={open} onOpenChange={next => {
     if (next) creation.reopen();
     setOpen(next);
   }}>
-    {!hideTrigger && <DialogTrigger asChild><Button className="mb-3" variant="secondary" size="sm">{t("CMA agent")}</Button></DialogTrigger>}
+    {!hideTrigger && !control && <DialogTrigger asChild><CmaAgentsButton /></DialogTrigger>}
     <DialogContent onCloseAutoFocus={event => {
-      if (!hideTrigger) return;
+      if (!hideTrigger && !control) return;
       event.preventDefault();
-      restorePanelFocus(document.querySelector<HTMLElement>("[data-workspace-share]"));
+      restorePanelFocus(document.querySelector<HTMLElement>("[data-workspace-cma], [data-workspace-share]"));
     }}>
       <DialogHeader>
         <DialogTitle>{t("CMA agent")}</DialogTitle>
