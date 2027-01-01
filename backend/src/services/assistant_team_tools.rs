@@ -1363,15 +1363,60 @@ fn settings_properties() -> Value {
 /// Strict validation mirroring the schemas: unknown keys, wrong types and
 /// out-of-range values are rejected before any state is read.
 pub fn validate(name: &str, args: &Value) -> AppResult<()> {
-    if let Some(spec) = setup::templates::validation(name, args) {
-        return validate_against(name, args, &spec);
+    validate_against(name, args, &validation_schema(name, args))
+}
+
+pub(crate) fn validation_schema(name: &str, args: &Value) -> Value {
+    setup::templates::validation(name, args).unwrap_or_else(|| schema(name))
+}
+
+pub(crate) const VALIDATION_MESSAGE_CHARS: usize = 300;
+
+/// Keep the generic error until the caller's own tool catalog is known.
+/// Domain errors already have their own public codes and messages.
+#[derive(Debug)]
+pub(crate) enum ArgumentError {
+    Shape(String),
+    Specific(AppError),
+}
+
+impl From<AppError> for ArgumentError {
+    fn from(error: AppError) -> Self {
+        Self::Specific(error)
     }
-    validate_against(name, args, &schema(name))
+}
+
+impl ArgumentError {
+    pub(crate) fn explain(self, args: &Value, schema: Option<&Value>) -> AppError {
+        match self {
+            Self::Specific(error) => error,
+            Self::Shape(general) => AppError::ValidationError(
+                schema
+                    .and_then(|s| argument_message(&general, args, s))
+                    .unwrap_or(general),
+            ),
+        }
+    }
+}
+
+pub(crate) fn offered_schema(
+    catalog: super::mcp_service::McpToolService,
+    name: &str,
+) -> Option<Value> {
+    catalog
+        .endpoints
+        .into_iter()
+        .find(|tool| tool.name == name)
+        .and_then(|tool| tool.request_body_schema)
 }
 
 /// [`validate`] against an already-extended schema, such as the skill tools'
 /// outline arguments (`skill_outline::extend_schema`).
 pub fn validate_against(name: &str, args: &Value, schema: &Value) -> AppResult<()> {
+    check_against(name, args, schema).map_err(|error| error.explain(args, Some(schema)))
+}
+
+pub(crate) fn check_against(name: &str, args: &Value, schema: &Value) -> Result<(), ArgumentError> {
     let invalid = || {
         if matches!(name, "set_agent_operations" | "request_agent_operations") {
             let selection = &args["selection"];
@@ -1381,7 +1426,8 @@ pub fn validate_against(name: &str, args: &Value, schema: &Value) -> AppResult<(
                     .is_none_or(|revision| revision < 0)
             {
                 return ScopeReason::RevisionInvalid
-                    .invalid(ScopeReason::RevisionInvalid.to_string());
+                    .invalid(ScopeReason::RevisionInvalid.to_string())
+                    .into();
             }
             if let Some(fields) = schema["properties"]["selection"]["properties"].as_object() {
                 for (key, spec) in fields {
@@ -1389,21 +1435,19 @@ pub fn validate_against(name: &str, args: &Value, schema: &Value) -> AppResult<(
                         .get(key)
                         .is_some_and(|value| !matches_spec(value, spec))
                     {
-                        return ScopeReason::ArgumentsInvalid.invalid(format!(
-                            "selection.{key} does not match its advertised type or limits."
-                        ));
+                        return ScopeReason::ArgumentsInvalid
+                            .invalid(format!(
+                                "selection.{key} does not match its advertised type or limits."
+                            ))
+                            .into();
                     }
                 }
             }
             return ScopeReason::ArgumentsInvalid
-                .invalid(ScopeReason::ArgumentsInvalid.to_string());
+                .invalid(ScopeReason::ArgumentsInvalid.to_string())
+                .into();
         }
-        let mut message = format!("Invalid arguments for nyxid__{name}");
-        if let Some(issue) = argument_issue(args, schema) {
-            message.push_str(": ");
-            message.push_str(&issue);
-        }
-        AppError::ValidationError(message)
+        ArgumentError::Shape(format!("Invalid arguments for nyxid__{name}"))
     };
     let object = args.as_object().ok_or_else(invalid)?;
     let properties = schema["properties"].as_object().ok_or_else(invalid)?;
@@ -1418,7 +1462,8 @@ pub fn validate_against(name: &str, args: &Value, schema: &Value) -> AppResult<(
     {
         return Err(AppError::ValidationError(
             "A standing personal employee cannot include a task or organization.".into(),
-        ));
+        )
+        .into());
     }
     if name == "remember"
         && let Some(text) = object.get("text").and_then(Value::as_str)
@@ -1426,7 +1471,8 @@ pub fn validate_against(name: &str, args: &Value, schema: &Value) -> AppResult<(
         if text.chars().count() > crate::models::assistant_agent::MAX_MEMORY_NOTE_CHARS {
             return Err(AppError::MemoryWrite(
                 crate::errors::memory_write::MemoryWriteReason::NoteTooLong,
-            ));
+            )
+            .into());
         }
         super::assistant_team_service::validate_memory_text(text)?;
     }
@@ -1474,7 +1520,12 @@ pub fn validate_against(name: &str, args: &Value, schema: &Value) -> AppResult<(
 
 // Explain only a unique schema failure. Never interpolate a submitted value
 // or decoder error. An unknown property name is itself untrusted.
-fn argument_issue(args: &Value, schema: &Value) -> Option<String> {
+pub(crate) fn argument_message(general: &str, args: &Value, schema: &Value) -> Option<String> {
+    let message = argument_issue(&format!("{general}: "), args, schema)?;
+    (message.chars().count() <= VALIDATION_MESSAGE_CHARS).then_some(message)
+}
+
+fn argument_issue(prefix: &str, args: &Value, schema: &Value) -> Option<String> {
     let object = args.as_object()?;
     let properties = schema["properties"].as_object()?;
     let missing = schema["required"]
@@ -1497,7 +1548,7 @@ fn argument_issue(args: &Value, schema: &Value) -> Option<String> {
         return None;
     }
     let Some(value) = object.get(field) else {
-        return Some(format!("{field}: required"));
+        return Some(format!("{prefix}{field}: required"));
     };
     let Some(spec) = properties.get(field) else {
         if schema
@@ -1512,12 +1563,31 @@ fn argument_issue(args: &Value, schema: &Value) -> Option<String> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
             && !super::assistant_skill_authoring::credential_shaped(field))
-        .then(|| format!("{field}: unknown field"));
+        .then(|| format!("{prefix}{field}: unknown field"));
     };
+    value_issue(&format!("{prefix}{field}"), value, spec)
+}
+
+fn value_issue(field: &str, value: &Value, spec: &Value) -> Option<String> {
     if spec.get("oneOf").is_some() || spec.get("const").is_some() {
         return None;
     }
-    let rule = match spec["type"].as_str()? {
+    let kind = &spec["type"];
+    let kind = if let Some(types) = kind.as_array() {
+        // Nullable account fields retain the bounds of the non-null type.
+        let mut non_null = types
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|t| *t != "null");
+        let kind = non_null.next()?;
+        if non_null.next().is_some() {
+            return None;
+        }
+        kind
+    } else {
+        kind.as_str()?
+    };
+    let rule = match kind {
         "integer" if value.is_i64() => {
             let n = value.as_i64()?;
             if let Some(max) = spec["maximum"].as_i64().filter(|max| n > *max) {
@@ -1532,11 +1602,7 @@ fn argument_issue(args: &Value, schema: &Value) -> Option<String> {
         "string" if value.is_string() => {
             let len = value.as_str()?.chars().count() as u64;
             if let Some(choices) = spec["enum"].as_array().filter(|v| !v.contains(value)) {
-                let names = choices
-                    .iter()
-                    .map(Value::as_str)
-                    .collect::<Option<Vec<_>>>()?;
-                format!("one of {}", names.join(", "))
+                return choice_message(field, choices);
             } else if let Some(max) = spec["maxLength"].as_u64().filter(|max| len > *max) {
                 format!("at most {max} characters")
             } else if let Some(min) = spec["minLength"].as_u64().filter(|min| len < *min) {
@@ -1546,18 +1612,60 @@ fn argument_issue(args: &Value, schema: &Value) -> Option<String> {
             }
         }
         "array" if value.is_array() => {
-            let max = spec["maxItems"].as_u64()?;
-            if value.as_array()?.len() as u64 <= max {
+            let items = value.as_array()?;
+            let mut wrong = items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| !matches_spec(item, &spec["items"]));
+            let first = wrong.next();
+            if wrong.next().is_some() {
                 return None;
             }
-            format!("at most {max} items")
+            if let Some(max) = spec["maxItems"]
+                .as_u64()
+                .filter(|max| items.len() as u64 > *max)
+            {
+                if first.is_some() {
+                    return None;
+                }
+                format!("at most {max} items")
+            } else {
+                let (index, item) = first?;
+                return value_issue(&format!("{field}[{index}]"), item, &spec["items"]);
+            }
         }
         "object" if value.is_object() => {
-            return argument_issue(value, spec).map(|nested| format!("{field}.{nested}"));
+            return argument_issue(&format!("{field}."), value, spec);
         }
         kind => format!("expected {kind}"),
     };
     Some(format!("{field}: {rule}"))
+}
+
+fn choice_message(field: &str, choices: &[Value]) -> Option<String> {
+    const MORE: &str = ". See the tool schema for the rest.";
+    let names = choices
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<Vec<_>>>()?;
+    let prefix = format!("{field}: one of ");
+    let full = format!("{prefix}{}", names.join(", "));
+    if full.chars().count() <= VALIDATION_MESSAGE_CHARS {
+        return Some(full);
+    }
+    let mut used = prefix.chars().count() + MORE.chars().count();
+    let mut count = 0;
+    for name in &names {
+        used += name.chars().count() + if count == 0 { 0 } else { 2 };
+        if used > VALIDATION_MESSAGE_CHARS {
+            break;
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return Some(format!("{field}: see the tool schema for allowed values."));
+    }
+    Some(format!("{prefix}{}{MORE}", names[..count].join(", ")))
 }
 
 /// Validate the shape of the advertised per-operation input dictionary before
@@ -2280,6 +2388,47 @@ mod tests {
                 format!("Invalid arguments for nyxid__{name}{detail}")
             );
         }
+    }
+
+    #[test]
+    fn native_array_arguments_identify_exactly_one_invalid_element() {
+        let name = "machine_setup_link";
+        for (items, detail) in [
+            (
+                json!(["private"]),
+                ": capabilities[0]: one of shell, files, browser, computer",
+            ),
+            (
+                json!(["shell", "private"]),
+                ": capabilities[1]: one of shell, files, browser, computer",
+            ),
+            (json!(["private", "other"]), ""),
+        ] {
+            let args = json!({"where":"vm", "capabilities":items});
+            let error = validate(name, &args).unwrap_err();
+            let reply = super::super::assistant_account_tools::error_result(error);
+            assert_eq!(
+                reply.value["message"],
+                format!("Invalid arguments for nyxid__{name}{detail}")
+            );
+        }
+    }
+
+    #[test]
+    fn native_long_choices_end_at_a_complete_value_with_schema_guidance() {
+        let error = validate("settings_link", &json!({"area":"private"})).unwrap_err();
+        let reply = super::super::assistant_account_tools::error_result(error);
+        let message = reply.value["message"].as_str().unwrap();
+        assert!(message.chars().count() <= 300);
+        let suffix = ". See the tool schema for the rest.";
+        let choices = message
+            .strip_prefix("Invalid arguments for nyxid__settings_link: area: one of ")
+            .unwrap()
+            .strip_suffix(suffix)
+            .unwrap();
+        let shown: Vec<_> = choices.split(", ").collect();
+        assert_eq!(shown, &SETTINGS_AREAS[..shown.len()]);
+        assert!(message.chars().count() + 2 + SETTINGS_AREAS[shown.len()].chars().count() > 300);
     }
 
     #[test]

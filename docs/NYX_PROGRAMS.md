@@ -358,6 +358,8 @@ approval.
   Assistant proposals (v1, v3, v4 and v5) use the bound chat receipt.
   Concurrent polls can read the same receipt, but only the poll that
   acquires the resume lease can attach its image to the turn.
+  If the server stops after acquiring the lease and before attaching
+  the image, the turn loses that image.
   Private programs consume the complete business body through the same
   content conversion as a direct call. The separate human sentence remains
   on the card. A fully received HTTP 202 answers the program with the
@@ -509,10 +511,12 @@ always requires human approval, even with Full access. For Lark and Feishu
 image uploads, the hint gives the 10 MiB limit. `full` is the default and
 returns the existing schemas and connection details without a signature.
 For native `nyxid__` tools with a maximum on `limit`, the signatures hint
-includes that maximum from the input schema. A native argument error
-identifies a single invalid field and its schema rule when possible.
-It omits submitted values and internal errors. Multiple invalid fields
-keep the general message.
+includes that maximum from the input schema. Only tools offered to the
+caller give field guidance. A native argument error identifies a single
+invalid field or array element and its schema rule when possible. It omits
+submitted values and internal errors. Multiple invalid fields or elements
+keep the general message. Within 300 characters, a long list of choices
+shows whole values and points to the tool schema for the rest.
 The appendix defines program rows and their precedence. Preserve
 existing service names, `inputSchema`, [ranking](API_DISCOVERY.md), exact
 connection lookups and `nyx__call_tool`. Keep the full catalog out of

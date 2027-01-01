@@ -4381,14 +4381,25 @@ fn guest_native_tool<'a>(
             .await
             {
                 Ok(value) => tool_result(id, &value.to_string(), false),
-                Err(error) => tool_result(
-                    id,
-                    &serde_json::json!({
+                Err(error) => {
+                    let mut reply = serde_json::json!({
                         "error": error.error_key(), "error_code": error.error_code()
-                    })
-                    .to_string(),
-                    true,
-                ),
+                    });
+                    // Use only the fields offered under this guest's policy.
+                    if matches!(error, crate::errors::AppError::BadRequest(_))
+                        && let Ok(tools) = guest_tools::definitions(&state.db, chat, &owner).await
+                        && let Some(tool) = tools.iter().find(|t| t.name == tool_name)
+                        && let Some(message) =
+                            crate::services::assistant_team_tools::argument_message(
+                                "Invalid personal record arguments",
+                                arguments,
+                                &tool.input_schema,
+                            )
+                    {
+                        reply["message"] = message.into();
+                    }
+                    tool_result(id, &reply.to_string(), true)
+                }
             },
         )
     })
