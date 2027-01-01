@@ -53,18 +53,26 @@ impl Batch {
     pub(super) fn ranges(self, now: DateTime) -> Vec<Document> {
         let due = doc! {"$lte":now};
         match self {
-            Self::Expiry => vec![
-                doc! {"$or":[
-                    {"state":"running","lease_expires_at":&due},
-                    {"state":"running","expires_at":&due}
-                ]},
-                doc! {"$or":[
-                    {"state":"waiting","wait_expires_at":&due,"next_reconcile_at":null},
-                    {"state":"waiting","wait_expires_at":&due,"next_reconcile_at":&due},
-                    {"state":"waiting","expires_at":&due}
-                ]},
-                doc! {"state":"interrupted","expires_at":&due},
-            ],
+            Self::Expiry => [
+                ("running", Some("lease_expires_at")),
+                ("waiting", Some("wait_expires_at")),
+                ("interrupted", None),
+            ]
+            .into_iter()
+            .map(|(state, deadline)| {
+                // A regular approval check can never postpone the run deadline.
+                // Only an unreadable record has a retry time for expiry itself.
+                let mut arms = vec![
+                    doc! {"state":state,"expiry_retry_at":null,"expires_at":&due},
+                    doc! {"state":state,"expiry_retry_at":&due,"expires_at":&due},
+                ];
+                if let Some(field) = deadline {
+                    arms.push(doc! {"state":state,"next_reconcile_at":null,field:&due});
+                    arms.push(doc! {"state":state,"next_reconcile_at":&due,field:&due});
+                }
+                doc! {"$or":arms}
+            })
+            .collect(),
             Self::Receipts => {
                 // Null also matches a missing schedule. The date range only
                 // matches dates, so older receipts go first and occur once.
@@ -84,8 +92,9 @@ impl Batch {
         let due = doc! {"$lte":[{"$ifNull":["$next_reconcile_at", "$$NOW"]}, "$$NOW"]};
         match self {
             Self::Expiry => filter.insert("$expr", doc! {"$or":[
-                {"$lte":["$expires_at","$$NOW"]},
-                {"$and":[{"$eq":["$state","running"]},{"$lte":["$lease_expires_at","$$NOW"]}]},
+                {"$and":[{"$lte":["$expires_at","$$NOW"]},
+                    {"$lte":[{"$ifNull":["$expiry_retry_at","$$NOW"]},"$$NOW"]}]},
+                {"$and":[{"$eq":["$state","running"]},{"$lte":["$lease_expires_at","$$NOW"]},&due]},
                 {"$and":[{"$eq":["$state","waiting"]},{"$lte":["$wait_expires_at","$$NOW"]},due]}
             ]}),
             Self::Receipts => filter.insert("$expr", due),
@@ -314,7 +323,12 @@ impl Store<'_> {
                     // Rotate this candidate without changing its claim, lease or deadline.
                     let mut filter = batch.current();
                     filter.insert("_id", id);
-                    runs.update_one(filter, schedule()).await?;
+                    let mut update = schedule();
+                    if matches!(batch, Batch::Expiry) {
+                        filter.insert("updated_at", row.updated_at);
+                        update.push(doc! {"$set":{"expiry_retry_at":"$next_reconcile_at"}});
+                    }
+                    runs.update_one(filter, update).await?;
                 }
                 Err(_)
                     if erasure_admission::is_erasure_accepted(self.db, &caller.owner_id)

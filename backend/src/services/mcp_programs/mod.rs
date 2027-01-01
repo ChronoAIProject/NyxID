@@ -398,6 +398,12 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
                 .keys(doc! {"state":1,"lease_expires_at":1})
                 .build(),
             IndexModel::builder()
+                .keys(doc! {"state":1,"next_reconcile_at":1,"lease_expires_at":1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"state":1,"expiry_retry_at":1,"expires_at":1})
+                .build(),
+            IndexModel::builder()
                 .keys(doc! {"state":1,"wait_expires_at":1})
                 .build(),
             IndexModel::builder()

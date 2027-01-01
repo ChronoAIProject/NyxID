@@ -2280,6 +2280,92 @@ async fn bounded_cleanup_of_settled_records_batches() {
 }
 
 #[tokio::test]
+async fn bounded_cleanup_of_settled_records_retries() {
+    for state in [RunState::Running, RunState::Waiting, RunState::Interrupted] {
+        let (one, _) = servers().await;
+        let a = Store::new(&one);
+        let runs = a.db.collection::<Document>(RUNS);
+        let good = if state == RunState::Interrupted {
+            let lease = new_run(&a).await;
+            set(&a, &lease.id, doc! {"lease_expires_at":"$$NOW"}).await;
+            assert_eq!(a.sweep().await.unwrap(), 1);
+            lease
+        } else {
+            mark(&a).await
+        };
+        if state == RunState::Waiting {
+            a.record_waiting(&good, 1, &decision(), deadline())
+                .await
+                .unwrap();
+        }
+        let mut sample = row(&a, &good.id).await;
+        let earlier = DateTime::from_millis(1);
+        sample.updated_at = earlier;
+        match state {
+            RunState::Running => sample.lease_expires_at = Some(earlier),
+            RunState::Waiting => {
+                sample.wait_expires_at = Some(earlier);
+                sample.expires_at = earlier;
+            }
+            _ => sample.expires_at = earlier,
+        }
+        // Sealed values are bound to their original run ID.
+        let mut records = Vec::new();
+        for i in 0..=sweep::BATCH_SIZE {
+            sample.id = Uuid::new_v4().to_string();
+            if sample.operation_digest.is_some() {
+                sample.operation_digest = Some(format!("claim-{i}"));
+            }
+            let mut record = bson::to_document(&sample).unwrap();
+            if state == RunState::Waiting {
+                record.insert("next_reconcile_at", deadline());
+            }
+            records.push(record);
+        }
+        runs.insert_many(records).await.unwrap();
+        let later = match state {
+            RunState::Running => doc! {"lease_expires_at":"$$NOW"},
+            RunState::Waiting => {
+                doc! {"expires_at":"$$NOW","wait_expires_at":"$$NOW","next_reconcile_at":deadline()}
+            }
+            _ => doc! {"expires_at":"$$NOW"},
+        };
+        set(&a, &good.id, later).await;
+        assert_eq!(a.sweep().await.unwrap(), 0, "{state:?}");
+        assert_eq!(a.sweep().await.unwrap(), 1, "{state:?}");
+        let expected = if state == RunState::Running {
+            RunState::Unknown
+        } else {
+            RunState::Expired
+        };
+        assert_eq!(row(&a, &good.id).await.state, expected);
+        let saved = row(&a, &sample.id).await;
+        assert_eq!(saved.state, state);
+        assert_eq!(saved.operation_digest, sample.operation_digest);
+        assert_eq!(saved.lease_expires_at, sample.lease_expires_at);
+        assert_eq!(saved.expires_at, sample.expires_at);
+        let now = a.sweep_time().await.unwrap();
+        for range in sweep::Batch::Expiry.ranges(now) {
+            assert_eq!(runs.count_documents(range).await.unwrap(), 0, "{state:?}");
+        }
+        // The same record becomes eligible again at the retry boundary.
+        let retry = runs
+            .find_one(doc! {"_id":&sample.id})
+            .await
+            .unwrap()
+            .unwrap();
+        let at = *retry.get_datetime("expiry_retry_at").unwrap();
+        assert_eq!(*retry.get_datetime("next_reconcile_at").unwrap(), at);
+        let mut matches = 0;
+        for mut range in sweep::Batch::Expiry.ranges(at) {
+            range.insert("_id", &sample.id);
+            matches += runs.count_documents(range).await.unwrap();
+        }
+        assert_eq!(matches, 1);
+    }
+}
+
+#[tokio::test]
 async fn bounded_cleanup_of_settled_records_ranges() {
     use sweep::Batch;
     let (one, _) = servers().await;
@@ -2293,6 +2379,10 @@ async fn bounded_cleanup_of_settled_records_ranges() {
             doc! {"state":"waiting","expires_at":later,"wait_expires_at":later},
             doc! {"state":"waiting","expires_at":later,"wait_expires_at":now,"next_reconcile_at":later},
             doc! {"state":"interrupted","expires_at":later},
+            doc! {"state":"running","expires_at":later,"lease_expires_at":now,"next_reconcile_at":later,"expiry_retry_at":later},
+            doc! {"state":"running","expires_at":now,"lease_expires_at":now,"next_reconcile_at":later,"expiry_retry_at":later},
+            doc! {"state":"waiting","expires_at":now,"wait_expires_at":now,"next_reconcile_at":later,"expiry_retry_at":later},
+            doc! {"state":"interrupted","expires_at":now,"next_reconcile_at":later,"expiry_retry_at":later},
             doc! {"state":"unknown","finished_at":now,"journal":[{"payload":{}}],"next_reconcile_at":later},
             doc! {"state":"done","answer_expires_at":later},
         ]);
@@ -2330,7 +2420,7 @@ async fn bounded_cleanup_of_settled_records_ranges() {
         let (docs, keys) = (count("totalDocsExamined"), count("totalKeysExamined"));
         eprintln!("bounded clean-up of settled records {docs} documents, {keys} keys");
         assert_eq!(count("nReturned"), 0);
-        assert!(docs <= 2 && keys <= 4, "{query} {stats}");
+        assert!(docs == 0 && keys <= 4, "{query} {stats}");
         let plan = explain
             .get_document("queryPlanner")
             .unwrap()

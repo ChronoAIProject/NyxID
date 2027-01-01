@@ -838,7 +838,10 @@ select up to 100 candidates per active state by lease, wait or run deadline.
 Settle at most 100 of those candidates in total and check up to 100
 receipts separately, unscheduled receipts first. Read only identifiers,
 caller, owner and update time until the transaction rechecks the deadline
-against MongoDB time. Repair slots conditionally. Empty quota rows
+against MongoDB time. For unreadable records, defer the next check of
+both the active deadline and run expiry with increasing pauses of 30
+seconds to one hour. An ordinary approval check never defers run expiry.
+Repair slots conditionally. Empty quota rows
 expire after 86,400 seconds, including those created by a lookup that
 assigns no run. An unresolved change keeps its opaque claim
 and state until reconciliation or owner erasure. Exclude it from automatic
