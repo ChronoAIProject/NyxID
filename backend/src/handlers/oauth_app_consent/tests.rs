@@ -1,0 +1,343 @@
+use super::*;
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::Request as HttpRequest,
+};
+use mongodb::bson::{Document, doc};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use crate::{
+    models::{
+        authorization_code, consent, downstream_service, oauth_client, security_effect_intent,
+        session, user, user_service,
+    },
+    services::{consent_service, oauth_client_service, token_service},
+    test_utils::{
+        connect_transaction_test_database, test_app_state, test_auth_user,
+        test_auto_connected_catalog_service, test_user, test_user_service,
+    },
+};
+
+const PREPARE: &str = "/api/v1/users/me/app-consent/prepare";
+const ALLOW: &str = "/api/v1/users/me/app-consent/allow";
+
+struct Fixture {
+    app: Router,
+    state: AppState,
+    cookie: String,
+    sid: String,
+    owner: String,
+    client: String,
+    service: String,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let db = connect_transaction_test_database("app_consent").await;
+        let state = test_app_state(db.clone());
+        let owner = Uuid::new_v4().to_string();
+        db.collection::<user::User>(user::COLLECTION_NAME)
+            .insert_one(test_user(&owner, user::UserType::Person))
+            .await
+            .unwrap();
+        let login = token_service::create_session(&db, &owner, None, None)
+            .await
+            .unwrap();
+        let (client, _) = oauth_client_service::create_client(
+            &db,
+            "Review app",
+            &[],
+            "confidential",
+            &owner,
+            "",
+            "openid proxy machine offline_access urn:nyxid:scope:broker_binding",
+            oauth_client::ScopeProvenance::Explicit,
+            false,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+        let catalog = test_auto_connected_catalog_service();
+        db.collection::<downstream_service::DownstreamService>(downstream_service::COLLECTION_NAME)
+            .insert_one(&catalog)
+            .await
+            .unwrap();
+        db.collection::<Document>(oauth_client::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":&client.id},
+                doc! {"$set":{"caller_service_id":catalog.id}},
+            )
+            .await
+            .unwrap();
+        let service = Uuid::new_v4().to_string();
+        db.collection::<user_service::UserService>(user_service::COLLECTION_NAME)
+            .insert_one(test_user_service(
+                &service,
+                &owner,
+                "my-connection",
+                &Uuid::new_v4().to_string(),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        let (public, private) = crate::routes::build_router_with_state(state.clone());
+        Self {
+            app: public.merge(private).with_state(state.clone()),
+            state,
+            cookie: login.session_token,
+            sid: login.session_id,
+            owner,
+            client: client.id,
+            service,
+        }
+    }
+
+    fn request(&self) -> Value {
+        json!({"client_id":self.client,"service_ids":[self.service]})
+    }
+
+    async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        let origin = url::Url::parse(&self.state.config.frontend_url)
+            .unwrap()
+            .origin()
+            .ascii_serialization();
+        let response = self
+            .app
+            .clone()
+            .oneshot(
+                HttpRequest::post(path)
+                    .header(header::ORIGIN, origin)
+                    .header(header::COOKIE, format!("nyx_session={}", self.cookie))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        assert!(!response.headers().contains_key(header::LOCATION));
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    async fn decision(&self) -> Value {
+        let (status, body) = self.post(PREPARE, self.request()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["scopes"], "openid proxy");
+        assert_eq!(body["services"][0]["id"], self.service);
+        assert_eq!(body["services"][0]["name"], "my-connection");
+        json!({"review":body["review"]})
+    }
+
+    async fn grant(&self) -> Option<consent::Consent> {
+        self.state
+            .db
+            .collection::<consent::Consent>(consent::COLLECTION_NAME)
+            .find_one(doc! {"user_id":&self.owner,"client_id":&self.client})
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn simultaneous_allow_records_one_grant_and_one_activity_without_code_or_redirect() {
+    let f = Fixture::new().await;
+    let decision = f.decision().await;
+    let (a, b) = tokio::join!(
+        f.post(ALLOW, decision.clone()),
+        f.post(ALLOW, decision.clone())
+    );
+    assert_eq!((a.0, b.0), (StatusCode::NO_CONTENT, StatusCode::NO_CONTENT));
+    let grant = f.grant().await.unwrap();
+    assert!(!grant.allow_all_services);
+    assert_eq!(grant.allowed_service_ids, Some(vec![f.service.clone()]));
+    assert_eq!(grant.scopes, "openid proxy");
+    assert_eq!(f.post(ALLOW, decision).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(f.grant().await.unwrap().write_version, grant.write_version);
+    assert_eq!(f.state.db.collection::<Document>(security_effect_intent::COLLECTION_NAME)
+        .count_documents(doc!{"event.event_type":"oauth_consent_granted","event.event_data.client_id":&f.client})
+        .await.unwrap(),1);
+    assert_eq!(
+        f.state
+            .db
+            .collection::<Document>(authorization_code::COLLECTION_NAME)
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        0
+    );
+    let list = consent_service::list_user_consents(&f.state.db, &f.owner)
+        .await
+        .unwrap();
+    assert_eq!(list.len(), 1);
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn allow_adds_to_live_grant_and_a_withdrawal_invalidates_every_open_review() {
+    let f = Fixture::new().await;
+    let first = f.decision().await;
+    let other = Uuid::new_v4().to_string();
+    consent_service::grant_consent_with_services(
+        &f.state.db,
+        &f.owner,
+        &f.client,
+        "email",
+        Some(vec![other.clone()]),
+    )
+    .await
+    .unwrap();
+    let second = f.decision().await;
+    assert_eq!(
+        f.post(ALLOW, second.clone()).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let grant = f.grant().await.unwrap();
+    assert_eq!(grant.scopes, "email openid proxy");
+    assert_eq!(
+        grant.allowed_service_ids,
+        Some(consent_service::normalize_service_ids(&[
+            other,
+            f.service.clone()
+        ]))
+    );
+    consent_service::revoke_consent(&f.state.db, &f.owner, &f.client)
+        .await
+        .unwrap();
+    for stale in [first, second] {
+        assert_eq!(f.post(ALLOW, stale).await.0, StatusCode::CONFLICT);
+        assert!(f.grant().await.is_none());
+    }
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn forged_fields_foreign_or_removed_services_and_disabled_apps_fail_closed() {
+    let f = Fixture::new().await;
+    for field in ["scope", "redirect_uri", "allow_all_services"] {
+        let mut forged = f.request();
+        forged[field] = json!("extra");
+        assert!(f.post(PREPARE, forged).await.0.is_client_error());
+    }
+    let decision = f.decision().await;
+    let services = f
+        .state
+        .db
+        .collection::<Document>(user_service::COLLECTION_NAME);
+    services
+        .update_one(doc! {"_id":&f.service}, doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    assert_eq!(
+        f.post(ALLOW, decision.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    services
+        .update_one(
+            doc! {"_id":&f.service},
+            doc! {"$set":{"is_active":true,"user_id":Uuid::new_v4().to_string()}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.post(PREPARE, f.request()).await.0, StatusCode::CONFLICT);
+    services
+        .update_one(doc! {"_id":&f.service}, doc! {"$set":{"user_id":&f.owner}})
+        .await
+        .unwrap();
+    let apps = f
+        .state
+        .db
+        .collection::<Document>(oauth_client::COLLECTION_NAME);
+    apps.update_one(
+        doc! {"_id":&f.client},
+        doc! {"$set":{"allowed_scopes":"openid profile"}},
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        f.post(ALLOW, decision.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    apps.update_one(
+        doc! {"_id":&f.client},
+        doc! {"$unset":{"caller_service_id":""}},
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.post(PREPARE, f.request()).await.0, StatusCode::CONFLICT);
+    assert_eq!(f.post(ALLOW, decision).await.0, StatusCode::CONFLICT);
+    assert!(f.grant().await.is_none());
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn approval_is_bound_to_a_live_person_session_and_the_exact_review() {
+    let mut f = Fixture::new().await;
+    let decision = f.decision().await;
+    assert!(
+        f.post(ALLOW, json!({"review":"changed"}))
+            .await
+            .0
+            .is_client_error()
+    );
+    let second = token_service::create_session(&f.state.db, &f.owner, None, None)
+        .await
+        .unwrap();
+    let first = std::mem::replace(&mut f.cookie, second.session_token);
+    assert_eq!(
+        f.post(ALLOW, decision.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    f.cookie = first;
+    f.state
+        .db
+        .collection::<Document>(session::COLLECTION_NAME)
+        .update_one(doc! {"_id":&f.sid}, doc! {"$set":{"revoked":true}})
+        .await
+        .unwrap();
+    assert!(f.post(ALLOW, decision).await.0.is_client_error());
+    assert!(f.grant().await.is_none());
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn only_a_first_party_cookie_and_frontend_fetch_can_decide() {
+    let state = crate::test_utils::test_app_state_no_db().await;
+    let mut auth = test_auth_user(&Uuid::new_v4().to_string());
+    auth.session_id = Some(Uuid::new_v4());
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::ORIGIN,
+        url::Url::parse(&state.config.frontend_url)
+            .unwrap()
+            .origin()
+            .ascii_serialization()
+            .parse()
+            .unwrap(),
+    );
+    use crate::mw::auth::AuthMethod;
+    for method in [
+        AuthMethod::ApiKey,
+        AuthMethod::AccessToken,
+        AuthMethod::ServiceAccount,
+        AuthMethod::Delegated,
+        AuthMethod::Relay,
+    ] {
+        auth.auth_method = method;
+        assert!(browser(&state, &auth, &headers).is_err());
+    }
+    auth.auth_method = AuthMethod::Session;
+    assert!(browser(&state, &auth, &headers).is_ok());
+    headers.insert("sec-fetch-dest", "iframe".parse().unwrap());
+    assert!(browser(&state, &auth, &headers).is_err());
+    headers.remove("sec-fetch-dest");
+    headers.insert(header::ORIGIN, "https://foreign.example".parse().unwrap());
+    assert!(browser(&state, &auth, &headers).is_err());
+    assert!(browser(&state, &auth, &HeaderMap::new()).is_err());
+}

@@ -1,3 +1,4 @@
+import { apiClient } from "@/lib/api-client";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { MachineGrantConsent } from "@/components/shared/machine-grant-consent";
@@ -168,9 +169,130 @@ export function OAuthConsentPage({
   const [incremental] = useState(() =>
     readIncrementalConsentRequest(new URLSearchParams(window.location.search)),
   );
+  const owner = useAuthStore((state) => state.user?.id);
+  const search = new URLSearchParams(window.location.search);
+  if (!preview && search.has("app")) {
+    return <AppConsent key={JSON.stringify([owner, search.toString()])} owner={owner} search={search} />;
+  }
   if (requestHandle) return <StoredIncrementalConsent handle={requestHandle} />;
   if (incremental) return <OAuthIncrementalConsentPage {...incremental} />;
   return <StandardConsentPage preview={preview} />;
+}
+
+// Return only to a local screen. Discard unrelated query data and never
+// follow an OAuth endpoint, an app callback or a caller-supplied destination.
+export function appConsentReturn(referrer: string) {
+  if (!URL.canParse(referrer)) return;
+  const url = new URL(referrer);
+  if (url.origin !== window.location.origin || url.username || url.password) return;
+  if (!/^\/(assistant(\/(workspaces|approvals|sandboxes|(?:sandboxes|cma-agents)\/[\w-]+))?|dashboard|services|settings(\/(consents|authorizations))?)$/.test(url.pathname)) return;
+  const query = new URLSearchParams();
+  for (const key of ["c", "agent", "workspace", "chat", "item"]) {
+    const value = url.searchParams.get(key);
+    if (value && /^[\w-]{1,256}$/.test(value)) query.set(key, value);
+  }
+  return url.pathname + (query.size ? "?" + query : "");
+}
+
+type AppReview = {
+  readonly review: string;
+  readonly client_name: string;
+  readonly scopes: string;
+  readonly services: readonly { id: string; name: string; slug: string }[];
+};
+
+function AppConsent({ owner, search }: {
+  readonly owner?: string;
+  readonly search: URLSearchParams;
+}) {
+  useUiTranslation();
+  useApplyTheme();
+  const email = useAuthStore((state) => state.user?.email);
+  const [params] = useState(search);
+  const [review, setReview] = useState<AppReview>();
+  const [status, setStatus] = useState<"ready" | "saving" | "done" | "declined" | "failed">("ready");
+  const [back] = useState(() => appConsentReturn(document.referrer));
+  useEffect(() => {
+    if (!back || (status !== "done" && status !== "declined")) return;
+    const timer = window.setTimeout(() => window.location.replace(back), 1500);
+    return () => window.clearTimeout(timer);
+  }, [back, status]);
+  const app = params.get("app");
+  const invalid = window.self !== window.top || !app || params.getAll("app").length !== 1
+    || !params.has("service") || [...params.keys()].some((k) => k !== "app" && k !== "service");
+  useEffect(() => {
+    if (invalid || !owner) return;
+    const abort = new AbortController();
+    void apiClient<AppReview>("/users/me/app-consent/prepare", {
+      method: "POST", signal: abort.signal,
+      body: { client_id: app, service_ids: params.getAll("service") },
+    }).then((data) => {
+      if (!abort.signal.aborted) setReview(data);
+    }).catch(() => {
+      if (!abort.signal.aborted) setStatus("failed");
+    });
+    return () => abort.abort();
+  }, [app, params, owner, invalid]);
+
+  const ids = review?.services.map((s) => s.id) ?? [];
+  const { data } = useOAuthConsentDisclosure(ids, Boolean(review));
+  const scopes = review?.scopes.split(" ") ?? [];
+  async function allow() {
+    if (!review || status !== "ready" || window.self !== window.top) return;
+    setStatus("saving");
+    try {
+      await apiClient<void>("/users/me/app-consent/allow", {
+        method: "POST", body: { review: review.review },
+      });
+      setStatus("done");
+    } catch {
+      setStatus("failed");
+    }
+  }
+
+  return (
+    <ConsentShell email={email}>
+      {invalid || status === "failed" ? (
+        <ErrorBanner message={translateUi("Access could not be confirmed. Open a new link to review the request.")} />
+      ) : status === "done" ? (
+        <p role="status">{translateUi("Access granted. You can go back to what you were doing.")}</p>
+      ) : status === "declined" ? (
+        <p role="status">{translateUi("Access declined. You can close this page.")}</p>
+      ) : !review ? (
+        <p role="status">{translateUi("Loading authorization request...")}</p>
+      ) : (
+        <div className="space-y-5">
+          <h1 className="type-page-title break-words">
+            {translateUi("Allow {{app}} to use these services?", { app: review.client_name })}
+          </h1>
+          <ul className="space-y-3 text-14">
+            {scopes.map((scope) => (
+              <li key={scope}>
+                <p className="type-card-title">{OAUTH_SCOPE_META[scope]?.title ?? scope}</p>
+                <p className="text-muted-foreground">{OAUTH_SCOPE_META[scope]?.description}</p>
+              </li>
+            ))}
+          </ul>
+          <ConsentServiceSummary
+            id="app-consent-services"
+            access={{ allow_all_services: false, allowed_service_ids: ids }}
+            services={new Map(review.services.map((s) => [s.id, {
+              ...s, orgName: null, secondary: s.name === s.slug ? undefined : s.slug,
+            }]))}
+            disclosures={new Map(data?.services.map((s) => [s.service_id, s]))}
+            inventoryState="ready"
+            provenance={() => ["required"]}
+          />
+          <p className="text-14">{translateUi("Earlier authorization stays in effect.")}</p>
+          <ConsentDuration disclosure={data} offline={scopes.includes("offline_access")} broker={scopes.includes("urn:nyxid:scope:broker_binding")} />
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button disabled={status === "saving"} onClick={() => setStatus("declined")}>{translateUi("Decline")}</Button>
+            <Button variant="primary" isLoading={status === "saving"} onClick={() => void allow()}>{translateUi("Allow access")}</Button>
+          </div>
+        </div>
+      )}
+    </ConsentShell>
+  );
 }
 
 function StoredIncrementalConsent({ handle }: { readonly handle: string }) {

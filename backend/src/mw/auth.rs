@@ -774,6 +774,7 @@ fn delegated_read_denied_path(path: &str) -> bool {
             | ["nyxbot", "responses", _]
             | ["nyxbot", "responses", _, "events"]
             | ["users", "me", "oauth-consent-requests", _]
+            | ["users", "me", "app-consent", "prepare" | "allow"]
             | ["keys", _, "monitoring"]
             | ["api-keys", _, "machine-grant"]
             | ["users", "me", "consents", _, "machine-grant"]

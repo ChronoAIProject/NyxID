@@ -6313,6 +6313,20 @@ val response = client.newCall(request).execute()
 
 ### User Consents
 
+#### POST /api/v1/users/me/app-consent/prepare
+
+The [app consent page](OIDC.md#app-consent-inside-nyxid) sends `client_id` and
+`service_ids` (1–100 user-service UUIDs). Both endpoints require a personal
+browser session and a trusted frontend Origin. The response contains the
+registered `client_name`, space-separated `scopes`, `services` (each with `id`,
+`name`, `slug`) and a signed `review`. Keep the review in page memory.
+
+#### POST /api/v1/users/me/app-consent/allow
+
+Send only `review` from preparation. Success returns 204 with no redirect.
+An expired or changed review returns 409 and requires a new review. A repeated
+approval of the same live permissions leaves the grant and its activity unchanged.
+
 #### GET /api/v1/users/me/consents
 
 List all OAuth consents the current user has granted to third-party applications.

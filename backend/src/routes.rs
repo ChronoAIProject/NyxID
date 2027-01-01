@@ -796,6 +796,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route("/me/consents", get(handlers::consent::list_my_consents))
         .route(
+            "/me/app-consent/prepare",
+            post(handlers::oauth_app_consent::prepare),
+        )
+        .route(
+            "/me/app-consent/allow",
+            post(handlers::oauth_app_consent::allow),
+        )
+        .route(
             "/me/oauth-machine-consent-requests",
             post(handlers::oauth::prepare_machine_consent),
         )

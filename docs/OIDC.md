@@ -536,6 +536,24 @@ Disabling the account ends its caller bindings. See the
 [rollback checks](SECURITY_ROLLOUT_READINESS.md#caller-binding-settings)
 before reverting an app or server.
 
+### App consent inside NyxID
+
+Enable [caller bindings](#caller-binding-settings) on the app first.
+Direct the person to `/oauth-consent?app={client_id}&service={user_service_id}`
+on the NyxID frontend. Repeat `service` for each additional connection. These
+are the only parameters. The page [prepares a review](API.md#post-apiv1usersmeapp-consentprepare)
+using active, accessible connections and the app's registered scopes within
+`openid profile email roles proxy`. The registration must include `proxy`.
+Machine access requires its own selection in the ordinary OAuth flow.
+
+The review lasts 15 minutes and belongs to the same personal browser session.
+Allow rechecks the app, the named connections, the session and the withdrawal
+version. It adds the reviewed permissions to the live grant, preserving any
+expiry. The change records `oauth_consent_granted` in activity. Approval
+returns to the originating NyxID screen when the browser supplies a known
+local referrer. Otherwise the page shows completion in place. It never
+redirects to the app or issues an authorization code or token.
+
 ## Client keys
 
 A confidential app can create an Agent Key for a person and renew keys it

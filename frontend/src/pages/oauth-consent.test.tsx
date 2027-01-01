@@ -12,7 +12,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { vi } from "vitest";
 
-import { OAuthConsentPage } from "./oauth-consent";
+import { appConsentReturn, OAuthConsentPage } from "./oauth-consent";
 import { OAuthConsentPreviewPage } from "./oauth-consent-preview";
 import { useAuthStore } from "@/stores/auth-store";
 
@@ -164,6 +164,71 @@ afterEach(() => {
   useAuthStore.setState({ user: null });
   vi.restoreAllMocks();
 });
+
+describe("App consent inside NyxID", () => {
+  it("returns only to a known NyxID screen and keeps its chat", () => {
+    const { origin } = window.location;
+    expect(appConsentReturn(origin + "/assistant?c=thread&return_to=elsewhere")).toBe("/assistant?c=thread");
+    expect(appConsentReturn(origin + "/assistant/workspaces?workspace=mine")).toBe("/assistant/workspaces?workspace=mine");
+    for (const source of ["", "https://foreign.example/assistant", origin + "/oauth/authorize", origin + "//external"]) {
+      expect(appConsentReturn(source)).toBeUndefined();
+    }
+  });
+
+  it("prepares exact IDs, shows the registered app and finishes here", async () => {
+    const fetch = mockDisclosureForApp();
+    setSearch({ app: "app-id", service: ["one", "two"] });
+    render(<OAuthConsentPage />);
+    expect(await screen.findByText("Allow Review app to use these services?")).toBeInTheDocument();
+    expect(screen.getByText("First connection")).toBeInTheDocument();
+    expect(screen.getByText("Second connection")).toBeInTheDocument();
+    expect(screen.getByText("Authenticate your identity")).toBeInTheDocument();
+    expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toEqual({
+      client_id: "app-id", service_ids: ["one", "two"],
+    });
+    expect(document.querySelector("form")).toBeNull();
+    const button = screen.getByRole("button", { name: "Allow access" });
+    await userEvent.click(button);
+    expect(await screen.findByText("Access granted. You can go back to what you were doing.")).toBeInTheDocument();
+    const allows = fetch.mock.calls.filter(([url]) => String(url).endsWith("/allow"));
+    expect(allows).toHaveLength(1);
+    expect(JSON.parse(String(allows[0]?.[1]?.body))).toEqual({ review: "prepared" });
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it.each(["scope", "redirect_uri", "consent_request"])("rejects %s in the link", (field) => {
+    const fetch = mockDisclosureForApp();
+    setSearch({ app: "app-id", service: "one", [field]: "extra" });
+    render(<OAuthConsentPage />);
+    expect(screen.getByText(/Access could not be confirmed/)).toBeInTheDocument();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("declines locally without submitting the review", async () => {
+    const fetch = mockDisclosureForApp();
+    setSearch({ app: "app-id", service: ["one", "two"] });
+    render(<OAuthConsentPage />);
+    await userEvent.click(await screen.findByRole("button", { name: "Decline" }));
+    expect(screen.getByText(/Access declined/)).toBeInTheDocument();
+    expect(fetch.mock.calls.some(([url]) => String(url).endsWith("/allow"))).toBe(false);
+  });
+});
+
+function mockDisclosureForApp() {
+  useAuthStore.setState({ user: {
+    id: "viewer", email: "person@example.com", display_name: null, avatar_url: null,
+    email_verified: true, mfa_enabled: false, is_admin: false, is_active: true,
+    created_at: "2026-01-01T00:00:00Z",
+  } });
+  return vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    if (String(input).endsWith("/prepare")) return Response.json({
+      client_name: "Review app", scopes: "openid proxy", review: "prepared",
+      services: [{ id: "one", name: "First connection", slug: "first" },
+                 { id: "two", name: "Second connection", slug: "second" }],
+    });
+    return new Response(null, { status: 204 });
+  });
+}
 
 describe("OAuthConsentPage", () => {
   it("renders an inert preview using the consent interface", async () => {

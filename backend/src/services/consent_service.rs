@@ -19,7 +19,7 @@ use crate::models::refresh_token::{COLLECTION_NAME as REFRESH_TOKENS, RefreshTok
 
 pub(crate) const REVOCATION_FENCES: &str = "consent_revocation_fences";
 
-fn revocation_version(row: Option<&bson::Document>) -> AppResult<String> {
+pub(super) fn revocation_version(row: Option<&bson::Document>) -> AppResult<String> {
     match row {
         None => Ok("initial".into()),
         Some(row) => match row.get_str("version") {
@@ -193,84 +193,113 @@ pub async fn grant_consent_union_with_machine(
         .start_transaction()
         .write_concern(mongodb::options::WriteConcern::majority())
         .and_run2(async move |session| {
-            let result: AppResult<Consent> = async {
-                let existing = db
-                    .collection::<Consent>(CONSENTS)
-                    .find_one(doc! { "user_id": &user_id, "client_id": &client_id })
-                    .session(&mut *session)
-                    .await?;
-                let revocation_fence = db
-                    .collection::<bson::Document>(REVOCATION_FENCES)
-                    .find_one(doc! {"_id": format!("{user_id}:{client_id}")})
-                    .session(&mut *session)
-                    .await?;
-                if let Some(expected) = consent_request_fence.as_deref() {
-                    if revocation_version(revocation_fence.as_ref())? != expected {
-                        return Err(grant_changed());
-                    }
-                } else if let Some(request_iat) = consent_request_iat
-                    && let Some(fence) = revocation_fence.as_ref()
-                {
-                    let revoked_at = fence
-                        .get_datetime("revoked_at")
-                        .map_err(|_| grant_changed())?
-                        .timestamp_millis()
-                        / 1_000;
-                    if request_iat <= revoked_at {
-                        return Err(grant_changed());
-                    }
-                }
-                let live_existing = existing.as_ref().filter(|consent| {
-                    consent
-                        .expires_at
-                        .is_none_or(|expires_at| expires_at > Utc::now())
-                });
-                let merged_scopes = live_existing
-                    .as_ref()
-                    .map(|consent| {
-                        normalize_scope_string(&format!("{} {}", consent.scopes, scopes))
-                    })
-                    .unwrap_or_else(|| normalize_scope_string(&scopes));
-                let merged_allow_all = allow_all_services
-                    || live_existing
-                        .as_ref()
-                        .is_some_and(|consent| consent.allow_all_services);
-                let merged_ids = if merged_allow_all {
-                    None
-                } else {
-                    let mut ids = requested_ids.clone().unwrap_or_default();
-                    if let Some(existing_ids) = live_existing
-                        .as_ref()
-                        .and_then(|consent| consent.allowed_service_ids.as_ref())
-                    {
-                        ids.extend(existing_ids.iter().cloned());
-                    }
-                    Some(normalize_service_ids(&ids))
-                };
-                // Ordinary review has no expiry control. Preserve an active
-                // time limit rather than silently extending the grant while
-                // merging the newly approved authority.
-                let merged_expires_at = live_existing.as_ref().and_then(|c| c.expires_at);
-                write_consent_in_session(
-                    &db,
-                    &user_id,
-                    &client_id,
-                    existing.as_ref(),
-                    &merged_scopes,
-                    merged_allow_all,
-                    merged_ids,
-                    merged_expires_at,
-                    machine.as_ref(),
-                    existing.is_none() && revocation_fence.is_some(),
-                    session,
-                )
-                .await
-            }
-            .await;
+            let result = union_in_session(
+                &db,
+                session,
+                &user_id,
+                &client_id,
+                &scopes,
+                allow_all_services,
+                requested_ids.as_deref(),
+                machine.as_ref(),
+                consent_request_iat,
+                consent_request_fence.as_deref(),
+            )
+            .await
+            .map(|(consent, _)| consent);
             super::api_key_mutation_service::transaction_result(result)
         })
         .await
         .map_err(super::api_key_mutation_service::map_transaction_error)
+}
+
+/// Returns the live grant and whether this decision changed it.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn union_in_session(
+    db: &mongodb::Database,
+    session: &mut mongodb::ClientSession,
+    user_id: &str,
+    client_id: &str,
+    scopes: &str,
+    allow_all_services: bool,
+    requested_ids: Option<&[String]>,
+    machine: Option<&super::machine_oauth_consent_service::MachineConsentApproval>,
+    consent_request_iat: Option<i64>,
+    consent_request_fence: Option<&str>,
+) -> AppResult<(Consent, bool)> {
+    let existing = db
+        .collection::<Consent>(CONSENTS)
+        .find_one(doc! { "user_id": user_id, "client_id": client_id })
+        .session(&mut *session)
+        .await?;
+    let revocation_fence = db
+        .collection::<bson::Document>(REVOCATION_FENCES)
+        .find_one(doc! {"_id": format!("{user_id}:{client_id}")})
+        .session(&mut *session)
+        .await?;
+    if let Some(expected) = consent_request_fence {
+        if revocation_version(revocation_fence.as_ref())? != expected {
+            return Err(grant_changed());
+        }
+    } else if let Some(request_iat) = consent_request_iat
+        && let Some(fence) = revocation_fence.as_ref()
+    {
+        let revoked_at = fence
+            .get_datetime("revoked_at")
+            .map_err(|_| grant_changed())?
+            .timestamp_millis()
+            / 1_000;
+        if request_iat <= revoked_at {
+            return Err(grant_changed());
+        }
+    }
+    let live_existing = existing.as_ref().filter(|consent| {
+        consent
+            .expires_at
+            .is_none_or(|expires_at| expires_at > Utc::now())
+    });
+    let merged_scopes = live_existing
+        .as_ref()
+        .map(|consent| normalize_scope_string(&format!("{} {}", consent.scopes, scopes)))
+        .unwrap_or_else(|| normalize_scope_string(scopes));
+    let merged_allow_all = allow_all_services
+        || live_existing
+            .as_ref()
+            .is_some_and(|consent| consent.allow_all_services);
+    let merged_ids = if merged_allow_all {
+        None
+    } else {
+        let mut ids = requested_ids.unwrap_or_default().to_vec();
+        if let Some(existing_ids) = live_existing
+            .as_ref()
+            .and_then(|consent| consent.allowed_service_ids.as_ref())
+        {
+            ids.extend(existing_ids.iter().cloned());
+        }
+        Some(normalize_service_ids(&ids))
+    };
+    // Ordinary review has no expiry control. Preserve an active
+    // time limit rather than silently extending the grant while
+    // merging the newly approved authority.
+    let merged_expires_at = live_existing.as_ref().and_then(|c| c.expires_at);
+    let consent = write_consent_in_session(
+        db,
+        user_id,
+        client_id,
+        existing.as_ref(),
+        &merged_scopes,
+        merged_allow_all,
+        merged_ids,
+        merged_expires_at,
+        machine,
+        existing.is_none() && revocation_fence.is_some(),
+        session,
+    )
+    .await?;
+    let changed = existing
+        .as_ref()
+        .is_none_or(|c| c.write_version != consent.write_version);
+    Ok((consent, changed))
 }
 
 #[allow(clippy::too_many_arguments)]

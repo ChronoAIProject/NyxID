@@ -1,0 +1,356 @@
+//! Review a fixed set of connections without starting an OAuth redirect flow.
+use chrono::Utc;
+use jsonwebtoken::{Algorithm, Header, Validation, decode, encode};
+use mongodb::{
+    ClientSession, Database,
+    bson::{self, Document, doc},
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::{
+    audit_service::{AuditActor, required},
+    consent_service::{self, grant_changed},
+    erasure_admission, retired_service_service, security_effect_service, service_display,
+    session_authority, transaction_service,
+};
+use crate::{
+    AppState,
+    errors::{AppError, AppResult},
+    models::{downstream_service, oauth_client, session, user},
+    mw::auth::{AuthMethod, AuthUser, require_first_party_human},
+};
+
+const AUDIENCE: &str = "nyxid/app-consent";
+const TTL: i64 = 15 * 60;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Browser {
+    pub user: Uuid,
+    pub sid: Uuid,
+}
+
+impl Browser {
+    pub(crate) fn authenticated(auth: &AuthUser) -> AppResult<Self> {
+        require_first_party_human(auth)?;
+        if auth.auth_method != AuthMethod::Session {
+            return Err(denied());
+        }
+        Ok(Self {
+            user: auth.user_id,
+            sid: auth.session_id.ok_or_else(denied)?,
+        })
+    }
+
+    async fn check(self, db: &Database, tx: &mut ClientSession) -> AppResult<()> {
+        let owner = self.user.to_string();
+        let person = db
+            .collection::<user::User>(user::COLLECTION_NAME)
+            .find_one(
+                doc! {"_id":&owner,"is_active":true,"platform_personal_deleting":{"$ne":true}},
+            )
+            .session(&mut *tx)
+            .await?
+            .filter(|u| u.user_type.is_person())
+            .ok_or_else(denied)?;
+        let filter = session_authority::authenticated(doc! {
+            "_id":self.sid.to_string(),"user_id":&owner,"revoked":false,
+            "expires_at":{"$gt":bson::DateTime::now()}
+        });
+        let sign_in = db
+            .collection::<session::Session>(session::COLLECTION_NAME)
+            .find_one(filter)
+            .session(&mut *tx)
+            .await?
+            .ok_or_else(denied)?;
+        if person.mfa_enabled && !session_authority::satisfies_mfa(&sign_in) {
+            return Err(denied());
+        }
+        Ok(())
+    }
+}
+
+fn denied() -> AppError {
+    AppError::Forbidden("Sign in with your personal browser session to review access".into())
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct Service {
+    id: String,
+    name: String,
+    slug: String,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct Selection {
+    client_id: String,
+    client_name: String,
+    caller_service_id: String,
+    scopes: String,
+    services: Vec<Service>,
+    withdrawal: String,
+    grant: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Claims {
+    iss: String,
+    aud: String,
+    sub: String,
+    sid: Uuid,
+    exp: i64,
+    purpose: String,
+    selection: Selection,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Review {
+    client_name: String,
+    scopes: String,
+    services: Vec<Service>,
+    review: String,
+}
+
+async fn selection(
+    db: &Database,
+    tx: &mut ClientSession,
+    browser: Browser,
+    client_id: &str,
+    ids: &[String],
+) -> AppResult<Selection> {
+    browser.check(db, tx).await?;
+    let owner = browser.user.to_string();
+    let client = db
+        .collection::<oauth_client::OauthClient>(oauth_client::COLLECTION_NAME)
+        .find_one(doc! {"_id":client_id, "is_active":true,"client_type":"confidential"})
+        .session(&mut *tx)
+        .await?
+        .filter(|c| !matches!(c.client_secret_hash.as_str(), "" | "NONE"))
+        .ok_or_else(grant_changed)?;
+    let caller_service_id = client
+        .caller_service_id
+        .filter(|s| !s.is_empty())
+        .ok_or_else(grant_changed)?;
+    db.collection::<downstream_service::DownstreamService>(downstream_service::COLLECTION_NAME)
+        .find_one(doc! {"_id":&caller_service_id, "is_active":true})
+        .session(&mut *tx)
+        .await?
+        .filter(|s| !retired_service_service::is_retired(s))
+        .ok_or_else(grant_changed)?;
+
+    // Caller access has a fixed ceiling. A link cannot request additional
+    // permissions or opt the person into refresh, Machine or broker grants.
+    let scopes = client
+        .allowed_scopes
+        .split_whitespace()
+        .filter(|s| matches!(*s, "openid" | "profile" | "email" | "roles" | "proxy"))
+        .collect::<Vec<_>>();
+    if !scopes.contains(&"proxy") {
+        return Err(grant_changed());
+    }
+    let scopes = consent_service::normalize_scope_string(&scopes.join(" "));
+    let keys: Vec<_> = ids.iter().map(String::as_str).collect();
+    let displays = service_display::load_in_session(db, &owner, &keys, true, tx).await?;
+    let mut services = Vec::new();
+    for id in ids {
+        let row = displays
+            .get(id)
+            .filter(|s| !s.disabled)
+            .ok_or_else(grant_changed)?;
+        let slug = row.slug.clone().ok_or_else(grant_changed)?;
+        let name = row.label.clone().unwrap_or_else(|| slug.clone());
+        services.push(Service {
+            id: id.clone(),
+            name,
+            slug,
+        });
+    }
+    let fence = db
+        .collection::<Document>(consent_service::REVOCATION_FENCES)
+        .find_one(doc! {"_id":format!("{owner}:{client_id}")})
+        .session(&mut *tx)
+        .await?;
+    let grant = db
+        .collection::<crate::models::consent::Consent>(crate::models::consent::COLLECTION_NAME)
+        .find_one(doc! {"user_id":&owner,"client_id":client_id})
+        .session(&mut *tx)
+        .await?
+        .filter(|grant| grant.expires_at.is_none_or(|at| at > Utc::now()))
+        .as_ref()
+        .map(consent_service::fingerprint)
+        .transpose()?;
+    Ok(Selection {
+        grant,
+        client_id: client.id,
+        client_name: client.client_name,
+        caller_service_id,
+        scopes,
+        services,
+        withdrawal: consent_service::revocation_version(fence.as_ref())?,
+    })
+}
+
+pub(crate) async fn prepare(
+    state: &AppState,
+    browser: Browser,
+    client: &str,
+    ids: &[String],
+    purpose: &str,
+) -> AppResult<Review> {
+    if client.is_empty()
+        || client.len() > 128
+        || ids.is_empty()
+        || ids.len() > 100
+        || ids
+            .iter()
+            .any(|id| id.len() != 36 || Uuid::parse_str(id).is_err())
+    {
+        return Err(AppError::ValidationError(
+            "Select an app and 1 to 100 connected services".into(),
+        ));
+    }
+    let ids = consent_service::normalize_service_ids(ids);
+    let mut tx = state.db.client().start_session().await?;
+    tx.start_transaction()
+        .read_concern(mongodb::options::ReadConcern::snapshot())
+        .await?;
+    let selection = selection(&state.db, &mut tx, browser, client, &ids).await?;
+    tx.abort_transaction().await?;
+    let claims = Claims {
+        iss: state.config.jwt_issuer.clone(),
+        aud: AUDIENCE.into(),
+        sub: browser.user.to_string(),
+        sid: browser.sid,
+        exp: Utc::now().timestamp() + TTL,
+        purpose: purpose.into(),
+        selection,
+    };
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some(state.jwt_keys.kid.clone());
+    let review = encode(&header, &claims, &state.jwt_keys.encoding)
+        .map_err(|_| AppError::OAuthAuthorityUnavailable)?;
+    let Selection {
+        client_name,
+        scopes,
+        services,
+        ..
+    } = claims.selection;
+    Ok(Review {
+        client_name,
+        scopes,
+        services,
+        review,
+    })
+}
+
+pub(crate) struct Approval(Claims);
+
+pub(crate) fn verify(
+    state: &AppState,
+    browser: Browser,
+    purpose: &str,
+    token: &str,
+) -> AppResult<Approval> {
+    let mut validation = Validation::new(Algorithm::RS256);
+    validation.set_issuer(&state.config.accepted_jwt_issuers());
+    validation.set_audience(&[AUDIENCE]);
+    validation.leeway = 0;
+    let claims = decode::<Claims>(
+        token,
+        state
+            .jwt_keys
+            .decoding_key(token)
+            .map_err(|_| grant_changed())?,
+        &validation,
+    )
+    .map_err(|_| grant_changed())?
+    .claims;
+    if claims.sub != browser.user.to_string()
+        || claims.sid != browser.sid
+        || claims.purpose != purpose
+    {
+        return Err(grant_changed());
+    }
+    Ok(Approval(claims))
+}
+
+impl Approval {
+    pub(crate) async fn commit(
+        &self,
+        db: &Database,
+        tx: &mut ClientSession,
+        actor: &AuditActor,
+    ) -> AppResult<()> {
+        let claims = &self.0;
+        let reviewed = &claims.selection;
+        let owner = &claims.sub;
+        if actor.user_id != *owner || claims.exp <= Utc::now().timestamp() {
+            return Err(grant_changed());
+        }
+        let browser = Browser {
+            user: owner.parse().map_err(|_| grant_changed())?,
+            sid: claims.sid,
+        };
+        let client = &reviewed.client_id;
+        let ids: Vec<_> = reviewed.services.iter().map(|s| s.id.clone()).collect();
+        // Serialize first approvals, withdrawals, account erasure and changes
+        // to the app setting before reading the grant in this transaction.
+        erasure_admission::fence_in_session(db, owner, tx).await?;
+        if db
+            .collection::<Document>(oauth_client::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":client,"caller_service_id":&reviewed.caller_service_id},
+                doc! {"$set":{"oauth_issuance_fence":Uuid::new_v4().to_string()}},
+            )
+            .session(&mut *tx)
+            .await?
+            .matched_count
+            != 1
+        {
+            return Err(grant_changed());
+        }
+        let mut current = selection(db, tx, browser, client, &ids).await?;
+        let grant_changed_since_review = current.grant != reviewed.grant;
+        current.grant.clone_from(&reviewed.grant);
+        if current != *reviewed {
+            return Err(grant_changed());
+        }
+        let (_, changed) = consent_service::union_in_session(
+            db,
+            tx,
+            owner,
+            client,
+            &reviewed.scopes,
+            false,
+            Some(&ids),
+            None,
+            None,
+            Some(&reviewed.withdrawal),
+        )
+        .await?;
+        // A simultaneous or repeated approval may already cover the whole
+        // selection. Any further change needs a review of the live grant.
+        if changed && grant_changed_since_review {
+            return Err(grant_changed());
+        }
+        if changed {
+            let intent = required::intent(
+                Some(actor),
+                "oauth_consent_granted",
+                Some(serde_json::json!({
+                    "client_id":client, "scope":reviewed.scopes,"allowed_service_ids_count":ids.len(),
+                    "allow_all_services":false
+                })),
+            )?;
+            security_effect_service::enqueue_in_session(db, tx, &[intent]).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn allow(&self, db: &Database, actor: &AuditActor) -> AppResult<()> {
+        transaction_service::run_db_only(db, &(self, db, actor), |tx, &(approval, db, actor)| {
+            Box::pin(approval.commit(db, tx, actor))
+        })
+        .await
+    }
+}
