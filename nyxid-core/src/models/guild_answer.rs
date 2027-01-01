@@ -48,6 +48,9 @@ pub struct Job {
     pub unfunded_turns: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_issue: Option<ApprovalIssue>,
+    /// Digests of definitively refused routing targets for this revision.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_routes: Vec<String>,
     pub epoch: i64,
     /// The last signed stop or resume notice that requires a live check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
