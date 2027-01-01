@@ -3532,11 +3532,39 @@ pub(crate) async fn rotate_personal_rule_memberships_in_session(
     successor: &str,
     session: &mut ClientSession,
 ) -> AppResult<()> {
+    edit_personal_memberships(
+        db,
+        owner,
+        actor,
+        predecessor,
+        Membership::Rotate(successor),
+        session,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Membership<'a> {
+    Rotate(&'a str),
+    Overlap(&'a str),
+    End,
+}
+
+// Client operations audit their membership changes with the key lifecycle.
+// A key-specific rule with no members would match *every* key.
+pub(super) async fn edit_personal_memberships(
+    db: &Database,
+    owner: &str,
+    actor: &str,
+    predecessor: &str,
+    change: Membership<'_>,
+    session: &mut ClientSession,
+) -> AppResult<()> {
     let configs = db.collection::<Document>(SERVICE_APPROVAL_CONFIGS);
     let filter = doc! {"user_id": owner, "rules.api_key_ids": predecessor};
     let mut cursor = configs
         .find(filter.clone())
-        .projection(doc! {"_id": 1, "service_id": 1, "rules": 1})
+        .projection(doc! {"_id": 1, "service_id": 1, "rules": 1, "default_effect": 1})
         .sort(doc! {"_id": 1})
         .session(&mut *session)
         .await?;
@@ -3565,7 +3593,8 @@ pub(crate) async fn rotate_personal_rule_memberships_in_session(
             .get_array("rules")
             .map_err(|_| AppError::Internal("Invalid approval rules".into()))?
             .clone();
-        for rule in &mut rules {
+        for index in (0..rules.len()).rev() {
+            let rule = &mut rules[index];
             let rule = rule
                 .as_document_mut()
                 .ok_or_else(|| AppError::Internal("Invalid approval rule".into()))?;
@@ -3578,6 +3607,22 @@ pub(crate) async fn rotate_personal_rule_memberships_in_session(
             {
                 continue;
             }
+            let successor = match change {
+                Membership::End => {
+                    members.retain(|member| member.as_str() != Some(predecessor));
+                    if members.is_empty() {
+                        rules.remove(index);
+                    }
+                    continue;
+                }
+                Membership::Overlap(id) => {
+                    if !members.iter().any(|m| m.as_str() == Some(id)) {
+                        members.push(id.into());
+                    }
+                    continue;
+                }
+                Membership::Rotate(id) => id,
+            };
             let mut successor_seen = false;
             members.retain_mut(|member| {
                 if member.as_str() == Some(predecessor) {
@@ -3589,11 +3634,14 @@ pub(crate) async fn rotate_personal_rule_memberships_in_session(
                 true
             });
         }
+        let disable =
+            rules.is_empty() && matches!(row.get("default_effect"), None | Some(bson::Bson::Null));
+        let mut fields = doc! {"rules": rules, "updated_at": bson::DateTime::now()};
+        if disable {
+            fields.insert("disabled", true);
+        }
         let result = configs
-            .update_one(
-                doc! {"_id": *id, "user_id": owner},
-                doc! {"$set": {"rules": rules, "updated_at": bson::DateTime::now()}},
-            )
+            .update_one(doc! {"_id": *id, "user_id": owner}, doc! {"$set": fields})
             .session(&mut *session)
             .await?;
         if result.matched_count != 1 {
@@ -3602,6 +3650,9 @@ pub(crate) async fn rotate_personal_rule_memberships_in_session(
             ));
         }
     }
+    let Membership::Rotate(successor) = change else {
+        return Ok(());
+    };
     let mut metadata = required::identifier_pairs("policies", ["policy_id", "service_id"], &ids);
     metadata.insert("policy_count".into(), ids.len().into());
     for (field, id) in [

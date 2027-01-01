@@ -25,6 +25,8 @@ use crate::services::{
     api_key_scope_service::{self, ScopeAuthorization},
 };
 
+pub(crate) mod client_keys;
+
 /// Result returned when a new API key is created.
 /// The `full_key` is shown once and never stored.
 pub struct CreatedApiKey {
@@ -876,6 +878,7 @@ async fn delete_api_key_prepared(
         filter.insert("state_version", expected);
     }
 
+    let client_owned = key.client_ownership.is_some();
     let children = if let Some(session) = session.as_deref_mut() {
         deactivate_with_children(
             db,
@@ -883,6 +886,7 @@ async fn delete_api_key_prepared(
             key_id,
             expected_state_version,
             &filter,
+            client_owned,
             intent,
             session,
         )
@@ -904,6 +908,7 @@ async fn delete_api_key_prepared(
                         &key_id,
                         expected_state_version,
                         &filter,
+                        client_owned,
                         intent.as_ref(),
                         tx,
                     )
@@ -932,7 +937,34 @@ async fn delete_api_key_prepared(
     Ok(children)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn deactivate_with_children(
+    db: &mongodb::Database,
+    user_id: &str,
+    key_id: &str,
+    expected_state_version: Option<i64>,
+    filter: &bson::Document,
+    client_owned: bool,
+    intent: Option<&crate::models::security_effect_intent::SecurityEffectIntent>,
+    session: &mut mongodb::ClientSession,
+) -> AppResult<Vec<ApiKeyCredential>> {
+    let children = deactivate_one(
+        db,
+        user_id,
+        key_id,
+        expected_state_version,
+        filter,
+        intent,
+        session,
+    )
+    .await?;
+    if client_owned {
+        client_keys::finish_deactivation(db, user_id, key_id, false, session).await?;
+    }
+    Ok(children)
+}
+
+async fn deactivate_one(
     db: &mongodb::Database,
     user_id: &str,
     key_id: &str,
@@ -1371,6 +1403,9 @@ async fn rotate_api_key_with_scope_authorization_and_id_inner(
                     &mut *session,
                 )
                 .await?;
+                if old_key.client_ownership.is_some() {
+                    client_keys::finish_deactivation(&db,&user_id,&old_key.id,true,session).await?;
+                }
                 let assistant_managed =
                     super::assistant_agent_credential_service::adopt_rotated_key(
                         &db,
@@ -1659,6 +1694,16 @@ pub async fn update_api_key_scope_with_expected_state_version(
         return Err(stale_api_key_conflict());
     }
 
+    if existing.client_ownership.is_some()
+        && (scopes.is_some_and(|s| !client_keys::exact_scopes(s))
+            || allow_all_services == Some(true)
+            || allow_auto_connected_services == Some(true)
+            || allow_all_nodes == Some(true))
+    {
+        return Err(AppError::Forbidden(
+            "App keys require exact service and node lists and proxy or read scopes".into(),
+        ));
+    }
     if existing.purpose == ApiKeyPurpose::PermissionBound {
         return Err(AppError::Forbidden("Permission-bound key authority is immutable; use /permission-keys to pause or reissue it".into()));
     }

@@ -1,0 +1,410 @@
+use super::*;
+use crate::models::{
+    service_approval_config::COLLECTION_NAME as POLICIES,
+    user::UserType,
+    user_service::{COLLECTION_NAME as SERVICES, UserService},
+};
+use crate::test_utils::{
+    connect_transaction_test_database, init_test_audit_chain_hmac_key, test_encryption_keys,
+    test_user, test_user_service,
+};
+
+pub(crate) struct Fixture {
+    pub db: Database,
+    pub user: String,
+    pub client: OauthClient,
+    pub secret: String,
+    pub service: String,
+    pub old: CreatedApiKey,
+}
+
+impl Fixture {
+    pub async fn new() -> Self {
+        init_test_audit_chain_hmac_key();
+        let db = connect_transaction_test_database("client_keys").await;
+        let user = Uuid::new_v4().to_string();
+        db.collection::<User>(USERS)
+            .insert_one(test_user(&user, UserType::Person))
+            .await
+            .unwrap();
+        let service = Uuid::new_v4().to_string();
+        db.collection::<UserService>(SERVICES)
+            .insert_one(test_user_service(
+                &service, &user, "demo", "endpoint", None, None,
+            ))
+            .await
+            .unwrap();
+        let (mut client, secret) = crate::services::oauth_client_service::create_client(
+            &db,
+            "Test app",
+            &[],
+            "confidential",
+            &user,
+            "",
+            "openid proxy",
+            Default::default(),
+            false,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+        client.client_key_renewal_enabled = true;
+        db.collection::<OauthClient>(CLIENTS)
+            .replace_one(doc! {"_id":&client.id}, &client)
+            .await
+            .unwrap();
+        consent_service::grant_consent_with_services(
+            &db,
+            &user,
+            &client.id,
+            "openid proxy",
+            Some(vec![service.clone()]),
+        )
+        .await
+        .unwrap();
+        let old = create_api_key(
+            &db,
+            &user,
+            "Demo",
+            "proxy read",
+            Some(now() + LIFETIME),
+            Some("Tools"),
+            Some(std::slice::from_ref(&service)),
+            Some(&[]),
+            Some(false),
+            Some(false),
+            Some(false),
+            Some(4),
+            Some(8),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let ownership = ClientOwnership {
+            client_id: client.id.clone(),
+            slot: Uuid::new_v4().to_string(),
+            attempt: 1,
+            predecessor_id: None,
+            idempotency_hash: hash_token("initial"),
+            confirmed_at: Some(now()),
+            ended_at: None,
+        };
+        key_mutations::update_one(
+            &db,
+            doc! {"_id":&old.id},
+            doc! {"$set":{"client_ownership":bson::to_document(&ownership).unwrap()}},
+            None,
+        )
+        .await
+        .unwrap();
+        Self {
+            db,
+            user,
+            client,
+            service,
+            old,
+            secret: secret.unwrap(),
+        }
+    }
+
+    async fn call(&self, op: Operation) -> Reply {
+        execute(&self.db, &self.client, op).await.unwrap()
+    }
+    async fn renew(&self, attempt: i64) -> Reply {
+        self.call(Operation::Renew {
+            id: self.old.id.clone(),
+            attempt,
+            hash: hash_token("same"),
+        })
+        .await
+    }
+    async fn row(&self, id: &str) -> ApiKey {
+        self.db
+            .collection::<ApiKey>(API_KEYS)
+            .find_one(doc! {"_id":id})
+            .await
+            .unwrap()
+            .unwrap()
+    }
+    async fn active(&self, n: u64) {
+        assert_eq!(self.db.collection::<ApiKey>(API_KEYS).count_documents(doc!{"user_id":&self.user,"is_active":true,"client_ownership.client_id":&self.client.id}).await.unwrap(),n);
+    }
+    async fn expire(&self, days: i64) {
+        let expiry = now() - Duration::days(days);
+        key_mutations::update_one(&self.db,doc!{"_id":&self.old.id},doc!{"$set":{"expires_at":bson::DateTime::from_chrono(expiry),"created_at":bson::DateTime::from_chrono(expiry-LIFETIME)}},None).await.unwrap();
+    }
+    async fn policy(&self) -> bson::Document {
+        self.db
+            .collection::<bson::Document>(POLICIES)
+            .find_one(doc! {"_id":"policy"})
+            .await
+            .unwrap()
+            .unwrap()
+    }
+}
+
+fn issued(reply: Reply) -> (String, String) {
+    let Reply::Issued { id, secret, .. } = reply else {
+        panic!("expected issuance")
+    };
+    (id, secret)
+}
+
+#[tokio::test]
+async fn renewed_201_carries_scopes_bindings_and_both_rule_members_until_confirm() {
+    let f = Fixture::new().await;
+    f.db.collection::<bson::Document>(POLICIES).insert_one(doc!{"_id":"policy","user_id":&f.user,"service_id":&f.service,"rules":[{"api_key_ids":[&f.old.id]}]}).await.unwrap();
+    let bindings = f.db.collection::<AgentServiceBinding>(AGENT_BINDINGS);
+    bindings
+        .insert_one(AgentServiceBinding {
+            id: "binding".into(),
+            api_key_id: f.old.id.clone(),
+            user_id: f.user.clone(),
+            user_service_id: f.service.clone(),
+            user_api_key_id: "credential".into(),
+            created_at: now(),
+            updated_at: now(),
+        })
+        .await
+        .unwrap();
+    let before = f.row(&f.old.id).await;
+    let (id, secret) = issued(f.renew(1).await);
+    let next = f.row(&id).await;
+    assert!(next.key_hash == hash_token(&secret));
+    assert_eq!(next.scopes, "proxy read");
+    assert_eq!(next.allowed_service_ids, before.allowed_service_ids);
+    assert_eq!(next.allowed_node_ids, before.allowed_node_ids);
+    assert_eq!(
+        next.assistant_operation_scopes,
+        before.assistant_operation_scopes
+    );
+    assert_eq!(next.rate_limit_burst, before.rate_limit_burst);
+    assert_eq!(next.description, before.description);
+    assert_eq!(
+        next.expires_at.unwrap() - next.created_at,
+        before.expires_at.unwrap() - before.created_at
+    );
+    assert_eq!(f.row(&f.old.id).await.expires_at, before.expires_at);
+    assert_eq!(
+        bindings
+            .count_documents(doc! {"user_api_key_id":"credential"})
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        f.policy().await["rules"],
+        bson::bson!([{"api_key_ids":[&f.old.id,&id]}])
+    );
+    for _ in 0..2 {
+        assert!(matches!(
+            f.call(Operation::Confirm(id.clone())).await,
+            Reply::Confirmed
+        ));
+    }
+    assert!(!f.row(&f.old.id).await.is_active);
+    assert_eq!(
+        f.policy().await["rules"],
+        bson::bson!([{"api_key_ids":[&id]}])
+    );
+    assert_eq!(bindings.count_documents(doc! {}).await.unwrap(), 1);
+    f.call(Operation::End(id)).await;
+    assert!(f.policy().await.get_bool("disabled").unwrap());
+    assert_eq!(bindings.count_documents(doc! {}).await.unwrap(), 0);
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn attempt_used_409_lost_answer_and_idempotency_mismatch() {
+    let f = Fixture::new().await;
+    let (id, _) = issued(f.renew(1).await);
+    assert!(matches!(f.renew(1).await, Reply::Used));
+    assert!(matches!(
+        f.call(Operation::Renew {
+            id: f.old.id.clone(),
+            attempt: 2,
+            hash: hash_token("other")
+        })
+        .await,
+        Reply::Mismatch
+    ));
+    issued(f.renew(2).await);
+    assert!(!f.row(&id).await.is_active);
+    f.active(2).await;
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn attempt_superseded_409_for_renew_and_confirm() {
+    let f = Fixture::new().await;
+    let (id, _) = issued(f.renew(1).await);
+    issued(f.renew(2).await);
+    assert!(matches!(f.renew(1).await, Reply::Superseded(2)));
+    assert!(matches!(
+        f.call(Operation::Confirm(id)).await,
+        Reply::Superseded(2)
+    ));
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn renewal_confirmed_409_returns_only_metadata_even_after_old_key_ends() {
+    let f = Fixture::new().await;
+    let (id, _) = issued(f.renew(1).await);
+    assert!(matches!(
+        f.call(Operation::Confirm(id.clone())).await,
+        Reply::Confirmed
+    ));
+    let expiry = f.row(&id).await.expires_at.unwrap();
+    assert!(
+        matches!(f.renew(2).await,Reply::AlreadyConfirmed{id:actual,expiry:t,attempt:1} if actual==id && t==expiry)
+    );
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn consent_required_409_lists_uncovered_services() {
+    let f = Fixture::new().await;
+    consent_service::grant_consent_with_services(
+        &f.db,
+        &f.user,
+        &f.client.id,
+        "openid",
+        Some(vec![]),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(f.renew(1).await,Reply::Consent(ids) if ids==[f.service.clone()]));
+    f.active(1).await;
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn key_ended_409_after_loss_of_service_access_or_owner_delete() {
+    let f = Fixture::new().await;
+    f.db.collection::<UserService>(SERVICES)
+        .update_one(
+            doc! {"_id":&f.service},
+            doc! {"$set":{"user_id":Uuid::new_v4().to_string()}},
+        )
+        .await
+        .unwrap();
+    assert!(matches!(f.renew(1).await, Reply::KeyEnded));
+    f.active(1).await;
+    delete_api_key(&f.db, &f.user, &f.old.id).await.unwrap();
+    assert!(matches!(f.renew(1).await, Reply::KeyEnded));
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn account_inactive_409_before_consent() {
+    let f = Fixture::new().await;
+    f.db.collection::<Consent>(CONSENTS)
+        .delete_many(doc! {})
+        .await
+        .unwrap();
+    f.db.collection::<User>(USERS)
+        .update_one(doc! {"_id":&f.user}, doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    assert!(matches!(f.renew(1).await, Reply::Inactive));
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn renewal_window_over_410_and_expired_end_is_repeatable_without_consent() {
+    let f = Fixture::new().await;
+    f.expire(91).await;
+    assert!(matches!(f.renew(1).await, Reply::WindowOver));
+    f.db.collection::<Consent>(CONSENTS)
+        .delete_many(doc! {})
+        .await
+        .unwrap();
+    let op = || Operation::End(f.old.id.clone());
+    let Reply::Ended(t) = f.call(op()).await else {
+        panic!("end")
+    };
+    assert!(matches!(f.call(op()).await,Reply::Ended(t2) if t2==t));
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn renewal_not_allowed_403_switch_off_between_attempts_still_allows_end() {
+    let f = Fixture::new().await;
+    f.expire(89).await;
+    issued(f.renew(1).await);
+    f.db.collection::<OauthClient>(CLIENTS)
+        .update_one(
+            doc! {"_id":&f.client.id},
+            doc! {"$set":{"client_key_renewal_enabled":false}},
+        )
+        .await
+        .unwrap();
+    assert!(matches!(f.renew(2).await, Reply::Forbidden));
+    assert!(matches!(
+        f.call(Operation::End(f.old.id.clone())).await,
+        Reply::Ended(_)
+    ));
+    f.active(0).await;
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn key_not_found_404_for_missing_foreign_and_personally_rotated_keys() {
+    let f = Fixture::new().await;
+    assert!(matches!(
+        f.call(Operation::End("unknown".into())).await,
+        Reply::Missing
+    ));
+    let mut other = f.client.clone();
+    other.id = Uuid::new_v4().to_string();
+    f.db.collection::<OauthClient>(CLIENTS)
+        .insert_one(&other)
+        .await
+        .unwrap();
+    assert!(matches!(
+        execute(&f.db, &other, Operation::End(f.old.id.clone()))
+            .await
+            .unwrap(),
+        Reply::Missing
+    ));
+    issued(f.renew(1).await);
+    let keys = Arc::new(test_encryption_keys());
+    let rotated = rotate_api_key(&f.db, &keys, &f.user, &f.old.id)
+        .await
+        .unwrap();
+    f.active(0).await;
+    assert!(matches!(f.renew(2).await, Reply::KeyEnded));
+    assert!(matches!(
+        f.call(Operation::End(rotated.id.clone())).await,
+        Reply::Missing
+    ));
+    let again = rotate_api_key(&f.db, &keys, &f.user, &rotated.id)
+        .await
+        .unwrap();
+    assert!(f.row(&again.id).await.client_ownership.is_none());
+    assert!(!f.row(&rotated.id).await.is_active);
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn workers_with_same_attempt_then_two_and_three_serialize() {
+    let f = Fixture::new().await;
+    crate::db::ensure_indexes(&f.db).await.unwrap();
+    let pair = tokio::join!(f.renew(1), f.renew(1));
+    assert!(matches!(
+        pair,
+        (Reply::Issued { .. }, Reply::Used) | (Reply::Used, Reply::Issued { .. })
+    ));
+    let (second, third) = tokio::join!(f.renew(2), f.renew(3));
+    assert!(matches!(
+        second,
+        Reply::Issued { .. } | Reply::Superseded(3)
+    ));
+    assert!(matches!(third, Reply::Issued { attempt: 3, .. }));
+    f.active(2).await;
+    f.db.drop().await.unwrap();
+}
