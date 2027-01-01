@@ -75,7 +75,7 @@ fn now() -> DateTime<Utc> {
 async fn latest(db: &Database, tx: &mut ClientSession, slot: &str) -> AppResult<Option<ApiKey>> {
     Ok(db
         .collection::<ApiKey>(API_KEYS)
-        .find_one(doc! {"client_ownership.slot":slot})
+        .find_one(doc! {"client_ownership.slot":{"$eq":slot,"$type":"string"}})
         .sort(doc! {"client_ownership.attempt":-1})
         .session(tx)
         .await?)
@@ -243,12 +243,14 @@ impl Request<'_> {
                     end(db, tx, &previous).await?;
                 }
                 let (key_prefix, secret, key_hash) = generate_scoped_api_key();
-                let expires = at + LIFETIME.min(expiry - key.created_at);
+                let created_at =
+                    creation_time(db, tx, client_id, &key.user_id, at.max(key.created_at)).await?;
+                let expires = at + LIFETIME.min(expiry - key.issued_at());
                 let next = ApiKey {
                     id: Uuid::new_v4().to_string(),
                     key_prefix,
                     key_hash,
-                    created_at: at,
+                    created_at,
                     updated_at: Some(at),
                     last_used_at: None,
                     expires_at: Some(expires),
@@ -262,17 +264,13 @@ impl Request<'_> {
                         attempt: *attempt,
                         idempotency_hash: hash.clone(),
                         confirmed_at: None,
+                        issued_at: (created_at != at).then_some(at),
                         retire_at: None,
                         ended_at: None,
                     }),
                     ..key.clone()
                 };
                 key_mutations::insert_one(db, &next, Some(&mut *tx)).await?;
-                // The same app and owner are fenced. Only clock skew can
-                // put a successor before the already checked source.
-                if next.created_at < key.created_at && !allowed(db, &next, Some(&mut *tx)).await? {
-                    return Err(inconsistent());
-                }
                 copy_bindings(db, tx, &key, &next).await?;
                 approval_service::edit_personal_memberships(
                     db,
@@ -470,8 +468,8 @@ async fn copy_bindings(
     for row in &mut rows {
         row.id = Uuid::new_v4().to_string();
         row.api_key_id.clone_from(&next.id);
-        row.created_at = next.created_at;
-        row.updated_at = next.created_at;
+        row.created_at = next.issued_at();
+        row.updated_at = next.issued_at();
     }
     if !rows.is_empty() {
         bindings.insert_many(rows).session(tx).await?;
@@ -660,8 +658,10 @@ mod lifecycle;
 pub(crate) use lifecycle::expire_overlaps;
 pub(super) use lifecycle::first_use;
 mod withdrawal;
-pub(crate) use withdrawal::{allowed, clean_withdrawn, cutoff, require_current};
-pub(super) use withdrawal::{fence_use, retain_current};
+pub(crate) use withdrawal::{
+    allowed, clean_withdrawn, cutoff, fence_current, require_current, retain_current,
+};
+pub(super) use withdrawal::{creation_time, fence_use};
 
 #[cfg(test)]
 pub(crate) mod tests;

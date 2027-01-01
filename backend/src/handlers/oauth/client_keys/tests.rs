@@ -669,49 +669,132 @@ async fn http_attempt_table_for_creation_and_renewal() {
 
 #[tokio::test]
 async fn regrant_allows_a_fresh_creation_without_reopening_the_withdrawn_slot() {
-    let f = Fixture::new().await;
-    let state = test_app_state(f.db.clone());
-    let app = router(&state);
-    let path = "/oauth/client-keys";
-    let token = personal(&state, &f, std::slice::from_ref(&f.service));
-    let send = |h, n| http(&app, "POST", path, h, create_body(&f, &token, n));
-    let old = read(send(headers(&f), 1).await, StatusCode::CREATED).await;
-    consent_service::revoke_consent(&f.db, &f.user, &f.client.id)
+    for app_later in [false, true] {
+        let f = Fixture::new().await;
+        let state = test_app_state(f.db.clone());
+        let app = router(&state);
+        let path = "/oauth/client-keys";
+        let token = personal(&state, &f, std::slice::from_ref(&f.service));
+        let send = |h, n| http(&app, "POST", path, h, create_body(&f, &token, n));
+        let old = read(send(headers(&f), 1).await, StatusCode::CREATED).await;
+        let old_id = old["key_id"].as_str().unwrap();
+        let pair = mongodb::bson::DateTime::from_chrono(Utc::now() + chrono::Duration::days(1));
+        crate::services::api_key_mutation_service::update_one(
+            &f.db,
+            doc! {"_id":old_id},
+            doc! {"$set":{"created_at":pair}},
+            None,
+        )
         .await
         .unwrap();
-    consent_service::grant_consent_with_services(
-        &f.db,
-        &f.user,
-        &f.client.id,
-        "openid proxy",
-        Some(vec![f.service.clone()]),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        read(send(headers(&f), 2).await, StatusCode::CONFLICT).await,
-        json!({"error":"key_ended"})
-    );
-    let mut fresh = headers(&f);
-    fresh.insert("idempotency-key", "fresh".parse().unwrap());
-    let new = read(send(fresh, 1).await, StatusCode::CREATED).await;
-    for cleanup in [false, true] {
-        if cleanup {
-            keys::clean_withdrawn(&f.db, &mut String::new())
-                .await
-                .unwrap();
-        }
-        use crate::services::key_service::validate_api_key;
-        assert!(
-            validate_api_key(&f.db, old["key"].as_str().unwrap())
-                .await
-                .is_err()
-        );
-        validate_api_key(&f.db, new["key"].as_str().unwrap())
+        consent_service::revoke_consent(&f.db, &f.user, &f.client.id)
             .await
             .unwrap();
+        consent_service::grant_consent_with_services(
+            &f.db,
+            &f.user,
+            &f.client.id,
+            "openid proxy",
+            Some(vec![f.service.clone()]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read(send(headers(&f), 2).await, StatusCode::CONFLICT).await,
+            json!({"error":"key_ended"})
+        );
+        let app_cutoff = mongodb::bson::DateTime::from_chrono(
+            pair.to_chrono() + chrono::Duration::hours(if app_later { 1 } else { -1 }),
+        );
+        f.db.collection::<OauthClient>(CLIENTS)
+            .update_one(
+                doc! {"_id":&f.client.id},
+                doc! {"$set":{"client_keys_revoked_at":app_cutoff}},
+            )
+            .await
+            .unwrap();
+        let mut fresh = headers(&f);
+        fresh.insert("idempotency-key", "fresh".parse().unwrap());
+        let new = read(send(fresh, 1).await, StatusCode::CREATED).await;
+        let id = new["key_id"].as_str().unwrap();
+        let key = f.row(id).await;
+        assert_eq!(
+            key.created_at,
+            pair.max(app_cutoff).to_chrono() + chrono::Duration::milliseconds(1)
+        );
+        assert!(key.issued_at() < pair.to_chrono());
+        assert_eq!(key.updated_at, Some(key.issued_at()));
+        assert_eq!(
+            key.expires_at,
+            Some(key.issued_at() + chrono::Duration::days(30))
+        );
+
+        let source_time = if app_later {
+            let later =
+                mongodb::bson::DateTime::from_chrono(key.created_at + chrono::Duration::hours(1));
+            crate::services::api_key_mutation_service::update_one(
+                &f.db,
+                doc! {"_id":id},
+                doc! {"$set":{"created_at":later}},
+                None,
+            )
+            .await
+            .unwrap();
+            later.to_chrono()
+        } else {
+            key.created_at
+        };
+        let renew = format!("/oauth/client-keys/{id}/renew");
+        let next = read(
+            http(&app, "POST", &renew, headers(&f), json!({"attempt":1})).await,
+            StatusCode::CREATED,
+        )
+        .await;
+        let successor = f.row(next["key_id"].as_str().unwrap()).await;
+        assert_eq!(successor.created_at, source_time);
+        assert_eq!(successor.updated_at, Some(successor.issued_at()));
+        assert_eq!(
+            successor.expires_at,
+            Some(successor.issued_at() + chrono::Duration::days(30))
+        );
+        assert_eq!(
+            f.row(id).await.client_ownership.unwrap().confirmed_at,
+            Some(successor.issued_at())
+        );
+        for cleanup in [false, true] {
+            if cleanup {
+                keys::clean_withdrawn(&f.db, &mut String::new())
+                    .await
+                    .unwrap();
+            }
+            use crate::services::key_service::validate_api_key;
+            assert_eq!(f.row(old_id).await.is_active, !cleanup);
+            assert!(
+                validate_api_key(&f.db, old["key"].as_str().unwrap())
+                    .await
+                    .is_err()
+            );
+            validate_api_key(&f.db, new["key"].as_str().unwrap())
+                .await
+                .unwrap();
+            validate_api_key(&f.db, next["key"].as_str().unwrap())
+                .await
+                .unwrap();
+            let confirmed = f
+                .row(&successor.id)
+                .await
+                .client_ownership
+                .unwrap()
+                .confirmed_at
+                .unwrap();
+            assert!(confirmed < pair.to_chrono());
+            assert_eq!(
+                f.row(id).await.expires_at,
+                Some(confirmed + chrono::Duration::minutes(10))
+            );
+        }
+        f.db.drop().await.unwrap();
     }
-    f.db.drop().await.unwrap();
 }
 
 #[tokio::test]

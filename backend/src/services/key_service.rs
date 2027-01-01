@@ -544,7 +544,7 @@ pub(crate) async fn create_api_key_with_security_class_and_id(
     purpose: ApiKeyPurpose,
     scheduled_write_enabled: bool,
     initial_scopes: crate::models::agent_operation_scope::OperationScopes,
-    client_ownership: Option<crate::models::api_key::ClientOwnership>,
+    mut client_ownership: Option<crate::models::api_key::ClientOwnership>,
     mut session: Option<&mut mongodb::ClientSession>,
 ) -> AppResult<CreatedApiKey> {
     require_ordinary_purpose(purpose)?;
@@ -667,10 +667,15 @@ pub(crate) async fn create_api_key_with_security_class_and_id(
         None => Uuid::new_v4().to_string(),
     };
     let now = Utc::now();
-    let expiry = if client_ownership.is_some() {
-        NewKeyExpiry::At(now + client_keys::LIFETIME)
+    let (created_at, expiry) = if let Some(own) = &mut client_ownership {
+        let tx = session
+            .as_deref_mut()
+            .ok_or_else(|| AppError::Internal("Client key needs a transaction".into()))?;
+        let created = client_keys::creation_time(db, tx, &own.client_id, user_id, now).await?;
+        own.issued_at = (created != now).then_some(now);
+        (created, NewKeyExpiry::At(now + client_keys::LIFETIME))
     } else {
-        expires_at.into()
+        (now, expires_at.into())
     };
     let expires_at = expiry.resolve_for_storage(now)?;
 
@@ -685,7 +690,7 @@ pub(crate) async fn create_api_key_with_security_class_and_id(
         last_used_at: None,
         expires_at,
         is_active: true,
-        created_at: now,
+        created_at,
         rotation_predecessor_id: None,
         client_ownership,
         machine_external_grants_present: false,
@@ -724,7 +729,7 @@ pub(crate) async fn create_api_key_with_security_class_and_id(
         key_prefix: prefix,
         full_key,
         scopes: scopes.to_string(),
-        created_at: now,
+        created_at,
         expires_at,
         rotation_predecessor_id: None,
         state_version: 1,
@@ -826,7 +831,7 @@ pub async fn list_api_keys(db: &mongodb::Database, user_id: &str) -> AppResult<V
         .try_collect()
         .await?;
 
-    client_keys::retain_current(db, &mut keys).await?;
+    client_keys::retain_current(db, &mut keys, None).await?;
     Ok(keys)
 }
 

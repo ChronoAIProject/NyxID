@@ -3758,15 +3758,19 @@ async fn fence_rule_memberships_in_session(
         .filter(|id| !previous.contains(id))
         .collect();
     if !new_ids.is_empty() {
-        let count = keys
-            .count_documents(
+        let mut cursor = keys
+            .find(
                 doc! {"_id": {"$in": &new_ids}, "user_id": owner, "is_active": true,
                 "purpose": {"$nin": ["public_nyxbot", "shared_entry_transport"]},
                 "$or": [{"expires_at": null}, {"expires_at": {"$gt": bson::DateTime::now()}}]},
             )
+            .projection(doc! {"user_id":1,"client_ownership.client_id":1})
             .session(&mut *session)
             .await?;
-        if count != new_ids.len() as u64 {
+        let mut selected = crate::db::read_documents(&mut cursor, session).await?;
+        crate::services::key_service::client_keys::retain_current(db, &mut selected, Some(session))
+            .await?;
+        if selected.len() != new_ids.len() {
             return Err(AppError::ValidationError(
                 "Approval rules can only be limited to your own active API keys".into(),
             ));

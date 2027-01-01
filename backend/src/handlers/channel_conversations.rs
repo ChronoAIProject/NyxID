@@ -197,12 +197,14 @@ pub(crate) async fn resolve_conversation_owner(
 /// Load an ApiKey by id without scoping it to a particular user_id.
 /// Used to cross-check ownership during conversation creation.
 async fn load_api_key_any_owner(state: &AppState, key_id: &str) -> AppResult<ApiKey> {
-    state
+    let key = state
         .db
         .collection::<ApiKey>(API_KEYS)
         .find_one(doc! { "_id": key_id, "is_active": true })
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("API key not found: {key_id}")))
+        .ok_or_else(|| AppError::NotFound(format!("API key not found: {key_id}")))?;
+    crate::services::key_service::client_keys::require_current(&state.db, &key).await?;
+    Ok(key)
 }
 
 /// Return `value` unchanged if non-empty, otherwise return `default`.

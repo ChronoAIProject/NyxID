@@ -615,7 +615,7 @@ async fn enrich_api_keys_batch(
             }
         }
         let mut successors = state.db.collection::<Document>(API_KEYS)
-            .find(doc!{"client_ownership.slot":{"$in":slots},"client_ownership.confirmed_at":{"$ne":null}})
+            .find(doc!{"client_ownership.slot":{"$type":"string","$in":slots},"client_ownership.confirmed_at":{"$ne":null}})
             .projection(doc!{"client_ownership.slot":1}).await?;
         while let Some(row) = successors.try_next().await? {
             if let Ok(slot) = row

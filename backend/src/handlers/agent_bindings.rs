@@ -60,6 +60,7 @@ async fn resolve_binding_owner(
             "you do not have permission to modify bindings on this API key".to_string(),
         ));
     }
+    crate::services::key_service::client_keys::require_current(&state.db, &key).await?;
     Ok(BindingOwnerAccess {
         user_id: key.user_id,
         access,

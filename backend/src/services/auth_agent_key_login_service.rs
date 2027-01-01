@@ -1059,6 +1059,7 @@ pub async fn self_metadata(
         .find_one(doc! {"_id": key_id, "is_active": true})
         .await?
         .ok_or(AppError::AgentKeyLoginKeyIneligible)?;
+    crate::services::key_service::client_keys::require_current(db, &parent).await?;
     Ok((key_summary(db, &parent, false).await?, child))
 }
 

@@ -11,7 +11,8 @@ pub(crate) async fn cutoff(
     client: &str,
     user: Option<&str>,
 ) -> AppResult<bson::DateTime> {
-    let mut filter = doc! {"is_active":true,"client_ownership.client_id":client};
+    let mut filter =
+        doc! {"is_active":true,"client_ownership.client_id":{"$eq":client,"$type":"string"}};
     if let Some(user) = user {
         filter.insert("user_id", user);
     }
@@ -27,6 +28,42 @@ pub(crate) async fn cutoff(
         Some(row) => Ok(now.max(*row.get_datetime("created_at").map_err(|_| inconsistent())?)),
         None => Ok(now),
     }
+}
+
+pub(in crate::services::key_service) async fn creation_time(
+    db: &Database,
+    tx: &mut ClientSession,
+    client: &str,
+    user: &str,
+    mut floor: DateTime<Utc>,
+) -> AppResult<DateTime<Utc>> {
+    for (collection, id) in [
+        (CLIENTS, client.to_owned()),
+        (
+            consent_service::REVOCATION_FENCES,
+            format!("{user}:{client}"),
+        ),
+    ] {
+        let row = db
+            .collection::<Document>(collection)
+            .find_one(doc! {"_id":id})
+            .projection(doc! {"client_keys_revoked_at":1})
+            .session(&mut *tx)
+            .await?;
+        if let Some(value) = row
+            .as_ref()
+            .and_then(|row| row.get("client_keys_revoked_at"))
+        {
+            let at = value.as_datetime().ok_or_else(inconsistent)?;
+            let next = at
+                .timestamp_millis()
+                .checked_add(1)
+                .and_then(DateTime::<Utc>::from_timestamp_millis)
+                .ok_or_else(inconsistent)?;
+            floor = floor.max(next);
+        }
+    }
+    Ok(floor)
 }
 
 /// Join by primary key in a single read. A regrant replaces the consent,
@@ -52,18 +89,48 @@ fn status(mut stages: Vec<Document>) -> Vec<Document> {
     stages
 }
 
+pub(crate) trait KeyRow {
+    fn app_identity(&self) -> AppResult<Option<(&str, &str, &str)>>;
+}
+
+impl KeyRow for ApiKey {
+    fn app_identity(&self) -> AppResult<Option<(&str, &str, &str)>> {
+        Ok(self.client_ownership.as_ref().map(|app| {
+            (
+                self.id.as_str(),
+                self.user_id.as_str(),
+                app.client_id.as_str(),
+            )
+        }))
+    }
+}
+
+impl KeyRow for Document {
+    fn app_identity(&self) -> AppResult<Option<(&str, &str, &str)>> {
+        if matches!(self.get("client_ownership"), None | Some(bson::Bson::Null)) {
+            return Ok(None);
+        }
+        Ok(Some((
+            self.get_str("_id").map_err(|_| inconsistent())?,
+            self.get_str("user_id").map_err(|_| inconsistent())?,
+            self.get_document("client_ownership")
+                .and_then(|own| own.get_str("client_id"))
+                .map_err(|_| inconsistent())?,
+        )))
+    }
+}
+
 pub(crate) async fn allowed(
     db: &Database,
-    key: &ApiKey,
+    key: &impl KeyRow,
     tx: Option<&mut ClientSession>,
 ) -> AppResult<bool> {
-    let Some(own) = &key.client_ownership else {
+    let Some((id, owner, client)) = key.app_identity()? else {
         return Ok(true);
     };
     let query = db.collection::<Document>(API_KEYS);
     let read = query.aggregate(status(vec![
-        doc! {"$match":{"_id":&key.id,"user_id":&key.user_id,
-        "client_ownership.client_id":&own.client_id}},
+        doc! {"$match":{"_id":id,"user_id":owner,"client_ownership.client_id":client}},
     ]));
     let row = match tx {
         Some(tx) => read.session(&mut *tx).await?.next(tx).await.transpose()?,
@@ -72,36 +139,64 @@ pub(crate) async fn allowed(
     Ok(row.is_some_and(|r| matches!(r.get_bool("allowed"), Ok(true))))
 }
 
-pub(crate) async fn require_current(db: &Database, key: &ApiKey) -> AppResult<()> {
+pub(crate) async fn require_current(db: &Database, key: &impl KeyRow) -> AppResult<()> {
     if !allowed(db, key, None).await? {
         return Err(AppError::Unauthorized("Invalid API key".into()));
     }
     Ok(())
 }
 
-pub(in crate::services::key_service) async fn retain_current(
+pub(crate) async fn fence_current(
     db: &Database,
-    keys: &mut Vec<ApiKey>,
+    tx: &mut ClientSession,
+    filter: Document,
+    update: Document,
+) -> AppResult<bool> {
+    let Some(key) = db
+        .collection::<Document>(API_KEYS)
+        .find_one_and_update(filter, update)
+        .projection(doc! {"user_id":1, "client_ownership.client_id":1})
+        .session(&mut *tx)
+        .await?
+    else {
+        return Ok(false);
+    };
+    allowed(db, &key, Some(tx)).await
+}
+
+pub(crate) async fn retain_current(
+    db: &Database,
+    keys: &mut Vec<impl KeyRow>,
+    tx: Option<&mut ClientSession>,
 ) -> AppResult<()> {
-    let ids: Vec<_> = keys
-        .iter()
-        .filter(|k| k.client_ownership.is_some())
-        .map(|k| &k.id)
-        .collect();
+    let mut ids = Vec::new();
+    for key in keys.iter() {
+        if let Some((id, _, _)) = key.app_identity()? {
+            ids.push(id);
+        }
+    }
     if ids.is_empty() {
         return Ok(());
     }
-    let mut rows = db
-        .collection::<Document>(API_KEYS)
-        .aggregate(status(vec![doc! {"$match":{"_id":{"$in":ids}}}]))
-        .await?;
+    let collection = db.collection::<Document>(API_KEYS);
+    let read = collection.aggregate(status(vec![doc! {"$match":{"_id":{"$in":ids}}}]));
+    let rows = match tx {
+        Some(tx) => {
+            let mut cursor = read.session(&mut *tx).await?;
+            crate::db::read_documents(&mut cursor, tx).await?
+        }
+        None => read.await?.try_collect().await?,
+    };
     let mut keep = std::collections::HashSet::new();
-    while let Some(row) = rows.try_next().await? {
+    for row in &rows {
         if matches!(row.get_bool("allowed"), Ok(true)) {
-            keep.insert(row.get_str("_id").map_err(|_| inconsistent())?.to_owned());
+            keep.insert(row.get_str("_id").map_err(|_| inconsistent())?);
         }
     }
-    keys.retain(|k| k.client_ownership.is_none() || keep.contains(&k.id));
+    keys.retain(|k| {
+        k.app_identity()
+            .is_ok_and(|app| app.is_none_or(|(id, _, _)| keep.contains(id)))
+    });
     Ok(())
 }
 

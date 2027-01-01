@@ -219,14 +219,14 @@ async fn validate_bound(
     }) {
         return Err(not_found());
     }
-    if db
+    let key = db
         .collection::<bson::Document>("api_keys")
-        .find_one(doc! {"_id":&channel.route_api_key_id,
-        "user_id":&bot.user_id,"is_active":true})
+        .find_one(doc! {"_id":&channel.route_api_key_id, "user_id":&bot.user_id,"is_active":true})
+        .projection(doc! {"user_id":1,"client_ownership.client_id":1})
         .session(&mut *session)
         .await?
-        .is_none()
-    {
+        .ok_or_else(not_found)?;
+    if !crate::services::key_service::client_keys::allowed(db, &key, Some(&mut *session)).await? {
         return Err(not_found());
     }
     let agent = db

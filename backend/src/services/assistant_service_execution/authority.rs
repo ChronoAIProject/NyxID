@@ -207,6 +207,7 @@ fn projection_for_service<'a>(
                 None,
             ),
         };
+        crate::services::key_service::client_keys::require_current(db, &key).await?;
         if key.expires_at.is_some_and(|at| at <= Utc::now()) {
             return Err(AppError::Forbidden("Assistant credential expired".into()));
         }

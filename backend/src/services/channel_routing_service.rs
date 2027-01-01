@@ -187,6 +187,11 @@ pub async fn resolve_agent(
         })
         .await?;
 
+    if let Some(key) = &api_key
+        && !crate::services::key_service::client_keys::allowed(db, key, None).await?
+    {
+        return Ok(None);
+    }
     let callback_url = match api_key
         .filter(|key| ensure_route_agent(key, owner_id).is_ok())
         .and_then(|k| k.callback_url)
@@ -425,15 +430,14 @@ pub(crate) async fn fence_route_key(
     key_id: &str,
     session: &mut mongodb::ClientSession,
 ) -> AppResult<()> {
-    let fenced = db
-        .collection::<bson::Document>(API_KEYS)
-        .update_one(
-            doc! {"_id": key_id, "is_active": true},
-            doc! {"$inc": {"route_binding_revision": 1_i64}},
-        )
-        .session(&mut *session)
-        .await?;
-    if fenced.matched_count != 1 {
+    if !crate::services::key_service::client_keys::fence_current(
+        db,
+        session,
+        doc! {"_id": key_id, "is_active": true},
+        doc! {"$inc": {"route_binding_revision": 1_i64}},
+    )
+    .await?
+    {
         return Err(AppError::Conflict(
             "Route agent key is no longer active".into(),
         ));
@@ -715,6 +719,7 @@ pub(crate) async fn update_conversation_with_guest_key(
             .find_one(doc! {"_id": agent_api_key_id.unwrap_or(&current.agent_api_key_id)})
             .await?
             .ok_or_else(|| AppError::NotFound("Route agent key is unavailable".into()))?;
+        crate::services::key_service::client_keys::require_current(db, &key).await?;
         ensure_route_agent(&key, user_id)?;
     }
     let mut set_doc = doc! {

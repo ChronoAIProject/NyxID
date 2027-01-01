@@ -859,7 +859,9 @@ async fn binding(
         .find_one(doc! {"_id":key,"user_id":&context.actor,"is_active":true})
         .await?
         .ok_or_else(refused)?;
-    if live_key.expires_at.is_some_and(|end| end <= Utc::now()) {
+    if live_key.expires_at.is_some_and(|end| end <= Utc::now())
+        || !crate::services::key_service::client_keys::allowed(db, &live_key, None).await?
+    {
         return Err(refused());
     }
     let live_access = super::org_agent_service::resolve_credential_access(db, &live_key).await?;

@@ -19,6 +19,84 @@ pub(crate) struct Fixture {
     pub old: CreatedApiKey,
 }
 
+async fn test_client(db: &Database, user: &str, services: Vec<String>) -> (OauthClient, String) {
+    let (mut client, secret) = crate::services::oauth_client_service::create_client(
+        db,
+        "Test app",
+        &[],
+        "confidential",
+        user,
+        "",
+        "openid proxy",
+        Default::default(),
+        false,
+        None,
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    client.client_key_renewal_enabled = true;
+    db.collection::<OauthClient>(CLIENTS)
+        .replace_one(doc! {"_id":&client.id}, &client)
+        .await
+        .unwrap();
+    consent_service::grant_consent_with_services(
+        db,
+        user,
+        &client.id,
+        "openid proxy",
+        Some(services),
+    )
+    .await
+    .unwrap();
+    (client, secret.unwrap())
+}
+
+async fn attach_client(db: &Database, key: &str, client: &OauthClient) {
+    let ownership = ClientOwnership {
+        client_id: client.id.clone(),
+        slot: Uuid::new_v4().to_string(),
+        attempt: 1,
+        predecessor_id: None,
+        idempotency_hash: hash_token("initial"),
+        confirmed_at: Some(now()),
+        issued_at: None,
+        retire_at: None,
+        ended_at: None,
+    };
+    key_mutations::update_one(
+        db,
+        doc! {"_id":key},
+        doc! {"$set":{"client_ownership":bson::to_document(&ownership).unwrap()}},
+        None,
+    )
+    .await
+    .unwrap();
+}
+
+pub(crate) async fn bind_client(
+    db: &Database,
+    user: &str,
+    key: &str,
+    services: Vec<String>,
+) -> String {
+    let (client, _) = test_client(db, user, services.clone()).await;
+    key_mutations::update_one(
+        db,
+        doc! {"_id":key,"user_id":user},
+        doc! {"$set":{
+            "scopes":"proxy read","allow_all_services":false,"allowed_service_ids":services,
+            "allow_all_nodes":false,"expires_at":bson::DateTime::from_chrono(now()+LIFETIME)
+        }},
+        None,
+    )
+    .await
+    .unwrap();
+    attach_client(db, key, &client).await;
+    client.id
+}
+
 impl Fixture {
     pub async fn new() -> Self {
         init_test_audit_chain_hmac_key();
@@ -35,36 +113,7 @@ impl Fixture {
             ))
             .await
             .unwrap();
-        let (mut client, secret) = crate::services::oauth_client_service::create_client(
-            &db,
-            "Test app",
-            &[],
-            "confidential",
-            &user,
-            "",
-            "openid proxy",
-            Default::default(),
-            false,
-            None,
-            None,
-            &[],
-        )
-        .await
-        .unwrap();
-        client.client_key_renewal_enabled = true;
-        db.collection::<OauthClient>(CLIENTS)
-            .replace_one(doc! {"_id":&client.id}, &client)
-            .await
-            .unwrap();
-        consent_service::grant_consent_with_services(
-            &db,
-            &user,
-            &client.id,
-            "openid proxy",
-            Some(vec![service.clone()]),
-        )
-        .await
-        .unwrap();
+        let (client, secret) = test_client(&db, &user, vec![service.clone()]).await;
         let old = create_api_key(
             &db,
             &user,
@@ -84,31 +133,14 @@ impl Fixture {
         )
         .await
         .unwrap();
-        let ownership = ClientOwnership {
-            client_id: client.id.clone(),
-            slot: Uuid::new_v4().to_string(),
-            attempt: 1,
-            predecessor_id: None,
-            idempotency_hash: hash_token("initial"),
-            confirmed_at: Some(now()),
-            retire_at: None,
-            ended_at: None,
-        };
-        key_mutations::update_one(
-            &db,
-            doc! {"_id":&old.id},
-            doc! {"$set":{"client_ownership":bson::to_document(&ownership).unwrap()}},
-            None,
-        )
-        .await
-        .unwrap();
+        attach_client(&db, &old.id, &client).await;
         Self {
             db,
             user,
             client,
             service,
             old,
-            secret: secret.unwrap(),
+            secret,
         }
     }
 
@@ -123,7 +155,7 @@ impl Fixture {
         })
         .await
     }
-    async fn row(&self, id: &str) -> ApiKey {
+    pub(crate) async fn row(&self, id: &str) -> ApiKey {
         self.db
             .collection::<ApiKey>(API_KEYS)
             .find_one(doc! {"_id":id})
@@ -971,6 +1003,71 @@ async fn regrant_cannot_revive_parent_child_or_pending_attempt_before_cleanup() 
     assert!(ownership(&f.row(&id).await).unwrap().confirmed_at.is_none());
     clean_withdrawn(&f.db, &mut String::new()).await.unwrap();
     assert_overlap_ended(&f, &id).await;
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn cleanup_restarts_and_revisits_a_failed_transaction_after_a_full_live_page() {
+    let f = Fixture::new().await;
+    let (next, _) = issued(f.renew(1).await);
+    let mut ids = [f.old.id.clone(), next];
+    ids.sort();
+    consent_service::revoke_consent(&f.db, &f.user, &f.client.id)
+        .await
+        .unwrap();
+    consent_service::grant_consent_with_services(
+        &f.db,
+        &f.user,
+        &f.client.id,
+        "openid proxy",
+        Some(vec![f.service.clone()]),
+    )
+    .await
+    .unwrap();
+    let mut key = f.row(&f.old.id).await;
+    key.created_at = now() + Duration::minutes(1);
+    let mut batch = Vec::new();
+    for i in 0..64 {
+        key.id = format!("!{i:02}");
+        key.key_hash = hash_token(&key.id);
+        key.client_ownership.as_mut().unwrap().slot = Uuid::new_v4().to_string();
+        batch.push(key.clone());
+    }
+    f.db.collection::<ApiKey>(API_KEYS)
+        .insert_many(batch)
+        .await
+        .unwrap();
+    let mut after = String::new();
+    clean_withdrawn(&f.db, &mut after).await.unwrap();
+    assert_eq!(after, "!63");
+    f.active(66).await;
+
+    let mut restarted = String::new();
+    clean_withdrawn(&f.db, &mut restarted).await.unwrap();
+    assert_eq!(restarted, after);
+    f.db.run_command(doc! {"collMod":API_KEYS,"validator":{"$or":[
+        {"_id":{"$ne":&ids[0]}},{"client_ownership.ended_at":null}
+    ]}})
+    .await
+    .unwrap();
+    assert!(clean_withdrawn(&f.db, &mut restarted).await.is_err());
+    assert_eq!(restarted, ids[0]);
+    f.active(66).await;
+    clean_withdrawn(&f.db, &mut restarted).await.unwrap();
+    assert!(restarted.is_empty());
+    assert!(!f.row(&ids[1]).await.is_active);
+    let pending = f.row(&ids[0]).await;
+    assert!(pending.is_active);
+    assert!(!allowed(&f.db, &pending, None).await.unwrap());
+
+    f.db.run_command(doc! {"collMod":API_KEYS,"validator":{}})
+        .await
+        .unwrap();
+    clean_withdrawn(&f.db, &mut restarted).await.unwrap();
+    clean_withdrawn(&f.db, &mut restarted).await.unwrap();
+    assert!(!f.row(&ids[0]).await.is_active);
+    assert!(restarted.is_empty());
+    f.active(64).await;
     f.db.drop().await.unwrap();
 }
 

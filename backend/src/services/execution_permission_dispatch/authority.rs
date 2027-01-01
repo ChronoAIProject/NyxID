@@ -158,12 +158,17 @@ impl Snapshot {
             ("user_api_keys", doc! {"_id":{"$in":credentials}}),
         ];
         let mut rows = futures::future::try_join_all(specs.map(|spec| read_rows(db, spec))).await?;
-        let actor = rows
+        let key_row = rows
             .iter()
             .find(|(name, _, _)| *name == "api_keys")
             .and_then(|(_, _, rows)| rows.first())
-            .and_then(|key| key.get_str("user_id").ok())
-            .ok_or_else(refused)?
+            .ok_or_else(refused)?;
+        if !crate::services::key_service::client_keys::allowed(db, key_row, None).await? {
+            return Err(refused());
+        }
+        let actor = key_row
+            .get_str("user_id")
+            .map_err(|_| refused())?
             .to_owned();
         if let Some(credential) = credential {
             let filter = doc! {"_id":credential,"api_key_id":key,"user_id":&actor};
@@ -263,6 +268,16 @@ impl Snapshot {
             let rows = crate::db::read_documents(&mut cursor, session).await?;
             if *collection == "api_key_credentials" {
                 require_live_credential(&rows)?;
+            }
+            if *collection == "api_keys"
+                && !crate::services::key_service::client_keys::allowed(
+                    db,
+                    rows.first().ok_or_else(refused)?,
+                    Some(&mut *session),
+                )
+                .await?
+            {
+                return Err(refused());
             }
             if &rows != expected {
                 return Err(refused());

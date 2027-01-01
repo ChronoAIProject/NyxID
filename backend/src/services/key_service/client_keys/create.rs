@@ -64,6 +64,7 @@ impl Creation {
             predecessor_id: None,
             idempotency_hash: self.hash.clone(),
             confirmed_at: None,
+            issued_at: None,
             retire_at: None,
             ended_at: None,
         };
@@ -109,15 +110,6 @@ impl Creation {
             .session(&mut *tx)
             .await?
             .ok_or_else(inconsistent)?;
-        // A same-millisecond regrant or a slow clock cannot issue a key
-        // that is already on the withdrawn side of the cutoff.
-        if pending
-            .as_ref()
-            .is_none_or(|old| key.created_at < old.created_at)
-            && !allowed(db, &key, Some(&mut *tx)).await?
-        {
-            return Err(inconsistent());
-        }
         audit(
             db,
             tx,

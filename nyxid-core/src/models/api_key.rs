@@ -28,6 +28,12 @@ pub struct ClientOwnership {
     pub idempotency_hash: String,
     #[serde(default, with = "bson_datetime::optional")]
     pub confirmed_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        with = "bson_datetime::optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub issued_at: Option<DateTime<Utc>>,
     /// Only predecessors in the overlap have a retirement deadline.
     #[serde(
         default,
@@ -154,6 +160,15 @@ pub struct ApiKey {
     /// the key with this false and enables it only after every grant is stored.
     #[serde(default)]
     pub scheduled_write_enabled: bool,
+}
+
+impl ApiKey {
+    pub fn issued_at(&self) -> DateTime<Utc> {
+        self.client_ownership
+            .as_ref()
+            .and_then(|app| app.issued_at)
+            .unwrap_or(self.created_at)
+    }
 }
 
 fn default_true() -> bool {
