@@ -621,6 +621,46 @@ async fn admission_commands_mcp() {
     Box::pin(admission_case(Route::Mcp, 28)).await;
 }
 
+fn verify_permission_reads(observed: &Commands, first: bool) {
+    assert!(observed.sent && observed.pending.is_empty());
+    // This single-price fixture starts at 167 reads, then 155 per repeat.
+    assert!(
+        observed.read_count() <= if first { 159 } else { 147 },
+        "{observed:?}"
+    );
+    let ops = &observed.started;
+    let at = |name: &str| {
+        ops.iter()
+            .position(|(_, cmd)| cmd == name)
+            .unwrap_or_else(|| panic!("missing {name}: {observed:?}"))
+    };
+    let start = at("find service_endpoints") + 1;
+    let end = at("find approval_grants") + 1;
+    let end = end
+        + ops[end..]
+            .iter()
+            .position(|(_, cmd)| cmd == "find assistant_conversations")
+            .unwrap();
+    assert!(end + 1 - start <= 16, "permission admission: {observed:?}");
+    let drain = ops
+        .iter()
+        .rposition(|(_, cmd)| cmd == "aggregate users")
+        .unwrap();
+    assert!(
+        drain > at("update usage_meter") && ops.len() - drain <= 7,
+        "permission drain: {observed:?}"
+    );
+    for block in [&ops[start..end], &ops[drain..]] {
+        for expected in [
+            "find security_replicas",
+            "find security_rollouts",
+            "find feature_flag_overrides",
+        ] {
+            assert!(block.iter().any(|(_, cmd)| cmd == expected), "{observed:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn admission_commands_live_platform_model() {
     Box::pin(platform_model_case(None)).await;
@@ -961,6 +1001,9 @@ async fn platform_model_case(change: Option<ModelChange>) {
                 .any(|(_, command)| command == required),
             "{required}"
         );
+    }
+    for (index, request) in std::iter::once(&observed).chain(&repeats).enumerate() {
+        verify_permission_reads(request, index == 0);
     }
     // Authentication through the final send guards, including both consent
     // and owner route persistence. Pool scheduling can vary the depth.
