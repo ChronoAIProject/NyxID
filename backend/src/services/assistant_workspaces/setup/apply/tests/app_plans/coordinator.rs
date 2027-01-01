@@ -1303,3 +1303,5 @@ async fn stop_after_an_older_worker_retries_a_refused_appointment_is_uncertain()
         "unknown"
     );
 }
+
+mod workspace_agent;

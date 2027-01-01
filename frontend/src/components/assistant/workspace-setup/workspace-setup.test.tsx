@@ -1579,6 +1579,46 @@ it("offers Only me even when the department choice is unavailable", async () => 
   expect(writes[1]?.data.confirm_hire_access).toBe(true);
 });
 
+function workspaceAgent(name: string | null, payer: string) {
+  const base = appointment();
+  const agent = { ref: "chief", kind: "workspace_agent", id: "agt_00000000000000000000000003", job: "Coordinate the team" };
+  return proposal.parse({
+    ...base, plan: { ...base.plan, agents: [agent] },
+    agents: [{ ...agent, name, payer, appointment: { replaces: "NyxBot" },
+      ready: true, assigners: [], existing: empty, added: empty }],
+  });
+}
+
+it.each([
+  ["en", "Workspace agent", "Planner replaces NyxBot as coordinator and can read all work in this workspace.", "Its owner"],
+  ["zh-CN", "工作区智能体", "Planner 将接替 NyxBot 担任协调员，并可查看此工作区的所有工作。", "智能体的所有者"],
+  ["zh-TW", "工作區代理程式", "Planner 將接替 NyxBot 擔任協調員，並可檢視此工作區的所有工作。", "代理程式的擁有者"],
+] as const)("reviews the workspace agent and payer in %s", async (locale, label, replacement, payer) => {
+  current = workspaceAgent("Planner", "agent_owner");
+  try {
+    await appI18n.changeLanguage(locale);
+    mount();
+    expect(await screen.findByText(replacement)).toBeVisible();
+    expect(screen.getByText(text => text.includes(label))).toBeVisible();
+    expect(screen.getByText(text => text.includes(payer))).toBeVisible();
+    expect(screen.getByText("Coordinate the team")).toBeVisible();
+    expect(writes).toHaveLength(0);
+  } finally {
+    await act(async () => { await appI18n.changeLanguage("en"); });
+  }
+});
+
+it("identifies an unnamed workspace agent without offering or claiming new grants", async () => {
+  current = workspaceAgent(null, owner);
+  const u = mount();
+  const appoint = await screen.findByRole("button", { name: "Appoint coordinator" });
+  expect(screen.getByText(/agt_00000000000000000000000003 replaces NyxBot/)).toBeVisible();
+  expect(screen.getByText("Who pays · You")).toBeVisible();
+  expect(screen.queryByText(/create work|assign work|Existing access|Requested access|Share and appoint|Edit access/i)).toBeNull();
+  await u.click(appoint);
+  expect(writes).toEqual([{ path: "/" + id + "/create", data: { version: 1, digest: "server-1", confirm_team: true, confirm_coordinator: true, start_goal: false } }]);
+});
+
 function appointment(existing = false) {
   const base = hiring();
   const agent = {
