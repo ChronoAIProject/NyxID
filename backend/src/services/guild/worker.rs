@@ -449,8 +449,11 @@ fn completed_organization_turn(row: &Run) -> bool {
 }
 
 fn delivery_expired(row: &Run) -> bool {
-    row.delivery_wait_at
-        .is_some_and(|at| Utc::now() - at.to_chrono() >= chrono::TimeDelta::hours(24))
+    row.delivery_deadline
+        .is_some_and(|at| at <= DateTime::now())
+        || row
+            .delivery_wait_at
+            .is_some_and(|at| Utc::now() - at.to_chrono() >= chrono::TimeDelta::hours(24))
 }
 
 // Keep the lease and parent-return checks in step with expired(). Both

@@ -3585,23 +3585,35 @@ On drain release the local leases. After a crash the usual lease expiry
 allows a new epoch to confirm the same remote claim. Never restart a
 turn or reconstruct a submission from this wait.
 
-A person can start a failed part again. A higher-revision move to an
-open state retires the earlier end and its receipt in the signed event
-transaction. The part can receive messages again and appears in contacts
-under the usual checks. A later end has its own revision and supersedes
-an earlier pending or leased end even if it arrives before the restart.
-An earlier or repeated move cannot close the part again.
+A person can start a failed part again. Require
+[fleet support](../SECURITY_ROLLOUT_READINESS.md) for
+`assistant:workspace-part-revisions-v1` before replacing an end or changing
+how a parent waits for it. During overlap retain the first end. On the next
+authorized read include earlier parts consumed by an older worker, even if
+it already acknowledged the later events.
 
-The part rejoins the current round of a waiting parent, even if an interim
-turn has already seen the failure. A running parent with a synthesis round
-left waits for the new result when its turn settles. A restart leaves a
-sealed submission or an ended run alone. If a waiting parent reads a
-marked part as open, it schedules one durable delivery to check the part
-again. Delivery keeps the part open or records its new end.
+For each linked part accept only a higher revision from a signed move,
+an authorized read, a recheck or the list returned during reconciliation.
+Replace the previous status, pending delivery and end receipt together.
+An open part can receive messages and appears in contacts again under
+the usual checks. Keep an end ahead of deferred messages, behind any
+reserved input. When synthesis discovers an open part, save one
+boundary-only update for delivery to recheck. Further changes arrive by push.
 
-After an open-parts refusal, submission waits on the latest move of every
-tracked part. An organization records the last end revision that advanced
-its delivery window for each part separately from the set it tracks.
+Record each presented end revision on its link in the same transaction
+that admits the synthesis turn. Count a result accepted through live steering
+too. A later round can include new messages without repeating that result.
+A reopened part rejoins the current round under the parent's current
+authorization, including after key rotation and across a question pause.
+Serialize this change with admission and sealing on the held run. Submit
+only after every part has ended and the latest results have been presented.
+Preserve an already sealed submission through replay. An ended run stays
+ended. The round and start limits still apply.
+
+After an open-parts refusal, keep each listed open revision. Only a later
+end satisfies that wait. Waiting spends no submission attempt. For an
+organization, count each new end once toward the 24-hour delivery window.
+An absolute five-day limit bounds delivery across those extensions.
 
 A new worker schedules parents waiting for parts and later rounds
 (from round two) on `synthesis_due_at`, clearing `due_at` atomically.

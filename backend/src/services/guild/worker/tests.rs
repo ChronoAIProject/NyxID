@@ -621,6 +621,9 @@ impl Remote {
             if !query.contains("cursor=parts") {
                 return Json(json!({"items":[],"next_cursor":"parts"})).into_response();
             }
+            if let Some(page) = self.ask_data.lock().unwrap().get(&format!("{path}/parts")) {
+                return Json(page.clone()).into_response();
+            }
             let mut child = work();
             child["id"] = json!(format!("wrk_{:026}", 2));
             child["parent_id"] = json!(id("wrk"));

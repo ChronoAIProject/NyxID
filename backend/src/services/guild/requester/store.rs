@@ -1,5 +1,6 @@
 use super::*;
 use mongodb::{Collection, IndexModel, options::IndexOptions};
+use revisions::receipt;
 
 pub(super) fn links(db: &Database) -> Collection<Link> {
     db.collection(guild_link::COLLECTION_NAME)
@@ -135,23 +136,45 @@ pub(in crate::services::guild) async fn signal(
     {
         return Ok(());
     }
-    let part_move =
-        row.parent.is_some() && row.communication.is_none() && id.event_type == "work_item.moved";
-    if part_move {
+    if row.parent.is_some()
+        && row.communication.is_none()
+        && matches!(
+            id.event_type.as_str(),
+            "work_item.moved" | "work_item.updated"
+        )
+    {
         let Some(revision) = r.revision else {
             return Ok(());
         };
-        let mut prior = row
-            .pending
-            .iter()
-            .chain(&row.in_flight)
-            .filter(|d| d.item == r.item && d.ask.is_none());
-        if revision <= row.revision || prior.clone().any(|d| d.revision >= r.revision) {
+        if revision <= revisions::newest(&row, &r.item) {
             return Ok(());
         }
-        if row.terminal || prior.any(|d| d.kind == TERMINAL) {
-            // A later end can reach us before the intervening open move.
-            supersede(db, tx, &mut row, &r.item, revision).await?;
+        // Ordinary moves retain the original one lookup and one write.
+        // Replacement and priority over a reserved queue need fleet support.
+        let replaces = revisions::pending_end(&row, &r.item);
+        let priority = revisions::terminal(r.status.as_deref())
+            && (kind == "update"
+                || (row.pending.len() > 1
+                    && row
+                        .pending
+                        .first()
+                        .is_some_and(|p| p.turn.is_some() || p.queued)));
+        if !(replaces || priority)
+            || registration::capability_ready(db, super::super::PART_REVISIONS_READINESS).await?
+        {
+            if let Some(set) = revisions::observe(
+                &row,
+                &r.item,
+                revision,
+                r.status.as_deref(),
+                revisions::Source::Push(&id.event_id),
+            )? {
+                revisions::apply(db, tx, &row, set).await?;
+            }
+            return Ok(());
+        }
+        if replaces {
+            return Ok(());
         }
     }
     if row.terminal
@@ -162,8 +185,7 @@ pub(in crate::services::guild) async fn signal(
         return Ok(());
     }
     let key = match kind {
-        "terminal" if part_move => format!("terminal-{}", r.revision.ok_or_else(invalid)?),
-        "terminal" => TERMINAL.to_owned(),
+        "terminal" => kind.to_owned(),
         "wait" => format!("wait-{}", r.revision.ok_or_else(invalid)?),
         _ => r
             .guidance
@@ -245,133 +267,6 @@ pub(in crate::services::guild) async fn signal(
         )
         .session(tx)
         .await?;
-    Ok(())
-}
-
-const TERMINAL: &str = "terminal";
-
-fn receipt(link: &str, item: &str, key: &str) -> String {
-    digest(&format!("{link}:{item}:{key}"))
-}
-
-// Include the unversioned key written by older workers.
-fn end_receipts(row: &Link, item: &str) -> Vec<String> {
-    vec![
-        receipt(&row.id, item, TERMINAL),
-        receipt(&row.id, item, &format!("terminal-{}", row.revision)),
-    ]
-}
-
-async fn supersede(
-    db: &Database,
-    tx: &mut ClientSession,
-    row: &mut Link,
-    item: &str,
-    revision: i64,
-) -> AppResult<()> {
-    let parent = row.parent.as_ref().ok_or_else(invalid)?;
-    let terminal = |d: &Delivery| d.kind == TERMINAL && d.item == item;
-    let mut set = doc! {"terminal":false};
-    if row.terminal {
-        // A consumed part can belong to an earlier turn. Serialize its
-        // return with admission, keeping its original turn and authority.
-        let filter = doc! {"_id":&parent.run,"item":&parent.item,"user_id":&row.user_id,
-        "workspace_id":&row.workspace_id,"runtime_id":&row.runtime_id,
-        "agent_id":&row.agent_id,"conversation_id":&row.conversation_id,
-        "generation":row.generation,"active":true,"reason":null,"revoked":{"$ne":true},"sealed":null,
-        "round":{"$gte":parent.round,"$lt":limits::SYNTHESIS_ROUNDS},
-        "$and":[{"$or":[{"phase":"running"},{"phase":"settled","has_children":true}]},
-            {"$or":[{"turn_id":&row.turn_id},{"previous_turns":&row.turn_id},{"child_turns":&row.turn_id}]}]};
-        if let Some(run) = db
-            .collection::<Run>(guild_run::COLLECTION_NAME)
-            .find_one_and_update(
-                filter,
-                doc! {"$set":{"has_children":true},
-                "$addToSet":{"child_turns":&row.turn_id},"$inc":{"communication_revision":1_i64}},
-            )
-            .session(&mut *tx)
-            .await?
-        {
-            set.insert("parent.round", run.round);
-        }
-    }
-    // Only a bound item can advance the link's revision. A push that
-    // precedes creation is still scoped to its item in the pending list.
-    if row.phase == "linked" {
-        set.extend(doc! {"revision":revision,"due_at":DateTime::now()});
-        if row.pending.first().is_some_and(terminal) {
-            set.insert("lease_until", bson::Bson::Null);
-        }
-    }
-    let mut old = end_receipts(row, item);
-    old.extend(
-        row.pending
-            .iter()
-            .chain(&row.in_flight)
-            .filter(|d| terminal(d))
-            .map(|d| d.receipt.clone()),
-    );
-    if row.in_flight.as_ref().is_some_and(terminal) {
-        set.insert("in_flight", bson::Bson::Null);
-        row.in_flight = None;
-    }
-    row.terminal = false;
-    row.pending.retain(|d| !terminal(d));
-    links(db)
-        .update_one(
-            doc! {"_id":&row.id},
-            doc! {"$set":set,
-            "$pull":{"pending":{"item":item,"kind":TERMINAL},"consumed":{"$in":old}},
-            "$inc":{"signals":1_i64}},
-        )
-        .session(tx)
-        .await?;
-    Ok(())
-}
-
-/// Persist one authorized recheck before releasing a waiting parent. An
-/// older reader defers a terminal reference without a matching status.
-pub(super) async fn recheck(db: &Database, row: &Link, revision: i64) -> AppResult<()> {
-    let parent = row.parent.as_ref().ok_or_else(invalid)?;
-    let item = row.item.as_deref().ok_or_else(invalid)?;
-    if revision <= row.revision {
-        return Ok(());
-    }
-    let filter = doc! {"_id":&row.id,"phase":"linked","terminal":true,"in_flight":null,
-    "parent.run":&parent.run,"parent.round":parent.round,"pending.kind":{"$ne":TERMINAL},
-    "pending.0.turn":{"$not":{"$type":"string"}},
-    "$expr":{"$eq":[{"$ifNull":["$revision",0]},row.revision]}};
-    let check = doc! {"kind":TERMINAL,"item":item,"event":"","revision":revision,
-    "turn":null,"boundary_only":true,"receipt":receipt(&row.id,item,&format!("check-{revision}"))};
-    links(db)
-        .update_one(
-            filter,
-            doc! {"$set":{"terminal":false,"revision":revision,"due_at":DateTime::now()},
-            "$inc":{"signals":1_i64},"$pull":{"consumed":{"$in":end_receipts(row,item)}},
-            "$push":{"pending":{"$each":[check],"$position":0}}},
-        )
-        .await?;
-    Ok(())
-}
-
-pub(super) async fn reconcile(
-    db: &Database,
-    row: &Link,
-    d: &Delivery,
-    revision: i64,
-    terminal: bool,
-) -> AppResult<()> {
-    let mut filter = owned(row);
-    filter.extend(doc! {"pending.0.receipt":&d.receipt,"pending.0.turn":null});
-    let mut update = doc! {"$pop":{"pending":-1},"$set":{"lease_until":null,
-    "due_at":DateTime::now(),"terminal":terminal,"revision":revision}};
-    if terminal {
-        update.insert(
-            "$addToSet",
-            doc! {"consumed":receipt(&row.id,&d.item,&format!("terminal-{revision}"))},
-        );
-    }
-    links(db).update_one(filter, update).await?;
     Ok(())
 }
 

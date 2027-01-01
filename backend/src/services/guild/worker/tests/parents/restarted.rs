@@ -1,3 +1,4 @@
+mod ordering;
 use super::*;
 use crate::handlers::assistant_team::execute_tool;
 
@@ -10,12 +11,29 @@ struct Goal {
 }
 
 async fn goal(count: usize, check: impl AsyncFnOnce(&Goal)) {
+    with_owner(count, false, check).await;
+}
+
+async fn with_owner(count: usize, org: bool, check: impl AsyncFnOnce(&Goal)) {
     registration::TEST_READY
         .scope(
             (),
             Box::pin(async {
-                let (state, _, stub, server) = guild::sync::tests::fixture().await;
+                let (state, _, stub, server) = if org {
+                    organization::fixture().await
+                } else {
+                    guild::sync::tests::fixture().await
+                };
                 let db = &state.db;
+                if org {
+                    db.collection::<Document>(guild_share::COLLECTION_NAME)
+                        .update_one(
+                            doc! {"status":"active"},
+                            doc! {"$set":{"organization.mode":"autopilot"}},
+                        )
+                        .await
+                        .unwrap();
+                }
                 let driver = Driver::default();
                 let (held, session) = ready(&state).await;
                 let (row, thread) = start(&state, &driver, &held, &session).await;
