@@ -711,6 +711,12 @@ async fn activation_is_durable_and_concurrent_heartbeats_keep_one_timestamp() {
     );
 }
 
+const HIRE_CAPABILITIES: &[&str] = &[
+    crate::services::assistant_workspaces::setup::plans::HIRE_READY,
+    crate::services::assistant_workspaces::setup::plans::HIRE_ACCESS_READY,
+    crate::services::guild::LIVE_READINESS,
+];
+
 #[tokio::test]
 async fn clean_serving_keeps_two_read_commands_and_no_writes() {
     use mongodb::event::{EventHandler, command::CommandEvent};
@@ -738,11 +744,33 @@ async fn clean_serving_keeps_two_read_commands_and_no_writes() {
     require_serving(&db, CAPABILITIES[0]).await.unwrap();
     assert_eq!(*commands.lock().unwrap(), baseline);
     commands.lock().unwrap().clear();
+    require_serving_all(&db, HIRE_CAPABILITIES).await.unwrap();
+    assert_eq!(*commands.lock().unwrap(), baseline);
+    commands.lock().unwrap().clear();
     require_flag_enable(&db, CAPABILITIES[0]).await.unwrap();
     assert_eq!(*commands.lock().unwrap(), baseline);
     eprintln!(
         "main require = {baseline:?}; require_serving = {baseline:?}; require_flag_enable = {baseline:?}"
     );
+}
+
+#[tokio::test]
+async fn batched_serving_requires_every_capability_on_every_live_replica() {
+    let db = crate::test_utils::connect_test_database("batched_serving")
+        .await
+        .unwrap();
+    ready_test_replica(&db).await;
+    let required = HIRE_CAPABILITIES;
+    let replica = overlapping_test_replica(&db).await;
+    require_serving_all(&db, required).await.unwrap();
+    remove_test_replica_capability(&db, &replica, required[1]).await;
+    assert!(matches!(
+        require_serving_all(&db, required).await,
+        Err(AppError::SecurityReadinessUnavailable)
+    ));
+    require_serving_all(&db, &[required[0], required[2]])
+        .await
+        .unwrap();
 }
 
 // Execute the pre-fix command sequence from 31f3d8969e051e1fe6ed2f42a5594ded90606fe5.

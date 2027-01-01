@@ -510,10 +510,11 @@ The appendix defines program rows and their precedence. Preserve
 existing service names, `inputSchema`, [ranking](API_DISCOVERY.md), exact
 connection lookups and `nyx__call_tool`. Keep the full catalog out of
 the model prompt. Search returns at most 25 rows. Its serialized chat
-result fits 10,000 UTF-8 bytes including escaping. Drop trailing rows first
-and mark `truncated` when the byte limit cuts the result. The 25-row cap
-alone sets no mark. A single oversized full match can omit its schema.
-Never cut a signature into invalid syntax.
+result fits 10,000 UTF-8 bytes including escaping. In `names` and
+`signatures`, drop whole trailing rows so signatures stay intact. In
+`full`, reserve space for [previews of related tools](chat/09-nyxbot-orchestrator.md#7-native-tools).
+A single oversized full match can omit its schema. Mark `truncated` when
+the byte limit cuts the result. The 25-row cap alone sets no mark.
 
 Split the exact name at the first `__`. In each component retain JavaScript
 IdentifierStart characters in position 1 and IdentifierPart characters

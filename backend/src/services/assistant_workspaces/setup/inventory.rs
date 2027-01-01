@@ -1014,7 +1014,7 @@ pub(super) async fn author(
     previous: Option<&Value>,
 ) -> Result<Value> {
     plan.validate(true)?;
-    super::templates::plan_ready(state, plan).await?;
+    templates::review_ready(state, plan, &actor.owner()).await?;
     let inv = Box::pin(load(state, actor, plan.organization_id.is_some())).await?;
     if plan.appoints()
         && let Some(agent) = plan
@@ -1047,6 +1047,9 @@ pub(super) async fn resolve(
 ) -> Result<Value> {
     plan.validate(true)?;
     let inv = Box::pin(load(state, actor, plan.organization_id.is_some())).await?;
+    if plan.workspace_id.is_some() {
+        plans::hire_ready(state, &actor.owner()).await?;
+    }
     resolve_inner(state, actor, plan, &inv, source).await
 }
 
@@ -1059,7 +1062,6 @@ async fn resolve_inner(
 ) -> Result<Value> {
     let owner = actor.owner();
     let target = if plan.workspace_id.is_some() {
-        plans::hire_ready(state, &owner).await?;
         Box::pin(super::super::operations::provision::hire::target(
             state,
             actor,
@@ -1168,9 +1170,8 @@ async fn resolve_inner(
         }
         if let Some(choice) = agent.access
             && (agent.kind == Kind::Cma
-                || choice == guild_share::Assignment::Department
-                    && !crate::services::guild::requester::live(&state.db).await?
-                || !crate::services::guild::registration::assignment_ready(&state.db).await?)
+                || !crate::services::guild::registration::assignment_ready_for(&state.db, choice)
+                    .await?)
         {
             return Err(schema::issue(
                 format!("agents[{index}].access"),

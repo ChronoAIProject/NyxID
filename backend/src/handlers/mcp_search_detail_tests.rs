@@ -127,7 +127,7 @@ fn search_tool_size(tool: &Value) -> usize {
 
 #[tokio::test]
 async fn search_detail_matches_dev_bytes_for_all_callers() {
-    // Raw JSON-RPC bodies from dev at 2321a942f55ec9c08d85a0f72c3bbb03db09ec56.
+    // Raw JSON-RPC bodies include native tool descriptions and chat omission counts.
     let expected = [
         (
             "key",
@@ -136,18 +136,18 @@ async fn search_detail_matches_dev_bytes_for_all_callers() {
         ),
         (
             "bot",
-            "86d03f6f29947faeb9b72c13340ff6c09d649b6b4b47c2aa3ab9f5753250ccb2",
-            "08d204235715893aee4ee16be4dfda31713d6d42c85aa3caece6d538d1aacd8b",
+            "5f24a10b6d023015a80489d40b669a35562ba72765f426040e0cede514ab5407",
+            "8c204a2f0873123f737f8e2ac400f2623e7fb5350303ae758dd9a4188bc26ffe",
         ),
         (
             "specialist",
             "8964fee564ff4609ff1286ab02a9c91f17bbf972e02e8f7339c1a869ec54cca7",
-            "4dd92ce18e64e7ecd0ea40bce227cfc132016e1402aa9c84b231b80ae3a17139",
+            "57e5e9024a43e6a0d3f721d3b9da26bd0fa8b6ed0305f8c2df62f0c8053ac279",
         ),
         (
             "guest",
             "6101515f1cff957a71ed65bd5dd50af5f68ee0639407e2ffe07ac9dc5579de9c",
-            "9e69518478fac78f33b477d0067fe8fb769f793ed2fea51233c0829bbca94146",
+            "eba00ac01583815c4624da7c81012b058ca9237c5f9dec5660f091801ea4d835",
         ),
     ];
     let f = boxed_chat_fixture("search_detail_bytes").await;

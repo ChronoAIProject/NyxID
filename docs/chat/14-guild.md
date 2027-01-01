@@ -1463,14 +1463,22 @@ membership through the service directory at submission. A chat draft uses
 the private delegated facts reader. Neither path grants workspace authority.
 The signed-in review binds the workspace, owner, member, names and active
 departments. Recheck these facts on the click, on resume and before
-writing to the workspace. An app can suggest who may assign work and which
-workspace tools each new department specialist can use. Assignment defaults
-to `workspace` and tools default to `off`. Only the person authorizes these choices,
-at their expense. Seal the reviewed assignment and tools with the plan.
+writing to the workspace. An app or a private NyxBot chat can propose who
+may assign work and which workspace tools a new department specialist can use.
+In `nyxid__draft_workspace`, set the requested fields on each hire in
+`plan.agents`. For “only I may give it work”, use `access: "owner"`.
+The other choices are `department` and `workspace` (default). Set `tools` to
+`off` (receive work only, the default), `read` or `read_and_create`.
+The person can change either choice with **Edit access** before confirming
+the team in one click. The owner pays for the work. Seal the reviewed
+assignment and tools with the plan.
+When preparing and saving a hire, check support for the requested choices
+alongside hire support. Each step reads fresh replica and activation records
+once for these checks, including when only the assignment scope was proposed.
 Require [explicit confirmation](../API.md#workspace-setup-proposals) of
 that version before sharing. A private chat revision preserves both choices
 for each department specialist with the same `ref`, even after a rename or
-change of duties. The chat tool accepts neither field. The owner reviews
+change of duties. Omit both fields in `nyxid__revise_workspace`. The owner reviews
 the choices again on the revised card. An edit cannot silently drop a tool choice.
 Changing access or tools alone keeps the receipt for the same ordered
 identities, duties and destinations.

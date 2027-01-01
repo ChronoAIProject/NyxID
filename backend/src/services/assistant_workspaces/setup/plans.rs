@@ -30,7 +30,16 @@ pub(in crate::services::assistant_workspaces) async fn hire_ready(
     state: &AppState,
     owner: &str,
 ) -> Result<()> {
-    security_readiness_service::require_serving(&state.db, HIRE_READY).await?;
+    hire_ready_with(state, owner, Vec::new()).await
+}
+
+pub(super) async fn hire_ready_with(
+    state: &AppState,
+    owner: &str,
+    mut required: Vec<&'static str>,
+) -> Result<()> {
+    required.push(HIRE_READY);
+    security_readiness_service::require_serving_all(&state.db, &required).await?;
     if !flags::personal_flag_enabled(&state.db, owner, flags::ASSISTANT_GUILD_FLAG_KEY).await? {
         return Err(Error::Missing);
     }
@@ -118,10 +127,6 @@ struct Submission {
     daily_starts: Option<u32>,
 }
 
-fn hire_tools() -> Value {
-    json!({"type":"string","enum":["off","read","read_and_create"]})
-}
-
 fn parse(raw: &RawValue, value: &Value) -> Result<Submission> {
     let hire = value["plan"].get("workspace_id").is_some();
     let mut spec = schema::plan_spec("draft_workspace", hire);
@@ -133,9 +138,6 @@ fn parse(raw: &RawValue, value: &Value) -> Result<Submission> {
         let item = &mut fields["agents"]["items"];
         item["properties"].as_object_mut().unwrap().remove("id");
         item["properties"]["kind"]["enum"] = json!(["new_specialist"]);
-        item["properties"]["access"] =
-            json!({"type":"string","enum":["owner","department","workspace"]});
-        item["properties"]["tools"] = hire_tools();
         item["required"] = json!(["ref", "kind", "name", "job", "department_id"]);
         spec["properties"]["return_to"] = json!({"type":"string","minLength":1,"maxLength":2048});
     }
@@ -160,14 +162,6 @@ pub(crate) fn diagnostic(path: &str, reason: &str) -> Value {
     }
     if path == "idempotency_key" {
         problem["fix"] = json!("Send one Idempotency-Key header with a nonempty visible value.");
-    }
-    if path.ends_with(".access") {
-        problem["expected"]["description"] = json!(
-            "Who can assign work. Defaults to workspace for new department specialists in an existing workspace. In a new workspace the default is owner for personal agents and workspace for organization agents."
-        );
-    }
-    if path.ends_with(".tools") {
-        problem["expected"] = hire_tools();
     }
     json!({"error":"invalid","problems":[problem]})
 }

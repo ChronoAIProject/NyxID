@@ -2761,7 +2761,7 @@ Other values give an error that lists the three choices. The `mcp:programs` flag
 
 Both short levels explain how to pass `tool_name` and `arguments_json` to `nyx__call_tool` and how to get one tool's schema by searching its exact name with `detail: "full"`. They retain calling restrictions, including `executable: false`, `chat_access: acknowledgement_required`, `owner_kind: organization` and shared connection consent. Chat includes `chat_access_hint` when a returned row has restricted chat access, belongs to an organization or uses a shared connection.
 
-All levels use the same [matches and order](API_DISCOVERY.md#tool-search-semantics). The limit of 25 matches alone sets no `truncated` mark. Chat sets `truncated` when the 10,000-byte limit cuts the encoded result. Shorter rows can fit more matches. `count` reports the number returned.
+All levels use the same [matches and order](API_DISCOVERY.md#tool-search-semantics). The limit of 25 matches alone sets no `truncated` mark. Chat sets `truncated` when the 10,000-byte limit cuts the encoded result. The `names` and `signatures` levels drop whole trailing rows. In `full`, chat reserves space for [previews of related tools](chat/09-nyxbot-orchestrator.md#7-native-tools) and reports how many ranked matches it left out in `omitted`. `count` includes every returned row.
 
 ---
 
