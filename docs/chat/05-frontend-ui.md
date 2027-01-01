@@ -1831,7 +1831,9 @@ waits for a time.
 
 Before filtering, follow the oldest open part or blocker to its own reason.
 Compare creation times at full precision and break ties by work ID. Stop at
-a cycle or incomplete list. Backlog counts as open. An unfamiliar wait or
+a cycle or incomplete list. Use the highest revision of each item. Follow
+dependencies only when every open page has the same known `as_of` position.
+Backlog counts as open. An unfamiliar wait or
 hold reads **Unknown**. A part stuck on a service explains its parent's wait
 and supplies the service start time even if the part also has an open question.
 
@@ -1847,13 +1849,16 @@ lower bound for queued or waiting work. For a working goal marked
 `waits_for_parts`, it can date the claim. Without a separate wait time
 show neither a duration nor a missing-parts warning. On the board and item
 page, a future queued start or time pause offers **Continue now** to a
-planner. A scheduled hold without a start time keeps the short label.
+planner. A scheduled time is the earliest possible start. Other holds may
+still apply. A scheduled hold without a start time keeps the short label.
 Show a refusal above the cards so it survives a refresh.
 
-Mark **Stuck** only with the evidence below. A partial list cannot prove
+Mark **Stuck** only with complete open lists at one known position, a
+complete question list and the evidence below. A partial list cannot prove
 absence. For example, the first 30 agents can omit a removed assignee.
-The page stays silent without evidence. Offer **Give it to somebody else**
-through the assignment dialog only for assignable work outside review.
+A local wait keeps its own reason and never gets a mark. Offer **Give it
+to somebody else** through the assignment dialog only for assignable work
+outside review. Omit both the button and reassignment advice on workflow steps.
 
 - A waiting item has waited for parts for over five minutes since its last
   edit, with no open parts, hold, scheduled time or question.
@@ -1861,8 +1866,11 @@ through the assignment dialog only for assignable work outside review.
   offline obstacle and was last seen at least an hour ago. Last seen alone
   never establishes absence.
 - Queued work awaits pickup by a removed, switched-off or explicitly offline
-  agent, or by a department with no person and no available agent. A future
-  start, question or other wait keeps its own reason.
+  agent, or by a department with no person and no available agent.
+  Check a department only if the assignment names no role and the team
+  confirms the department has no roles. A role can include agents in
+  departments below it. A future start, question or other wait keeps its
+  own reason.
 
 A work change refreshes the current status list and the working list.
 A move also refreshes the previous status list. When the last part closes,

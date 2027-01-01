@@ -16,7 +16,7 @@ use guild_client::contract::{
     runtime::{Agent, AgentQuery, StartFor},
     usage::WorkStatsQuery,
     view::Team,
-    work::Hold,
+    work::{Hold, Priority},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -81,15 +81,52 @@ impl View<'_> {
             Self::Agent(a) => a.client.get_period_use(&a.workspace, q).await.ok(),
         }
     }
-    async fn work(&self, q: &WorkItemQuery) -> AppResult<Page<WorkItem>> {
-        match self {
-            Self::Agent(a) => a
-                .client
-                .list_work_items(&a.workspace, q)
-                .await
-                .map_err(|e| a.error(e)),
-            Self::Member(m, _) => m.work(q).await.map_err(|_| unavailable()),
+    async fn work(
+        &self,
+        state: &AppState,
+        q: &WorkItemQuery,
+    ) -> AppResult<(Page<WorkItem>, HashSet<AgentId>)> {
+        let page = match self {
+            Self::Agent(a) => match a.client.list_work_items(&a.workspace, q).await {
+                Ok(page) => return Ok((page, HashSet::new())),
+                Err(guild_client::Error::Unreadable { .. }) => {
+                    operations::agent_work_page(state, &a.workspace, &a.creator, q).await
+                }
+                Err(e) => return Err(a.error(e)),
+            },
+            Self::Member(m, _) => m.work(q).await,
         }
+        .map_err(|_| unavailable())?;
+        let mut unranked = HashSet::new();
+        let mut items = Vec::with_capacity(page.items.len());
+        for mut row in page.items {
+            let Some(fields) = row.as_object_mut() else {
+                return Err(unavailable());
+            };
+            let priority = fields.entry("priority").or_insert(Value::Null);
+            let unknown = Priority::deserialize(&*priority).is_err();
+            if unknown {
+                // WorkItem requires this field. Exclude the whole affected queue from ranking.
+                *priority = json!(Priority::default());
+            }
+            let item: WorkItem = serde_json::from_value(row).map_err(|_| unavailable())?;
+            if unknown
+                && item.status == Status::Queued
+                && item.holds == [Hold::Capacity]
+                && let Some(Assignee::Agent(id)) = &item.assignee
+            {
+                unranked.insert(id.clone());
+            }
+            items.push(item);
+        }
+        Ok((
+            Page {
+                items,
+                next_cursor: page.next_cursor,
+                as_of: page.as_of,
+            },
+            unranked,
+        ))
     }
     async fn agents(&self, q: &AgentQuery) -> AppResult<Page<Agent>> {
         match self {
@@ -180,6 +217,8 @@ struct Position {
     cursor: Option<String>,
     #[serde(default)]
     open_offset: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open_scan: Option<String>,
     // An older cursor belongs to the open list.
     #[serde(default)]
     finished: bool,
@@ -213,6 +252,8 @@ fn weight(row: &Value) -> usize {
 }
 
 const ROW_BUDGET: usize = 8 * 1024;
+pub(super) const OPEN_WORK_CHANGED: &str =
+    "Open work changed. Read the list again without a cursor.";
 pub(super) const DEPARTMENT_CHANGED: &str =
     "A department changed. Read the list again without a cursor.";
 
@@ -385,7 +426,7 @@ async fn department_rows(
 
 /// Read a bounded part of the history from its new end and return what finished
 /// last first. The flag tells whether something was left out.
-async fn finished(view: &View<'_>) -> AppResult<(Vec<WorkItem>, bool)> {
+async fn finished(state: &AppState, view: &View<'_>) -> AppResult<(Vec<WorkItem>, bool)> {
     let history = async |status: Status| -> AppResult<(Vec<WorkItem>, bool)> {
         let mut query = WorkItemQuery {
             status: Some(status),
@@ -396,7 +437,7 @@ async fn finished(view: &View<'_>) -> AppResult<(Vec<WorkItem>, bool)> {
         };
         let mut items: Vec<WorkItem> = Vec::new();
         for _ in 0..FINISHED_PAGES {
-            let page = view.work(&query).await?;
+            let (page, _) = view.work(state, &query).await?;
             if page
                 .items
                 .iter()
@@ -939,6 +980,8 @@ pub(super) async fn read(
         let detail = name == "guild_get_work";
         let whole_workspace = !detail && !closed && search.is_none() && view.involves().is_none();
         let start = (pos.state, pos.cursor.clone());
+        let mut as_of = None;
+        let mut unranked = HashSet::new();
         let mut held = None;
         let items = if detail {
             let normalized =
@@ -1000,7 +1043,7 @@ pub(super) async fn read(
                 .map_err(|_| invalid())?;
             let mut rows = Vec::new();
             loop {
-                let page = view.work(scan.query()).await?;
+                let (page, _) = view.work(state, scan.query()).await?;
                 if page.items.iter().any(|w| w.workspace_id != view.info().id) {
                     return Err(unavailable());
                 }
@@ -1016,7 +1059,7 @@ pub(super) async fn read(
             more = pos.cursor.is_some();
             rows
         } else if closed {
-            let (all, older) = Box::pin(finished(&view)).await?;
+            let (all, older) = Box::pin(finished(state, &view)).await?;
             left_out = older;
             let items: Vec<_> = all
                 .iter()
@@ -1031,7 +1074,7 @@ pub(super) async fn read(
             let mut items = Vec::new();
             // A workspace-wide answer needs evidence beyond the displayed rows.
             // Keep the five-read bound even across short or empty service pages.
-            for _ in 0..OPEN.len() {
+            for read in 0..OPEN.len() {
                 let Some(status) = OPEN.get(pos.state) else {
                     break;
                 };
@@ -1046,7 +1089,13 @@ pub(super) async fn read(
                     involves_id: view.involves(),
                     ..Default::default()
                 };
-                let page = view.work(&query).await?;
+                let (page, unknown) = view.work(state, &query).await?;
+                unranked.extend(unknown);
+                if read == 0 {
+                    as_of = page.as_of;
+                } else if page.as_of != as_of {
+                    as_of = None;
+                }
                 if page.items.len() > 200 {
                     return Err(unavailable());
                 }
@@ -1057,7 +1106,11 @@ pub(super) async fn read(
                     {
                         return Err(unavailable());
                     }
-                    if !items.iter().any(|old: &WorkItem| old.id == w.id) {
+                    if let Some(i) = items.iter().position(|old: &WorkItem| old.id == w.id) {
+                        if w.revision.0 > items[i].revision.0 {
+                            items[i] = w;
+                        }
+                    } else {
                         items.push(w);
                     }
                 }
@@ -1070,6 +1123,14 @@ pub(super) async fn read(
                 }
             }
             more = pos.state < OPEN.len();
+            if whole_workspace && (pos.open_offset > 0 || items.len() > limit as usize) {
+                let rows: Vec<_> = items.iter().map(|w| (&w.id, w.revision)).collect();
+                let scan = digest(&json!(rows).to_string());
+                if pos.open_offset > 0 && pos.open_scan.as_ref() != Some(&scan) {
+                    return Err(AppError::ValidationError(OPEN_WORK_CHANGED.into()));
+                }
+                pos.open_scan = Some(scan);
+            }
             items
         };
         let (mut page, sources) = Box::pin(describe(
@@ -1116,8 +1177,8 @@ pub(super) async fn read(
             sources.annotate(
                 &mut page,
                 &items,
-                visible && !more,
-                visible && pos.state > 1,
+                visible && !more && as_of.is_some(),
+                (visible && pos.state > 1).then_some(&unranked),
                 offset..end,
             );
             if whole_workspace {
@@ -1127,6 +1188,7 @@ pub(super) async fn read(
                     more = true;
                 } else {
                     pos.open_offset = 0;
+                    pos.open_scan = None;
                 }
             }
         }
@@ -1514,7 +1576,7 @@ async fn describe(
                 view.attach(actor, &agent.owner);
             }
         };
-        for row in &mut rows {
+        for (row, item) in rows.iter_mut().zip(items) {
             if let Some(reviewer) = row
                 .get_mut("review")
                 .and_then(|review| review.get_mut("reviewer"))
@@ -1533,13 +1595,15 @@ async fn describe(
             {
                 row["assigned_to"]["offline"] = json!(true);
                 row["assigned_to"]["last_seen_at"] = json!(agent.last_seen_at);
-                row["availability"] = if row["unclaimed_until"].is_string() {
-                    json!(
-                        "The agent's computer is offline. If still unclaimed at unclaimed_until, the department lead or coordinator chooses another agent. If neither can, the person who started the work decides."
-                    )
-                } else {
-                    json!(crate::services::guild::assignment::OFFLINE)
-                };
+                if item.step.is_none() {
+                    row["availability"] = if row["unclaimed_until"].is_string() {
+                        json!(
+                            "The agent's computer is offline. If still unclaimed at unclaimed_until, the department lead or coordinator chooses another agent. If neither can, the person who started the work decides."
+                        )
+                    } else {
+                        json!(crate::services::guild::assignment::OFFLINE)
+                    };
+                }
             }
             for ask in row["asks"].as_array_mut().into_iter().flatten() {
                 qualify(&mut ask["waiting_for"]);

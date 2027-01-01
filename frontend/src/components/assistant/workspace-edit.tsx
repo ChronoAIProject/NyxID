@@ -132,7 +132,7 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
         <DialogDescription role={cannotHear ? "alert" : undefined}>{cannotHear
           ? t("The new text was saved. This agent can’t take messages while it works. It will keep using the old text unless you start again.")
           : titleOnly ? t("Title") : restart ? t("The agent stops and starts again with the new text.")
-          : opened?.edit_work === "paused" ? t("The work stays paused. The agent gets the new text on its next run.")
+          : opened?.edit_work === "paused" ? t("A restart may wake the agent. Otherwise, it gets the new text on its next run.")
           : opened?.edit_work !== "active" || opened.accepts_guidance === false ? t("The next run uses the new text.")
           : opened.guidance ? t("The agent will get the new text and continue working.")
           : t("If the agent can’t take messages now, it gets the new text on its next run.")}</DialogDescription>

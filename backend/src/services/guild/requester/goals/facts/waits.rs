@@ -1,9 +1,6 @@
 use super::*;
 use crate::services::guild::work_over;
-use guild_client::contract::{
-    runtime::{AgentState, StartObstacle},
-    work::Priority,
-};
+use guild_client::contract::runtime::{AgentState, StartObstacle};
 
 #[derive(Default)]
 pub(super) struct Sources {
@@ -123,6 +120,9 @@ impl Sources {
         complete: bool,
         now: i64,
     ) -> Option<&'static str> {
+        if !complete || !self.asks_complete || !row["local_wait"].is_null() {
+            return None;
+        }
         let running = (item.status == Status::Working && !children(item, row))
             || row["local_working"] == true;
         if running
@@ -148,10 +148,7 @@ impl Sources {
         }
         if item.status == Status::Waiting
             && children(item, row)
-            && complete
-            && self.asks_complete
             && self.ask(item).is_none()
-            && row["local_wait"].is_null()
             && row["service_wait"].is_null()
             && item.holds.is_empty()
             && item.not_before.is_none()
@@ -173,10 +170,11 @@ impl Sources {
         }
         match &item.assignee {
             Some(Assignee::Agent(id)) if self.availability(id).0 => Some("agent_unavailable"),
-            Some(Assignee::Department { id, .. }) => {
+            Some(Assignee::Department { id, role: None }) => {
                 let team = full_team?;
                 let department = team.departments.iter().find(|d| d.id == *id)?;
                 (!department.person
+                    && department.roles.is_empty()
                     && team.agents.iter().all(|a| {
                         usize::try_from(a.department_count).ok() == Some(a.department_ids.len())
                             && (!a.department_ids.contains(id) || self.availability(&a.id).0)
@@ -192,7 +190,7 @@ impl Sources {
         page: &mut Value,
         items: &[WorkItem],
         complete: bool,
-        queued: bool,
+        unranked: Option<&HashSet<AgentId>>,
         visible: std::ops::Range<usize>,
     ) {
         let now = chrono::Utc::now().timestamp_millis();
@@ -323,11 +321,11 @@ impl Sources {
                     wait["busy"] = json!(text(&work.key, 80));
                 }
             }
-            if queued
+            if let Some(unranked) = unranked
                 && wait["busy"].is_string()
                 && source.status == Status::Queued
                 && source.holds == [Hold::Capacity]
-                && assigned(source).is_some()
+                && assigned(source).is_some_and(|id| !unranked.contains(id))
             {
                 let ahead = items
                     .iter()
@@ -345,7 +343,7 @@ impl Sources {
                 && item.status != Status::InReview
                 && item.contract.is_none()
                 && item.step.as_ref().is_none_or(|step| {
-                    matches!(json!(step.kind).as_str(), Some("work" | "review"))
+                    stuck.is_none() && matches!(json!(step.kind).as_str(), Some("work" | "review"))
                 });
             if can_assign
                 && (stuck.is_some()

@@ -550,7 +550,7 @@ impl WorkspaceFacts<'_> {
     ) -> Result<guild_client::contract::org::PeriodUse> {
         self.page("getPeriodUse", q).await
     }
-    pub(crate) async fn work(&self, q: &WorkItemQuery) -> Result<Page<WorkItem>> {
+    pub(crate) async fn work(&self, q: &WorkItemQuery) -> Result<Page<Value>> {
         self.page("listWorkItems", q).await
     }
     pub(super) async fn cost_page(&self, q: &WorkItemQuery) -> Result<Page<cost::Node>> {

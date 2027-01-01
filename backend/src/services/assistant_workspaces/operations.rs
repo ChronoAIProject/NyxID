@@ -776,6 +776,12 @@ struct Connection {
     scopes: Vec<Scope>,
 }
 
+fn known_priority<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<guild_client::contract::work::Priority>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
+}
+
 #[derive(Deserialize, Serialize)]
 struct Item {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -797,7 +803,11 @@ struct Item {
     due_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     not_before: Option<Timestamp>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "known_priority",
+        skip_serializing_if = "Option::is_none"
+    )]
     priority: Option<guild_client::contract::work::Priority>,
     #[serde(skip_serializing_if = "Option::is_none")]
     created_at: Option<Timestamp>,
@@ -1617,6 +1627,37 @@ async fn directory_token(state: &AppState) -> Result<DirectoryToken> {
         header: super::secret_header(token)?,
         invalid,
     })
+}
+
+// The pinned client requires a known priority on every row. Only retry an
+// unreadable list with the same agent, workspace and query.
+pub(crate) async fn agent_work_page(
+    state: &AppState,
+    workspace: &WorkspaceId,
+    agent: &AgentId,
+    query: &guild_client::contract::work::WorkItemQuery,
+) -> Result<Page<Value>> {
+    let config = state.guild.as_ref().ok_or(Error::Refused)?;
+    let op = OPERATIONS
+        .iter()
+        .find(|op| op.id == "listWorkItems")
+        .ok_or(Error::Unavailable)?;
+    let path = op.path.replace("{workspace_id}", workspace.as_str());
+    let url = format!("{}{path}", config.url.as_str().trim_end_matches('/'));
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| Error::Unavailable)?;
+    let request = Call {
+        name: op.id,
+        request: http
+            .get(url)
+            .header("acting-as", agent.as_str())
+            .query(query),
+        success: op.success(),
+    };
+    let token = directory_token(state).await?;
+    parse(&request.send_directory(&token).await?)
 }
 
 async fn directory_for(

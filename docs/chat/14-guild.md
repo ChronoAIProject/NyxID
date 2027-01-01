@@ -483,9 +483,10 @@ from the page checks the session again. After the save, one read of the
 run checks who holds it, its state and whether it accepts messages.
 The service sends a message to an active agent only if the agent
 accepts guidance or the person requests a restart. A restart ends the
-active run and offers the item again. A paused run stays paused even with
-`restart: true`. Its message waits for the next briefing. Without an agent
-on either kind of run, the next briefing has the saved text.
+active run and offers the item again. Before saving, warn that a restart
+may wake a paused agent. If the agent stays paused, it receives the new
+text at the next briefing. Without an agent on either kind of run, the
+next briefing has the saved text.
 After a lost reply, matching text does not identify who saved it. An
 explicit retry repeats the original edit, revision and restart choice
 with the same key. A 412 ends the retry and returns the draft to review.
@@ -4077,16 +4078,27 @@ Deleting the conversation removes its links without canceling external work.
 
 `stuck_keys` covers the workspace scan, including work beyond the displayed
 rows. A workspace-wide read scans up to five pages of 200 items and pages
-the displayed rows within that scan. A partial scan, search or restricted
-view cannot prove absence. Follow `next_cursor` for more. To fit the response
-budget, shorten `stuck_keys` before removing row details. Omit `wait` and
+the displayed rows within that scan. Keep the highest revision of each
+item. A partial scan, search or restricted view cannot prove absence.
+Follow `next_cursor` for more. Before applying an offset to a fresh scan,
+check that the ordered IDs and revisions still match. If they changed,
+ask the caller to read again without a cursor. To fit the response budget,
+shorten `stuck_keys` before removing row details. Omit `wait` and
 `availability` last among those details. Report omissions with `partial`
 and `details_incomplete`.
 
 The private member view requests `may_start_for=new` on team and roster
 reads. An organization-owned coordinator omits that question. Unavailability
-can block pickup only for queued work awaiting its assignee. It never
-overrides a time pause, question, future start or review.
+can block pickup only for queued work awaiting its assignee, after a
+complete read of open questions. It never overrides a time pause, question,
+future start or review. A local wait rules out a stuck mark. Check direct
+department membership only when the assignment has no role and the
+department has no roles. A role can reach departments below it.
+
+Follow dependencies only when every open page has the same known
+`as_of` position. Stuck marks require that same complete snapshot and a
+complete question list. For missing parts, apply the time and hold checks in the
+[Board](05-frontend-ui.md#board).
 
 Each open row's `wait` reports the group, reason and oldest dependency at
 the bottom of the chain (`waiting_on`). Compare full creation timestamps,
@@ -4100,9 +4112,13 @@ the claim time. That timestamp proves neither elapsed wait nor missing parts.
 
 Only a capacity wait for an active agent holding other work (`busy`) can
 include a queue position. Count the complete agent queue held solely for
-capacity by descending priority, then creation time and ID. See the
-[Board](05-frontend-ui.md#board) for the evidence rules. The row can also
-include an agent and start time (`until`). `stuck` names the evidence or
+capacity by descending priority, then creation time and ID. A missing or
+unfamiliar priority leaves that agent's queue unnumbered. If the typed
+agent client cannot decode a list, retry that page with the same agent
+and query. Accept unknown priorities while validating the other fields
+as usual. Keep the rows and the current work key. The row can also include an agent and the
+earliest possible start time (`until`). `stuck` names the evidence or
 is null. Omit `action` and `by` on stopped workspaces, work in review,
-contracts and non-assignable steps. Otherwise they describe what a planner
-can do. The read grants no right to wake or reassign work.
+contracts and non-assignable steps. No workflow step gets a reassignment
+action or advice. Otherwise these fields describe what a planner can do.
+The read grants no right to wake or reassign work.

@@ -175,6 +175,7 @@ export function waitFacts(items: Item[], asks: Wait[], pages: Team[], agents: Ag
 
   const age = (at?: string | null) => now - Date.parse(at ?? "");
   function evidence(item: Item): Stuck | null {
+    if (!complete.open || !complete.asks || item.local_wait) return null;
     const running = item.status === "working" && !children(item) || item.local_working;
     if (running && age(item.service_wait?.since) > 3_600_000) return "service_wait";
     if (running) {
@@ -184,16 +185,16 @@ export function waitFacts(items: Item[], asks: Wait[], pages: Team[], agents: Ag
         .filter((s): s is string => !!s);
       return seen.length && seen.every(at => age(at) >= 3_600_000) ? "holder_offline" : null;
     }
-    if (item.status === "waiting" && children(item) && complete.open && complete.asks && !parts.has(item.id) && !questions.has(item.id) &&
-        !item.holds.length && !item.local_wait && !item.approval_review && !item.approval_owner && !item.service_wait &&
+    if (item.status === "waiting" && children(item) && !parts.has(item.id) && !questions.has(item.id) &&
+        !item.holds.length && !item.approval_review && !item.approval_owner && !item.service_wait &&
         (!item.waiting_for || item.waiting_for.type === "children") && !item.waiting_for?.until && !item.not_before && age(item.updated_at) > 300_000) return "no_open_parts";
     if (item.status !== "queued" || canContinue(item, now) || item.waiting_for || questions.has(item.id) ||
         item.holds.some(hold => hold !== "capacity")) return null;
     const agent = assigned(item);
     if (agent && unavailable(agent)) return "agent_unavailable";
-    if (item.assignee?.type === "department" && complete.team) {
+    if (item.assignee?.type === "department" && item.assignee.role === undefined && complete.team) {
       const department = departments.get(item.assignee.id ?? "");
-      if (department && !department.person && roster.every(a => a.department_count === a.department_ids.length &&
+      if (department?.has_roles === false && !department.person && roster.every(a => a.department_count === a.department_ids.length &&
           (!a.department_ids.includes(department.id) || unavailable(a.id)))) return "department_unavailable";
     }
     return null;
@@ -221,7 +222,7 @@ export function waitFacts(items: Item[], asks: Wait[], pages: Team[], agents: Ag
     facts.set(item.id, { group, reason, source, waiting_on: source === item ? null : source.key, until: until ?? null,
       waiting_on_stuck: source === item ? null : cause,
       ...timed, position: busy ? positions.get(source.id) : undefined, busy, stuck,
-      action: stuck ? "assign" : canContinue(item, now) ? "continue_now" : null });
+      action: stuck && !item.step ? "assign" : canContinue(item, now) ? "continue_now" : null });
   }
   return facts;
 }

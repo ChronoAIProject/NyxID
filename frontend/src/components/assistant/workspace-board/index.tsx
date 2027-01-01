@@ -153,8 +153,10 @@ export default function WorkspaceBoard({ board, refused, work, agents, departmen
     item.local_wait?.reason === "review" || !!asks.get(item.id)?.some(ask => canAnswer(ask, viewer.member, item.unknown_review)));
 
   const every = [...items.values()];
+  const position = open[0]?.data?.pages[0]?.as_of;
+  const samePosition = !!position && open.every(q => q.data?.pages.every(page => page.as_of === position));
   const facts = waitFacts(every, questions, teams, agents.rows, {
-    open: open.every(complete), queued: complete(queued), asks: complete(waits),
+    open: samePosition && open.every(complete), queued: complete(queued), asks: complete(waits),
     team: complete(groups) && !teams.some(p => p.partial), agents: complete(agents),
   }, now);
   const visible = every.filter(item =>
@@ -216,9 +218,9 @@ export default function WorkspaceBoard({ board, refused, work, agents, departmen
     if (until && (fact.reason === "scheduled" || fact.reason === "time")) {
       const time = workspaceDate(until);
       if (part) return fact.reason === "scheduled"
-        ? t("Waits for {{part}}, which starts {{time}}", { part, time })
+        ? t("Waits for {{part}}, which can start no earlier than {{time}}", { part, time })
         : t("Waits for {{part}}, which waits until {{time}}", { part, time });
-      return fact.reason === "scheduled" ? t("Work starts {{time}}", { time }) : t("Waits until {{time}}", { time });
+      return fact.reason === "scheduled" ? t("Work can start no earlier than {{time}}", { time }) : t("Waits until {{time}}", { time });
     }
     if (fact.reason === "capacity" && name && busy) {
       const line = position ? t("Number {{position}} in line at {{name}}", { position, name }) : t("In line at {{name}}", { name });
@@ -277,7 +279,7 @@ export default function WorkspaceBoard({ board, refused, work, agents, departmen
       {!!lines.length && <p className={`type-secondary ${column === "you" ? "text-warning" : "text-text-secondary"}`}>{lines.join(" · ")}</p>}
       {column !== "done" && <>{!item.approval_review && <Capacity wait={item.local_wait} />}<ServiceWait job={item.service_wait} /></>}
       {age && fact?.basis !== "ask" && <p className={secondary}>{age}</p>}
-      {action ? <div className="relative w-fit max-w-full">{action}</div> : fact?.stuck &&
+      {action ? <div className="relative w-fit max-w-full">{action}</div> : fact?.action === "assign" &&
         <p className={secondary}>{t("Ask the person who started this work, a lead or an administrator to reassign it.")}</p>}
       {column === "you" && <WorkReview key={item.approval_review?.card} board={board} item={item.id}
         approval={item.approval_review} ask={myAsk(questions, viewer.member, item.unknown_review)} fromBoard />}

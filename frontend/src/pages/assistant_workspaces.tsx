@@ -846,7 +846,7 @@ function waitFor(item: Item, picker: Picker) {
   const parts = workStatus(item) === "waiting" && item.waits_for_parts && !wait && label("children");
   const scheduled = item.status === "queued" && item.not_before && Date.parse(item.not_before) > Date.now() ? item.not_before : null;
   return [parts, wait && label(wait.type), wait?.reason && stopReason(wait.reason), wait?.until && date(wait.until),
-    scheduled && translateUi("Work starts {{time}}", { time: date(scheduled) }),
+    scheduled && translateUi("Work can start no earlier than {{time}}", { time: date(scheduled) }),
     ...item.holds.filter(h => h !== "not_before" || !scheduled).map(label)].filter(Boolean).join(" · ");
 }
 

@@ -157,7 +157,7 @@ export const workItem = z.object({
   ...approvalFields, local_wait: localWait, approval_agent: id("agt").optional(),
   limits,
   id: itemId, key: z.string(), title: z.string(), goal: z.string(), status: z.string(),
-  assignee: actor.nullish(), result, failure,
+  assignee: actor.extend({ role: z.string().optional() }).nullish(), result, failure,
   expected_values: z.array(expectedValue).optional(),
   unknown_review: z.boolean().optional(),
   reviewer: actor.optional(), leader_review: z.boolean().optional(), revisions_requested: z.number().int().nonnegative().optional(),
