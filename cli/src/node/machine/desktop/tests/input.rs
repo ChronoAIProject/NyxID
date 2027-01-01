@@ -96,7 +96,10 @@ async fn chunked_owner_binary_input_applies_strictly_in_order_and_redacts_full_p
 async fn owner_binary_input_refusals_emit_metadata_only_errors_without_leaking_text() {
     let fail_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
     let fail_flag = fail_mode.clone();
-    let mut fixture = TestDesktopFixture::new(Arc::new(move |_tool, _args| {
+    let mut fixture = TestDesktopFixture::new(Arc::new(move |tool, _args| {
+        if tool == "press_key" {
+            std::thread::sleep(Duration::from_millis(100));
+        }
         match fail_flag.load(std::sync::atomic::Ordering::Acquire) {
             1 => bail!("simulated driver failure with secret-value-do-not-leak"),
             2 => Err(super::super::native_input::NativeInputError::not_started(
