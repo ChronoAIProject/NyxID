@@ -2,7 +2,7 @@
 use chrono::Utc;
 use futures::TryStreamExt;
 use mongodb::{
-    Database,
+    ClientSession, Database,
     bson::{self, Document, doc},
 };
 
@@ -68,6 +68,30 @@ pub struct StandingUpdate {
     pub limit: Option<Option<Credits>>,
 }
 
+/// The largest buffer of the version in effect and of every scheduled one.
+/// Publication also writes the settings row, so both see the same versions.
+async fn required_buffer(
+    db: &Database,
+    service_id: &str,
+    session: &mut ClientSession,
+) -> AppResult<Option<Credits>> {
+    let now = Utc::now().timestamp_millis();
+    let mut versions = db
+        .collection::<PrepaidPolicy>(PREPAID_POLICIES)
+        .find(doc! {"service_id":service_id})
+        .sort(doc! {"revision":-1})
+        .session(&mut *session)
+        .await?;
+    let mut required: Option<Credits> = None;
+    while let Some(version) = versions.next(session).await.transpose()? {
+        required = required.max(Some(version.buffer_credits));
+        if version.effective_at_ms <= now {
+            break;
+        }
+    }
+    Ok(required)
+}
+
 pub async fn update(
     db: &Database,
     service_id: &str,
@@ -121,20 +145,12 @@ pub async fn update(
             "Standing limit must be positive".into(),
         ));
     }
-    // Publication also writes this settings row. Include scheduled versions
-    // so a later cutoff cannot silently disable debit.
     if limit != old_limit
-        && let Some(latest) = db
-            .collection::<PrepaidPolicy>(PREPAID_POLICIES)
-            .find_one(doc! {"service_id":service_id})
-            .sort(doc! {"revision":-1})
-            .session(&mut session)
-            .await?
-        && limit.is_none_or(|value| value < latest.buffer_credits)
+        && let Some(buffer) = required_buffer(db, service_id, &mut session).await?
+        && limit.is_none_or(|value| value < buffer)
     {
         return Err(AppError::ValidationError(format!(
-            "The low credit limit must cover the latest prepaid buffer of {} credits",
-            latest.buffer_credits
+            "The low credit limit must cover the prepaid buffer of {buffer} credits"
         )));
     }
     if let Some(client) = receiver.as_deref() {

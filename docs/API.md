@@ -12077,7 +12077,7 @@ GET also returns `standing_receiver_client_id` (active identity-event receiver
 record UUID) and `standing_low_limit_credits` (positive exact decimal string).
 Both default to null. On PUT omission preserves each field and null requests
 removal. Once a policy is published, clearing the limit or lowering it below
-the newest published buffer returns 400, including for scheduled versions.
+the buffer of the version in effect or of a scheduled version returns 400.
 Enabling the receiver requires a limit and a producer with usage read scope.
 
 ### Sandbox usage policies

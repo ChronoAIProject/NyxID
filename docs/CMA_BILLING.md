@@ -485,15 +485,15 @@ To change the buffer or to add streams, publish the next version with the whole
 list. Compare the preview with the latest version after adding Sandboxes.
 The audit entry counts all omitted eligible streams, including those outside
 the preview. Listing a stream later never bills its earlier usage. Settings
-reject a change that clears the low limit or lowers it below the newest
-published buffer, including a scheduled version.
+reject a change that clears the low limit or lowers it below the buffer of
+the version in effect or of a scheduled version.
 
 Upgrade every server before the first publication. **Turn debit off on every
 server before going back to an older version.** Follow the
 [rollback preflight](#rollout-and-remaining-launch-work) and respect the
 permanent compatibility floor. Older servers can drop the selection when
 saving settings. To recover, upgrade every server, restore a low limit that
-covers the effective and latest published buffers, and publish the next version
+covers the effective and every scheduled buffer, and publish the next version
 for the same person with the full stream list if the selection was lost.
 
 Debit-enabled startup checks the [first epoch cutoff](#rollout-and-remaining-launch-work)

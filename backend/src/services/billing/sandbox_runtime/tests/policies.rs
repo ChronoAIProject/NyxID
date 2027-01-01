@@ -884,26 +884,34 @@ async fn saving_the_settings_keeps_the_selected_policy() {
     let mut scheduled = p.input().await;
     scheduled.buffer_credits = Credits::from_whole(5);
     p.publish(&scheduled).await.unwrap();
+    // A later version with a smaller buffer does not lower the requirement.
+    p.publish(&p.input().await).await.unwrap();
     let saved = p.settings().await;
     let actor = AuditActor::from_auth_user(&crate::test_utils::test_auth_user(&p.f.owner));
-    for limit in [None, Some(Credits::from_whole(4))] {
-        let result = sandbox_settings::update(
-            &p.f.db,
-            &p.f.service.id,
-            saved.authorized_producer_service_account_id.as_deref(),
-            saved.revision,
-            sandbox_settings::StandingUpdate {
-                receiver: None,
-                limit: Some(limit),
-            },
-            &actor,
-            &KEY,
-        )
-        .await;
-        assert!(
-            matches!(result, Err(AppError::ValidationError(m)) if m.contains("latest prepaid buffer"))
-        );
-        assert_eq!(p.settings().await.revision, saved.revision);
+    for in_effect in [false, true] {
+        if in_effect {
+            p.set_start(1, 1000).await;
+            p.set_start(2, 3000).await;
+        }
+        for limit in [None, Some(Credits::from_whole(4))] {
+            let result = sandbox_settings::update(
+                &p.f.db,
+                &p.f.service.id,
+                saved.authorized_producer_service_account_id.as_deref(),
+                saved.revision,
+                sandbox_settings::StandingUpdate {
+                    receiver: None,
+                    limit: Some(limit),
+                },
+                &actor,
+                &KEY,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(AppError::ValidationError(m)) if m.contains("must cover the prepaid buffer"))
+            );
+            assert_eq!(p.settings().await.revision, saved.revision);
+        }
     }
     let next = sandbox_settings::update(
         &p.f.db,
