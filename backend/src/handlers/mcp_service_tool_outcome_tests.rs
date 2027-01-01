@@ -3105,6 +3105,16 @@ pub(crate) mod programs_tests {
     }
 
     pub(crate) async fn caught_refusal(f: &Fixture, key: &str, name: &str, input: Value) -> Value {
+        check_refusal(f, key, name, input, None).await
+    }
+
+    pub(crate) async fn check_refusal(
+        f: &Fixture,
+        key: &str,
+        name: &str,
+        input: Value,
+        unsent: Option<(&str, &str)>,
+    ) -> Value {
         let (_, single) = Box::pin(invoke_via_call_tool(
             f,
             &chat_auth(f).await,
@@ -3130,7 +3140,14 @@ pub(crate) mod programs_tests {
         assert_eq!(refused["changes"], 0);
         let inner = last_active_activity_json(f).await;
         assert_ne!(inner["id"], ordinary["id"]);
-        assert_eq!(inner["service_outcome"], ordinary["service_outcome"]);
+        let mut expected = ordinary["service_outcome"].clone();
+        if let Some((stage, code)) = unsent {
+            assert_eq!(expected["stage"], "transport_unknown");
+            assert_eq!(expected["error_code"], "execution_failed");
+            expected["stage"] = json!(stage);
+            expected["error_code"] = json!(code);
+        }
+        assert_eq!(inner["service_outcome"], expected);
         args
     }
 
@@ -3362,7 +3379,14 @@ pub(crate) mod programs_tests {
             .expect(2)
             .mount(&fx.server)
             .await;
-        let args = caught_refusal(f, &key, "cma__update", json!({})).await;
+        let args = check_refusal(
+            f,
+            &key,
+            "cma__update",
+            json!({}),
+            Some(("connection_unavailable", "channel_platform_error")),
+        )
+        .await;
         assert_eq!(fx.server.received_requests().await.unwrap().len(), 2);
         fx.server.verify().await;
         fx.server.reset().await;
