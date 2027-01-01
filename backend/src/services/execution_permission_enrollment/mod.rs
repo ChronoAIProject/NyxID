@@ -74,12 +74,13 @@ async fn memberships(
     } else {
         query.await?.try_collect().await?
     };
-    Ok(membership_scopes(rows))
+    Ok(membership_scopes(
+        rows.into_iter().map(|m| (m.org_user_id, m.role)).collect(),
+    ))
 }
 
-fn membership_scopes(rows: Vec<OrgMembership>) -> Option<Vec<(String, OrgRole)>> {
-    (rows.len() <= MAX_MEMBERSHIPS)
-        .then(|| rows.into_iter().map(|m| (m.org_user_id, m.role)).collect())
+fn membership_scopes(rows: Vec<(String, OrgRole)>) -> Option<Vec<(String, OrgRole)>> {
+    (rows.len() <= MAX_MEMBERSHIPS).then_some(rows)
 }
 
 async fn rows(
@@ -162,58 +163,58 @@ async fn resolve_scopes(
 pub(crate) async fn live_enabled(
     db: &Database,
     actor: &str,
-    mut session: Option<&mut ClientSession>,
+    session: Option<&mut ClientSession>,
 ) -> AppResult<bool> {
     let collection = db.collection::<Document>(USERS);
     let active_filter = doc! {
         "_id":actor,"user_type":"person","is_active":true,"platform_personal_deleting":{"$ne":true}
     };
-    if session.is_none() {
-        // Only the active person contributes scopes. Keep the same limit,
-        // typed validation and personal override precedence as the session path.
-        #[derive(serde::Deserialize)]
-        struct ActivePerson {
-            memberships: Option<Vec<OrgMembership>>,
-        }
+    let Some(session) = session else {
+        // The union may return rows in any order. Only the person branch
+        // can emit the marker. Memberships keep their original BSON size.
         let pipeline = [
-            doc! {"$match":&active_filter},
-            doc! {"$project":{"_id":1}},
-            doc! {"$lookup":{"from":MEMBERSHIPS,"pipeline":[
+            doc! {"$match":active_filter},
+            doc! {"$project":{"_id":0,"active_person":{"$literal":true}}},
+            doc! {"$unionWith":{"coll":MEMBERSHIPS,"pipeline":[
                 {"$match":{"member_user_id":actor,"revoked_at":null}},
-                {"$limit":MAX_MEMBERSHIPS as i64+1}
-            ],"as":"memberships"}},
-            doc! {"$project":{"memberships":{"$cond":[{"$lt":[{"$bsonSize":"$$ROOT"},16*1024*1024]},"$memberships",null]}}},
+                {"$limit":MAX_MEMBERSHIPS as i64+1},
+                {"$unset":"active_person"}
+            ]}},
         ];
-        let Some(person) = collection
+        let mut cursor = collection
             .aggregate(pipeline)
             .max_time(READ_TIMEOUT)
-            .with_type::<ActivePerson>()
-            .await?
-            .try_next()
-            .await?
-        else {
-            return Ok(false);
-        };
-        if let Some(memberships) = person.memberships {
-            let scopes = membership_scopes(memberships);
-            return resolve_scopes(db, actor, true, scopes, None)
-                .await?
-                .ok_or_else(limit_error);
+            .await?;
+        let mut active = false;
+        let mut memberships = Vec::new();
+        while let Some(row) = cursor.try_next().await? {
+            if row.get_bool("active_person") == Ok(true) {
+                active = true;
+            } else {
+                let membership: OrgMembership = bson::from_document(row).map_err(|_| {
+                    AppError::Internal("Invalid execution enrollment membership".into())
+                })?;
+                memberships.push((membership.org_user_id, membership.role));
+            }
         }
-    }
-    let query = collection
+        if !active {
+            return Ok(false);
+        }
+        let scopes = membership_scopes(memberships);
+        return resolve_scopes(db, actor, true, scopes, None)
+            .await?
+            .ok_or_else(limit_error);
+    };
+    let active = collection
         .find_one(active_filter)
         .projection(doc! {"_id":1})
-        .max_time(READ_TIMEOUT);
-    let active = if let Some(tx) = session.as_deref_mut() {
-        query.session(tx).await?
-    } else {
-        query.await?
-    };
+        .max_time(READ_TIMEOUT)
+        .session(&mut *session)
+        .await?;
     if active.is_none() {
         return Ok(false);
     }
-    scoped_enabled(db, actor, true, session)
+    scoped_enabled(db, actor, true, Some(session))
         .await?
         .ok_or_else(limit_error)
 }
