@@ -31,6 +31,16 @@ pub(crate) async fn prepare(
     .await
 }
 
+async fn instructions(state: &AppState, row: &Template) -> Result<Value> {
+    let mut content = library::open(state, row).await?;
+    if !content["instructions"].is_string()
+        || content["digest"] != canonical_digest(&content["instructions"])
+    {
+        return Err(Error::Unavailable);
+    }
+    Ok(content["instructions"].take())
+}
+
 pub(crate) async fn add_to_brief(
     state: &AppState,
     owner: &str,
@@ -52,19 +62,41 @@ pub(crate) async fn add_to_brief(
     else {
         return Ok(());
     };
-    let content = library::open(state, &row)
+    let text = instructions(state, &row)
         .await
         .map_err(|_| AppError::AssistantTurnRequired)?;
-    let text = content["instructions"]
-        .as_str()
-        .ok_or(AppError::AssistantTurnRequired)?;
-    if content["digest"] != canonical_digest(&content["instructions"]) {
-        return Err(AppError::AssistantTurnRequired);
-    }
-    if !text.is_empty() {
-        work["role_guidance"] = json!(text);
+    if text != "" {
+        work["role_guidance"] = text;
     }
     Ok(())
+}
+
+pub(in crate::services::assistant_workspaces::setup) async fn restore(
+    state: &AppState,
+    owner: &str,
+    links: &Value,
+    payload: &mut Value,
+) -> Result<bool> {
+    let links = links.as_object().ok_or(Error::Unavailable)?;
+    let ids: Vec<_> = links.keys().collect();
+    let mut restored = 0;
+    let mut rows = state
+        .db
+        .collection::<Template>(COLLECTION_NAME)
+        .find(doc! {"user_id":owner,"phase":PHASE,"_id":{"$in":ids}})
+        .await?;
+    while let Some(row) = rows.try_next().await? {
+        let text = instructions(state, &row).await?;
+        for path in links[&row.id].as_array().ok_or(Error::Unavailable)? {
+            let agent = path
+                .as_str()
+                .and_then(|p| payload.pointer_mut(p))
+                .ok_or(Error::Unavailable)?;
+            agent["instructions"] = text.clone();
+        }
+        restored += 1;
+    }
+    Ok(restored == links.len())
 }
 
 pub(crate) async fn remove(

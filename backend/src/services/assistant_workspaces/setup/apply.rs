@@ -921,12 +921,18 @@ async fn claim_due(db: &Database, filter: Document) -> Result<Option<Proposal>> 
         .await?)
 }
 
+#[derive(Clone)]
+struct RoleConsent {
+    revision: crate::models::workspace_template::Template,
+    versions: Vec<(String, bson::Binary)>,
+}
+
 // Local writes and their receipts always commit together. A late worker
 // cannot leave grants or consent behind after the next epoch takes over.
 #[derive(Clone)]
 pub(crate) struct Ticket {
     requirements: templates::PlanRequirements,
-    role: Option<Box<crate::models::workspace_template::Template>>,
+    role: Option<Box<RoleConsent>>,
     filter: Document,
     observed: Option<String>,
     attempted_at: Option<bson::DateTime>,
@@ -1065,15 +1071,28 @@ impl Ticket {
         if write.matched_count != 1 {
             return Err(AppError::Conflict("Workspace creation changed".into()));
         }
-        if let Some(role) = self.role.as_deref() {
-            use crate::models::workspace_template::{COLLECTION_NAME, Template};
-            if id != role.generation.to_string() {
+        if let Some(RoleConsent { revision, versions }) = self.role.as_deref() {
+            use crate::models::workspace_template;
+            if id != revision.generation.to_string() {
                 return Err(invalid());
             }
-            db.collection::<Template>(COLLECTION_NAME)
-                .insert_one(role)
-                .session(tx)
+            db.collection::<workspace_template::Template>(workspace_template::COLLECTION_NAME)
+                .insert_one(revision)
+                .session(&mut *tx)
                 .await?;
+            for (version, sealed) in versions {
+                let write = db
+                    .collection::<Proposal>(COLLECTION_NAME)
+                    .update_one(
+                        doc! {"_id":version, "user_id":&revision.user_id, "phase":"proposal"},
+                        doc! {"$set":{"sealed":sealed}},
+                    )
+                    .session(&mut *tx)
+                    .await?;
+                if write.matched_count != 1 {
+                    return Err(invalid());
+                }
+            }
         }
         Ok(())
     }

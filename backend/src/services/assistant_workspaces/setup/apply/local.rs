@@ -306,10 +306,22 @@ pub(super) async fn execute(w: &Work<'_>, ticket: &mut Ticket, s: &Step) -> Resu
             .or(clear.then_some(""))
         {
             let generation = previous["share"].as_i64().unwrap_or(0) + 1;
-            ticket.role = Some(Box::new(
+            let revision =
                 templates::role::prepare(w.state, &w.head.user_id, id, ws, generation, text)
-                    .await?,
-            ));
+                    .await?;
+            let versions = if text.is_empty() {
+                vec![]
+            } else {
+                store::link_role(
+                    w.state,
+                    w.head,
+                    &w.plan.agents[i].reference,
+                    text,
+                    &revision.id,
+                )
+                .await?
+            };
+            ticket.role = Some(Box::new(RoleConsent { revision, versions }));
         }
         Box::pin(registration::share_for_setup(
             w.state,

@@ -438,6 +438,9 @@ async fn workspace_role_instructions_follow_only_the_reviewed_template_share() {
         .await
         .unwrap();
     assert_eq!(card["agents"][2]["instructions_too_long"], true);
+    let mut plan = card["plan"].clone();
+    plan["agents"][2]["instructions"] = json!("Read each heading.");
+    let card = signed(&f, person, id, edit(&card, plan)).await.unwrap();
     for agent in card["plan"]["agents"].as_array().unwrap() {
         signed(&f, person, id, confirm_agent(&card, agent))
             .await
@@ -452,7 +455,7 @@ async fn workspace_role_instructions_follow_only_the_reviewed_template_share() {
         .unwrap();
     let rows = db.collection::<Document>(workspace_template::COLLECTION_NAME);
     let scope = doc! {"phase": templates::role::PHASE, "user_id":&f.owner};
-    assert_eq!(rows.count_documents(scope.clone()).await.unwrap(), 1);
+    assert_eq!(rows.count_documents(scope.clone()).await.unwrap(), 2);
     let sealed = rows.find_one(scope.clone()).await.unwrap().unwrap();
     assert!(!format!("{sealed:?}").contains("checklist"));
     guild::record::verify(
@@ -539,7 +542,38 @@ async fn workspace_role_instructions_follow_only_the_reviewed_template_share() {
         .await
         .unwrap();
     assert!(unchanged["plan"]["agents"][1].get("instructions").is_none());
+    let head = store::current(db, &f.owner, id).await.unwrap();
+    for version in 1..=head.generation {
+        let (row, payload) = store::open(&f.state, &head, version).await.unwrap();
+        assert_eq!(store::digest(&row, &payload), row.digest);
+        assert_eq!(
+            payload["template"]["plan"]["agents"][1]["instructions"],
+            text
+        );
+        if version > 1 {
+            assert_eq!(payload["plan"]["agents"][1]["instructions"], text);
+        }
+    }
+    guild::registration::withdraw(
+        &f.state,
+        &test_auth_user(&f.owner),
+        &writer.id,
+        share.workspace_id.clone().try_into().unwrap(),
+        share.generation,
+    )
+    .await
+    .unwrap();
     assert_eq!(rows.count_documents(scope.clone()).await.unwrap(), 1);
+    for version in 1..=head.generation {
+        let (_, payload) = store::open(&f.state, &head, version).await.unwrap();
+        assert_eq!(payload["template"]["plan"]["agents"][1]["instructions"], "");
+        assert!(!payload.to_string().contains("checklist"));
+    }
+    let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    assert_eq!(
+        card["plan"]["agents"][2]["instructions"],
+        "Read each heading."
+    );
     guild::registration::departed(db, &f.owner, &share.workspace_id.try_into().unwrap())
         .await
         .unwrap();

@@ -1667,9 +1667,9 @@ Seal the text and its digest in `workspace_templates` under phase
 `role_instructions`. Key revisions by owner, agent, workspace and the
 share generation at consent. Commit the row with the share and setup
 receipt. Clearing the text records an empty revision. Earlier runs keep
-their original revision until the share ends. Withdrawal, departure and
-a registration ended by the workspace remove the instructions. Account
-erasure removes all rows. Export includes template metadata only.
+their original revision until the share ends. Ending a share also clears
+the instructions kept with its request. Account erasure removes all rows.
+Export includes template metadata only.
 
 The team contains 1–32 agents. An existing specialist from the organization
 that owns the workspace may join that team's proposal. An unavailable
