@@ -911,6 +911,15 @@ async fn regrant_cannot_revive_parent_child_or_pending_attempt_before_cleanup() 
         .unwrap();
     observe_api_key(&f.db, &raw).await.unwrap();
     let (id, secret) = issued(f.renew(1).await);
+    let ahead = bson::DateTime::from_chrono(now() + Duration::days(1));
+    key_mutations::update_one(
+        &f.db,
+        doc! {"_id":&id},
+        doc! {"$set":{"created_at":ahead}},
+        None,
+    )
+    .await
+    .unwrap();
     consent_service::revoke_consent(&f.db, &f.user, &f.client.id)
         .await
         .unwrap();
@@ -923,7 +932,24 @@ async fn regrant_cannot_revive_parent_child_or_pending_attempt_before_cleanup() 
     )
     .await
     .unwrap();
+    let fence =
+        f.db.collection::<bson::Document>(consent_service::REVOCATION_FENCES)
+            .find_one(doc! {"_id":format!("{}:{}",f.user,f.client.id)})
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        fence.get_datetime("client_keys_revoked_at").unwrap(),
+        &ahead
+    );
+    assert!(fence.get_datetime("revoked_at").unwrap() < &ahead);
     f.active(2).await;
+    let parent = f.row(&f.old.id).await;
+    assert!(
+        crate::mw::auth::api_key_auth_user(&f.db, &parent, None, None, None)
+            .await
+            .is_err()
+    );
     for key in [&f.old.full_key, &*raw, &secret] {
         assert!(observe_api_key(&f.db, key).await.is_err());
         assert!(

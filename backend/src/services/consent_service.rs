@@ -879,8 +879,11 @@ async fn revoke_consent_in_session(
             doc! {"$set": {
                 "user_id": user_id,
                 "client_id": client_id,
+                // Browser requests compare their issuance time to the withdrawal
+                // itself, even if a key was stamped by a faster clock.
+                "revoked_at": bson::DateTime::now(),
                 "version": Uuid::new_v4().to_string(),
-            }, "$max":{"revoked_at":at}},
+            }, "$max":{"client_keys_revoked_at":at}},
         )
         .upsert(true)
         .session(&mut *session)

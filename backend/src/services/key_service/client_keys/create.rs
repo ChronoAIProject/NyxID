@@ -100,8 +100,8 @@ impl Creation {
             Err(AppError::ValidationError(_)) => return Ok(Reply::InvalidRequest),
             Err(error) => return Err(error),
         };
-        if let Some(previous) = pending {
-            end(db, tx, &previous).await?;
+        if let Some(previous) = &pending {
+            end(db, tx, previous).await?;
         }
         let key = db
             .collection::<ApiKey>(API_KEYS)
@@ -111,7 +111,11 @@ impl Creation {
             .ok_or_else(inconsistent)?;
         // A same-millisecond regrant or a slow clock cannot issue a key
         // that is already on the withdrawn side of the cutoff.
-        if !allowed(db, &key, Some(&mut *tx)).await? {
+        if pending
+            .as_ref()
+            .is_none_or(|old| key.created_at < old.created_at)
+            && !allowed(db, &key, Some(&mut *tx)).await?
+        {
             return Err(inconsistent());
         }
         audit(

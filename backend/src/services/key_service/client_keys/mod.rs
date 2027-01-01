@@ -268,7 +268,9 @@ impl Request<'_> {
                     ..key.clone()
                 };
                 key_mutations::insert_one(db, &next, Some(&mut *tx)).await?;
-                if !allowed(db, &next, Some(&mut *tx)).await? {
+                // The same app and owner are fenced. Only clock skew can
+                // put a successor before the already checked source.
+                if next.created_at < key.created_at && !allowed(db, &next, Some(&mut *tx)).await? {
                     return Err(inconsistent());
                 }
                 copy_bindings(db, tx, &key, &next).await?;

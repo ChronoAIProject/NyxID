@@ -668,6 +668,53 @@ async fn http_attempt_table_for_creation_and_renewal() {
 }
 
 #[tokio::test]
+async fn regrant_allows_a_fresh_creation_without_reopening_the_withdrawn_slot() {
+    let f = Fixture::new().await;
+    let state = test_app_state(f.db.clone());
+    let app = router(&state);
+    let path = "/oauth/client-keys";
+    let token = personal(&state, &f, std::slice::from_ref(&f.service));
+    let send = |h, n| http(&app, "POST", path, h, create_body(&f, &token, n));
+    let old = read(send(headers(&f), 1).await, StatusCode::CREATED).await;
+    consent_service::revoke_consent(&f.db, &f.user, &f.client.id)
+        .await
+        .unwrap();
+    consent_service::grant_consent_with_services(
+        &f.db,
+        &f.user,
+        &f.client.id,
+        "openid proxy",
+        Some(vec![f.service.clone()]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read(send(headers(&f), 2).await, StatusCode::CONFLICT).await,
+        json!({"error":"key_ended"})
+    );
+    let mut fresh = headers(&f);
+    fresh.insert("idempotency-key", "fresh".parse().unwrap());
+    let new = read(send(fresh, 1).await, StatusCode::CREATED).await;
+    for cleanup in [false, true] {
+        if cleanup {
+            keys::clean_withdrawn(&f.db, &mut String::new())
+                .await
+                .unwrap();
+        }
+        use crate::services::key_service::validate_api_key;
+        assert!(
+            validate_api_key(&f.db, old["key"].as_str().unwrap())
+                .await
+                .is_err()
+        );
+        validate_api_key(&f.db, new["key"].as_str().unwrap())
+            .await
+            .unwrap();
+    }
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn http_renewal_refusal_table() {
     let f = Fixture::new().await;
     let app = router(&test_app_state(f.db.clone()));

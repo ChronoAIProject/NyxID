@@ -39,14 +39,14 @@ fn status(mut stages: Vec<Document>) -> Vec<Document> {
         doc! {"$lookup":{"from":CLIENTS,"localField":"app","foreignField":"_id",
             "pipeline":[{"$project":{"is_active":1,"client_keys_revoked_at":1}}],"as":"client"}},
         doc! {"$lookup":{"from":consent_service::REVOCATION_FENCES,"localField":"pair","foreignField":"_id",
-            "pipeline":[{"$project":{"revoked_at":1}}],"as":"withdrawal"}},
+            "pipeline":[{"$project":{"client_keys_revoked_at":1}}],"as":"withdrawal"}},
         doc! {"$lookup":{"from":USERS,"localField":"user_id","foreignField":"_id",
             "pipeline":[{"$match":{"platform_personal_deleting":{"$ne":true}}},{"$project":{"_id":1}}],"as":"owner"}},
         doc! {"$project":{"allowed":{"$and":[
             {"$eq":[{"$first":"$client.is_active"},true]},
             {"$eq":[{"$size":"$owner"},1]},
             {"$gt":["$created_at",{"$ifNull":[{"$first":"$client.client_keys_revoked_at"},null]}]},
-            {"$gt":["$created_at",{"$ifNull":[{"$first":"$withdrawal.revoked_at"},null]}]},
+            {"$gt":["$created_at",{"$ifNull":[{"$first":"$withdrawal.client_keys_revoked_at"},null]}]},
         ]}}},
     ]);
     stages
