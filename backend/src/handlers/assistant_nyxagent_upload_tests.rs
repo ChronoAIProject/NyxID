@@ -401,11 +401,37 @@ async fn check_turn(
     .unwrap();
 }
 
-#[tokio::test]
-async fn all_ten_upload_types_reach_first_resumed_and_attachment_only_turns() {
-    let _budget_guard = crate::services::assistant_upload_service::byte_budget::test_guard().await;
-    let (state, calls, server) = setup_options(None, Duration::ZERO, Vec::new(), true).await;
-    for file in fixtures() {
+mod first_resumed_and_attachment_only_turns {
+    use super::*;
+
+    macro_rules! case {
+        ($name:ident, $file:literal) => {
+            #[tokio::test]
+            async fn $name() {
+                Box::pin(check($file)).await;
+            }
+        };
+    }
+
+    case!(png, "photo.png");
+    case!(jpeg, "photo.jpg");
+    case!(gif, "photo.gif");
+    case!(webp, "photo.webp");
+    case!(pdf, "report.pdf");
+    case!(docx, "report.docx");
+    case!(json, "data.json");
+    case!(csv, "table.csv");
+    case!(markdown, "notes.md");
+    case!(text, "notes.txt");
+
+    async fn check(name: &str) {
+        let _budget_guard =
+            crate::services::assistant_upload_service::byte_budget::test_guard().await;
+        let file = fixtures()
+            .into_iter()
+            .find(|file| file.name == name)
+            .unwrap();
+        let (state, calls, server) = setup_options(None, Duration::ZERO, Vec::new(), true).await;
         let id = Box::pin(draft_id(&state)).await;
         for (text, resumed) in [
             ("請讀這份文件", false),
@@ -426,9 +452,9 @@ async fn all_ten_upload_types_reach_first_resumed_and_attachment_only_turns() {
             ))
             .await;
         }
+        assert_eq!(calls.lock().await.len(), 3);
+        server.abort();
     }
-    assert_eq!(calls.lock().await.len(), 30);
-    server.abort();
 }
 
 #[tokio::test]

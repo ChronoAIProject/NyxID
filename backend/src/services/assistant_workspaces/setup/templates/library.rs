@@ -332,35 +332,35 @@ pub(in crate::services::assistant_workspaces::setup) async fn offer_vacancies(
     owner: &str,
     plan: &mut Plan,
     previous: Option<&Value>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
+    let mut offered = Vec::new();
     let Some(ws) = &plan.workspace_id else {
-        return Ok(());
+        return Ok(offered);
     };
     let reviewed = |agent: &schema::Agent| {
         previous.is_none_or(|v| {
-            v["agents"].as_array().is_some_and(|rows| {
+            v["resolved"]["agents"].as_array().is_some_and(|rows| {
                 rows.iter()
                     .any(|row| row["ref"] == agent.reference && row["role_skills"].is_array())
             })
         })
     };
-    if !plan.agents.iter().any(reviewed) {
-        return Ok(());
+    if let Some(choices) = previous.and_then(|p| p.get("vacancy_overrides")) {
+        plan.vacancy_overrides =
+            serde_json::from_value(choices.clone()).map_err(|_| Error::Unavailable)?;
     }
     if !visible(&state.db, owner).await {
-        return Ok(());
+        return Ok(offered);
     }
     let roles = open_positions(state, owner, ws).await?;
     for agent in &mut plan.agents {
-        if agent.kind == schema::Kind::NewSpecialist
-            && reviewed(agent)
-            && let Some((_, role)) = roles
-                .iter()
-                .find(|(_, role)| fills(role, agent, agent.reference == plan.coordinator))
-        {
-            if previous.is_none() && agent.instructions.is_none() {
-                offer_instructions(agent, role["instructions"].as_str());
-            }
+        if agent.kind != schema::Kind::NewSpecialist {
+            continue;
+        }
+        let matched = roles
+            .iter()
+            .find(|(_, role)| fills(role, agent, agent.reference == plan.coordinator));
+        if reviewed(agent) && let Some((_, role)) = matched {
             if let Some(names) = role.get("skills") {
                 agent.role_skills.names =
                     serde_json::from_value(names.clone()).map_err(|_| Error::Unavailable)?;
@@ -370,8 +370,30 @@ pub(in crate::services::assistant_workspaces::setup) async fn offer_vacancies(
                 }
             }
         }
+        let text = matched
+            .and_then(|(_, role)| role["instructions"].as_str())
+            .filter(|text| !text.is_empty());
+        if let Some(choice) = &agent.instructions {
+            if Some(choice.as_str()) != text {
+                plan.vacancy_overrides.insert(agent.reference.clone());
+            }
+            continue;
+        }
+        let Some(text) = text else {
+            continue;
+        };
+        if plan.vacancy_overrides.contains(&agent.reference) {
+            agent.instructions = previous
+                .and_then(|p| p["plan"]["agents"].as_array())
+                .and_then(|rows| rows.iter().find(|a| a["ref"] == agent.reference))
+                .and_then(|old| old["instructions"].as_str())
+                .map(str::to_owned);
+        } else {
+            offer_instructions(agent, text);
+            offered.push(agent.reference.clone());
+        }
     }
-    Ok(())
+    Ok(offered)
 }
 
 pub(in crate::services::assistant_workspaces::setup) enum VacancyChange {

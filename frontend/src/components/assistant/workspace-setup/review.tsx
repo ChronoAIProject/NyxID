@@ -239,9 +239,11 @@ export function TeamAccess({ card, owner, confirm, pending, review }: {
         </div>}
         {confirm && agent.ready && (card.confirmed_agents.includes(agent.ref)
           ? <p className="type-secondary text-done">{t("Confirmed")}</p>
-          : <DecisionButton review={review} disabled={pending} onClick={() => confirm(confirmation(agent, planned))}>
-            <ShieldCheck />{t("Confirm access")}
-          </DecisionButton>)}
+          : <div data-review-actions className="w-fit">
+            <DecisionButton review={review} disabled={pending} onClick={() => confirm(confirmation(agent, planned))}>
+              <ShieldCheck />{t("Confirm access")}
+            </DecisionButton>
+          </div>)}
       </li>;
     })}
   </ol>;

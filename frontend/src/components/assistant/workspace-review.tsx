@@ -1,4 +1,6 @@
+import { Link } from "@tanstack/react-router";
 import { useEffect, useSyncExternalStore } from "react";
+import { Trans } from "react-i18next";
 import { AppNotFound } from "@/components/shared/app-not-found";
 import { useApplyTheme } from "@/hooks/use-theme";
 import { setupEnabled, usePlanReview, useReturnToApp, type Scope } from "@/hooks/use-workspace-setup";
@@ -20,7 +22,6 @@ type Props = { kind: "requests" | "plans"; id: string; popup: boolean; user: Use
 
 export default function WorkspaceReview({ kind, id, popup, user }: Props) {
   useApplyTheme("assistant");
-  useUiTranslation();
   useEffect(watchAssistantSession, []);
   const revision = useSyncExternalStore(subscribeAssistantIdentity, getAssistantIdentityRevision);
   if (kind === "plans" ? !setupEnabled(user) : !userHasFeature(user, FEATURE_FLAG.ASSISTANT_WORKSPACE_REQUESTS)) {
@@ -40,14 +41,19 @@ export default function WorkspaceReview({ kind, id, popup, user }: Props) {
 }
 
 function PlanReview({ id, session, popup }: { id: string; session: Pick<Scope, "owner" | "revision">; popup: boolean }) {
+  const { i18n } = useUiTranslation();
   const query = usePlanReview(session, id);
   const card = query.data?.card;
   const expired = useAttachmentExpiry(card?.status === "draft" ? card.expires_at : undefined);
   const refresh = () => void query.refetch();
-  if (query.error?.message === "404" || (card && !card.prepared_by)) return <AppNotFound />;
+  if (query.error?.message === "404") return <AppNotFound />;
   if (query.error) return <Problem error={query.error} retry={refresh} />;
   if (!card || query.isFetching) return <p role="status">{t("Loading proposal…")}</p>;
   if (expired) return <Problem error={new Error("410")} />;
+  if (!card.prepared_by) return <p role="status">
+    <Trans i18n={i18n} ns="app" i18nKey="The app no longer tracks the revised plan, but you can confirm it in <chat>your private chat</chat>."
+      components={{ chat: <Link to="/assistant" search={{ c: card.conversation_id }} className="text-violet-deep underline" /> }} />
+  </p>;
   const scope = { ...session, conversation: card.conversation_id, review: true };
   if (card.status === "approved") {
     if (popup && query.data?.saved) return <PopupDone />;

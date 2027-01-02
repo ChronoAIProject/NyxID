@@ -1932,8 +1932,12 @@ roles require computers. Offer new specialists only for other roles.
 On a page or chat revision, match the role by `ref` to the previous sealed
 vacancy. A separate hire matches the saved vacancy by reference, job and
 department, or by reference and job for a vacant coordinator. Only a newly
-selected `new_specialist` inherits omitted instructions. The owner reviews
-the full text and can edit or clear it before confirming access. Leave
+selected `new_specialist` inherits omitted instructions. Check each draft
+and revision, including corrections to the job or department. The draft
+and revision tools list the matching refs in `saved_instructions_offered`
+without returning the text. Omit `instructions` to keep the offer on a
+later revision. An owner's edit or clear takes precedence. The owner
+reviews the full text before confirming access. Leave
 text over 8,000 characters unapplied and offer it in the editor for
 shortening. Vacancies saved without text have no default.
 

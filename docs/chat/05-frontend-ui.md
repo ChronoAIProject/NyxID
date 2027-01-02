@@ -1493,6 +1493,10 @@ a new version of the same plan. Show the updated access and require fresh
 confirmations. If an older server rejects the refresh or decline option,
 keep the card open and let the owner try again.
 
+Show each specialist’s instructions and access before their individual
+confirmation. When an edit ends app tracking, replace the review with a
+link to confirm the revised plan in the owner’s private chat.
+
 Require a fresh key or pointer press with the final detail and controls
 visible in a focused, stable window. Losing focus, resizing, moving the
 controls or changing the review cancels the press. A saved approval or
