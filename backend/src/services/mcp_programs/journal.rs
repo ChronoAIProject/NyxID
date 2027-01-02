@@ -815,6 +815,46 @@ impl Store<'_> {
         Ok(())
     }
 
+    pub(super) async fn finish_read_timeout(
+        &self,
+        lease: &Lease,
+        position: i32,
+        answer: &nyxid_programs::answer::Output,
+    ) -> Result<()> {
+        self.edit(
+            lease,
+            (position, answer),
+            |store, run, &(position, answer)| {
+                Box::pin(async move {
+                    let i = index(run, position)?;
+                    let p = &run.journal[i];
+                    // A late acknowledgement may hide a committed answer.
+                    // Only the still-open receipt at the frontier can time out.
+                    if run.operation_digest.is_some()
+                        || p.effect != Effect::Read
+                        || p.state != PositionState::Prepared
+                        || p.attempt < 2
+                        || !at_frontier(run, i)
+                        || !store
+                            .payload(run, i)
+                            .await?
+                            .decision
+                            .is_some_and(|d| d.background)
+                    {
+                        return Err(Error::InvalidTransition);
+                    }
+                    store.terminal(run, RunState::Error, answer).await?;
+                    if run.changes == 0 {
+                        run.final_answer =
+                            Some(store.seal(run, "final_answer", 0, 1, answer).await?);
+                    }
+                    Ok(())
+                })
+            },
+        )
+        .await
+    }
+
     pub async fn finish(
         &self,
         lease: &Lease,

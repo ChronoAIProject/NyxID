@@ -25,7 +25,10 @@ struct Stored {
     receipt: Option<Reply>,
     polls: usize,
     projections: usize,
+    advance_at_decision: u64,
     advance_at_receipt: u64,
+    durable_limits: Option<Limits>,
+    stall_finish: bool,
     advance_at_answer: u64,
     stall_receipt: bool,
     stall_answer: bool,
@@ -72,6 +75,47 @@ impl Script {
             Ok(())
         }
     }
+    // Like the host journal, store a size failure in the same write that
+    // settles the position, including the release of a refused change.
+    fn record_answer(&self, n: u32, value: &Answer, refused: bool) -> Result<()> {
+        let mut overflow = None;
+        self.write(|s| {
+            if !s.history.prepared[n as usize - 1].binding.read {
+                assert_eq!(s.history.dispatching.take(), Some(n));
+                if refused {
+                    s.history.counts.changes -= 1;
+                }
+            }
+            if let Some(limits) = s.durable_limits {
+                let used: u64 = s
+                    .history
+                    .entries
+                    .iter()
+                    .map(|entry| match entry {
+                        Entry::Answer(_, a) => answer::bytes(a),
+                        _ => 0,
+                    })
+                    .sum();
+                let bytes = answer::bytes(value);
+                overflow = if bytes > limits.answer as u64 {
+                    Some(Failure("answer_too_large"))
+                } else if used + bytes > limits.answers as u64 {
+                    Some(Failure("answers_too_large"))
+                } else {
+                    None
+                };
+                if let Some(error) = overflow {
+                    s.terminal = Some(
+                        answer::failure(&limits, "run", s.history.counts, error, Some(n)).text,
+                    );
+                    return;
+                }
+            }
+            s.history.entries.push(Entry::Answer(n, value.clone()));
+        })?;
+        overflow.map_or(Ok(()), Err)
+    }
+
     async fn execute(&self, source: &str) -> Value {
         self.execute_on(
             source,
@@ -240,11 +284,7 @@ impl Journal for Script {
         })
     }
     async fn refuse(&self, _: &(), n: u32, msg: &Data) -> Result<()> {
-        self.write(|s| {
-            assert_eq!(s.history.dispatching.take(), Some(n));
-            s.history.counts.changes -= 1;
-            s.history.entries.push(Entry::Answer(n, Err(msg.clone())));
-        })
+        self.record_answer(n, &Err(msg.clone()), true)
     }
     async fn unknown(&self, _: &(), n: u32) -> Result<()> {
         let stall = {
@@ -283,18 +323,16 @@ impl Journal for Script {
         if stall {
             std::future::pending::<()>().await;
         }
-        self.write(|s| {
-            if !s.history.prepared[n as usize - 1].binding.read {
-                assert_eq!(s.history.dispatching.take(), Some(n));
-            }
-            s.history.entries.push(Entry::Answer(n, answer.clone()))
-        })?;
+        self.record_answer(n, answer, false)?;
         if self.row.lock().unwrap().stall_after_answer {
             std::future::pending::<()>().await;
         }
         Ok(())
     }
     async fn finish(&self, _: &(), out: &Output) -> Result<()> {
+        if self.row.lock().unwrap().stall_finish {
+            std::future::pending::<()>().await;
+        }
         self.write(|s| assert!(s.terminal.replace(out.text.clone()).is_none()))
     }
 }
@@ -330,6 +368,7 @@ impl Tools<()> for Script {
         use futures::FutureExt;
         let mut s = self.row.lock().unwrap();
         s.polls += 1;
+        s.now += s.advance_at_decision;
         Ok(Resolution {
             decision: s.decision.unwrap_or(rules::Decision::Pending),
             receipt: s.receipt.clone().map(|value| {
@@ -2236,8 +2275,8 @@ async fn check_stalled_unknown(s: &Script, expired: bool) {
 }
 
 #[tokio::test]
-async fn interrupted_read_receipt_recovers_without_reentry() {
-    let source = "return nyx.task_board.read({}).catch(e=>e.code)";
+async fn exhausted_read_receipt_stores_a_numbered_timeout_without_reentry() {
+    let source = "try { await nyx.task_board.read({}) } catch {} return nyx.task_board.edit({})";
     let s = receipt_script(source).await;
     {
         let mut row = s.row.lock().unwrap();
@@ -2248,33 +2287,228 @@ async fn interrupted_read_receipt_recovers_without_reentry() {
         .await
         .expect("receipt deadline");
     assert_eq!(out["error"], "time_limit", "{out}");
-    let recovered = s.execute(source).await;
-    assert_eq!(recovered["value"], "call_failed", "{recovered}");
+    assert_eq!(out["run"], "run", "{out}");
+    assert_eq!(out["call"], 1);
+    assert_eq!(out["calls"], 1);
+    assert_eq!(out["changes"], 0);
+    assert!(out["fuel"].is_u64());
+    assert_eq!(out["repeated"], false);
+    let mut expected = out;
+    expected["repeated"] = json!(true);
+    assert_eq!(s.execute(source).await, expected);
     let row = s.row.lock().unwrap();
+    assert_eq!(row.history.progress.active_ms, limits::DEFAULT.active_ms);
     assert_eq!(row.projections, 1);
     assert_eq!(row.sent, [1]);
 }
 
 #[tokio::test]
 async fn receipt_committed_before_interruption_resumes_without_another_projection() {
-    for lost_ack in [false, true] {
-        let s = receipt_script(RECEIPT_SOURCE).await;
+    for source in [RECEIPT_SOURCE, "return await nyx.task_board.read({})"] {
+        for lost_ack in [false, true] {
+            let s = receipt_script(source).await;
+            {
+                let mut row = s.row.lock().unwrap();
+                if lost_ack {
+                    row.history.progress.active_ms = limits::DEFAULT.active_ms - 30;
+                    row.stall_after_answer = true;
+                } else {
+                    row.crash = row.writes + 3; // admit, resume, committed answer
+                }
+            }
+            let out = tokio::time::timeout(Duration::from_secs(1), s.execute(source))
+                .await
+                .expect("settlement deadline");
+            assert_eq!(out["error"], "storage_unavailable", "{out}");
+            assert_eq!(s.execute(source).await["value"], 87);
+            let row = s.row.lock().unwrap();
+            assert_eq!(row.projections, 1);
+            assert_eq!(row.sent, [1]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn receipt_only_decision_charges_readback_before_any_following_call() {
+    let source = "await nyx.task_board.read({}); return nyx.task_board.edit({})";
+    for cost in [30, 10] {
+        let s = receipt_script(source).await;
         {
             let mut row = s.row.lock().unwrap();
-            if lost_ack {
-                row.history.progress.active_ms = limits::DEFAULT.active_ms - 30;
-                row.stall_after_answer = true;
-            } else {
-                row.crash = row.writes + 3; // admit, resume, committed answer
-            }
+            row.history.progress.active_ms = limits::DEFAULT.active_ms - 20;
+            row.advance_at_decision = cost;
         }
-        let out = tokio::time::timeout(Duration::from_secs(1), s.execute(RECEIPT_SOURCE))
-            .await
-            .expect("settlement deadline");
-        assert_eq!(out["error"], "storage_unavailable", "{out}");
-        assert_eq!(s.execute(RECEIPT_SOURCE).await["value"], 87);
+        let out = s.execute(source).await;
         let row = s.row.lock().unwrap();
-        assert_eq!(row.projections, 1);
-        assert_eq!(row.sent, [1]);
+        if cost == 30 {
+            assert_eq!(row.projections, 0);
+            assert_eq!(out["error"], "time_limit", "{out}");
+            assert_eq!(out["call"], 1);
+            assert_eq!(row.sent, [1]);
+        } else {
+            assert_eq!(out["value"], 2, "{out}");
+            assert_eq!(
+                row.history.progress.active_ms,
+                limits::DEFAULT.active_ms - 10
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn pending_polls_do_not_charge_a_resumed_receipt() {
+    let s = receipt_script(RECEIPT_SOURCE).await;
+    {
+        let mut row = s.row.lock().unwrap();
+        row.decision = Some(rules::Decision::Pending);
+        row.advance_at_decision = limits::DEFAULT.active_ms;
+    }
+    assert_eq!(s.execute(RECEIPT_SOURCE).await["status"], "waiting");
+    {
+        let mut row = s.row.lock().unwrap();
+        assert_eq!(row.history.progress.active_ms, 0);
+        assert_eq!(row.projections, 0);
+        row.decision = Some(rules::Decision::Approved);
+        row.advance_at_decision = 0;
+    }
+    assert_eq!(s.execute(RECEIPT_SOURCE).await["value"], 87);
+    assert_eq!(s.row.lock().unwrap().sent, [1]);
+}
+
+#[tokio::test]
+async fn refused_receipt_over_total_budget_releases_the_change_before_reporting_size() {
+    let (s, source, names) = two_call_receipt(false, 171).await;
+    s.row.lock().unwrap().receipt = Some(Reply::Refused(answer::failed(None)));
+    let out = s.execute_on(&source, names.clone()).await;
+    assert_eq!(out["error"], "answers_too_large", "{out}");
+    assert_eq!(out["call"], 2);
+    assert_eq!(out["changes"], 0, "{out}");
+    let mut expected = out;
+    expected["repeated"] = json!(true);
+    assert_eq!(s.execute_on(&source, names).await, expected);
+}
+
+async fn two_call_receipt(read: bool, first_bytes: usize) -> (Script, String, Host) {
+    let s = Script::default();
+    let source = format!(
+        "await nyx.task_board.read({{}}); return nyx.task_board.{}({{}})",
+        if read { "read" } else { "edit" }
+    );
+    let limits = Limits {
+        answer: 173,
+        answers: 173,
+        ..limits::DEFAULT
+    };
+    let names = Host::new(
+        [(
+            "nyx",
+            Catalog::new(["task-board__read".into(), "task-board__edit".into()]),
+        )],
+        limits,
+        None,
+    )
+    .unwrap();
+    {
+        let mut row = s.row.lock().unwrap();
+        row.durable_limits = Some(limits);
+        let data = Data::new(&json!("x".repeat(first_bytes - 2))).unwrap();
+        assert_eq!(data.len(), first_bytes);
+        row.replies = vec![Reply::Known(Ok(data)), pending(true)];
+    }
+    let wait = s.execute_on(&source, names.clone()).await;
+    assert_eq!(wait["status"], "waiting", "{wait}");
+    assert_eq!(wait["call"], 2);
+    s.row.lock().unwrap().decision = Some(rules::Decision::Approved);
+    (s, source, names)
+}
+
+#[tokio::test]
+async fn resumed_answers_agree_with_their_repeats_for_reads_and_changes() {
+    #[derive(Clone, Copy, Debug)]
+    enum End {
+        Known,
+        Refused,
+        Failed,
+        Single,
+        Total,
+        Timeout,
+        Silent,
+        Lost,
+    }
+    use End::*;
+    for read in [true, false] {
+        for end in [Known, Refused, Failed, Single, Total, Timeout, Silent, Lost] {
+            let (s, source, names) =
+                two_call_receipt(read, if matches!(end, Total) { 171 } else { 2 }).await;
+            {
+                let mut row = s.row.lock().unwrap();
+                row.receipt = Some(match end {
+                    Refused => Reply::Refused(answer::failed(None)),
+                    Failed => Reply::Failed(answer::failed(None)),
+                    Single => Reply::Known(Ok(Data::new(&json!("x".repeat(172))).unwrap())),
+                    _ => Reply::Known(Ok(Data::parse(b"123").unwrap())),
+                });
+                if matches!(end, Timeout | Silent) {
+                    row.history.progress.active_ms = limits::DEFAULT.active_ms - 30;
+                    row.stall_receipt = matches!(end, Timeout);
+                    row.stall_answer = matches!(end, Silent);
+                    row.stall_finish = matches!(end, Silent);
+                    row.stall_unknown = matches!(end, Silent);
+                }
+                row.lose_renewal = matches!(end, Lost);
+            }
+            let execute = || s.execute_on(&source, names.clone());
+            let mut first = tokio::time::timeout(Duration::from_secs(4), execute())
+                .await
+                .expect("bounded receipt");
+            if matches!(end, Lost) {
+                // The old writer cannot publish a terminal answer after losing the lease.
+                assert_eq!(first["error"], "storage_unavailable", "{first}");
+                s.row.lock().unwrap().lose_renewal = false;
+                first = execute().await;
+            }
+            if matches!(end, Silent) {
+                let mut row = s.row.lock().unwrap();
+                row.stall_finish = false;
+                row.stall_unknown = false;
+            }
+            let repeated = execute().await;
+            assert_eq!(first["repeated"], false, "{first}");
+            if matches!(end, Silent) {
+                // This poll finishes the interrupted write. The next is a stored repeat.
+                let stored = execute().await;
+                let mut expected = first.clone();
+                expected["repeated"] = json!(true);
+                assert_eq!(stored, expected);
+            } else {
+                assert_eq!(repeated["repeated"], true, "{repeated}");
+            }
+            for key in ["run", "status", "error", "call", "calls", "changes", "fuel"] {
+                assert_eq!(
+                    first[key], repeated[key],
+                    "read={read}, {end:?}: {first} / {repeated}"
+                );
+            }
+            let error = match end {
+                Known => Value::Null,
+                Refused => json!("call_failed"),
+                Single => json!("answer_too_large"),
+                Total => json!("answers_too_large"),
+                Timeout | Silent if read => json!("time_limit"),
+                Failed | Lost if read => json!("call_failed"),
+                _ => json!("outcome_unknown"),
+            };
+            assert_eq!(first["error"], error, "read={read}, {end:?}: {first}");
+            assert_eq!(first["calls"], 2);
+            assert_eq!(
+                first["changes"],
+                u32::from(!read && !matches!(end, Refused))
+            );
+            if !error.is_null() {
+                assert_eq!(first["call"], 2, "{first}");
+            }
+            assert!(s.row.lock().unwrap().terminal.is_some());
+            assert_eq!(s.row.lock().unwrap().sent, [1, 2]);
+        }
     }
 }

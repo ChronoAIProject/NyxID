@@ -15,7 +15,7 @@ const TIME: Failure = Failure("time_limit");
 const FUEL: Failure = Failure("fuel_limit");
 const STORAGE: Failure = Failure("storage_unavailable");
 const INVALID: Failure = Failure("invalid_input");
-const UNKNOWN_CLOSE_GRACE: Duration = Duration::from_secs(2);
+const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
 pub struct Input {
     source: String,
@@ -80,6 +80,26 @@ impl<L> Execution<'_, L> {
     }
     fn counts(&self) -> Counts {
         self.history.counts
+    }
+
+    // A closing write may have stalled after the exhaustion checkpoint.
+    // Only the next unanswered position can still own that timeout.
+    fn timed_out_read(&self) -> Option<u32> {
+        let h = &self.history;
+        if h.dispatching.is_some() || h.progress.active_ms < self.active.limits.active_ms {
+            return None;
+        }
+        let i = h.entries.len().checked_sub(h.prepared.len())?;
+        let p = h.prepared.get(i)?;
+        let n = p.request.n;
+        (n as usize == i + 1
+            && p.binding.read
+            && p.continuation.as_ref().is_some_and(Pending::receipt_only)
+            && h.progress
+                .ready
+                .iter()
+                .any(|(pos, reply)| *pos == n && matches!(reply, Reply::Stopped(Stop::TimeLimit))))
+        .then_some(n)
     }
 
     // A resumed read may precede answers already held for this group.
@@ -260,6 +280,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
         let data = Data::parse(b"{}").map_err(|_| INVALID)?;
         self.tools.live().await?;
         let mut receipt = None;
+        let mut receipt_start = None;
         let selected = match self.journal.admit(&program, &data, input.selector).await? {
             Selection::Acquired(s) => s,
             Selection::Waiting(wait) => {
@@ -267,6 +288,9 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                 // The prompt deadline limits permission to start. A receipt
                 // describes work already owned by a separate dispatcher.
                 let (resolution, decision) = if pending.receipt_only() {
+                    // A completed poll may already read the stored result.
+                    // Only the winner resumes and charges this interval.
+                    receipt_start = Some(self.clock.now_ms());
                     let r = self.tools.decision(pending).await?;
                     let decision = r.decision;
                     (r, decision)
@@ -333,7 +357,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                 return Ok(out);
             }
         };
-        let start = self.clock.now_ms();
+        let start = receipt_start.unwrap_or_else(|| self.clock.now_ms());
         let mut run = Execution {
             selected: &selected,
             program,
@@ -404,7 +428,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
             deadline = deadline.min(end);
         }
         if deadline <= now {
-            deadline = now + UNKNOWN_CLOSE_GRACE;
+            deadline = now + CLOSE_GRACE;
         }
         // A conditional write can reject a stale marker because an answer
         // already committed. Propagate that error. On timeout leave the
@@ -419,6 +443,71 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
             Failure("outcome_unknown"),
             Some(n),
         ))
+    }
+
+    // A size failure is a committed disposition too. Release the count only
+    // once the journal confirms the refusal, including on that error path.
+    async fn settle_answer(
+        &self,
+        r: &mut Execution<'_, J::Lease>,
+        n: u32,
+        answer: &Answer,
+        refused: bool,
+    ) -> Result<()> {
+        let result = if refused {
+            let Err(message) = answer else {
+                return Err(MISMATCH);
+            };
+            self.journal.refuse(r.lease(), n, message).await
+        } else {
+            self.journal.answer(r.lease(), n, answer).await
+        };
+        r.ended = matches!(
+            result,
+            Err(Failure("answer_too_large" | "answers_too_large"))
+        );
+        if refused && (result.is_ok() || r.ended) {
+            r.history.counts.changes = r.history.counts.changes.checked_sub(1).ok_or(MISMATCH)?;
+        }
+        let _ = r.charge_time(self.clock.now_ms());
+        result
+    }
+
+    async fn close_read_timeout(
+        &self,
+        r: &mut Execution<'_, J::Lease>,
+        n: u32,
+        check_commit: bool,
+    ) -> Result<Output> {
+        let out = answer::failure(&r.active.limits, r.id(), r.counts(), TIME, Some(n));
+        let close = async {
+            if check_commit {
+                // Cancellation can lose the acknowledgement of a committed
+                // answer. Leave that answer available to the next lease.
+                let stored = self.journal.history(r.lease(), &r.program, r.input).await?;
+                if stored
+                    .entries
+                    .iter()
+                    .any(|e| matches!(e, Entry::Answer(i, _) if *i == n))
+                {
+                    return Err(STORAGE);
+                }
+            }
+            // Save exhaustion before closing. A stalled final write cannot
+            // turn this read into a catchable lost answer on the next lease.
+            if r.timed_out_read() != Some(n) {
+                let progress = &mut r.history.progress;
+                progress.active_ms = r.active.limits.active_ms;
+                progress.ready.retain(|(i, _)| *i != n);
+                progress.ready.push((n, Reply::Stopped(Stop::TimeLimit)));
+                self.journal.progress(&r.selected.lease, progress).await?;
+            }
+            self.journal.finish_read_timeout(r.lease(), n, &out).await
+        };
+        if let Ok(result) = timeout(CLOSE_GRACE, close).await {
+            result?;
+        }
+        Ok(out)
     }
 
     async fn receive(
@@ -442,66 +531,55 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
             return Err(MISMATCH);
         }
         let remaining = r.active.limits.active_ms - r.active.elapsed(self.clock.now_ms());
-        let lease = &r.selected.lease;
-        let settle = async {
-            let receipt = match resolution.receipt {
-                Some(project) => project.await,
-                None => Reply::Failed(answer::failed(None)),
-            };
-            let state = rules::step(call, Event::Settle(disposition(&receipt)));
-            match (receipt, state) {
-                (Reply::Refused(message), Some(State::Refused)) if !wait.read => {
-                    self.journal.refuse(lease, n, &message).await?;
-                    Ok((Err(message), true))
-                }
-                (Reply::Known(value), Some(State::Answered)) => {
-                    self.journal.answer(lease, n, &value).await?;
-                    Ok((value, false))
-                }
-                _ if wait.read => {
-                    let rejection = Err(answer::failed(None));
-                    self.journal.answer(lease, n, &rejection).await?;
-                    Ok((rejection, false))
-                }
-                _ => Err(Failure("outcome_unknown")),
-            }
-        };
-        // A background sender already owns the effect. A deadline here is
-        // never evidence that the change was refused before sending.
         let deadline = Instant::now() + Duration::from_millis(remaining);
+        r.position = Some(n);
+        let mut writing = false;
         let result = if remaining == 0 {
             Err(TIME)
         } else {
-            timeout_at(deadline, settle).await.unwrap_or(Err(TIME))
-        };
-        let failure = match result {
-            Ok((value, refused)) => {
+            let settle = async {
+                let receipt = match resolution.receipt {
+                    Some(project) => project.await,
+                    None => Reply::Failed(answer::failed(None)),
+                };
+                let state = rules::step(call, Event::Settle(disposition(&receipt)));
+                let (value, refused) = match (receipt, state) {
+                    (Reply::Refused(message), Some(State::Refused)) if !wait.read => {
+                        (Err(message), true)
+                    }
+                    (Reply::Known(value), Some(State::Answered)) => (value, false),
+                    _ if wait.read => (Err(answer::failed(None)), false),
+                    _ => return Err(Failure("outcome_unknown")),
+                };
+                r.charge_time(self.clock.now_ms())?;
+                writing = true;
+                self.settle_answer(r, n, &value, refused).await?;
                 r.history.entries.push(Entry::Answer(n, value));
                 r.history.dispatching = None;
-                if refused {
-                    r.history.counts.changes =
-                        r.history.counts.changes.checked_sub(1).ok_or(MISMATCH)?;
-                }
-                return Ok(None);
-            }
-            Err(err @ Failure("answer_too_large" | "answers_too_large")) => err,
-            Err(err) if wait.read => return Err(err),
-            Err(_) => return self.close_unknown(r, n, Some(deadline)).await.map(Some),
+                Ok(())
+            };
+            timeout_at(deadline, settle).await.unwrap_or(Err(TIME))
         };
-        Ok(Some(answer::failure(
-            &r.active.limits,
-            r.id(),
-            r.counts(),
-            failure,
-            Some(n),
-        )))
+        match result {
+            Ok(()) => Ok(None),
+            Err(err) if r.ended => Ok(Some(answer::failure(
+                &r.active.limits,
+                r.id(),
+                r.counts(),
+                err,
+                Some(n),
+            ))),
+            Err(TIME) if wait.read => self.close_read_timeout(r, n, writing).await.map(Some),
+            Err(err) if wait.read => Err(err),
+            // The background owner may have sent the change.
+            Err(_) => self.close_unknown(r, n, Some(deadline)).await.map(Some),
+        }
     }
 
     async fn restore(&self, r: &mut Execution<'_, J::Lease>) -> Result<Option<Replay>> {
         if let Some(prelude) = r.history.prelude.take() {
             r.program.prelude = prelude;
         }
-        r.active.prior = r.history.progress.active_ms;
         if let Some(n) = r.history.dispatching {
             for call in &r.history.prepared {
                 let mut step = Call {
@@ -694,8 +772,14 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
     ) -> Result<Output> {
         if !resumed_receipt {
             r.history = self.journal.history(r.lease(), &r.program, r.input).await?;
+            r.active.prior = r.history.progress.active_ms;
+            if let Some(n) = r.timed_out_read() {
+                r.ended = true;
+                return self.close_read_timeout(r, n, false).await;
+            }
         }
         let mut restored = self.restore(r).await?;
+        r.position = None;
         let bindings = r.program.bindings.to_json();
         let names = bindings.as_array().ok_or(MISMATCH)?;
         loop {
@@ -789,7 +873,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                         };
                         r.bytes = charge_bytes(&r.active.limits, r.bytes, answer::bytes(&answer))?;
                         if r.calls[n as usize - 1].effect == Effect::Read {
-                            self.journal.answer(r.lease(), n, &answer).await?;
+                            self.settle_answer(r, n, &answer, false).await?;
                         }
                         r.history.entries.push(Entry::Answer(n, answer));
                         r.history.progress.reads.retain(|(pos, _)| *pos != n);
@@ -944,23 +1028,17 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                 return Ok(Some(out));
             }
             Reply::Wait(p) => return self.park(r, n, p.clone()).await.map(Some),
-            Reply::Known(a) => self.journal.answer(r.lease(), n, a).await,
-            Reply::Refused(msg) => self.journal.refuse(r.lease(), n, msg).await,
+            Reply::Known(a) => self.settle_answer(r, n, a, false).await,
+            Reply::Refused(msg) => self.settle_answer(r, n, &Err(msg.clone()), true).await,
             Reply::Failed(_) => return Err(Failure("outcome_unknown")),
         };
         // Until durable settlement, any failure leaves the change in flight.
         if let Err(err) = settled {
-            if matches!(err.0, "answer_too_large" | "answers_too_large") {
-                if state == State::Refused {
-                    r.history.counts.changes -= 1;
-                }
-                r.ended = true;
-                return Err(err);
-            }
-            return Err(Failure("outcome_unknown"));
-        }
-        if state == State::Refused {
-            r.history.counts.changes -= 1;
+            return Err(if r.ended {
+                err
+            } else {
+                Failure("outcome_unknown")
+            });
         }
         r.calls[index].state = state;
         r.history.progress.ready.push((n, reply));

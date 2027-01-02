@@ -67,7 +67,9 @@ impl Pool {
                 .acquire_owned()
                 .await
                 .map_err(|_| busy)?;
-            Ok((one, worker))
+            // Tuple fields drop in order. Return the worker before the next
+            // job for this caller can acquire the lane and take another worker.
+            Ok((worker, one))
         })
         .await
         .map_err(|_| busy)??;

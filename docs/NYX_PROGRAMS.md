@@ -143,7 +143,7 @@ revision. Use database time and a monotonic admission sequence.
 |---|---|
 | Active | A live lease on this run gives `run_busy`. Recover a stale lease under section 5. |
 | Waiting | Return the same wait until a decision exists. Resume once on a valid decision. A poll never creates a card or renews expiry. |
-| Terminal with `changes > 0` and `0 <= now - finished_at < 600 seconds` | Return the stored answer, including any failure, with `repeated: true`. Never execute, bill or save again. |
+| Terminal with a change or a resumed read receipt timeout, and `0 <= now - finished_at < 600 seconds` | Return the stored answer, including any failure, with `repeated: true`. Never execute, bill or save again. |
 | Unresolved change after the repeat window | Return `outcome_unknown` for this run. Keep the operation blocked. |
 | Other terminal | Without a selector start fresh, including completed reads and at exactly 600 seconds. An explicit closed UUID gives `run_closed`. |
 
@@ -358,12 +358,15 @@ approval.
   Assistant proposals (v1, v3, v4 and v5) use the bound chat receipt.
   Concurrent polls can read the same receipt, but only the poll that
   acquires the resume lease can attach its image to the turn.
-  Lease renewal and active timing start when that poll acquires the lease.
-  Projecting and recording the receipt share the remaining active time.
-  Only the conditional write for an unknown outcome can extend past
-  that deadline.
-  After an interruption, replay uses a committed answer. A lost read
-  rejects with `call_failed` on recovery. An unsettled change stays blocked
+  Renewal starts at lease acquisition. A pending poll costs no active
+  time. For the winning poll, the lookup that reads the completed result,
+  lease acquisition, projection and settlement share the remaining active time.
+  If a read exhausts that time before settlement, the run ends with
+  `time_limit`, the run ID, counters, `repeated` and the affected `call`.
+  The checkpoint and terminal write share two seconds to record this end.
+  Recovery preserves a committed answer and closes a checkpointed timeout
+  without replaying the read or starting another call. A lost read with
+  time left rejects with `call_failed`. An unsettled change stays blocked
   under [section 5](#5-dispatch-interruption-and-recovery) even if the deadline expires.
   If the server stops after acquiring the lease and before attaching
   the image, the turn loses that image.
@@ -417,8 +420,9 @@ Use the scheduled read group in the ordinary checkpoint for recovery.
 Persist each arriving result immediately. A sealed read answer can have
 no answer event yet. Only append the next answer after the replay has
 recorded its new requests, one answer per boundary. Count bytes in
-position order, including replies held beyond a pending decision. A lost
-answer for a scheduled read becomes a durable `call_failed` rejection.
+position order, including replies held beyond a pending decision. With
+active time left, a lost answer for a scheduled read becomes a durable
+`call_failed` rejection.
 Replay that rejection at the same position. The program may catch it
 and issue another read, subject to the same limits and charges. Preserve
 a recorded decision wait at its original position.
@@ -462,7 +466,7 @@ as a second change. Different operations do not contend for this claim.
 | Handler disposition | Durable transition before replay or return |
 |---|---|
 | Typed wait | Release the marker and record `waiting` with the original decision. Resume only as in section 4. A background owner retains exclusive authority over that occurrence. |
-| Proven refusal before sending | Release the marker. Record `not_sent` and the public refusal. No effect counts. Apply the ordinary refusal or rejection without a speculative retry. |
+| Proven refusal before sending | Release the marker. Record `not_sent` and the public refusal. The change count excludes the refusal even if its answer exceeds either byte limit. Apply the ordinary refusal or rejection without a speculative retry. |
 | Known answer, including a business failure | Settle the marker and record `answered` with the value, rejection or size failure. Count the change once. |
 | Anything else, including loss of the disposition before durable settlement | Keep the operation blocked as `unknown`. End the run with `outcome_unknown` and the affected `call`. Send nothing further. |
 
@@ -542,6 +546,10 @@ result fits 10,000 UTF-8 bytes including escaping. In `names` and
 `full`, reserve space for [previews of related tools](chat/09-nyxbot-orchestrator.md#7-native-tools).
 A single oversized full match can omit its schema. Mark `truncated` when
 the byte limit cuts the result. The 25-row cap alone sets no mark.
+
+The program catalog excludes every complete tool name starting with
+`nyx__` or `nyxid__`, including names whose service slug contains `__`.
+These tools remain available through their ordinary direct calls.
 
 Split the exact name at the first `__`. In each component retain JavaScript
 IdentifierStart characters in position 1 and IdentifierPart characters
@@ -662,6 +670,12 @@ runtime names. Each exact tool name belongs to one object. Construction
 fails if a catalog name starts with any prefix reserved for direct calls.
 The host keeps these bindings and its limits stable for the life of a run.
 
+For a receipt-only wait, the runner charges `Tools::decision` to the poll
+that acquires the lease for a completed result. The host defers projection
+and any delivery effects to the receipt future. A journal that selectively
+retains answers implements `Journal::finish_read_timeout` to close only
+the open read and retain the numbered error even with zero changes.
+
 The host can lower the [defaults](../crates/nyxid-programs/src/limits.rs).
 Every limit is positive. One byte of source can hold an empty statement.
 Arguments need at least two bytes for `{}` and diagnostics need four for
@@ -772,8 +786,10 @@ before taking a shared place. Only the first request for that owner can
 wait in the 32-place shared queue or hold a permit. The two waits together
 take at most 5 seconds. A full queue or elapsed wait gives `capacity_limit`.
 Remove timed-out and cancelled waiters. A cancelled running job holds
-its permit until the blocking work really ends. Release it on every
-return or trap, before service I/O or approval waits. Each new replay
+its permit until the blocking work really ends. Every return or trap
+releases the worker before the caller's lane, so the next job for that
+caller can take the freed worker. Both permits return before service
+I/O or approval waits. Each new replay
 competes on the same terms. Fuel and memory bound the instance.
 
 Measure the longest observed run on one CPU core at the Code limits.
@@ -937,9 +953,11 @@ Use `EncryptionKeys` record encryption bound to collection, row, owner,
 field, run, position and revision. Seal source, input, name mappings,
 decision references, arguments, history payloads, logs and final results.
 Use keyed lookup digests. Remove replay payloads at terminal settlement.
-Retain the sealed terminal answer for 600 seconds only when `changes > 0`.
+The journal retains the sealed terminal answer for 600 seconds when
+`changes > 0` or a resumed read exhausts its time fetching or settling a
+receipt. A successful read-only run with no save retains no answer.
 Keep terminal metadata for 30 days, then remove it except for the minimal
-unresolved claim. A read-only completion with no save retains no answer.
+unresolved claim.
 Use synthetic or still-authorized retained histories for compatibility
 checks. Never extend personal retention to test an engine.
 

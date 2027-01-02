@@ -347,6 +347,17 @@ pub trait Journal: Sync {
     /// A size failure on a marked operation commits its known effect and
     /// terminal size error together. It cannot leave the marker unresolved.
     async fn answer(&self, lease: &Self::Lease, n: u32, answer: &Answer) -> Result<()>;
+    /// Retain the numbered timeout for a resumed read even without changes.
+    /// A journal with selective retention must override this method. Close
+    /// only the pending position, preserving any concurrently committed answer.
+    async fn finish_read_timeout(
+        &self,
+        lease: &Self::Lease,
+        _n: u32,
+        output: &Output,
+    ) -> Result<()> {
+        self.finish(lease, output).await
+    }
     async fn finish(&self, lease: &Self::Lease, output: &Output) -> Result<()>;
 }
 
@@ -360,6 +371,9 @@ pub trait Tools<L>: Sync {
     async fn prepare(&self, request: &Request) -> Result<Binding>;
     async fn call(&self, lease: &L, call: &Prepared, active: ActiveTime) -> Reply;
     /// Only consult the authoritative owner. Never consume a grant or send.
+    /// A pending poll costs no active time. For an approved receipt-only
+    /// wait the runner charges this lookup, including any stored result read.
+    /// Defer projection and other effects to the winning lease's receipt future.
     async fn decision(&self, pending: &Pending) -> Result<Resolution<'_>>;
 }
 

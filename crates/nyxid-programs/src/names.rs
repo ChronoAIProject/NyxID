@@ -54,8 +54,10 @@ impl Catalog {
             ops.entry(alias).or_default().insert(name);
         }
         for ((svc, op), names) in ops {
-            let unique =
-                services[&svc].len() == 1 && names.len() == 1 && !reserved(&svc) && !reserved(&op);
+            let unique = services.get(&svc).is_some_and(|owners| owners.len() == 1)
+                && names.len() == 1
+                && !reserved(&svc)
+                && !reserved(&op);
             for name in names {
                 map.insert(name, unique.then(|| (svc.clone(), op.clone())));
             }
@@ -222,7 +224,7 @@ impl Host {
         references(&source, &mut refs, self.limits.name)?;
         let mut bindings = Vec::new();
         for (index, (root, catalog)) in self.objects.iter().enumerate() {
-            let refs = &refs[root.as_str()];
+            let refs = refs.get(root.as_str()).ok_or(Failure("invalid_binding"))?;
             for (name, alias) in &catalog.0 {
                 if !refs.exact.contains(name)
                     && !alias.as_ref().is_some_and(|key| refs.dot.contains(key))

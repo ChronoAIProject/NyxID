@@ -144,30 +144,33 @@ pub(super) fn eligible(auth: &McpAuthContext) -> bool {
     }
 }
 
-fn host(catalog: runner::Catalog) -> runner::Host {
+const DIRECT_PREFIXES: &[&str] = &["nyx__", "nyxid__"];
+
+fn host(catalog: runner::Catalog) -> Result<runner::Host, runner::HostError> {
     runner::Host::new(
         [("nyx", catalog)],
         runner::limits::DEFAULT,
         Some(runner::DirectCalls {
-            prefixes: &["nyx__", "nyxid__"],
+            prefixes: DIRECT_PREFIXES,
             message: "Programs reach only connected service tools, so call nyx__ and nyxid__ tools directly.",
         }),
     )
-    .expect("one fixed program object with the default limits")
 }
 
-pub(super) fn catalog(services: &[McpToolService]) -> runner::Host {
+pub(super) fn catalog(services: &[McpToolService]) -> Result<runner::Host, runner::HostError> {
     host(runner::Catalog::new(
         services
             .iter()
-            .filter(|s| {
-                !matches!(s.source, McpToolSource::Internal)
-                    && !matches!(s.service_slug.as_str(), "nyx" | "nyxid")
-            })
+            .filter(|s| !matches!(s.source, McpToolSource::Internal))
             .flat_map(|s| {
                 s.endpoints
                     .iter()
                     .map(move |e| format!("{}__{}", s.service_slug, e.name))
+            })
+            .filter(|name| {
+                !DIRECT_PREFIXES
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
             })
             .filter(|name| !native_activity_names().contains(name)),
     ))
@@ -992,7 +995,9 @@ pub(super) fn execute<'a>(
         let Ok(services) = load_all_services_for_meta_tools(state, auth).await else {
             return Output::error(CHANGED.0);
         };
-        let names = catalog(&services);
+        let Ok(names) = catalog(&services) else {
+            return Output::error(UNAVAILABLE.0);
+        };
         let key_fence = match key_fence(state, auth).await {
             Ok(fence) => fence,
             Err(e) => return Output::error(e.0),
@@ -1399,7 +1404,8 @@ fn runner_listing_and_prelude_keep_their_original_bytes() {
         "z__read".into(),
         "a__then".into(),
         "b__unused".into(),
-    ]));
+    ]))
+    .unwrap();
     let program = h
         .bind("if(false) nyx.z.read({}); return nyx.call('a__then',{})".into())
         .unwrap();
@@ -1430,7 +1436,7 @@ fn only_reserved_tool_names_direct_the_caller_outside_the_program() {
         let source = format!(
             "try {{ await nyx.call('{name}', {{q:'private input'}}) }} catch(e) {{ return e.message }}"
         );
-        let program = catalog(&[]).bind(source).unwrap();
+        let program = catalog(&[]).unwrap().bind(source).unwrap();
         let replay = engine.replay(&program, &input, &[], Limits::CODE).unwrap();
         assert_eq!(replay.issued, 0);
         let Outcome::Done(value) = replay.outcome else {
@@ -1439,3 +1445,6 @@ fn only_reserved_tool_names_direct_the_caller_outside_the_program() {
         assert_eq!(value.to_json(), expected);
     }
 }
+
+#[cfg(test)]
+mod tests;

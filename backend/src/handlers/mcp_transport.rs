@@ -8351,8 +8351,11 @@ async fn handle_meta_search(
     // to invoke discovered tools, which auto-activates on first call)
     let exact_service_id_query = mcp_service::exact_connection_query(&services, query).is_some();
     let enabled = available && programs::eligible(auth);
-    let names =
-        (enabled && detail == SearchDetail::Signatures).then(|| programs::catalog(&services));
+    let names = if enabled && detail == SearchDetail::Signatures {
+        programs::catalog(&services).ok()
+    } else {
+        None
+    };
     let search_result = mcp_service::search_all_tools_ranked(&services, query, &ranks);
 
     let mut candidates = search_result.matches;

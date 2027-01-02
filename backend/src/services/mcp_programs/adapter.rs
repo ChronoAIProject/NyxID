@@ -458,6 +458,12 @@ impl runner::Journal for RunJournal<'_> {
                             {
                                 store.buffer_read(row, *n as i32, answer).await?;
                             }
+                            runner::Reply::Stopped(runner::Stop::TimeLimit)
+                                if pos.state == PositionState::Answered =>
+                            {
+                                // A cancelled write committed before the timeout checkpoint.
+                                return Err(Error::LeaseLost);
+                            }
                             runner::Reply::Stopped(runner::Stop::AnswersTooLarge)
                                 if pos.state == PositionState::Answered
                                     && pos.effect == Effect::Read =>
@@ -534,6 +540,12 @@ impl runner::Journal for RunJournal<'_> {
     async fn answer(&self, lease: &Lease, n: u32, answer: &Answer) -> runner::Result<()> {
         self.store
             .settle_answered(lease, n as i32, answer)
+            .await
+            .map_err(Into::into)
+    }
+    async fn finish_read_timeout(&self, lease: &Lease, n: u32, out: &Output) -> runner::Result<()> {
+        self.store
+            .finish_read_timeout(lease, n as i32, out)
             .await
             .map_err(Into::into)
     }
