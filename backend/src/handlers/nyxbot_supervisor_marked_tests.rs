@@ -1,6 +1,7 @@
 //! Enrolled owner ingress, real execution choices and typed retained dispatch.
 use super::*;
 use crate::services::execution_permission_dispatch::{phase_b_tests, proposals};
+use crate::test_utils::TEST_WAIT_TIMEOUT;
 
 #[test]
 fn supervisor_write_retained_readback_missing_or_mismatched_target_cannot_verify_selected_row() {
@@ -301,7 +302,7 @@ async fn wait_proposal(j: &Journey) -> ApprovalRequest {
 }
 
 async fn wait_proposal_after(j: &Journey, previous: Option<&str>) -> ApprovalRequest {
-    let waited = tokio::time::timeout(Duration::from_secs(15), async {
+    let waited = tokio::time::timeout(TEST_WAIT_TIMEOUT, async {
         loop {
             let mut filter = doc! {"user_id":OWNER,"execution_proposal.version":5,
             "resource":{"$regex":format!("/{}$",j.script.selected)}};
@@ -329,7 +330,7 @@ async fn wait_proposal_after(j: &Journey, previous: Option<&str>) -> ApprovalReq
 }
 
 async fn wait_terminal(j: &Journey, id: &str) -> ApprovalRequest {
-    tokio::time::timeout(Duration::from_secs(25), async {
+    tokio::time::timeout(TEST_WAIT_TIMEOUT, async {
         loop {
             let row = load(j, id).await;
             if matches!(
@@ -609,7 +610,7 @@ async fn later_dm_report(
     let task = &binding.marked.as_ref().unwrap().task;
     assert_eq!(binding.source.channel.channel_id, j.channel.id);
     let mut progress = json!({"phase":"matching_owner_event"});
-    let result = tokio::time::timeout(Duration::from_secs(25), async {
+    let result = tokio::time::timeout(TEST_WAIT_TIMEOUT, async {
         loop {
             let owner_turn = j
                 .observed
@@ -830,7 +831,7 @@ async fn lookup_replay_turns(
 
 async fn settle_lookup_replay_work(j: &Journey, specialist: &str, owner: &str) {
     let conversations = vec![specialist.to_owned(), owner.to_owned()];
-    tokio::time::timeout(Duration::from_secs(25), async {
+    tokio::time::timeout(TEST_WAIT_TIMEOUT, async {
         loop {
             // Capture both conversations together. A turn can finish, enqueue
             // the other thread and clear active_turn while its hook still runs.
@@ -1054,7 +1055,7 @@ async fn supervisor_write_marked_fresh_readback_skips_owner_lookup_and_revalidat
             let completed = wait_terminal(&j, &proposal.id).await;
             assert_eq!(completed.activity_outcome.as_deref(), Some("completed"));
             assert_eq!(proposals::proposal(&completed).unwrap().state, "completed");
-            tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::time::timeout(TEST_WAIT_TIMEOUT, async {
                 while fault.receipts() != 1 {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
@@ -1355,7 +1356,7 @@ async fn initial_gap_stage(j: &Journey, stage: usize) -> ApprovalRequest {
     )
     .await;
     let list = owner_text(
-        &tokio::time::timeout(Duration::from_secs(25), listing)
+        &tokio::time::timeout(TEST_WAIT_TIMEOUT, listing)
             .await
             .unwrap()
             .unwrap(),
@@ -1366,7 +1367,7 @@ async fn initial_gap_stage(j: &Journey, stage: usize) -> ApprovalRequest {
     j.stage.store(stage, Ordering::SeqCst);
     let result = marked_assign(j, &j.script.selection(), "ws7-marked-write").await;
     let initial = owner_text(
-        &tokio::time::timeout(Duration::from_secs(25), result)
+        &tokio::time::timeout(TEST_WAIT_TIMEOUT, result)
             .await
             .unwrap()
             .unwrap(),
@@ -1589,7 +1590,7 @@ async fn supervisor_write_public_destination_keeps_owner_history_and_refuses_web
         assert!(rejected.decided_at.is_some());
         assert!(!rejected.supervisor_write.as_ref().unwrap().dispatching);
         if let Some(connected) = connected {
-            let report = tokio::time::timeout(Duration::from_secs(25), connected)
+            let report = tokio::time::timeout(TEST_WAIT_TIMEOUT, connected)
                 .await
                 .unwrap()
                 .unwrap();
@@ -1661,7 +1662,7 @@ async fn supervisor_write_marked_rejection_survives_readback_recovery_and_later_
         let p = proposals::proposal(&completed).unwrap();
         assert_eq!(p.state, "completed");
         assert_eq!(p.failure_code.as_deref(), Some("provider_http_rejected"));
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(TEST_WAIT_TIMEOUT, async {
             while !j
                 .observed
                 .lock()
@@ -1770,7 +1771,7 @@ async fn supervisor_write_marked_rejection_survives_readback_recovery_and_later_
         let result = marked_assign(&j, &task, "ws7-after-rejection").await;
         let report = if changed_later_inputs {
             let initial = owner_text(
-                &tokio::time::timeout(Duration::from_secs(25), result)
+                &tokio::time::timeout(TEST_WAIT_TIMEOUT, result)
                     .await
                     .unwrap()
                     .unwrap(),
@@ -1807,7 +1808,7 @@ async fn supervisor_write_marked_rejection_survives_readback_recovery_and_later_
                     .failure_code
                     .is_none()
             );
-            tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::time::timeout(TEST_WAIT_TIMEOUT, async {
                 while !j
                     .observed
                     .lock()
@@ -1857,7 +1858,7 @@ async fn supervisor_write_marked_rejection_survives_readback_recovery_and_later_
                 body_text(owner(&j, &format!("yes write-{code}"), "ws7-after-rejection-yes").await)
                     .await;
             owner_text(
-                &tokio::time::timeout(Duration::from_secs(25), result)
+                &tokio::time::timeout(TEST_WAIT_TIMEOUT, result)
                     .await
                     .unwrap()
                     .unwrap(),
@@ -1936,7 +1937,7 @@ async fn program_unconfirmed_write_direct_and_approved_keep_the_claim() {
         assert_no_write(&j);
         let _ = body_text(owner(&j, &format!("yes write-{code}"), "program-write-yes").await).await;
         if let Some(handle) = connected {
-            tokio::time::timeout(Duration::from_secs(25), handle)
+            tokio::time::timeout(TEST_WAIT_TIMEOUT, handle)
                 .await
                 .unwrap()
                 .unwrap();
@@ -1959,7 +1960,7 @@ async fn program_unconfirmed_write_direct_and_approved_keep_the_claim() {
                     .is_none()
             );
         }
-        let result = tokio::time::timeout(Duration::from_secs(20), async {
+        let result = tokio::time::timeout(TEST_WAIT_TIMEOUT, async {
             loop {
                 if let Some(call) = j
                     .observed
@@ -2050,7 +2051,7 @@ async fn supervisor_write_marked_application_error_200_keeps_failure_and_unconfi
                 "provider_application_unconfirmed"
             })
         );
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(TEST_WAIT_TIMEOUT, async {
             while !j
                 .observed
                 .lock()
@@ -2223,7 +2224,7 @@ async fn supervisor_write_marked_wrong_event_kind_or_assignment_cannot_resume_or
 }
 
 async fn wait_bound(j: &Journey) -> ApprovalRequest {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(TEST_WAIT_TIMEOUT, async {
         loop {
             if let Some(row) = j
                 .state
@@ -2449,7 +2450,7 @@ async fn supervisor_write_marked_persistent_coverage_keeps_a_fresh_exact_dm_floo
         let _ = body_text(owner(&j, &format!("yes write-{code}"), "ws7-marked-covered-yes").await)
             .await;
         let report = owner_text(
-            &tokio::time::timeout(Duration::from_secs(25), result)
+            &tokio::time::timeout(TEST_WAIT_TIMEOUT, result)
                 .await
                 .unwrap()
                 .unwrap(),
@@ -2602,7 +2603,7 @@ async fn supervisor_write_marked_http_and_mcp_grant_resume_and_covered_calls_kee
         let _ =
             body_text(owner(&j, &format!("yes write-{code}"), "ws7-grant-covered-yes").await).await;
         let report = owner_text(
-            &tokio::time::timeout(Duration::from_secs(25), result)
+            &tokio::time::timeout(TEST_WAIT_TIMEOUT, result)
                 .await
                 .unwrap()
                 .unwrap(),
@@ -2636,21 +2637,39 @@ async fn supervisor_write_marked_http_and_mcp_grant_resume_and_covered_calls_kee
     }
 }
 
-#[tokio::test]
-async fn supervisor_write_marked_autoallow_gap_and_policy_race_refuse_before_proposal_or_send() {
+mod supervisor_write_marked_autoallow {
+    use super::*;
     use crate::models::service_approval_config::{ApprovalEffect, ApprovalMode, ApprovalRule};
-    for proxy in [false, true] {
-        for control in [
-            "gap",
-            "policy_race",
-            "ordinary",
-            "ordinary_empty",
-            "node_required",
-            "node_optional",
-        ] {
-            if proxy && control == "ordinary_empty" {
-                continue;
+
+    enum Transport {
+        Mcp,
+        Http,
+    }
+
+    macro_rules! case {
+        ($name:ident, $transport:ident, $control:literal) => {
+            #[tokio::test]
+            async fn $name() {
+                Box::pin(Transport::$transport.check($control)).await;
             }
+        };
+    }
+
+    case!(mcp_gap, Mcp, "gap");
+    case!(http_gap, Http, "gap");
+    case!(mcp_policy_race, Mcp, "policy_race");
+    case!(http_policy_race, Http, "policy_race");
+    case!(mcp_ordinary, Mcp, "ordinary");
+    case!(http_ordinary, Http, "ordinary");
+    case!(mcp_ordinary_empty, Mcp, "ordinary_empty");
+    case!(mcp_node_required, Mcp, "node_required");
+    case!(http_node_required, Http, "node_required");
+    case!(mcp_node_optional, Mcp, "node_optional");
+    case!(http_node_optional, Http, "node_optional");
+
+    impl Transport {
+        async fn check(self, control: &str) {
+            let proxy = matches!(self, Self::Http);
             let j = Box::pin(marked_journey(proxy)).await;
             let cohort = format!("{}:{control}", if proxy { "http" } else { "mcp" });
             eprintln!(
@@ -2750,7 +2769,7 @@ async fn supervisor_write_marked_autoallow_gap_and_policy_race_refuse_before_pro
             )
             .await;
             let list = owner_text(
-                &tokio::time::timeout(Duration::from_secs(25), listing)
+                &tokio::time::timeout(TEST_WAIT_TIMEOUT, listing)
                     .await
                     .unwrap()
                     .unwrap(),
@@ -2764,7 +2783,7 @@ async fn supervisor_write_marked_autoallow_gap_and_policy_race_refuse_before_pro
             }
             let result = marked_assign(&j, &j.script.selection(), "ws7-autoallow-write").await;
             let report = owner_text(
-                &tokio::time::timeout(Duration::from_secs(25), result)
+                &tokio::time::timeout(TEST_WAIT_TIMEOUT, result)
                     .await
                     .unwrap()
                     .unwrap(),
@@ -2947,7 +2966,7 @@ async fn supervisor_write_marked_http_early_legacy_transport_refuses_before_any_
         )
         .await;
         let list = owner_text(
-            &tokio::time::timeout(Duration::from_secs(25), listing)
+            &tokio::time::timeout(TEST_WAIT_TIMEOUT, listing)
                 .await
                 .unwrap()
                 .unwrap(),
@@ -2965,7 +2984,7 @@ async fn supervisor_write_marked_http_early_legacy_transport_refuses_before_any_
         // admission, while the actual marked HTTP request remains ordinary.
         let result = marked_assign(&j, &j.script.selection(), "ws7-early-legacy-write").await;
         let report = owner_text(
-            &tokio::time::timeout(Duration::from_secs(25), result)
+            &tokio::time::timeout(TEST_WAIT_TIMEOUT, result)
                 .await
                 .unwrap_or_else(|_| panic!("early legacy refusal stalled: unsafe={unsafe_body}"))
                 .unwrap(),
@@ -3111,7 +3130,7 @@ async fn supervisor_write_marked_unrenderable_effects_refuse_before_coverage_or_
             let result =
                 marked_assign(&j, &j.script.selection(), &format!("ws7-unsafe-{index}")).await;
             let report = owner_text(
-                &tokio::time::timeout(Duration::from_secs(25), result)
+                &tokio::time::timeout(TEST_WAIT_TIMEOUT, result)
                     .await
                     .unwrap_or_else(|_| panic!("unsafe {fault:?} stalled instead of refusing"))
                     .unwrap(),
@@ -3349,7 +3368,7 @@ async fn supervisor_write_marked_terminal_recovery_is_unverifiable_and_never_rep
             p.payload.is_none(),
             "terminal recovery must work after payload purge"
         );
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(TEST_WAIT_TIMEOUT, async {
             while !j
                 .observed
                 .lock()
@@ -3582,7 +3601,7 @@ async fn supervisor_write_marked_key_specific_ask_keeps_exact_dm_floor_in_full_a
         )
         .await;
         let list = owner_text(
-            &tokio::time::timeout(Duration::from_secs(25), listing)
+            &tokio::time::timeout(TEST_WAIT_TIMEOUT, listing)
                 .await
                 .unwrap()
                 .unwrap(),
@@ -3660,7 +3679,7 @@ async fn supervisor_write_marked_key_specific_ask_keeps_exact_dm_floor_in_full_a
             "Write rejected"
         }));
         let report = owner_text(
-            &tokio::time::timeout(Duration::from_secs(25), result)
+            &tokio::time::timeout(TEST_WAIT_TIMEOUT, result)
                 .await
                 .unwrap()
                 .unwrap(),
@@ -3725,7 +3744,7 @@ async fn supervisor_write_marked_v5_readiness_fences_admission_and_decisions() {
                 )
                 .await;
                 let report = owner_text(
-                    &tokio::time::timeout(Duration::from_secs(25), listing)
+                    &tokio::time::timeout(TEST_WAIT_TIMEOUT, listing)
                         .await
                         .unwrap()
                         .unwrap(),
@@ -3735,7 +3754,7 @@ async fn supervisor_write_marked_v5_readiness_fences_admission_and_decisions() {
                 j.stage.store(1, Ordering::SeqCst);
                 let result = marked_assign(&j, &j.script.selection(), "ws14-ready-write").await;
                 let report = owner_text(
-                    &tokio::time::timeout(Duration::from_secs(25), result)
+                    &tokio::time::timeout(TEST_WAIT_TIMEOUT, result)
                         .await
                         .unwrap()
                         .unwrap(),

@@ -150,13 +150,37 @@ async fn sandbox_summary_groups_by_stream_producer_and_counts_current_receipt_st
             .unwrap();
     }
 
-    let result = read(&f, "?from=100&to=110&namespace=shared").await;
+    // CI retains no snapshot history. A write on any test database can
+    // advance the oldest timestamp while a summary yields between lookups.
+    // Keep history only for these reads and restore it even on assertion failure.
+    use futures::FutureExt;
+    let admin = db.client().database("admin");
+    let previous = admin
+        .run_command(doc! {"setParameter":1, "minSnapshotHistoryWindowInSeconds": 30})
+        .await
+        .unwrap()
+        .get("was")
+        .unwrap()
+        .clone();
+    let result = std::panic::AssertUnwindSafe(check_receipt_states(&f, &other))
+        .catch_unwind()
+        .await;
+    admin
+        .run_command(doc! {"setParameter":1, "minSnapshotHistoryWindowInSeconds":previous})
+        .await
+        .unwrap();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+    db.drop().await.unwrap();
+}
+
+async fn check_receipt_states(f: &Fixture, other: &str) {
+    let producer = &f.sa.id;
+    let result = read(f, "?from=100&to=110&namespace=shared").await;
     let rows = result["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
-    let second = rows
-        .iter()
-        .find(|r| r["producer"] == other.as_str())
-        .unwrap();
+    let second = rows.iter().find(|r| r["producer"] == other).unwrap();
     assert_eq!(second["window"]["events"], 1);
     assert_eq!(second["total"]["statements"], 0);
     assert_eq!(second["financial_status"], json!({"shadow": 1}));
@@ -180,7 +204,7 @@ async fn sandbox_summary_groups_by_stream_producer_and_counts_current_receipt_st
             "financial_status": {"held":3,"pending":1}
         })
     );
-    let filtered = read(&f, &format!("?from=100&to=110&producer={producer}")).await;
+    let filtered = read(f, &format!("?from=100&to=110&producer={producer}")).await;
     let rows = filtered["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[1], *first);
@@ -190,12 +214,11 @@ async fn sandbox_summary_groups_by_stream_producer_and_counts_current_receipt_st
         json!({"events":0, "statements":1,
         "first_accepted_at_ms":null, "last_accepted_at_ms":null})
     );
-    let quiet = read(&f, &format!("?from=110&to=111&producer={other}")).await;
+    let quiet = read(f, &format!("?from=110&to=111&producer={other}")).await;
     assert_eq!(quiet["rows"][0]["streams"], 0);
     assert_eq!(quiet["rows"][0]["total"]["events"], 1);
     assert_eq!(quiet["rows"][0]["validation"], json!([]));
-    assert_eq!(read(&f, "?namespace=missing").await["rows"], json!([]));
-    db.drop().await.unwrap();
+    assert_eq!(read(f, "?namespace=missing").await["rows"], json!([]));
 }
 
 #[tokio::test]
