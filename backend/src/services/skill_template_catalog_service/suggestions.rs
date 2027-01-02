@@ -3,7 +3,7 @@ use super::{
     reader::{self, PublicCatalogOrnnReader},
 };
 use crate::{
-    models::skill_template_catalog::{CatalogPublisher, ReaderLane},
+    models::skill_template_catalog::{CatalogPublisher, ReaderLane, SourceBinding},
     services::agent_skill_service::{self as skills, Preview},
 };
 use mongodb::Database;
@@ -13,6 +13,7 @@ use std::collections::HashSet;
 pub(crate) struct Suggestion {
     pub id: String,
     pub version: String,
+    pub sha256: String,
     pub publisher: CatalogPublisher,
 }
 
@@ -52,7 +53,7 @@ async fn suggestion(
             let (major, minor) = v.split_once('.')?;
             Some((major.parse::<u128>().ok()?, minor.parse::<u128>().ok()?))
         })?;
-    let (_, view) = projection::inspect(
+    let (source, view) = projection::inspect(
         db,
         catalog,
         catalog.origin(),
@@ -64,7 +65,11 @@ async fn suggestion(
     )
     .await
     .ok()?;
+    let SourceBinding::Skill { sha256, .. } = source else {
+        return None;
+    };
     (view.name == name).then_some(Suggestion {
+        sha256,
         id,
         version,
         publisher: view.publisher,

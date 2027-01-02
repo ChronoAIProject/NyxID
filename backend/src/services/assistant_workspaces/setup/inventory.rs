@@ -29,7 +29,6 @@ struct Inventory {
     keys: BTreeMap<String, PersonalKey>,
     machines: BTreeMap<String, Value>,
     skills: BTreeMap<String, SkillReference>,
-    ambiguous: HashSet<String>,
     services: Services,
     models: BTreeMap<String, Value>,
     partial: bool,
@@ -477,7 +476,6 @@ async fn load(state: &AppState, actor: Actor<'_>, with_orgs: bool) -> Result<Inv
         keys: connected(db, owner).await?,
         services,
         skills,
-        ambiguous,
         machines,
         partial,
         organizations,
@@ -938,7 +936,11 @@ async fn resolve_agent(
             .get(id)
             .or_else(|| inv.skills.get(id))
             .ok_or_else(|| bad(&field, "unknown_skill"))?;
-        if agent.skills.iter().any(|p| p.skill_id == *id) {
+        if agent
+            .skills
+            .iter()
+            .any(|p| p.skill_id == *id || p.name == pin.name)
+        {
             return Err(bad(&field, "already_granted"));
         }
         agent.skills.push(pin.clone());
@@ -1094,15 +1096,8 @@ pub(super) async fn author(
         );
     }
     normalize(&state.db, plan, &inv.services).await?;
-    Box::pin(templates::skills::prepare(
-        state,
-        actor,
-        plan,
-        previous,
-        &inv.skills,
-        &inv.ambiguous,
-    ))
-    .await?;
+    Box::pin(templates::skills::prepare(state, actor, plan, previous)).await?;
+    plan.validate(true)?;
     resolve_inner(state, actor, plan, &inv, Resolution::Draft(previous)).await
 }
 

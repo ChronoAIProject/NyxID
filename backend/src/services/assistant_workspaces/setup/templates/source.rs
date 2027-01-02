@@ -28,7 +28,7 @@ pub(super) async fn workspace(state: &AppState, actor: Actor<'_>, id: &str) -> R
         .find(doc!{"user_id":&owner, "workspace_id":id, "member_id":&member,
             "runtime_id":runtime, "organization":null, "desired":true, "show_skills":true, "status":"active"})
         .await?;
-    let context = system::for_person(&state.db, &owner, false).await?;
+    let builtins = system::get(&state.db).await?;
     while let Some(share) = shares.try_next().await? {
         let Some(remote) = share.remote_id.as_deref() else {
             continue;
@@ -53,14 +53,23 @@ pub(super) async fn workspace(state: &AppState, actor: Actor<'_>, id: &str) -> R
         else {
             continue;
         };
-        role.skill_refs = guild::published_skills(&agent, context.as_ref())
+        role.skill_refs = guild::published_skills(&agent, None)
             .filter(|(name, _)| role.skills.contains(name))
             .map(|(name, pin)| content::SkillRef {
                 name,
                 id: pin.skill_id.clone(),
                 version: pin.version.clone(),
+                sha256: Some(pin.sha256.clone()),
             })
             .collect();
+    }
+    if let Some(system) = &builtins {
+        for role in &mut content.plan.agents {
+            role.skills.retain(|name| {
+                role.skill_refs.iter().any(|r| r.name == *name)
+                    || !system.skills.iter().any(|s| s.reference.name == *name)
+            });
+        }
     }
     Ok(content)
 }

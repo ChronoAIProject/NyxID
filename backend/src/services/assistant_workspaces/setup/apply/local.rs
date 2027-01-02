@@ -309,8 +309,15 @@ pub(super) async fn execute(w: &Work<'_>, ticket: &mut Ticket, s: &Step) -> Resu
             let revision =
                 templates::role::prepare(w.state, &w.head.user_id, id, ws, generation, text)
                     .await?;
-            let links =
-                store::link_role(w.state, w.head, w.payload, &w.plan.agents[i], &revision).await?;
+            let links = store::link_role(
+                w.state,
+                w.head,
+                w.payload,
+                &w.plan.agents[i],
+                &revision,
+                &s.key,
+            )
+            .await?;
             ticket.role = Some(Box::new(RoleConsent { revision, links }));
         }
         Box::pin(registration::share_for_setup(

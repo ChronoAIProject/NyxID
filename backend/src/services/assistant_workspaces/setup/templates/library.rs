@@ -337,14 +337,6 @@ pub(in crate::services::assistant_workspaces::setup) async fn offer_vacancies(
     let Some(ws) = &plan.workspace_id else {
         return Ok(offered);
     };
-    let reviewed = |agent: &schema::Agent| {
-        previous.is_none_or(|v| {
-            v["resolved"]["agents"].as_array().is_some_and(|rows| {
-                rows.iter()
-                    .any(|row| row["ref"] == agent.reference && row["role_skills"].is_array())
-            })
-        })
-    };
     if let Some(choices) = previous.and_then(|p| p.get("vacancy_overrides")) {
         plan.vacancy_overrides =
             serde_json::from_value(choices.clone()).map_err(|_| Error::Unavailable)?;
@@ -360,14 +352,15 @@ pub(in crate::services::assistant_workspaces::setup) async fn offer_vacancies(
         let matched = roles
             .iter()
             .find(|(_, role)| fills(role, agent, agent.reference == plan.coordinator));
-        if reviewed(agent) && let Some((_, role)) = matched {
-            if let Some(names) = role.get("skills") {
-                agent.role_skills.names =
-                    serde_json::from_value(names.clone()).map_err(|_| Error::Unavailable)?;
-                if let Some(refs) = role.get("skill_refs") {
-                    agent.role_skills.refs =
-                        serde_json::from_value(refs.clone()).map_err(|_| Error::Unavailable)?;
-                }
+        if previous.is_none_or(|p| p["receipt"].is_null())
+            && let Some((_, role)) = matched
+            && let Some(names) = role.get("skills")
+        {
+            agent.role_skills.names =
+                serde_json::from_value(names.clone()).map_err(|_| Error::Unavailable)?;
+            if let Some(refs) = role.get("skill_refs") {
+                agent.role_skills.refs =
+                    serde_json::from_value(refs.clone()).map_err(|_| Error::Unavailable)?;
             }
         }
         let text = matched
@@ -379,16 +372,13 @@ pub(in crate::services::assistant_workspaces::setup) async fn offer_vacancies(
             }
             continue;
         }
-        let Some(text) = text else {
-            continue;
-        };
         if plan.vacancy_overrides.contains(&agent.reference) {
             agent.instructions = previous
                 .and_then(|p| p["plan"]["agents"].as_array())
                 .and_then(|rows| rows.iter().find(|a| a["ref"] == agent.reference))
                 .and_then(|old| old["instructions"].as_str())
                 .map(str::to_owned);
-        } else {
+        } else if let Some(text) = text {
             offer_instructions(agent, text);
             offered.push(agent.reference.clone());
         }

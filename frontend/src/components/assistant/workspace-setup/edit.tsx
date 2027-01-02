@@ -13,7 +13,7 @@ import { translateUi as t } from "@/i18n/use-ui-translation";
 import type { z } from "zod";
 import type { Inventory, Plan, PlanAgent, Proposal, RoleSkill, templateContent } from "@/schemas/workspace-setup";
 import { AssistantButton as Button } from "../ui/button";
-import { failure, kindName, reasonText, skillLabel } from "./labels";
+import { canAddSkill, failure, kindName, reasonText, skillLabel } from "./labels";
 import { Problem } from "./common";
 import { WorkspaceAssignment } from "../workspace-assignment";
 import { Modes } from "./review";
@@ -42,7 +42,8 @@ export function RoleInstructions({ agent, update, original }: {
   </>;
 }
 
-export function Additions({ agent, inventory, update, problem: issue, roleSkills = [] }: {
+export function Additions({ agent, inventory, update, problem: issue, roleSkills = [], selectedSkills = agent.skill_ids }: {
+  selectedSkills?: string[];
   roleSkills?: RoleSkill[];
   problem?: PlanIssue;
   agent: PlanAgent; inventory: Inventory; update: (a: PlanAgent) => void;
@@ -60,7 +61,7 @@ export function Additions({ agent, inventory, update, problem: issue, roleSkills
     const label = skillLabel(skill) + (ambiguous ? " · " + skill.id : "");
     choices.set(skill.id, { id: skill.id, name: skill.name, label });
   }
-  const skills = [...choices.values()].filter(s => !existing?.skills.some(x => x.id === s.id));
+  const skills = [...choices.values()].filter(s => canAddSkill(existing?.skills ?? [], s));
   const machines = inventory.machines.filter(m => !existing?.machines.some(x => x.id === m.id));
   const services = inventory.services.filter(s => !existing?.services.some(x => x.id === s.id));
   const hint = (key: string) => problem && (problem.path.endsWith("." + key) || problem.path.includes("." + key + ".")) && <span role="alert" className="block text-ask">{failure(problem)}</span>;
@@ -122,9 +123,9 @@ export function Additions({ agent, inventory, update, problem: issue, roleSkills
     <p className="mt-2 type-secondary-emphasis">{t("Skills")}</p>{hint("skill_ids")}
     {missing("skill_ids", skills)}
     {skills.map(s => <Label className={check} key={s.id}>
-      <input type="checkbox" checked={agent.skill_ids.includes(s.id)}
+      <input type="checkbox" checked={selectedSkills.includes(s.id)}
         onChange={() => {
-          const ids = toggle(agent.skill_ids, s.id).filter(id => id === s.id || choices.get(id)?.name !== s.name);
+          const ids = toggle(selectedSkills, s.id).filter(id => id === s.id || choices.get(id)?.name !== s.name);
           update({ ...agent, skill_ids: ids });
         }} />
       <bdi className="[overflow-wrap:anywhere]">{s.label}</bdi>{hint("skill_ids[" + agent.skill_ids.indexOf(s.id) + "]")}
@@ -153,6 +154,20 @@ function validReporting(plan: Team<{ ref: string }>) {
 
 function vacant(agent: PlanAgent, card: Proposal) {
   return agent.kind === "connected" && !agent.id && agent.name === undefined ? card.open_roles?.find(r => r.ref === agent.ref) : undefined;
+}
+
+function previewSkills(card: Proposal, agents: PlanAgent[], agent: PlanAgent) {
+  if (agent.kind !== "new_specialist" || agent.skill_ids.length) return agent.skill_ids;
+  let remaining = 16 - agents.reduce((total, a) => total + a.skill_ids.length, 0);
+  for (const a of agents) {
+    if (remaining <= 0) break;
+    if (a.kind !== "new_specialist" || a.skill_ids.length) continue;
+    const role = card.agents.find(r => r.ref === a.ref && r.open);
+    const defaults = role?.role_skills?.flatMap(s => s.state === "not_selected" && s.id ? [s.id] : []) ?? [];
+    if (a === agent) return defaults.slice(0, remaining);
+    remaining -= defaults.length;
+  }
+  return [];
 }
 
 function validate(plan: Plan, card: Proposal) {
@@ -315,7 +330,7 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
             <Modes value={agent.mode ?? source?.mode ?? resolved?.mode ?? "nyxmode"} choose={mode => update({ ...agent, mode })} />
             {hint(prefix+".mode")}
             {!source?.organization && <Additions problem={accessIssue} agent={agent} inventory={inventory} update={update}
-              roleSkills={card.agents.find(a => a.ref === agent.ref)?.role_skills} />}
+              selectedSkills={previewSkills(card, agents, agent)} roleSkills={card.agents.find(a => a.ref === agent.ref)?.role_skills} />}
           </>}
         </div>
         </TeamFields>

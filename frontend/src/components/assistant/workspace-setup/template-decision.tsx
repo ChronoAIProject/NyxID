@@ -14,6 +14,7 @@ import { TeamDiagram } from "../workspace-map/team";
 import { useCardView } from "../workspace-map/view";
 import { AssistantButton as Button } from "../ui/button";
 import { Problem } from "./common";
+import { skillLabel } from "./labels";
 import { review, templateRequest, type TemplateReview } from "./template-api";
 
 export function TemplateDecision({ scope, id, onResult }: { scope: Scope; id: string; onResult: (text: ReactNode) => void }) {
@@ -122,7 +123,7 @@ export function Decision({ preview, confirm, reload, onResult }: {
       {preview.change.operation === "stop" && <p>{t("Existing copies and drafts stay the same.")}</p>}
     </>}
     {content && <>
-      <TemplatePreview content={content} />
+      <TemplatePreview content={content} publishers={preview.decision === "save" ? preview.skill_publishers : undefined} />
       {findings.map((finding, i) => finding.kind === "credential"
         ? <p key={i}>{t("Credential removed")} · {finding.path}</p>
         : <fieldset key={i} className="space-x-3" disabled={submit.isPending}>
@@ -138,7 +139,10 @@ export function Decision({ preview, confirm, reload, onResult }: {
   </section>;
 }
 
-export function TemplatePreview({ content }: { content: z.infer<typeof templateContent> }) {
+export function TemplatePreview({ content, publishers }: {
+  content: z.infer<typeof templateContent>;
+  publishers?: Extract<TemplateReview, { decision: "save" }>["skill_publishers"];
+}) {
   const { plan } = content;
   return <>
     <p className="whitespace-pre-wrap" dir="auto">{content.purpose}</p>
@@ -156,7 +160,7 @@ export function TemplatePreview({ content }: { content: z.infer<typeof templateC
         <p dir="auto">{a.job}</p><p dir="auto">{a.instructions}</p>
         <p>{[...a.needs, a.model_wish, ...a.skills.filter(name => !a.skill_refs?.some(s => s.name === name))].filter(Boolean).join(" · ")}</p>
         {a.skill_refs?.map(s => <p key={s.id} className="[overflow-wrap:anywhere]">
-          <bdi>{s.name}</bdi> · {s.version} · <bdi dir="ltr">{s.id}</bdi>
+          <bdi>{skillLabel({ ...s, publisher: publishers?.[s.id] })}</bdi> · <bdi dir="ltr">{s.id}</bdi>
         </p>)}
       </div>)}
     </div>

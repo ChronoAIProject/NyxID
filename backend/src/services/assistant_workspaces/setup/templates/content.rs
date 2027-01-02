@@ -55,6 +55,8 @@ pub(crate) struct SkillRef {
     pub name: String,
     pub id: String,
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 impl Role {
@@ -65,6 +67,12 @@ impl Role {
             self.skills.contains(&r.name)
                 && names.insert(&r.name)
                 && ids.insert(&r.id)
+                && r.sha256.as_ref().is_none_or(|hash| {
+                    hash.len() == 64
+                        && hash
+                            .bytes()
+                            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                })
                 && crate::services::agent_skill_service::literal(&r.id, &r.version).is_ok()
         })
     }

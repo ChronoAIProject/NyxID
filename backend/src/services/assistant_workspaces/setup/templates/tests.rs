@@ -367,6 +367,7 @@ fn role_skills_redact_a_flagged_name_once_and_drop_its_identity() {
         name: name.into(),
         id: Uuid::new_v4().to_string(),
         version: "1.0".into(),
+        sha256: None,
     }];
     let (content, findings) = content.review(true).unwrap();
     assert_eq!(findings.len(), 1);

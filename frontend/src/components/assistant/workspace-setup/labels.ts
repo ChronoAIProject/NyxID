@@ -3,11 +3,15 @@ import { dailyStarts, startsRange } from "@/hooks/use-workspace-starts";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import type { Proposal, PlanAgent, ResolvedAgent, RoleSkill } from "@/schemas/workspace-setup";
 
-export function skillLabel(skill: RoleSkill) {
+export function canAddSkill(existing: ResolvedAgent["existing"]["skills"], skill: Pick<RoleSkill, "name" | "id">) {
+  return !existing.some(s => s.id === skill.id || s.name === skill.name);
+}
+
+export function skillLabel(skill: Pick<RoleSkill, "name" | "version" | "publisher">) {
   const publisher = skill.publisher;
   const kind = publisher && {
     platform: t("Platform"), service_account: t("Platform"), organization: t("Organization"),
-    person: t("Person"), unknown: undefined,
+    person: t("Person"), unknown: t("Unknown publisher"),
   }[publisher.kind];
   return [skill.name, skill.version, publisher?.label ?? kind].filter(Boolean).join(" · ");
 }

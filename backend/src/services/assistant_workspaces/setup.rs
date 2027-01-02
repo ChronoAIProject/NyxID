@@ -1231,6 +1231,7 @@ async fn propose(
         }
         offered.extend(templates::apply_role_instructions(&mut plan, previous));
         templates::restore_template(state, &mut plan, previous, &head.user_id).await?;
+        templates::skills::revise(&mut plan, &args["plan"], previous)?;
     }
     plan.validate(false)?;
     let previous = prior.as_ref().map(|p| &p["resolved"]);
@@ -1247,6 +1248,14 @@ async fn propose(
     let payload = revision(&plan, next, prior.as_ref(), actor, ready, daily)?;
     let next = store::save(state, actor, &head, Write::Revision(&payload)).await?;
     let mut result = store::reference(&next);
+    let (too_long, offered): (Vec<_>, Vec<_>) = offered.into_iter().partition(|reference| {
+        plan.agents
+            .iter()
+            .any(|a| &a.reference == reference && a.template_instructions.is_some())
+    });
+    if !too_long.is_empty() {
+        result["saved_instructions_too_long"] = json!(too_long);
+    }
     if !offered.is_empty() {
         result["saved_instructions_offered"] = json!(offered);
     }

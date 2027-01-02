@@ -237,7 +237,7 @@ export function Card({ card, scope, view, refresh }: {
         <p>{t("Review changes to access or settings for these agents.")} {card.agents.filter(a => card.changed_agents?.includes(a.ref)).map(a => a.name).join(", ")}</p>
         {editable && <Button variant="quiet" disabled={pending} onClick={refreshReview}>{t("Refresh review")}</Button>}
       </div>}
-      {!approved && <TeamAccess card={card} owner={scope.owner} />}
+      {!approved && <TeamAccess card={card} owner={scope.owner} review={scope.review} />}
       {approved && card.agents.filter(a => a.kind === "connected" && a.ready).map(a => <p key={a.ref}>{a.name} · {t("Starts when its runner is connected")}</p>)}
       {blocked.map(a => <div className="flex flex-wrap items-center gap-3" key={a.ref}>
         <Blocked agent={a} />

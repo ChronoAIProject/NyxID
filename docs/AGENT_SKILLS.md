@@ -131,7 +131,10 @@ the latest literal version of each match and shows only the catalog's
 publisher kind and permitted label. A person's name stays private.
 Only the signed-in owner may select a suggestion from the preceding
 review. Selection and saved identities use the acting person's skill
-reader to verify the version, package hash and dependencies. The review
+reader to verify the version, package hash and dependencies. Check saved
+IDs before searching by name. A new display name does not change the saved
+version or hash. Built-in skills follow the owner's switch and stay out
+of workspace templates. The review
 seals the resulting pins for [workspace setup](API.md#workspace-setup-proposals).
 
 ## Organization specialists in Workspaces

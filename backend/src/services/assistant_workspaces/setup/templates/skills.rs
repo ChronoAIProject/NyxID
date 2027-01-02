@@ -46,56 +46,101 @@ async fn verify(
     reader: &skills::Reader<'_>,
     id: &str,
     version: &str,
-    own: Option<&SkillReference>,
 ) -> Option<(SkillReference, Option<CatalogPublisher>)> {
-    let card = skills::CardReader(reader);
-    let preview = match own {
-        Some(pin) => skills::preview_pinned(&card, pin).await.ok()?,
-        None => skills::preview(&card, id, version).await.ok()?,
-    };
+    let preview = skills::preview(&skills::CardReader(reader), id, version)
+        .await
+        .ok()?;
     let publisher = catalog::preview_publisher(&reader.state.db, &preview).await;
-    Some((own.cloned().unwrap_or(preview.reference), publisher))
+    Some((preview.reference, publisher))
 }
 
-enum Choice {
-    Saved,
-    Suggested(CatalogPublisher),
-    Chosen,
-}
-
-fn choices(
-    name: &str,
-    suggestions: &[catalog::Suggestion],
-    previous: Option<&Value>,
-    selected: &[String],
-) -> Vec<(String, String, Choice)> {
-    let mut choices: Vec<_> = suggestions
-        .iter()
-        .map(|s| {
-            (
-                s.id.clone(),
-                s.version.clone(),
-                Choice::Suggested(s.publisher.clone()),
-            )
-        })
-        .collect();
-    for row in previous
-        .and_then(|r| r["role_skills"].as_array())
+pub(super) async fn publishers(state: &AppState, owner: &str, preview: &mut Value) {
+    let reader = skills::Reader {
+        state,
+        person: owner,
+        thread_key: None,
+        scopes: None,
+        chat: None,
+    };
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut publishers = serde_json::Map::new();
+    for skill in preview["content"]["plan"]["agents"]
+        .as_array()
         .into_iter()
         .flatten()
-        .filter(|r| {
-            r["name"] == name && matches!(r["state"].as_str(), Some("suggested" | "selected"))
-        })
+        .flat_map(|a| a["skill_refs"].as_array().into_iter().flatten())
     {
-        if let (Some(id), Some(version)) = (row["id"].as_str(), row["version"].as_str())
-            && selected.iter().any(|v| v == id)
+        let (Some(id), Some(version)) = (skill["id"].as_str(), skill["version"].as_str()) else {
+            continue;
+        };
+        if publishers.contains_key(id) {
+            continue;
+        }
+        let publisher = timeout_at(deadline, verify(&reader, id, version))
+            .await
+            .ok()
+            .flatten()
+            .and_then(|(_, publisher)| publisher);
+        publishers.insert(
+            id.to_owned(),
+            publisher.map_or_else(|| json!({"kind":"unknown"}), |p| json!(p)),
+        );
+    }
+    if !publishers.is_empty() {
+        preview["skill_publishers"] = Value::Object(publishers);
+    }
+}
+
+fn previous_role<'a>(previous: Option<&'a Value>, reference: &str) -> Option<&'a Value> {
+    previous?["agents"]
+        .as_array()?
+        .iter()
+        .find(|r| r["ref"] == reference)
+}
+
+pub(in crate::services::assistant_workspaces::setup) fn revise(
+    plan: &mut Plan,
+    input: &Value,
+    previous: &Value,
+) -> Result<()> {
+    for (i, agent) in plan.agents.iter_mut().enumerate() {
+        let prior = previous_role(Some(&previous["resolved"]), &agent.reference);
+        let old = previous_role(Some(&previous["plan"]), &agent.reference)
+            .filter(|old| old["kind"] == json!(agent.kind) && old["id"] == json!(agent.id));
+        let ids = old
+            .and_then(|a| a["skill_ids"].as_array())
+            .map_or(&[][..], Vec::as_slice);
+        if input["agents"][i].get("skill_ids").is_none() {
+            agent.skill_ids = ids
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        } else if (!agent.role_skills.names.is_empty()
+            || prior.is_some_and(|row| row["role_skills"].is_array()))
+            && let Some(j) = agent
+                .skill_ids
+                .iter()
+                .position(|id| !ids.iter().any(|prior| prior == id))
         {
-            choices.retain(|(other, _, _)| other != id);
-            choices.insert(0, (id.to_owned(), version.to_owned(), Choice::Chosen));
+            return Err(schema::issue(
+                format!("agents[{i}].skill_ids[{j}]"),
+                "skill_selection_requires_owner",
+            ));
+        }
+        if let Some(rows) = prior.and_then(|row| row["role_skills"].as_array()) {
+            for row in rows {
+                if row["state"] == "selected"
+                    && agent.skill_ids.iter().any(|id| row["id"] == *id)
+                    && let Some(name) = row["name"].as_str()
+                    && !agent.role_skills.names.iter().any(|n| n == name)
+                {
+                    agent.role_skills.names.push(name.to_owned());
+                }
+            }
         }
     }
-    choices.truncate(5);
-    choices
+    Ok(())
 }
 
 pub(in crate::services::assistant_workspaces::setup) async fn prepare(
@@ -103,8 +148,6 @@ pub(in crate::services::assistant_workspaces::setup) async fn prepare(
     actor: Actor<'_>,
     plan: &mut Plan,
     previous: Option<&Value>,
-    inventory: &BTreeMap<String, SkillReference>,
-    ambiguous: &HashSet<String>,
 ) -> Result<()> {
     if !plan.agents.iter().any(|a| !a.role_skills.names.is_empty()) {
         return Ok(());
@@ -136,102 +179,163 @@ pub(in crate::services::assistant_workspaces::setup) async fn prepare(
         scopes: scopes.as_ref(),
         chat: chat.cloned().map(std::sync::Arc::new),
     };
-    let public = catalog::PublicCatalogOrnnReader::load(&state.db).await.ok();
     let deadline = Instant::now() + Duration::from_secs(12);
-    let mut searches = BTreeMap::new();
     let mut checked = BTreeMap::new();
-    for (i, agent) in plan.agents.iter_mut().enumerate() {
-        let old = previous
-            .and_then(|v| v["agents"].as_array())
-            .and_then(|rows| rows.iter().find(|r| r["ref"] == agent.reference));
+    let mut remaining = skills::MAX_PERSONAL_SKILLS
+        .saturating_sub(plan.agents.iter().map(|a| a.skill_ids.len()).sum());
+    let mut space = schema::MAX_PLAN_BYTES.saturating_sub(plan.encoded_len()?);
+    for agent in &mut plan.agents {
+        let old = previous_role(previous, &agent.reference);
         let defaults = agent.kind == schema::Kind::NewSpecialist
             && agent.skill_ids.is_empty()
             && (old.is_some_and(|row| row["open"] == true)
-                || (plan.workspace_id.is_some() && previous.is_none()));
+                || plan.workspace_id.is_some()
+                    && old.is_none_or(|row| !row["role_skills"].is_array()));
         let role = &mut agent.role_skills;
-        let mut seen = HashSet::new();
-        for name in role.names.iter().filter(|name| seen.insert(*name)) {
-            let offers = if let Some(r) = role.refs.iter().find(|r| r.name == *name) {
-                let version = inventory.get(&r.id).map_or(&r.version, |p| &p.version);
-                vec![(r.id.clone(), version.clone(), Choice::Saved)]
-            } else {
-                let hits = match searches.entry(name.clone()) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
-                        let found = match &public {
-                            Some(catalog) => {
-                                timeout_at(deadline, catalog::suggestions(&state.db, catalog, name))
-                                    .await
-                                    .unwrap_or_default()
-                            }
-                            None => vec![],
-                        };
-                        entry.insert(found)
-                    }
-                };
-                choices(name, hits, old, &agent.skill_ids)
-            };
-            if offers.is_empty() {
-                role.review.push(json!({"name":name,"state":"missing"}));
+        let mut candidates = role.refs.clone();
+        for row in old
+            .and_then(|a| a["role_skills"].as_array())
+            .into_iter()
+            .flatten()
+        {
+            if !matches!(row["state"].as_str(), Some("suggested" | "selected")) {
+                continue;
             }
-            for (id, version, choice) in offers {
-                let selection = agent.skill_ids.iter().position(|s| s == &id);
-                let mut row = json!({"name":name,"id":id,"version":version});
-                if let Choice::Suggested(publisher) = choice {
-                    if let Some(j) = selection {
-                        return Err(schema::issue(
-                            format!("agents[{i}].skill_ids[{j}]"),
-                            "unknown_skill",
-                        ));
-                    }
-                    row["publisher"] = json!(publisher);
-                    row["state"] = json!("suggested");
-                    role.review.push(row);
-                    continue;
-                }
-                if chat.is_some()
-                    && selection.is_some()
-                    && (matches!(choice, Choice::Chosen)
-                        || agent.kind != schema::Kind::NewSpecialist)
-                {
-                    return Err(Error::Refused);
-                }
-                let saved = matches!(choice, Choice::Saved);
-                let own = inventory.get(&id).filter(|p| p.version == version);
-                let verified = match checked.entry((id.clone(), version.clone())) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
-                        let result = timeout_at(deadline, verify(&reader, &id, &version, own))
-                            .await
-                            .ok()
-                            .flatten();
-                        entry.insert(result)
-                    }
-                };
-                let Some((pin, publisher)) = verified
-                    .as_ref()
-                    .filter(|(pin, _)| pin.name == *name && !(saved && ambiguous.contains(&id)))
-                else {
-                    row["state"] = json!("missing");
-                    agent.skill_ids.retain(|v| v != &id);
-                    role.review.push(row);
-                    continue;
-                };
+            let (Some(name), Some(id), Some(version)) = (
+                row["name"].as_str(),
+                row["id"].as_str(),
+                row["version"].as_str(),
+            ) else {
+                continue;
+            };
+            if agent.skill_ids.iter().any(|s| s == id)
+                && role.names.iter().any(|s| s == name)
+                && !role.refs.iter().any(|r| r.name == name)
+            {
+                candidates.push(content::SkillRef {
+                    name: name.to_owned(),
+                    id: id.to_owned(),
+                    version: version.to_owned(),
+                    sha256: row["sha256"].as_str().map(str::to_owned),
+                });
+            }
+        }
+        let mut failed = HashSet::new();
+        for skill in candidates {
+            let id = &skill.id;
+            let mut row = json!({"name":skill.name,"id":id,"version":skill.version});
+            let verified = match checked.entry((id.clone(), skill.version.clone())) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(
+                    timeout_at(deadline, verify(&reader, id, &skill.version))
+                        .await
+                        .ok()
+                        .flatten(),
+                ),
+            };
+            if let Some((pin, publisher)) = verified
+                .as_ref()
+                .filter(|(pin, _)| skill.sha256.as_ref().is_none_or(|hash| *hash == pin.sha256))
+            {
+                row["sha256"] = json!(pin.sha256);
                 if let Some(publisher) = publisher {
                     row["publisher"] = json!(publisher);
                 }
-                if defaults && saved && agent.skill_ids.len() < skills::MAX_PERSONAL_SKILLS {
-                    agent.skill_ids.push(id.clone());
-                }
-                if agent.skill_ids.contains(&id) {
-                    role.pins.insert(id, pin.clone());
-                    row["state"] = json!("selected");
-                } else {
-                    row["state"] = json!("not_selected");
-                }
-                role.review.push(row);
+                row["state"] = json!("not_selected");
+                role.pins.entry(id.clone()).or_insert_with(|| pin.clone());
+            } else {
+                row["state"] = json!("missing");
+                failed.insert(skill.id);
+            }
+            role.review.push(row);
+        }
+        agent
+            .skill_ids
+            .retain(|id| !failed.contains(id) || role.pins.contains_key(id));
+        for row in &mut role.review {
+            let Some(id) = row["id"].as_str() else {
+                continue;
+            };
+            let Some(pin) = role.pins.get(id) else {
+                continue;
+            };
+            if row["state"] == "missing" || row["version"] != pin.version {
+                continue;
+            }
+            let bytes = id.len() + 2 + usize::from(!agent.skill_ids.is_empty());
+            if defaults
+                && remaining > 0
+                && bytes <= space
+                && !agent
+                    .skill_ids
+                    .iter()
+                    .any(|s| role.pins.get(s).is_some_and(|p| p.name == pin.name))
+            {
+                agent.skill_ids.push(id.to_owned());
+                remaining -= 1;
+                space -= bytes;
+            }
+            if agent.skill_ids.iter().any(|s| s == id) {
+                row["state"] = json!("selected");
             }
         }
+        role.pins.retain(|id, _| agent.skill_ids.contains(id));
+    }
+    let public = catalog::PublicCatalogOrnnReader::load(&state.db).await.ok();
+    let mut searches: BTreeMap<String, Vec<catalog::Suggestion>> = BTreeMap::new();
+    for (i, agent) in plan.agents.iter_mut().enumerate() {
+        let role = &mut agent.role_skills;
+        let mut seen = HashSet::new();
+        for name in role.names.iter().filter(|name| seen.insert(*name)) {
+            if role.refs.iter().any(|r| r.name == *name) {
+                continue;
+            }
+            let hits = match searches.entry(name.clone()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let found = match &public {
+                        Some(catalog) => {
+                            timeout_at(deadline, catalog::suggestions(&state.db, catalog, name))
+                                .await
+                                .unwrap_or_default()
+                        }
+                        None => vec![],
+                    };
+                    entry.insert(found)
+                }
+            };
+            let mut count = role.review.iter().filter(|r| r["name"] == *name).count();
+            for hit in hits {
+                if count >= 5 {
+                    break;
+                }
+                if role
+                    .review
+                    .iter()
+                    .any(|r| r["name"] == *name && r["id"] == hit.id)
+                {
+                    continue;
+                }
+                if let Some(j) = agent.skill_ids.iter().position(|id| id == &hit.id)
+                    && !role.pins.contains_key(&hit.id)
+                {
+                    return Err(schema::issue(
+                        format!("agents[{i}].skill_ids[{j}]"),
+                        "unknown_skill",
+                    ));
+                }
+                role.review.push(
+                    json!({"name":name,"id":hit.id,"version":hit.version,"sha256":hit.sha256,
+                    "publisher":hit.publisher,"state":"suggested"}),
+                );
+                count += 1;
+            }
+            if count == 0 {
+                role.review.push(json!({"name":name,"state":"missing"}));
+            }
+        }
+        role.review
+            .sort_by_key(|row| role.names.iter().position(|name| row["name"] == *name));
     }
     Ok(())
 }
