@@ -22,7 +22,8 @@ use crate::{
         },
         consent_service,
         oauth_resource_service::user_service_resource_uri,
-        security_effect_service, security_readiness_service as readiness, transaction_service,
+        security_effect_service, security_readiness_service as readiness,
+        service_history::transaction,
     },
 };
 use chrono::{DateTime, Duration, Utc};
@@ -195,16 +196,23 @@ impl<'a> Request<'a> {
         let rbac = crate::services::rbac_helpers::build_rbac_claim_data(db, &user, SCOPE).await?;
         // DB-only retries always start at the latest binding and consent.
         // A refusal aborts even an already written identity claim.
-        transaction_service::run_journaled(
-            db,
-            &(self, &user, &rbac),
-            |tx, &(request, user, roles)| Box::pin(request.apply(tx, user, roles)),
-            |error| matches!(error,Attempt::Db(e) if e.contains_label("TransientTransactionError")),
-        )
+        transaction::run_send(db, &(self, &user, &rbac), |tx, &(request, user, roles)| {
+            Box::pin(async move {
+                request
+                    .apply(tx, user, roles)
+                    .await
+                    .map_err(|error| match error {
+                        Attempt::Db(e) => e,
+                        Attempt::Refused(reason) => mongodb::error::Error::custom(reason),
+                    })
+            })
+        })
         .await
-        .map_err(|error| match error {
-            Attempt::Refused(reason) => reason,
-            Attempt::Db(_) => Unavailable,
+        .map_err(|error| {
+            error
+                .get_custom::<Refusal>()
+                .copied()
+                .unwrap_or(Unavailable)
         })
     }
 

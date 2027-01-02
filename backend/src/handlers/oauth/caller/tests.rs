@@ -1510,3 +1510,60 @@ async fn a_proof_is_used_once_and_secret_rotation_keeps_the_binding_and_new_key(
     assert_eq!(t.counts().await, (1, 2));
     t.f.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn twenty_people_can_start_access_for_the_same_client_together() {
+    let t = Box::pin(Case::new()).await;
+    let db = &t.f.db;
+    let mut people = Vec::new();
+    for _ in 0..20 {
+        let id = Uuid::new_v4();
+        let user = id.to_string();
+        db.collection::<User>(USERS)
+            .insert_one(test_user(&user, user::UserType::Person))
+            .await
+            .unwrap();
+        consent_service::grant_consent_with_services(
+            db,
+            &user,
+            &t.f.client.id,
+            caller::SCOPE,
+            Some(vec![]),
+        )
+        .await
+        .unwrap();
+        let session = token_service::create_session(db, &user, None, None)
+            .await
+            .unwrap();
+        let claims = jwt::RbacClaimData {
+            roles: None,
+            groups: None,
+            permissions: None,
+            sid: Some(session.session_id),
+        };
+        people.push(
+            jwt::generate_access_token(
+                &t.state.jwt_keys,
+                &t.state.config,
+                &id,
+                caller::SCOPE,
+                Some(&claims),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+    }
+    let responses =
+        futures::future::join_all(people.iter().map(|token| t.post(ACCESS, token))).await;
+    let mut handles = std::collections::HashSet::new();
+    for response in responses {
+        let value = read(response, 201).await;
+        assert!(handles.insert(value["binding_id"].as_str().unwrap().to_owned()));
+    }
+    assert_eq!(handles.len(), 20);
+    assert_eq!(t.counts().await.0, 20);
+    db.drop().await.unwrap();
+}
