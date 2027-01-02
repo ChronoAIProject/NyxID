@@ -1613,8 +1613,8 @@ Create a new API key. The full key is returned only in this response and cannot 
 |--------------|--------|----------|----------------------------------------------|
 | `name`       | string | Yes      | Human-readable name for the key              |
 | `scopes`     | string | No       | Space-separated scopes (default: `"read"`)   |
-| `expires_at` | string/null | No | Future RFC3339 instant or date-only UTC end of day. Omitted, null or empty means creation time + 90 days for ordinary keys. Personal keys created with a caller access token default to 30 days and accept only a shorter explicit lifetime. Stored and returned at millisecond precision. |
-| `never_expires` | boolean | No | Explicitly select no expiry (default false); cannot be true with a nonempty `expires_at`. |
+| `expires_at` | string/null | No | Future RFC3339 instant or date-only UTC end of day. Omitted, null or empty means creation time + 90 days for ordinary keys. For personal keys created with a caller access token, 30 days is the default and the maximum. Stored and returned at millisecond precision. |
+| `never_expires` | boolean | No | Explicitly select no expiry (default false); cannot be true with a nonempty `expires_at`. Refused for keys created with a caller access token. |
 | `description` | string | No      | Optional description of key purpose          |
 | `allowed_service_ids` | string[] | No | UserService IDs this key can proxy; omitted means empty. Incompatible with `allow_all_services: true`. |
 | `allowed_node_ids` | string[] | No | Node IDs this key can route through; omitted means empty. Incompatible with `allow_all_nodes: true`. |
@@ -5290,13 +5290,13 @@ the person's sign-in or same-client access token.
 |---|---|
 | `binding_id` | Opaque handle held by the app |
 | `scope` | `openid profile email roles proxy` |
-| `services` | Array of consented UserService IDs, possibly empty |
+| `services` | Array of the consented UserService IDs that can be used now, possibly empty |
 | `access_token`, `token_type`, `expires_in` | First access token, `Bearer`, 300 seconds |
 | `limited` | Boolean, currently `false` |
 
-The token's resources correspond only to currently usable connections on
-the person's list, including the configured service only if selected. No refresh
-token is returned. Exchange the handle at `POST /oauth/token` using form
+The token's resources always contain the configured service's own address.
+All other resources correspond to currently usable connections on the person's
+list. No refresh token is returned. Exchange the handle at `POST /oauth/token` using form
 fields `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`,
 `subject_token_type=urn:nyxid:params:oauth:token-type:binding-id` and
 `subject_token` set to the handle. Use the handle within one hour, then

@@ -810,8 +810,22 @@ pub(super) async fn available_caller_routes(
         }
         let service = entry.service;
         let route: AppResult<_> = async {
-            let nodes = configured_node_ids_for_service(db, &service).await?;
-            validate_configured_nodes(db, user, &service, &nodes).await?;
+            let mut nodes = BTreeSet::new();
+            for node in configured_node_ids_for_service(db, &service).await? {
+                let own = service.node_id.as_ref() == Some(&node);
+                let node = BTreeSet::from([node]);
+                let usable = validate_configured_nodes(db, user, &service, &node).await;
+                match usable {
+                    Ok(()) => nodes.extend(node),
+                    // A node of a peer connection or a binding is optional here.
+                    // An unusable one is left out and the connection stays.
+                    Err(
+                        AppError::ApiKeyScopePlanRouteUnresolved(_)
+                        | AppError::ApiKeyScopePlanDenied(_),
+                    ) if !own => {}
+                    Err(error) => return Err(error),
+                }
+            }
             Ok(nodes)
         }
         .await;
