@@ -548,9 +548,10 @@ The earlier sign-in ends. Existing app keys keep their services and can
 be revoked under Agent Keys. Mention Machine access only if it ends.
 Show the five permissions, the app grant's duration even if creation fails,
 and the **Access & Authorizations** destination at `/settings/consents`. Use the
-card language for the full explanation. During an access wait only, keep
-the verified sign-in link below the review. For all-services access explain
-that signing in again preserves it.
+card language for the full explanation. Whenever creation waits for the
+owner's access, including an expired CMA sign-in, show the verified sign-in
+link below the review. Signing in preserves all-services access. A changed
+service list or withdrawn permission requires another review to continue.
 With caller bindings off, show one sign-in sentence and an
 external button in place of the phase, including while minimised.
 The next history refresh without the requirement restores normal progress.

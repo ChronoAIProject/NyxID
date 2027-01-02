@@ -10560,6 +10560,11 @@ browser session and trusted Origin. Preparation returns the same fields as
 [app consent](#post-apiv1usersmeapp-consentprepare). All required services are fixed and preselected. Keep the review in memory.
 A changed selection or expired proof requires a fresh review.
 
+When creation waits for the owner's access, including an expired CMA sign-in,
+show the approval and **Sign in to CMA** together. Signing in keeps the
+existing grant. If the required services change or the owner withdraws
+permission, the owner must review the list again to continue.
+
 | Route | Prepare | Allow |
 | --- | --- | --- |
 | `/conversations/{id}/acknowledgements/{ack_id}/cma-consent` | Send `{}` for a pending `cma_creation` confirmation | Send `{"review": …}` to record consent and return the allowed acknowledgement atomically. Deny through the ordinary decision route. |
