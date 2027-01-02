@@ -22,6 +22,9 @@ pub(super) struct Directory {
     leave_on_read: bool,
     failed: bool,
     working_error: Option<u16>,
+    open_items: Option<Vec<Value>>,
+    question_body: Option<Value>,
+    repeat_cursor: bool,
     closed_root: bool,
     missing_team: bool,
     departments: Vec<Value>,
@@ -280,6 +283,11 @@ impl Directory {
             path if self.specialist && path == format!("/asks/{}", id("ask")) => ok(question()),
             path if self.specialist && path == format!("/work-items/{}", id("wrk")) => ok(job),
             "/asks" if self.asks_failed => ResponseTemplate::new(503),
+            "/asks" if self.question_body.is_some() => {
+                let mut ask = question();
+                ask["body"] = json!(self.question_body);
+                ok(json!({"items":[ask]}))
+            }
             "/asks" if self.closed_root => ok(json!({"items":[]})),
             "/asks" => ok(
                 json!({"items":[{"id":id("ask"),"revision":1,"state":"open","work_item_id":id("wrk"),"from":party(),
@@ -292,6 +300,15 @@ impl Directory {
                 let status = r.url.query_pairs().find(|(k, _)| k == "status").unwrap().1;
                 if self.failed {
                     return ResponseTemplate::new(503);
+                }
+                if self.repeat_cursor {
+                    return ok(json!({"items":[],"next_cursor":"same"}));
+                }
+                if let Some(items) = &self.open_items
+                    && (status != "working" || self.working_error.is_none())
+                {
+                    let rows: Vec<_> = items.iter().filter(|w| w["status"] == *status).collect();
+                    return ok(json!({"items":rows}));
                 }
                 if let Some(error) = self.working_error {
                     if status == "waiting" {
@@ -517,6 +534,142 @@ async fn open_work_follows_an_empty_page_and_marks_a_missing_department_partial(
 }
 
 #[tokio::test]
+async fn open_work_stops_at_an_empty_page_with_the_same_cursor() {
+    scenario_with("Report", async |c| {
+        let (server, remote) = service(c).await;
+        remote.lock().unwrap().repeat_cursor = true;
+        let query = json!({"workspace":c.goal().await["workspace"]});
+        let page = c.ok(OPEN, &query).await;
+        assert!(page["next_cursor"].is_null());
+        assert_eq!(page["partial"], true);
+        assert_eq!(page["details_incomplete"], true);
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.url.path().ends_with("/work-items"))
+                .count(),
+            2
+        );
+    })
+    .await;
+}
+
+fn scheduled(count: usize) -> Vec<Value> {
+    (2..=count + 1)
+        .map(|i| {
+            let mut row = work();
+            row["id"] = json!(format!("wrk_{i:026}"));
+            row["key"] = json!(format!("T-{i}"));
+            row["status"] = json!("queued");
+            row["not_before"] = json!("2099-01-01T00:00:00Z");
+            row
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn open_work_resumes_across_repeated_failures_and_recoveries() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        let mut items = scheduled(18);
+        items.push(work());
+        remote.lock().unwrap().open_items = Some(items.clone());
+        let mut query = json!({"workspace":c.goal().await["workspace"],"limit":6});
+        let mut keys = Vec::new();
+        for error in [Some(503), None, Some(503), None] {
+            remote.lock().unwrap().working_error = error;
+            let page = c.ok(OPEN, &query).await;
+            if error.is_some() {
+                assert_eq!(page["details_incomplete"], true);
+            }
+            keys.extend(
+                page["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["key"].clone()),
+            );
+            query["cursor"] = page["next_cursor"].clone();
+            assert_eq!(query["cursor"].is_string(), keys.len() < items.len());
+        }
+        assert_eq!(
+            keys,
+            items
+                .iter()
+                .map(|row| row["key"].clone())
+                .collect::<Vec<_>>()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn open_work_pages_around_a_long_question_and_keeps_its_choices() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        let choices: Vec<_> = "一二三四五六七八九十"
+            .chars()
+            .map(|n| n.to_string().repeat(200))
+            .collect();
+        remote.lock().unwrap().question_body = Some(json!({
+            "kind":"question","text":"Which option?","choices":choices
+        }));
+        let mut query = json!({"workspace":c.goal().await["workspace"],"limit":10});
+        let items = scheduled(10);
+        remote.lock().unwrap().open_items = Some(items.clone());
+        let mut shown = 0;
+        loop {
+            let page = c.ok(OPEN, &query).await;
+            assert!(json!(page.to_string()).to_string().len() < 10_000);
+            assert_eq!(page["waiting_for_you"][0]["choices"], json!(choices));
+            let rows = page["items"].as_array().unwrap();
+            assert!(!rows.is_empty());
+            for row in rows {
+                assert_eq!(row["key"], items[shown]["key"]);
+                assert_eq!(row["status"], "queued");
+                assert_eq!(row["wait"]["reason"], "scheduled");
+                shown += 1;
+            }
+            if page["next_cursor"].is_null() {
+                assert!(query["cursor"].is_string());
+                break;
+            }
+            query["cursor"] = page["next_cursor"].clone();
+        }
+        assert_eq!(shown, items.len());
+        query.as_object_mut().unwrap().remove("cursor");
+        remote.lock().unwrap().open_items = Some(vec![]);
+        let page = c.ok(OPEN, &query).await;
+        assert!(json!(page.to_string()).to_string().len() < 10_000);
+        assert_eq!(page["items"], json!([]));
+        assert!(page["next_cursor"].is_null());
+        assert_eq!(page["waiting_for_you"][0]["choices"], json!(choices));
+
+        let mut item = work();
+        item["title"] = json!("📚".repeat(200));
+        remote.lock().unwrap().open_items = Some(vec![item]);
+        remote.lock().unwrap().question_body = Some(json!({
+            "kind":"question","text":"📚".repeat(180),
+            "choices":(0..10).map(|i| format!("{i}{}", "📚".repeat(199))).collect::<Vec<_>>()
+        }));
+        let page = c.ok(OPEN, &query).await;
+        assert!(json!(page.to_string()).to_string().len() < 10_000);
+        assert_eq!(page["partial"], true);
+        assert_eq!(page["details_incomplete"], true);
+        assert_eq!(page["items"][0]["wait"]["reason"], "answer");
+        let ask = &page["waiting_for_you"][0];
+        assert_eq!(ask["ask_id"], id("ask"));
+        assert_eq!(ask["item"], id("wrk"));
+        assert!(ask["answer_url"].as_str().unwrap().contains(&id("ask")));
+        assert_eq!(ask["choices"].as_array().unwrap().len(), 10);
+        assert!(ask["choices"][0].as_str().unwrap().chars().count() < 200);
+        assert!(ask["question"].as_str().unwrap().chars().count() < 180);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn open_work_keeps_waiting_rows_when_a_later_status_fails() {
     scenario_with("Report", async |c| {
         let (server, remote) = service(c).await;
@@ -534,9 +687,11 @@ async fn open_work_keeps_waiting_rows_when_a_later_status_fails() {
                 })
                 .collect::<Vec<_>>()
         };
+        // The transport retries the failed GET once before the scan stops.
+        let initial = statuses(&server.received_requests().await.unwrap());
         assert_eq!(
-            statuses(&server.received_requests().await.unwrap()),
-            ["waiting", "queued", "in_review", "working"]
+            initial,
+            ["waiting", "queued", "in_review", "working", "working"]
         );
         assert!(!failed, "a failed extra read discarded the available rows");
         assert_eq!(page["items"][0]["key"], "T-2");
@@ -550,7 +705,7 @@ async fn open_work_keeps_waiting_rows_when_a_later_status_fails() {
         assert_eq!(rest["items"][0]["key"], "T-1");
         assert!(rest["next_cursor"].is_null());
         assert_eq!(
-            &statuses(&server.received_requests().await.unwrap())[4..],
+            &statuses(&server.received_requests().await.unwrap())[initial.len()..],
             ["working", "backlog"]
         );
 

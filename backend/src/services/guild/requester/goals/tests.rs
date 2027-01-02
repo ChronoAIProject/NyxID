@@ -2073,6 +2073,38 @@ async fn approved_goal_for(enrolled: bool, report: bool, organization: bool) {
 }
 
 #[tokio::test]
+async fn agent_pages_keep_their_place_when_an_eligible_agent_goes_offline() {
+    scenario(async |c| {
+        let mut query = json!({"workspace":c.goal().await["workspace"],"limit":20});
+        let now = Utc::now();
+        let mut agents: Vec<_> = (2..=21).map(|i| json!({
+            "id":format!("agt_{i:026}"),"revision":1,"runtime_id":c.state.guild.as_ref().unwrap().runtime_id,
+            "external_id":"private","owner":{"type":"member","id":id("mem")},"access":"owner",
+            "may_start":{"allowed":true,"obstacles":[]},"name":format!("Worker {i}"),
+            "description":"Workspace research","enabled":true,"state":"active",
+            "active_runs":0,"max_concurrent_runs":1,"capabilities":[],"skills":[],
+            "created_at":now,"updated_at":now
+        })).collect();
+        c.set("agents", json!({"items":agents}));
+        let first = c.ok("guild_list_agents", &query).await;
+        let shown = first["agents"].as_array().unwrap();
+        assert_eq!(shown.len(), 19);
+        for (row, agent) in shown.iter().zip(&agents) {
+            assert_eq!(row["id"], agent["id"]);
+            assert_eq!(row["eligible"], true);
+        }
+        query["cursor"] = first["next_cursor"].clone();
+        agents[0]["may_start"]["obstacles"] = json!(["offline"]);
+        c.set("agents", json!({"items":agents}));
+        let last = c.ok("guild_list_agents", &query).await;
+        assert_eq!(last["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(last["agents"][0]["id"], agents[19]["id"]);
+        assert!(last["next_cursor"].is_null());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn roster_redacts_capabilities_and_a_guessed_unrelated_key_fails_closed() {
     scenario(async |c|{
         let args=c.goal().await;
@@ -2087,14 +2119,18 @@ async fn roster_redacts_capabilities_and_a_guessed_unrelated_key_fails_closed() 
         })).collect();
         c.set("agents",json!({"items":agents}));
         c.remote.disconnected_target.store(true,SeqCst);
-        let roster=c.quoted_pages("guild_list_agents",json!({"workspace":args["workspace"],"limit":25,"include_unavailable":true}),"agents").await;
+        let query=json!({"workspace":args["workspace"],"limit":25,"include_unavailable":true});
+        let first=c.ok("guild_list_agents",&query).await;
+        let disconnected=first["agents"].as_array().unwrap().last().unwrap();
+        assert_eq!(disconnected["id"],other());
+        assert_eq!(disconnected["eligible"],true);
+        assert_eq!(disconnected["connected"],false);
+        let roster=c.quoted_pages("guild_list_agents",query,"agents").await;
         assert_eq!(roster.len(),25);
         assert_eq!(roster[0]["eligible"],false);
         assert_eq!(roster[1]["eligible"],true);
         assert_eq!(roster[1]["connected"],true);
-        assert_eq!(roster[24]["id"],other());
-        assert_eq!(roster[24]["eligible"],true);
-        assert_eq!(roster[24]["connected"],false);
+        assert_eq!(roster[24]["id"],format!("agt_{:026}",25));
         assert!(!json!(roster).to_string().contains("private-reference"));
         let mut unseen=work();
         unseen["assignee"]["id"]=json!(other());
@@ -3096,16 +3132,25 @@ async fn open_work_cursor_detects_a_closed_row_between_pages() {
         queued["key"] = json!("T-2");
         queued["assignee"] = json!({"type":"agent","id":other()});
         c.remote.offline_target.store(true, SeqCst);
-        c.open_work(&[waiting, queued], None);
+        c.open_work(&[waiting.clone(), queued.clone()], None);
         let mut query = json!({"workspace":args["workspace"], "limit":1});
         let page = c.ok("guild_list_open_work", &query).await;
         assert_eq!(page["items"].as_array().unwrap().len(), 1);
         assert_eq!(page["stuck_keys"], json!(["T-1", "T-2"]));
         query["cursor"] = page["next_cursor"].clone();
+        queued["revision"] = json!(3);
+        c.open_work(&[waiting.clone(), queued.clone()], None);
         let next = c.ok("guild_list_open_work", &query).await;
         assert_eq!(next["items"][0]["key"], "T-2");
+        assert_eq!(next["items"][0]["revision"], 3);
         assert_eq!(next["items"][0]["wait"]["stuck"], "agent_unavailable");
         assert!(next["next_cursor"].is_null());
+
+        waiting["revision"] = json!(3);
+        c.open_work(&[waiting, queued], None);
+        let (changed, error) = c.call("guild_list_open_work", &query).await;
+        assert!(error);
+        assert_eq!(changed["message"], facts::OPEN_WORK_CHANGED);
 
         c.set(
             "work-items/waiting",

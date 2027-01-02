@@ -66,6 +66,21 @@ fn identify(
     }
 }
 
+// A report may have room for only a preview. Keep every choice in order
+// and leave the IDs and the link to the full question intact.
+pub(super) fn shorten_question(ask: &mut Value, max: usize) {
+    if let Some(question) = ask["question"].as_str() {
+        ask["question"] = json!(text(question, max));
+    }
+    if let Some(choices) = ask.get_mut("choices").and_then(Value::as_array_mut) {
+        for choice in choices {
+            if let Some(value) = choice.as_str() {
+                *choice = json!(text(value, max));
+            }
+        }
+    }
+}
+
 pub(super) fn on_item(
     row: &mut Value,
     frontend: &str,

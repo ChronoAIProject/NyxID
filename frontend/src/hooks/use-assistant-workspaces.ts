@@ -372,11 +372,28 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
         const revision = item.revision;
         if (item.id !== action.item || !revision || revision < action.revision) throw new Error("Invalid continuation response");
         const update = (row: Item) => row.id === item.id && (row.revision ?? 0) <= revision ? item : row;
-        for (const view of ["work", "parts"]) {
-          client.setQueriesData<InfiniteData<{ items: Item[] }>>(
-            { queryKey: [...accountKey(board), board.workspace, view] },
-            data => data && ({ ...data, pages: data.pages.map(page => ({ ...page, items: page.items.map(update) })) }),
-          );
+        const lists = client.getQueriesData<InfiniteData<{ items: Item[] }>>({
+          queryKey: [...accountKey(board), board.workspace],
+          predicate: q => q.queryKey[4] === "work" || q.queryKey[4] === "parts",
+        });
+        for (const [queryKey, data] of lists) {
+          if (!data?.pages[0]) continue;
+          const [, , , , view, parent, filter] = queryKey;
+          const filters = filter as Request["filters"];
+          const present = data.pages.some(page => page.items.some(row => row.id === item.id));
+          // Only a status by itself proves that a missing row belongs in this list.
+          if (!present && view === "work" && !parent &&
+              filters?.status === item.status && Object.keys(filters).length === 1) {
+            const first = data.pages[0];
+            client.setQueryData(queryKey, { ...data, pages: [{ ...first, items: [item, ...first.items] }, ...data.pages.slice(1)] });
+          } else if (present) {
+            const moved = filters?.status && filters.status !== item.status;
+            client.setQueryData(queryKey, { ...data, pages: data.pages.map(page => ({
+              ...page, items: moved
+                ? page.items.filter(row => row.id !== item.id || (row.revision ?? 0) > revision)
+                : page.items.map(update),
+            })) });
+          }
         }
         client.setQueryData<Item>(key({ ...board, view: "item", item: item.id }), row => row ? update(row) : item);
       }

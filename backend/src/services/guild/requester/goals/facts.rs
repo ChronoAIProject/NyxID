@@ -256,10 +256,9 @@ fn weight(row: &Value) -> usize {
 
 const ROW_BUDGET: usize = 8 * 1024;
 
-// Count the final rows, including waits and capacity notes. Always leave
-// one row for fit to shorten so that the cursor advances.
-fn limit_rows(rows: &mut Vec<Value>) -> bool {
-    let mut used = 0;
+// Count the final rows after the fixed fields, leaving space for the cursor
+// and trust notice. Always keep one row so that the cursor advances.
+fn limit_rows(rows: &mut Vec<Value>, mut used: usize) -> bool {
     let count = rows.iter().position(|row| {
         used += weight(row);
         used > ROW_BUDGET
@@ -882,11 +881,7 @@ pub(super) async fn read(
                 }
                 Some(rows)
             }
-            View::Agent(_) => {
-                agents.sort_by_key(|v| (!assignment::connected(v), assignment::wait(v).is_some()));
-                None
-            }
-            View::Member(..) => None,
+            _ => None,
         };
         let description_limit = if departments.is_some() { 2000 } else { 200 };
         let mut candidates = agents
@@ -954,8 +949,10 @@ pub(super) async fn read(
             View::Agent(_) => {
                 more |= candidates.next().is_some();
                 if departments.is_none() {
-                    more |= limit_rows(&mut rows);
+                    more |= limit_rows(&mut rows, 0);
                     pos.state += rows.len();
+                    // The offset follows service order even when availability changes.
+                    rows.sort_by_key(|v| (v["connected"] != true, !v["waiting"].is_null()));
                 }
             }
             View::Member(..) => {
@@ -979,7 +976,7 @@ pub(super) async fn read(
             .await?;
             // Resume on the same service page before sorting for display.
             let rows = data["agents"].as_array_mut().ok_or_else(invalid)?;
-            if limit_rows(rows) {
+            if limit_rows(rows, 0) {
                 pos.cursor = page_start;
                 pos.state += rows.len();
                 more = true;
@@ -994,6 +991,7 @@ pub(super) async fn read(
         let whole_workspace = !detail && !closed && search.is_none() && view.involves().is_none();
         let start = (pos.state, pos.cursor.clone());
         let mut interrupted = false;
+        let mut stalled = false;
         let mut as_of = None;
         let mut unranked = HashSet::new();
         let mut held = None;
@@ -1117,6 +1115,13 @@ pub(super) async fn read(
                         break;
                     }
                 };
+                if page.items.is_empty()
+                    && page.next_cursor.is_some()
+                    && page.next_cursor == query.cursor
+                {
+                    stalled = true;
+                    break;
+                }
                 unranked.extend(unknown);
                 if read == 0 {
                     as_of = page.as_of;
@@ -1149,14 +1154,17 @@ pub(super) async fn read(
                     break;
                 }
             }
-            more = pos.state < OPEN.len();
+            more = !stalled && pos.state < OPEN.len();
             items
         };
-        let scan = || {
-            let ids: Vec<_> = items.iter().map(|w| (&w.id, w.revision)).collect();
+        // A recovered read can extend the scan beyond the rows already shown.
+        let scan = |end: usize| {
+            let ids: Vec<_> = items[..end].iter().map(|w| (&w.id, w.revision)).collect();
             digest(&json!(ids).to_string())
         };
-        if pos.open_offset > 0 && pos.open_scan.as_ref() != Some(&scan()) {
+        if pos.open_offset > items.len()
+            || (pos.open_offset > 0 && pos.open_scan.as_ref() != Some(&scan(pos.open_offset)))
+        {
             return Err(AppError::ValidationError(OPEN_WORK_CHANGED.into()));
         }
         let (mut page, sources) = Box::pin(describe(
@@ -1198,7 +1206,7 @@ pub(super) async fn read(
         .await?;
         if !detail && !closed {
             let visible = whole_workspace && start == (0, None);
-            let offset = pos.open_offset.min(items.len());
+            let offset = pos.open_offset;
             let end = (offset + limit as usize).min(items.len());
             sources.annotate(
                 &mut page,
@@ -1208,16 +1216,15 @@ pub(super) async fn read(
                 &unranked,
                 offset..end,
             );
-            if interrupted {
+            if interrupted || stalled {
                 page["details_incomplete"] = json!(true);
             }
-            let rows = page["items"].as_array_mut().ok_or_else(invalid)?;
-            limit_rows(rows);
+            let mut rows = std::mem::take(page["items"].as_array_mut().ok_or_else(invalid)?);
+            limit_rows(&mut rows, weight(&page));
             let end = offset + rows.len();
+            page["items"] = Value::Array(rows);
             if end < items.len() {
-                if offset == 0 {
-                    pos.open_scan = Some(scan());
-                }
+                pos.open_scan = Some(scan(end));
                 (pos.state, pos.cursor) = start;
                 pos.open_offset = end;
                 more = true;
@@ -1242,17 +1249,17 @@ pub(super) async fn read(
             || data["details_incomplete"] == true
             || (name != "guild_list_agents" && view.involves().is_some())
     );
-    fit(&mut data)?;
+    fit(&mut data);
     Ok(data)
 }
 
 // Preserve item identity, status and pagination. The detail read
 // can recover omitted notes without losing rows between page requests.
-fn fit(data: &mut Value) -> AppResult<()> {
+fn fit(data: &mut Value) {
     // The caller adds a trust notice before quoting the result.
     const BUDGET: usize = 10_000 - 256;
     if weight(data) <= BUDGET {
-        return Ok(());
+        return;
     }
     data["details_incomplete"] = json!(true);
     data["partial"] = json!(true);
@@ -1273,9 +1280,10 @@ fn fit(data: &mut Value) -> AppResult<()> {
         &["assigned_to", "not_before", "review"][..],
         &["belongs_to", "limits_reached"][..],
         &["availability"][..],
+        &["name"][..],
     ] {
         if weight(data) <= BUDGET {
-            return Ok(());
+            return;
         }
         for group in ["agents", "items"] {
             if let Some(rows) = data.get_mut(group).and_then(Value::as_array_mut) {
@@ -1296,11 +1304,53 @@ fn fit(data: &mut Value) -> AppResult<()> {
             .and_then(Value::as_array_mut)
             .filter(|p| p.len() > 1)
         else {
-            return Err(unavailable());
+            break;
         };
         entries.pop();
     }
-    Ok(())
+    for max in [100, 50, 25] {
+        if weight(data) <= BUDGET {
+            return;
+        }
+        let Some(ask) = data.pointer_mut("/waiting_for_you/0") else {
+            break;
+        };
+        inbox::shorten_question(ask, max);
+    }
+    // Long keys can still crowd out the first row and the question.
+    if weight(data) > BUDGET
+        && let Some(keys) = data.get_mut("stuck_keys")
+    {
+        *keys = json!([]);
+    }
+    if weight(data) <= BUDGET {
+        return;
+    }
+    // If a single row still exceeds the budget, preserve each row's
+    // identity and wait without changing where the cursor resumes.
+    for group in ["items", "agents", "departments"] {
+        for row in data
+            .get_mut(group)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(fields) = row.as_object_mut() {
+                fields.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "id" | "revision"
+                            | "key"
+                            | "status"
+                            | "wait"
+                            | "waiting"
+                            | "eligible"
+                            | "reason"
+                    )
+                });
+            }
+        }
+    }
 }
 
 pub(crate) fn label(s: &str, max: usize, partial: &mut bool) -> String {

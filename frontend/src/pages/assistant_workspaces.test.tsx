@@ -8941,6 +8941,43 @@ it("hides Continue now at each planned start while the board stays open", async 
   expect(buttons()).toHaveLength(0);
 });
 
+it("keeps continued work in To do when both queued reads fail and Waiting refreshes", async () => {
+  role = "admin";
+  const paused = boardWork(1, { status: "waiting", originator: member, revision: 7, can_continue_now: true,
+    waiting_for: { type: "time", until: "2099-01-01T08:00:00Z" } });
+  let failures = 0;
+  boardResponses(() => actions.length ? [] : [paused], (view, params) => {
+    if (view === "work" && params.get("status") === "queued" && actions.length && failures < 2) {
+      failures++;
+      return Response.json({}, { status: 503 });
+    }
+  });
+  await showBoard(true);
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  const work = ["assistant-workspaces", "first", getAssistantIdentityRevision(), workspace, "work", undefined];
+  const queued = [...work, { status: "queued" }];
+  expect(client.getQueryData(queued)).toMatchObject({ pages: [{ items: [] }] });
+  const filtered = ["root", "agent", "department", "q"].map(name => [...work, { status: "queued", [name]: "other" }]);
+  for (const key of filtered) client.setQueryData(key, { pages: [{ items: [] }] });
+  const waiting = [...work, { status: "waiting", q: "notes" }];
+  const newer = { ...paused, revision: 9 };
+  client.setQueryData(waiting, { pages: [{ items: [paused] }, { items: [newer] }] });
+  await userEvent.click(lane("Waiting").getByRole("button", { name: "Continue now" }));
+  await waitFor(() => expect(failures).toBe(2), { timeout: 3000 });
+  await waitFor(() => expect(client.isMutating()).toBe(0));
+  expect(lane("To do").getByText(/Waiting for capacity/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Continue now" })).toBeNull();
+  expect(client.getQueryData(queued)).toMatchObject({ pages: [{ items: [
+    { id: paused.id, status: "queued", revision: 8, holds: ["capacity"] },
+  ] }] });
+  expect(client.getQueryData([...work, { status: "waiting" }])).toMatchObject({ pages: [{ items: [] }] });
+  expect(client.getQueryData(waiting)).toMatchObject({ pages: [{ items: [] }, { items: [newer] }] });
+  for (const key of filtered) expect(client.getQueryData(key)).toMatchObject({ pages: [{ items: [] }] });
+  await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(lane("To do").queryByText(/Waiting for capacity/)).toBeNull());
+  expect(client.getQueryData(queued)).toMatchObject({ pages: [{ items: [] }] });
+});
+
 it.each(["board", "item"])("shows the confirmed hold on the %s if the refresh after Continue now fails", async view => {
   role = "admin";
   planning = { originator: member, revision: 7, can_continue_now: true, not_before: "2099-01-01T08:00:00Z" };
