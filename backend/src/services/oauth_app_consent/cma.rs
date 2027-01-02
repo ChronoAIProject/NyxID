@@ -127,6 +127,43 @@ pub(super) async fn resolve_connections(
     Ok(Connections::Ready(ids))
 }
 
+/// Only an interactive review may create personal connections. Rechecks
+/// at approval and dispatch use the connections that already exist.
+#[derive(Clone, Copy)]
+pub(crate) enum Lookup<'a> {
+    Review(&'a AppState, Browser),
+    Existing(&'a Database, &'a str),
+}
+
+impl Lookup<'_> {
+    pub(crate) fn owner(self) -> String {
+        match self {
+            Self::Review(_, browser) => browser.user.to_string(),
+            Self::Existing(_, owner) => owner.to_owned(),
+        }
+    }
+}
+
+/// Call only after read_selection has checked this browser and app.
+pub(super) async fn retry_for_review(
+    state: &AppState,
+    browser: Browser,
+    names: &[String],
+) -> AppResult<Connections> {
+    let owner = browser.user.to_string();
+    if let Err(err) = Box::pin(
+        crate::services::unified_key_service::auto_provision_personal_services(&state.db, &owner),
+    )
+    .await
+    {
+        tracing::warn!(
+            reason = err.error_key(),
+            "OAuth consent provisioning failed, matching existing connections"
+        );
+    }
+    resolve_connections(&state.db, &owner, names).await
+}
+
 /// Only use the configured frontend and the owner's current quota. The
 /// rejection body cannot choose a URL, client or set of connections.
 pub(crate) fn review_url(frontend: &str, client: &str, quota: &Value) -> Option<String> {
@@ -155,22 +192,20 @@ pub(crate) struct Plan {
 
 impl Plan {
     pub(crate) async fn resolve(
-        db: &Database,
-        owner: &str,
+        lookup: Lookup<'_>,
         catalog: String,
         client: String,
         deployment: &str,
         quota: &Value,
     ) -> AppResult<Self> {
-        Self::resolve_with(db, owner, catalog, client, deployment, quota, |_| {
+        Self::resolve_with(lookup, catalog, client, deployment, quota, |_| {
             grant_changed()
         })
         .await
     }
 
     pub(super) async fn resolve_with(
-        db: &Database,
-        owner: &str,
+        lookup: Lookup<'_>,
         catalog: String,
         client: String,
         deployment: &str,
@@ -182,7 +217,22 @@ impl Plan {
         if !valid_access_services(&slugs) || !slugs.is_sorted() {
             return Err(grant_changed());
         }
-        let ids = match resolve_connections(db, owner, &slugs).await? {
+        let owner = lookup.owner();
+        let db = match lookup {
+            Lookup::Review(state, _) => &state.db,
+            Lookup::Existing(db, _) => db,
+        };
+        let mut connections = resolve_connections(db, &owner, &slugs).await?;
+        if let Connections::Unavailable(_) = connections
+            && let Lookup::Review(state, browser) = lookup
+        {
+            let checked = Box::pin(read_selection(state, browser, &client, &[], false)).await?;
+            if checked.caller_service_id != catalog {
+                return Err(grant_changed());
+            }
+            connections = Box::pin(retry_for_review(state, browser, &slugs)).await?;
+        }
+        let ids = match connections {
             Connections::Ready(ids) => ids,
             Connections::Unavailable(slug) => return Err(missing(&slug)),
         };
@@ -303,6 +353,7 @@ impl Waiting {
         browser: Browser,
         id: &str,
         generation: i64,
+        preparing: bool,
     ) -> AppResult<Self> {
         let db = &state.db;
         let owner = browser.user.to_string();
@@ -348,7 +399,12 @@ impl Waiting {
             job.request_hash
         ]));
         let quota = gateway.creation_quota(&owner).await?;
-        let plan = Plan::resolve(db, &owner, catalog.clone(), client, &deployment, &quota).await?;
+        let lookup = if preparing {
+            Lookup::Review(state, browser)
+        } else {
+            Lookup::Existing(db, &owner)
+        };
+        let plan = Plan::resolve(lookup, catalog.clone(), client, &deployment, &quota).await?;
         Ok(Self {
             plan,
             purpose,

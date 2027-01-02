@@ -175,7 +175,14 @@ pub(crate) async fn consent(
     use axum::response::IntoResponse;
     let browser = super::oauth_app_consent::browser(&state, &auth, &headers)?;
     owner(&state, &auth).await?;
-    let waiting = cma::Waiting::load(&state, browser, &id, input.generation).await?;
+    let waiting = cma::Waiting::load(
+        &state,
+        browser,
+        &id,
+        input.generation,
+        input.review.is_none(),
+    )
+    .await?;
     if let Some(proof) = input.review {
         let press = waiting
             .allow(&state, browser, &proof, &AuditActor::from_auth_user(&auth))

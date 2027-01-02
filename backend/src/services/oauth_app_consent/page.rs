@@ -35,7 +35,7 @@ pub(crate) async fn prepare(
         cma::Connections::Unavailable(_) => None,
     };
     // Check the browser and registration even when resolution failed.
-    let selection = read_selection(
+    let mut selection = read_selection(
         state,
         browser,
         client,
@@ -44,7 +44,11 @@ pub(crate) async fn prepare(
     )
     .await?;
     if ids.is_none() {
-        return Err(unavailable());
+        let cma::Connections::Ready(ids) = cma::retry_for_review(state, browser, names).await?
+        else {
+            return Err(unavailable());
+        };
+        selection = read_selection(state, browser, client, &ids, true).await?;
     }
     if selection.replaces_all && selection.services.is_empty() {
         return Ok(Prepared::Unchanged { unchanged: true });
