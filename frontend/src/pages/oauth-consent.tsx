@@ -1,4 +1,6 @@
 import { afterPress } from "@/lib/app-access-after-press";
+import { useRouter } from "@tanstack/react-router";
+import { toast } from "sonner";
 import { ServiceReplacementNotice } from "@/components/shared/service-replacement-notice";
 import { ApiError, apiClient, apiFetch } from "@/lib/api-client";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
@@ -236,6 +238,7 @@ function AppConsent({ owner, search }: {
   >("ready");
   const access = useRef<AbortController | null>(null);
   const returnBy = useRef(0);
+  const router = useRouter({ warn: false });
   useEffect(() => () => access.current?.abort(), []);
   const [delivered, setDelivered] = useState<boolean>();
   const [back] = useState(() => appConsentReturn(document.referrer));
@@ -244,10 +247,22 @@ function AppConsent({ owner, search }: {
     const delay = status === "declined" ? 1500 : delivered ? 0 : Math.max(0, returnBy.current - Date.now());
     const timer = window.setTimeout(() => {
       access.current?.abort();
-      window.location.replace(back);
+      if (status === "done" && !delivered && review && router) {
+        // Keep the explanation visible after the local return without
+        // putting the app name or delivery outcome in the URL or storage.
+        void router.navigate({ href: back, replace: true }).then(() => {
+          if (owner && owner === useAuthStore.getState().user?.id) {
+            toast.info(translateUi("{{app}} will pick up your access on your next call with your own NyxID sign-in.", {
+              app: review.client_name,
+            }), { duration: 10_000 });
+          }
+        });
+      } else {
+        window.location.replace(back);
+      }
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [back, status, delivered]);
+  }, [back, status, delivered, review, owner, router]);
   const app = params.get("app");
   const invalid = window.self !== window.top || !app || params.getAll("app").length !== 1
     || params.getAll("service").length > 40
@@ -298,11 +313,13 @@ function AppConsent({ owner, search }: {
     access.current = controller;
     returnBy.current = Date.now() + 10_000;
     try {
-      const response = await apiFetch("/users/me/app-consent/allow", {
+      const approval = apiFetch("/users/me/app-consent/allow", {
         method: "POST", body: { review: review.review, service_ids: choices },
       });
+      const delivery = afterPress(approval, controller.signal);
+      await approval;
       setStatus("done");
-      void afterPress(response, controller.signal).then(ready => {
+      void delivery.then(ready => {
         if (!controller.signal.aborted) setDelivered(ready);
       });
     } catch {

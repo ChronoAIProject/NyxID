@@ -1,4 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider } from "@tanstack/react-router";
+import { Toaster } from "@/components/ui/toast";
 import type { ReactElement } from "react";
 import {
   act,
@@ -250,11 +252,16 @@ describe("App consent inside NyxID", () => {
 
   it.each([true, false])("returns on success or ten seconds after the press (answers: %s)", async answers => {
     vi.spyOn(document, "referrer", "get").mockReturnValue(window.location.origin + "/assistant?c=thread");
-    const replace = vi.spyOn(window.location, "replace").mockImplementation(() => undefined);
     const id = "1de80dbc-c973-46e9-bad4-fe607fa0ad48";
     const send = mockDisclosureForApp(false, false, "defaults", false, id);
     setSearch({ app: "app-id", service: ["one", "two"] });
-    render(<OAuthConsentPage />);
+    const history = createMemoryHistory({ initialEntries: ["/oauth-consent" + window.location.search] });
+    const root = createRootRoute({ component: () => <><Outlet /><Toaster /></> });
+    const consent = createRoute({ getParentRoute: () => root, path: "/oauth-consent", component: OAuthConsentPage });
+    const chat = createRoute({ getParentRoute: () => root, path: "/assistant", component: () => <h1>Chat</h1> });
+    const router = createRouter({ routeTree: root.addChildren([consent, chat]), history });
+    vi.spyOn(window.location, "replace").mockImplementation(url => history.replace(String(url)));
+    render(<RouterProvider router={router} />);
     const button = await screen.findByRole("button", { name: "Allow access" });
     vi.useFakeTimers();
     try {
@@ -270,13 +277,20 @@ describe("App consent inside NyxID", () => {
       await act(async () => { fireEvent.click(button); });
       await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
       await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
-      expect(replace).not.toHaveBeenCalled();
+      expect(history.location.pathname).toBe("/oauth-consent");
+      expect(screen.queryByText(/on your next call/)).toBeNull();
       if (!answers) {
         await act(async () => { await vi.advanceTimersByTimeAsync(2999); });
-        expect(replace).not.toHaveBeenCalled();
+        expect(history.location.pathname).toBe("/oauth-consent");
       }
       await act(async () => { await vi.advanceTimersByTimeAsync(1); });
-      expect(replace).toHaveBeenCalledExactlyOnceWith("/assistant?c=thread");
+      expect(history.location.href).toBe("/assistant?c=thread");
+      expect(history.length).toBe(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+      expect(screen.getByRole("heading", { name: "Chat" })).toBeVisible();
+      const fallback = screen.queryByText("Review app will pick up your access on your next call with your own NyxID sign-in.");
+      if (answers) expect(fallback).toBeNull();
+      else expect(fallback).toBeVisible();
       await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
       const repeats = send.mock.calls.filter(([url]) => String(url).endsWith("/retry"));
       expect(repeats).toHaveLength(1);
