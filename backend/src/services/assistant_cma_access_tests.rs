@@ -480,7 +480,7 @@ async fn creation_in_full_access_needs_the_browser_card_and_the_exact_current_se
     catalog.base_url = server.uri();
     catalog.identity_propagation_mode = "jwt".into();
     catalog.identity_include_principal = true;
-    db.collection("downstream_services")
+    db.collection::<crate::models::downstream_service::DownstreamService>("downstream_services")
         .insert_one(&catalog)
         .await
         .unwrap();
@@ -528,6 +528,7 @@ async fn creation_in_full_access_needs_the_browser_card_and_the_exact_current_se
             .unwrap()
             .is_none()
     );
+    crate::services::security_readiness_service::ready_test_replica(db).await;
     let (client, _) = oauth_client_service::create_client(
         db,
         "CMA",
@@ -535,7 +536,7 @@ async fn creation_in_full_access_needs_the_browser_card_and_the_exact_current_se
         "confidential",
         &f.owner,
         "",
-        "openid proxy",
+        crate::services::oauth_broker_service::caller::SCOPE,
         oauth_client::ScopeProvenance::Explicit,
         false,
         None,
@@ -547,7 +548,7 @@ async fn creation_in_full_access_needs_the_browser_card_and_the_exact_current_se
     db.collection::<bson::Document>(oauth_client::COLLECTION_NAME)
         .update_one(
             doc! {"_id":&client.id},
-            doc! {"$set":{"caller_service_id":&catalog.id}},
+            doc! {"$set":{"client_key_renewal_enabled":true,"caller_service_id":&catalog.id}},
         )
         .await
         .unwrap();

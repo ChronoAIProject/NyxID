@@ -181,6 +181,7 @@ describe("App consent inside NyxID", () => {
     render(<OAuthConsentPage />);
     expect(await screen.findByText("Allow Review app to use these services?")).toBeInTheDocument();
     expect(screen.getByText("First connection")).toBeInTheDocument();
+    expect(screen.getByText("Your own agents can use this access too.")).toBeVisible();
     expect(screen.getByText("Second connection")).toBeInTheDocument();
     expect(screen.getByText("Authenticate your identity")).toBeInTheDocument();
     expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toEqual({
@@ -196,7 +197,26 @@ describe("App consent inside NyxID", () => {
     expect(screen.queryByRole("button")).toBeNull();
   });
 
-  it.each(["scope", "redirect_uri", "consent_request"])("rejects %s in the link", (field) => {
+  it("accepts the app-only link, names no additional services and explains the first call", async () => {
+    const fetch = mockDisclosureForApp(true);
+    setSearch({ app: "app-id" });
+    render(<OAuthConsentPage />);
+    expect(await screen.findByRole("heading", { name: "Allow access for Review app?" })).toBeVisible();
+    expect(screen.getByText("No services are included in this request.")).toBeVisible();
+    expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toEqual({ client_id: "app-id", service_ids: [] });
+    await userEvent.click(screen.getByRole("button", { name: "Allow access" }));
+    expect(await screen.findByText("Now make one call with your own NyxID sign-in, or press Create in a workspace. After that your agents can use it too.")).toBeVisible();
+  });
+
+  it("rejects an empty service parameter", () => {
+    const fetch = mockDisclosureForApp();
+    setSearch({ app: "app-id", service: "" });
+    render(<OAuthConsentPage />);
+    expect(screen.getByText(/Access could not be confirmed/)).toBeVisible();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each(["key", "scope", "redirect_uri", "consent_request"])("rejects %s in the link", (field) => {
     const fetch = mockDisclosureForApp();
     setSearch({ app: "app-id", service: "one", [field]: "extra" });
     render(<OAuthConsentPage />);
@@ -214,7 +234,7 @@ describe("App consent inside NyxID", () => {
   });
 });
 
-function mockDisclosureForApp() {
+function mockDisclosureForApp(empty = false) {
   useAuthStore.setState({ user: {
     id: "viewer", email: "person@example.com", display_name: null, avatar_url: null,
     email_verified: true, mfa_enabled: false, is_admin: false, is_active: true,
@@ -223,7 +243,7 @@ function mockDisclosureForApp() {
   return vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
     if (String(input).endsWith("/prepare")) return Response.json({
       client_name: "Review app", scopes: "openid proxy", review: "prepared",
-      services: [{ id: "one", name: "First connection", slug: "first" },
+      services: empty ? [] : [{ id: "one", name: "First connection", slug: "first" },
                  { id: "two", name: "Second connection", slug: "second" }],
     });
     return new Response(null, { status: 204 });

@@ -11,8 +11,10 @@ use uuid::Uuid;
 use super::{
     audit_service::{AuditActor, required},
     consent_service::{self, grant_changed},
-    erasure_admission, retired_service_service, security_effect_service, service_display,
-    session_authority, transaction_service,
+    erasure_admission,
+    oauth_broker_service::caller,
+    retired_service_service, security_effect_service, service_display, session_authority,
+    transaction_service,
 };
 use crate::{
     AppState,
@@ -114,6 +116,12 @@ pub(crate) struct Review {
     review: String,
 }
 
+fn covers_caller_scopes(scopes: &str) -> bool {
+    caller::SCOPE
+        .split_whitespace()
+        .all(|required| scopes.split_whitespace().any(|scope| scope == required))
+}
+
 async fn selection(
     db: &Database,
     tx: &mut ClientSession,
@@ -130,6 +138,12 @@ async fn selection(
         .await?
         .filter(|c| !matches!(c.client_secret_hash.as_str(), "" | "NONE"))
         .ok_or_else(grant_changed)?;
+    caller::enabled(db, &client)
+        .await
+        .map_err(|error| match error {
+            caller::Refusal::NotAllowed => grant_changed(),
+            _ => AppError::OAuthAuthorityUnavailable,
+        })?;
     let caller_service_id = client
         .caller_service_id
         .filter(|s| !s.is_empty())
@@ -143,15 +157,10 @@ async fn selection(
 
     // Caller access has a fixed ceiling. A link cannot request additional
     // permissions or opt the person into refresh, Machine or broker grants.
-    let scopes = client
-        .allowed_scopes
-        .split_whitespace()
-        .filter(|s| matches!(*s, "openid" | "profile" | "email" | "roles" | "proxy"))
-        .collect::<Vec<_>>();
-    if !scopes.contains(&"proxy") {
+    if !covers_caller_scopes(&client.allowed_scopes) {
         return Err(grant_changed());
     }
-    let scopes = consent_service::normalize_scope_string(&scopes.join(" "));
+    let scopes = consent_service::normalize_scope_string(caller::SCOPE);
     let keys: Vec<_> = ids.iter().map(String::as_str).collect();
     let displays = service_display::load_in_session(db, &owner, &keys, true, tx).await?;
     let mut services = Vec::new();
@@ -218,14 +227,13 @@ async fn read_selection(
 ) -> AppResult<Selection> {
     if client.is_empty()
         || client.len() > 128
-        || ids.is_empty()
         || ids.len() > 100
         || ids
             .iter()
             .any(|id| id.len() != 36 || Uuid::parse_str(id).is_err())
     {
         return Err(AppError::ValidationError(
-            "Select an app and 1 to 100 connected services".into(),
+            "Select an app and up to 100 connected services".into(),
         ));
     }
     let ids = consent_service::normalize_service_ids(ids);
@@ -349,7 +357,7 @@ impl Approval {
         if current != *reviewed {
             return Err(grant_changed());
         }
-        let (_, changed) = consent_service::union_in_session(
+        let (grant, changed) = consent_service::union_in_session(
             db,
             tx,
             owner,
@@ -362,6 +370,30 @@ impl Approval {
             Some(&reviewed.withdrawal),
         )
         .await?;
+        // The ordinary union treats missing and empty lists as equivalent.
+        // The exchange requires a recorded selection even for zero services.
+        // Keep the original revision and expiry for this representation change.
+        let changed = if !changed && grant.allowed_service_ids.is_none() {
+            if grant.allow_all_services || !ids.is_empty() {
+                return Err(grant_changed());
+            }
+            let result = db
+                .collection::<Document>(crate::models::consent::COLLECTION_NAME)
+                .update_one(
+                    consent_service::version_filter(&grant),
+                    doc! {"$set":{
+                        "allowed_service_ids":[],"write_version":Uuid::new_v4().to_string()
+                    }},
+                )
+                .session(&mut *tx)
+                .await?;
+            if result.matched_count != 1 {
+                return Err(grant_changed());
+            }
+            true
+        } else {
+            changed
+        };
         // A simultaneous or repeated approval may already cover the whole
         // selection. Any further change needs a review of the live grant.
         // Creation also authorizes a separate action. A changed grant

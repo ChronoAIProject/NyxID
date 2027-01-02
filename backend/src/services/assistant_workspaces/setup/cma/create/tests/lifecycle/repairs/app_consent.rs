@@ -8,6 +8,7 @@ impl Case {
     async fn enable_consent(&self) -> (String, Vec<String>) {
         let db = &self.state.db;
         let user = self.p.user.to_string();
+        crate::services::security_readiness_service::ready_test_replica(db).await;
         let (client, _) = oauth_client_service::create_client(
             db,
             "CMA",
@@ -15,7 +16,7 @@ impl Case {
             "confidential",
             &user,
             "",
-            "openid proxy",
+            crate::services::oauth_broker_service::caller::SCOPE,
             oauth_client::ScopeProvenance::Explicit,
             false,
             None,
@@ -33,14 +34,14 @@ impl Case {
         db.collection::<Document>(oauth_client::COLLECTION_NAME)
             .update_one(
                 doc! {"_id":&client.id},
-                doc! {"$set":{"caller_service_id":catalog.id}},
+                doc! {"$set":{"client_key_renewal_enabled":true,"caller_service_id":catalog.id}},
             )
             .await
             .unwrap();
         let mut ids = Vec::new();
         for slug in ["model", "tools"] {
             let id = Uuid::new_v4().to_string();
-            db.collection(user_service::COLLECTION_NAME)
+            db.collection::<user_service::UserService>(user_service::COLLECTION_NAME)
                 .insert_one(crate::test_utils::test_user_service(
                     &id,
                     &user,
@@ -196,7 +197,7 @@ async fn creation_commits_the_explicit_union_and_only_replays_the_job_after_with
         .unwrap();
     assert!(!grant.allow_all_services);
     assert_eq!(grant.allowed_service_ids, Some(expected));
-    assert_eq!(grant.scopes, "email openid proxy");
+    assert_eq!(grant.scopes, "email openid profile proxy roles");
     let (_, payload) = store::open(&t.state, &h, 1).await.unwrap();
     assert!(payload["form"].get("consent_review").is_none());
     consent_service::revoke_consent(db, &user, &client)

@@ -219,7 +219,8 @@ function AppConsent({ owner, search }: {
   }, [back, status]);
   const app = params.get("app");
   const invalid = window.self !== window.top || !app || params.getAll("app").length !== 1
-    || !params.has("service") || [...params.keys()].some((k) => k !== "app" && k !== "service");
+    || params.getAll("service").some((id) => !id.trim())
+    || [...params.keys()].some((k) => k !== "app" && k !== "service");
   useEffect(() => {
     if (invalid || !owner) return;
     const abort = new AbortController();
@@ -255,7 +256,10 @@ function AppConsent({ owner, search }: {
       {invalid || status === "failed" ? (
         <ErrorBanner message={translateUi("Access could not be confirmed. Open a new link to review the request.")} />
       ) : status === "done" ? (
-        <p role="status">{translateUi("Access granted. You can go back to what you were doing.")}</p>
+        <div role="status" className="space-y-3">
+          <p>{translateUi("Access granted. You can go back to what you were doing.")}</p>
+          <p>{translateUi("Now make one call with your own NyxID sign-in, or press Create in a workspace. After that your agents can use it too.")}</p>
+        </div>
       ) : status === "declined" ? (
         <p role="status">{translateUi("Access declined. You can close this page.")}</p>
       ) : !review ? (
@@ -263,7 +267,9 @@ function AppConsent({ owner, search }: {
       ) : (
         <div className="space-y-5">
           <h1 className="type-page-title break-words">
-            {translateUi("Allow {{app}} to use these services?", { app: review.client_name })}
+            {ids.length
+              ? translateUi("Allow {{app}} to use these services?", { app: review.client_name })
+              : translateUi("Allow access for {{app}}?", { app: review.client_name })}
           </h1>
           <ul className="space-y-3 text-14">
             {scopes.map((scope) => (
@@ -283,6 +289,7 @@ function AppConsent({ owner, search }: {
             inventoryState="ready"
             provenance={() => ["required"]}
           />
+          <p className="text-14">{translateUi("Your own agents can use this access too.")}</p>
           <p className="text-14">{translateUi("Earlier authorization stays in effect.")}</p>
           <ConsentDuration disclosure={data} offline={scopes.includes("offline_access")} broker={scopes.includes("urn:nyxid:scope:broker_binding")} />
           <div className="flex flex-wrap justify-end gap-2">

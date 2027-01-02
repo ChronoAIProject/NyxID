@@ -539,17 +539,24 @@ before reverting an app or server.
 ### App consent inside NyxID
 
 Enable [caller bindings](#caller-binding-settings) on the app first.
-Direct the person to `/oauth-consent?app={client_id}&service={user_service_id}`
-on the NyxID frontend. Repeat `service` for each additional connection. These
-are the only parameters. The page [prepares a review](API.md#post-apiv1usersmeapp-consentprepare)
-using active, accessible connections and the app's registered scopes within
-`openid profile email roles proxy`. The registration must include `proxy`.
+Direct the person to `/oauth-consent?app={client_id}` on the NyxID frontend.
+Append `&service={user_service_id}` for each additional connection to review.
+Omitting `service` requests no additional connections. These are the only
+parameters. The page [prepares a review](API.md#post-apiv1usersmeapp-consentprepare)
+using active, accessible connections. The registration must cover all five
+caller scopes. The page requests only `openid profile email roles proxy`.
 Machine access requires its own selection in the ordinary OAuth flow.
+
+The page explains that the person's own agents can use this access.
+After approval, the person makes a call with their NyxID sign-in or
+presses Create in a workspace. An agent can then use the app's existing
+access. Approval alone never issues credentials to an agent.
 
 The review lasts 15 minutes and belongs to the same personal browser session.
 Allow rechecks the app, the named connections, the session and the withdrawal
 version. It adds the reviewed permissions to the live grant, preserving any
-expiry. The change records `oauth_consent_granted` in activity. Approval
+expiry. To replace an unrestricted grant with an explicit list, withdraw
+it first. The change records `oauth_consent_granted` in activity. Approval
 returns to the originating NyxID screen when the browser supplies a known
 local referrer. Otherwise the page shows completion in place. It never
 redirects to the app or issues an authorization code or token.

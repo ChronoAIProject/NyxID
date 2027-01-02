@@ -186,7 +186,7 @@ impl Plan {
         Ok(grant.is_some_and(|g| {
             !g.allow_all_services
                 && g.expires_at.is_none_or(|e| e > Utc::now())
-                && g.scopes.split_whitespace().any(|s| s == "proxy")
+                && covers_caller_scopes(&g.scopes)
                 && g.allowed_service_ids
                     .is_some_and(|ids| self.ids.iter().all(|id| ids.contains(id)))
         }))

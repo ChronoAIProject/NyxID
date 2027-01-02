@@ -804,6 +804,8 @@ also requires the personal Sandboxes switch.
 With [caller bindings](../OIDC.md#caller-binding-settings) enabled for the
 CMA catalog service, **Create and link agent** also grants the registered app
 access to the displayed connections. Exactly one active client must match.
+Its registration must support all five caller scopes and key renewal.
+The browser checks the same serving requirements as the exchange.
 Read sorted `sandbox_creation_services` from the owner's CMA quota for every
 parent, including existing Sandboxes. Match exact IDs, personal and organization
 slugs, then unique catalog aliases. Unknown, disabled, inaccessible or missing

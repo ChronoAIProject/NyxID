@@ -37,6 +37,7 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let db = connect_transaction_test_database("app_consent").await;
+        crate::services::security_readiness_service::ready_test_replica(&db).await;
         let state = test_app_state(db.clone());
         let owner = Uuid::new_v4().to_string();
         db.collection::<user::User>(user::COLLECTION_NAME)
@@ -53,7 +54,7 @@ impl Fixture {
             "confidential",
             &owner,
             "",
-            "openid proxy machine offline_access urn:nyxid:scope:broker_binding",
+            "openid profile email roles proxy machine offline_access urn:nyxid:scope:broker_binding",
             oauth_client::ScopeProvenance::Explicit,
             false,
             None,
@@ -70,7 +71,7 @@ impl Fixture {
         db.collection::<Document>(oauth_client::COLLECTION_NAME)
             .update_one(
                 doc! {"_id":&client.id},
-                doc! {"$set":{"caller_service_id":catalog.id}},
+                doc! {"$set":{"caller_service_id":catalog.id,"client_key_renewal_enabled":true}},
             )
             .await
             .unwrap();
@@ -129,7 +130,7 @@ impl Fixture {
     async fn decision(&self) -> Value {
         let (status, body) = self.post(PREPARE, self.request()).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["scopes"], "openid proxy");
+        assert_eq!(body["scopes"], "email openid profile proxy roles");
         assert_eq!(body["services"][0]["id"], self.service);
         assert_eq!(body["services"][0]["name"], "my-connection");
         json!({"review":body["review"]})
@@ -157,7 +158,7 @@ async fn simultaneous_allow_records_one_grant_and_one_activity_without_code_or_r
     let grant = f.grant().await.unwrap();
     assert!(!grant.allow_all_services);
     assert_eq!(grant.allowed_service_ids, Some(vec![f.service.clone()]));
-    assert_eq!(grant.scopes, "openid proxy");
+    assert_eq!(grant.scopes, "email openid profile proxy roles");
     assert_eq!(f.post(ALLOW, decision).await.0, StatusCode::NO_CONTENT);
     assert_eq!(f.grant().await.unwrap().write_version, grant.write_version);
     assert_eq!(f.state.db.collection::<Document>(security_effect_intent::COLLECTION_NAME)
@@ -199,7 +200,7 @@ async fn allow_adds_to_live_grant_and_a_withdrawal_invalidates_every_open_review
         StatusCode::NO_CONTENT
     );
     let grant = f.grant().await.unwrap();
-    assert_eq!(grant.scopes, "email openid proxy");
+    assert_eq!(grant.scopes, "email openid profile proxy roles");
     assert_eq!(
         grant.allowed_service_ids,
         Some(consent_service::normalize_service_ids(&[
@@ -220,7 +221,7 @@ async fn allow_adds_to_live_grant_and_a_withdrawal_invalidates_every_open_review
 #[tokio::test]
 async fn forged_fields_foreign_or_removed_services_and_disabled_apps_fail_closed() {
     let f = Fixture::new().await;
-    for field in ["scope", "redirect_uri", "allow_all_services"] {
+    for field in ["key_id", "scope", "redirect_uri", "allow_all_services"] {
         let mut forged = f.request();
         forged[field] = json!("extra");
         assert!(f.post(PREPARE, forged).await.0.is_client_error());
@@ -266,7 +267,7 @@ async fn forged_fields_foreign_or_removed_services_and_disabled_apps_fail_closed
     );
     apps.update_one(
         doc! {"_id":&f.client},
-        doc! {"$unset":{"caller_service_id":""}},
+        doc! {"$unset":{"caller_service_id":""},"$set":{"allowed_scopes":crate::services::oauth_broker_service::caller::SCOPE}},
     )
     .await
     .unwrap();
@@ -361,4 +362,61 @@ async fn an_unrestricted_grant_cannot_be_silently_reused_or_shrunk() {
     assert_eq!(f.post(PREPARE, f.request()).await.0, StatusCode::CONFLICT);
     assert!(f.grant().await.unwrap().allow_all_services);
     f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn app_only_review_records_an_explicit_empty_list_including_on_legacy_grants() {
+    let f = Fixture::new().await;
+    let db = &f.state.db;
+    let grants = db.collection::<Document>(consent::COLLECTION_NAME);
+    let request = json!({"client_id":f.client,"service_ids":[]});
+    for legacy in [false, true] {
+        if legacy {
+            grants
+                .update_one(
+                    doc! {"client_id":&f.client},
+                    doc! {"$unset":{"allowed_service_ids":1}},
+                )
+                .await
+                .unwrap();
+        }
+        let (status, review) = f.post(PREPARE, request.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(review["services"], json!([]));
+        let decision = json!({"review":review["review"]});
+        assert_eq!(
+            f.post(ALLOW, decision.clone()).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let grant = f.grant().await.unwrap();
+        assert!(!grant.allow_all_services);
+        assert_eq!(grant.allowed_service_ids, Some(vec![]));
+        assert_eq!(f.post(ALLOW, decision).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(f.grant().await.unwrap().write_version, grant.write_version);
+    }
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_review_cannot_authorize_an_app_that_cannot_exchange() {
+    let f = Fixture::new().await;
+    let decision = f.decision().await;
+    let db = &f.state.db;
+    let clients = db.collection::<Document>(oauth_client::COLLECTION_NAME);
+    for update in [
+        doc! {"client_key_renewal_enabled":false},
+        doc! {"client_key_renewal_enabled":true,"allowed_scopes":"openid proxy"},
+    ] {
+        clients
+            .update_one(doc! {"_id":&f.client}, doc! {"$set":update})
+            .await
+            .unwrap();
+        assert_eq!(f.post(PREPARE, f.request()).await.0, StatusCode::CONFLICT);
+        assert_eq!(
+            f.post(ALLOW, decision.clone()).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+    assert!(f.grant().await.is_none());
+    db.drop().await.unwrap();
 }
