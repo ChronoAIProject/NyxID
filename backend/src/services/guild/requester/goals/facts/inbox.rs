@@ -7,6 +7,8 @@ use guild_client::contract::{
 };
 use operations::{Error, needs};
 
+const QUESTION_WARNING: &str = "Read the full question at answer_url before answering.";
+
 pub(crate) fn link(
     frontend: &str,
     workspace: &WorkspaceId,
@@ -46,19 +48,26 @@ fn identify(
     match &ask.body {
         AskBody::Decision { options, .. } => row["options"] = json!(options),
         AskBody::Question {
-            choices, closed, ..
+            text,
+            choices,
+            closed,
+            ..
         } => {
             if *closed {
                 row["closed"] = json!(true);
             }
-            *partial |= choices.len() > 10;
+            let mut shortened = row["question"] != text.as_str() || choices.len() > 10;
             row["choices"] = json!(
                 choices
                     .iter()
                     .take(10)
-                    .map(|c| label(c, 200, partial))
+                    .map(|c| label(c, 200, &mut shortened))
                     .collect::<Vec<_>>()
             );
+            if shortened {
+                *partial = true;
+                row["warning"] = json!(QUESTION_WARNING);
+            }
         }
         AskBody::Review { .. } => row["verdicts"] = json!(["approve", "request_changes"]),
         AskBody::Routing { .. } => row["requires"] = json!("agent_id"),
@@ -69,15 +78,19 @@ fn identify(
 // A report may have room for only a preview. Keep every choice in order
 // and leave the IDs and the link to the full question intact.
 pub(super) fn shorten_question(ask: &mut Value, max: usize) {
+    let mut shortened = false;
     if let Some(question) = ask["question"].as_str() {
-        ask["question"] = json!(text(question, max));
+        ask["question"] = json!(label(question, max, &mut shortened));
     }
     if let Some(choices) = ask.get_mut("choices").and_then(Value::as_array_mut) {
         for choice in choices {
             if let Some(value) = choice.as_str() {
-                *choice = json!(text(value, max));
+                *choice = json!(label(value, max, &mut shortened));
             }
         }
+    }
+    if shortened {
+        ask["warning"] = json!(QUESTION_WARNING);
     }
 }
 

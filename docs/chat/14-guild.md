@@ -4351,10 +4351,12 @@ check the ordered IDs and revisions of just the rows already shown. A
 change there requires a fresh read without a cursor. Later rows can change
 or become available as the caller pages through the list. If a later work
 read fails, return the available rows with `partial` and `details_incomplete`.
-Continue at the failed read after those rows. An access refusal or a failed
-read with no rows to show still fails the request. An empty service page
-that repeats its cursor ends the scan with incomplete details. A cursor can
-still lead to rows already found in that scan.
+The cursor keeps the scan's starting point and a digest of the rows
+already shown, even when the page uses every available row. On recovery,
+repeat the scan and check those rows before continuing. An access refusal
+or a failed read with no new rows still fails the request. An empty
+service page that repeats its cursor ends the scan with incomplete
+details. A cursor can still lead to rows already found in that scan.
 
 Count the quoted JSON for `waiting_for_you` and the other fixed fields
 before fitting rows and their wait facts into the 8 KiB budget. Show at
@@ -4363,12 +4365,16 @@ for the first row left out. The quoted answer, including the cursor and
 trust notice, stays below 10,000 bytes. Shorten `stuck_keys` before removing
 optional notes. Keep the work key, status and `wait` on each open row. If
 the first question still needs more space, shorten its text and choices
-while keeping the choice count, `ask_id`, `item` and `answer_url`. Report
-omitted details with `partial` and `details_incomplete`.
+while keeping the choice count, `ask_id`, `item` and `answer_url`. Whenever
+the question or any choices are shortened, a `warning` beside `answer_url`
+directs the reader to the full question before answering. Report omitted
+details with `partial` and `details_incomplete`.
 
 Outside a held run, the agent list uses service order to select each page,
 then sorts that page by availability. An agent who goes offline but stays
-eligible keeps the same place relative to the cursor.
+eligible keeps the same place relative to the cursor. Agent offsets are
+bound to the ordering they use. A cursor for a different order requires
+a fresh agent list. Held runs continue by agent ID.
 
 The private member view requests `may_start_for=new` on team and roster
 reads. An organization-owned coordinator omits that question. For an agent

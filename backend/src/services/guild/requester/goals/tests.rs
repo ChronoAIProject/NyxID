@@ -2072,19 +2072,77 @@ async fn approved_goal_for(enrolled: bool, report: bool, organization: bool) {
     .await
 }
 
-#[tokio::test]
-async fn agent_pages_keep_their_place_when_an_eligible_agent_goes_offline() {
-    scenario(async |c| {
-        let mut query = json!({"workspace":c.goal().await["workspace"],"limit":20});
-        let now = Utc::now();
-        let mut agents: Vec<_> = (2..=21).map(|i| json!({
+fn eligible_agents(c: &Case, count: usize) -> Vec<Value> {
+    let now = Utc::now();
+    (2..count + 2).map(|i| json!({
             "id":format!("agt_{i:026}"),"revision":1,"runtime_id":c.state.guild.as_ref().unwrap().runtime_id,
             "external_id":"private","owner":{"type":"member","id":id("mem")},"access":"owner",
             "may_start":{"allowed":true,"obstacles":[]},"name":format!("Worker {i}"),
             "description":"Workspace research","enabled":true,"state":"active",
             "active_runs":0,"max_concurrent_runs":1,"capabilities":[],"skills":[],
             "created_at":now,"updated_at":now
-        })).collect();
+        })).collect()
+}
+
+#[tokio::test]
+async fn agent_pages_reject_availability_order_cursors() {
+    use crate::crypto::aes::RecordContext;
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    scenario(async |c| {
+        let mut agents = eligible_agents(c, 2);
+        agents[0]["may_start"]["obstacles"] = json!(["offline"]);
+        c.set("agents", json!({"items":agents}));
+        let name = "guild_list_agents";
+        let mut query = json!({"workspace":c.goal().await["workspace"],"limit":1});
+        let fields = [
+            "workspace_tool_page",
+            name,
+            query["workspace"].as_str().unwrap(),
+        ];
+        let old = RecordContext::new(
+            assistant_conversation::COLLECTION_NAME,
+            &c.chat.conversation_id,
+            &c.chat.user_id,
+            &fields,
+        )
+        .unwrap();
+        // Availability order showed the ready agent first.
+        let keys = &c.state.encryption_keys;
+        let cursor = keys
+            .encrypt_record(br#"{"state":1,"cursor":null}"#, &old)
+            .await
+            .unwrap();
+        let mut previous = query.clone();
+        previous["cursor"] = json!(URL_SAFE_NO_PAD.encode(cursor));
+        let (changed, failed) = c.call(name, &previous).await;
+        assert!(
+            failed
+                && changed["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("without a cursor")
+        );
+
+        let first = c.ok(name, &query).await;
+        assert_eq!(first["agents"][0]["id"], agents[0]["id"]);
+        let bytes = URL_SAFE_NO_PAD
+            .decode(first["next_cursor"].as_str().unwrap())
+            .unwrap();
+        assert!(keys.decrypt_record(&bytes, &old).await.is_err());
+        query["cursor"] = first["next_cursor"].clone();
+        let last = c.ok(name, &query).await;
+        assert_eq!(last["agents"][0]["id"], agents[1]["id"]);
+        assert!(last["next_cursor"].is_null());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn agent_pages_keep_their_place_when_an_eligible_agent_goes_offline() {
+    scenario(async |c| {
+        let mut query = json!({"workspace":c.goal().await["workspace"],"limit":20});
+        let mut agents = eligible_agents(c, 20);
         c.set("agents", json!({"items":agents}));
         let first = c.ok("guild_list_agents", &query).await;
         let shown = first["agents"].as_array().unwrap();

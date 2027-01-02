@@ -1920,12 +1920,14 @@ page, offer **Continue now** to a planner only when the server returns
 `can_continue_now: true` for a future queued start or a time pause with
 a paused run. Hide the button if the field is absent or the planned start
 has arrived. The board uses one timer for the nearest start and the minute
-update. When **Continue now** succeeds, the returned item updates the
-cached details and lists before they refresh. It leaves lists for other
-statuses. If the Board has loaded the list for the new status, the item
-appears there even if that list was empty. It stays there through failed
-refreshes until a successful read replaces the list. Lists with other
-filters only update existing matches. A newer revision always wins.
+update. When **Continue now** succeeds, a newer revision in the workspace's
+cached work lists, parts or item details takes precedence. In that case
+the response leaves all cached copies alone. Otherwise it updates the
+item and lists before they refresh. If the Board has loaded the new
+status list, the item moves there even when the list is empty. Until
+then, the old list keeps the updated item so its card can appear in the
+new column through a failed refresh. Lists with other filters only
+update existing matches.
 A scheduled time is the earliest possible start. Other holds may
 still apply. A scheduled hold without a start time keeps the short label.
 Show a refusal above the cards so it survives a refresh.

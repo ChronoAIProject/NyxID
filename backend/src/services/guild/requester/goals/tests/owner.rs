@@ -304,24 +304,14 @@ impl Directory {
                 if self.repeat_cursor {
                     return ok(json!({"items":[],"next_cursor":"same"}));
                 }
-                if let Some(items) = &self.open_items
-                    && (status != "working" || self.working_error.is_none())
+                if status == "working"
+                    && let Some(error) = self.working_error
                 {
+                    return ResponseTemplate::new(error);
+                }
+                if let Some(items) = &self.open_items {
                     let rows: Vec<_> = items.iter().filter(|w| w["status"] == *status).collect();
                     return ok(json!({"items":rows}));
-                }
-                if let Some(error) = self.working_error {
-                    if status == "waiting" {
-                        job["id"] = json!(format!("wrk_{:026}", 2));
-                        job["key"] = json!("T-2");
-                        job["status"] = json!("waiting");
-                        job["updated_at"] = json!("2020-01-01T00:00:00Z");
-                        job["waiting_for"] = json!({"type":"children"});
-                        return ok(json!({"items":[job]}));
-                    }
-                    if status == "working" {
-                        return ResponseTemplate::new(error);
-                    }
                 }
                 match &*status {
                     "working" if self.paged => {
@@ -569,6 +559,44 @@ fn scheduled(count: usize) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn open_work_rechecks_a_shown_task_that_starts_during_recovery() {
+    interrupted_scan_after_move(1, "working").await;
+}
+
+#[tokio::test]
+async fn open_work_rechecks_an_unseen_task_that_moves_to_waiting_during_recovery() {
+    interrupted_scan_after_move(2, "waiting").await;
+}
+
+async fn interrupted_scan_after_move(index: usize, status: &str) {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        let mut items = scheduled(2);
+        items.push(work());
+        remote.lock().unwrap().open_items = Some(items.clone());
+        let mut query = json!({"workspace":c.goal().await["workspace"],"limit":1});
+        let first = c.ok(OPEN, &query).await;
+        assert_eq!(first["items"][0]["key"], items[0]["key"]);
+        query["cursor"] = first["next_cursor"].clone();
+        remote.lock().unwrap().working_error = Some(503);
+        let second = c.ok(OPEN, &query).await;
+        assert_eq!(second["items"][0]["key"], items[1]["key"]);
+        assert_eq!(second["details_incomplete"], true);
+        assert!(second["next_cursor"].is_string());
+        query["cursor"] = second["next_cursor"].clone();
+
+        items[index]["status"] = json!(status);
+        items[index]["revision"] = json!(3);
+        remote.lock().unwrap().open_items = Some(items);
+        remote.lock().unwrap().working_error = None;
+        let (changed, failed) = c.call(OPEN, &query).await;
+        assert!(failed);
+        assert_eq!(changed["message"], facts::OPEN_WORK_CHANGED);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn open_work_resumes_across_repeated_failures_and_recoveries() {
     scenario_with("Report", async |c| {
         let (_server, remote) = service(c).await;
@@ -605,6 +633,43 @@ async fn open_work_resumes_across_repeated_failures_and_recoveries() {
 }
 
 #[tokio::test]
+async fn open_work_warns_before_answering_a_question_preview() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        let mut item = work();
+        item["title"] = json!("📚".repeat(200));
+        let mut items = scheduled(1);
+        items.push(item);
+        remote.lock().unwrap().open_items = Some(items);
+        let query = json!({"workspace":c.goal().await["workspace"],"limit":1});
+        for body in [
+            json!({"kind":"question","text":"Q".repeat(181),"choices":[]}),
+            json!({"kind":"question","text":"Which option?",
+                "choices":(0..10).map(|i| format!("{}{i}", "📚".repeat(199))).collect::<Vec<_>>()}),
+        ] {
+            remote.lock().unwrap().question_body = Some(body);
+            let page = c.ok(OPEN, &query).await;
+            assert!(json!(page.to_string()).to_string().len() < 10_000);
+            let ask = &page["waiting_for_you"][0];
+            if ask["choices"].as_array().unwrap().is_empty() {
+                assert!(ask["question"].as_str().unwrap().ends_with('…'));
+            } else {
+                assert_eq!(ask["question"], "Which option?");
+                assert_eq!(ask["choices"][0], ask["choices"][9]);
+            }
+            assert!(ask["answer_url"].as_str().unwrap().contains(&id("ask")));
+            assert_eq!(
+                ask["warning"],
+                "Read the full question at answer_url before answering."
+            );
+            assert_eq!(page["details_incomplete"], true);
+            assert_eq!(page["partial"], true);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn open_work_pages_around_a_long_question_and_keeps_its_choices() {
     scenario_with("Report", async |c| {
         let (_server, remote) = service(c).await;
@@ -623,6 +688,7 @@ async fn open_work_pages_around_a_long_question_and_keeps_its_choices() {
             let page = c.ok(OPEN, &query).await;
             assert!(json!(page.to_string()).to_string().len() < 10_000);
             assert_eq!(page["waiting_for_you"][0]["choices"], json!(choices));
+            assert!(page["waiting_for_you"][0].get("warning").is_none());
             let rows = page["items"].as_array().unwrap();
             assert!(!rows.is_empty());
             for row in rows {
@@ -665,6 +731,10 @@ async fn open_work_pages_around_a_long_question_and_keeps_its_choices() {
         assert_eq!(ask["choices"].as_array().unwrap().len(), 10);
         assert!(ask["choices"][0].as_str().unwrap().chars().count() < 200);
         assert!(ask["question"].as_str().unwrap().chars().count() < 180);
+        assert_eq!(
+            ask["warning"],
+            "Read the full question at answer_url before answering."
+        );
     })
     .await;
 }
@@ -674,6 +744,13 @@ async fn open_work_keeps_waiting_rows_when_a_later_status_fails() {
     scenario_with("Report", async |c| {
         let (server, remote) = service(c).await;
         let mut query = json!({"workspace":c.goal().await["workspace"],"limit":1});
+        let mut waiting = work();
+        waiting["id"] = json!(format!("wrk_{:026}", 2));
+        waiting["key"] = json!("T-2");
+        waiting["status"] = json!("waiting");
+        waiting["updated_at"] = json!("2020-01-01T00:00:00Z");
+        waiting["waiting_for"] = json!({"type":"children"});
+        remote.lock().unwrap().open_items = Some(vec![waiting, work()]);
         remote.lock().unwrap().working_error = Some(503);
         let (page, failed) = c.call(OPEN, &query).await;
         let statuses = |requests: &[Request]| {
@@ -706,7 +783,7 @@ async fn open_work_keeps_waiting_rows_when_a_later_status_fails() {
         assert!(rest["next_cursor"].is_null());
         assert_eq!(
             &statuses(&server.received_requests().await.unwrap())[initial.len()..],
-            ["working", "backlog"]
+            ["waiting", "queued", "in_review", "working", "backlog"]
         );
 
         remote.lock().unwrap().working_error = Some(403);

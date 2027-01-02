@@ -731,8 +731,13 @@ pub(super) async fn read(
     // Held work always uses the combined roster and its original cursor.
     let held = matches!(c.guild, Some(Authority::Worker(_)));
     let departments_only = name == "guild_list_agents" && !held && args["view"] == "departments";
+    let agent_offset =
+        name == "guild_list_agents" && !held && !departments_only && matches!(view, View::Agent(_));
     if departments_only {
         fields.push("departments");
+    } else if agent_offset {
+        // An availability-ordered offset cannot resume in service order, or vice versa.
+        fields.push("service_order");
     }
     if name == "guild_list_agents" && held {
         fields.push("routing");
@@ -761,7 +766,15 @@ pub(super) async fn read(
             .encryption_keys
             .decrypt_record(&bytes, &ctx)
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|_| {
+                if agent_offset {
+                    AppError::ValidationError(
+                        "The agent list changed. Start again without a cursor.".into(),
+                    )
+                } else {
+                    unavailable()
+                }
+            })?;
         serde_json::from_slice(&clear).map_err(|_| unavailable())?
     } else {
         Position::default()
@@ -1110,7 +1123,6 @@ pub(super) async fn read(
                         {
                             return Err(error);
                         }
-                        // Resume at the failed read, including its service cursor.
                         interrupted = true;
                         break;
                     }
@@ -1223,7 +1235,9 @@ pub(super) async fn read(
             limit_rows(&mut rows, weight(&page));
             let end = offset + rows.len();
             page["items"] = Value::Array(rows);
-            if end < items.len() {
+            // Recheck the entire shown prefix on recovery, even if the
+            // interrupted scan had no other rows left to display.
+            if interrupted || end < items.len() {
                 pos.open_scan = Some(scan(end));
                 (pos.state, pos.cursor) = start;
                 pos.open_offset = end;
