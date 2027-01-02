@@ -1214,6 +1214,8 @@ it.each([
   const cached = { sandboxes: [{ setup_requirement: { login_url: "https://cma.example/auth/login" } }] };
   client.setQueryData(cmaQueryKeys.sandboxes("owner"), cached);
   client.setQueryData(cmaQueryKeys.sandboxes("other"), cached);
+  client.setQueryData(cmaQueryKeys.sandbox("owner", "box"), cached.sandboxes[0]);
+  client.setQueryData(cmaQueryKeys.sandbox("other", "box"), cached.sandboxes[0]);
   if (action === "create") choices = [{ ...place("Tools"), consent }];
   else current = { ...running, status: "waiting", action: "allow", consent, poll_after_seconds: null };
   await fill();
@@ -1232,6 +1234,7 @@ it.each([
     await act(async () => { fireEvent.click(press); });
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(client.getQueryData(cmaQueryKeys.sandboxes("owner"))).toEqual(cached);
+    expect(client.getQueryData(cmaQueryKeys.sandbox("owner", "box"))).toEqual(cached.sandboxes[0]);
     if (left) window.dispatchEvent(new PopStateEvent("popstate"));
     await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
     expect(writes.map(w => w.path)).toEqual(action === "create" ? [base] : [base, base + "/job/consent"]);
@@ -1239,7 +1242,9 @@ it.each([
     else expect(send).toHaveBeenCalledExactlyOnceWith("/api/v1/users/me/app-consent/retry",
       expect.objectContaining({ body: JSON.stringify({ retry_id: id }) }));
     expect(client.getQueryData(cmaQueryKeys.sandboxes("owner"))).toBeUndefined();
+    expect(client.getQueryData(cmaQueryKeys.sandbox("owner", "box"))).toBeUndefined();
     expect(client.getQueryData(cmaQueryKeys.sandboxes("other"))).toEqual(cached);
+    expect(client.getQueryData(cmaQueryKeys.sandbox("other", "box"))).toEqual(cached.sandboxes[0]);
   } finally {
     send.mockRestore();
   }

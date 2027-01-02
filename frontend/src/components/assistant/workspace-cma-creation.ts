@@ -118,7 +118,10 @@ export async function request<T>(client: QueryClient, board: Board, path: string
   const data = schema.parse(raw);
   if (data && typeof data === "object" && "workspace" in data && data.workspace !== board.workspace)
     throw new Error("412");
-  if (init.appApproval) client.removeQueries({ queryKey: ["assistant", "cma", board.user, "sandboxes"], exact: true });
+  if (init.appApproval) {
+    client.removeQueries({ queryKey: ["assistant", "cma", board.user, "sandboxes"], exact: true });
+    client.removeQueries({ queryKey: ["assistant", "cma", board.user, "sandbox"] });
+  }
   return data;
 }
 
