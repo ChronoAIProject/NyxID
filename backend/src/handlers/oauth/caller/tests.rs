@@ -73,6 +73,14 @@ impl Case {
             key: dpop::test_dpop_keypair(),
         }
     }
+    async fn signed_in(&self) -> String {
+        let session = token_service::create_session(&self.f.db, &self.f.user, None, None)
+            .await
+            .unwrap();
+        let mut auth = crate::test_utils::test_auth_user(&self.f.user);
+        auth.session_id = Some(Uuid::parse_str(&session.session_id).unwrap());
+        self.identity(PrincipalClaims::from_auth(&auth)).await
+    }
     async fn identity(&self, caller: PrincipalClaims) -> String {
         let person = test_user(&self.f.user, user::UserType::Person);
         identity_service::generate_identity_assertion(
@@ -137,7 +145,7 @@ impl Case {
         .await
     }
     async fn create(&self) -> Value {
-        let assertion = self.identity(PrincipalClaims::Person).await;
+        let assertion = self.signed_in().await;
         read(self.post(IDENTITY, &assertion).await, 201).await
     }
     async fn rotate(&self, id: &str, key: Option<&Key>) -> Response {
@@ -229,7 +237,7 @@ async fn read(response: Response, status: u16) -> Value {
 #[tokio::test]
 async fn one_signed_identity_commits_once_and_parallel_rotations_keep_the_live_grant() {
     let t = Box::pin(Case::new()).await;
-    let token = t.identity(PrincipalClaims::Person).await;
+    let token = t.signed_in().await;
     let (a, b) = tokio::join!(t.post(IDENTITY, &token), t.post(IDENTITY, &token));
     let (yes, no) = if a.status() == StatusCode::CREATED {
         (a, b)
@@ -286,7 +294,7 @@ async fn one_signed_identity_commits_once_and_parallel_rotations_keep_the_live_g
 #[tokio::test]
 async fn creation_records_one_redacted_activity_and_refusal_and_exchange_record_none() {
     let t = Box::pin(Case::new()).await;
-    let identity = t.identity(PrincipalClaims::Person).await;
+    let identity = t.signed_in().await;
     t.withdraw().await;
     assert_eq!(
         read(t.post(IDENTITY, &identity).await, 409).await["error"],
@@ -371,7 +379,7 @@ async fn proof_is_required_on_every_exchange_and_return_and_does_not_end_the_bin
 async fn consent_absent_missing_list_and_empty_list_are_distinct_and_a_refusal_does_not_spend_the_identity()
  {
     let t = Box::pin(Case::new()).await;
-    let token = t.identity(PrincipalClaims::Person).await;
+    let token = t.signed_in().await;
     t.withdraw().await;
     let answer = read(t.post(IDENTITY, &token).await, 409).await;
     assert_eq!(answer["error"], "consent_required");
@@ -419,14 +427,14 @@ async fn consent_absent_missing_list_and_empty_list_are_distinct_and_a_refusal_d
 #[tokio::test]
 async fn client_and_replica_switches_and_subject_errors_are_disjoint() {
     let t = Box::pin(Case::new()).await;
-    let token = t.identity(PrincipalClaims::Person).await;
+    let token = t.signed_in().await;
     let mut wrong = t.service.clone();
     wrong.id = Uuid::new_v4().to_string();
     let foreign = identity_service::generate_identity_assertion(
         &t.state.jwt_keys,
         &t.state.config,
         &Principal::from(&test_user(&t.f.user, user::UserType::Person)),
-        &PrincipalClaims::Person,
+        &PrincipalClaims::person(),
         &wrong,
         &t.f.db,
     )
@@ -989,5 +997,115 @@ async fn an_explicit_organization_key_keeps_its_ordinary_owner_and_policy() {
     assert!(row.client_ownership.is_none());
     assert_eq!(row.scopes, "write");
     assert_eq!(t.counts().await, (1, 1));
+    t.f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn signed_person_follows_the_exact_current_sign_in() {
+    use crate::models::session;
+    let t = Box::pin(Case::new()).await;
+    let db = &t.f.db;
+    let login = token_service::create_session(db, &t.f.user, None, None)
+        .await
+        .unwrap();
+    let sid = &login.session_id;
+    let mut auth = crate::test_utils::test_auth_user(&t.f.user);
+    auth.session_id = Some(Uuid::parse_str(sid).unwrap());
+    let caller = PrincipalClaims::from_auth(&auth);
+    let wire = serde_json::to_value(&caller).unwrap();
+    assert_eq!(wire["principal_kind"], "person");
+    assert_eq!(wire["owner_session"].as_str().unwrap().len(), 64);
+    assert!(!wire.to_string().contains(sid.as_str()));
+    let ordinary = identity_service::signed_test_claims(&t.state, &t.f.user, &caller).await;
+    assert!(ordinary.get("owner_session").is_none());
+    let signed = t.identity(caller).await;
+    auth.oauth_client_id = Some("another-app".into());
+    auth.auth_method = crate::mw::auth::AuthMethod::AccessToken;
+    for principal in [PrincipalClaims::person(), PrincipalClaims::from_auth(&auth)] {
+        let proof = t.identity(principal).await;
+        assert_eq!(
+            read(t.post(IDENTITY, &proof).await, 403).await["error"],
+            "person_required"
+        );
+    }
+
+    let sessions = db.collection::<Document>(session::COLLECTION_NAME);
+    let users = db.collection::<Document>(user::COLLECTION_NAME);
+    users
+        .update_one(doc! {"_id":&t.f.user}, doc! {"$set":{"mfa_enabled":true}})
+        .await
+        .unwrap();
+    let _other = token_service::create_session_with_transaction_and_assurance(
+        db, &t.f.user, None, None, None, true,
+    )
+    .await
+    .unwrap();
+    for change in [
+        doc! {"mfa_assured":false},
+        doc! {"mfa_assured":true,"revoked":true},
+        doc! {"revoked":false,"expires_at":bson::DateTime::now()},
+        doc! {"expires_at":bson::DateTime::from_chrono(Utc::now()+chrono::Duration::hours(1)),"user_id":Uuid::new_v4().to_string()},
+    ] {
+        sessions
+            .update_one(doc! {"_id":sid}, doc! {"$set":change})
+            .await
+            .unwrap();
+        assert_eq!(
+            read(t.post(IDENTITY, &signed).await, 403).await["error"],
+            "person_required"
+        );
+    }
+    sessions
+        .update_one(doc! {"_id":sid}, doc! {"$set":{"user_id":&t.f.user}})
+        .await
+        .unwrap();
+    assert_eq!(
+        t.post(IDENTITY, &signed).await.status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        read(t.post(IDENTITY, &signed).await, 409).await["error"],
+        "proof_used"
+    );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn relay_and_delegated_callers_keep_their_original_kind() {
+    let t = Box::pin(Case::new()).await;
+    let user = Uuid::parse_str(&t.f.user).unwrap();
+    let state = &t.state;
+    let delegated = jwt::generate_delegated_access_token(
+        &state.jwt_keys,
+        &state.config,
+        &user,
+        "proxy",
+        "demo",
+        60,
+        None,
+    )
+    .unwrap();
+    let relay = jwt::generate_relay_access_token(
+        &state.jwt_keys,
+        &state.config,
+        &user,
+        "proxy",
+        None,
+        &jwt::RelayAgentScope {
+            api_key_id: t.f.old.id.clone(),
+            api_key_name: "Demo".into(),
+            allowed_service_ids: vec![],
+            allowed_node_ids: vec![],
+            allow_all_services: false,
+            allow_all_nodes: false,
+        },
+    )
+    .unwrap();
+    for token in [delegated, relay] {
+        assert_eq!(
+            read(t.post(ACCESS, &token).await, 403).await["error"],
+            "person_required"
+        );
+    }
     t.f.db.drop().await.unwrap();
 }

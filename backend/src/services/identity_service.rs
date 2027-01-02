@@ -95,7 +95,10 @@ impl From<&ServiceAccount> for Principal {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "principal_kind", rename_all = "snake_case")]
 pub enum PrincipalClaims {
-    Person,
+    Person {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_session: Option<String>,
+    },
     ServiceAccount,
     Agent {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -113,23 +116,58 @@ pub enum PrincipalClaims {
     },
 }
 
+pub(super) fn session_reference(sid: &str) -> Option<String> {
+    super::audit_service::keyed_fingerprint(
+        super::audit_service::audit_chain_hmac_key(),
+        b"caller-owner-session-v1",
+        sid.as_bytes(),
+    )
+}
+
 impl PrincipalClaims {
-    pub fn from_auth(auth: &AuthUser) -> Self {
-        if auth
-            .token_jti
-            .as_deref()
-            .and_then(super::oauth_broker_service::caller::binding_hash)
-            .is_some()
-        {
-            return Self::delegated();
+    pub fn person() -> Self {
+        Self::Person {
+            owner_session: None,
         }
-        Self::authenticated(
+    }
+
+    pub fn from_auth(auth: &AuthUser) -> Self {
+        Self::for_request(
             &auth.auth_method,
             &auth.user_id.to_string(),
             auth.api_key_id.as_deref(),
             auth.assistant_chat.as_deref(),
             auth.org_agent_access.as_deref(),
+            auth.token_jti.as_deref(),
+            auth.session_id.map(|id| id.to_string()).as_deref(),
+            auth.oauth_client_id.is_some() || auth.acting_client_id.is_some(),
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_request(
+        method: &AuthMethod,
+        subject: &str,
+        key_id: Option<&str>,
+        chat: Option<&ChatAuthority>,
+        access: Option<&RequestAccess>,
+        jti: Option<&str>,
+        session: Option<&str>,
+        through_app: bool,
+    ) -> Self {
+        if jti
+            .and_then(super::oauth_broker_service::caller::binding_hash)
+            .is_some()
+        {
+            return Self::delegated();
+        }
+        let mut principal = Self::authenticated(method, subject, key_id, chat, access);
+        if let Self::Person { owner_session } = &mut principal
+            && !through_app
+        {
+            *owner_session = session.and_then(session_reference);
+        }
+        principal
     }
 
     pub fn authenticated(
@@ -145,7 +183,7 @@ impl PrincipalClaims {
             AuthMethod::Session | AuthMethod::AccessToken
                 if chat.is_none() && key_id.is_none() && access.is_none() =>
             {
-                Self::Person
+                Self::person()
             }
             _ => {
                 let Some(key_id) = key_id.filter(|id| !id.is_empty()) else {
@@ -168,7 +206,8 @@ impl PrincipalClaims {
                         .map(RequestAccess::owner),
                     chat.map(|c| c.agent_id.as_str()),
                 );
-                if let Self::Agent { owner_turn, .. } = &mut principal
+                if matches!(method, AuthMethod::ApiKey)
+                    && let Self::Agent { owner_turn, .. } = &mut principal
                     && let Some(chat) =
                         chat.filter(|c| super::assistant_workspaces::setup::private_owner(c))
                 {
@@ -543,10 +582,17 @@ async fn sign_identity_assertion(
 
     let mut signed_principal = (service.identity_include_principal && service_id == service.id)
         .then(|| caller.for_subject(principal));
-    // Only a service selected by an enabled app needs the turn reference.
-    // Keep the existing signed identity shape for all other destinations.
-    if let Some(PrincipalClaims::Agent { owner_turn, .. }) = signed_principal.as_deref_mut()
-        && owner_turn.is_some()
+    // Only the selected destination receives live caller evidence.
+    if let Some(
+        PrincipalClaims::Agent {
+            owner_turn: evidence,
+            ..
+        }
+        | PrincipalClaims::Person {
+            owner_session: evidence,
+        },
+    ) = signed_principal.as_deref_mut()
+        && evidence.is_some()
         && db
             .collection::<Document>(OAUTH_CLIENTS)
             .find_one(
@@ -557,7 +603,7 @@ async fn sign_identity_assertion(
             .await?
             .is_none()
     {
-        *owner_turn = None;
+        *evidence = None;
     }
     let claims = IdentityAssertionClaims {
         sub: principal.id.clone(),

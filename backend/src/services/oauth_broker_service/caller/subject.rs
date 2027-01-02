@@ -16,12 +16,17 @@ use jsonwebtoken::{Algorithm, Validation, decode};
 
 pub(crate) const IDENTITY: &str = "urn:nyxid:params:oauth:token-type:identity-assertion";
 
+enum Owner {
+    Session(String),
+    Turn(Box<acks::ChatAuthority>),
+}
+
 enum Source {
     Identity {
         issuer: String,
         audience: String,
         jti: String,
-        chat: Option<Box<acks::ChatAuthority>>,
+        owner: Owner,
     },
     SignIn(String),
     App(crate::models::consent::ProtectedConsentRef),
@@ -142,8 +147,10 @@ impl Subject {
         {
             return Err(InvalidProof);
         }
-        let chat = match claims.principal.as_deref() {
-            Some(PrincipalClaims::Person) => None,
+        let owner = match claims.principal.as_deref() {
+            Some(PrincipalClaims::Person {
+                owner_session: Some(reference),
+            }) => Owner::Session(reference.clone()),
             Some(PrincipalClaims::Agent {
                 api_key_id: Some(key),
                 owner_sub: Some(user),
@@ -171,7 +178,7 @@ impl Subject {
                             && c.turn_id.as_ref() == Some(turn)
                     })
                     .ok_or(Person)?;
-                Some(Box::new(chat))
+                Owner::Turn(Box::new(chat))
             }
             _ => return Err(Person),
         };
@@ -182,9 +189,34 @@ impl Subject {
                 issuer: claims.iss,
                 audience: claims.aud,
                 jti: claims.jti,
-                chat,
+                owner,
             },
         })
+    }
+
+    async fn check_session(
+        db: &Database,
+        tx: &mut ClientSession,
+        person: &User,
+        sid: &str,
+        missing: Refusal,
+    ) -> Result<(), Attempt> {
+        let filter = session_authority::authenticated(
+            doc! {"_id":sid,"user_id":&person.id,"revoked":false,"expires_at":{"$gt":bson::DateTime::now()}},
+        );
+        let row = db
+            .collection::<session::Session>(session::COLLECTION_NAME)
+            .find_one_and_update(
+                filter,
+                doc! {"$set":{"oauth_issuance_fence":Uuid::new_v4().to_string()}},
+            )
+            .session(tx)
+            .await?
+            .ok_or(missing)?;
+        if person.mfa_enabled && !session_authority::satisfies_mfa(&row) {
+            return Err(Person.into());
+        }
+        Ok(())
     }
 
     pub(super) async fn check(
@@ -216,24 +248,13 @@ impl Subject {
                 }
             }
             Source::SignIn(sid) => {
-                let filter = session_authority::authenticated(
-                    doc! {"_id":sid,"user_id":user,"revoked":false,"expires_at":{"$gt":bson::DateTime::now()}},
-                );
-                let row = db
-                    .collection::<session::Session>(session::COLLECTION_NAME)
-                    .find_one_and_update(filter, fence)
-                    .session(tx)
-                    .await?
-                    .ok_or(InvalidProof)?;
-                if person.mfa_enabled && !session_authority::satisfies_mfa(&row) {
-                    return Err(Person.into());
-                }
+                Self::check_session(db, tx, person, sid, InvalidProof).await?;
             }
             Source::Identity {
                 issuer,
                 audience,
                 jti,
-                chat,
+                owner,
             } => {
                 if !service.identity_include_principal
                     || !matches!(service.identity_propagation_mode.as_str(), "jwt" | "both")
@@ -247,27 +268,33 @@ impl Subject {
                 {
                     return Err(InvalidProof.into());
                 }
-                if let Some(chat) = chat {
-                    let row = db
-                        .collection::<assistant_conversation::AssistantConversation>(
-                            assistant_conversation::COLLECTION_NAME,
-                        )
-                        .find_one_and_update(setup::source_filter(chat), fence.clone())
-                        .session(&mut *tx)
-                        .await?
-                        .ok_or(Person)?;
-                    let agent = db
-                        .collection::<assistant_agent::AssistantAgent>(
-                            assistant_agent::COLLECTION_NAME,
-                        )
-                        .find_one_and_update(setup::owner_agent(chat), fence.clone())
-                        .session(&mut *tx)
-                        .await?
-                        .ok_or(Person)?;
-                    if !access::owner_turn(&row,&agent,chat) || db.collection::<Document>(api_key::COLLECTION_NAME)
+                match owner {
+                    Owner::Session(reference) => {
+                        let sid = resolve_session(db, tx, user, reference).await?;
+                        Self::check_session(db, tx, person, &sid, Person).await?;
+                    }
+                    Owner::Turn(chat) => {
+                        let row = db
+                            .collection::<assistant_conversation::AssistantConversation>(
+                                assistant_conversation::COLLECTION_NAME,
+                            )
+                            .find_one_and_update(setup::source_filter(chat), fence.clone())
+                            .session(&mut *tx)
+                            .await?
+                            .ok_or(Person)?;
+                        let agent = db
+                            .collection::<assistant_agent::AssistantAgent>(
+                                assistant_agent::COLLECTION_NAME,
+                            )
+                            .find_one_and_update(setup::owner_agent(chat), fence.clone())
+                            .session(&mut *tx)
+                            .await?
+                            .ok_or(Person)?;
+                        if !access::owner_turn(&row,&agent,chat) || db.collection::<Document>(api_key::COLLECTION_NAME)
                         .update_one(doc!{"_id":&chat.api_key_id,"user_id":user,"is_active":true,"client_ownership":null,"state_version":chat.key_version,
                             "$or":[{"expires_at":null},{"expires_at":{"$gt":bson::DateTime::now()}}]},fence).session(&mut *tx).await?.matched_count!=1{
                         return Err(Person.into())
+                    }
                     }
                 }
                 let hash = crate::crypto::token::hash_token(jti);
@@ -283,4 +310,30 @@ impl Subject {
         }
         Ok(())
     }
+}
+
+// Resolve only this person's current sign-ins, projecting no credentials.
+// The conditional write then serializes issuance with session changes.
+async fn resolve_session(
+    db: &Database,
+    tx: &mut ClientSession,
+    user: &str,
+    reference: &str,
+) -> Result<String, Attempt> {
+    let filter = session_authority::authenticated(doc! {
+        "user_id":user,"revoked":false,"expires_at":{"$gt":bson::DateTime::now()}
+    });
+    let mut rows = db
+        .collection::<Document>(session::COLLECTION_NAME)
+        .find(filter)
+        .projection(doc! {"_id":1})
+        .session(&mut *tx)
+        .await?;
+    while let Some(row) = rows.next(&mut *tx).await.transpose()? {
+        let sid = row.get_str("_id").map_err(|_| Unavailable)?;
+        if identity_service::session_reference(sid).ok_or(Unavailable)? == reference {
+            return Ok(sid.to_owned());
+        }
+    }
+    Err(Person.into())
 }
