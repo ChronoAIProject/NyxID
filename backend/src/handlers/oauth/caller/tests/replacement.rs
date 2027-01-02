@@ -1,6 +1,6 @@
-//! Exercise real credentials on both sides of the browser's Allow only these.
+//! Exercise caller access before and after a browser consent decision.
 use super::*;
-use crate::services::oauth_token_authority_service;
+use crate::services::{oauth_app_consent::cma::Plan, oauth_token_authority_service};
 
 impl Case {
     async fn unrestricted(&self) -> consent::Consent {
@@ -15,41 +15,8 @@ impl Case {
         .unwrap()
     }
 
-    async fn replace_all(&self) -> String {
-        self.replace_and_notify().await.0
-    }
-
-    async fn replace_and_notify(&self) -> (String, String) {
-        use wiremock::{
-            Mock, MockServer, ResponseTemplate,
-            matchers::{method, path},
-        };
+    async fn consent_headers(&self) -> HeaderMap {
         let f = &self.f;
-        let app = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/api/v1/nyxid-access"))
-            .respond_with(ResponseTemplate::new(204))
-            .mount(&app)
-            .await;
-        f.db.collection::<Document>(downstream_service::COLLECTION_NAME)
-            .update_one(
-                doc! {"_id":&self.service.id},
-                doc! {"$set":{"base_url":app.uri()}},
-            )
-            .await
-            .unwrap();
-        let next = Uuid::new_v4().to_string();
-        f.db.collection::<UserService>(USER_SERVICES)
-            .insert_one(crate::test_utils::test_user_service(
-                &next,
-                &f.user,
-                "replacement",
-                "other",
-                None,
-                None,
-            ))
-            .await
-            .unwrap();
         let login = token_service::create_session(&f.db, &f.user, None, None)
             .await
             .unwrap();
@@ -65,26 +32,82 @@ impl Case {
             .origin()
             .ascii_serialization();
         headers.insert(header::ORIGIN, origin.parse().unwrap());
-        let review = read(
+        headers
+    }
+
+    async fn prepare_consent(&self, headers: &HeaderMap, names: &[&str]) -> Value {
+        read(
             self.send(
                 "POST",
                 "/api/v1/users/me/app-consent/prepare",
                 headers.clone(),
-                json!({"client_id":f.client.id,"service_ids":["demo","replacement"]}),
+                json!({"client_id":self.f.client.id,"service_ids":names}),
             )
             .await,
             200,
         )
-        .await;
-        assert_eq!(review["replaces_all"], true);
-        let res = self
-            .send(
-                "POST",
-                "/api/v1/users/me/app-consent/allow",
-                headers,
-                json!({"review":review["review"],"service_ids":[next]}),
-            )
+        .await
+    }
+
+    async fn choose_connection(&self, headers: &HeaderMap, review: &Value, id: &str) -> Response {
+        self.send(
+            "POST",
+            "/api/v1/users/me/app-consent/allow",
+            headers.clone(),
+            json!({"review":review["review"],"service_ids":[id]}),
+        )
+        .await
+    }
+
+    async fn replace_all(&self) -> String {
+        self.replace_and_notify().await.0
+    }
+
+    /// The registered app answers each approval on this machine.
+    async fn receiving_app(&self) -> wiremock::MockServer {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let app = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/nyxid-access"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&app)
             .await;
+        self.f
+            .db
+            .collection::<Document>(downstream_service::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":&self.service.id},
+                doc! {"$set":{"base_url":app.uri()}},
+            )
+            .await
+            .unwrap();
+        app
+    }
+
+    async fn replace_and_notify(&self) -> (String, String) {
+        let f = &self.f;
+        let app = self.receiving_app().await;
+        let next = Uuid::new_v4().to_string();
+        f.db.collection::<UserService>(USER_SERVICES)
+            .insert_one(crate::test_utils::test_user_service(
+                &next,
+                &f.user,
+                "replacement",
+                "other",
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        let headers = self.consent_headers().await;
+        let review = self
+            .prepare_consent(&headers, &["demo", "replacement"])
+            .await;
+        assert_eq!(review["replaces_all"], true);
+        let res = self.choose_connection(&headers, &review, &next).await;
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
         assert_eq!(
             res.headers()[crate::handlers::oauth_app_consent::ACCESS_HEADER],
@@ -141,6 +164,98 @@ impl Case {
         )
         .await
     }
+}
+
+#[tokio::test]
+async fn a_catalog_alias_review_grants_only_the_connection_shown_at_opening() {
+    let t = Box::pin(Case::new()).await;
+    let f = &t.f;
+    t.grant(vec![]).await;
+    let binding = t.create().await;
+    t.check(&binding, &[]);
+
+    let mut catalog = test_auto_connected_catalog_service();
+    catalog.slug = "model".into();
+    f.db.collection::<DownstreamService>(downstream_service::COLLECTION_NAME)
+        .insert_one(&catalog)
+        .await
+        .unwrap();
+    let connections = f.db.collection::<UserService>(USER_SERVICES);
+    connections
+        .update_one(
+            doc! {"_id":&f.service},
+            doc! {"$set":{"catalog_service_id":&catalog.id}},
+        )
+        .await
+        .unwrap();
+    let app = t.receiving_app().await;
+    let headers = t.consent_headers().await;
+    let review = t.prepare_consent(&headers, &["model"]).await;
+    assert_eq!(review["services"].as_array().unwrap().len(), 1);
+    assert_eq!(review["services"][0]["id"], f.service);
+    assert_eq!(review["services"][0]["slug"], "demo");
+
+    let personal = Uuid::new_v4().to_string();
+    connections
+        .insert_one(crate::test_utils::test_user_service(
+            &personal, &f.user, "model", "other", None, None,
+        ))
+        .await
+        .unwrap();
+    let fresh = t.prepare_consent(&headers, &["model"]).await;
+    assert_eq!(fresh["services"].as_array().unwrap().len(), 1);
+    assert_eq!(fresh["services"][0]["id"], personal);
+    assert_eq!(
+        t.choose_connection(&headers, &review, &personal)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert!(app.received_requests().await.unwrap().is_empty());
+    assert_eq!(
+        t.choose_connection(&headers, &review, &f.service)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(app.received_requests().await.unwrap().len(), 1);
+    let grant = consent_service::check_consent(&f.db, &f.user, &f.client.id, caller::SCOPE)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!grant.allow_all_services);
+    let approved = std::slice::from_ref(&f.service);
+    assert_eq!(grant.allowed_service_ids.as_deref(), Some(approved));
+
+    for (name, covered) in [("demo", true), ("model", false)] {
+        let plan = Plan::resolve(
+            &f.db,
+            &f.user,
+            t.service.id.clone(),
+            f.client.id.clone(),
+            "deployment",
+            &json!({"sandbox_creation_services":[name]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            plan.covered(&f.db, &f.user).await.unwrap(),
+            covered,
+            "{name}"
+        );
+    }
+    let handle = binding["binding_id"].as_str().unwrap();
+    let exchanged = read(t.rotate(handle, Some(&t.key)).await, 200).await;
+    t.check(&exchanged, approved);
+    let plan = t
+        .bearer(
+            exchanged["access_token"].as_str().unwrap(),
+            "/api/v1/api-keys/scope-plan",
+            json!({"selected_service_ids":[personal]}),
+        )
+        .await;
+    assert_eq!(plan.status(), StatusCode::FORBIDDEN);
+    f.db.drop().await.unwrap();
 }
 
 #[tokio::test]

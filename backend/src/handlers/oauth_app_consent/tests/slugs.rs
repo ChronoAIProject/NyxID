@@ -120,6 +120,20 @@ async fn a_mixed_link_defaults_only_the_catalog_connection_and_never_invents_a_c
 }
 
 #[tokio::test]
+async fn an_id_and_its_direct_slug_offer_one_optional_connection() {
+    let f = Fixture::new().await;
+    let (status, review) = f.propose(&[&f.service, "my-connection"]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(review["services"].as_array().unwrap().len(), 1);
+    assert_eq!(service(&review, &f.service)["preselected"], false);
+    assert_eq!(f.choose(&review, &[]).await, StatusCode::NO_CONTENT);
+    let grant = f.grant().await.unwrap();
+    assert!(!grant.allow_all_services);
+    assert_eq!(grant.allowed_service_ids, Some(vec![]));
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_personal_slug_matching_a_catalog_default_is_still_optional_even_after_approval() {
     let f = Fixture::new().await;
     let model = f.default_connection().await;
@@ -142,6 +156,46 @@ async fn a_personal_slug_matching_a_catalog_default_is_still_optional_even_after
         .unwrap();
     assert_eq!(f.propose(&["model"]).await.0, StatusCode::CONFLICT);
     f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_renamed_or_disabled_connection_requires_a_new_review() {
+    for (name, change) in [
+        ("my-model", doc! {"slug":"renamed"}),
+        ("model", doc! {"is_active":false}),
+    ] {
+        let f = Fixture::new().await;
+        let original = f.default_connection().await;
+        let (status, review) = f.propose(&[name]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(review["services"][0]["id"], original);
+        assert_eq!(review["services"][0]["slug"], "my-model");
+
+        f.state
+            .db
+            .collection::<Document>(user_service::COLLECTION_NAME)
+            .update_one(doc! {"_id":&original}, doc! {"$set":change})
+            .await
+            .unwrap();
+        let next = f.connection(&f.owner, name, None).await;
+        let (status, fresh) = f.propose(&[name]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fresh["services"][0]["id"], next);
+        let (status, current) = f.propose(&[&original]).await;
+        if name == "my-model" {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(current["services"][0]["slug"], "renamed");
+            assert_eq!(
+                current["services"][0]["name"],
+                review["services"][0]["name"]
+            );
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT);
+        }
+        assert_eq!(f.choose(&review, &[&original]).await, StatusCode::CONFLICT);
+        assert!(f.grant().await.is_none());
+        f.state.db.drop().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -193,6 +247,8 @@ async fn shared_service_shows_live_owner_and_losing_scope_invalidates_even_an_un
         )
         .await
         .unwrap();
+    assert_eq!(f.choose(&r, &[&shared]).await, StatusCode::CONFLICT);
+    assert!(f.grant().await.is_none());
     assert_eq!(f.choose(&r, &[&f.service]).await, StatusCode::CONFLICT);
     assert_eq!(f.propose(&["team-model"]).await, denied);
     assert!(f.grant().await.is_none());
@@ -315,7 +371,34 @@ async fn the_limit_counts_the_whole_link_before_resolving_or_deduplicating() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(r["services"].as_array().unwrap().len(), 1);
     let (status, body) = f.propose(&["my-connection"; 41]).await;
-    assert!(status.is_client_error());
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.get("review").is_none() && body.get("services").is_none());
+
+    let connections: Vec<_> = (0..40)
+        .map(|i| {
+            test_user_service(
+                &Uuid::new_v4().to_string(),
+                &f.owner,
+                &format!("model-{i}"),
+                &Uuid::new_v4().to_string(),
+                None,
+                None,
+            )
+        })
+        .collect();
+    f.state
+        .db
+        .collection::<user_service::UserService>(user_service::COLLECTION_NAME)
+        .insert_many(&connections)
+        .await
+        .unwrap();
+    let mut names: Vec<_> = connections.iter().map(|c| c.slug.as_str()).collect();
+    let (status, full) = f.propose(&names).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(full["services"].as_array().unwrap().len(), 40);
+    names.push(names[0]);
+    let (status, body) = f.propose(&names).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body.get("review").is_none() && body.get("services").is_none());
     assert!(f.grant().await.is_none());
     f.state.db.drop().await.unwrap();
