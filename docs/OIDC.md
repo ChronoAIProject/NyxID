@@ -653,10 +653,13 @@ including when the approval widens an explicit grant or leaves it unchanged.
 The call uses the live personal browser session, the normal catalog
 destination checks and per-person limits, and a five-second timeout.
 The `oauth_app_access_requested` activity identifies the app, service,
-repeat flag and outcome. An unsuitable address, service type, authentication
-method or identity setting records `not_configured`. Failure leaves the
-approval intact. The open
-page can [retry](API.md#post-apiv1usersmeapp-consentretry) up to five times
+repeat flag and outcome. NyxID records `not_configured` if it rejects the
+base URL, service type, authentication method or identity setting before
+connecting. If a host name resolves to a forbidden address, the connection
+fails and NyxID records `pending`.
+
+Failure leaves the approval intact. The open page can
+[retry](API.md#post-apiv1usersmeapp-consentretry) up to five times
 within two minutes, with a fresh signed identity each time. A 204 ends
 the attempts. Closing the page ends retries. No background job signs this
 request. If the app hasn't confirmed access, the page explains that the
