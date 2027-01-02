@@ -4580,12 +4580,21 @@ mod tests {
 
     #[tokio::test]
     async fn catalog_app_access_only_on_private_http_outside_the_llm_gateway() {
+        use super::super::providers::{create_provider, link_service};
+        use crate::services::llm_gateway_service::resolve_llm_service_by_slug;
         use serde_json::json;
         let db = crate::test_utils::connect_transaction_test_database("catalog_app_routes").await;
         let admin = seed_user(&db, true).await;
         enable_catalog_app_access(&db, &admin).await;
         crate::test_utils::insert_catalog_app(&db, &admin, "blocked", None).await;
         let state = test_app_state(db.clone());
+        let Json(provider) = create_provider(
+            State(state.clone()),
+            test_auth_user(&admin),
+            Json(oauth_provider_request("fixture")),
+        )
+        .await
+        .unwrap();
         let (url, server) = spawn_empty_docs_server().await;
         let create = |payload| {
             create_service(
@@ -4598,14 +4607,18 @@ mod tests {
         let ssh = json!({"name":"SSH","service_type":"ssh","visibility":"private","ssh_config":{
             "host":"host.example.test","port":22,"certificate_auth_enabled":false,"certificate_ttl_minutes":30,"allowed_principals":[]
         }});
-        let gateway = json!({"name":"Provider","base_url":url,"visibility":"private","auth_type":"none","slug":"llm-fixture","provider_config_id":"provider"});
+        let mut gateway = json!({"name":"Provider","base_url":url,"visibility":"private","auth_type":"bearer","slug":"llm-fixture","provider_config_id":provider.id});
         for plain in [ssh, gateway.clone()] {
             let mut configured = plain.clone();
             configured["app_access"] = "closed".into();
             assert!(
                 matches!(create(configured).await, Err(AppError::ValidationError(message)) if message.contains("app_access"))
             );
-            let row = create(plain).await.unwrap().0;
+            let row = create(plain).await.unwrap_or_else(|e| panic!("{e}")).0;
+            if row.provider_config_id.is_some() {
+                let (resolved, _) = resolve_llm_service_by_slug(&db, "fixture").await.unwrap();
+                assert_eq!(resolved.id, row.id);
+            }
             let update = |payload| {
                 update_service(
                     State(state.clone()),
@@ -4627,14 +4640,29 @@ mod tests {
             );
             let _ = update(json!({"app_access":null})).await.unwrap();
         }
-        for (slug, provider) in [("llm-unlinked", None), ("linked", Some("provider"))] {
-            let mut row = gateway.clone();
-            row["slug"] = slug.into();
-            row["provider_config_id"] = json!(provider);
-            row["app_access"] = "closed".into();
-            let _ = create(row).await.unwrap();
-        }
+        gateway["app_access"] = "closed".into();
+        gateway["slug"] = "linked".into();
+        let _ = create(gateway.clone()).await.unwrap();
+        gateway["slug"] = "llm-unlinked".into();
+        gateway["provider_config_id"] = json!(null);
+        let Json(unlinked) = create(gateway).await.unwrap();
         server.abort();
+        let link = link_service(
+            State(state.clone()),
+            test_auth_user(&admin),
+            Path((provider.id, unlinked.id.clone())),
+        )
+        .await;
+        assert!(
+            matches!(link, Err(AppError::ValidationError(message)) if message.contains("app_access"))
+        );
+        let stored = db
+            .collection::<DownstreamService>(DOWNSTREAM_SERVICES)
+            .find_one(doc! {"_id":unlinked.id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.provider_config_id.is_none());
     }
 
     #[tokio::test]
