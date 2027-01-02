@@ -98,12 +98,15 @@ async fn relay_response_inner(
         .as_ref()
         .is_some_and(|request| request.is_setup());
     let bounded_admission_body = admission_origin.is_some() && matches!(status.as_u16(), 409 | 503);
+    let accept = (status.is_success() && model_request.is_some() && !setup_model && is_sse)
+        .then(|| super::job_health::assistant::interval!(state.jobs, model_accept));
     if status.is_success()
         && let Some(request) = &model_request
         && request.accepted().await.is_err()
     {
         tracing::warn!("Assistant model success attribution deferred");
     }
+    drop(accept);
     let response = if should_stream {
         // Stream responses without buffering, but use a forwarding task when
         // we need to observe SSE usage so client disconnects are visible.
@@ -129,7 +132,20 @@ async fn relay_response_inner(
             let headers_at = exchange_diagnostics.headers_at;
             let mut waiting_for_text = model_metrics.is_some();
 
-            crate::turn_trace::spawn_cleanup(async move {
+            let jobs = model_metrics.as_ref().map(|_| state.jobs.clone());
+            crate::turn_trace::spawn_cleanup(super::job_health::mongo::scope(async move {
+                let _relay = jobs
+                    .as_ref()
+                    .map(|jobs| super::job_health::assistant::interval!(jobs, model_relay));
+                let completion_timer = || {
+                    jobs.as_ref()
+                        .map(|jobs| super::job_health::assistant::interval!(jobs, model_complete))
+                };
+                let metered_relay = jobs.as_ref().filter(|_| stream_metered.is_enabled());
+                let settlement_timer = || {
+                    metered_relay
+                        .map(|jobs| super::job_health::assistant::interval!(jobs, model_settle))
+                };
                 let mut exchange_diagnostics = ProxyStreamDiagnostics::new(exchange_diagnostics);
                 let mut usage_accumulator =
                     llm_usage_service::ReportedLlmUsageAccumulator::default();
@@ -155,6 +171,7 @@ async fn relay_response_inner(
                         Err(_) => {
                             if let Some(model_request) = &model_request {
                                 let _ = model_request.fault("consumer_cancelled", false).await;
+                                let _complete = completion_timer();
                                 let _ = model_request.complete().await;
                             }
                             exchange_diagnostics.finish("client_disconnect");
@@ -173,6 +190,7 @@ async fn relay_response_inner(
                                     request_len + response_len,
                                 )
                             });
+                            let _settle = settlement_timer();
                             settle_meter_async(
                                 stream_billing,
                                 stream_metered,
@@ -214,11 +232,13 @@ async fn relay_response_inner(
                                     if let (Some(metrics), Some(at)) = (&model_metrics, received) {
                                         metrics.model_output.observe(at.duration_since(headers_at));
                                     }
-                                    let write = std::time::Instant::now();
+                                    let _write = jobs.as_ref().map(|jobs| {
+                                        super::job_health::assistant::interval!(
+                                            jobs,
+                                            model_output_write
+                                        )
+                                    });
                                     let _ = request.first_output().await;
-                                    if let Some(metrics) = &model_metrics {
-                                        metrics.model_output_write.observe(write.elapsed());
-                                    }
                                 }
                                 if observer.framing_invalid() && !framing_fault_recorded {
                                     let _ = request.fault("unknown", false).await;
@@ -232,6 +252,7 @@ async fn relay_response_inner(
                             if tx.send(Ok(bytes)).await.is_err() {
                                 if let Some(model_request) = &model_request {
                                     let _ = model_request.fault("consumer_cancelled", false).await;
+                                    let _complete = completion_timer();
                                     let _ = model_request.complete().await;
                                 }
                                 exchange_diagnostics.finish("client_disconnect");
@@ -250,6 +271,7 @@ async fn relay_response_inner(
                                         request_len + response_len,
                                     )
                                 });
+                                let _settle = settlement_timer();
                                 settle_meter_async(
                                     stream_billing,
                                     stream_metered,
@@ -270,6 +292,7 @@ async fn relay_response_inner(
                             {
                                 let (kind, attributable) = observer.transport_fault();
                                 let _ = model_request.fault(kind, attributable).await;
+                                let _complete = completion_timer();
                                 let _ = model_request.complete().await;
                             }
                             exchange_diagnostics.finish("body_error");
@@ -293,6 +316,7 @@ async fn relay_response_inner(
                                     request_len + response_len,
                                 )
                             });
+                            let settle = settlement_timer();
                             settle_meter_async(
                                 stream_billing,
                                 stream_metered,
@@ -301,6 +325,7 @@ async fn relay_response_inner(
                                 stream_usage_context.model.clone(),
                             )
                             .await;
+                            drop(settle);
                             let _ = tx
                                 .send(Err(std::io::Error::other(format!(
                                     "upstream stream error: {e}"
@@ -318,6 +343,7 @@ async fn relay_response_inner(
                                 let _ = model_request.fault(kind, kind != "unknown").await;
                             }
                             if let Some(model_request) = &model_request {
+                                let _complete = completion_timer();
                                 let _ = model_request.complete().await;
                             }
                             exchange_diagnostics.finish("completed");
@@ -335,6 +361,7 @@ async fn relay_response_inner(
                                     request_len + response_len,
                                 )
                             });
+                            let _settle = settlement_timer();
                             settle_meter_async(
                                 stream_billing,
                                 stream_metered,
@@ -351,6 +378,7 @@ async fn relay_response_inner(
                             {
                                 let (kind, attributable) = observer.transport_fault();
                                 let _ = model_request.fault(kind, attributable).await;
+                                let _complete = completion_timer();
                                 let _ = model_request.complete().await;
                             }
                             exchange_diagnostics.finish("upstream_error");
@@ -373,6 +401,7 @@ async fn relay_response_inner(
                                     request_len + response_len,
                                 )
                             });
+                            let _settle = settlement_timer();
                             settle_meter_async(
                                 stream_billing,
                                 stream_metered,
@@ -385,7 +414,7 @@ async fn relay_response_inner(
                         }
                     }
                 }
-            });
+            }));
 
             let body = Body::from_stream(CancelOnDropStream::new(
                 ReceiverStream::new(rx),

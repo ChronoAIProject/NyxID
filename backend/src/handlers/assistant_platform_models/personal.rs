@@ -157,6 +157,10 @@ pub(super) async fn execute(
         .map_err(|_| adapter::unavailable())?;
     req.extensions_mut().insert(adapter::CAPABILITY_POLICY);
     req.extensions_mut().insert(proof.clone());
+    if let Some(started_at) = crate::mw::request_trace::current_exchange_start() {
+        req.extensions_mut()
+            .insert(crate::handlers::proxy::ProxyExchangeStartedAt(started_at));
+    }
     let work = async {
         let mut resolved = String::new();
         let response = crate::handlers::proxy::proxy_request_by_slug_boxed(

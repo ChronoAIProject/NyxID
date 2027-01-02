@@ -188,7 +188,8 @@ fn configuration(native: Native, vertex: bool) -> (Plan, Request) {
     )
 }
 pub(crate) async fn fixture(native: Native, vertex: bool) -> (crate::AppState, Plan, Request) {
-    let db = test_utils::connect_transaction_test_database("platform_model_execution").await;
+    let db =
+        crate::services::job_health::mongo::page_tests::database("platform_model_execution").await;
     ensure_indexes(&db).await.unwrap();
     crate::services::service_concurrency_service::ensure_indexes(&db)
         .await

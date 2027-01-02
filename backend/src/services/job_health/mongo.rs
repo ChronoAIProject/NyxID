@@ -1,7 +1,7 @@
 //! MongoDB client observations. Only constants below reach the private listener.
 mod background;
 use super::histogram::Histogram;
-pub(crate) use background::{DbJob, inherit};
+pub(crate) use background::{DbJob, current_worker, inherit};
 use std::{
     cell::Cell,
     fmt::Write,
@@ -121,6 +121,62 @@ macro_rules! phases {
     };
 }
 phases!(
+    mcp_initialize,
+    model_complete,
+    turn_queue,
+    engine_attempt,
+    engine_outcome,
+    model_route,
+    model_request_prepare,
+    model_approval,
+    model_identity,
+    model_dispatch_prepare,
+    model_mark_forwarded,
+    turn_auth,
+    turn_request,
+    turn_policy,
+    turn_claim,
+    turn_handoff,
+    engine_context,
+    engine_notes,
+    engine_guidance,
+    engine_input,
+    engine_stream,
+    engine_execution,
+    turn_finalize,
+    turn_settlement,
+    mcp_list,
+    mcp_auth,
+    mcp_session,
+    mcp_catalog,
+    mcp_grants,
+    mcp_platform,
+    mcp_connections,
+    mcp_endpoints,
+    mcp_assembly,
+    mcp_spec_fetch,
+    mcp_spec_parse,
+    mcp_filter,
+    mcp_definitions,
+    mcp_schema,
+    mcp_encode,
+    mcp_call,
+    mcp_call_prepare,
+    mcp_dispatch,
+    mcp_result,
+    model_to_headers,
+    model_auth,
+    credential_load,
+    execution_permission,
+    model_accept,
+    model_relay,
+    model_output_write,
+    model_settle,
+    turn_worker,
+    engine_headers,
+    model_headers,
+    model_final_revalidate,
+    model_dispatch_permit,
     turn_admission,
     engine_prepare,
     model_admission,
@@ -274,6 +330,41 @@ mod tests {
         ));
         assert!(text.contains("nyxid_mongodb_connection_checkout_failures_total 1\n"));
         assert!(text.contains("nyxid_mongodb_connections_in_use 2\n"));
+    }
+
+    #[tokio::test]
+    async fn stop_watcher_reads_do_not_count_toward_engine_preparation() {
+        use crate::services::{
+            assistant_nyxagent as engine, assistant_nyxagent_runtime::watch_stop,
+            org_agent_tests::Fixture,
+        };
+        let db = page_tests::database("watcher_scope").await;
+        let f = Fixture::with_db(db.clone()).await;
+        let input: engine::TurnRequest =
+            serde_json::from_value(serde_json::json!({"text":"hello"})).unwrap();
+        let row = Box::pin(engine::begin_turn(
+            &db,
+            &f.admin,
+            &input,
+            &f.state.encryption_keys,
+        ))
+        .await
+        .unwrap();
+        let turn_id = &row.active_turn.as_ref().unwrap().turn_id;
+        engine::request_stop(&db, &f.admin, &row.id).await.unwrap();
+        scope(async {
+            let preparing = Usage::current();
+            let (read, stopped) = tokio::join!(
+                engine::load_owned_thread(&db, &f.admin, &row.id),
+                watch_stop(&f.state, &row, turn_id),
+            );
+            assert!(read.unwrap().active_turn.unwrap().stop_requested);
+            assert_eq!(stopped.code, "cancelled");
+            // Only the preparation read belongs to this task-local interval.
+            assert_eq!(preparing.since().commands, 1);
+        })
+        .await;
+        db.drop().await.unwrap();
     }
 
     #[tokio::test]

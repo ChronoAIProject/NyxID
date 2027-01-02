@@ -1532,7 +1532,10 @@ query strings.
   send to reply, excluding [pool checkout](#mongodb-pool-saturation). It
   skips `getMore`, which change streams and tailable cursors use to wait for
   new data up to their await time; a slow query still reports its initial
-  command. When the start event matches, the warning includes the collection
+  command. Inside a tracked background job, `worker` names the current
+  [fixed worker](SERVICE_MONITORING.md#listener-and-metric-contract) at
+  command completion. An absent worker can also mean unscoped work.
+  When the start event matches, the warning includes the collection
   name (up to 96 ASCII letters, digits, dots, underscores or hyphens). For
   aggregates, `stages` lists the first two pipeline operators in order, each
   a dollar sign followed by up to 32 ASCII letters or digits. Invalid fields

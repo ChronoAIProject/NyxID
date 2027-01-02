@@ -55,15 +55,19 @@ pub(super) static SLOW_REQUESTS: SlowRequestLog = SlowRequestLog::new(Duration::
 #[derive(Default)]
 struct Phases {
     details: std::cell::RefCell<Option<Box<model::Details>>>,
-    exchange_start: Cell<mongo::Usage>,
+    exchange_started_at: Cell<Option<std::time::Instant>>,
+    exchange_db_start: Cell<mongo::Usage>,
     per_ip: Cell<Option<Duration>>,
     global: Cell<Option<Duration>>,
     flag_read: Cell<Option<Duration>>,
     authentication: Cell<Option<Duration>>,
+    authentication_db: Cell<mongo::Usage>,
     connection_resolution: Cell<Option<Duration>>,
     connection_resolution_db: Cell<mongo::Usage>,
     credential_load: Cell<Option<Duration>>,
+    credential_load_db: Cell<mongo::Usage>,
     execution_permission: Cell<Option<Duration>>,
+    execution_permission_db: Cell<mongo::Usage>,
     assistant_admission: Cell<Option<Duration>>,
     assistant_admission_db: Cell<mongo::Usage>,
     billing_admission: Cell<Option<Duration>>,
@@ -141,13 +145,18 @@ impl PhaseTimer {
                 Phase::PerIp => (&phases.per_ip, None),
                 Phase::Global => (&phases.global, None),
                 Phase::FlagRead => (&phases.flag_read, None),
-                Phase::Authentication => (&phases.authentication, None),
+                Phase::Authentication => (&phases.authentication, Some(&phases.authentication_db)),
                 Phase::ConnectionResolution => (
                     &phases.connection_resolution,
                     Some(&phases.connection_resolution_db),
                 ),
-                Phase::CredentialLoad => (&phases.credential_load, None),
-                Phase::ExecutionPermission => (&phases.execution_permission, None),
+                Phase::CredentialLoad => {
+                    (&phases.credential_load, Some(&phases.credential_load_db))
+                }
+                Phase::ExecutionPermission => (
+                    &phases.execution_permission,
+                    Some(&phases.execution_permission_db),
+                ),
                 Phase::AssistantAdmission => (
                     &phases.assistant_admission,
                     Some(&phases.assistant_admission_db),
@@ -188,14 +197,26 @@ pub(crate) fn proxy_phases<F: Future>(request: F) -> impl Future<Output = F::Out
 }
 
 pub(crate) fn start_exchange() -> std::time::Instant {
-    let _ = PHASES.try_with(|p| p.exchange_start.set(mongo::Usage::current()));
-    std::time::Instant::now()
+    let started_at = std::time::Instant::now();
+    let _ = PHASES.try_with(|p| {
+        p.exchange_started_at.set(Some(started_at));
+        p.exchange_db_start.set(mongo::Usage::current());
+    });
+    started_at
+}
+
+/// Carry the same wall clock and MongoDB baseline across a rebuilt request.
+pub(crate) fn current_exchange_start() -> Option<std::time::Instant> {
+    PHASES
+        .try_with(|p| p.exchange_started_at.get())
+        .ok()
+        .flatten()
 }
 
 /// Freeze before forwarding. Only successful direct model SSE responses
 /// publish this sample, after the headers reveal status and stream type.
 pub(crate) fn admission_usage() -> Option<mongo::Usage> {
-    PHASES.try_with(|p| p.exchange_start.get().since()).ok()
+    PHASES.try_with(|p| p.exchange_db_start.get().since()).ok()
 }
 
 /// Keep missing phases out of distributions. The diagnostic log deliberately
@@ -207,11 +228,31 @@ pub(crate) fn observe_model_admission(jobs: &Jobs, admission: Option<mongo::Usag
         if let Some(usage) = admission {
             db.model_admission.observe(usage);
         }
-        if p.connection_resolution.get().is_some() {
-            db.connection_resolution
-                .observe(p.connection_resolution_db.get());
-        }
         for (phase, timer, usage, db_timer) in [
+            (
+                &p.authentication,
+                &metrics.model_auth,
+                &p.authentication_db,
+                &db.model_auth,
+            ),
+            (
+                &p.connection_resolution,
+                &metrics.connection_resolution,
+                &p.connection_resolution_db,
+                &db.connection_resolution,
+            ),
+            (
+                &p.credential_load,
+                &metrics.credential_load,
+                &p.credential_load_db,
+                &db.credential_load,
+            ),
+            (
+                &p.execution_permission,
+                &metrics.execution_permission,
+                &p.execution_permission_db,
+                &db.execution_permission,
+            ),
             (
                 &p.assistant_admission,
                 &metrics.assistant_check,

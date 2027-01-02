@@ -87,6 +87,13 @@ tokio::task_local! {
     static WORKER: Option<DbJob>;
 }
 
+pub(crate) fn current_worker() -> Option<&'static str> {
+    WORKER
+        .try_with(|job| job.map(|worker| LABELS[worker as usize]))
+        .ok()
+        .flatten()
+}
+
 impl DbJob {
     // Independent of the phase cell. A nested phase does not lose attribution
     // and a more specific worker replaces its parent for this future only.

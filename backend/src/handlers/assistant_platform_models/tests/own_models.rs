@@ -717,10 +717,8 @@ async fn chatgpt_subscription_exact_connection_streams_tools_and_bills_as_user_o
     adapter::activate_bridge(db, &row, &capabilities())
         .await
         .unwrap();
-    let app = router(
-        state.clone(),
-        Arc::new(execution::Runtime::mocked(&server.uri())),
-    );
+    // Exercise the gateway middleware and AuthUser extractor before personal dispatch.
+    let app = crate::handlers::curation_tests::router(&state);
     let mut req = request(&credential, &row, model, &uuid::Uuid::new_v4().to_string());
     *req.body_mut() = Body::from(json!({"model":model,"stream":true,
         "stream_options":{"include_usage":true},"max_tokens":128,
@@ -767,6 +765,67 @@ async fn chatgpt_subscription_exact_connection_streams_tools_and_bills_as_user_o
     })
     .await
     .unwrap();
+    use crate::services::job_health::metrics;
+    let scrape = metrics::render(&state.jobs, false);
+    metrics::assert_phase_counts(
+        &scrape,
+        &[
+            "model_auth",
+            "model_admission",
+            "model_to_headers",
+            "model_mark_forwarded",
+            "model_accept",
+            "model_relay",
+            "model_complete",
+            "model_settle",
+        ],
+        1,
+    );
+    for phase in [
+        "model_auth",
+        "model_admission",
+        "model_to_headers",
+        "model_mark_forwarded",
+        "model_accept",
+    ] {
+        assert!(metrics::phase_commands(&scrape, phase) > 0, "{phase}");
+    }
+    let commands = |phase| metrics::phase_commands(&scrape, phase);
+    let resolution = commands("connection_resolution");
+    assert!(resolution > 0);
+    // Gateway checks precede exact connection resolution, all inside model_route.
+    assert!(commands("model_route") > resolution);
+    let seconds = |phase: &str| {
+        let label = format!(r#"nyxid_assistant_phase_seconds_sum{{phase="{phase}"}} "#);
+        scrape
+            .lines()
+            .find_map(|line| line.strip_prefix(&label))
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    assert!(seconds("model_route") >= seconds("connection_resolution"));
+    // Only sum sequential stages. Credential loading and the forwarding write
+    // are already inside their respective parents.
+    let stages = [
+        "model_route",
+        "model_request_prepare",
+        "assistant_check",
+        "model_approval",
+        "model_identity",
+        "billing_admission",
+        "model_dispatch_prepare",
+    ];
+    metrics::assert_phase_counts(&scrape, &stages, 1);
+    assert_eq!(
+        commands("model_admission"),
+        stages.into_iter().map(commands).sum::<u64>()
+    );
+    assert_eq!(
+        commands("model_to_headers"),
+        commands("model_admission") + commands("model_headers")
+    );
+    cleanup(&state).await;
 }
 
 #[tokio::test]

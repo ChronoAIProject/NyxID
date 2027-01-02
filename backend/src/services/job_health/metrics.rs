@@ -9,9 +9,31 @@ use super::Jobs;
 use crate::services::shutdown::Runtime;
 
 // Keep the expected label budget independent of the renderer in scrape tests.
-// 34 wall clocks and 18 pairs of MongoDB count and duration histograms.
+// 88 wall clocks and 74 pairs of MongoDB count and duration histograms.
 #[cfg(test)]
-pub(crate) const FIXED_PHASE_SAMPLES: usize = 34 * 20 + 18 * (14 + 16);
+pub(crate) const FIXED_PHASE_SAMPLES: usize = 88 * 20 + 74 * (14 + 16);
+
+#[cfg(test)]
+pub(crate) fn assert_phase_counts(scrape: &str, phases: &[&str], count: u64) {
+    for phase in phases {
+        for family in ["seconds", "mongodb_commands", "mongodb_duration_seconds"] {
+            let line =
+                format!(r#"nyxid_assistant_phase_{family}_count{{phase="{phase}"}} {count}"#);
+            assert!(scrape.lines().any(|l| l == line), "missing {line}");
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn phase_commands(scrape: &str, phase: &str) -> u64 {
+    let label = format!(r#"nyxid_assistant_phase_mongodb_commands_sum{{phase="{phase}"}} "#);
+    scrape
+        .lines()
+        .find_map(|l| l.strip_prefix(&label))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
 
 const STATES: [&str; 5] = ["starting", "live", "failed", "stale", "disabled"];
 

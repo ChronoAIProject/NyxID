@@ -63,7 +63,7 @@ pub mod usage_rollup;
 pub mod wallet_setup;
 pub mod webhook;
 
-use crate::mw::request_trace::model::Billing as BillingPhase;
+use crate::mw::request_trace::model::Admission as BillingPhase;
 use std::sync::Arc;
 
 use crate::config::AppConfig;
