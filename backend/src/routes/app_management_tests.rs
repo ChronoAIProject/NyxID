@@ -515,6 +515,7 @@ async fn caller_bindings_require_an_active_confidential_app_a_human_admin_and_re
         StatusCode::FORBIDDEN
     );
     for invalid in [
+        patch.clone(),
         json!({"caller_service_id":"unknown"}),
         json!({"binding_idle_days":0}),
         json!({"binding_idle_days":91}),
@@ -525,7 +526,9 @@ async fn caller_bindings_require_an_active_confidential_app_a_human_admin_and_re
             StatusCode::BAD_REQUEST
         );
     }
-    let (status, body) = f.request("PATCH", &path, &admin, patch.clone()).await;
+    let mut activate = patch.clone();
+    activate["allowed_scopes"] = json!(["openid", "profile", "email", "roles", "proxy"]);
+    let (status, body) = f.request("PATCH", &path, &admin, activate).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["caller_service_id"], catalog.id);
     assert_eq!(body["binding_idle_days"], 90);
@@ -545,7 +548,8 @@ async fn caller_bindings_require_an_active_confidential_app_a_human_admin_and_re
         let hash = uuid::Uuid::new_v4().to_string();
         rows.insert_one(
             doc! {"_id":&hash,"client_id":&app.id,"user_id":f.actor.to_string(),
-            "caller_service_id":&catalog.id,"binding_kind":"caller","revoked":false},
+            "caller_service_id":&catalog.id,"binding_kind":"caller","revoked":false,
+            "created_at":bson::DateTime::now(),"refresh_token_jti":Uuid::new_v4().to_string()},
         )
         .await
         .unwrap();

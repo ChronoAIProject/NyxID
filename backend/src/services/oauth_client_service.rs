@@ -1719,6 +1719,15 @@ pub async fn admin_update_client(
                 if id.is_empty() {
                     unset.insert("caller_service_id", "");
                 } else {
+                    let scopes = update.allowed_scopes.unwrap_or(&client.allowed_scopes);
+                    if !super::oauth_broker_service::caller::covers_scopes(scopes) {
+                        return Err(AppError::ValidationError(
+                            "Caller bindings require openid, profile, email, roles and proxy scopes".into(),
+                        ));
+                    }
+                    if update.allowed_scopes.is_none() {
+                        filter.insert("allowed_scopes", &client.allowed_scopes);
+                    }
                     if id.len() > 128
                         || db
                             .collection::<DownstreamService>(COLLECTION_NAME)

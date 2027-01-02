@@ -3701,7 +3701,9 @@ async fn confidential_client(
     .await
     {
         Ok(Ok(client)) if client.client_type == "confidential" => client,
-        Ok(Ok(_) | Err(AppError::Unauthorized(_))) => return Err(invalid_client()),
+        Ok(Ok(_) | Err(AppError::Unauthorized(_) | AppError::AuthenticationFailed(_))) => {
+            return Err(invalid_client());
+        }
         _ => return Err(unavailable()),
     };
     Ok(client)
@@ -4289,7 +4291,7 @@ pub async fn get_binding(
 /// Authorization: Basic or query params. Missing, already-revoked, and
 /// ownership-mismatched bindings return 204, like a successful revoke
 /// (no enumeration leak).
-/// `/oauth/revoke` (RFC 7009) remains the standards-track alternative.
+/// Ordinary broker bindings also support `/oauth/revoke` (RFC 7009).
 /// Mutation storage failures propagate. This endpoint is the REST-style alias.
 pub async fn delete_binding(
     AuditIp(ip): AuditIp,
@@ -4341,14 +4343,14 @@ pub async fn revoke(
     State(state): State<AppState>,
     headers: HeaderMap,
     Form(body): Form<RevokeRequest>,
-) -> AppResult<StatusCode> {
+) -> AppResult<Response> {
     // Authenticate the calling client (RFC 7009 requirement).
     // Per the spec, always return 200 even if authentication fails.
     let basic = parse_basic_client_credentials(&headers).ok().flatten();
     let (caller_client_id, client_secret) =
         match client_credentials_from_basic_or_params(basic, body.client_id, body.client_secret) {
             Some((id, secret)) if !id.is_empty() => (id, secret),
-            _ => return Ok(StatusCode::OK),
+            _ => return Ok(StatusCode::OK.into_response()),
         };
 
     let revoking_sa = match oauth_service::authenticate_client(
@@ -4361,14 +4363,14 @@ pub async fn revoke(
         Ok(_) => None,
         Err(AppError::Unauthorized(_)) | Err(AppError::AuthenticationFailed(_)) => {
             let Some(secret) = client_secret.as_deref() else {
-                return Ok(StatusCode::OK);
+                return Ok(StatusCode::OK.into_response());
             };
             match service_account_service::authenticate_client(&state.db, &caller_client_id, secret)
                 .await
             {
                 Ok(sa) => Some(sa),
                 Err(AppError::Unauthorized(_)) | Err(AppError::AuthenticationFailed(_)) => {
-                    return Ok(StatusCode::OK);
+                    return Ok(StatusCode::OK.into_response());
                 }
                 Err(error) => return Err(error),
             }
@@ -4390,8 +4392,11 @@ pub async fn revoke(
             .starts_with(crate::models::oauth_broker_binding::BINDING_ID_PREFIX);
 
     if is_broker_binding {
-        if revoking_sa.is_some() || body.token.starts_with(oauth_broker_service::caller::PREFIX) {
-            return Ok(StatusCode::OK);
+        if body.token.starts_with(oauth_broker_service::caller::PREFIX) {
+            return Ok(error(StatusCode::BAD_REQUEST, "unsupported_token_type"));
+        }
+        if revoking_sa.is_some() {
+            return Ok(StatusCode::OK.into_response());
         }
         oauth_broker_service::revoke_binding_by_client_as(
             &state.db,
@@ -4405,7 +4410,7 @@ pub async fn revoke(
 
         // RFC 7009: always return 200 regardless of whether the token was
         // valid, owned by this client, or already revoked.
-        return Ok(StatusCode::OK);
+        return Ok(StatusCode::OK.into_response());
     }
 
     // Try to decode to get JTI for revocation
@@ -4413,7 +4418,7 @@ pub async fn revoke(
     {
         Ok(c) => c,
         // Per RFC 7009, return 200 even if the token is invalid
-        Err(_) => return Ok(StatusCode::OK),
+        Err(_) => return Ok(StatusCode::OK.into_response()),
     };
 
     if let Some(sa) = revoking_sa {
@@ -4429,7 +4434,7 @@ pub async fn revoke(
                 )
                 .await?;
         }
-        return Ok(StatusCode::OK);
+        return Ok(StatusCode::OK.into_response());
     }
 
     if claims.token_type == "refresh" {
@@ -4444,14 +4449,14 @@ pub async fn revoke(
                 doc! { "$set": { "revoked": true } },
             )
             .await?;
-        return Ok(StatusCode::OK);
+        return Ok(StatusCode::OK.into_response());
     }
 
     // For service account tokens, revoke via the SA tokens collection
     if claims.sa == Some(true) {
         // SA client authority is managed by its own token lifecycle routes.
         // An ordinary OAuth client cannot revoke another credential class.
-        return Ok(StatusCode::OK);
+        return Ok(StatusCode::OK.into_response());
     }
 
     if claims.delegated == Some(true)
@@ -4463,14 +4468,14 @@ pub async fn revoke(
             &caller_client_id,
         )
         .await;
-        return Ok(StatusCode::OK);
+        return Ok(StatusCode::OK.into_response());
     }
 
     // Access tokens are JWTs -- they cannot be directly revoked without a blacklist.
     // Per RFC 7009, the server SHOULD revoke the token if possible. Since access tokens
     // are short-lived and stateless, we simply return 200.
 
-    Ok(StatusCode::OK)
+    Ok(StatusCode::OK.into_response())
 }
 
 // --- Dynamic Client Registration (RFC 7591) ---
@@ -9481,7 +9486,8 @@ mod tests {
                 Form(body)
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .status(),
             StatusCode::OK
         );
         assert!(!sa_middleware_accepts(&state, &raw).await);
@@ -9521,7 +9527,8 @@ mod tests {
                     Form(body)
                 )
                 .await
-                .unwrap(),
+                .unwrap()
+                .status(),
                 StatusCode::OK
             );
             assert!(sa_middleware_accepts(&state, &raw).await);
@@ -9570,7 +9577,8 @@ mod tests {
                     Form(body)
                 )
                 .await
-                .unwrap(),
+                .unwrap()
+                .status(),
                 StatusCode::OK
             );
             let row = db

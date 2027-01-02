@@ -488,13 +488,19 @@ for an active confidential app with a secret. Select one active catalog service
 by ID in `caller_service_id`. It identifies the service whose callers the app
 acts for. An absent or empty selection disables new exchanges. The idle
 limit `binding_idle_days` counts from the last exchange and defaults to 7
-days. Choose a whole number from 1 through 90.
+days. Choose a whole number from 1 through 90. A shorter limit applies
+immediately, measured from the last exchange. A longer limit can extend the
+next window only after a successful exchange within the stored deadline.
+The initial one-hour deadline never changes. Introspection, open binding
+lists, key issuance and exchange use the same deadlines.
 
 [Serving readiness](SECURITY_ROLLOUT_READINESS.md#caller-binding-settings)
 is required for activation. Enable client key renewal as well. Both
 capabilities must be available across the serving fleet. Clearing or
 changing the service ends outstanding caller bindings permanently, even
-if the original setting is later restored. Existing consents remain
+if the original setting is later restored. The change revokes each binding
+and its backing record and queues its receiver notification in the same
+transaction. Existing consents remain
 visible and revocable under Authorized Applications.
 
 ### Acting for a caller
@@ -503,7 +509,10 @@ Use [POST /oauth/bindings](API.md#post-oauthbindings) with HTTP Basic and
 a fresh DPoP proof. Present the signed identity issued for a call to this
 service, the person's own sign-in access token, or a personal access token
 issued to this same app. The service must receive a signed principal for
-the identity option. Each signed identity can create one binding. NyxID
+the identity option. Its signed `owner_session` must refer to the same person's
+live sign-in satisfying MFA policy, or `owner_turn` must identify their
+running private turn. Calls made through connected apps and unattended
+jobs do not carry sign-in evidence. Each signed identity can create one binding. NyxID
 records its use atomically with the binding. Creation also records
 `oauth_broker_binding_issued` in the person's activity with the client ID,
 binding hash prefix, scope, sender constraint and source (`signed_identity`,
@@ -515,8 +524,14 @@ Agent Key or a service account.
 
 The client and the person's existing consent must cover
 `openid profile email roles proxy`. Each issuance uses those five scopes
-and the current explicit list of connections. An empty list permits only
-the app's own service resource. A missing list requires consent. The app
+and only the active connections on the explicit list that the person can
+still use. A connection with an unresolved node route is omitted along
+with its node grants. Each exchange rechecks this list, so restored connections return
+automatically. An empty list grants no connection. A missing list
+requires consent. The token's `resources` always name the app's own
+service as well. The app needs this to accept the restricted token as one
+made for it. It opens no connection, because `allowed_service_ids` alone
+decides which connections can be used. The app
 cannot select additional resources or request offline access. The exchange
 itself never grants consent.
 
@@ -530,7 +545,9 @@ token.
 
 Exchange the handle within one hour of creation. Receiving or using the
 first token does not start the idle window. Subsequent exchanges reset
-the idle window. Return the handle with DELETE when finished. Withdrawing
+the idle window. Return the handle with DELETE when finished.
+`POST /oauth/revoke` rejects caller handles with `400 unsupported_token_type`.
+Withdrawing
 consent ends the person's bindings and all their keys for this app.
 Disabling the account ends its caller bindings. See the
 [rollback checks](SECURITY_ROLLOUT_READINESS.md#caller-binding-settings)
