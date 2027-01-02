@@ -1580,6 +1580,15 @@ function mountPlanReview() {
   return actor;
 }
 
+it("omits the Additional access hint in a review window without a plan editor", async () => {
+  current.prepared_by = "Planner";
+  current.agents[2]!.role_skills = [{ name: "Editing", id: "other", version: "2.0", state: "suggested" }];
+  mountPlanReview();
+  expect(await screen.findByText(/Editing.*2\.0/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+  expect(screen.queryByText(/select a suggestion in Additional access/)).toBeNull();
+});
+
 it("confirms the saved instructions and access for one hire in the review window", async () => {
   current = hiring();
   current.plan.agents[0]!.instructions = "Use the saved checklist.";
@@ -2255,6 +2264,34 @@ it("offers the full skipped template instructions again when editing a filled dr
   expect(within(screen.getByRole("dialog")).getByText(/Template instructions are too long/)).toBeVisible();
   await u.click(click("Edit"));
   expect(await screen.findByLabelText("Private instructions for this workspace")).toHaveValue(original);
+});
+
+it("previews saved skills in role order when filling the last vacancy first", async () => {
+  allowTemplates();
+  const input = structuredClone(plan);
+  input.agents = [plan.agents[0]!, ...["lead", "writer"].map(ref => ({
+    ref, kind: "connected" as const, job: "Review " + ref, services: [], skill_ids: [], machine_ids: [],
+  }))];
+  current = fixture(1, input);
+  current.open_roles = current.agents.slice(1).map(a => {
+    a.open = true;
+    a.ready = false;
+    a.role_skills = Array.from({ length: 9 }, (_, i) => ({
+      name: "Editing " + i, id: "edit-" + i, version: "1.0", state: "not_selected",
+    }));
+    return { ref: a.ref, title: a.ref, job: a.job, name: a.ref, needs: [],
+      departments: [], coordinator: false, needs_computer: false, can_create_specialist: true };
+  });
+  const u = mount();
+  await u.click((await screen.findAllByRole("button", { name: "Fill role" }))[1]!);
+  await u.selectOptions(await screen.findByLabelText("Replace agent"), "new");
+  await u.click(screen.getByRole("button", { name: /lead · Open role/ }));
+  await u.selectOptions(screen.getByLabelText("Replace agent"), "new");
+  await u.click(screen.getByText("Additional access"));
+  expect(screen.getByLabelText(/Editing 8/)).toBeChecked();
+  await u.click(click("Save new draft"));
+  await waitFor(() => expect(writes[0]?.data).toHaveProperty("plan.agents[1].skill_ids", []));
+  expect(writes[0]?.data).toHaveProperty("plan.agents[2].skill_ids", []);
 });
 
 it("keeps open roles optional and offers specialists only for roles without a computer", async () => {
