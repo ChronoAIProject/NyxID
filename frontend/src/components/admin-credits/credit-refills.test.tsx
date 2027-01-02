@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { beforeEach, expect, it, vi } from "vitest";
@@ -27,7 +33,11 @@ const running = {
   processed: refill.nothing,
   skipped: refill.nothing,
 };
-const button = (name: string) => screen.findByRole("button", { name });
+async function button(name: string) {
+  const action = await screen.findByRole("button", { name });
+  await waitFor(() => expect(action).toBeEnabled());
+  return action;
+}
 const failure = (status: number, error_code: number, reason?: string) =>
   new ApiError(status, {
     error_code,
@@ -47,11 +57,12 @@ function open(
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  render(<QueryClientProvider client={client}>{view}</QueryClientProvider>);
+  return render(
+    <QueryClientProvider client={client}>{view}</QueryClientProvider>,
+  );
 }
 async function preview() {
   const submit = await button("Preview");
-  await waitFor(() => expect(submit).toBeEnabled());
   fireEvent.click(submit);
 }
 
@@ -62,6 +73,129 @@ beforeEach(() => {
   );
   api.post.mockResolvedValue(refill);
 });
+
+it("uses the frozen amount in the schedule picker and refill list", async () => {
+  const edited = {
+    ...schedule,
+    amount: "90",
+    amount_credits: 90,
+    amount_micros: 90_000_000,
+    current_period: {
+      start: schedule.created_at,
+      end: refill.confirm_by!,
+      status: "complete" as const,
+      disbursed_count: 3,
+      amount: "25.000000000001",
+      amount_micros: 25_000_000,
+    },
+  };
+  api.get.mockImplementation(async (url: string) =>
+    url === root ? { items: [refill], next: null } : { schedules: [edited] },
+  );
+  open(
+    <>
+      <CreditRefills schedules={[edited]} onView={vi.fn()} />
+      <RefillDialog
+        start={{ choices: { schedule_id: edited.id } }}
+        onClose={vi.fn()}
+      />
+    </>,
+  );
+  await screen.findByText("Ready to confirm");
+  const picker = await screen.findByRole("combobox", { name: "Schedule" });
+  await waitFor(() => expect(picker).toHaveTextContent("Monthly"));
+  expect.soft(picker).toHaveTextContent("25.000000000001 credits");
+  expect(screen.getByRole("article", { hidden: true })).toHaveTextContent(
+    "25.000000000001 credits",
+  );
+});
+
+it("explains the per-person limit in a fill preview", async () => {
+  open();
+  await preview();
+  await screen.findByText("Ready to confirm");
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "Each person gets at most the amount calculated for them in this preview.",
+  );
+});
+
+it("shows the organization name and short refill ID while running", async () => {
+  const id = crypto.randomUUID();
+  api.get.mockImplementation(async (url: string) => {
+    if (url === path)
+      return { ...running, target_kind: "org_members", target_org_ids: [id] };
+    if (url === `/admin/users/${id}`)
+      return { id, display_name: "Engineering" };
+    return { users: [], total: 101 };
+  });
+  open(<RefillDialog start={{ jobId: refill.id }} onClose={vi.fn()} />);
+  await screen.findByText("Running");
+  await waitFor(() =>
+    expect(screen.getByRole("dialog")).toHaveTextContent("Engineering"),
+  );
+  expect(screen.getByRole("dialog")).toHaveTextContent(refill.id.slice(0, 8));
+});
+
+it("counts selected groups, shortens long lists and keeps unresolved IDs", async () => {
+  const ids = Array.from({ length: 4 }, () => crypto.randomUUID());
+  api.get.mockImplementation(async (url: string) =>
+    url === root
+      ? {
+          items: [{ ...running, target_kind: "groups", target_group_ids: ids }],
+          next: null,
+        }
+      : {
+          groups: [
+            { id: ids[0], name: "Design" },
+            { id: ids[1], name: "Support" },
+          ],
+        },
+  );
+  open(<CreditRefills schedules={[schedule]} onView={vi.fn()} />);
+  const row = await screen.findByRole("article");
+  await waitFor(() => expect(row).toHaveTextContent("Design"));
+  expect(row).toHaveTextContent("Group members (4)");
+  expect(row).toHaveTextContent("Support");
+  expect(row).toHaveTextContent(ids[2]!);
+  expect(row).not.toHaveTextContent(ids[3]!);
+});
+
+it.each(["completion", "leaving"])(
+  "polls the list after closing details until %s",
+  async (end) => {
+    vi.useFakeTimers();
+    try {
+      api.get.mockImplementation(async (url: string) =>
+        url === root ? { items: [running], next: null } : running,
+      );
+      const list = open(
+        <CreditRefills schedules={[schedule]} onView={vi.fn()} />,
+      );
+      const details = open(
+        <RefillDialog start={{ jobId: refill.id }} onClose={vi.fn()} />,
+      );
+      const advance = (ms: number) =>
+        act(async () => {
+          await vi.advanceTimersByTimeAsync(ms);
+        });
+      await advance(10);
+      details.unmount();
+      expect(api.get.mock.calls).toEqual([[root], [path]]);
+      if (end === "completion")
+        api.get.mockResolvedValue({
+          items: [{ ...running, state: "completed" }],
+          next: null,
+        });
+      await advance(5000);
+      expect(api.get.mock.calls).toEqual([[root], [path], [root]]);
+      if (end === "leaving") list.unmount();
+      await advance(10000);
+      expect(api.get).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
 
 it("retries one preview unchanged and sends the schedule timestamp exactly", async () => {
   api.post.mockRejectedValueOnce(new TypeError());

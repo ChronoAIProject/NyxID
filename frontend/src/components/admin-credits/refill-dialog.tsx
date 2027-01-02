@@ -50,6 +50,7 @@ import {
 import { useAuthStore } from "@/stores/auth-store";
 import { RecipientTargetFields } from "./recipient-targets";
 import {
+  RefillAudience,
   RefillError,
   RefillMode,
   RefillProgress,
@@ -58,6 +59,8 @@ import {
 } from "./credit-refills";
 
 export type RefillStart = { jobId: string } | { choices: Partial<RefillForm> };
+
+const actionDelayMs = 500;
 
 export function RefillDialog({
   start,
@@ -70,15 +73,23 @@ export function RefillDialog({
   const [step, setStep] = useState(start);
   const write = useRefillWrite();
   const busy = useRef(false);
+  const [cooldown, setCooldown] = useState(false);
+
+  useEffect(() => {
+    if (!cooldown) return;
+    const timer = window.setTimeout(() => {
+      busy.current = false;
+      setCooldown(false);
+    }, actionDelayMs);
+    return () => window.clearTimeout(timer);
+  }, [cooldown]);
 
   function submit(request: RefillWrite) {
-    if (busy.current) return;
+    if (busy.current || cooldown) return;
     busy.current = true;
     write.mutate(request, {
       onSuccess: (job) => setStep({ jobId: job.id }),
-      onSettled: () => {
-        busy.current = false;
-      },
+      onSettled: () => setCooldown(true),
     });
   }
 
@@ -106,6 +117,7 @@ export function RefillDialog({
           <RefillSetup
             choices={step.choices}
             write={write}
+            cooldown={cooldown}
             submit={submit}
             onClose={onClose}
           />
@@ -113,9 +125,11 @@ export function RefillDialog({
           <RefillDetails
             id={step.jobId}
             write={write}
+            cooldown={cooldown}
             submit={submit}
             onClose={onClose}
             onRestart={(job) => {
+              setCooldown(true);
               write.reset();
               setStep({
                 choices: {
@@ -135,6 +149,7 @@ export function RefillDialog({
 
 type StepProps = {
   write: ReturnType<typeof useRefillWrite>;
+  cooldown: boolean;
   submit: (request: RefillWrite) => void;
   onClose: () => void;
 };
@@ -142,6 +157,7 @@ type StepProps = {
 function RefillSetup({
   choices,
   write,
+  cooldown,
   submit,
   onClose,
 }: StepProps & { choices: Partial<RefillForm> }) {
@@ -167,6 +183,7 @@ function RefillSetup({
   const schedule = active.find((row) => row.id === selected);
   const { isValid } = form.formState;
   const disabled =
+    cooldown ||
     blocked ||
     schedules.isError ||
     schedules.isFetching ||
@@ -277,7 +294,7 @@ function RefillSetup({
               type="button"
               variant="outline"
               onClick={onClose}
-              disabled={write.isPending}
+              disabled={write.isPending || cooldown}
             >
               {t("Cancel")}
             </Button>
@@ -299,6 +316,7 @@ function RefillSetup({
 function RefillDetails({
   id,
   write,
+  cooldown,
   submit,
   onClose,
   onRestart,
@@ -310,6 +328,13 @@ function RefillDetails({
   const userId = useAuthStore((s) => s.user?.id);
   const query = useRefillJob(id);
   const job = query.data;
+  const state = job?.state;
+  const [actionState, setActionState] = useState<RefillJob["state"]>();
+  useEffect(() => {
+    if (!state) return;
+    const timer = window.setTimeout(() => setActionState(state), actionDelayMs);
+    return () => window.clearTimeout(timer);
+  }, [state]);
   const [expired, setExpired] = useState(false);
   const deadline =
     job &&
@@ -344,24 +369,23 @@ function RefillDetails({
     !expired &&
     reason !== "not_creator" &&
     reason !== "invalid_state";
-  const pending = write.isPending || query.isError;
+  const pending =
+    cooldown || actionState !== job.state || write.isPending || query.isError;
   const canStop = unfinished(job) && !stale;
   const needsPreview = stale || (ready && (expired || deadline === undefined));
-  const audience = {
-    all_users: t("Everyone"),
-    selected_users: t("Selected people"),
-    org_members: t("Organization members"),
-    groups: t("Group members"),
-  };
   return (
     <>
       <DialogBody className="space-y-4 type-body">
         <div className="space-y-1">
-          <p className="type-body-strong">
-            <RefillMode mode={job.mode} /> · {audience[job.target_kind]}
+          <p className="type-body-strong [overflow-wrap:anywhere]">
+            <RefillAudience job={job} />
           </p>
-          <p className="type-secondary break-all text-muted-foreground">
-            {t("Schedule {{id}}", { id: job.schedule_id })}
+          <p>
+            <RefillMode mode={job.mode} />
+          </p>
+          <p className="type-secondary flex flex-wrap gap-x-3 [overflow-wrap:anywhere] text-muted-foreground">
+            <span>{t("Refill {{id}}", { id: job.id.slice(0, 8) })}</span>
+            <span>{t("Schedule {{id}}", { id: job.schedule_id })}</span>
           </p>
         </div>
         <div role="status" className="space-y-3">
@@ -381,6 +405,13 @@ function RefillDetails({
                 label={t("Highest possible total")}
                 value={formatCreditAmount(job.maximum, 12)}
               />
+              {job.mode === "fill" && (
+                <p className="px-4 py-3 text-muted-foreground">
+                  {t(
+                    "Each person gets at most the amount calculated for them in this preview.",
+                  )}
+                </p>
+              )}
             </DetailSection>
           )}
           {(ready || (stale && expired)) &&
@@ -433,7 +464,11 @@ function RefillDetails({
         )}
       </DialogBody>
       <DialogFooter>
-        <Button variant="outline" disabled={write.isPending} onClick={onClose}>
+        <Button
+          variant="outline"
+          disabled={write.isPending || cooldown}
+          onClick={onClose}
+        >
           {t("Close")}
         </Button>
         {canStop && (

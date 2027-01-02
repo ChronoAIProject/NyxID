@@ -4,9 +4,11 @@ import { ErrorBanner } from "@/components/shared/error-banner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useAdminUser, useAdminUsers } from "@/hooks/use-admin";
 import { useAdminCreditPage } from "@/hooks/use-admin-credit-offers";
 import { refillsPath, unfinished } from "@/hooks/use-admin-credit-refills";
 import { offerErrorReason } from "@/hooks/use-credit-offers";
+import { useGroups } from "@/hooks/use-rbac";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { ApiError } from "@/lib/api-client";
 import { exactCredits, formatCreditAmount } from "@/lib/credits";
@@ -82,11 +84,13 @@ export function ScheduleLabel({ schedule }: { schedule: CreditSchedule }) {
     weekly: t("Weekly"),
     monthly: t("Monthly"),
   };
-  const amount =
-    exactCredits(schedule.amount, schedule.amount_credits, "whole") ?? "0";
+  const period = schedule.current_period;
+  const amount = period
+    ? exactCredits(period.amount, period.amount_micros)
+    : exactCredits(schedule.amount, schedule.amount_credits, "whole");
   return [
     recurrence[schedule.recurrence],
-    formatCreditAmount(amount, 12),
+    formatCreditAmount(amount ?? "0", 12),
     schedule.id.slice(0, 8),
     schedule.reason,
   ]
@@ -114,6 +118,51 @@ export function RefillMode({ mode }: { mode: RefillJob["mode"] }) {
   return mode === "fill"
     ? t("Fill up to the full amount")
     : t("Add the full amount again");
+}
+
+function AccountName({ id, kind }: { id: string; kind: "person" | "org" }) {
+  const { data } = useAdminUsers(1, 100, undefined, kind);
+  const match = data?.users.find((user) => user.id === id);
+  const offPage = data && !match && data.total > data.users.length;
+  const account = useAdminUser(offPage ? id : "");
+  const user = match ?? account.data;
+  return user?.display_name || user?.slug || user?.email || id;
+}
+
+function GroupName({ id }: { id: string }) {
+  const { data } = useGroups();
+  return data?.groups.find((group) => group.id === id)?.name || id;
+}
+
+export function RefillAudience({ job }: { job: RefillJob }) {
+  const { t } = useUiTranslation();
+  if (job.target_kind === "all_users") return t("Everyone");
+  const [label, ids] = (
+    {
+      selected_users: [t("Selected people"), job.target_user_ids],
+      org_members: [t("Organization members"), job.target_org_ids],
+      groups: [t("Group members"), job.target_group_ids],
+    } as const
+  )[job.target_kind];
+  return (
+    <>
+      {label} ({ids.length}) ·{" "}
+      {ids.slice(0, 3).map((id, index) => (
+        <span key={id}>
+          {index > 0 && ", "}
+          {job.target_kind === "groups" ? (
+            <GroupName id={id} />
+          ) : (
+            <AccountName
+              id={id}
+              kind={job.target_kind === "org_members" ? "org" : "person"}
+            />
+          )}
+        </span>
+      ))}
+      {ids.length > 3 && "…"}
+    </>
+  );
 }
 
 export function RefillProgress({ job }: { job: RefillJob }) {
@@ -165,7 +214,7 @@ export function CreditRefills({
             key={job.id}
             className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/50 bg-card p-4"
           >
-            <div className="min-w-0 space-y-1">
+            <div className="min-w-0 space-y-1 [overflow-wrap:anywhere]">
               <h3 className="type-card-title [overflow-wrap:anywhere]">
                 {schedule ? (
                   <ScheduleLabel schedule={schedule} />
@@ -173,10 +222,14 @@ export function CreditRefills({
                   t("Schedule {{id}}", { id: job.schedule_id })
                 )}
               </h3>
+              <p className="type-body-strong">
+                <RefillAudience job={job} />
+              </p>
               <p className="type-body">
                 <RefillMode mode={job.mode} />
               </p>
               <p className="type-secondary text-muted-foreground">
+                {t("Refill {{id}}", { id: job.id.slice(0, 8) })} ·{" "}
                 {formatDateTime(job.created_at)}
               </p>
             </div>

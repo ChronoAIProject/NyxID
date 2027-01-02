@@ -2,7 +2,12 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { DownstreamService } from "@/types/api";
 import { useAdminUsers } from "@/hooks/use-admin";
-import { GroupPicker, OrgPicker, ServicePicker } from "./credit-pickers";
+import {
+  GroupPicker,
+  OrgPicker,
+  PersonPicker,
+  ServicePicker,
+} from "./credit-pickers";
 
 function service(
   id: string,
@@ -121,6 +126,11 @@ vi.mock("@/hooks/use-rbac", () => ({
     isError: false,
   })),
 }));
+
+it("uses a complete search prompt for people", () => {
+  render(<PersonPicker selected={[]} onChange={vi.fn()} />);
+  expect(screen.getByPlaceholderText("Search people")).toBeVisible();
+});
 
 it("searches active organizations by slug and retains off-result selections", () => {
   const onChange = vi.fn();
