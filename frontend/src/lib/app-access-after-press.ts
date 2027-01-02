@@ -34,7 +34,7 @@ export async function afterPress(response: Response, signal?: AbortSignal): Prom
         }, { once: true });
       });
       if (controller.signal.aborted || Date.now() >= deadline || page !== window.location.href) return false;
-      const reply = await fetch("/api/v1/users/me/app-consent/retry", {
+      const reply: Response = await fetch("/api/v1/users/me/app-consent/retry", {
         method: "POST", credentials: "same-origin", redirect: "error",
         referrerPolicy: "no-referrer", signal: controller.signal,
         headers: { "Content-Type": "application/json" },
