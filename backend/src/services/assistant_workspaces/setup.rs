@@ -572,6 +572,7 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
         {
             return Err(Error::Invalid);
         }
+        templates::offer_vacancies(state, &head.user_id, &mut edit.plan, Some(&payload)).await?;
         templates::apply_role_instructions(&mut edit.plan, &payload);
         for agent in &mut edit.plan.agents {
             if agent.department_id.is_none() || agent.tools.is_some() {
@@ -885,6 +886,7 @@ fn revision(
     if !u32::try_from(daily).is_ok_and(schema::valid_starts) {
         return Err(schema::issue("daily_starts", "invalid_count"));
     }
+    let vacancy_overrides = &plan.vacancy_overrides;
     let mut plan = json!(plan);
     for agent in plan["agents"].as_array_mut().ok_or(Error::Invalid)? {
         if agent["kind"] == "workspace_agent" {
@@ -924,6 +926,12 @@ fn revision(
         "create_ready":ready,"daily_starts":daily,"computer_preferences":preferences});
     if let Some(content) = previous.and_then(|p| p.get("template")) {
         payload["template"] = content.clone();
+    }
+    if !vacancy_overrides.is_empty() {
+        payload["vacancy_overrides"] = json!(vacancy_overrides);
+    }
+    if let Some(previous) = previous {
+        store::carry_roles(&mut payload, previous)?;
     }
     Ok(payload)
 }
@@ -1192,6 +1200,8 @@ async fn propose(
         let (_, previous) = store::open(state, &head, head.generation).await?;
         (head, Some(previous))
     };
+    let mut offered =
+        templates::offer_vacancies(state, &head.user_id, &mut plan, prior.as_ref()).await?;
     if let Some(previous) = &prior {
         if plan.workspace_id.is_some() {
             let before: Plan =
@@ -1208,10 +1218,8 @@ async fn propose(
                 }
             }
         }
-        templates::apply_role_instructions(&mut plan, previous);
+        offered.extend(templates::apply_role_instructions(&mut plan, previous));
         templates::restore_template(state, &mut plan, previous, &head.user_id).await?;
-    } else {
-        templates::offer_vacancies(state, &head.user_id, &mut plan).await?;
     }
     plan.validate(false)?;
     let previous = prior.as_ref().map(|p| &p["resolved"]);
@@ -1228,6 +1236,9 @@ async fn propose(
     let payload = revision(&plan, next, prior.as_ref(), actor, ready, daily)?;
     let next = store::save(state, actor, &head, Write::Revision(&payload)).await?;
     let mut result = store::reference(&next);
+    if !offered.is_empty() {
+        result["saved_instructions_offered"] = json!(offered);
+    }
     result["reply_guidance"] = json!(
         "In one or two short sentences, say what the draft does or what changed and what you still need from the owner, if anything (no tables, agent lists or repeated goal)."
     );

@@ -1,6 +1,7 @@
 use super::*;
 use crate::models::{
     guild_share,
+    workspace_proposal::{self, Proposal},
     workspace_template::{COLLECTION_NAME, Template},
 };
 use mongodb::ClientSession;
@@ -78,8 +79,28 @@ pub(in crate::services::assistant_workspaces::setup) async fn restore(
     payload: &mut Value,
 ) -> Result<bool> {
     let links = links.as_object().ok_or(Error::Unavailable)?;
-    let ids: Vec<_> = links.keys().collect();
+    let (history, ids): (Vec<_>, Vec<_>) = links.keys().partition(|id| links[*id].is_object());
     let mut restored = 0;
+    if !history.is_empty() {
+        let mut rows = state
+            .db
+            .collection::<Proposal>(workspace_proposal::COLLECTION_NAME)
+            .find(doc! {"user_id":owner,"phase":"proposal","_id":{"$in":history}})
+            .await?;
+        while let Some(row) = rows.try_next().await? {
+            let texts = store::open_intent(state, &row).await?;
+            for (path, index) in links[&row.id].as_object().ok_or(Error::Unavailable)? {
+                let (parent, field) = path.rsplit_once('/').ok_or(Error::Unavailable)?;
+                let agent = payload.pointer_mut(parent).ok_or(Error::Unavailable)?;
+                let i = index.as_u64().ok_or(Error::Unavailable)? as usize;
+                agent[field] = json!(texts[i].as_str().ok_or(Error::Unavailable)?);
+            }
+            restored += 1;
+        }
+    }
+    if ids.is_empty() {
+        return Ok(restored == links.len());
+    }
     let mut rows = state
         .db
         .collection::<Template>(COLLECTION_NAME)
@@ -104,12 +125,13 @@ pub(crate) async fn remove(
     tx: &mut ClientSession,
     share: &guild_share::Share,
 ) -> AppResult<()> {
-    db.collection::<Template>(COLLECTION_NAME)
-        .delete_many(doc! {"user_id":&share.user_id, "phase":PHASE,
-        "template_id":key(&share.agent_id, &share.workspace_id)})
-        .session(tx)
-        .await?;
-    Ok(())
+    remove_keys(
+        db,
+        tx,
+        &share.user_id,
+        vec![key(&share.agent_id, &share.workspace_id)],
+    )
+    .await
 }
 
 pub(crate) async fn revoke(
@@ -132,7 +154,20 @@ pub(crate) async fn revoke(
             ids.push(key(agent, workspace));
         }
     }
+    remove_keys(db, tx, owner, ids).await
+}
+
+async fn remove_keys(
+    db: &Database,
+    tx: &mut ClientSession,
+    owner: &str,
+    ids: Vec<String>,
+) -> AppResult<()> {
     if !ids.is_empty() {
+        db.collection::<Proposal>(workspace_proposal::COLLECTION_NAME)
+            .delete_many(doc! {"user_id":owner,"phase":"proposal","proposal_id":{"$in":&ids}})
+            .session(&mut *tx)
+            .await?;
         db.collection::<Template>(COLLECTION_NAME)
             .delete_many(doc! {"user_id":owner, "phase":PHASE, "template_id":{"$in":ids}})
             .session(tx)

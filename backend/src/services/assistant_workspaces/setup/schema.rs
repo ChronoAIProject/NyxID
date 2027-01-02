@@ -14,6 +14,8 @@ pub(crate) struct Plan {
     pub key_prefix: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
+    #[serde(skip)]
+    pub(super) vacancy_overrides: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub organization_id: Option<String>,
     #[serde(default)]

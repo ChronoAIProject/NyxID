@@ -923,7 +923,7 @@ async fn claim_due(db: &Database, filter: Document) -> Result<Option<Proposal>> 
 #[derive(Clone)]
 struct RoleConsent {
     revision: crate::models::workspace_template::Template,
-    versions: Vec<(String, bson::Binary)>,
+    links: store::RoleLinks,
 }
 
 // Local writes and their receipts always commit together. A late worker
@@ -1070,7 +1070,7 @@ impl Ticket {
         if write.matched_count != 1 {
             return Err(AppError::Conflict("Workspace creation changed".into()));
         }
-        if let Some(RoleConsent { revision, versions }) = self.role.as_deref() {
+        if let Some(RoleConsent { revision, links }) = self.role.as_deref() {
             use crate::models::workspace_template;
             if id != revision.generation.to_string() {
                 return Err(invalid());
@@ -1079,7 +1079,13 @@ impl Ticket {
                 .insert_one(revision)
                 .session(&mut *tx)
                 .await?;
-            for (version, sealed) in versions {
+            if let Some(history) = &links.history {
+                db.collection::<Proposal>(COLLECTION_NAME)
+                    .insert_one(history)
+                    .session(&mut *tx)
+                    .await?;
+            }
+            for (version, sealed) in &links.versions {
                 let write = db
                     .collection::<Proposal>(COLLECTION_NAME)
                     .update_one(
