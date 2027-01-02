@@ -412,7 +412,6 @@ fn only_page_owned_workflow_fields_are_accepted() {
 async fn the_roster_only_projects_valid_command_capabilities_and_effective_roles() {
     let server = MockServer::start().await;
     let (state, auth) = fixture(&server.uri()).await;
-    enable(&state, &auth).await;
     let person = Person::authenticated(&auth).unwrap();
     let agent = json!({"id":AGENT, "runtime_id":"rtm_00000000000000000000000001",
         "name":"Runner","owner":{"type":"member","id":MEMBER},"access":"owner","state":"active",
@@ -422,9 +421,14 @@ async fn the_roster_only_projects_valid_command_capabilities_and_effective_roles
         Mock::given(method("GET"))
             .and(path(format!("/v1/workspaces/{WS}/{view}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[row]})))
-            .expect(1)
+            .expect(if view == "agents" { 2 } else { 1 })
             .mount(&server)
             .await;
+        if view == "agents" {
+            let result = read(&state, person, query("view=agents")).await.unwrap();
+            assert_eq!(result["items"][0]["supports"], json!(["commands"]));
+            enable(&state, &auth).await;
+        }
         let result = read(&state, person, query(&format!("view={view}")))
             .await
             .unwrap();

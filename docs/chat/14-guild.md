@@ -110,6 +110,9 @@ version number. It leaves approval and running work in place. The page
 counts template versions separately, following the links from the first
 entry. The version hash identifies an exact template match.
 
+The directory reads approved check assignments and agent names for visible
+workflows and recent runs. The roster exposes support for expected values
+and check reports in `supports` only with the workflows flag.
 On a workflow version or run, the page loads the people, agents and
 departments for assignments, rules and the graph. It follows cursors one
 page at a time, up to ten pages per list. For a repeated ID the highest
@@ -158,8 +161,8 @@ and the exact `command:<name>` capability. A check with `report: true`
 also requires `check_reports`. A disconnected agent or an agent refused by
 `may_start` cannot take the assignment. In a reviewed workflow, the review
 in the Judging phase requires one agent who runs none of the checks.
-The command agent restrictions on routing and the coordinator’s roster
-still apply. Closed questions require one exact choice.
+Command agents cannot fill ordinary roles or appear in routing choices
+or the coordinator’s roster. Closed questions require one exact choice.
 For a plan decision, only the exact `reviewed.replan_choice` offers an
 optional note to the planner. The workspace sends 1 to 2,000 characters
 in `answer.note`, omits blank notes and preserves the field path for a

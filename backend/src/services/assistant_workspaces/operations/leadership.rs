@@ -201,6 +201,9 @@ pub(super) async fn agents(
     let page = checked_page::<Listing>(bytes)?;
     let mut output = value(&page)?;
     let nyxid = state.guild.as_ref().map(|cfg| cfg.runtime_id.as_str());
+    let workflows = super::workflows::require_access(state, person)
+        .await
+        .is_ok();
     for (i, row) in page.items.iter().enumerate() {
         if Some(row.agent.runtime_id.as_str()) != nyxid {
             if cma_listing(row) {
@@ -218,7 +221,10 @@ pub(super) async fn agents(
             .agent
             .supports
             .iter()
-            .filter(|s| matches!(s.as_str(), "commands" | "expected_values" | "check_reports"))
+            .filter(|s| {
+                *s == "commands"
+                    || (workflows && matches!(s.as_str(), "expected_values" | "check_reports"))
+            })
             .collect();
         if !supports.is_empty() {
             output["items"][i]["supports"] = json!(supports);
