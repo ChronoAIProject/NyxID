@@ -1661,33 +1661,48 @@ empty appointment or one pointing to a retired hire leaves the workspace
 without a coordinator. The card links to Workspace settings to choose one.
 If the read fails, the card reports that the coordinator is unverified.
 
-In a private NyxBot chat an existing workspace plan may also name one
-`coordinator` by agent reference. The person can appoint a new personal
-specialist by name or an existing one by inventory ID. The coordinator has
-no department in the plan. Chat follows team pages for the incumbent's
-name. If the name is unavailable the review still says the current
-coordinator will be replaced. It shows the new coordinator's access to
-all work, the public job and the grant to read and create work. A new share defaults to owner
-assignment. An existing share retains its assignment choice and binds the
-review to its generation and remote ID. Existing personal settings stay
-unchanged. A connected app can propose only department hires here.
+In a private NyxBot chat a plan with `workspace_id` may name one
+`coordinator` by agent reference. This agent has no department in the
+plan. Only an owner or administrator who has entered the workspace can
+review and confirm the appointment. The card shows who will coordinate,
+who pays and that the coordinator can read all work. If the incumbent's
+name is unavailable or unsafe to display, the card still makes the
+replacement explicit.
+
+For a new or existing personal specialist, use `new_specialist` with a name
+or `specialist` with the person's inventory ID. The review includes the
+public job and the grant to read and create work. A new share defaults
+to owner assignment. An existing share keeps its assignment choice and
+pins its generation and remote ID. Personal settings stay unchanged.
+
+For an agent already in this workspace, use only `ref`, `kind` set to
+`workspace_agent`, the exact `id` from `nyxid__guild_list_agents` and
+`job`. The card shows the job. Recording the appointment also fills a
+matching [template coordinator role](#workspace-templates) with the same
+`ref` and `job`. The agent must be active, enabled and different from the
+incumbent. Seal its ID, owner, runtime, external ID and name. Show its
+workspace agent ID and owner on the card. Use only safe display names.
+The coordinator can give out, move and stop work. This appointment leaves
+the agent, its shares and its grants unchanged. If the candidate becomes
+disabled or archived, the person can decline the draft but cannot confirm
+it. A connected app can propose only department hires here.
 
 The signed-in person confirms the team and appointment together. Pin the
 workspace revision, incumbent ID and any displayed name in the sealed
 review. Recheck membership, role, destination and the reviewed registration
-before applying.
-After the share is active with `read_and_create`, appoint the exact published
-agent with the reviewed revision and acknowledgement of full workspace
-visibility. The worker checks permission to start new work before writing
-the appointment. After a lost reply it first checks the live coordinator
-against the published agent ID. A match records the appointment even if
-permission to start work has since changed.
+before applying. For personal specialists wait for the share to become
+active with `read_and_create`. Appoint the exact agent with the reviewed
+revision and acknowledgement of full workspace visibility. The worker
+checks permission to start new work before writing the appointment.
+After a lost reply it checks the live coordinator against the reviewed
+agent ID. A match records the appointment even if permission to start
+work has since changed.
 A competing change cannot authorize another replacement. Once appointed,
-verify that the same published agent still coordinates that workspace.
+verify that the same agent still coordinates that workspace.
 A new name or later revision does not undo the receipt or block completion.
 Department hires still require their membership and assignment checks.
-Refresh the specialist's local tool discovery hint after verifying the
-appointment.
+Refresh a personal specialist's local tool discovery hint after verifying
+the appointment.
 Without a coordinator reference the job leaves the current appointment alone.
 
 The [proposal routes](../API.md#workspace-setup-proposals) use a closed plan.
@@ -1986,13 +2001,15 @@ roles with their duties, needs, department names and leadership positions.
 The setup card records the vacancies at creation. For the current list,
 inspect the workspace for hiring or request `open_roles` with the workspace
 ID. A completed hire closes a single-department member vacancy with the
-same role reference, duty and department ID. A personal coordinator appointment
-closes the matching non-computer coordinator vacancy with the same reference
-and duty when the worker records the appointment. This receipt updates
-the existing vacancy even while the template library is hidden. Template
-access still requires the flag and serving support. A later failure in
-another step leaves the vacancy filled. Computer roles, vacant leads and roles across several
-departments need separate setup.
+same role reference, duty and department ID. When the worker records the
+appointment of a personal specialist or an existing workspace agent, it
+fills the open coordinator role with the same reference and job. The role
+must allow a specialist, need no computer and have no departments.
+The receipt updates the vacancy even while the template library is
+hidden. Template access still requires the flag and serving support.
+A later failure in another step leaves the vacancy filled. Computer
+roles, vacant leads and roles across several departments need separate
+setup.
 
 ### Development team
 
@@ -3677,6 +3694,44 @@ orders ready parents only in the epoch that recorded it.
 On drain release the local leases. After a crash the usual lease expiry
 allows a new epoch to confirm the same remote claim. Never restart a
 turn or reconstruct a submission from this wait.
+
+A person can start a failed part again. Require
+[fleet support](../SECURITY_ROLLOUT_READINESS.md) for
+`assistant:workspace-part-revisions-v1` before replacing an end or changing
+how a parent waits for it. During overlap retain the first end. When building
+the next batch, check earlier parts again under the current authorization.
+Include a newer end even when its push has yet to arrive. If an older worker
+left no record of the revision it presented, recovery can repeat an outcome.
+
+For each linked part accept only a higher revision from a signed move,
+an authorized read, a recheck or the list returned during reconciliation.
+Replace the previous status, pending delivery and end receipt together.
+An open part can receive messages and appears in contacts again under
+the usual checks. Keep an end ahead of deferred messages, behind any
+reserved input. When synthesis discovers an open part, save one
+boundary-only update for delivery to recheck. Further changes arrive by push.
+
+Record each presented end revision on its link in the same transaction
+that admits the synthesis turn. Count a full or shortened result sent through
+live steering too. Preserve the no-repeat rule for uncertain sends. Leave
+results withheld by the renderer or refused before dispatch for synthesis.
+A later round can include new messages without repeating a recorded result.
+A reopened part rejoins the current round under the parent's current
+authorization, including after key rotation and across a question pause.
+Taking an organization outcome releases its delivery lease. If a restart
+prevents admission of a result correction, resume waiting for parts.
+Serialize this change with admission and sealing on the held run. Submit
+only after every part has ended and the latest results have been presented.
+Preserve an already sealed submission through replay. An ended run stays
+ended. The round and start limits still apply.
+
+After an open-parts refusal, keep each listed open revision. Only a later
+end satisfies that wait. Waiting spends no submission attempt. For an
+organization, count each new end once toward the 24-hour delivery window.
+Admitting verified outcomes during renewed synthesis restarts that window.
+The five-day limit runs from the first delivery wait and continues through
+later child waits and running synthesis turns.
+
 A new worker schedules parents waiting for parts and later rounds
 (from round two) on `synthesis_due_at`, clearing `due_at` atomically.
 Workers that understand `synthesis_due_at` but predate the shared loop

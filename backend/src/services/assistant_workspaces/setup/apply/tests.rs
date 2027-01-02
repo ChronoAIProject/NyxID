@@ -23,6 +23,8 @@ struct Receiver {
     runtime: Value,
     connections: Vec<Value>,
     agents: Vec<Value>,
+    agent_cursors: std::collections::VecDeque<&'static str>,
+    other_member: Option<Value>,
     departments: Vec<Value>,
     goals: Vec<Value>,
     attempts: Vec<(String, String)>,
@@ -245,7 +247,11 @@ fn respond(
              "agents":agents,"partial":false,"as_of":"0000000000000000001"})
         }
         ("GET", p) if p.ends_with("/members") => {
-            json!({"items":[{"id":MEMBER,"revision":1,"subject":owner,"display_name":"Test","role":"owner","effective_role":"owner","active":true,"created_at":NOW}]})
+            let mut items = vec![
+                json!({"id":MEMBER,"revision":1,"subject":owner,"display_name":"Test","role":"owner","effective_role":"owner","active":true,"created_at":NOW}),
+            ];
+            items.extend(r.other_member.clone());
+            json!({"items":items})
         }
         ("PUT", p) if p.contains("/runtimes/") && !p.contains("/agents/") => {
             let v = json!({"runtime_id":p.rsplit('/').next().unwrap(),"scopes":body["scopes"],"delivery_state":"healthy",
@@ -255,6 +261,10 @@ fn respond(
             v
         }
         ("GET", p) if p.ends_with("/agents") => {
+            if let Some(cursor) = r.agent_cursors.pop_front() {
+                return ResponseTemplate::new(200)
+                    .set_body_json(json!({"items":[],"next_cursor":cursor}));
+            }
             let mut items = r.agents.clone();
             if r.place["entered"] == true
                 && req
@@ -285,7 +295,7 @@ fn respond(
                 .url
                 .query_pairs()
                 .find(|(k, _)| k == "cursor")
-                .map(|(_, n)| n.parse::<usize>().unwrap())
+                .and_then(|(_, n)| n.parse::<usize>().ok())
                 .unwrap_or(0);
             let end = (offset + 30).min(items.len());
             json!({"items":&items[offset..end],"next_cursor":(end<items.len()).then(||end.to_string())})

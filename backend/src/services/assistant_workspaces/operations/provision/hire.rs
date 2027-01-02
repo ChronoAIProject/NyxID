@@ -1,7 +1,10 @@
 //! Existing workspaces have no setup marker. Pin the exact owner, membership
 //! and destination labels at review, and merge only into the live roster.
 use super::*;
-use crate::services::assistant_workspaces::setup::{Actor as Reviewer, plans, schema::Plan};
+use crate::services::assistant_workspaces::setup::{
+    Actor as Reviewer, plans,
+    schema::{Kind, Plan, visible_name},
+};
 
 // The app has no personal workspace session. The service directory can only
 // check entered memberships for the authenticated subject.
@@ -138,6 +141,7 @@ async fn chat_target(
     chat: &crate::services::assistant_acknowledgement_service::ChatAuthority,
     ws: &WorkspaceId,
     coordinator_only: bool,
+    candidate: Option<&AgentId>,
 ) -> Result<(Value, MemberId, Vec<Value>)> {
     let binding = delegated::source(&state.db, chat)
         .await?
@@ -158,6 +162,9 @@ async fn chat_target(
         Err(e) => return Err(e),
     };
     let mut place = json!(current.info());
+    if let Some(id) = candidate {
+        place["workspace_agent"] = json!(actions::find_agent(&current, id).await?);
+    }
     if let Some(page) = &team {
         place["coordinator_name"] = json!(current.coordinator_name(page).await);
     }
@@ -179,7 +186,7 @@ pub(in crate::services::assistant_workspaces) async fn check_manager(
     let ws = WorkspaceId::try_from(id.to_owned()).map_err(|_| Error::Missing)?;
     let (place, _, _) = match actor {
         Reviewer::Human(person) => personal(state, person, &ws).await?,
-        Reviewer::Chat(chat) => chat_target(state, chat, &ws, false).await?,
+        Reviewer::Chat(chat) => chat_target(state, chat, &ws, false, None).await?,
     };
     if place["id"] != id || place["state"] != "active" {
         return Err(Error::Missing);
@@ -228,7 +235,7 @@ pub(in crate::services::assistant_workspaces) async fn inspect(
     ws: &WorkspaceId,
 ) -> Result<Value> {
     plans::hire_ready(state, &chat.user_id).await?;
-    let (place, _, departments) = chat_target(state, chat, ws, false).await?;
+    let (place, _, departments) = chat_target(state, chat, ws, false, None).await?;
     if place["state"] != "active" || place["spend_unit"] != "credit" {
         return Err(Error::Missing);
     }
@@ -241,6 +248,51 @@ pub(in crate::services::assistant_workspaces) async fn inspect(
     )
 }
 
+pub(super) fn agent_pin(row: &Value, expected: &str) -> Result<Value> {
+    require(
+        row["id"] == expected
+            && row["state"] == "active"
+            && row["enabled"] == true
+            && row["external_id"].is_string()
+            && row["name"].is_string(),
+    )?;
+    let owner: AgentOwner = id(&row["owner"])?;
+    let runtime: RuntimeId = id(&row["runtime_id"])?;
+    Ok(
+        json!({"id":expected,"owner":owner,"runtime_id":runtime,"external_id":row["external_id"],"name":row["name"]}),
+    )
+}
+
+pub(in crate::services::assistant_workspaces) async fn agent_owner(
+    state: &AppState,
+    viewer: Option<Person>,
+    membership: &Value,
+) -> Result<Value> {
+    let owner: AgentOwner = id(&membership["workspace_agent"]["owner"])?;
+    let AgentOwner::Member(member) = owner else {
+        return Ok(json!({"type":"workspace"}));
+    };
+    if membership["member"] == member.as_str() {
+        return Ok(json!({"type":"you"}));
+    }
+    let mut label = json!({"type":"member"});
+    if let Some(person) = viewer {
+        let ws = id(&membership["id"])?;
+        if let Ok(rows) = person_pages(state, person, "listMembers", Some(&ws)).await {
+            let mut matches = rows.iter().filter(|row| row["id"] == member.as_str());
+            if let Some(row) = matches.next()
+                && matches.next().is_none()
+                && row["active"] == true
+                && let Some(name) = row["display_name"].as_str()
+                && visible_name(name, 100)
+            {
+                label["name"] = json!(name);
+            }
+        }
+    }
+    Ok(label)
+}
+
 pub(in crate::services::assistant_workspaces) async fn target(
     state: &AppState,
     actor: Reviewer<'_>,
@@ -249,13 +301,19 @@ pub(in crate::services::assistant_workspaces) async fn target(
 ) -> Result<Value> {
     let ws: WorkspaceId = id(&json!(plan.workspace_id))?;
     let coordinator_only = plan.appoints() && plan.agents.len() == 1;
+    let candidate = plan
+        .workspace_agent()
+        .map(|a| id::<AgentId>(&json!(a.id)))
+        .transpose()?;
     let (place, member, rows) = match actor {
         Reviewer::Human(person) if coordinator_only => {
             let (place, member) = managed(state, person, &ws).await?;
             (place, member, Vec::new())
         }
         Reviewer::Human(person) => personal(state, person, &ws).await?,
-        Reviewer::Chat(chat) => chat_target(state, chat, &ws, coordinator_only).await?,
+        Reviewer::Chat(chat) => {
+            chat_target(state, chat, &ws, coordinator_only, candidate.as_ref()).await?
+        }
     };
     if place["id"] != ws.as_str() || place["state"] != "active" || place["spend_unit"] != "credit" {
         return Err(Error::Missing);
@@ -281,6 +339,19 @@ pub(in crate::services::assistant_workspaces) async fn target(
     if plan.appoints() {
         target["revision"] = place["revision"].clone();
         target["coordinator"] = place["coordinator"].clone();
+        if let Some(id) = candidate
+            && place["coordinator"] != id.as_str()
+        {
+            let row = match actor {
+                Reviewer::Human(person) => parse(
+                    &call(state, "getAgent", Some(&ws), Some(Resource::Agent(&id)))?
+                        .send(state, person)
+                        .await?,
+                )?,
+                Reviewer::Chat(_) => place["workspace_agent"].clone(),
+            };
+            target["workspace_agent"] = agent_pin(&row, id.as_str())?;
+        }
         if !place["coordinator"].is_null()
             && reviewed.is_none_or(|old| {
                 old["coordinator"] == place["coordinator"] && old["coordinator_name"].is_string()
@@ -465,6 +536,9 @@ pub(super) async fn verify(w: &Work<'_>, ws: &WorkspaceId, step: &Step) -> Resul
             require(
                 result(w.run, "coordinator", None) == Some(agent(w, &spec.reference)?.as_str()),
             )?;
+            if spec.kind == Kind::WorkspaceAgent {
+                continue;
+            }
             // Publication ran before the appointment. Make discovery work
             // even if the workspace update event has not arrived yet.
             crate::services::guild::registration::coordinator_hint(

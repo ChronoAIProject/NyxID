@@ -160,6 +160,7 @@ pub(super) async fn refresh(
     .await
     {
         Ok(resolved) => resolved,
+        Err(Error::Changed) if plan.workspace_agent().is_some() => return Ok(all()),
         Err(Error::Invalid | Error::Plan { .. } | Error::Missing | Error::Conflict) => {
             return Ok(all());
         }
