@@ -1846,7 +1846,9 @@ async fn interrupted_call(state: &AppState, thread: &AssistantConversation, acti
             .unwrap();
         let call = active.activities.last().expect("recorded native call");
         assert_eq!(call.status, "error", "{reply}");
-        assert!(call.service_outcome.is_none());
+        // The recorded reason must still let the interrupted work continue.
+        let outcome = call.service_outcome.as_ref().expect("recorded reason");
+        assert_eq!(outcome.stage, "invalid_request", "{reply}");
         return;
     }
     if matches!(
