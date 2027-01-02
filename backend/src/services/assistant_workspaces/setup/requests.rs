@@ -16,7 +16,7 @@ use crate::{
 use chrono::Duration;
 use guild_client::contract::{
     common::Revision,
-    ids::{DepartmentId, RuntimeId, WorkspaceId},
+    ids::{AgentId, DepartmentId, RuntimeId, TriggerId, WorkspaceId},
 };
 use mongodb::ClientSession;
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,7 @@ use zeroize::Zeroizing;
 mod input;
 use input::{RuntimeRef, Target};
 mod review;
+mod schedule;
 pub(crate) mod sharing;
 pub(crate) use review::{Decision, page};
 mod send;
@@ -38,6 +39,7 @@ mod tests;
 pub(crate) use tests::specialist::Sharing;
 
 pub(crate) const READY: &str = "assistant:workspace-requests-v1";
+pub(crate) const EXPANDED_READY: &str = "assistant:workspace-requests-expanded-v1";
 const RETENTION: Duration = Duration::days(7);
 
 const APPROVAL_EXPIRED: &str = "approval_expired";
@@ -492,7 +494,10 @@ pub(crate) async fn post(
         if requester.kind == "app" && requester.name.is_empty() {
             requester.name = "A connected app".into();
         }
-        (input::entries(submission.requests)?, None)
+        (
+            input::entries(state, &owner, submission.requests).await?,
+            None,
+        )
     };
     let data = Payload {
         requester,

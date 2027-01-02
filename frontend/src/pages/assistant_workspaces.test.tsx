@@ -6524,6 +6524,7 @@ it("shows settings only for my agent, opens read only and copies the selected fi
   const dialog = within(screen.getByRole("dialog"));
   expect(await dialog.findByText("Not connected yet")).toBeVisible();
   expect(dialog.getByLabelText("guild-runner.toml")).toHaveTextContent("claude-read");
+  expect(dialog.getByText(/Use owner for only you/)).toHaveTextContent(/department members and people who own an agent in the same department/);
   expect(dialog.getByText(/name, description and offered_by/)).toHaveTextContent(/restart/i);
   expect(dialog.getByRole("link", { name: "Get the runner" })).toHaveAttribute("href", expect.stringContaining("docs/runner.md#get-the-runner"));
   expect(dialog.queryByRole("option", { name: "Full access" })).toBeNull();

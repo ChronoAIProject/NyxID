@@ -251,7 +251,7 @@ it("offers department work only when supported and saves the exact audience", as
   await user.click(screen.getByRole("button", { name: "Workspace sharing" }));
   const select = await screen.findByRole("combobox", { name: "Who can assign work" });
   await user.selectOptions(select, "department");
-  expect(screen.getByRole("option", { name: "People with an agent in the same department" })).toBeVisible();
+  expect(screen.getByRole("option", { name: "The owner, department members and people who own an agent in the same department" })).toBeVisible();
   await user.click(screen.getByRole("button", { name: "Save changes" }));
   await confirmChanges();
   await waitFor(() => expect(api.write).toHaveBeenCalledWith(path, { method: "PUT",
@@ -296,7 +296,7 @@ it("lets the organization administrator withdraw a specific generation without c
 
 function organizationConsent(admin: boolean, modelUnavailable = false, reconnect = false, channel = false) {
   api.picker = true;
-  api.get.mockResolvedValue({ ...off, shares: reconnect ? [{ ...on, generation: 7, status: "blocked", requires_confirmation: true, mode: "nyxmode", access: "workspace" }] : [], can_choose_access: true, can_describe: true, can_share_multiple: true,
+  api.get.mockResolvedValue({ ...off, shares: reconnect ? [{ ...on, generation: 7, status: "blocked", requires_confirmation: true, mode: "nyxmode", access: "workspace" }] : [], can_choose_access: true, can_choose_department: true, can_describe: true, can_share_multiple: true,
     organization: { id: "studio", version: "policy", can_publish: admin, restricted_chat: true, available: !modelUnavailable, model_unavailable: modelUnavailable, channel_model: channel, unavailable_skills: ["Private recipes", "Field notes"] } });
   const agent = assistantAgentSchema.parse({
     id: "agent", name: "atlas", owner_id: "studio", owner_kind: "org", owner_name: "Studio",
@@ -314,6 +314,7 @@ it("defaults organization work to everyone and asks before expanding restricted 
   expect(screen.getByText(/Skills unavailable in workspaces/)).toHaveTextContent("Private recipes, Field notes");
   expect(screen.getByText(/Direct chat is restricted/)).toBeVisible();
   expect(screen.getByLabelText("Who can assign work")).toHaveValue("workspace");
+  expect(screen.getByRole("option", { name: "Workspace administrators, department members and people who own an agent in the same department" })).toBeVisible();
   const mode = screen.getByLabelText("Permission mode");
   expect(mode).toHaveValue("nyxmode");
   await user.selectOptions(mode, "autopilot");

@@ -79,7 +79,20 @@ pub(super) fn outgoing(
             let id = runtime(entry, &data.entries[..index], runtime_id)?;
             operations::call(state, op, Some(workspace_id), Some(Resource::Runtime(&id)))?
         }
-        Target::CreateDepartment { workspace_id } => {
+        Target::UpdateTrigger {
+            workspace_id,
+            trigger_id,
+            ..
+        } => operations::call(
+            state,
+            op,
+            Some(workspace_id),
+            Some(Resource::Trigger(trigger_id)),
+        )?,
+        Target::UpdateWorkspace { workspace_id, .. }
+        | Target::CreateAgent { workspace_id }
+        | Target::CreateTrigger { workspace_id }
+        | Target::CreateDepartment { workspace_id } => {
             operations::call(state, op, Some(workspace_id), None)?
         }
         Target::UpdateDepartment {
@@ -102,10 +115,7 @@ pub(super) fn outgoing(
         .filter(|p| p.starts_with("/v1/") && request.url().query().is_none())
         .ok_or(Error::Unavailable)?
         .to_owned();
-    let revision = match &entry.target {
-        Target::UpdateDepartment { revision, .. } => Some(*revision),
-        _ => None,
-    };
+    let revision = entry.target.revision();
     let request: RequestToConfirm<Box<RawValue>> = serde_json::from_value(json!({
         "operation":op, "path":path, "revision":revision, "body":entry.body
     }))
@@ -236,8 +246,10 @@ async fn attempt(
             }
             if let Some(code) = error.code()
                 && !error.signed_out()
-                && code.status() < 500
-                && error.status().is_some_and(|s| s.as_u16() == code.status())
+                && let Some(status) = error.status()
+                && status.is_client_error()
+                && (code == guild_client::contract::error::ErrorCode::Unknown
+                    || status.as_u16() == code.status())
             {
                 return Ok(Outcome::Refused {
                     error: code.as_str().into(),
@@ -269,6 +281,14 @@ async fn attempt(
                     == runtime(entry, &data.entries[..index], runtime_id)?.as_str()
         }
         Target::RotateRuntimeSecret { .. } => answer["secret"].is_string(),
+        Target::UpdateWorkspace { workspace_id, .. } => answer["id"] == workspace_id.as_str(),
+        Target::UpdateTrigger { trigger_id, .. } => answer["id"] == trigger_id.as_str(),
+        Target::CreateTrigger { .. } => {
+            serde_json::from_value::<TriggerId>(answer["trigger"]["id"].clone()).is_ok()
+        }
+        Target::CreateAgent { .. } => {
+            serde_json::from_value::<AgentId>(answer["id"].clone()).is_ok()
+        }
         Target::CreateDepartment { .. } => {
             serde_json::from_value::<DepartmentId>(answer["id"].clone()).is_ok()
         }

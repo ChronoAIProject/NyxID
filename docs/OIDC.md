@@ -765,7 +765,8 @@ An [approved setup request](chat/14-guild.md#workspace-setup-requests)
 uses the same 60-second delegated profile with its own reserved client
 and purpose `guild_request`. Its sole details entry has type `guild_request`,
 `operation`, concrete `path` without query, `revision` only for
-`updateDepartment`, `body_sha256`, `confirmed_by` equal to `page` and
+`updateDepartment`, `updateWorkspace` and `updateTrigger`,
+`body_sha256`, `confirmed_by` equal to `page` and
 `confirmation_id` equal to the request ID plus a hyphen and the one-based
 entry number. The token has no roles. Introspection rebuilds the entry
 from the owner’s sealed request and accepts only the entry in progress.
