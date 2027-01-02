@@ -202,14 +202,15 @@ impl Case {
         assert_eq!(t.exp - t.iat, 300);
         assert_eq!(t.allow_all_services, Some(false));
         assert_eq!(t.allowed_service_ids.as_deref(), Some(services));
-        assert!(
-            t.resources
-                .unwrap()
-                .contains(&oauth_resource_service::user_service_resource_uri(
-                    &self.state.config,
-                    &self.service.slug
-                ))
-        );
+        let expected = if services.is_empty() {
+            Vec::new()
+        } else {
+            vec![oauth_resource_service::user_service_resource_uri(
+                &self.state.config,
+                "demo",
+            )]
+        };
+        assert_eq!(t.resources, Some(expected));
     }
     async fn grant(&self, ids: Vec<String>) {
         consent_service::grant_consent_with_services(
@@ -1108,4 +1109,82 @@ async fn relay_and_delegated_callers_keep_their_original_kind() {
         );
     }
     t.f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn exchanges_track_available_personal_and_organization_connections() {
+    use crate::models::{
+        org_membership::{self, OrgMembership, OrgRole},
+        user_service::{self, UserService},
+    };
+    use crate::test_utils::{test_membership, test_user_service};
+    let t = Box::pin(Case::new()).await;
+    let db = &t.f.db;
+    let org = Uuid::new_v4().to_string();
+    db.collection::<User>(USERS)
+        .insert_one(test_user(&org, user::UserType::Org))
+        .await
+        .unwrap();
+    let members = db.collection::<OrgMembership>(org_membership::COLLECTION_NAME);
+    let member = test_membership(&org, &t.f.user, OrgRole::Admin, None);
+    members.insert_one(&member).await.unwrap();
+    let connections = db.collection::<UserService>(user_service::COLLECTION_NAME);
+    let extra = Uuid::new_v4().to_string();
+    let team = Uuid::new_v4().to_string();
+    connections
+        .insert_many([
+            test_user_service(&extra, &t.f.user, "extra", "endpoint", None, None),
+            test_user_service(&team, &org, "team", "team-endpoint", None, None),
+        ])
+        .await
+        .unwrap();
+    let all = vec![t.f.service.clone(), extra.clone(), team.clone()];
+    t.grant(all.clone()).await;
+    let first = t.create().await;
+    let handle = first["binding_id"].as_str().unwrap();
+    let mut expected = all.clone();
+    expected.sort();
+    let mut issued: Vec<String> = serde_json::from_value(first["services"].clone()).unwrap();
+    issued.sort();
+    assert_eq!(issued, expected);
+    connections
+        .update_one(
+            doc! {"_id":&extra},
+            doc! {"$set":{"deleted_at":bson::DateTime::now()}},
+        )
+        .await
+        .unwrap();
+    members.delete_one(doc! {"_id":&member.id}).await.unwrap();
+    t.check(
+        &read(t.rotate(handle, Some(&t.key)).await, 200).await,
+        std::slice::from_ref(&t.f.service),
+    );
+    connections
+        .update_one(
+            doc! {"_id":&extra},
+            doc! {"$set":{"deleted_at":null,"is_active":false}},
+        )
+        .await
+        .unwrap();
+    t.check(
+        &read(t.rotate(handle, Some(&t.key)).await, 200).await,
+        std::slice::from_ref(&t.f.service),
+    );
+    members.insert_one(&member).await.unwrap();
+    connections
+        .update_one(doc! {"_id":&extra}, doc! {"$set":{"is_active":true}})
+        .await
+        .unwrap();
+    let restored = read(t.rotate(handle, Some(&t.key)).await, 200).await;
+    let claims = jwt::verify_token(
+        &t.state.jwt_keys,
+        &t.state.config,
+        restored["access_token"].as_str().unwrap(),
+    )
+    .unwrap();
+    let mut ids = claims.allowed_service_ids.unwrap();
+    ids.sort();
+    assert_eq!(ids, expected);
+    assert_eq!(claims.resources.unwrap().len(), 3);
+    db.drop().await.unwrap();
 }

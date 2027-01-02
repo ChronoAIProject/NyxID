@@ -273,19 +273,22 @@ impl<'a> Request<'a> {
             return Err(Refusal::Consent.into());
         }
         let reference = consent_service::protected_reference(&grant)?;
-        let services = grant.allowed_service_ids.ok_or(Refusal::Consent)?;
+        let selected = grant.allowed_service_ids.ok_or(Refusal::Consent)?;
         let config = &self.state.config;
-        let mut resources = vec![user_service_resource_uri(config, &service.slug)];
-        let ids: Vec<_> = services.iter().map(String::as_str).collect();
+        let ids: Vec<_> = selected.iter().map(String::as_str).collect();
         let connections =
             crate::services::service_display::load_in_session(db, user, &ids, true, tx).await?;
-        for id in &services {
-            let slug = connections
-                .get(id)
+        let mut services = Vec::new();
+        let mut resources = Vec::new();
+        for id in selected {
+            if let Some(slug) = connections
+                .get(&id)
                 .filter(|v| !v.disabled)
                 .and_then(|v| v.slug.as_deref())
-                .ok_or(Refusal::Consent)?;
-            resources.push(user_service_resource_uri(config, slug));
+            {
+                resources.push(user_service_resource_uri(config, slug));
+                services.push(id);
+            }
         }
         resources.sort();
         resources.dedup();

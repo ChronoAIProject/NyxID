@@ -292,12 +292,12 @@ async fn ensure_consent_authority(
     if consent.allow_all_services {
         return Ok(());
     }
-    let Some(caller_service_ids) = consent.allowed_service_ids else {
+    let Some(consent_service_ids) = consent.allowed_service_ids else {
         return Err(invalid_catalog_authority());
     };
     if authority.allow_all_services
         || !authority.allowed_service_ids.iter().all(|service_id| {
-            caller_service_ids
+            consent_service_ids
                 .iter()
                 .any(|allowed| allowed == service_id)
         })

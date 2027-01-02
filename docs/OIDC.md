@@ -518,8 +518,10 @@ Agent Key or a service account.
 
 The client and the person's existing consent must cover
 `openid profile email roles proxy`. Each issuance uses those five scopes
-and the current explicit list of connections. An empty list permits only
-the app's own service resource. A missing list requires consent. The app
+and only the active connections on the explicit list that the person can
+still use. Each exchange rechecks this list, so restored connections return
+automatically. An empty list grants no service resources. A missing list
+requires consent. The app
 cannot select additional resources or request offline access. The exchange
 itself never grants consent.
 
