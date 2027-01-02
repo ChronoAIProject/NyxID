@@ -1,3 +1,4 @@
+import { canonicalMediaScope } from "@/lib/image-consent";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { z } from "zod";
 import type { CreateApiKeyFormData } from "@/schemas/api-keys";
@@ -79,7 +80,7 @@ export function canonicalScope(slug: string, scope: string): string {
         /^https:\/\/www\.googleapis\.com\/auth\/userinfo\.(email|profile)$/,
         "$1",
       )
-    : scope;
+    : canonicalMediaScope(slug, scope);
 }
 export function connectionSlug(connection: LoginConnection) {
   return connection.catalog_service_slug ?? connection.slug;
@@ -249,7 +250,7 @@ export function requestedProblems(
           (o) =>
             o.field === "service_permissions" &&
             (o.value === v ||
-              (!v.includes("::") && o.value.endsWith(`::${v}`))),
+              (!v.includes("::") && o.value.endsWith(`::${canonicalMediaScope(o.group, v)}`))),
         ),
     ),
   ];

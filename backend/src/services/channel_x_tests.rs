@@ -232,6 +232,23 @@ fn descriptors_keep_all_previous_adapters_on_stored_webhook_defaults() {
 }
 
 #[tokio::test]
+async fn comma_joined_channel_grants_do_not_authorize_individual_permissions() {
+    let (state, adapter, server, owner, key) = fixture().await;
+    state
+        .db
+        .collection::<bson::Document>(KEYS)
+        .update_one(
+            doc! {"_id": &key},
+            doc! {"$set": {"token_scopes": REQUIRED_SCOPES.join(",")}},
+        )
+        .await
+        .unwrap();
+    let error = create(&state, &adapter, &owner, &key).await.unwrap_err();
+    assert!(error.to_string().contains("consent"));
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn onboarding_initializes_cursor_checks_scopes_and_rejects_duplicate_account() {
     let (state, adapter, server, owner, key) = fixture().await;
     identity(&server, "10").await;
@@ -257,7 +274,7 @@ async fn onboarding_initializes_cursor_checks_scopes_and_rejects_duplicate_accou
         .collection::<bson::Document>(KEYS)
         .update_one(
             doc! {"_id": &key},
-            doc! {"$set": {"token_scopes": REQUIRED_SCOPES.join(" ")}},
+            doc! {"$set": {"token_scopes": REQUIRED_SCOPES.join(" ").replace("media.write", "media")}},
         )
         .await
         .unwrap();

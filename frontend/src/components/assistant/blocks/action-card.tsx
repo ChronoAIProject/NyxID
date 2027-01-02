@@ -1,6 +1,7 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useEffect, useRef, useState } from "react";
+import { canonicalMediaScope } from "@/lib/image-consent";
 import { STATUS_CARD_MAX_W } from "@/lib/assistant/banner";
 import { z } from "zod";
 import {
@@ -77,14 +78,14 @@ const REAUTHORIZE_EVIDENCE_UNREADABLE_NOTE =
 const REAUTHORIZE_SECRET_EVIDENCE_NOTE =
   "NyxID returned credential-shaped data where it should have returned only authorization state, so the re-authorization was not confirmed. This is a NyxID bug — report it rather than retrying.";
 
-/** Ordinal, matching the postcondition reader's `StringComparer.Ordinal`. */
 function missingScopes(
+  slug: string,
   requested: readonly string[],
   granted: readonly string[] | null,
 ): readonly string[] {
   if (granted === null) return [...requested];
-  const held = new Set(granted);
-  return requested.filter((scope) => !held.has(scope));
+  const held = new Set(granted.map((scope) => canonicalMediaScope(slug, scope)));
+  return requested.filter((scope) => !held.has(canonicalMediaScope(slug, scope)));
 }
 
 function scopeShortfallNote(missing: readonly string[]): string {
@@ -237,6 +238,7 @@ async function readAuthorizationEvidence(
  */
 async function scopeGrantShortfall(
   userServiceId: string,
+  slug: string,
   requestedScopes: readonly string[],
 ): Promise<string | null> {
   if (requestedScopes.length === 0) return null;
@@ -252,7 +254,7 @@ async function scopeGrantShortfall(
     }
     return REAUTHORIZE_EVIDENCE_UNREADABLE_NOTE;
   }
-  const missing = missingScopes(requestedScopes, evidence.granted_scopes);
+  const missing = missingScopes(slug, requestedScopes, evidence.granted_scopes);
   return missing.length > 0 ? scopeShortfallNote(missing) : null;
 }
 
@@ -569,7 +571,11 @@ export function ActionCard({
           // A fresh authorization is not the same as a granted one. Confirm
           // the provider actually issued every requested scope before telling
           // the assistant this succeeded.
-          const shortfall = await scopeGrantShortfall(keyId, requestedScopes);
+          const shortfall = await scopeGrantShortfall(
+            keyId,
+            pendingAuth?.catalogSlug ?? "",
+            requestedScopes,
+          );
           if (shortfall) {
             resolvingRef.current = false;
             return onBlock(block.block_id, shortfall);
@@ -992,6 +998,7 @@ export function ActionCard({
             // success only means the handshake finished.
             void scopeGrantShortfall(
               params.user_service_id,
+              reauthorizeKey.catalog_service_slug ?? reauthorizeKey.slug,
               params.requested_scopes,
             )
               .then((shortfall) => {
@@ -1020,6 +1027,7 @@ export function ActionCard({
             watchSettledRef.current = null;
             beginPendingAuth(block.block_id, {
               ...attempt,
+              catalogSlug: reauthorizeKey.catalog_service_slug ?? reauthorizeKey.slug,
               startedAt: Date.now(),
             });
           }}

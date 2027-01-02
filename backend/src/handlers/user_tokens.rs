@@ -83,6 +83,8 @@ pub struct OAuthInitiateResponse {
 #[into_params(parameter_in = Query)]
 pub struct OAuthInitiateQuery {
     pub flow: Option<String>,
+    /// Only the personal connection's Allow images button sets this flag.
+    pub allow_images: Option<bool>,
     pub app_return_uri: Option<String>,
     pub redirect_path: Option<String>,
     /// Optional comma- or space-separated list of additional OAuth scopes
@@ -451,7 +453,38 @@ pub async fn initiate_oauth_connect(
     .await?;
     let connection_id = flow_key.as_ref().and_then(|key| key.connection_id.clone());
 
-    let initiate_result = user_token_service::initiate_oauth_connect(
+    let image_request = if query.allow_images == Some(true) {
+        super::login_client_context::require_first_party_human(&auth_user)?;
+        let (Some(service_id), Some(key)) = (query.key_id.as_deref(), flow_key.as_ref()) else {
+            return Err(AppError::BadRequest(
+                "Select an existing connection to allow images.".into(),
+            ));
+        };
+        if flow_kind != Some(OAuthFlowKind::ChatConnect)
+            || target_org_user_id.is_some()
+            || scope_override.is_none()
+            || query.scope.is_some()
+        {
+            return Err(AppError::BadRequest(
+                "Invalid image consent request.".into(),
+            ));
+        }
+        let (allowed, retry_after) = crate::mw::rate_limit::PerKeyRateLimiter::with_db(
+            state.db.clone(),
+            "image_consent",
+            10,
+            3600,
+        )
+        .check_shared_with_retry(&user_id_str)
+        .await?;
+        if !allowed {
+            return Err(AppError::RateLimitedWithRetry { retry_after });
+        }
+        Some((service_id, key))
+    } else {
+        None
+    };
+    let initiate_result = user_token_service::initiate_oauth_connect_with_audit(
         &state.db,
         &state.encryption_keys,
         &state.config.base_url,
@@ -465,6 +498,8 @@ pub async fn initiate_oauth_connect(
         None,
         flow_kind,
         query.app_return_uri.as_deref(),
+        None,
+        image_request,
     )
     .await?;
 
@@ -1314,6 +1349,10 @@ async fn finish_connector_callback(
                     "state_expired"
                 } else if oauth_state.consumed {
                     "state_replayed"
+                } else if oauth_state.image_consent.is_some()
+                    && matches!(&e, AppError::BadRequest(message) if message == user_token_service::IMAGE_REFRESH_REQUIRED)
+                {
+                    "image_refresh_required"
                 } else {
                     "exchange_failed"
                 };
@@ -1739,6 +1778,15 @@ async fn fail_callback_placeholders(
     owner_id: &str,
     error_message: &str,
 ) -> AppResult<u64> {
+    if let Some(consent) = &oauth_state.image_consent {
+        return user_api_key_service::clear_image_attempt(
+            db,
+            owner_id,
+            &consent.key_id,
+            &oauth_state.id,
+        )
+        .await;
+    }
     if is_chat_connect_state(oauth_state) {
         let (Some(connection_id), Some(attempt_nonce)) = (
             oauth_state.connection_id.as_deref(),
@@ -2351,6 +2399,7 @@ fn ensure_callback_user_matches_state(
 
 #[cfg(test)]
 mod tests {
+    mod image_consent;
     mod legacy_device_codes;
     mod session_recovery;
 
@@ -2521,6 +2570,7 @@ mod tests {
     fn test_oauth_state(state_id: &str, user_id: &str, provider_id: &str) -> OAuthState {
         let now = Utc::now();
         OAuthState {
+            image_consent: None,
             apex_issuing_app: None,
             apex_revision: None,
             launch_proof_hash: Some(crate::crypto::token::hash_token("test-launch-proof")),

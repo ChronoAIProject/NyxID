@@ -110,6 +110,7 @@ export function useConnectApiKey() {
 }
 
 export function useInitiateOAuth() {
+  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (
       input:
@@ -152,6 +153,7 @@ export function useInitiateOAuth() {
             readonly keyId?: string;
             /** Popup completion routing discriminator. Omit for legacy callers. */
             readonly flow?: OAuthFlowKind;
+            readonly allowImages?: boolean;
           },
     ): Promise<OAuthInitiateResponse> => {
       const params = typeof input === "string" ? { providerId: input } : input;
@@ -180,11 +182,20 @@ export function useInitiateOAuth() {
       if (params.flow) {
         query.set("flow", params.flow);
       }
+      if (params.allowImages) {
+        query.set("allow_images", "true");
+      }
       const queryString = query.toString();
       const suffix = queryString ? `?${queryString}` : "";
       return api.get<OAuthInitiateResponse>(
         `/providers/${params.providerId}/connect/oauth${suffix}`,
       );
+    },
+    // An ended grant turns the same row into "Reconnect".
+    onError: (_error, input) => {
+      if (typeof input !== "string" && input.allowImages) {
+        void queryClient.invalidateQueries({ queryKey: ["keys"] });
+      }
     },
   });
 }

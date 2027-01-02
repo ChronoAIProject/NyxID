@@ -301,6 +301,7 @@ pub async fn initiate_oauth_for_sa(
         None, // legacy-routed flow; SA popup migration is out of scope
         None,
         Some(&audit),
+        None,
     )
     .await?;
 

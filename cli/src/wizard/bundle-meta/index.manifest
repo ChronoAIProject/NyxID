@@ -183,6 +183,7 @@ frontend/src/lib/form-errors.ts
 frontend/src/lib/form-viewport.ts
 frontend/src/lib/formatting-locale.ts
 frontend/src/lib/http-origin.ts
+frontend/src/lib/image-consent.ts
 frontend/src/lib/navigation.ts
 frontend/src/lib/overlay-layer.ts
 frontend/src/lib/parse-additional-scopes.ts

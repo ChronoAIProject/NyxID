@@ -35,7 +35,7 @@ pub async fn connection_token(
         .find_one(doc! { "slug": provider_slug, "is_active": true })
         .await?
         .ok_or_else(|| reconnect("OAuth provider is unavailable"))?;
-    validate_connection(&key, &provider.id, required_scopes)?;
+    validate_connection(&key, &provider, required_scopes)?;
     if key
         .expires_at
         .is_some_and(|expiry| expiry <= chrono::Utc::now() + chrono::Duration::seconds(60))
@@ -52,7 +52,7 @@ pub async fn connection_token(
                 let current = load()
                     .await?
                     .ok_or_else(|| reconnect("Connected OAuth credential was deleted"))?;
-                validate_connection(&current, &provider.id, required_scopes)?;
+                validate_connection(&current, &provider, required_scopes)?;
                 return Err(AppError::ChannelPlatformError(
                     "OAuth refresh is temporarily unavailable; retry later".to_string(),
                 ));
@@ -63,7 +63,7 @@ pub async fn connection_token(
     key = load()
         .await?
         .ok_or_else(|| reconnect("Connected OAuth credential was deleted"))?;
-    validate_connection(&key, &provider.id, required_scopes)?;
+    validate_connection(&key, &provider, required_scopes)?;
     if key
         .expires_at
         .is_some_and(|expiry| expiry <= chrono::Utc::now())
@@ -87,8 +87,14 @@ pub async fn connection_token(
     Ok(Zeroizing::new(token.to_string()))
 }
 
-fn validate_connection(key: &UserApiKey, provider_id: &str, scopes: &[&str]) -> AppResult<()> {
-    if key.credential_type != "oauth2" || key.provider_config_id.as_deref() != Some(provider_id) {
+fn validate_connection(
+    key: &UserApiKey,
+    provider: &ProviderConfig,
+    scopes: &[&str],
+) -> AppResult<()> {
+    if key.credential_type != "oauth2"
+        || key.provider_config_id.as_deref() != Some(provider.id.as_str())
+    {
         return Err(reconnect("Connection uses a different OAuth provider"));
     }
     if key.status != "active" {
@@ -103,13 +109,14 @@ fn validate_connection(key: &UserApiKey, provider_id: &str, scopes: &[&str]) -> 
             "Connection must use the platform OAuth application",
         ));
     }
-    if scopes.iter().any(|scope| {
-        !key.token_scopes
-            .as_deref()
-            .unwrap_or_default()
-            .split_whitespace()
-            .any(|granted| granted == *scope)
-    }) {
+    let grants = super::scope_catalog::granted_scopes(
+        &provider.slug,
+        key.token_scopes.as_deref().unwrap_or_default(),
+    );
+    if scopes
+        .iter()
+        .any(|scope| !grants.contains(super::scope_catalog::canonical_scope(&provider.slug, scope)))
+    {
         return Err(reconnect(
             "Connection is missing required permissions; renewed consent is required",
         ));
