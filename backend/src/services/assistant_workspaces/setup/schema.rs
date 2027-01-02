@@ -58,16 +58,6 @@ pub(in crate::services::assistant_workspaces) struct Agent {
     pub reference: String,
     pub kind: Kind,
     pub job: String,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub instructions: Option<String>,
-    #[serde(skip)]
-    pub template_instructions: Option<String>,
-    #[serde(skip)]
-    pub clear_instructions: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub department_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,6 +86,16 @@ pub(in crate::services::assistant_workspaces) struct Agent {
     pub skill_ids: Vec<String>,
     #[serde(default)]
     pub machine_ids: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub instructions: Option<String>,
+    #[serde(skip)]
+    pub template_instructions: Option<String>,
+    #[serde(skip)]
+    pub clear_instructions: bool,
 }
 
 impl Agent {
