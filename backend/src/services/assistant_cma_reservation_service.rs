@@ -281,11 +281,11 @@ async fn observe(
     parent: &AssistantCmaSandbox,
     creation: Option<&AssistantCmaCreation>,
 ) -> (InspectionOutcome, Option<CmaSandbox>) {
-    if let Err(error) = verify(gateway, parent, creation).await {
-        return (unknown_reason(error), None);
-    }
     if creation.is_some_and(|c| c.released_by_inventory) {
         return (unknown("released_after_inventory_check"), None);
+    }
+    if let Err(error) = verify(gateway, parent, creation).await {
+        return (unknown_reason(error), None);
     }
     if parent.cma_sandbox_id.is_none()
         && let Some(creation) = creation.filter(|row| has_non_creation_proof(row))
@@ -528,12 +528,38 @@ pub struct InventoryReleaseRequest {
     pub revision: i64,
     pub creation_revision: i64,
     pub reason: String,
+    pub cma_data_cleared_at: Option<DateTime<Utc>>,
 }
 
-pub(super) fn require_inventory_release_candidate(
-    parent: &AssistantCmaSandbox,
-    creation: &AssistantCmaCreation,
-) -> AppResult<()> {
+pub(super) fn require_inventory_release_candidate<'a>(
+    parent: &'a AssistantCmaSandbox,
+    creation: &'a AssistantCmaCreation,
+    cleared_at: Option<DateTime<Utc>>,
+) -> AppResult<Option<&'a str>> {
+    let operation = creation
+        .operation_id
+        .as_deref()
+        .or(parent.operation_id.as_deref());
+    let eligible = match cleared_at {
+        None => creation.path == "/api/v1/sandboxes" && operation.is_none(),
+        Some(at) => {
+            // Dispatch and receipt stamp the unbound parent, including on replay.
+            // Operation checks stamp the journal even when the GET fails.
+            matches!(
+                creation.path.as_str(),
+                "/api/v1/sandboxes" | "/api/v1/agents"
+            ) && Utc::now().signed_duration_since(at) >= chrono::Duration::hours(24)
+                && creation.first_dispatched_at.unwrap_or(creation.created_at) < at
+                && parent.last_observed.is_none_or(|observed| observed < at)
+                && parent.updated_at < at
+                && (operation.is_some() || creation.updated_at < at)
+                && parent
+                    .operation_id
+                    .as_deref()
+                    .is_none_or(|id| Some(id) == operation)
+                && operation.is_none_or(|id| validate_remote_id(id).is_ok())
+        }
+    };
     if parent.source != sandboxes::NYXID_CREATED_SOURCE
         || !matches!(
             holding(parent, Some(creation)),
@@ -546,19 +572,20 @@ pub(super) fn require_inventory_release_candidate(
                 | SandboxAdmissionState::Reserved
         )
         || creation.covered_key.is_some()
-        || parent.operation_id.is_some()
-        || creation.operation_id.is_some()
+        || !eligible
         || creation.cma_agent_id.is_some()
         || !matches!(
             creation.submission_state.as_str(),
             "unknown" | "submitted" | "pending"
         )
         || creation.method != "POST"
-        || creation.path != "/api/v1/sandboxes"
     {
         return Err(AppError::Conflict(
             "cma_inventory_release_ineligible".into(),
         ));
+    }
+    if cleared_at.is_some() {
+        return Ok(operation);
     }
     if !creation.first_dispatched_at.is_some_and(|first| {
         Utc::now().signed_duration_since(first)
@@ -568,7 +595,7 @@ pub(super) fn require_inventory_release_candidate(
     }) {
         return Err(AppError::Conflict("cma_replay_window_not_expired".into()));
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn owner_inventory(
@@ -626,8 +653,21 @@ pub async fn release_empty_inventory(
     if creation.revision != request.creation_revision {
         return Err(drift());
     }
-    require_inventory_release_candidate(parent, &creation)?;
-    verify(gateway, parent, Some(&creation)).await?;
+    let cleared_at = request.cma_data_cleared_at;
+    let operation = require_inventory_release_candidate(parent, &creation, cleared_at)?;
+    // After a complete data loss the old execution fingerprint describes the lost
+    // deployment. Pin all fresh reads to the reservation's active service instead.
+    verify(gateway, parent, cleared_at.is_none().then_some(&creation)).await?;
+    if let Some(id) = operation
+        && !matches!(
+            gateway.get_lifecycle(&parent.user_id, id).await,
+            Err(CmaGatewayError::NotFound)
+        )
+    {
+        return Err(AppError::Conflict(
+            "cma_inventory_operation_not_absent".into(),
+        ));
+    }
     let (checked, live) = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         owner_inventory(gateway, &parent.user_id),
@@ -635,17 +675,27 @@ pub async fn release_empty_inventory(
     .await
     .map_err(|_| CmaGatewayError::InventoryIncomplete)?
     .map_err(|_| CmaGatewayError::InventoryIncomplete)?;
-    let data = json!({
+    let mut data = json!({
         "reservation_id": parent.id, "owner_id": parent.user_id, "cma_service_id": parent.cma_service_id,
         "generation": request.generation, "revision": request.revision, "creation_revision": request.creation_revision,
         "action": "release_empty_inventory", "result": "resolved", "reason": reason,
         "inventory_checked": checked, "inventory_live": live.len(), "unknown_live": 0
     });
+    if let Some(at) = cleared_at {
+        data["cma_data_cleared_at"] = json!(at);
+        if operation.is_some() {
+            data["operation"] = json!("not_found");
+        }
+    }
     let (saved, creation) = admission::commit(
         &db,
         parent,
         Some(&creation),
-        admission::Change::ReleaseEmptyInventory(live),
+        admission::Change::ReleaseEmptyInventory {
+            live_ids: live,
+            cleared_at,
+            operation: operation.map(str::to_owned),
+        },
         actor,
         data,
     )

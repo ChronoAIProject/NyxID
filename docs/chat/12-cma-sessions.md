@@ -484,11 +484,32 @@ or edit MongoDB to investigate a held reservation.
    owner's complete sandbox inventory at the original catalog deployment. Every
    sandbox in any state other than `retired` must have a current NyxID link for
    that owner and service. An unknown live sandbox, incomplete page sequence or
-   failed read keeps the slot held. Agent lifecycle creates use a permanent
-   ledger and stay on the receipt-recovery path.
+   failed read keeps the slot held. Agent lifecycle creates normally use the
+   permanent ledger and stay on the receipt-recovery path.
 
-   The release relies on present capacity. If the uncertain create succeeded,
-   its sandbox is already linked or has retired. The inventory cannot establish
+   If the deployment loses **all** its data, a platform administrator can
+   include `cma_data_cleared_at` (RFC 3339) to attest to a loss at least 24
+   hours ago. This applies to uncovered requests for a new Sandbox, including
+   requests that also create an Agent. The slot must be in `creation_unknown`
+   or `creation_in_progress` with no known Sandbox or Agent. The first dispatch
+   must predate the loss. If its time is unknown, NyxID uses the creation
+   journal's `created_at`. The reservation's `updated_at` and any
+   `last_observed` must predate the loss. Dispatch, including a replay, and
+   receipt storage update the unassociated reservation's `updated_at`.
+   Without a saved operation, the journal's `updated_at` must also predate
+   the loss. With an operation, NyxID ignores the journal's `updated_at`.
+   The worker advances that timestamp, `recovery_checked_at` and both
+   revisions before reading CMA, even when the read fails.
+
+   NyxID checks the same active catalog service without comparing its current
+   execution fingerprint to the one saved before the loss. If either record
+   has an operation ID, NyxID first reads that exact lifecycle operation as
+   the owner. Conflicting IDs, any returned operation (including a failed one),
+   or any error other than HTTP 404 keeps the slot held. The complete inventory
+   check still applies. The transaction clears the saved operation and audits
+   the loss time and, when applicable, `"operation": "not_found"`.
+
+   The release relies on present capacity. The inventory cannot establish
    whether the original create succeeded. The release transaction checks both
    revisions and the generation, clears both recovery envelopes, releases the
    slot, and records the admin's reason and inventory counts in the audit chain.
@@ -687,8 +708,11 @@ The inspector reports these distinctions and guidance. Checked against CMA
 `71dfed36f8806dcc68ba4ca1d73d6688e5935c9e`,
 `api/crates/cma/src/store/agent_lifecycle_writes.rs` (`record_sandbox`, `fail`,
 `resume_connection`) and `agent_lifecycle_operations.rs` (`view`). The missing
-creation identity/absence contract is tracked in ChronoAIProject/cma#2354;
-NyxID cannot safely force-release these rows.
+creation identity/absence contract is tracked in ChronoAIProject/cma#2354.
+
+Operation status alone never releases these rows. After complete CMA data
+loss, the [admin inventory check](#admin-inspection-of-held-account-slots)
+can release an eligible uncovered slot if CMA no longer has the operation.
 
 The [workspace form](14-guild.md#personal-cma-agents) sends the sealed named
 agent request without an initial message. It either omits both parent fields

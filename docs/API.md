@@ -12457,9 +12457,29 @@ Releases an eligible held slot after a complete owner inventory check. Supply
 the three integers from inspection and a nonblank audit reason up to 512 UTF-8
 bytes. The reason is retained in the audit chain, so use a case reference or
 operational explanation free of credentials. Success returns `{"reservation": {...}}`.
-HTTP 409 keeps the slot held on stale fences, an ineligible creation, or an
-unexpired or unknown replay window. `cma_inventory_incomplete` covers failed,
-malformed or incomplete reads. `cma_inventory_unlinked_sandbox` identifies an
+By default, only a direct Sandbox creation without a receipt qualifies. Its
+first dispatch must be known and at least 23 hours old, and the saved execution
+fingerprint must match the active catalog service.
+
+The optional RFC 3339 timestamp `cma_data_cleared_at` attests that the CMA
+deployment lost all its data at that time, at least 24 hours ago. This also
+allows an Agent request that reserves a new Sandbox. The first dispatch must
+precede the loss. If its time is unknown, NyxID uses the creation journal's
+`created_at`. The reservation's `updated_at` and any `last_observed` must
+predate the loss. Without a saved operation, the journal's `updated_at`
+must also predate the loss. With an operation, recovery checks can advance
+the journal timestamp even on failure, so NyxID ignores that timestamp.
+The same catalog service must be active. Its execution fingerprint may differ.
+If both records have an operation ID, they must agree. For any saved ID,
+NyxID reads the exact operation as the owner and proceeds only on HTTP 404.
+All other outcomes return HTTP 409 (`cma_inventory_operation_not_absent`).
+The audit includes `cma_data_cleared_at` and, for a checked operation,
+`"operation": "not_found"`.
+
+Both paths require an uncovered NyxID creation with no known Sandbox or Agent.
+HTTP 409 keeps the slot held on stale fences or an ineligible creation.
+`cma_inventory_incomplete` covers failed, malformed or incomplete inventory
+reads. `cma_inventory_unlinked_sandbox` identifies an
 unlinked live sandbox. A subsequent inspection of the released generation reports
 `unknown` with reason `released_after_inventory_check`.
 See [Admin inspection of held account slots](chat/12-cma-sessions.md#admin-inspection-of-held-account-slots).
@@ -12477,8 +12497,8 @@ one-hour TTL claim collection; that claim and the audit commit together, without
 writing the reservation or creation. Existing lifecycle writers cannot conflict
 with this diagnostic write. No field is added to existing models.
 
-An old unknown creation cannot be released on a 404, list omission, timeout or
-elapsed time. CMA must supply durable, owner-authenticated evidence tied to that
+An HTTP 404, list omission, timeout or elapsed time alone cannot release a slot.
+To prove non-creation, CMA must supply durable, owner-authenticated evidence tied to that
 exact creation identity that neither a resource nor a pending creation exists.
 For a covered creation, NyxID can use CMA's terminal refusal or closed-period
 `never_received` result for that exact request. An uncovered creation without

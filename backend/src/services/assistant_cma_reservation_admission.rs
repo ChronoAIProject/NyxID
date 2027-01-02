@@ -26,7 +26,11 @@ pub(crate) async fn creation_for_sandbox(
 pub(crate) enum Change {
     Associate(CmaSandbox),
     Release,
-    ReleaseEmptyInventory(Vec<String>),
+    ReleaseEmptyInventory {
+        live_ids: Vec<String>,
+        cleared_at: Option<chrono::DateTime<Utc>>,
+        operation: Option<String>,
+    },
     CoveredAbsent(Option<String>),
     CoveredProgress(String),
     CoveredCreated(CmaSandbox, Option<String>),
@@ -114,13 +118,21 @@ async fn commit_with_actor(
                     }
                     sandboxes::apply_observation(&mut next, remote, current.generation, Utc::now())?;
                 },
-                Change::ReleaseEmptyInventory(live_ids) => {
+                Change::ReleaseEmptyInventory { live_ids, cleared_at, operation } => {
                     let row = creation.as_mut().ok_or_else(drift)?;
-                    super::super::assistant_cma_reservation_service::require_inventory_release_candidate(&current, row)?;
+                    let saved_operation = super::super::assistant_cma_reservation_service::require_inventory_release_candidate(&current, row, *cleared_at)?;
+                    if saved_operation != operation.as_deref() {
+                        return Err(drift());
+                    }
                     if crate::services::audit_service::audit_chain_hmac_key().is_none() {
                         return Err(AppError::Internal("Audit chain unavailable".into()));
                     }
                     require_linked_inventory(db, tx, &current, live_ids).await?;
+                    if operation.is_some() {
+                        row.operation_id = None;
+                        next.operation_id = None;
+                        row.waiting_for_cma_credentials = false;
+                    }
                     apply_creation_change(row, &mut next, &CreationChange::NoResource)?;
                     row.released_by_inventory = true;
                 }
