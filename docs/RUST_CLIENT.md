@@ -238,7 +238,7 @@ full access. See the [device login protocol](DEVICE_LOGIN_PROTOCOL.md).
 | `confirm`, `agent_key`, `memberships`, `can_sign_in`, `check_client` | A confidential OAuth client |
 | `identity` | A catalog service with `identity_propagation_mode` set to `jwt` or `both` |
 | `Identity::caller` | [Principal claims](SECURITY.md#principal-claims) on that service |
-| `Identity::app` | [Principal claims](SECURITY.md#principal-claims) on that service and a person's access token issued to an OAuth app |
+| `Identity::app` | A platform administrator enables both [`identity_include_principal` and `identity_include_client`](SECURITY.md#principal-claims) on that service. Both default to false. |
 | `agent_key` | Your client in the service's [`introspection_client_ids`](AGENT_ISOLATION.md#service-bound-agent-key-introspection) |
 | `memberships`, `can_sign_in` | Approval of your client for [membership checks](API.md#post-oauthorganization-memberships) |
 | `events::read` | Your receiver for [identity events](SECURITY.md#identity-events) |

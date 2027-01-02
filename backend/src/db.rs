@@ -5308,6 +5308,7 @@ mod tests {
             identity_include_email: true,
             identity_include_name: false,
             identity_include_principal: false,
+            identity_include_client: false,
             identity_jwt_audience: Some("https://aud.example.com".to_string()),
             identity_token_issuer: None,
             forward_access_token: false,

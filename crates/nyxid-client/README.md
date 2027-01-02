@@ -26,9 +26,11 @@ if let Some(token) = identity_token(&headers)? {
 }
 ```
 
-With [principal claims](../../docs/SECURITY.md#principal-claims) enabled, `Identity::app` gives
-your server the ID of the OAuth app that received the person's access token. For an unknown
-app or any other kind of caller, `app` is `None`.
+To receive the OAuth app ID in `Identity::app`, ask a platform administrator to enable
+[`identity_include_principal` and `identity_include_client`](../../docs/SECURITY.md#principal-claims)
+on your catalog service. Both default to false. The ID names the app that received the person's
+access token. `app` is `None` if either setting is off, the app is unknown, or the caller is
+not a person.
 
 - [Guide](../../docs/RUST_CLIENT.md): how to add it, what to set in NyxID, and the rules to keep
 - [`examples/server.rs`](examples/server.rs): a small server with sign-in, agents and the proxy

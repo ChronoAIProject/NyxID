@@ -431,6 +431,9 @@ pub(crate) fn catalog_execution_fingerprint(service: &DownstreamService) -> Stri
     if service.identity_include_principal {
         projection["identity_include_principal"] = json!(true);
     }
+    if service.identity_include_client {
+        projection["identity_include_client"] = json!(true);
+    }
     if let Some(issuer) = &service.identity_token_issuer {
         projection["identity_token_issuer"] = json!(issuer);
     }

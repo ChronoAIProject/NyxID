@@ -212,7 +212,10 @@ impl PrincipalClaims {
         }
     }
 
-    fn for_subject(&self, subject: &Principal) -> Box<Self> {
+    fn for_subject(&self, subject: &Principal, include_client: bool) -> Box<Self> {
+        if !include_client && matches!(self, Self::Person { .. }) {
+            return Box::new(Self::person());
+        }
         let mut claims = self.clone();
         if subject.is_org
             && let Self::Agent {
@@ -561,7 +564,7 @@ async fn sign_identity_assertion(
         groups: Some(rbac.group_slugs),
         permissions: Some(rbac.permissions),
         principal: (service.identity_include_principal && service_id == service.id)
-            .then(|| caller.for_subject(principal)),
+            .then(|| caller.for_subject(principal, service.identity_include_client)),
     };
 
     let mut header = Header::new(Algorithm::RS256);

@@ -472,14 +472,13 @@ async fn external_real_oauth_jwt_mcp_auth_preserves_consent_and_client_through_d
     catalog.identity_include_email = false;
     let audience = catalog.identity_jwt_audience.as_deref().unwrap();
     for enabled in [true, false] {
-        let mut row = bson::to_document(&catalog).unwrap();
-        row.insert("identity_include_client", enabled);
+        catalog.identity_include_client = enabled;
         let token = identity_service::generate_identity_assertion(
             &f.state.jwt_keys,
             &f.state.config,
             &principal,
             &caller,
-            &bson::from_document(row).unwrap(),
+            &catalog,
             &f.state.db,
         )
         .await

@@ -452,6 +452,8 @@ pub struct DownstreamService {
     /// and ordinary key introspection. Never inherited as a connection setting.
     #[serde(default)]
     pub identity_include_principal: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub identity_include_client: bool,
     /// Custom JWT audience for identity assertions (defaults to service base_url)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_jwt_audience: Option<String>,
@@ -706,6 +708,7 @@ pub mod test_helpers {
             identity_include_email: false,
             identity_include_name: false,
             identity_include_principal: false,
+            identity_include_client: false,
             identity_jwt_audience: None,
             identity_token_issuer: None,
             forward_access_token: false,
@@ -837,6 +840,7 @@ mod tests {
             identity_include_email: false,
             identity_include_name: false,
             identity_include_principal: false,
+            identity_include_client: false,
             identity_jwt_audience: None,
             identity_token_issuer: None,
             forward_access_token: false,
@@ -946,6 +950,7 @@ mod tests {
             identity_include_email: false,
             identity_include_name: false,
             identity_include_principal: false,
+            identity_include_client: false,
             identity_jwt_audience: None,
             identity_token_issuer: None,
             forward_access_token: false,
@@ -1004,6 +1009,7 @@ mod tests {
         assert_eq!(restored.service_category, "connection");
         assert_eq!(restored.identity_propagation_mode, "none");
         assert!(!restored.identity_include_principal);
+        assert!(!restored.identity_include_client);
         assert!(restored.requires_user_credential);
         assert!(!restored.forward_access_token);
         assert!(!restored.inject_delegation_token);

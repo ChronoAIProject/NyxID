@@ -221,6 +221,7 @@ pub struct ServiceResponse {
     pub identity_include_email: bool,
     pub identity_include_name: bool,
     pub identity_include_principal: bool,
+    pub identity_include_client: bool,
     pub identity_jwt_audience: Option<String>,
     pub identity_token_issuer: Option<String>,
     pub available_issuers: Vec<String>,
@@ -559,6 +560,8 @@ pub struct UpdateServiceRequest {
     /// Admin-only catalog policy, independent of connection identity snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_include_principal: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_include_client: Option<bool>,
     pub identity_jwt_audience: Option<String>,
     #[serde(
         default,
@@ -672,6 +675,7 @@ impl UpdateServiceRequest {
             identity_include_email: None,
             identity_include_name: None,
             identity_include_principal: None,
+            identity_include_client: None,
             identity_jwt_audience: None,
             identity_token_issuer: None,
             forward_access_token: None,
@@ -1995,6 +1999,7 @@ async fn create_service_inner(
         identity_include_email: false,
         identity_include_name: false,
         identity_include_principal: false,
+        identity_include_client: false,
         identity_jwt_audience: None,
         identity_token_issuer: new_issuer,
         forward_access_token: body.forward_access_token,
@@ -2963,20 +2968,31 @@ pub(crate) async fn update_service_at_revision(
             if let Some(include_name) = body.identity_include_name {
                 set_doc.insert("identity_include_name", include_name);
             }
-            if let Some(include) = body.identity_include_principal {
-                set_doc.insert("identity_include_principal", include);
-            } else if service.identity_include_principal
-                && (body
-                    .base_url
+            let destination_changed = body
+                .base_url
+                .as_ref()
+                .is_some_and(|url| url != &service.base_url)
+                || body
+                    .destination_targets
                     .as_ref()
-                    .is_some_and(|url| url != &service.base_url)
-                    || body
-                        .destination_targets
-                        .as_ref()
-                        .is_some_and(|targets| targets != &service.destination_targets))
-            {
-                // A new recipient needs an explicit disclosure decision.
-                set_doc.insert("identity_include_principal", false);
+                    .is_some_and(|targets| targets != &service.destination_targets);
+            for (field, requested, enabled) in [
+                (
+                    "identity_include_principal",
+                    body.identity_include_principal,
+                    service.identity_include_principal,
+                ),
+                (
+                    "identity_include_client",
+                    body.identity_include_client,
+                    service.identity_include_client,
+                ),
+            ] {
+                if let Some(include) = requested {
+                    set_doc.insert(field, include);
+                } else if enabled && destination_changed {
+                    set_doc.insert(field, false);
+                }
             }
             if let Some(issuer) = &body.identity_token_issuer {
                 state.config.validate_token_issuer(issuer.as_deref())?;
@@ -3077,6 +3093,7 @@ pub(crate) async fn update_service_at_revision(
                 || body.identity_include_email.is_some()
                 || body.identity_include_name.is_some()
                 || body.identity_include_principal.is_some()
+                || body.identity_include_client.is_some()
                 || body.identity_jwt_audience.is_some()
                 || body.identity_token_issuer.is_some()
                 || body.forward_access_token.is_some()
@@ -3599,6 +3616,7 @@ pub(crate) async fn update_service_at_revision(
         admin_required: ingress_admin
             || body.approve_caller_token_destination.is_some()
             || body.identity_include_principal.is_some()
+            || body.identity_include_client.is_some()
             || (!tools_manager
                 && (service.offering_kind
                     == crate::models::downstream_service::OfferingKind::Tool
@@ -6642,6 +6660,9 @@ mod tests {
     #[tokio::test]
     async fn client_disclosure_defaults_off_and_only_an_admin_can_change_it() {
         let db = crate::test_utils::connect_transaction_test_database("client_disclosure").await;
+        crate::services::security_effect_service::ensure_indexes(&db)
+            .await
+            .unwrap();
         let admin = seed_user(&db, true).await;
         let creator = seed_user(&db, false).await;
         let mut service = dummy_service();
@@ -6690,9 +6711,15 @@ mod tests {
             );
             assert!(!row.contains_key(RECONCILIATION_FIELD));
         }
+        crate::services::security_effect_service::sweep(&db, &state.encryption_keys)
+            .await
+            .unwrap();
         assert_eq!(
             db.collection::<bson::Document>(AUDIT_LOGS)
-                .count_documents(doc! {"event_type":"service_updated", "event_data.changed_fields":"identity_include_client"})
+                .count_documents(doc! {
+                    "event_type": "service_updated",
+                    "event_data.changed_fields": "identity_include_client",
+                })
                 .await
                 .unwrap(),
             2

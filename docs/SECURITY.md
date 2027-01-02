@@ -355,11 +355,18 @@ Each service explicitly opts into which claims to include:
 - `identity_include_user_id` -- User ID header. The assertion always includes `sub`.
 - `identity_include_email` -- Email address
 - `identity_include_name` -- Display name
-- `identity_include_principal` -- [Signed caller kind, OAuth app ID and verified agent identifiers](#principal-claims)
+- `identity_include_principal` -- [Signed caller kind and verified agent identifiers](#principal-claims)
+- `identity_include_client` -- [OAuth app ID for a person](#principal-claims)
 
 ### Principal claims
 
-A platform administrator can set `identity_include_principal` on an HTTP catalog service. The default is false because a persistent key ID lets receivers correlate requests. This switch applies to signed identity tokens in `jwt` or `both` mode and to [active ordinary key introspection](AGENT_ISOLATION.md#service-bound-agent-key-introspection). It adds no plain headers. User connections cannot set or override it. Changing it takes effect on the next resolution, including for existing connections. A change to the catalog base URL or destination targets clears the switch unless an administrator explicitly enables it for the new destination.
+Only a platform administrator can set `identity_include_principal` and `identity_include_client` on an HTTP catalog service. Both default to false. User connections cannot set or override them. Changes apply on the next resolution, including for existing connections. Changing the catalog base URL or destination targets clears each setting unless an administrator explicitly enables it in the same update.
+
+`identity_include_principal` adds caller information to signed identity tokens in `jwt` or `both` mode and to [active ordinary key introspection](AGENT_ISOLATION.md#service-bound-agent-key-introspection). A persistent key ID lets receivers correlate requests.
+
+`identity_include_client` adds `client_id` only to signed identities for the service's own destination. An administrator can enable it independently. It has no effect on claims while `identity_include_principal` is off. Neither setting adds plain headers.
+
+When the client setting is off, signed claims and approval digests keep their previous form. Enabling it changes the execution authority for that destination. A pending approval for the previous configuration cannot authorize the new disclosure.
 
 | Field | Meaning |
 | --- | --- |
@@ -370,7 +377,7 @@ A platform administrator can set `identity_include_principal` on an HTTP catalog
 | `org_id` | Organization subject for an organization-owned key or an organization-bound agent. Using an organization connection alone does not establish this binding. |
 | `agent_id` | Durable agent ID from the verified assistant thread. It survives key replacement. Names and credential IDs cannot substitute for it. |
 
-These fields identify the caller without granting authority or proving a human is present. Shared and guest turns carry `agent` when an assertion is permitted. They never identify a guest as a signed-in person. Calls without a verified key omit the key and agent identifiers. The proxy ignores incoming identity-token and agent headers. Receivers verify the signature, issuer, audience, expiry and expected `nyx_service_id` before reading claims. A missing kind means unknown. A service requiring an agent binding must reject missing evidence. Deploy readers and all issuing replicas before enabling the switch. Older issuers omit these claims.
+These fields identify the caller without granting authority or proving a human is present. Shared and guest turns carry `agent` when an assertion is permitted. They never identify a guest as a signed-in person. Calls without a verified key omit the key and agent identifiers. The proxy ignores incoming identity-token and agent headers. Receivers verify the signature, issuer, audience, expiry and expected `nyx_service_id` before reading claims. A missing kind means unknown. A service requiring an agent binding must reject missing evidence. Deploy readers and all issuing replicas before enabling either setting. Older issuers omit these claims.
 
 The [new CMA agent form](chat/14-guild.md#personal-cma-agents) has one narrow
 exception for background execution. The sealed workspace job retains only

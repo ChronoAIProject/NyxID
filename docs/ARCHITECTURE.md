@@ -1640,7 +1640,8 @@ Which identity claims are included is controlled per-service:
 - `identity_include_user_id` -- includes `X-NyxID-User-Id`
 - `identity_include_email` -- includes `X-NyxID-User-Email` and `email` in JWT
 - `identity_include_name` -- includes `X-NyxID-User-Name` and `name` in JWT
-- `identity_include_principal` -- catalog-only opt-in to [signed caller information](SECURITY.md#principal-claims), default false
+- `identity_include_principal` -- catalog-only opt-in to [caller kind and agent identifiers](SECURITY.md#principal-claims), default false
+- `identity_include_client` -- catalog-only opt-in to the OAuth app ID for a person, default false. It applies only when `identity_include_principal` is on.
 
 ### Identity Assertion JWT
 
@@ -1650,7 +1651,7 @@ When `identity_propagation_mode` is `jwt` or `both`, NyxID generates a short-liv
 |------------------|---------|------------------------------------------------|
 | `sub`            | string  | User or service account subject |
 | `principal_kind` | string | Optional `person`, `agent` or `service_account` |
-| `client_id` | string | Optional OAuth client ID for a `person` using an app's access token, only with [principal claims](SECURITY.md#principal-claims) |
+| `client_id` | string | OAuth app ID for a `person` using the app's access token. Only the service's own destination receives it when both [catalog settings](SECURITY.md#principal-claims) are on. |
 | `api_key_id`, `owner_sub`, `org_id`, `agent_id` | string | [Optional agent identifiers and bindings](SECURITY.md#principal-claims) |
 | `iss`            | string  | NyxID JWT issuer                               |
 | `aud`            | string  | Service's `identity_jwt_audience` or `base_url`|
