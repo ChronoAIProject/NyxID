@@ -20,6 +20,10 @@ use super::{
     fingerprint, sandbox_runtime,
 };
 
+/// How far a producer's clock may run ahead. It also covers a time that was
+/// rounded up to the next full second.
+pub(crate) const CLOCK_TOLERANCE_MS: i64 = 5_000;
+
 #[derive(Serialize)]
 pub(crate) struct Receipt {
     receipt_id: String,
@@ -159,7 +163,7 @@ async fn accept_in_session(
     }
 
     let now = super::now().timestamp_millis();
-    if event.produced_at_ms.bson() > now {
+    if event.produced_at_ms.bson() > now.saturating_add(CLOCK_TOLERANCE_MS) {
         return Err(Error::Invalid);
     }
     let row = EventRecord {
@@ -177,7 +181,8 @@ async fn accept_in_session(
             .collect(),
         correction: parsed.is_correction(),
         payload: binary(bytes),
-        accepted_at: DateTime::from_millis(now),
+        // The producer refuses a receipt that is earlier than its event.
+        accepted_at: DateTime::from_millis(now.max(event.produced_at_ms.bson())),
         owner_id: None,
         validation_status: ValidationStatus::Pending,
         validation_reason: if stream.custody == 0 && sequence > 1 {

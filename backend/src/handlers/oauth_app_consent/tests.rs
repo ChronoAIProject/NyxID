@@ -559,7 +559,11 @@ async fn app_consent_rechecks_mfa_on_open_and_approval() {
     assert!(f.post(ALLOW, decision.clone()).await.0.is_client_error());
     assert!(f.grant().await.is_none());
     sessions
-        .update_one(doc! {"_id":&f.sid}, doc! {"$set":{"mfa_assured":true}})
+        .update_one(
+            doc! {"_id":&f.sid},
+            // The refused requests ended this session.
+            doc! {"$set":{"mfa_assured":true,"revoked":false}},
+        )
         .await
         .unwrap();
     assert_eq!(f.post(ALLOW, decision).await.0, StatusCode::NO_CONTENT);

@@ -209,6 +209,16 @@ request with neither `Origin` nor `Access-Control-Request-Method`. The private
 CORS layer handles OPTIONS requests carrying either header. Completeness
 scope, capture and interval times use whole-second boundaries.
 
+An event's `produced_at_ms` may be up to five seconds ahead of the NyxID
+clock. This covers small clock differences and times rounded up to the next
+second. `accepted_at_ms` in the receipt is never earlier than `produced_at_ms`.
+A later time returns 400 with `{"error":"invalid_request"}`, and the
+same bytes are accepted once the clock has caught up.
+
+A completeness statement that names an event NyxID does not hold yet stays
+`pending`. The first checks are five seconds apart. The interval grows with the
+time the statement has waited, up to five minutes.
+
 Validation checks the stream chain, trusted owner binding and completeness
 references. Receipt processing advances independently of custody. Financial
 application requires validated allocated schema 2 and an authorized prospective
