@@ -2,6 +2,7 @@ import { LinkifyIt, REBuilder } from "linkify-it";
 import { bareAutolinkBoundary } from "../../../../shared/autolinkPunctuation";
 export {
   bareAutolinkBoundary,
+  isInlineLinkCandidate,
   splitBareAutolinks,
 } from "../../../../shared/autolinkPunctuation";
 

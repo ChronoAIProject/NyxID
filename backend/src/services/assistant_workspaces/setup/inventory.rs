@@ -328,6 +328,32 @@ pub(super) async fn normalize_submission(
     owner: &str,
     plan: &mut Plan,
 ) -> Result<()> {
+    let personal: Vec<_> = plan
+        .agents
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.kind == Kind::Specialist && a.instructions.is_some())
+        .collect();
+    if !personal.is_empty() {
+        let mut filter = team::live_specialists_filter(owner);
+        filter.insert(
+            "_id",
+            doc! {"$in":personal.iter().filter_map(|(_, a)| a.id.as_deref()).collect::<Vec<_>>()},
+        );
+        let ids = state
+            .db
+            .collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
+            .distinct("_id", filter)
+            .await?;
+        for (i, agent) in personal {
+            if !ids.iter().any(|id| id.as_str() == agent.id.as_deref()) {
+                return Err(schema::issue(
+                    format!("agents[{i}].instructions"),
+                    "unsupported_settings",
+                ));
+            }
+        }
+    }
     if plan
         .agents
         .iter()
@@ -677,6 +703,15 @@ async fn resolve_agent(
     let empty = json!({"services":[],"skills":[],"machines":[]});
     let mut row = json!({"ref":a.reference,"kind":a.kind,"id":a.id,"job":a.job,"assigners":assigners(plan,a),
         "existing":empty,"added":empty,"payer":owner,"ready":false,"mode":null,"model":null});
+    if let Some(original) = &a.template_instructions {
+        row["instructions_too_long"] = json!(true);
+        if plan.workspace_id.is_some() {
+            row["template_instructions"] = json!(original);
+        }
+    }
+    if a.clear_instructions {
+        row["clear_instructions"] = json!(true);
+    }
     if let Some(choice) = a.access {
         row["access"] = json!(choice);
     }
@@ -695,6 +730,9 @@ async fn resolve_agent(
         return Ok((row, Value::Null));
     }
     if let Some((specialist, org, existing)) = inv.specialists.get(id) {
+        if a.instructions.is_some() {
+            return Err(bad("instructions", "unsupported_settings"));
+        }
         if a.kind != Kind::Specialist
             || plan.organization_id.as_deref() != Some(&specialist.user_id)
             || !a.services.is_empty()
@@ -1441,15 +1479,22 @@ async fn source_revisions(
             (user_endpoint::COLLECTION_NAME, endpoints),
             (downstream_service::COLLECTION_NAME, catalog),
         ] {
+            let mut fields = projection.clone();
+            if collection == downstream_service::COLLECTION_NAME {
+                fields.insert("identity_include_client", 1);
+            }
             let records: Vec<_> = db
                 .collection::<Document>(collection)
                 .find(doc! {"_id":{"$in":ids}})
-                .projection(projection.clone())
+                .projection(fields)
                 .sort(doc! {"_id":1})
                 .await?
                 .try_collect()
                 .await?;
-            for row in records {
+            for mut row in records {
+                if row.get_bool("identity_include_client") != Ok(true) {
+                    row.remove("identity_include_client");
+                }
                 let id = row
                     .get_str("_id")
                     .map_err(|_| Error::Unavailable)?

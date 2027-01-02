@@ -3,7 +3,9 @@ import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { CreditOffers } from "@/components/admin-credits/credit-offers";
-import { useCreditOffers } from "@/hooks/use-credit-offers";
+import { useAdminCreditAccess } from "@/hooks/use-admin-credit-offers";
+import { CreditRefills } from "@/components/admin-credits/credit-refills";
+import { RefillDialog, type RefillStart } from "@/components/admin-credits/refill-dialog";
 import { AllocateDialog } from "@/components/admin-credits/allocate-dialog";
 import { useAllocationOverview } from "@/hooks/use-billing-credits";
 import {
@@ -137,13 +139,13 @@ export function AdminCreditsPage() {
   const currentUser = useAuthStore((state) => state.user);
   const canWrite = canAdminWrite(currentUser);
   const canManageGrants = canManageCreditGrants(currentUser);
-  const offers = useCreditOffers(canWrite);
-  const showOffers = canWrite && !offers.isError && offers.data?.enabled === true;
+  const { showOffers, showRefills, pending } = useAdminCreditAccess(canWrite);
+  const [refill, setRefill] = useState<RefillStart>();
   useEffect(() => {
-    if (tab === "offers" && !showOffers && (!canWrite || !offers.isPending)) {
+    if (tab === "offers" && !showOffers && !pending) {
       void navigate({ to: "/admin/credits", search: { tab: ADMIN_CREDITS_TAB_DEFAULT }, replace: true });
     }
-  }, [tab, showOffers, canWrite, offers.isPending, navigate]);
+  }, [tab, showOffers, pending, navigate]);
   const overview = useAllocationOverview();
   const allocationPolicies =
     overview.data?.allocations_v1 === true && !overview.isError;
@@ -720,6 +722,7 @@ export function AdminCreditsPage() {
               updatePending={updateSchedule.isPending}
               onEdit={openScheduleDialog}
               onToggle={(schedule) => void toggleSchedule(schedule)}
+              onRefill={showRefills ? (schedule_id) => setRefill({ choices: { schedule_id } }) : undefined}
               onSeed={
                 overview.data?.schedule_seeding === true && !overview.isError
                   ? setScheduleToSeed
@@ -727,8 +730,19 @@ export function AdminCreditsPage() {
               }
             />
           )}
+          {showRefills && (
+            <CreditRefills
+              key={currentUser?.id}
+              schedules={schedulesQuery.data?.schedules ?? []}
+              onView={(jobId) => setRefill({ jobId })}
+            />
+          )}
         </TabsContent>
       </Tabs>
+
+      {showRefills && refill && (
+        <RefillDialog key={currentUser?.id} start={refill} onClose={() => setRefill(undefined)} />
+      )}
 
       <AllocateDialog
         initialRecurrence={allocationRecurrence}

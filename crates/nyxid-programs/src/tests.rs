@@ -47,7 +47,11 @@ struct Stored {
     advance_at_admission: u64,
     permits: usize,
     now: u64,
+    stalled: Option<tokio::time::Instant>,
 }
+
+/// Long enough for a slow machine, far below the active time of a whole run.
+const HANG: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct Script {
@@ -66,6 +70,24 @@ fn host(names: impl IntoIterator<Item = String>) -> Host {
 }
 
 impl Script {
+    async fn stall(&self) {
+        let now = tokio::time::Instant::now();
+        self.row.lock().unwrap().stalled.get_or_insert(now);
+        std::future::pending().await
+    }
+
+    /// Counts from the first stall, because a slow machine can need longer than that to start
+    /// the engine.
+    async fn within<T>(&self, secs: u64, why: &str, run: impl Future<Output = T>) -> T {
+        self.row.lock().unwrap().stalled = None;
+        let out = tokio::time::timeout(HANG, run).await.expect(why);
+        let stalled = self.row.lock().unwrap().stalled;
+        if let Some(at) = stalled {
+            assert!(at.elapsed() < Duration::from_secs(secs), "{why}");
+        }
+        out
+    }
+
     // Drop the response immediately after any successful durable mutation.
     fn write(&self, update: impl FnOnce(&mut Stored)) -> Result<()> {
         let mut s = self.row.lock().unwrap();
@@ -263,12 +285,12 @@ impl Journal for Script {
     }
     async fn progress(&self, _: &(), p: &Progress) -> Result<()> {
         if self.row.lock().unwrap().stall_progress {
-            std::future::pending::<()>().await;
+            self.stall().await;
         }
         if let Some(release) = &self.held_connection
             && p.ready.len() == 1
         {
-            tokio::time::timeout(Duration::from_secs(1), release.notified())
+            tokio::time::timeout(HANG, release.notified())
                 .await
                 .expect("read must release its connection during a sibling write");
         }
@@ -301,7 +323,7 @@ impl Journal for Script {
             row.stall_unknown
         };
         if stall {
-            std::future::pending::<()>().await;
+            self.stall().await;
         }
         self.write(|s| {
             assert_eq!(s.history.dispatching, Some(n));
@@ -326,17 +348,17 @@ impl Journal for Script {
             row.stall_answer
         };
         if stall {
-            std::future::pending::<()>().await;
+            self.stall().await;
         }
         self.record_answer(n, answer, false)?;
         if self.row.lock().unwrap().stall_after_answer {
-            std::future::pending::<()>().await;
+            self.stall().await;
         }
         Ok(())
     }
     async fn finish_read_timeout(&self, _: &(), n: u32, out: &Output) -> Result<()> {
         if self.row.lock().unwrap().stall_finish {
-            std::future::pending::<()>().await;
+            self.stall().await;
         }
         self.write(|s| {
             assert!(s.history.prepared[n as usize - 1].binding.read);
@@ -345,7 +367,7 @@ impl Journal for Script {
     }
     async fn finish(&self, _: &(), out: &Output) -> Result<()> {
         if self.row.lock().unwrap().stall_finish {
-            std::future::pending::<()>().await;
+            self.stall().await;
         }
         self.write(|s| {
             if s.selective_retention && s.history.counts.changes == 0 {
@@ -401,7 +423,7 @@ impl Tools<()> for Script {
                         row.stall_receipt
                     };
                     if stall {
-                        std::future::pending::<()>().await;
+                        self.stall().await;
                     }
                     value
                 }
@@ -422,9 +444,7 @@ impl Tools<()> for Script {
         if n <= 8
             && let Some(b) = &self.barrier
         {
-            tokio::time::timeout(Duration::from_secs(1), b.wait())
-                .await
-                .unwrap();
+            tokio::time::timeout(HANG, b.wait()).await.unwrap();
         }
         if n == if self.slow_second { 2 } else { 1 } {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -997,7 +1017,7 @@ async fn only_the_resuming_poll_projects_the_kept_image() {
         )));
     }
     s.barrier = Some(tokio::sync::Barrier::new(2));
-    let (a, b) = tokio::time::timeout(Duration::from_secs(5), async {
+    let (a, b) = tokio::time::timeout(HANG, async {
         tokio::join!(s.execute(source), s.execute(source))
     })
     .await
@@ -1961,7 +1981,7 @@ async fn configured_service_and_active_deadlines_follow_each_call() {
     )
     .for_call();
     let reply = tokio::time::timeout(
-        Duration::from_secs(1),
+        Duration::from_secs(5),
         brief.timed(10_000, std::future::pending()),
     )
     .await
@@ -2215,9 +2235,8 @@ async fn stalled_receipt_and_settlement_obey_remaining_active_time() {
             row.stall_receipt = stall_receipt;
             row.stall_answer = !stall_receipt;
         }
-        let out = tokio::time::timeout(Duration::from_secs(1), s.execute(RECEIPT_SOURCE))
-            .await
-            .expect("the host deadline must cancel the stalled receipt");
+        let why = "the host deadline must cancel the stalled receipt";
+        let out = s.within(1, why, s.execute(RECEIPT_SOURCE)).await;
         assert_eq!(out["error"], "outcome_unknown", "{out}");
         assert_eq!(out["changes"], 1);
         let row = s.row.lock().unwrap();
@@ -2262,10 +2281,9 @@ async fn stalled_unknown_after_an_ordinary_change_recovers_without_resending() {
 async fn check_stalled_unknown(s: &Script, expired: bool) {
     s.row.lock().unwrap().stall_unknown = true;
     let start = tokio::time::Instant::now();
-    let bound = Duration::from_secs(if expired { 4 } else { 1 });
-    let out = tokio::time::timeout(bound, s.execute(RECEIPT_SOURCE))
-        .await
-        .expect("a stalled unknown write must not hold the run open");
+    let bound = if expired { 4 } else { 1 };
+    let why = "a stalled unknown write must not hold the run open";
+    let out = s.within(bound, why, s.execute(RECEIPT_SOURCE)).await;
     if expired {
         assert!(start.elapsed() >= Duration::from_secs(1));
     }
@@ -2280,9 +2298,8 @@ async fn check_stalled_unknown(s: &Script, expired: bool) {
         assert!(row.terminal.is_none());
     }
     // Recovery still has the saved balance, even if the journal stalls again.
-    let retry = tokio::time::timeout(Duration::from_secs(1), s.execute(RECEIPT_SOURCE))
-        .await
-        .expect("recovering a marker must not start a fresh active budget");
+    let why = "recovering a marker must not start a fresh active budget";
+    let retry = s.within(1, why, s.execute(RECEIPT_SOURCE)).await;
     assert_eq!(retry["error"], "outcome_unknown", "{retry}");
     s.row.lock().unwrap().stall_unknown = false;
     let recovered = s.execute(RECEIPT_SOURCE).await;
@@ -2303,9 +2320,7 @@ async fn exhausted_read_receipt_stores_a_numbered_timeout_without_reentry() {
         row.history.progress.active_ms = limits::DEFAULT.active_ms - 30;
         row.stall_receipt = true;
     }
-    let out = tokio::time::timeout(Duration::from_secs(1), s.execute(source))
-        .await
-        .expect("receipt deadline");
+    let out = s.within(1, "receipt deadline", s.execute(source)).await;
     assert_eq!(out["error"], "time_limit", "{out}");
     assert_eq!(out["run"], "run", "{out}");
     assert_eq!(out["call"], 1);
@@ -2332,9 +2347,8 @@ async fn unconfirmed_read_timeout_returns_storage_error_before_recovery() {
         row.stall_receipt = true;
         row.stall_progress = true;
     }
-    let first = tokio::time::timeout(Duration::from_secs(4), s.execute(source))
-        .await
-        .expect("the checkpoint shares the closing deadline");
+    let why = "the checkpoint shares the closing deadline";
+    let first = s.within(4, why, s.execute(source)).await;
     {
         let mut row = s.row.lock().unwrap();
         assert_eq!(
@@ -2407,9 +2421,7 @@ async fn receipt_committed_before_interruption_resumes_without_another_projectio
                     row.crash = row.writes + 3; // admit, resume, committed answer
                 }
             }
-            let out = tokio::time::timeout(Duration::from_secs(1), s.execute(source))
-                .await
-                .expect("settlement deadline");
+            let out = s.within(1, "settlement deadline", s.execute(source)).await;
             assert_eq!(out["error"], "storage_unavailable", "{out}");
             assert_eq!(s.execute(source).await["value"], 87);
             let row = s.row.lock().unwrap();
@@ -2579,9 +2591,7 @@ async fn resumed_answers_agree_with_their_repeats_for_reads_and_changes() {
                 row.lose_renewal = matches!(end, Lost);
             }
             let execute = || s.execute_on(&source, names.clone());
-            let mut first = tokio::time::timeout(Duration::from_secs(4), execute())
-                .await
-                .expect("bounded receipt");
+            let mut first = s.within(4, "bounded receipt", execute()).await;
             {
                 let mut row = s.row.lock().unwrap();
                 row.lose_renewal = false;

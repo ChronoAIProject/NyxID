@@ -1784,6 +1784,8 @@ template value follows the rules in [Catalog Endpoint Discovery](API_DISCOVERY.m
       "identity_include_user_id": false,
       "identity_include_email": false,
       "identity_include_name": false,
+      "identity_include_principal": false,
+      "identity_include_client": false,
       "identity_jwt_audience": null,
       "created_by": "550e8400-e29b-41d4-a716-446655440000",
       "created_at": "2025-01-15T10:30:00+00:00",
@@ -1930,6 +1932,8 @@ When `auth_type` (or `auth_method`) is set to `"oidc"`, NyxID automatically prov
   "identity_include_user_id": false,
   "identity_include_email": false,
   "identity_include_name": false,
+  "identity_include_principal": false,
+  "identity_include_client": false,
   "identity_jwt_audience": null,
   "created_by": "550e8400-e29b-41d4-a716-446655440000",
   "created_at": "2025-06-01T10:00:00+00:00",
@@ -1999,6 +2003,8 @@ Get a single downstream service by ID.
   "identity_include_user_id": false,
   "identity_include_email": false,
   "identity_include_name": false,
+  "identity_include_principal": false,
+  "identity_include_client": false,
   "identity_jwt_audience": null,
   "created_by": "550e8400-e29b-41d4-a716-446655440000",
   "created_at": "2025-06-01T10:00:00+00:00",
@@ -2024,6 +2030,11 @@ curl http://localhost:3001/api/v1/services/d1e2f3a4-b5c6-7890-1234-567890abcdef 
 ---
 
 #### PUT /api/v1/services/{service_id}
+
+Service reads include `identity_include_principal` and `identity_include_client`.
+Both default to false. Only a platform administrator can change them on an
+HTTP catalog service. A change to the base URL or destination targets resets
+each setting unless the same request explicitly enables it.
 
 Service reads include the optional `identity_token_issuer`, `available_issuers`
 (default first) and `recommended_issuer` (`ISSUER_URL` if set). Service creation
@@ -2057,7 +2068,8 @@ Update a downstream service. Only the provided fields are updated (partial updat
 | `identity_include_user_id`  | boolean | No | Include `X-NyxID-User-Id` header when propagating identity |
 | `identity_include_email`    | boolean | No | Include `X-NyxID-User-Email` header when propagating identity |
 | `identity_include_name`     | boolean | No | Include `X-NyxID-User-Name` header when propagating identity |
-| `identity_include_principal` | boolean | No | Admin only, HTTP catalog service. Enable [signed principal claims and ordinary key introspection fields](SECURITY.md#principal-claims). Defaults to false. This setting is read from the catalog and is excluded from connection identity resync. |
+| `identity_include_principal` | boolean | No | Enable [signed caller kind, agent identifiers and ordinary key introspection fields](SECURITY.md#principal-claims). |
+| `identity_include_client` | boolean | No | Include the OAuth app's `client_id` in a person's signed identity at the service's own destination. The setting has no effect on claims while `identity_include_principal` is off. |
 | `identity_jwt_audience`     | string  | No | Custom JWT `aud` claim for identity assertions (defaults to service `base_url`) |
 | `identity_token_issuer` | string or null | No | HTTP catalog service assertion `iss`. Use an exact entry from `available_issuers`. Omit to preserve, send null to restore the default. Same write permissions as `identity_jwt_audience`. |
 
@@ -2141,7 +2153,9 @@ including connections whose settings were customized. The fields are
 `forward_access_token`, `inject_delegation_token` and `delegation_token_scope`.
 The same authority and audit include `identity_token_issuer`. It is always read
 from the live catalog, so no connection copy or resync is needed for an issuer
-change. Connections whose stored values already match are not rewritten, so their
+change. The proxy also reads `identity_include_principal` and
+`identity_include_client` directly from the catalog. Resync excludes both.
+Connections whose stored values already match are not rewritten, so their
 `updated_at` and history are unchanged. It also clears a pending or failed
 identity propagation marker on the service. It does not touch stored
 credentials or anyone's sign-in with the downstream service.
@@ -4826,7 +4840,7 @@ Forward any HTTP request to a registered downstream service. NyxID resolves the 
 
 For ordinary HTTP requests by UUID, slug or selected pool, NyxID matches `Idempotency-Key` case-insensitively and forwards one unchanged value on every direct or node attempt, including failover. Identical values collapse to one. Different values, invalid UTF-8 or a conflict with any non-overridable catalog or user default return HTTP 400 (`validation_error`) before dispatch. Overridable defaults yield to the caller. Defaults cannot supply a missing key. The proxy rejects credential injection under this name. Scheduled operations retain their separate server-owned replay policy. The resource-request proof still refuses requests carrying a key.
 
-**Identity Propagation:** If the service has `identity_propagation_mode` set to `headers` or `both`, NyxID injects identity headers (`X-NyxID-User-Id`, `X-NyxID-User-Email`, `X-NyxID-User-Name`) based on the service configuration. If set to `jwt` or `both`, a short-lived RS256-signed identity assertion JWT is added as `X-NyxID-Identity-Token` (60-second lifetime). A catalog administrator can opt in to [principal kind and agent IDs](SECURITY.md#principal-claims) with `identity_include_principal`.
+**Identity Propagation:** If the service has `identity_propagation_mode` set to `headers` or `both`, NyxID injects identity headers (`X-NyxID-User-Id`, `X-NyxID-User-Email`, `X-NyxID-User-Name`) based on the service configuration. If set to `jwt` or `both`, a short-lived RS256-signed identity assertion JWT is added as `X-NyxID-Identity-Token` (60-second lifetime). A platform administrator can opt in to [caller kind and agent IDs](SECURITY.md#principal-claims) with `identity_include_principal`. Enabling `identity_include_client` as well adds the OAuth app ID for a person using an app.
 
 **Credential Delegation:** If the service has provider requirements configured, NyxID resolves the user's provider tokens and injects them into the outbound request. Required provider tokens cause the request to fail if missing; optional tokens are silently skipped.
 
@@ -10917,6 +10931,12 @@ seven-day decision deadline. The URL opens a new private NyxBot chat on
 the configured frontend at `/assistant?c=<conversation_id>`. The optional
 `window_url` opens [just the decision](#connected-app-review-window).
 
+An app can supply optional multiline `agents[].instructions` (1–8,000
+characters) for a new specialist or the person's own specialist. The
+[owner reviews the full text](#workspace-setup-proposals) before confirming
+access. `GET /api/v1/workspace-plans/{id}` never returns it. Invalid text or
+an unsupported agent produces a problem at the agent's `instructions` field.
+
 To add one or more new specialists to an existing workspace, send only
 the destination and the following fields. Replace the sample IDs with
 the actual workspace and department IDs.
@@ -10939,17 +10959,18 @@ the actual workspace and department IDs.
 
 Use 1–32 agents with the same name, reference, job and plan limits as for
 a new workspace. Each agent joins one active department. The app can propose
-two choices independently for each new specialist.
+the following fields independently for each new specialist.
 
 | Optional field | Choices | Default |
 |---|---|---|
+| `instructions` | Private instructions for this workspace, 1–8,000 characters | None |
 | `access` | `owner` (only the owner and their agents), `department` or `workspace` | `workspace` |
 | `tools` | `off` (receive work only), `read` (look up work and agents) or `read_and_create` (also create work) | `off` |
 
 Unknown values and explicit nulls return 400. Omit other settings, including
 models, services, payer and workspace creation fields such as `daily_starts`.
 NyxID returns 404 for a missing workspace or one the person has not entered
-or cannot manage. The owner can change either choice before confirming and
+or cannot manage. The owner can edit these fields before confirming and
 pays for runs. The app token cannot list, create or share specialists directly.
 
 For this form, a registered OAuth app can include `return_to` (up to 2,048
@@ -10997,7 +11018,7 @@ For an existing workspace, IDs remain null through sharing and department
 assignment. Only `created` returns the workspace ID and the workspace
 agent IDs, after all requested agents can take work. There are no new
 departments. Access choices on the signed-in card preserve tracking.
-Changing the requested team or duties ends tracking. The app receives
+Changing the requested team, duties or private instructions ends tracking. The app receives
 no private selections, explanations or local agent IDs.
 
 For `failed`, `stopped` and `expired`, use `reason_code` for programmatic
@@ -11422,6 +11443,19 @@ References are labels local to this diagram. Account bindings, access,
 services and model selections are outside the template. See
 [template review and use](chat/14-guild.md#workspace-templates).
 
+When an edit fills a previously open role with a `new_specialist`, omitting
+`instructions` copies the role text from the draft's sealed template.
+A later hire offers the saved text when the role reference, job and
+department first match the vacancy, including in a revised draft. A
+coordinator vacancy matches by reference and job. An explicit value takes
+precedence. Send `""` on edit to clear the text. Later revisions respect
+the owner's edits and clears. Existing agents and previously filled roles
+get no default.
+If the template text exceeds 8,000 characters, the card sets
+`agents[i].instructions_too_long` and leaves the plan field absent. The
+owner can shorten the original in the editor. A separate hire supplies
+that original in `agents[i].template_instructions`.
+
 ## Workspace setup proposals
 
 All routes under `/api/v1/assistant/nyxagent/workspaces/proposals` require
@@ -11438,7 +11472,7 @@ view of the same connections.
 | GET `?conversation_id=…` | `proposals` lists up to 50 newest unexpired references with proposal_id, conversation_id, turn_id, version, digest, status and expires_at. Optional `answers` contains up to eight private drafts with `code`, `text`, `confirmed`, `expires_at` and optional local `question_path` to use after expiry. POST the [workspace answer](chat/14-guild.md#answers-from-a-private-chat) to the workspaces route with `action.kind=confirm_answer`, `action.conversation` and `action.code`. The outcome is `sent`, `settled`, `changed` or `refused`. A refusal can include `reason=person_required` when the owner must answer on the workspace page. Optional `action_button` names a ten-minute archive, restore or repeat review. Optional `role_button` and `settings_button` name ten-minute role and limit reviews. Optional `leave_button` names a ten-minute [departure review](chat/14-guild.md#leaving-and-switching-agents) in Full access. An approval card uses its acknowledgement ID instead. Optional `sharing` is this chat’s current private sharing draft (id, agent_id, agent_name, nullable workspace_id and description, optional show_skills, show_model and access, generation, expires_at). It grants nothing. |
 | GET `/{id}` | Current card. Optional `?version=…` selects an immutable earlier version. |
 | POST `/{id}/edit` | Supply version, digest, complete plan and optional daily_starts (1–100000, or 4294967295 for no limit, initially 200). Returns the revised card. |
-| POST `/{id}/confirm` | Supply version, digest and agent_ref. For an organization specialist also supply the reviewed organization.version as publication_version. Echo the reviewed agent’s `access` when set. An omitted choice can only confirm `owner`. |
+| POST `/{id}/confirm` | Supply version, digest and agent_ref. Include `confirm_instructions: true` for a specialist with private instructions. For an organization specialist also supply the reviewed organization.version as publication_version. Echo the reviewed agent’s `access` when set. An omitted choice can only confirm `owner`. |
 | POST `/{id}/approve` | Supply version, digest and confirm_coordinator set to true. Records approval only, permanently inert. |
 | POST `/{id}/create` | Supply version, digest, confirm_coordinator true and required boolean start_goal. Requires create_ready and all agent confirmations. When the card offers `confirm_team`, sending `confirm_team: true` confirms the displayed team in this same request. An empty goal requires `start_goal: false`. |
 | POST `/{id}/resume` | Supply version and digest. The same owner retries eligible paused steps with the original choice. Only a paused workspace step with `prefix_taken` requires and accepts a different `key_prefix`. It returns the next approved version with only this change. |
@@ -11460,18 +11494,20 @@ a decline into a stop after someone else approved the draft.
 
 An [existing workspace plan](#workspace-plans-from-a-connected-app)
 has `plan.workspace_id`. The card identifies the workspace in `audience`
-and each agent's `department` by ID and name. A department hire with either
-proposed choice includes both `access` and `tools` in the plan. The review
+and each agent's `department` by ID and name. A department hire that proposes
+`access` or `tools` includes both fields in the plan. The review
 shows the same values in `agents[].access` and `agents[].sharing.tools`.
 Keep both fields on edit and review the new version before deciding.
 If a plan omits `tools`, an assignment-only edit also omits it. Changing
 between `workspace` and `department` preserves that format. Choosing `owner`
 on such a plan records `tools: "off"` on the revised card.
-To accept, send `confirm_team` and `confirm_coordinator` true with `start_goal`
-false to `/create`. If any plan agent has `tools`, also send
+To accept, send `confirm_coordinator` true and `start_goal` false to
+`/create`. Send `confirm_team: true` only when the card offers it.
+For a plan with private instructions, confirm each agent separately first.
+If any plan agent has `tools`, also send
 `confirm_hire_access: true` after displaying the choices. Without it an
-older page receives 409 and no setup starts. Plans that still omit `tools`
-keep the previous confirmation format.
+older page receives 409 and no setup starts. Plans without `tools` or
+private instructions keep the previous confirmation format.
 The job verifies the existing workspace, creates and shares the agents,
 joins the departments (`department_membership`) and checks assignment
 (`hire_ready`). It leaves the workspace, coordinator, limits and goals in
@@ -11521,8 +11557,9 @@ prevents confirmation. The person can still decline.
 In both cases `appointment.replaces` gives the previous name or null.
 When there is an incumbent but no readable name,
 `appointment.replaces_unnamed=true` distinguishes the replacement from a
-vacancy. The signed-in owner or administrator confirms the team and
-appointment together. The `coordinator` step checks the reviewed
+vacancy. Without private instructions, the signed-in owner or administrator
+confirms the team and appointment together. With instructions, each agent
+needs individual confirmation. The `coordinator` step checks the reviewed
 incumbent and workspace revision. The final appointment check matches the
 live workspace and coordinator IDs even after a rename or later revision.
 Connected app submissions keep the department-only shape.
@@ -11578,6 +11615,16 @@ lead and agents. Optional `description` and `instructions` accept up to
 automatically. An agent can be in multiple departments, once per department.
 The coordinator belongs to none. Connected and CMA agents take no settings.
 Unknown fields fail.
+
+Optional `agents[].instructions` takes 1–8,000 characters on one or more
+lines for `new_specialist` and the owner's personal `specialist`. Omit it
+for NyxBot, connected, CMA and organization agents. On edit, an empty
+string clears the field. The review shows the full private text beside
+the public `job`. Send `confirm_instructions: true` to `/confirm` only
+for an agent whose instructions you have displayed. A change clears prior
+confirmations. Plans with instructions never offer `confirm_team`.
+The [work brief](chat/14-guild.md#worker-leases-and-input) uses this text
+only in the reviewed workspace. It changes no permissions or spending.
 
 A connected app's card also supplies `prepared_by` and `confirm_team`.
 The signed-in owner opens the review through the standard list or card

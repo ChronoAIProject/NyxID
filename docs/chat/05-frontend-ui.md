@@ -827,6 +827,11 @@ Implementation: `frontend/src/components/assistant/chat-composer.tsx` and `front
 
 ## Setup links in chat
 
+Web and mobile chat render an inline code span as an ordinary chat link only
+when the entire span is an HTTP(S) URL or root-relative path that the client's
+existing NyxID link resolver accepts. Link labels keep their authored
+destination. Other inline code and fenced blocks stay code.
+
 NyxBot thread and group transcripts wrap
 their existing message components in `AssistantLinkModalHost`. An ordinary
 click on a same-origin `/connect/nyx_clk_<token>` or
@@ -916,7 +921,23 @@ The library, directory, recent runs, names, run title, decision version and
 history can load and retry independently.
 
 The list shows origin, approval, a short description, recent runs and
-built-in workflows. A version shows example paths, what can follow each
+built-in workflows. The library follows `replaces` from newest to oldest.
+It groups older entries under **Earlier versions** and counts from the
+first template, independent of workspace version numbers. Example steps in
+the library use the same number as the heading. Broken links and cycles
+stand alone. An exact hash match identifies the template version
+even when the workspace started with a later template. After all workspace
+versions load, a member who can create work can add a missing newer template
+to the same workflow. It opens for approval. The current approval and active
+runs stay in place.
+The list, approved version and start form show up to two approved check
+agents and a count of the rest. Recent runs omit check agents. A run header
+names only agents on its own check steps. Copies with the same name keep
+the shortest distinct ID ending (at least four characters) in all these
+views. Unapproved copies and direct links with an incomplete directory
+also show an ID ending.
+
+A version shows example paths, what can follow each
 state, roles, checks, limits and proven or stated promises. Only an exact
 library version hash enables translation of names, inputs, roles and their
 descriptions, steps, outputs, questions, choices, states and conditions.
@@ -930,10 +951,15 @@ Authors' statements stay literal. A proof covers program behavior, never
 the quality of a review.
 Approval shows the role assignments and owners of check agents. Start
 builds fields from the version's inputs and preserves the types of answers.
+A yes/no input starts blank. The first question mark in either script ends
+its label and the rest of the description becomes help text.
 A nonblank number must be a whole decimal integer between −9,007,199,254,740,991
 and 9,007,199,254,740,991 inclusive. Start and assignment drafts stay in
 memory per version while the workflow is open. Closing the form or
-publishing another version keeps them. Success clears the submitted draft.
+publishing another version keeps them. Success clears only the submitted
+draft, preserving later edits and drafts from a different assignment link.
+A failed request belongs to its own form.
+The form closes when the person loses the right to submit.
 The inputs are visible before approval. A new input type uses plain text
 for server validation. Assignments are checked again on each edit. No
 approval can be submitted with an empty candidate list. A pending action
@@ -941,16 +967,22 @@ or verification blocks a second submission immediately.
 Mixed lists mark each promise as proven or unproven. Only a fully proven
 version gets the overall badge. An active workflow opens its approved
 version when the version and approval hashes agree. Archived workflows
-show their state. When a newer version awaits approval, both numbers
-appear in the list. Changing approval affects future runs only. A built
-version can be approved with unproven promises. The approval form counts
+show their state. When a newer version awaits approval, the list names both
+versions and pairs the template number with the approved version.
+Changing approval affects future runs only. A built version can be
+approved with unproven promises. The approval form counts
 and lists them before submission. When the overall proof is false but
 every promise claims proof, both views mark all promises unproven.
 Departments with unknown routing are unavailable. Guild’s independence
 refusal marks the role it identifies and preserves the other choices.
-Command agents appear only for matching
-checks in assignments. A decision for a person needs an active member with
-at least the effective member role.
+An agent that supports commands can fill a role. A fixed reviewer or
+check runner cannot also do the work. A department can fill independent
+roles because different workers claim them. A decision needs an active
+member with at least the effective member role. The judge in a reviewed workflow
+must be a named agent who runs none of the checks. The form checks required
+values, command and report support, connection and permission to start
+for both manual assignments and prepared links. A missing choice or
+conflict appears at the affected role.
 
 The workspace map viewport groups steps by `wave`. Fit respects the same
 20% minimum as manual zoom, including on the work map. On a run, planned
@@ -969,7 +1001,19 @@ when available, and the short ending commit ID with a full copy action.
 Only explicit `timed_out` shows **Stopped at the time limit** on the card,
 in the list and in the dialog. Exit code 124 alone is an ordinary failure.
 A check ordered for a specific commit also needs a matching ending commit
-to pass.
+to pass. Check reports keep their line breaks even on failure. A missing
+or blank report shows the reason for failure when supplied. Work evidence uses
+output descriptions and folds long values. Only HTTPS addresses without
+sign-in details become links. On runs the graph, list and dialog show
+the actual decision. The outline graph shows which choice continues work.
+
+A run with an ending reason explains it and shows any detail as plain text.
+A work limit names the depth, direct children or all descendants when known.
+The stopped run and its work item show open points before earlier merges.
+They keep step, reason, findings, report and commit even on incomplete rows,
+link work keys to their items and flag hidden, omitted or shortened content.
+A full commit ID links to GitHub only when pull request links in work evidence
+identify a single repository on this run. Otherwise the ID remains copyable.
 
 For an open run, the graph, step dialog and step list match each step to
 the Board's open questions by work item and, when present, question ID.
@@ -997,6 +1041,15 @@ The list distinguishes sequence, ordering and use of a
 result even where the graph summarizes a long list of connections. Unknown
 step, state, wait and evidence kinds show their label without enabling actions for them.
 
+Questions preserve single line breaks on the work item and in the dialog.
+A decision lists failed checks on the same result above its text. When
+a plan decision offers another plan, selecting that choice reveals an
+optional note of up to 2,000 characters. A failed answer keeps the note
+visible and sends it again with the same choice even if the graph or version
+fails to reload. Changing the choice leaves the note out of the request.
+When the last plan question omits the return choice, the continuation
+hint remains and the note field stays hidden.
+
 Question dialogs normally give long Markdown text at least 60% of the
 viewport height. The text scrolls independently of the answer controls.
 On short, narrow screens, including when the keyboard opens, the text
@@ -1006,8 +1059,8 @@ the question.
 When a question repeats the work goal exactly, the work page
 shows the text once with the question and keeps any acceptance criteria.
 A closed question offers exact choices as buttons followed by confirmation.
-Other questions allow free text even when suggestions are present. The graph
-and the decision show which answer continues the work when the version and
+Other questions allow free text even when suggestions are present. The outline graph
+and the question show which answer continues the work when the version and
 a unique outline step identify it. The step number takes precedence over
 the name. If either the step item or graph node omits its outline step
 number, their names must match. Without a number, the outline lookup
@@ -1520,6 +1573,10 @@ a new version of the same plan. Show the updated access and require fresh
 confirmations. If an older server rejects the refresh or decline option,
 keep the card open and let the owner try again.
 
+Show each specialist’s instructions and access before their individual
+confirmation. When an edit ends app tracking, replace the review with a
+link to confirm the revised plan in the owner’s private chat.
+
 Require a fresh key or pointer press with the final detail and controls
 visible in a focused, stable window. Losing focus, resizing, moving the
 controls or changing the review cancels the press. A saved approval or
@@ -1940,9 +1997,14 @@ page, offer **Continue now** to a planner only when the server returns
 `can_continue_now: true` for a future queued start or a time pause with
 a paused run. Hide the button if the field is absent or the planned start
 has arrived. The board uses one timer for the nearest start and the minute
-update. After a successful continuation, show the returned item in cached
-lists and detail before refreshing. Keep any newer revision, and keep the
-confirmed change visible if the refresh fails.
+update. When **Continue now** succeeds, a newer revision in the workspace's
+cached work lists, parts or item details takes precedence. In that case
+the response leaves all cached copies alone. Otherwise it updates the
+item and lists before they refresh. If the Board has loaded the new
+status list, the item moves there even when the list is empty. Until
+then, the old list keeps the updated item so its card can appear in the
+new column through a failed refresh. Lists with other filters only
+update existing matches.
 A scheduled time is the earliest possible start. Other holds may
 still apply. A scheduled hold without a start time keeps the short label.
 Show a refusal above the cards so it survives a refresh.

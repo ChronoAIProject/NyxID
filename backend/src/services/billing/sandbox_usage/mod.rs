@@ -83,6 +83,8 @@ impl Config {
 pub(crate) enum Error {
     #[error("invalid Sandbox usage request")]
     Invalid,
+    #[error("Sandbox usage event is dated ahead of the clock")]
+    ProducedInFuture,
     #[error("unsupported Sandbox usage schema")]
     Unsupported,
     #[error("Sandbox usage request exceeds the size limit")]
@@ -109,6 +111,21 @@ pub(crate) enum Error {
     Unavailable,
     #[error("Sandbox usage storage failed")]
     Database(#[from] mongodb::error::Error),
+}
+
+impl Error {
+    /// Another transaction changed the same row first.
+    pub(crate) fn is_write_conflict(&self) -> bool {
+        use mongodb::error::{ErrorKind, WriteFailure};
+        let Self::Database(error) = self else {
+            return false;
+        };
+        match error.kind.as_ref() {
+            ErrorKind::Command(command) => command.code == 112,
+            ErrorKind::Write(WriteFailure::WriteError(write)) => write.code == 112,
+            _ => false,
+        }
+    }
 }
 
 impl From<crate::models::credits::CreditsError> for Error {

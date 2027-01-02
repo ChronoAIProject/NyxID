@@ -25,6 +25,23 @@ function toggle(ids: string[], id: string) {
   return ids.includes(id) ? ids.filter(value => value !== id) : [...ids, id];
 }
 
+export function RoleInstructions({ agent, update, original }: {
+  agent: PlanAgent; update: (agent: PlanAgent) => void; original?: string;
+}) {
+  const text = agent.instructions ?? original ?? "";
+  const scope = useId();
+  return <>
+    <Label className="block">{t("Private instructions for this workspace")}
+      <Textarea className={field} dir="auto" rows={4} value={text} aria-describedby={scope}
+        onChange={e => update({ ...agent, instructions: e.target.value })} />
+    </Label>
+    <p id={scope} className="type-secondary text-muted-foreground">{t("These instructions apply to assigned work and don’t yet cover reviews.")}</p>
+    {Array.from(text).length > 8000 && <p role="alert" className="type-secondary text-ask">
+      {agent.instructions === undefined ? t("Template instructions are too long. Shorten them to 8,000 characters to use them.") : t("Use at most {{limit}} characters.", { limit: 8000 })}
+    </p>}
+  </>;
+}
+
 export function Additions({ agent, inventory, update, problem: issue }: {
   problem?: PlanIssue;
   agent: PlanAgent; inventory: Inventory; update: (a: PlanAgent) => void;
@@ -170,7 +187,7 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
   const prefix = "agents[" + agents.indexOf(agent) + "]";
   const accessIssue = invalid && ["services","skill_ids","machine_ids"].some(key => invalid.path.startsWith(prefix + "." + key)) ? invalid : undefined;
   const source = inventory.agents.find(a => agentKey(a) === agentKey(agent));
-  const resolved = card.agents.find(a => a.ref === agent.ref && a.kind === agent.kind && a.id === agent.id);
+  const resolved = card.agents.find(a => a.ref === agent.ref && a.kind === agent.kind && a.id === (agent.id ?? null));
   const external = agent.kind === "connected" || agent.kind === "cma";
   const role = card.open_roles?.find(r => r.ref === agent.ref);
   const open = vacant(agent, card);
@@ -264,6 +281,11 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
           <Label className="block">{t("Agent job")}<Input className={field} value={agent.job}
             onChange={e => update({ ...agent, job: e.target.value })} /></Label>
           {hint(prefix+".job")}
+          {(agent.kind === "new_specialist" || (agent.kind === "specialist" && !source?.organization && !resolved?.organization)) && <>
+            <RoleInstructions agent={agent} update={update} original={agent.kind === "new_specialist" && (role || resolved?.instructions_too_long)
+              ? card.template?.plan.agents.find(a => a.ref === agent.ref)?.instructions : undefined} />
+            {hint(prefix+".instructions")}
+          </>}
           {!open && card.can_choose_access && agent.kind !== "cma" && <WorkspaceAssignment department={agent.kind !== "connected" && card.can_choose_department} organization={!!source?.organization} nyxbot={agent.kind === "nyxbot"}
             value={agent.access ?? (source?.organization ? "workspace" : "owner")} choose={access => update({ ...agent, access })} />}
           {source?.organization?.restricted_chat && <p>{t("Direct chat is restricted. Sharing can let more people give this agent work in this workspace.")}</p>}

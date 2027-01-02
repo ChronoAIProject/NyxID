@@ -96,7 +96,7 @@ pub(super) async fn result(a: &Access, row: &Link) -> AppResult<Reply> {
     let mut data = json!({"state":ask.state,"passed_on":false});
     movement(&mut data, &ask);
     let answer = match ask.answer {
-        Some(Answer::Question { text }) if ask.state == AskState::Answered => Some(text),
+        Some(Answer::Question { text, .. }) if ask.state == AskState::Answered => Some(text),
         None if matches!(ask.state, AskState::Canceled | AskState::Open) => None,
         _ => return Err(invalid()),
     };

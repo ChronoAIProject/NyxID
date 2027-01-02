@@ -4334,6 +4334,20 @@ async fn cma_submission_tracks_status_after_turn_settlement_and_projects_only_me
         .await
         .unwrap()
         .unwrap();
+    for enabled in [false, true, false] {
+        db.collection::<bson::Document>("downstream_services")
+            .update_one(
+                doc! {"_id":service.catalog_service_id.as_deref().unwrap()},
+                doc! {"$set":{"identity_include_client":enabled}},
+            )
+            .await
+            .unwrap();
+        let current = origins::personal_binding(db, &a.f.owner, &a.service, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current != binding, enabled);
+    }
     for mutation in [
         doc! {"identity_propagation_mode":"headers","identity_include_user_id":true},
         doc! {"custom_user_agent":"another-principal"},

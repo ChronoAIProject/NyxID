@@ -38,6 +38,8 @@ pub struct IdentityInjectionProjection {
     pub identity_include_name: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub identity_include_principal: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub identity_include_client: bool,
     pub identity_jwt_audience: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity_token_issuer: Option<String>,
@@ -147,6 +149,7 @@ pub fn build_projection(
             identity_include_email: service.identity_include_email,
             identity_include_name: service.identity_include_name,
             identity_include_principal: service.identity_include_principal,
+            identity_include_client: service.identity_include_client,
             identity_jwt_audience: service.identity_jwt_audience.clone(),
             identity_token_issuer: service.identity_token_issuer.clone(),
             forward_access_token: service.forward_access_token,
@@ -279,6 +282,7 @@ mod tests {
                 identity_include_email: false,
                 identity_include_name: false,
                 identity_include_principal: false,
+                identity_include_client: false,
                 identity_jwt_audience: None,
                 identity_token_issuer: None,
                 forward_access_token: false,
@@ -480,7 +484,17 @@ mod tests {
         let identity = serde_json::to_value(&p.identity_injection).unwrap();
         assert!(identity.get("identity_include_principal").is_none());
         p.identity_injection.identity_include_principal = true;
-        assert_ne!(digest(&p), before);
+        let principal = (legacy_digest(&p), digest(&p));
+        assert_ne!(principal.1, before);
+        assert_eq!(
+            serde_json::to_string(&p.identity_injection).unwrap(),
+            r#"{"identity_propagation_mode":"none","identity_include_user_id":false,"identity_include_email":false,"identity_include_name":false,"identity_include_principal":true,"identity_jwt_audience":null,"forward_access_token":false,"inject_delegation_token":false,"delegation_token_scope":"llm:proxy","custom_user_agent":null}"#
+        );
+        p.identity_injection.identity_include_client = true;
+        assert_ne!(legacy_digest(&p), principal.0);
+        assert_ne!(digest(&p), principal.1);
+        p.identity_injection.identity_include_client = false;
+        assert_eq!((legacy_digest(&p), digest(&p)), principal);
     }
 
     #[test]

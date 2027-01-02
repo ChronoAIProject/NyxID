@@ -44,6 +44,8 @@ impl IntoResponse for HttpError {
         };
         let (status, reason) = match self.0 {
             Error::Invalid => (StatusCode::BAD_REQUEST, "invalid_request"),
+            // The only refusal that the same bytes can outlive.
+            Error::ProducedInFuture => (StatusCode::BAD_REQUEST, "produced_at_in_future"),
             Error::Unsupported => (StatusCode::UNPROCESSABLE_ENTITY, "unsupported_schema"),
             Error::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "invalid_request"),
             Error::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
@@ -334,6 +336,25 @@ mod standing_tests {
                 standing_principal(Ok(auth.clone())),
                 Err(Error::Forbidden)
             ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_event_dated_ahead_has_a_code_of_its_own() {
+        for (error, code) in [
+            (Error::ProducedInFuture, "produced_at_in_future"),
+            (Error::Invalid, "invalid_request"),
+        ] {
+            let answer = HttpError(error).into_response();
+            assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+            let body = to_bytes(answer.into_body(), 128).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body, serde_json::json!({"error":code}));
         }
     }
 }

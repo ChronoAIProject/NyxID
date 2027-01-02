@@ -90,9 +90,10 @@ export function useRevokeCreditGrant() {
   });
 }
 
-export function useAdminCreditSchedules() {
+export function useAdminCreditSchedules(refetchOnMount: boolean | "always" = true) {
   return useQuery({
     queryKey: [...ADMIN_CREDITS_KEY, "schedules"],
+    refetchOnMount,
     queryFn: async () =>
       creditScheduleListSchema.parse(
         await api.get<unknown>("/admin/credits/schedules"),

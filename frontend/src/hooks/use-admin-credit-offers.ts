@@ -7,20 +7,34 @@ import {
   type AdminOffer,
   type OfferTerms,
 } from "@/schemas/credit-offers";
+import { useCreditOffers } from "./use-credit-offers";
 import { useBillingIdentityRevision } from "./use-wallet-readiness";
 
 const root = "/admin/credits/offers";
 
-export function useOfferPage<T extends { next: string | null }>(
+export function useAdminCreditAccess(canWrite: boolean) {
+  const offers = useCreditOffers(canWrite);
+  const showOffers =
+    canWrite && !offers.isError && offers.data?.enabled === true;
+  return {
+    showOffers,
+    showRefills: showOffers && offers.data?.refills === true,
+    pending: canWrite && offers.isPending,
+  };
+}
+
+export function useAdminCreditPage<T extends { next: string | null }>(
   schema: z.ZodType<T>,
-  id?: string,
+  url = root,
+  poll?: (data: T) => boolean,
 ) {
   const revision = useBillingIdentityRevision();
   const [history, setHistory] = useState<string[]>([]);
   const after = history.at(-1);
-  const url = id ? `${root}/${id}/claims` : root;
   const query = useQuery({
-    queryKey: [root, revision, id, after],
+    queryKey: [url, revision, "page", after],
+    refetchInterval: ({ state }) =>
+      !state.error && state.data && poll?.(state.data) ? 5000 : false,
     queryFn: async () =>
       schema.parse(await api.get(after ? `${url}?after=${after}` : url)),
     staleTime: 0,

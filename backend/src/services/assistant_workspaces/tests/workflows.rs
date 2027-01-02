@@ -264,16 +264,23 @@ async fn built_in_directory_publishing_and_run_reads_use_the_person_and_exact_pa
         "gives":[{"name":"link","type":"url","required":true},{"name":"commit","type":"commit","required":true}]}]);
     builtin["outline"]["states"] =
         json!([{"number":1,"name":"Writing","phase":"Building","steps":[1],"next":[]}]);
-    let library = json!({"items":[{"key":"a-b_2","name":"Check","version":builtin}]});
+    builtin["outline"]["reviewed"] =
+        json!({"replans":2,"repairs":3,"vote_input":"vote","replan_choice":"Plan again"});
+    builtin["outline"]["steps"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"number":2,"name":"Test","kind":"check","run":"test","report":true}));
+    let library =
+        json!({"items":[{"key":"a-b_2","replaces":"earlier","name":"Check","version":builtin}]});
     let hash = "ab".repeat(32);
     let head = json!({"number":1,"hash":hash});
-    let run = json!({"work_item_id":ITEM,"contract_id":ID,"version":1,"hash":hash,"head":head,"state":"running",
-        "steps":{"ordered":1,"open":1,"limit":2},"started_by":{"type":"member","id":MEMBER},"started_at":AT});
+    let run = json!({"work_item_id":ITEM,"contract_id":ID,"version":1,"hash":hash,"head":head,"state":"stopped","ended":{"reason":"work_limit","limit":"depth","detail":"No room"},
+        "steps":{"ordered":1,"open":0,"limit":2},"started_by":{"type":"member","id":MEMBER},"started_at":AT});
     let graph = json!({"contract":{"name":"Check","hash":hash,"id":ID,"version":2},
         "run":{"work_item_id":ITEM,"state":"running","head":1},"partial":false,"edges":[],
         "nodes":[{"id":"1","number":1,"step":3,"version":1,"wave":1,"name":"Test","kind":"check",
             "state":"done","outcome":"failed","evidence":{"kind":"check","command":"test",
-            "exit_code":124,"timed_out":true,"passed":false,"duration_ms":100,
+            "report":"Timeout","reason":"Expired","exit_code":124,"timed_out":true,"passed":false,"duration_ms":100,
             "argv_sha256":hash,"output_bytes":0,"output_sha256":hash}}]});
     let verification = json!({"ok":true,"head":head,"entries":[{"number":1,"result":"follows"}]});
     for (resource, view, reply) in [
@@ -317,6 +324,9 @@ async fn built_in_directory_publishing_and_run_reads_use_the_person_and_exact_pa
             assert!(result["items"][0]["version"].get("source").is_none());
             assert_eq!(result["items"][0]["key"], "a-b_2");
             let outline = &result["items"][0]["version"]["outline"];
+            assert_eq!(result["items"][0]["replaces"], "earlier");
+            assert_eq!(outline["reviewed"], builtin["outline"]["reviewed"]);
+            assert_eq!(outline["steps"][1]["report"], true);
             assert_eq!(outline["states"][0]["phase"], "Building");
             assert_eq!(
                 outline["steps"][0]["gives"],
@@ -402,19 +412,23 @@ fn only_page_owned_workflow_fields_are_accepted() {
 async fn the_roster_only_projects_valid_command_capabilities_and_effective_roles() {
     let server = MockServer::start().await;
     let (state, auth) = fixture(&server.uri()).await;
-    enable(&state, &auth).await;
     let person = Person::authenticated(&auth).unwrap();
     let agent = json!({"id":AGENT, "runtime_id":"rtm_00000000000000000000000001",
         "name":"Runner","owner":{"type":"member","id":MEMBER},"access":"owner","state":"active",
-        "enabled":true,"supports":["commands","other"],"capabilities":["other","command:test-1","command:bad value","command:",format!("command:{}", "a".repeat(57))]});
+        "enabled":true,"supports":["commands","other","check_reports","expected_values"],"capabilities":["other","command:test-1","command:bad value","command:",format!("command:{}", "a".repeat(57))]});
     let member = json!({"id":MEMBER,"display_name":"Reader","active":true,"effective_role":"viewer","role":"admin"});
     for (view, row) in [("members", member), ("agents", agent)] {
         Mock::given(method("GET"))
             .and(path(format!("/v1/workspaces/{WS}/{view}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[row]})))
-            .expect(1)
+            .expect(if view == "agents" { 2 } else { 1 })
             .mount(&server)
             .await;
+        if view == "agents" {
+            let result = read(&state, person, query("view=agents")).await.unwrap();
+            assert_eq!(result["items"][0]["supports"], json!(["commands"]));
+            enable(&state, &auth).await;
+        }
         let result = read(&state, person, query(&format!("view={view}")))
             .await
             .unwrap();
@@ -423,7 +437,10 @@ async fn the_roster_only_projects_valid_command_capabilities_and_effective_roles
             assert_eq!(item["effective_role"], "viewer");
             assert!(item.get("role").is_none());
         } else {
-            assert_eq!(item["supports"], json!(["commands"]));
+            assert_eq!(
+                item["supports"],
+                json!(["commands", "check_reports", "expected_values"])
+            );
             assert_eq!(item["capabilities"], json!(["command:test-1"]));
         }
     }
@@ -460,4 +477,75 @@ async fn unknown_step_and_evidence_keep_their_labels_without_new_payloads() {
     assert_eq!(row["state"], "future_state");
     assert_eq!(row["waits_for"], "future_reason");
     assert_eq!(row["evidence"], json!({"kind":"future_evidence"}));
+}
+
+#[tokio::test]
+async fn stopped_workflow_shows_only_public_result_fields_even_with_bad_rows() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let item = json!({"id":ITEM,"key":"P-1","title":"Title","goal":"Goal","status":"completed",
+        "originator":MEMBER,"holds":[],"blocked_by":[],"acceptance_criteria":[],
+        "contract":{"contract_id":ID,"version":1,"hash":"ab".repeat(32),"state":"stopped","head":2},
+        "result":{"summary":"Stopped","output":{"other":"private","partial":true,"omitted":1,
+            "open_points":[{"step":"Test","reason":"Failed","order":2,"key":"P-2","work_item_id":ITEM,
+                "cut":true,"report":"Evidence","findings":45,"commit":"abc","log":"private","item":"private","run_id":"private"},{}],
+            "merges":[{"findings":"Merged","commit":"def"}]}}});
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/workspaces/{WS}/work-items/{ITEM}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(item))
+        .mount(&server)
+        .await;
+    let view = || query(&format!("view=item&item={ITEM}"));
+    assert_eq!(
+        read(&state, person, view()).await.unwrap()["result"],
+        json!({"summary":"Stopped"})
+    );
+    enable(&state, &auth).await;
+    assert_eq!(
+        read(&state, person, view()).await.unwrap()["result"],
+        json!({"summary":"Stopped","partial":true,"omitted":1,
+            "open_points":[{"step":"Test","reason":"Failed","order":2,"key":"P-2","work_item_id":ITEM,
+                "cut":true,"report":"Evidence","commit":"abc"},{}],"merges":[{"findings":"Merged","commit":"def"}]})
+    );
+}
+
+#[tokio::test]
+async fn plan_answer_sends_only_a_nonempty_note_and_preserves_the_refusal_path() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    enable(&state, &auth).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let action = |note: &str| {
+        request_change(
+            json!({"kind":"answer","ask":ASK,"text":"Plan again","note":note}),
+            Uuid::new_v4(),
+        )
+    };
+    assert!(matches!(
+        change(&state, person, action(&"a".repeat(2001))).await,
+        Err(Error::Invalid)
+    ));
+    for note in ["", "Try another plan"] {
+        let mut answer = json!({"kind":"question","text":"Plan again"});
+        if !note.is_empty() {
+            answer["note"] = json!(note);
+        }
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/workspaces/{WS}/asks/{ASK}/answer")))
+            .and(body_json(json!({"answer":answer})))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        change(&state, person, action(note)).await.unwrap();
+    }
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(422).set_body_json(json!({
+            "code":"invalid","errors":[{"field":"/answer/note","message":"private"}]
+        })))
+        .mount(&server)
+        .await;
+    assert!(matches!(change(&state, person, action("New note")).await,
+        Err(Error::RequestBody {path,..}) if path == "/answer/note"));
 }

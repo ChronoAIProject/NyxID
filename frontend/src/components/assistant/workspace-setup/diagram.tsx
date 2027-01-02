@@ -37,6 +37,7 @@ export function Diagram({ card, review }: { card: Proposal; review: (ref: string
             {label && <span className={`shrink-0 rounded-md px-1 type-group-label ${mode ? "bg-quiet" : ""} ${row.ready ? "text-text-tertiary" : "text-ask"}`}>{label}</span>}
           </span>
           <span className={`block type-secondary text-muted-foreground ${outline ? "" : "truncate"}`} title={agent.task}>{agent.task}</span>
+          {row.instructions_too_long && <span className="block type-secondary text-ask">{t("Template instructions are too long. Shorten them to 8,000 characters to use them.")}</span>}
           {also && <span className={`block type-secondary text-text-tertiary ${outline ? "" : "truncate"}`} title={also}>{t("Also in {{name}}", { name: also })}</span>}
         </span>
         {card.confirmed_agents.includes(agent.id)
@@ -87,7 +88,9 @@ function differences(card: Proposal, previous?: Proposal) {
         else if (old.kind !== agent.kind) agents.push(t("{{name}} changed from {{from}} to {{to}}", {
           name: agent.name, from: kindName(old.kind), to: kindName(agent.kind),
         }));
-        else if (JSON.stringify(old) !== JSON.stringify(agent)) agents.push(t("Updated {{name}}", { name: agent.name }));
+        else if (JSON.stringify(old) !== JSON.stringify(agent) ||
+          previous.plan.agents.find(a => a.ref === agent.ref)?.instructions !== card.plan.agents.find(a => a.ref === agent.ref)?.instructions)
+          agents.push(t("Updated {{name}}", { name: agent.name }));
       }
       for (const old of before.values()) agents.push(t("Removed {{name}}", { name: old.name }));
       if (agents.length) { changes.push(...agents); continue; }

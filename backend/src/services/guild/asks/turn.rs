@@ -57,7 +57,9 @@ pub(super) fn parse(input: &context::Input, text: &str) -> Result<Answer, Reason
                 note: String::new(),
             })
         }
-        (Kind::Question, Choice::Question { text }) if safe(&text) => Ok(Answer::Question { text }),
+        (Kind::Question, Choice::Question { text }) if safe(&text) => {
+            Ok(Answer::Question { text, note: None })
+        }
         (Kind::Review, Choice::Review { verdict, feedback })
             if matches!(verdict, Verdict::Approve | Verdict::RequestChanges) =>
         {

@@ -124,6 +124,7 @@ pub(super) fn confirm(card: &Value, agent: &str) -> Request {
         version: card["version"].as_i64().unwrap(),
         digest: card["digest"].as_str().unwrap().into(),
         agent_ref: agent.into(),
+        confirm_instructions: false,
         access: None,
     })
 }
@@ -1052,7 +1053,8 @@ async fn workspace_setup_only_selected_live_operations_enter_a_grant() {
     let (f, person) = fixture().await;
     let db = &f.state.db;
     set_agent_operation_scopes_enabled(db, &f.owner, true).await;
-    let catalog = crate::test_utils::test_auto_connected_catalog_service();
+    let mut catalog = crate::test_utils::test_auto_connected_catalog_service();
+    catalog.identity_include_principal = true;
     db.collection::<crate::models::downstream_service::DownstreamService>(
         crate::models::downstream_service::COLLECTION_NAME,
     )
@@ -1090,6 +1092,19 @@ async fn workspace_setup_only_selected_live_operations_enter_a_grant() {
     assert_eq!(grant["operations"].as_array().unwrap().len(), 1);
     assert_eq!(grant["operations"][0]["id"], read.id);
     assert_eq!(grant["operations"][0]["method"], "GET");
+    for enabled in [false, true, false] {
+        db.collection::<Document>(crate::models::downstream_service::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id": &catalog.id},
+                doc! {"$set":{"identity_include_client":enabled}},
+            )
+            .await
+            .unwrap();
+        let current = human(&f.state, person, id, Request::Read(None))
+            .await
+            .unwrap();
+        assert_eq!(current["needs_review"], enabled);
+    }
     endpoints
         .update_one(doc! {"_id":&read.id}, doc! {"$set":{"is_active":false}})
         .await
@@ -1782,9 +1797,54 @@ async fn organization_setup() -> (
 }
 
 #[test]
+fn workspace_role_instructions_are_private_multiline_plan_text() {
+    let mut team = plan("agent");
+    let baseline: Plan = serde_json::from_value(team.clone()).unwrap();
+    let before = json!(baseline);
+    assert!(before["agents"][1].get("instructions").is_none());
+    assert_eq!(
+        crate::services::assistant_continuation::canonical_digest(&before),
+        "4d93690c4d4e96c72f2d3330abc83d8b53827bce5dd5d2b10a2e4467ccda10da"
+    );
+    for kind in ["nyxbot", "connected", "cma"] {
+        let mut invalid = team.clone();
+        invalid["agents"][1]["kind"] = json!(kind);
+        invalid["agents"][1]["instructions"] = json!("Read the checklist.");
+        let plan: Plan = serde_json::from_value(invalid).unwrap();
+        assert_eq!(
+            plan.validate(false),
+            Err(schema::issue(
+                "agents[1].instructions",
+                "unsupported_settings"
+            ))
+        );
+    }
+    for count in [0, 8000, 8001] {
+        team["agents"][1]["instructions"] = json!("文".repeat(count));
+        let candidate: Plan = serde_json::from_value(team.clone()).unwrap();
+        assert_eq!(candidate.validate(false).is_ok(), count == 8000);
+    }
+    let problem = plans::diagnostic("agents[1].instructions", "invalid_value");
+    assert_eq!(problem["problems"][0]["expected"]["maxLength"], 8000);
+    assert!(problem["problems"][0]["fix"].is_string());
+    team["agents"][1]["instructions"] = json!("Check facts.\nList sources.");
+    let with_text: Plan = serde_json::from_value(team).unwrap();
+    with_text.validate(false).unwrap();
+    assert_eq!(
+        json!(with_text)["agents"][1]["instructions"],
+        "Check facts.\nList sources."
+    );
+    assert_ne!(
+        crate::services::assistant_continuation::canonical_digest(&before),
+        crate::services::assistant_continuation::canonical_digest(&json!(with_text))
+    );
+}
+
+#[test]
 fn a_new_plan_shows_all_its_text_and_an_approved_one_keeps_its_rule() {
     let check = |field: &str, text: &str, human: bool| {
         let mut team = plan("agent");
+        team["agents"][1]["instructions"] = json!("Check facts");
         team["departments"][0]["instructions"] = json!("");
         *team.pointer_mut(field).unwrap() = json!(text);
         serde_json::from_value::<Plan>(team)
@@ -1796,6 +1856,7 @@ fn a_new_plan_shows_all_its_text_and_an_approved_one_keeps_its_rule() {
         ("/name", "name"),
         ("/goal", "goal"),
         ("/agents/1/job", "agents[1].job"),
+        ("/agents/1/instructions", "agents[1].instructions"),
         ("/departments/0/name", "departments[0].name"),
         ("/departments/0/instructions", "departments[0].instructions"),
     ] {
@@ -2009,6 +2070,21 @@ async fn workspace_organization_drafts_bind_the_reviewed_specialist_without_edit
         .is_err()
     );
     p["organization_id"] = json!(org);
+    let mut invalid = p.clone();
+    invalid["agents"][1]["instructions"] = json!("Private checklist");
+    assert_eq!(
+        Box::pin(propose(
+            &f.state,
+            &f.chat,
+            "draft_workspace",
+            &json!({"plan":invalid})
+        ))
+        .await,
+        Err(schema::issue(
+            "agents[1].instructions",
+            "unsupported_settings"
+        ))
+    );
     let record = Box::pin(propose(
         &f.state,
         &f.chat,

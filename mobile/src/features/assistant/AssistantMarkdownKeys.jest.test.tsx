@@ -1,6 +1,7 @@
 import { longMarkdownPrefix, longMarkdownTail, markdownAppendCases } from "../../../../shared/assistantStreamingFixtures";
 import { fireEvent, render, screen } from "@testing-library/react-native";
 import { AssistantMarkdownBody } from "./AssistantMarkdownBody";
+import * as env from "../../lib/env";
 
 jest.mock("../../lib/api/connectLinksApi", () => ({ connectLinksApi: {} }));
 
@@ -43,6 +44,36 @@ it("keeps the mounted heading and nested list text when a streamed paragraph gro
   expect(screen.getByText("Working through the list.") === liveParagraph).toBe(
     true,
   );
+});
+
+it("opens only a complete recognized NyxID page in inline code", async () => {
+  const origin = "https://app.example.test";
+  const origins = jest.spyOn(env, "firstPartyFrontendUrls").mockReturnValue([origin]);
+  const page = `${origin}/assistant?panel=settings`;
+  const setup = "/channel-bots/connect/demo?label=Helper";
+  const onLinkPress = jest.fn(() => false);
+  const text = [
+    `\`${page}\``,
+    `\`${setup}\``,
+    "\`https://example.com/assistant?panel=settings\`",
+    `\`${origin}/api/v1/webhooks/example\``,
+    `\`open ${page}\``,
+    `\`${origin}/channel-bots/connect/demo?label=Helper more text\``,
+    `[\`${page}\`](https://example.com/help)`,
+    `\`\`\`\n${page}\n\`\`\``,
+    `\`\`\`text\n${page}\n\`\`\``,
+  ].join("\n\n");
+  try {
+    await render(<AssistantMarkdownBody text={text} onLinkPress={onLinkPress} />);
+    const links = screen.getAllByRole("link");
+    expect(links).toHaveLength(3);
+    for (const link of links) await fireEvent.press(link);
+    expect(onLinkPress.mock.calls).toEqual([
+      [page], [origin + setup], ["https://example.com/help"],
+    ]);
+  } finally {
+    origins.mockRestore();
+  }
 });
 
 it("turns an earlier reference into a working link when its definition arrives", async () => {

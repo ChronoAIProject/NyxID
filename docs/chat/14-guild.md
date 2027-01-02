@@ -104,6 +104,17 @@ and sends no acting run. Approval and revocation require a person with
 administrator access and are naturally idempotent. The service enforces the
 current rights. No source files cross the browser boundary.
 
+The library can link a template to its predecessor with `replaces`.
+Publishing a later built-in on the same workflow returns a new workspace
+version number. It leaves approval and running work in place. The page
+counts template versions separately, following the links from the first
+entry. The version hash identifies an exact template match.
+
+The directory reads approved check assignments and agent names for visible
+workflows. Recent runs omit check agents and a run names only those on its
+own graph. Workflow and run details reuse the directory to distinguish
+same-name copies by ID. The roster exposes support for expected values
+and check reports in `supports` only with the workflows flag.
 On a workflow version or run, the page loads the people, agents and
 departments for assignments, rules and the graph. It follows cursors one
 page at a time, up to ten pages per list. For a repeated ID the highest
@@ -145,10 +156,24 @@ A shared copy needs its own build in the destination workspace. Approval
 binds the exact version hash to roles and checks. Guild decides whether
 the assignments are independent. On a 409 `not_independent` the workspace
 route passes through a validated role pointer, omitting Guild’s message.
-People making a decision must be active members or higher. Command agents
-need both `commands` in `supports` and the exact `command:<name>` capability.
-They cannot fill ordinary roles or appear in routing choices or the
-coordinator’s roster. Closed questions require one exact choice.
+People making a decision must be active members or higher. A review or
+work step with required outputs needs an agent with `expected_values`
+when assigned to an agent. Every check needs that support, `commands`
+and the exact `command:<name>` capability. A check with `report: true`
+also requires `check_reports`. A disconnected agent or an agent refused by
+`may_start` cannot take the assignment. Approval requests `may_start_for=new`
+on every agent page. In a reviewed workflow, the review
+in the Judging phase requires one agent who runs none of the checks.
+Agents with command support can also fill workflow roles. Fixed reviewers
+and check runners cannot do the work. A department can supply independent roles
+because Guild checks workers when they claim each step. Command agents
+stay out of ordinary task routing and the coordinator’s roster.
+Closed questions require one exact choice.
+For a plan decision, only the exact `reviewed.replan_choice` offers an
+optional note to the planner. The workspace sends 1 to 2,000 characters
+in `answer.note`, omits blank notes and preserves the field path for a
+refusal. Other answer paths omit the field.
+Everyone who can read the answered question sees the note.
 When a question omits `closed` or sets it to false, the person can answer
 in their own words even if the question suggests choices.
 Private chat uses the existing confirmed answer path. A person-only
@@ -173,9 +198,19 @@ the original outcome and the replacement node ID in `replaced_by`.
 The outline preserves each state's optional library `phase` and each step's
 `gives`, including URL and commit fields. Check evidence can include
 `timed_out`, the command and arguments hash (`argv_sha256`) and the raw byte
-count (`output_bytes`) alongside the raw output hash. A mismatched graph
-or verification cannot describe the current run. History preserves unknown
-kind names and object bodies, including fields added by later services. Erasure leaves the hash and
+count (`output_bytes`) alongside the raw output hash. Check evidence also
+preserves a report or reason on failure. A run can identify its ending
+with `ended.reason`, `detail` and, for a work limit, `limit` (depth,
+children or descendants). For a stopped contract item, the detail read
+exposes `open_points`, earlier `merges`, `partial` and `omitted` beside
+the named result values when the workflows flag is enabled. Only step,
+order, key, work item ID, reason, findings, cut, report and commit can
+appear on a row. Invalid fields drop individually. Internal paths, run IDs
+and unrelated output stay hidden. A mismatched graph
+or verification cannot describe the current run.
+Run history includes step evidence and requires the same access as the run.
+History preserves unknown kind names and object bodies, including fields
+added by later services. Erasure leaves the hash and
 `erased` marker without the body. Verification comes from the service.
 The page checks coverage and the current head before reporting a match.
 
@@ -1669,9 +1704,10 @@ In `nyxid__draft_workspace`, set the requested fields on each hire in
 `plan.agents`. For “only I may give it work”, use `access: "owner"`.
 The other choices are `department` and `workspace` (default). Set `tools` to
 `off` (receive work only, the default), `read` or `read_and_create`.
-The person can change either choice with **Edit access** before confirming
-the team in one click. The owner pays for the work. Seal the reviewed
-assignment and tools with the plan.
+The person can change either choice with **Edit access** before confirming.
+Offer one click for the team only if the plan has no private instructions.
+The owner pays for the work. Seal the reviewed assignment and tools with
+the plan.
 When preparing and saving a hire, check support for the requested choices
 alongside hire support. Each step reads fresh replica and activation records
 once for these checks, including when only the assignment scope was proposed.
@@ -1681,7 +1717,8 @@ for each department specialist with the same `ref`, even after a rename or
 change of duties. Omit both fields in `nyxid__revise_workspace`. The owner reviews
 the choices again on the revised card. An edit cannot silently drop a tool choice.
 Changing access or tools alone keeps the receipt for the same ordered
-identities, duties and destinations.
+identities, duties and destinations. Editing private instructions ends app
+tracking of the revised plan.
 Declining records a stopped receipt. A return link stays in the sealed
 review and requires the active submitting client's exact registered URI
 both at submission and when the person chooses to return.
@@ -1756,10 +1793,11 @@ the agent, its shares and its grants unchanged. If the candidate becomes
 disabled or archived, the person can decline the draft but cannot confirm
 it. A connected app can propose only department hires here.
 
-The signed-in person confirms the team and appointment together. Pin the
-workspace revision, incumbent ID and any displayed name in the sealed
-review. Recheck membership, role, destination and the reviewed registration
-before applying. For personal specialists wait for the share to become
+Without private role instructions the signed-in person confirms the team
+and appointment together. Pin the workspace revision, incumbent ID and
+any displayed name in the sealed review. Recheck membership, role,
+destination and the reviewed registration before applying. For personal
+specialists wait for the share to become
 active with `read_and_create`. Appoint the exact agent with the reviewed
 revision and acknowledgement of full workspace visibility. The worker
 checks permission to start new work before writing the appointment.
@@ -1792,6 +1830,22 @@ jobs exceeding 240 characters require fleet support for
 step. A loss of support blocks dispatch and uses the normal temporary
 retry window. If it persists, resume the paused job after support returns.
 Starting the goal sends only `goal` as the work request.
+
+A plan can include `agents[].instructions` for a new specialist or an
+existing personal specialist. Apply the department text rules with a
+limit of 1–8,000 characters and the stricter visibility check for apps
+and agents. Require `assistant:workspace-role-instructions-v1` across
+serving replicas. The owner reviews the complete text in the version
+bound by the digest and confirms each agent separately, including hires.
+Keep it out of the app receipt, agent profile and public share description.
+
+Seal the text and its digest in `workspace_templates` under phase
+`role_instructions`. Key revisions by owner, agent, workspace and the
+share generation at consent. Commit the row with the share and setup
+receipt. Clearing the text records an empty revision. Earlier runs keep
+their original revision until the share ends. Ending a share also clears
+the instructions kept with its request. Account erasure removes all rows.
+Export includes template metadata only.
 
 The team contains 1–32 agents. An existing specialist from the organization
 that owns the workspace may join that team's proposal. An unavailable
@@ -2034,6 +2088,19 @@ up to 16. Use creates an independent snapshot with empty roles.
 Skip unfilled roles at creation. Defer departments with an unfilled lead
 and preserve their intended membership in the private role list. Computer
 roles require computers. Offer new specialists only for other roles.
+
+On a page or chat revision, match the role by `ref` to the previous sealed
+vacancy. A separate hire matches the saved vacancy by reference, job and
+department, or by reference and job for a vacant coordinator. Only a newly
+selected `new_specialist` inherits omitted instructions. Check each draft
+and revision, including corrections to the job or department. The draft
+and revision tools list the matching refs in `saved_instructions_offered`
+without returning the text. Omit `instructions` to keep the offer on a
+later revision. An owner's edit or clear takes precedence. The owner
+reviews the full text before confirming access. Leave
+text over 8,000 characters unapplied and offer it in the editor for
+shortening. Vacancies saved without text have no default.
+
 All agent choices, services, machine access and sharing decisions belong
 to the person in ordinary setup. Changing or deleting a template never
 changes the resulting drafts or workspaces.
@@ -3458,6 +3525,20 @@ false. Omit the note for event turns, follow-ups, parts and other creators.
 Goal text never supplies this fact. The note grants no permissions and
 does not replace an approval.
 
+For a personal specialist, include the reviewed private instructions in
+`work.role_guidance` beside `department_guidance`. Use the revision for
+the run's original share across resumes, automatic repeats, corrections and
+child results. If the share ends and the owner shares the same specialist
+again, a new claim uses the new share's instructions. This text applies
+only to that agent's work in that workspace.
+Private chats and other workspaces do not receive it. Both kinds of
+guidance are subject to NyxID rules and grant no service, operation, tool
+or spending authority.
+Omit private role text from the stored conversation event. Count the
+complete escaped text, heading and separators toward the 96 KiB input
+limit before shortening child results or omitting a previous answer from
+a correction. Fail an oversized input without truncating the instructions.
+
 From the claim briefing, include answered questions, reviews, routing and
 decisions for the held item in answer order, newest last. Quote the answer
 and identify the actual respondent in the same JSON as colleague messages.
@@ -4387,18 +4468,34 @@ rows. A workspace-wide read scans up to five pages of 200 items and pages
 the displayed rows within that scan. Keep the highest revision of each
 item. A partial scan, search or restricted view cannot prove absence.
 Follow `next_cursor` for more. Before applying an offset to a fresh scan,
-check that the ordered IDs and revisions still match. If they changed,
-ask the caller to read again without a cursor. If a later work read fails
-after the scan has found rows, return those rows with `partial` and
-`details_incomplete`. Continue at the failed read after the available rows.
-An access refusal or a failed read with no rows still fails the request.
+check the ordered IDs and revisions of just the rows already shown. A
+change there requires a fresh read without a cursor. Later rows can change
+or become available as the caller pages through the list. If a later work
+read fails, return the available rows with `partial` and `details_incomplete`.
+The cursor keeps the scan's starting point and a digest of the rows
+already shown, even when the page uses every available row. On recovery,
+repeat the scan and check those rows before continuing. An access refusal
+or a failed read with no new rows still fails the request. An empty
+service page that repeats its cursor ends the scan with incomplete
+details. A cursor can still lead to rows already found in that scan.
 
-Count the rows with their wait facts as quoted JSON text. Use the same
-8 KiB row budget as the agent list. A shorter page keeps a `next_cursor`
-for the first row left out. The full quoted answer, including the cursor
-and trust notice, stays below 10,000 bytes. Shorten `stuck_keys` before
-removing optional notes. Keep the work key, status and `wait` on each open
-row. Report omitted details with `partial` and `details_incomplete`.
+Count the quoted JSON for `waiting_for_you` and the other fixed fields
+before fitting rows and their wait facts into the 8 KiB budget. Show at
+least one row when work is available. A shorter page keeps a `next_cursor`
+for the first row left out. The quoted answer, including the cursor and
+trust notice, stays below 10,000 bytes. Shorten `stuck_keys` before removing
+optional notes. Keep the work key, status and `wait` on each open row. If
+the first question still needs more space, shorten its text and choices
+while keeping the choice count, `ask_id`, `item` and `answer_url`. Whenever
+the question or any choices are shortened, a `warning` beside `answer_url`
+directs the reader to the full question before answering. Report omitted
+details with `partial` and `details_incomplete`.
+
+Outside a held run, the agent list uses service order to select each page,
+then sorts that page by availability. An agent who goes offline but stays
+eligible keeps the same place relative to the cursor. Agent offsets are
+bound to the ordering they use. A cursor for a different order requires
+a fresh agent list. Held runs continue by agent ID.
 
 The private member view requests `may_start_for=new` on team and roster
 reads. An organization-owned coordinator omits that question. For an agent

@@ -304,9 +304,10 @@ pub(in crate::services::guild) async fn attach(
     run: &Run,
     directory: &Directory,
     text: &mut String,
+    budget: usize,
 ) -> AppResult<Vec<CommentHead>> {
     let mut result = snapshot(run, directory, None, false).await?;
-    let room = limits::MAX_INPUT_BYTES.saturating_sub(text.len() + 1);
+    let room = budget.saturating_sub(text.len() + 1);
     if let Some(data) = result.render(room) {
         text.insert_str(0, &format!("{data}\n"));
     }

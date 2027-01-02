@@ -14,16 +14,18 @@ const listKey = ["credit-offers"] as const;
 export function useCreditOffers(enabled = true) {
   const revision = useBillingIdentityRevision();
   const loading = useAuthStore((s) => s.isLoading);
-  return useQuery({
+  const query = useQuery({
     queryKey: [...listKey, revision],
     enabled: enabled && !loading,
     retry: false,
     staleTime: 0,
     gcTime: 0,
     refetchOnWindowFocus: false,
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       try {
-        return offerListSchema.parse(await api.get("/billing/offers"));
+        return offerListSchema.parse(
+          await api.get("/billing/offers", { signal }),
+        );
       } catch (error) {
         if (error instanceof ApiError && error.status === 404)
           return { enabled: false, refills: false, items: [] };
@@ -31,6 +33,13 @@ export function useCreditOffers(enabled = true) {
       }
     },
   });
+  const pending = query.isPending || !query.isFetchedAfterMount;
+  return {
+    data:
+      !pending && query.isEnabled && query.isSuccess ? query.data : undefined,
+    isPending: pending,
+    isError: query.isError,
+  };
 }
 
 export function offerErrorReason(error: unknown) {

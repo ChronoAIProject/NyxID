@@ -71,6 +71,7 @@ export function summary(key?: string, v?: Version) {
   switch (key) {
     case "write-a-text":
     case "write_text": return t("Draft a text, review each revision and ask a person to approve the result.");
+    case "chrono-harness-engineering-v2":
     case "chrono-harness-engineering": return t("Plan, build, test, review and merge a change, then confirm it where it runs.");
     default: return v?.outline.steps[0]
       ? t("Starts with {{step}}, then moves to the next step automatically.", { step: isolate(v.outline.steps[0].name) })
@@ -85,6 +86,48 @@ export function labels(template?: boolean) {
 // Translate only known, exact sentences. Never interpret server strings as i18n keys.
 export function words(value: string) {
   switch (value) {
+    case "Show me the plan before building starts? Choose Yes to build it, request another plan or stop after the independent review.": return t("Show me the plan before building starts? Choose Yes to build it, request another plan or stop after the independent review.");
+    case "Ask me before every merge? With Yes, you decide on each commit. With No, two checks determine whether you or a judge must decide.": return t("Ask me before every merge? With Yes, you decide on each commit. With No, two checks determine whether you or a judge must decide.");
+    case "May a judge decide on other risks? Possible data deletion always comes to you, even when a check cannot tell. With Yes, a stuck run stops and returns the open points to whoever started it.": return t("May a judge decide on other risks? Possible data deletion always comes to you, even when a check cannot tell. With Yes, a stuck run stops and returns the open points to whoever started it.");
+    case "Explain the cause or goal, what must stay true, what you will prove, what you will only test and what you assume. Give one observation that would show the plan is wrong. Change nothing.": return t("Explain the cause or goal, what must stay true, what you will prove, what you will only test and what you assume. Give one observation that would show the plan is wrong. Change nothing.");
+    case "challenger": return t("challenger");
+    case "Try to disprove the plan with concrete counterexamples. Trace an input, a different order of events or an old record. Report what breaks. Approve only a plan that survives.": return t("Try to disprove the plan with concrete counterexamples. Trace an input, a different order of events or an old record. Report what breaks. Approve only a plan that survives.");
+    case "Build from the accepted plan. Return the change, its commit and the evidence for it. In a repair, address all findings of the round together and show what changed.": return t("Build from the accepted plan. Return the change, its commit and the evidence for it. In a repair, address all findings of the round together and show what changed.");
+    case "Check the change against the goal, the accepted plan and the documents. Does the evidence hold? Give specific findings. After a repair, confirm the difference.": return t("Check the change against the goal, the accepted plan and the documents. Does the evidence hold? Give specific findings. After a repair, confirm the difference.");
+    case "breaker": return t("breaker");
+    case "Find an input, an order of events, a second server, an old stored record or a lost answer that breaks the change. Give a concrete example. After a repair, confirm the difference.": return t("Find an input, an order of events, a second server, an old stored record or a lost answer that breaks the change. Give a concrete example. After a repair, confirm the difference.");
+    case "When asked, decide whether to build the plan or request another one. Decide on the exact commit before a merge. If the run gets stuck, you may be asked who takes over.": return t("When asked, decide whether to build the plan or request another one. Decide on the exact commit before a merge. If the run gets stuck, you may be asked who takes over.");
+    case "Use the merged change on the test system as a person would, from the first click to the result. Say whether it meets the goal and report what goes wrong.": return t("Use the merged change on the test system as a person would, from the first click to the result. Say whether it meets the goal and report what goes wrong.");
+    case "judge": return t("judge");
+    case "Read the accepted plan, the exact commit, both reviews and both risk reports. Explain whether the remaining risk is acceptable. Approve only this commit. A refusal stops the run.": return t("Read the accepted plan, the exact commit, both reviews and both risk reports. Explain whether the remaining risk is acceptable. Approve only this commit. A refusal stops the run.");
+    case "The cause or goal and the proposed change.": return t("The cause or goal and the proposed change.");
+    case "What must stay true throughout the change.": return t("What must stay true throughout the change.");
+    case "What the proofs will establish.": return t("What the proofs will establish.");
+    case "What the tests alone will cover.": return t("What the tests alone will cover.");
+    case "What the proofs and tests will have to assume.": return t("What the proofs and tests will have to assume.");
+    case "One observation that would show the plan is wrong.": return t("One observation that would show the plan is wrong.");
+    case "Challenge the plan": return t("Challenge the plan");
+    case "Which test or proof failed before the change and how.": return t("Which test or proof failed before the change and how.");
+    case "What is now proven, what is only tested and what remains an assumption.": return t("What is now proven, what is only tested and what remains an assumption.");
+    case "Run proofs and check their counterexamples": return t("Run proofs and check their counterexamples");
+    case "Check repository rules": return t("Check repository rules");
+    case "Try to break the change": return t("Try to break the change");
+    case "Check the risks of merging this commit": return t("Check the risks of merging this commit");
+    case "Run all tests on the merged commit": return t("Run all tests on the merged commit");
+    case "Shall we build this plan?": return t("Shall we build this plan?");
+    case "Build it": return t("Build it");
+    case "Plan again": return t("Plan again");
+    case "May this commit be merged despite the risk?": return t("May this commit be merged despite the risk?");
+    case "Rule out data deletion on this commit": return t("Rule out data deletion on this commit");
+    case "Challenging the plan": return t("Challenging the plan");
+    case "Testing the change and checking proofs and rules": return t("Testing the change and checking proofs and rules");
+    case "Reviewing the change": return t("Reviewing the change");
+    case "Checking for data loss and other risks": return t("Checking for data loss and other risks");
+    case "Checking the merged commit": return t("Checking the merged commit");
+    case "Waiting for the remaining answers": return t("Waiting for the remaining answers");
+    case "Waiting for someone to take over": return t("Waiting for someone to take over");
+    case "Waiting for a decision on the plan": return t("Waiting for a decision on the plan");
+    case "Waiting for the judge": return t("Waiting for the judge");
     case "Write a text": return t("Write a text");
     case "Each new draft gets a fresh review.": return t("Each new draft gets a fresh review.");
     case "The writer cannot review their own draft.": return t("The writer cannot review their own draft.");
@@ -237,6 +280,20 @@ export function words(value: string) {
 // statement keeps its original wording until its summary has been reviewed.
 export function promiseHeading(p: Version["promises"][number]) {
   switch (p.text) {
+    case "After the first turn, each phase stays the same or follows a listed edge, including the final turn. Each non-End order uses an allowed step and role and refers to answered orders.":
+      return p.id === "outline" && t("Each phase follows the outline and uses only allowed steps and roles.");
+    case "Build follows an independent review accepting the latest plan and, if requested, your ‘Build it’ for that plan. There are at most two replans. Every repair follows that build.":
+      return p.id === "plan_accepted" && t("Building requires an accepted plan, with at most two replans.");
+    case "Every merge needs three passes and two independent approvals on this commit. Unless you say Yes for it, approval before every merge must be off, the data check must pass and either the risk check passes or an authorized independent judge approves this commit.":
+      return p.id === "all_required" && t("Merging requires three checks, two independent reviews and a decision on risks.");
+    case "Each repair links its result and the issued answers of the group that failed. Both stages share three repairs.":
+      return p.id === "repairs" && t("Both stages share three repairs, each tied to the failed round.");
+    case "We wait for the group. A problem uses a replan or repair if available. Failure to run costs no repair. Possible data loss always needs you. Other risks follow your choice. A stuck run stops or asks who takes over. Refused merges stop.":
+      return p.id === "on_red" && t("Possible data loss always needs your decision.");
+    case "Done names the latest merge, after both checks on it passed and a tester who neither built nor merged approved exactly that result.":
+      return p.id === "confirmed" && t("The latest merge must pass both checks and an independent trial.");
+    case "Each answer brings the run closer to its end. There are at most 62 answers and 63 orders.":
+      return p.id === "progress" && t("The run takes at most 62 answers and 63 orders.");
     case "Every change of phase follows the outline, even on the final turn. Each step is allowed at that point, goes to the named role and refers only to earlier answers.":
       return p.id === "outline" && t("Each step follows the plan.");
     case "The run asks for a first draft exactly once, at the start.":

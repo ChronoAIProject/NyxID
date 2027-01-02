@@ -281,7 +281,7 @@ async fn configure(w: &Work<'_>, ticket: &Ticket, i: usize) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn execute(w: &Work<'_>, ticket: &Ticket, s: &Step) -> Result<Option<String>> {
+pub(super) async fn execute(w: &Work<'_>, ticket: &mut Ticket, s: &Step) -> Result<Option<String>> {
     let i = s.index.ok_or(Error::Changed)? as usize;
     if s.kind == "agent" {
         let reviewed = &w.payload["resolved"]["agents"][i];
@@ -299,6 +299,20 @@ pub(super) async fn execute(w: &Work<'_>, ticket: &Ticket, s: &Step) -> Result<O
     let ws = result(w.run, "workspace", None).ok_or(Error::Changed)?;
     if s.kind == "consent" {
         let previous = &w.payload["resolved"]["revisions"][i];
+        let clear = w.payload["resolved"]["agents"][i]["clear_instructions"] == true;
+        if let Some(text) = w.plan.agents[i]
+            .instructions
+            .as_deref()
+            .or(clear.then_some(""))
+        {
+            let generation = previous["share"].as_i64().unwrap_or(0) + 1;
+            let revision =
+                templates::role::prepare(w.state, &w.head.user_id, id, ws, generation, text)
+                    .await?;
+            let links =
+                store::link_role(w.state, w.head, w.payload, &w.plan.agents[i], &revision).await?;
+            ticket.role = Some(Box::new(RoleConsent { revision, links }));
+        }
         Box::pin(registration::share_for_setup(
             w.state,
             id,

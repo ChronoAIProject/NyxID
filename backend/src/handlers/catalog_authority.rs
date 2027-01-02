@@ -635,6 +635,7 @@ pub async fn require_service_update_authority(
     if body.approve_caller_token_destination.is_some()
         || body.approve_private_destination.is_some()
         || body.identity_include_principal.is_some()
+        || body.identity_include_client.is_some()
     {
         super::services_helpers::require_admin(state, auth_user).await?;
     }
@@ -685,6 +686,7 @@ fn service_update_denied_fields(body: &UpdateServiceRequest) -> Vec<&'static str
         identity_include_email,
         identity_include_name,
         identity_include_principal,
+        identity_include_client,
         identity_jwt_audience,
         identity_token_issuer,
         forward_access_token,
@@ -740,6 +742,7 @@ fn service_update_denied_fields(body: &UpdateServiceRequest) -> Vec<&'static str
         identity_include_email.map(|_| "identity_include_email"),
         identity_include_name.map(|_| "identity_include_name"),
         identity_include_principal.map(|_| "identity_include_principal"),
+        identity_include_client.map(|_| "identity_include_client"),
         identity_jwt_audience
             .as_ref()
             .map(|_| "identity_jwt_audience"),
@@ -925,19 +928,19 @@ mod authorization_nonce_tests {
 
     #[test]
     fn principal_disclosure_requires_admin_even_to_disable() {
-        for value in [false, true] {
-            let update: UpdateServiceRequest = serde_json::from_value(serde_json::json!({
-                "identity_include_principal": value
-            }))
-            .unwrap();
-            assert!(matches!(
-                check_service_update(&update),
-                Err(AppError::Forbidden(_))
-            ));
-            assert!(matches!(
-                check_tool_update(&update),
-                Err(AppError::Forbidden(_))
-            ));
+        for field in ["identity_include_principal", "identity_include_client"] {
+            for value in [false, true] {
+                let update: UpdateServiceRequest =
+                    serde_json::from_value(serde_json::json!({field: value})).unwrap();
+                assert!(matches!(
+                    check_service_update(&update),
+                    Err(AppError::Forbidden(_))
+                ));
+                assert!(matches!(
+                    check_tool_update(&update),
+                    Err(AppError::Forbidden(_))
+                ));
+            }
         }
     }
 

@@ -27,6 +27,7 @@ use crate::{
     mw::auth::{AuthUser, require_first_party_human},
     services::{
         assistant_team_service as team,
+        assistant_workspaces::setup::templates::role,
         audit_service::{self, AuditActor},
         erasure_admission, feature_flag_service as flags, org_membership_authority,
         security_effect_service, security_readiness_service, transaction_service,
@@ -1261,6 +1262,7 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             row.observed_generation = None;
             row.observed_publication = None;
             row.runtime_id.clone_from(&target.runtime_id);
+            role::remove(db, tx, &row).await?;
             row.workspace_id.clone_from(&target.workspace_id);
             row.member_id.clone_from(&target.member_id);
         }
@@ -1300,6 +1302,9 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
                 doc! {"user_id":owner,"agent_id":id,"workspace_id":&change.workspace},
             )
             .await?;
+        }
+        if row.generation > 0 && (!row.desired || !same_identity) {
+            row.ended_generation = Some(row.generation);
         }
         row.organization = consent;
         row.generation += 1;
@@ -1372,6 +1377,30 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
     security_effect_service::enqueue_in_session(db, tx, &[intent]).await
 }
 
+pub(crate) async fn settle_in_session(
+    db: &Database,
+    tx: &mut ClientSession,
+    row: &Share,
+    fence: &bson::Document,
+    update: &bson::Document,
+) -> AppResult<bool> {
+    let result = db
+        .collection::<Share>(COLLECTION_NAME)
+        .update_one(fence.clone(), update.clone())
+        .session(&mut *tx)
+        .await?;
+    if result.matched_count == 0 {
+        return Ok(false);
+    }
+    let fields = update
+        .get_document("$set")
+        .map_err(|_| settings_changed())?;
+    if fields.contains_key("ended_generation") || matches!(fields.get_bool("desired"), Ok(false)) {
+        role::remove(db, tx, row).await?;
+    }
+    Ok(true)
+}
+
 /// Never clear a writer's lease on withdrawal. A late publish must finish
 /// before its compensating archive can take the slot.
 pub(crate) async fn revoke_in_session(
@@ -1412,6 +1441,7 @@ async fn revoke_matching(
     tx: &mut ClientSession,
     filter: bson::Document,
 ) -> AppResult<()> {
+    role::revoke(db, tx, &filter).await?;
     let mut pending = filter.clone();
     pending.remove("desired");
     super::worker::authorization::invalidate(db, tx, pending).await?;

@@ -141,18 +141,37 @@ pub(super) async fn prepare(db: &Database, row: &Run) -> AppResult<Run> {
         return Ok(row.clone());
     }
     require_ready(db).await?;
-    if resumed(db, row, &prior).await? {
+    let mut fields = Document::new();
+    if !resumed(db, row, &prior).await? {
+        let stop = guarded(db, &prior).await?;
+        let repeats = prior
+            .repeats
+            .saturating_add(1)
+            .min(limits::MAX_AUTOMATIC_REPEATS);
+        fields.extend(doc! {"repeats":repeats,"reason":stop});
+    }
+    if row.owner_kind.is_person()
+        && prior.owner_kind == row.owner_kind
+        && prior.user_id == row.user_id
+        && prior.agent_id == row.agent_id
+        && prior.runtime_id == row.runtime_id
+        && prior.remote_id == row.remote_id
+        && input::role_generation(&prior) < input::role_generation(row)
+        && store::observed(db, row).await?.is_some_and(|share| {
+            share
+                .ended_generation
+                .is_none_or(|end| end < input::role_generation(&prior))
+        })
+    {
+        fields.insert("role_generation", input::role_generation(&prior));
+    }
+    if fields.is_empty() {
         return Ok(row.clone());
     }
-    let stop = guarded(db, &prior).await?;
     let mut filter = store::local(row);
     filter.extend(doc! {"phase":"held","reason":null});
-    let repeats = prior
-        .repeats
-        .saturating_add(1)
-        .min(limits::MAX_AUTOMATIC_REPEATS);
     jobs(db)
-        .find_one_and_update(filter, doc! {"$set":{"repeats":repeats,"reason":stop}})
+        .find_one_and_update(filter, doc! {"$set":fields})
         .return_document(mongodb::options::ReturnDocument::After)
         .await?
         .ok_or_else(invalid)

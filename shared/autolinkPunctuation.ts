@@ -1,6 +1,9 @@
 // Shared bare-URL boundaries; vectors live in autolink-punctuation.json.
 const SENTENCE_PUNCTUATION =
-  /[。，、！？；：…・\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65\u3000-\u303F]/u;
+  /(?![\p{L}\p{N}])[。，、！？；：…・\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65\u3000-\u303F]/u;
+// The marks that end an address inside a run of text. Symbols such as ＋ and 〒 are part of it.
+const PROSE_START =
+  /[\u2026\u3001\u3002\u3008-\u3011\u3014-\u301B\u301D-\u301F\u30FB\uFF01\uFF02\uFF07-\uFF09\uFF0C\uFF0E\uFF1A\uFF1B\uFF1F\uFF3B\uFF3D\uFF5B\uFF5D\uFF5F-\uFF65]/u;
 const PAIRS: Record<string, string> = {
   ")": "(",
   "]": "[",
@@ -15,7 +18,25 @@ const PAIRS: Record<string, string> = {
   "’": "‘",
 };
 
-/** Interior Unicode belongs to the URL; only sentence endings and unmatched closers leave it. */
+export function isInlineLinkCandidate(value: string): boolean {
+  return /^(?:https?:\/\/|\/)(?!\/)[^\s\\\p{Cc}]+$/iu.test(value);
+}
+
+function asciiLinkEnd(value: string): number {
+  const index = value.search(/[^\p{ASCII}]/u);
+  if (index < 0) return value.length;
+  const ch = value[index]!;
+  if (/[”’]/u.test(ch)) {
+    return /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(
+      value.slice(index + 1),
+    ) ? index : value.length;
+  }
+  if (!PROSE_START.test(ch)) return value.length;
+  if (/\p{Ps}/u.test(ch) && !/[a-z0-9]/i.test(value[index - 1] ?? ""))
+    return value.length;
+  return index;
+}
+
 export function bareAutolinkBoundary(value: string): number {
   // One-time NyxID paths have an ASCII token alphabet, so adjacent prose cannot extend them.
   const connect =
@@ -23,7 +44,7 @@ export function bareAutolinkBoundary(value: string): number {
       value,
     );
   if (connect) return connect[0].length;
-  let end = value.length;
+  let end = asciiLinkEnd(value);
   while (end > 0) {
     const ch = value[end - 1]!;
     const opener = PAIRS[ch];

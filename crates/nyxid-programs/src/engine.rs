@@ -197,6 +197,13 @@ mod tests {
         pool.run("caller", &limits::DEFAULT, || Ok(()))
             .await
             .unwrap();
+        // The first job gives the worker back a moment after its caller's place.
+        drop(
+            tokio::time::timeout(Duration::from_secs(60), pool.workers.acquire_many(2))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
         assert_eq!(pool.workers.available_permits(), 2);
     }
 }

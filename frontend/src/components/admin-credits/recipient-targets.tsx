@@ -16,7 +16,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { GroupPicker, OrgPicker, UserPicker } from "./credit-pickers";
+import {
+  GroupPicker,
+  OrgPicker,
+  PersonPicker,
+  UserPicker,
+} from "./credit-pickers";
 
 type RecipientTargetValues = {
   allow_org_transfer?: boolean;
@@ -29,12 +34,15 @@ type RecipientTargetValues = {
 /** All credit dialogs provide these recipient fields through their Form. */
 export function RecipientTargetFields({
   description,
+  peopleOnly = false,
   onLookupBlocked,
 }: {
   readonly description?: string;
+  readonly peopleOnly?: boolean;
   readonly onLookupBlocked?: (blocked: boolean) => void;
 }) {
   const { t } = useUiTranslation();
+  const Picker = peopleOnly ? PersonPicker : UserPicker;
   const form = useFormContext<RecipientTargetValues>();
   const targetKind: BillingTargetKind = form.watch("target_kind");
   return (
@@ -67,10 +75,10 @@ export function RecipientTargetFields({
               </FormControl>
               <SelectContent>
                 <SelectItem value="all_users">
-                  {t("All billing owners")}
+                  {peopleOnly ? t("Everyone") : t("All billing owners")}
                 </SelectItem>
                 <SelectItem value="selected_users">
-                  {t("Selected owners")}
+                  {peopleOnly ? t("Selected people") : t("Selected owners")}
                 </SelectItem>
                 <SelectItem value="org_members">
                   {t("Organization members")}
@@ -87,21 +95,23 @@ export function RecipientTargetFields({
           </FormItem>
         )}
       />
-      <p className="text-13 text-muted-foreground">
-        {targetKind === "org_members"
-          ? t(
-              "Every person in the selected organizations receives the benefit on their personal wallet, including viewers.",
-            )
-          : targetKind === "groups"
+      {!peopleOnly && (
+        <p className="text-13 text-muted-foreground">
+          {targetKind === "org_members"
             ? t(
-                "Every person directly in the selected groups receives the benefit on their personal wallet.",
+                "Every person in the selected organizations receives the benefit on their personal wallet, including viewers.",
               )
-            : targetKind === "selected_users"
+            : targetKind === "groups"
               ? t(
-                  "Select a person for their personal wallet, or an organization for its shared wallet.",
+                  "Every person directly in the selected groups receives the benefit on their personal wallet.",
                 )
-              : t("All active person and organization wallets.")}
-      </p>
+              : targetKind === "selected_users"
+                ? t(
+                    "Select a person for their personal wallet, or an organization for its shared wallet.",
+                  )
+                : t("All active person and organization wallets.")}
+        </p>
+      )}
       {targetKind === "org_members" ? (
         <FormField
           control={form.control}
@@ -146,9 +156,9 @@ export function RecipientTargetFields({
           name="target_user_ids"
           render={({ field }) => (
             <FormItem>
-              <FormLabel>{t("Owners")}</FormLabel>
+              <FormLabel>{peopleOnly ? t("People") : t("Owners")}</FormLabel>
               <FormControl>
-                <UserPicker
+                <Picker
                   onBlockedChange={onLookupBlocked}
                   selected={field.value}
                   onChange={field.onChange}
