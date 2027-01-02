@@ -1948,6 +1948,12 @@ pub(super) async fn watch_stop(
     row: &AssistantConversation,
     turn_id: &str,
 ) -> TurnError {
+    // select! polls us in the worker task alongside queue or engine work.
+    // Keep these independent reads out of the enclosing phase measurements.
+    super::job_health::mongo::scope(poll_stop(state, row, turn_id)).await
+}
+
+async fn poll_stop(state: &AppState, row: &AssistantConversation, turn_id: &str) -> TurnError {
     // Collaboration turns recheck live authority in a snapshot transaction;
     // do that every 5 s (20 polls) and only the stored stop flag in between.
     let mut polls: u32 = 0;

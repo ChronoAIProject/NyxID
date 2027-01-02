@@ -316,7 +316,7 @@ async fn relay_response_inner(
                                     request_len + response_len,
                                 )
                             });
-                            let _settle = settlement_timer();
+                            let settle = settlement_timer();
                             settle_meter_async(
                                 stream_billing,
                                 stream_metered,
@@ -325,6 +325,7 @@ async fn relay_response_inner(
                                 stream_usage_context.model.clone(),
                             )
                             .await;
+                            drop(settle);
                             let _ = tx
                                 .send(Err(std::io::Error::other(format!(
                                     "upstream stream error: {e}"

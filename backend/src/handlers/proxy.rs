@@ -8627,7 +8627,11 @@ async fn execute_resolved_proxy_inner<'a>(
                     return Err(error);
                 }
             };
-            let mark_time = Admission::MarkForwarded.start();
+            let mark_time = if metered.is_enabled() {
+                Admission::MarkForwarded.start()
+            } else {
+                None
+            };
             if let Err(error) = state.billing.mark_forwarded(&metered).await {
                 if let Some(reservation) = durable_reservation.as_ref() {
                     durable_operation_grant_service::mark_pre_dispatch_rejected(

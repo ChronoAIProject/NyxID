@@ -459,9 +459,9 @@ Labels carry no model, user, turn or content. Check scrape coverage per replica.
 
 | Phase | Interval |
 | --- | --- |
-| `turn_auth` | AuthUser extraction on the matched turns POST, including rejection. Precedes handler timing. |
+| `turn_auth` | Successful AuthUser extraction on the matched turns POST. Precedes handler timing. Failed authentication contributes no sample. |
 | `turn_total` | Handler entry through the first successful terminal event observed by the original POST subscriber, even when there is no text. |
-| `turn_request` | Handler checks, body and permit preparation before starting the turn. |
+| `turn_request` | Handler checks, body and permit preparation. Includes workspace question answers that start no turn and never reach `turn_total`. |
 | `turn_policy`, `turn_claim`, `turn_handoff` | Shared turn start: policy and restart metadata, durable claim, then credentials, replay and worker launch. |
 | `turn_worker` | Owner driver entry through settlement and heartbeat shutdown, independent of SSE delivery. |
 | `turn_finalize`, `turn_settlement` | Post-execution cleanup and notices, then the complete-turn operation including persistence and terminal publication. |
@@ -477,12 +477,12 @@ Labels carry no model, user, turn or content. Check scrape coverage per replica.
 | `mcp_platform`, `mcp_connections`, `mcp_endpoints`, `mcp_assembly` | Per catalog pass: platform visibility, personal and shared services, stored endpoints, then assembly. Restricted scope may require a second pass. |
 | `mcp_spec_fetch`, `mcp_spec_parse` | Per mounted spec lookup including cache hits, then per actual parse and endpoint conversion on initialization. Nested in assembly. |
 | `mcp_filter`, `mcp_definitions`, `mcp_schema`, `mcp_encode` | Discovery filters and personal catalog, activated and native tool definitions and eligibility, attachment schemas, then annotations and JSON response. |
-| `mcp_call_prepare`, `mcp_dispatch`, `mcp_result` | Inner invocation checks and activity, dispatch including upstream work, then activity and result handling when reached. |
+| `mcp_call_prepare`, `mcp_dispatch`, `mcp_result` | Inner invocation checks and activity, dispatch including upstream work, then activity and result handling when reached. The parent `mcp_call` also covers rate limiting, the flag read before preparation and voice text processing after result handling. |
 | `model_auth`, `model_to_headers` | Recorded proxy authentication, then exchange start through downstream headers. The latter already contains admission and send. |
 | `connection_resolution`, `credential_load`, `execution_permission`, `model_admission_other` | Proxy resolution, nested credential work, execution permission and the exchange diagnostic's millisecond admission remainder. Credential and funding timings are not subtracted twice. |
 | `model_route`, `model_request_prepare` | Exchange start through resolved execution entry, then request checks, body, operation and permission preparation until assistant admission. |
 | `model_approval`, `model_identity` | From the end of assistant admission through approval and pool checks, then forwarding identity, delegation and billing context until billing admission. |
-| `model_dispatch_prepare`, `model_mark_forwarded` | From billing admission exit until the direct send marker, including revalidation, proof and the nested billing forwarding write. |
+| `model_dispatch_prepare`, `model_mark_forwarded` | From billing admission exit until the direct send marker, including revalidation and proof. The nested forwarding write is measured only for metered calls. |
 | `model_accept`, `model_relay`, `model_settle` | Successful non-setup SSE acceptance, separately spawned usage relay through exit, and its nested metered settlement intent when reached. Relay time includes upstream reads and consumer backpressure. |
 | `turn_admission` | POST turns handler entry after authentication through successful turn start. |
 | `first_event`, `engine_accepted`, `first_text` | Same start through the original SSE subscriber's first event, first accepted status and first nonblank `block.delta`, respectively, before yielding the corresponding frame. |
@@ -502,6 +502,11 @@ Labels carry no model, user, turn or content. Check scrape coverage per replica.
 | `model_output`, `model_text` | Model response headers to receipt of the chunk completing the first semantic output (including supported reasoning or tool deltas) and first nonblank text delta, respectively. Includes local acceptance work and waits before reading the chunk. |
 | `model_complete` | Completion of the model observation inside the SSE relay, before billing settlement. |
 | `model_output_write`, `model_text_relay` | Time awaiting the first semantic output write, and time from receipt of the first text chunk through successful enqueue to the relay. These overlap when the same chunk triggers both. |
+
+When human approval is required, the wait contributes to `mcp_dispatch` and
+`mcp_call` on the tool path and to `model_approval`, `model_admission` and
+`model_to_headers` on the model path. Direct model measurements include
+personal subscriptions that stream through the proxy from the LLM gateway.
 
 For successful direct model calls, follow `model_route`, `model_request_prepare`,
 `assistant_check`, `model_approval`, `model_identity`, `billing_admission` and
@@ -613,7 +618,9 @@ unobserved middleware and unrelated requests cannot be assigned to that
 turn by a process histogram.
 
 Attribution counts driver completions in the scoped task, including failed
-commands and futures polled together. Independently spawned work contributes
+commands and futures polled together. The stop watcher runs in its own
+MongoDB scope, so its reads count toward client totals and stay out of
+worker, queue and engine phases. Independently spawned work contributes
 only to client metrics unless it enters its own phase scope. Concurrent
 commands can overlap, so cumulative time can exceed wall time. Compare with
 `nyxid_assistant_phase_seconds` separately. Do not sum parent and child

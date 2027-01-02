@@ -1521,9 +1521,16 @@ impl FromRequestParts<AppState> for AuthUser {
                 == "/api/v1/assistant/nyxagent/turns"
         {
             return crate::services::job_health::mongo::scope(async {
-                let _auth =
-                    crate::services::job_health::assistant::interval!(state.jobs, turn_auth);
-                Self::authenticate(parts, state, None).await
+                let started = tokio::time::Instant::now();
+                let user = Self::authenticate(parts, state, None).await?;
+                state.jobs.assistant.turn_auth.observe(started.elapsed());
+                state
+                    .jobs
+                    .mongodb
+                    .phases
+                    .turn_auth
+                    .observe(crate::services::job_health::mongo::Usage::current());
+                Ok(user)
             })
             .await;
         }

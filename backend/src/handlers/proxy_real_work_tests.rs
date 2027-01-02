@@ -1245,40 +1245,51 @@ async fn chat_discovery_metrics_exclude_invalid_keys_and_non_chat_requests() {
         }
         let scrape = metrics::render(&f.state.jobs, false);
         let count = if key == chat.as_str() { 1 } else { 0 };
-        for phase in [
-            "mcp_initialize",
-            "mcp_list",
-            "mcp_auth",
-            "mcp_session",
-            "mcp_catalog",
-            "mcp_grants",
-            "mcp_filter",
-            "mcp_definitions",
-            "mcp_schema",
-            "mcp_encode",
-        ] {
-            for family in ["seconds", "mongodb_commands", "mongodb_duration_seconds"] {
-                let line =
-                    format!(r#"nyxid_assistant_phase_{family}_count{{phase="{phase}"}} {count}"#);
-                assert!(scrape.lines().any(|l| l == line), "missing {line}");
-            }
-        }
+        metrics::assert_phase_counts(
+            &scrape,
+            &[
+                "mcp_initialize",
+                "mcp_list",
+                "mcp_auth",
+                "mcp_session",
+                "mcp_catalog",
+                "mcp_grants",
+                "mcp_filter",
+                "mcp_definitions",
+                "mcp_schema",
+                "mcp_encode",
+            ],
+            count,
+        );
         assert!(!scrape.contains(chat.as_str()));
         if count == 1 {
             for phase in ["mcp_initialize", "mcp_auth", "mcp_catalog", "mcp_list"] {
-                let label =
-                    format!(r#"nyxid_assistant_phase_mongodb_commands_sum{{phase="{phase}"}} "#);
-                assert!(
-                    scrape
-                        .lines()
-                        .find_map(|l| l.strip_prefix(&label))
-                        .unwrap()
-                        .parse::<u64>()
-                        .unwrap()
-                        > 0
-                );
+                assert!(metrics::phase_commands(&scrape, phase) > 0, "{phase}");
             }
         }
     }
+    let call = axum::http::Request::post("/mcp")
+        .header("x-api-key", chat.as_str())
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            r#"{"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"nyx__list_connected_services","arguments":{}}}"#,
+        ))
+        .unwrap();
+    let response = router.oneshot(call).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+        .await
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["result"]["isError"], false);
+    let scrape = metrics::render(&f.state.jobs, false);
+    metrics::assert_phase_counts(&scrape, &["mcp_auth", "mcp_session"], 2);
+    metrics::assert_phase_counts(
+        &scrape,
+        &["mcp_call", "mcp_call_prepare", "mcp_dispatch", "mcp_result"],
+        1,
+    );
+    let dispatch = metrics::phase_commands(&scrape, "mcp_dispatch");
+    assert!(dispatch > 0 && metrics::phase_commands(&scrape, "mcp_call") > dispatch);
     db.drop().await.unwrap();
 }

@@ -717,10 +717,8 @@ async fn chatgpt_subscription_exact_connection_streams_tools_and_bills_as_user_o
     adapter::activate_bridge(db, &row, &capabilities())
         .await
         .unwrap();
-    let app = router(
-        state.clone(),
-        Arc::new(execution::Runtime::mocked(&server.uri())),
-    );
+    // Exercise the gateway middleware and AuthUser extractor before personal dispatch.
+    let app = crate::handlers::curation_tests::router(&state);
     let mut req = request(&credential, &row, model, &uuid::Uuid::new_v4().to_string());
     *req.body_mut() = Body::from(json!({"model":model,"stream":true,
         "stream_options":{"include_usage":true},"max_tokens":128,
@@ -767,6 +765,32 @@ async fn chatgpt_subscription_exact_connection_streams_tools_and_bills_as_user_o
     })
     .await
     .unwrap();
+    use crate::services::job_health::metrics;
+    let scrape = metrics::render(&state.jobs, false);
+    metrics::assert_phase_counts(
+        &scrape,
+        &[
+            "model_auth",
+            "model_admission",
+            "model_to_headers",
+            "model_mark_forwarded",
+            "model_accept",
+            "model_relay",
+            "model_complete",
+            "model_settle",
+        ],
+        1,
+    );
+    for phase in [
+        "model_auth",
+        "model_admission",
+        "model_to_headers",
+        "model_mark_forwarded",
+        "model_accept",
+    ] {
+        assert!(metrics::phase_commands(&scrape, phase) > 0, "{phase}");
+    }
+    cleanup(&state).await;
 }
 
 #[tokio::test]

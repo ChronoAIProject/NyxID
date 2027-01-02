@@ -7722,6 +7722,8 @@ async fn first_text_is_scoped_to_original_post_and_absent_on_replay_or_no_text()
     // replay receiver must be subscribed before the engine emits its delta.
     let records = Arc::new(Mutex::new(Vec::new()));
     let sink = records.clone();
+    use crate::services::job_health::metrics;
+    let jobs = state.jobs.clone();
     let (_, private) = crate::routes::build_router_with_state(state.clone());
     let router = private.with_state(state).layer(axum::middleware::map_response(move |response: Response| {
         let sink = sink.clone();
@@ -7750,6 +7752,18 @@ async fn first_text_is_scoped_to_original_post_and_absent_on_replay_or_no_text()
         .timeout(Duration::from_secs(20))
         .build()
         .unwrap();
+    let denied = client
+        .post(format!("{base}/turns"))
+        .json(&json!({"text":"hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    metrics::assert_phase_counts(
+        &metrics::render(&jobs, false),
+        &["turn_auth", "turn_worker"],
+        0,
+    );
     let post = client
         .post(format!("{base}/turns"))
         .bearer_auth(&token)
@@ -7776,6 +7790,35 @@ async fn first_text_is_scoped_to_original_post_and_absent_on_replay_or_no_text()
     let (live, replayed) = tokio::join!(post.text(), replay.text());
     assert!(live.unwrap().contains("block.delta"));
     assert!(replayed.unwrap().contains("block.delta"));
+    // Terminal publication precedes worker cleanup.
+    let scrape = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let scrape = metrics::render(&jobs, false);
+            if scrape
+                .lines()
+                .any(|l| l == r#"nyxid_assistant_phase_seconds_count{phase="turn_worker"} 1"#)
+            {
+                break scrape;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    metrics::assert_phase_counts(
+        &scrape,
+        &[
+            "turn_auth",
+            "turn_worker",
+            "turn_finalize",
+            "turn_settlement",
+            "engine_prepare",
+            "engine_headers",
+            "engine_stream",
+            "engine_execution",
+        ],
+        1,
+    );
     let events = records.lock().await;
     assert_eq!(events.len(), 1);
     assert!(events[0].0, "only the original POST emits first_text");

@@ -333,6 +333,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_watcher_reads_do_not_count_toward_engine_preparation() {
+        use crate::services::{
+            assistant_nyxagent as engine, assistant_nyxagent_runtime::watch_stop,
+            org_agent_tests::Fixture,
+        };
+        let db = page_tests::database("watcher_scope").await;
+        let f = Fixture::with_db(db.clone()).await;
+        let input: engine::TurnRequest =
+            serde_json::from_value(serde_json::json!({"text":"hello"})).unwrap();
+        let row = Box::pin(engine::begin_turn(
+            &db,
+            &f.admin,
+            &input,
+            &f.state.encryption_keys,
+        ))
+        .await
+        .unwrap();
+        let turn_id = &row.active_turn.as_ref().unwrap().turn_id;
+        engine::request_stop(&db, &f.admin, &row.id).await.unwrap();
+        scope(async {
+            let preparing = Usage::current();
+            let (read, stopped) = tokio::join!(
+                engine::load_owned_thread(&db, &f.admin, &row.id),
+                watch_stop(&f.state, &row, turn_id),
+            );
+            assert!(read.unwrap().active_turn.unwrap().stop_requested);
+            assert_eq!(stopped.code, "cancelled");
+            // Only the preparation read belongs to this task-local interval.
+            assert_eq!(preparing.since().commands, 1);
+        })
+        .await;
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn isolated_scopes_count_completed_attempts_without_wait_or_spawned_work() {
         let metrics = std::sync::Arc::new(Metrics::default());
         let run = |n| {

@@ -60,7 +60,13 @@ macro_rules! llm_billing_routes {
                 "/gateway/v1/{*path}",
                 "/api/v1/llm/gateway/v1/{*path}",
                 "handlers::llm_gateway::gateway_request",
-                axum::routing::any(handlers::llm_gateway::gateway_request),
+                // Personal subscriptions reach the direct proxy through this gateway.
+                // Start the scope before the AuthUser extractor runs.
+                axum::routing::any(handlers::llm_gateway::gateway_request).layer(
+                    middleware::from_fn(|request, next: middleware::Next| {
+                        crate::mw::request_trace::proxy_phases(next.run(request))
+                    }),
+                ),
                 crate::services::billing::route_inventory::BillingRoutePolicy::Metered(
                     crate::services::billing::BillingIngress::LlmGateway
                 )
