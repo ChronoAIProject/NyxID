@@ -7,6 +7,7 @@ use crate::models::assistant_settings::AccessMode;
 use crate::services::{audit_service, security_effect_service};
 use access::Access;
 use guild_client::contract::common::{Limits, WorkspaceLimits};
+use guild_client::contract::error::ErrorCode;
 use guild_client::contract::lifecycle::Status;
 use guild_client::contract::values::{ExpectedValue, ValueType};
 use zeroize::Zeroizing;
@@ -169,7 +170,11 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
     }
     let part = request.part.as_ref();
     Ok(CreateWorkItem {
-        checks_id: None,
+        checks_id: part
+            .and_then(|p| p.checks.as_ref())
+            .map(|item| item.id.clone()),
+        blocker_failed: None,
+        on_failure: None,
         participants: vec![],
         title,
         goal: request.goal.clone(),
@@ -328,11 +333,7 @@ pub(super) async fn check_roots(
 
 // Resolve the reviewed key to an immutable ID. Visibility alone does not
 // make another goal's result a valid input to this part.
-pub(super) async fn predecessor(
-    access: &Access,
-    run: &Run,
-    key: &str,
-) -> AppResult<part::Predecessor> {
+pub(super) async fn predecessor(access: &Access, run: &Run, key: &str) -> AppResult<part::Sibling> {
     let choose_part = || {
         AppError::ValidationError(
             "Choose an active part of this assignment or a completed part with a result.".into(),
@@ -362,7 +363,7 @@ pub(super) async fn predecessor(
     {
         return Err(choose_part());
     }
-    Ok(part::Predecessor {
+    Ok(part::Sibling {
         id: item.id,
         key: item.key,
         active: item.status != Status::Completed,
@@ -864,6 +865,12 @@ pub(super) fn refusal(reason: Option<&str>) -> Option<&'static str> {
         "giver_refused" => Refusal::Giver.message(),
         "requester_refused" => Refusal::Requester.message(),
         "target_unavailable" => Refusal::Unavailable.message(),
+        "not_independent" => {
+            "This agent cannot do this part independently. It worked on what it would check, or it is named to review this work or the work above it. Nothing was created. Choose another agent."
+        }
+        "checks_refused" => {
+            "The workspace refused the assignment with checks. Nothing was created. Do not retry without checks."
+        }
         "create_refused" => "The workspace refused this assignment.",
         _ => return None,
     })
@@ -986,12 +993,16 @@ async fn attempt(
                     return Err(invalid());
                 }
                 let mut active_predecessor = false;
-                for id in &body.blocked_by {
+                let check_only = body
+                    .checks_id
+                    .as_ref()
+                    .filter(|id| !body.blocked_by.contains(id));
+                for id in body.blocked_by.iter().chain(check_only) {
                     let current = Box::pin(predecessor(&access, &run, id.as_str())).await?;
                     if current.id != *id {
                         return Err(invalid());
                     }
-                    active_predecessor |= current.active;
+                    active_predecessor |= current.active && body.blocked_by.contains(id);
                 }
                 if !part_options_ready(db, &body, active_predecessor).await? {
                     return Err(AppError::SecurityReadinessUnavailable);
@@ -1046,7 +1057,22 @@ async fn attempt(
             if let Some(wait) = retry {
                 return Ok((Some(wait), None));
             }
-            let reason = super::super::refusals::remote(&e).unwrap_or("create_refused");
+            let reason = match &e {
+                guild_client::Error::Refused(r) if r.problem.code == ErrorCode::NotIndependent => {
+                    "not_independent"
+                }
+                guild_client::Error::Refused(r)
+                    if body.checks_id.is_some()
+                        && r.problem.code == ErrorCode::InvalidRequest
+                        && (r.problem.errors.is_empty()
+                            || r.problem.errors.iter().any(|error| {
+                                matches!(error.field.as_str(), "/checks_id" | "checks_id")
+                            })) =>
+                {
+                    "checks_refused"
+                }
+                _ => super::super::refusals::remote(&e).unwrap_or("create_refused"),
+            };
             store::refuse(db, row, reason, inline).await?;
             return Ok((None, None));
         }

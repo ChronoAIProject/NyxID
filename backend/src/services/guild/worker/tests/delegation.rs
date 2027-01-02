@@ -4,6 +4,8 @@ use crate::models::guild_link::{self, Link};
 use crate::services::security_readiness_service as readiness;
 use requester::goals::{CREATE, prepare};
 
+mod reviews;
+
 const TOOL: &str = "nyxid__guild_create_work";
 const CHOOSE_PART: &str =
     "Choose an active part of this assignment or a completed part with a result.";
@@ -296,7 +298,7 @@ async fn older_replica(db: &Database) {
         .await;
 }
 
-async fn retry_part(state: &AppState) {
+async fn retry_part(state: &AppState, dispatched: bool) {
     let db = &state.db;
     db.collection::<Link>(guild_link::COLLECTION_NAME)
         .update_one(
@@ -309,7 +311,7 @@ async fn retry_part(state: &AppState) {
         .await
         .unwrap()
         .unwrap();
-    assert!(!row.dispatched);
+    assert_eq!(row.dispatched, dispatched);
     Box::pin(requester::drive(state, db, row, &Driver::default())).await;
 }
 
@@ -356,7 +358,7 @@ async fn mixed_fleet_keeps_legacy_handoffs_and_blocks_new_part_options_before_re
         *remote.fail_read.lock().unwrap() = Some((prior.clone(), 503));
         let (reply, error) = Box::pin(execute_tool(state, chat, TOOL, &args)).await;
         assert!(!error && reply["pending"] == true, "{reply}");
-        retry_part(state).await;
+        retry_part(state, false).await;
         assert_eq!(
             remote.created.lock().unwrap()[0].1["blocked_by"],
             json!([prior])
@@ -375,7 +377,7 @@ async fn loss_of_part_readiness_defers_an_undispatched_reservation() {
         let (reply, error) = Box::pin(execute_tool(state, chat, TOOL, &args)).await;
         assert!(!error && reply["pending"] == true, "{reply}");
         older_replica(&state.db).await;
-        retry_part(state).await;
+        retry_part(state, false).await;
         assert!(remote.created.lock().unwrap().is_empty());
         let link = state
             .db

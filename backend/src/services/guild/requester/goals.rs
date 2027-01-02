@@ -7,6 +7,7 @@ use crate::services::guild::{Authority, GOALS_READINESS};
 use access::Access;
 use futures::TryStreamExt;
 use guild_client::contract::{org::Owner, runtime::AgentOwner};
+use std::collections::HashMap;
 
 pub(crate) mod decision;
 pub(in crate::services::guild) mod facts;
@@ -140,6 +141,10 @@ pub(crate) fn schema(name: &str) -> Value {
             properties["criteria"] = json!({"type":"array","items":text(1000),"maxItems":10});
             properties["agent_id"] = json!({"type":"string","pattern":"^agt_[A-Za-z0-9]{26}$","description":"Only for a child during assigned work. Omit in chat."});
             let key = json!({"type":"string","pattern":"^[A-Za-z0-9_-]{1,100}$"});
+            properties["checks"] = key.clone();
+            properties["checks"]["description"] = json!(
+                "Key or ID of the direct part of this assignment whose result this part checks."
+            );
             properties["predecessor"] = key.clone();
             properties["predecessor"]["description"] = json!(
                 "For a part, wait for this sibling key or ID to succeed and share its result. It may still be running."
@@ -219,7 +224,10 @@ pub(crate) fn description(name: &str) -> &'static str {
         ),
         CREATE => concat!(
             "Ask an agent to do a new task. Hand off work, assign an issue or delegate a ticket.\n",
-            "Use guild_list_workspaces to see which workspace allows goals. Start one goal per call, up to 10 independent goals per message. In chat omit agent_id to give work to the coordinator or NyxBot. Only workers may assign parts to an eligible agent_id. Keep related parts together. Use copy_input, not_before, due_at, max_attempts, max_returns or up to five predecessors. For review, set reviewer on the same item. Changes return to its writer. Never create separate review or repair work. Report each title with its key and Map link or pending receipt. Never poll or repeat a pending create."
+            "Use guild_list_workspaces to see which workspace allows goals. Start one goal per call, up to 10 independent goals per message. In chat omit agent_id to give work to the coordinator or NyxBot. Only workers may assign parts to an eligible agent_id. Keep related parts together. Use copy_input, not_before, due_at, max_attempts, max_returns or up to five predecessors. ",
+            "A named reviewer is asked automatically, so create no separate part for that review. Changes return to the writer. For a separate review part, set checks to the part it reviews, so the service can warn about duplicate work. ",
+            "predecessor waits until the other part is completed, including approval if it has a named reviewer, and shares its result. checks alone does neither. ",
+            "Report each title with its key and Map link or pending receipt. Never poll or repeat a pending create."
         ),
         "guild_list_agents" => concat!(
             "See who leads each department.\n",
@@ -816,6 +824,7 @@ pub(crate) struct Prepared {
     selected: Option<(usize, Access)>,
     private_source: Option<String>,
     request: Option<create::Request>,
+    agent_names: HashMap<String, String>,
     person: Option<(guild_client::contract::ids::MemberId, bool)>,
     pub summary: Option<String>,
     pub label: Option<crate::models::assistant_message::WorkspaceAgentLabel>,
@@ -887,6 +896,7 @@ pub(crate) async fn prepare(
         selected: None,
         private_source,
         request: None,
+        agent_names: HashMap::new(),
         person: None,
         summary: None,
         label: None,
@@ -1152,13 +1162,16 @@ pub(crate) async fn prepare(
                 "its owner"
             }
         ));
+        prepared.agent_names.insert(agent.id.to_string(), name);
         if let Some(summary) = &mut prepared.summary {
             if let Some(part) = &request.part {
                 Box::pin(part.describe(&a, &request.target, summary)).await?;
             }
             if let Some(id) = &request.reviewer {
                 let reviewer = Box::pin(a.eligible_target(id, work)).await?.agent;
-                summary.push_str(&format!(" Reviewer: {}.", facts::text(&reviewer.name, 80)));
+                let name = facts::text(&reviewer.name, 80);
+                summary.push_str(&format!(" Reviewer: {name}."));
+                prepared.agent_names.insert(id.to_string(), name);
                 if max_revisions.is_none() {
                     summary.push_str(" Up to 3 revisions by default, subject to tighter limits.");
                 }
@@ -1207,8 +1220,15 @@ impl Prepared {
             let share = &self.scope.shares[i];
             if let Some(request) = self.request {
                 let beyond_wait = request.part.as_ref().is_some_and(part::Part::beyond_wait);
-                let (mut receipt, error) =
-                    Box::pin(start(state, &self.scope, share, &a, request)).await?;
+                let (mut receipt, error) = Box::pin(start(
+                    state,
+                    &self.scope,
+                    share,
+                    &a,
+                    request,
+                    &self.agent_names,
+                ))
+                .await?;
                 if !error && beyond_wait {
                     receipt["warning"] = json!(format!(
                         "The earliest start is beyond the parent's wait of {} days. The parent may time out before this part starts.",
@@ -1313,10 +1333,12 @@ async fn start(
     share: &Share,
     a: &Access,
     request: create::Request,
+    agent_names: &HashMap<String, String>,
 ) -> AppResult<(Value, bool)> {
     let db = transaction_service::durable_database(&state.db);
     let thread = &scope.thread;
     let title = facts::text(&super::super::one_line(&request.title), 200);
+    let reviewer = request.reviewer.clone();
     let (id, first) = Box::pin(create::reserve_for(
         state,
         thread,
@@ -1383,13 +1405,23 @@ async fn start(
             a.workspace,
             w.id
         );
-        return Ok((
-            json!({"created":true,"id":w.id,"key":w.key,"title":title,"status":w.status,"map_url":url,
-            "waiting_for_agent":waiting.is_some(),"availability":waiting,
-            "instructions":if waiting.is_some() {"List each goal by title with its key and Map link. Explain why this one is waiting."}
-                else {"List each goal by title with its key and Map link. Results and requests for a decision return automatically."}}),
-            false,
-        ));
+        let mut receipt = json!({"created":true,"id":w.id,"key":w.key,"title":title,"status":w.status,"map_url":url,
+            "waiting_for_agent":waiting.is_some(),"availability":waiting});
+        let mut instructions = String::from("List each goal by title with its key and Map link. ");
+        instructions.push_str(if waiting.is_some() {
+            "Explain why this one is waiting."
+        } else {
+            "Results and requests for a decision return automatically."
+        });
+        let notes = facts::review_notes(&w.notes, reviewer.as_ref(), agent_names);
+        if !notes.is_empty() {
+            instructions.push_str(
+                " This work already exists. Read the notes before assigning another review.",
+            );
+            receipt["notes"] = Value::Array(notes);
+        }
+        receipt["instructions"] = Value::String(instructions);
+        return Ok((receipt, false));
     }
     Ok((
         json!({"pending":true,"title":title,"receipt":id,"instructions":"Name this goal and its receipt. Creation is unconfirmed. Do not recreate or poll. Wait for the workspace update."}),

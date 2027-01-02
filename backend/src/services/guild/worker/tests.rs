@@ -60,6 +60,8 @@ pub(in crate::services::guild) struct Remote {
     pub failed_workspace_reads: AtomicUsize,
     pub fail_read: Mutex<Option<(String, u16)>>,
     pub create_status: AtomicUsize,
+    create_bodies: Mutex<Vec<axum::body::Bytes>>,
+    create_notes: Mutex<Vec<Value>>,
     pub stored: Mutex<std::collections::HashMap<String, Value>>,
     pub team_reads: AtomicUsize,
     pub contact_reads: AtomicUsize,
@@ -655,12 +657,11 @@ impl Remote {
         }
         if path.ends_with("/work-items") {
             let acting_run = headers.get("acting-run").cloned();
-            let request: Value = serde_json::from_slice(
-                &axum::body::to_bytes(req.into_body(), 128 * 1024)
-                    .await
-                    .unwrap(),
-            )
-            .unwrap();
+            let bytes = axum::body::to_bytes(req.into_body(), 128 * 1024)
+                .await
+                .unwrap();
+            let request: Value = serde_json::from_slice(&bytes).unwrap();
+            self.create_bodies.lock().unwrap().push(bytes);
             let key = key.unwrap();
             self.created
                 .lock()
@@ -669,6 +670,16 @@ impl Remote {
             let reply = self.create_status.swap(0, SeqCst);
             if reply == 401 {
                 return StatusCode::UNAUTHORIZED.into_response();
+            }
+            if matches!(reply, 400 | 409) {
+                let mut problem = json!({"type":"about:blank","title":"Refused","status":reply,
+                    "code":"not_independent","detail":"","request_id":"test","run_ended":false});
+                if reply == 400 {
+                    problem["code"] = json!("invalid_request");
+                    problem["errors"] = json!([{"field":"/checks_id","message":"Unsupported"}]);
+                }
+                return (StatusCode::from_u16(reply as u16).unwrap(), Json(problem))
+                    .into_response();
             }
             if let Some(stored) = self.stored.lock().unwrap().get(&key) {
                 return (StatusCode::CREATED, Json(stored.clone())).into_response();
@@ -688,6 +699,10 @@ impl Remote {
                     .into_response();
             }
             item["created_by"] = party();
+            let notes = std::mem::take(&mut *self.create_notes.lock().unwrap());
+            if !notes.is_empty() {
+                item["notes"] = Value::Array(notes);
+            }
             item["creator_ref"] = request["creator_ref"].clone();
             item["assignee"] = request["assignee"].clone();
             if let Some(source) = request["follows_id"].as_str() {

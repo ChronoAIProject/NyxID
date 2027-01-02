@@ -9,6 +9,7 @@ use guild_client::contract::{
 pub(super) const FIELDS: &[&str] = &[
     "agent_id",
     "department_id",
+    "checks",
     "predecessor",
     "predecessors",
     "copy_input",
@@ -18,7 +19,7 @@ pub(super) const FIELDS: &[&str] = &[
     "max_returns",
 ];
 
-pub(super) struct Predecessor {
+pub(super) struct Sibling {
     pub id: WorkItemId,
     pub key: String,
     pub active: bool,
@@ -26,7 +27,8 @@ pub(super) struct Predecessor {
 
 pub(crate) struct Part {
     pub(super) department: Option<DepartmentId>,
-    pub(super) predecessors: Vec<Predecessor>,
+    pub(super) checks: Option<Sibling>,
+    pub(super) predecessors: Vec<Sibling>,
     pub(super) input: Option<Value>,
     pub(super) not_before: Option<Timestamp>,
     pub(super) due_at: Option<Timestamp>,
@@ -96,7 +98,11 @@ impl Part {
         };
         let copy = args["copy_input"] == true;
         let mut input = None;
-        if copy || limits.max_attempts.is_some() || limits.max_returns.is_some() || !keys.is_empty()
+        if copy
+            || limits.max_attempts.is_some()
+            || limits.max_returns.is_some()
+            || !keys.is_empty()
+            || args.get("checks").is_some()
         {
             let parent =
                 Box::pin(ancestry(access, run, target.as_str(), None, Some(&limits))).await?;
@@ -114,12 +120,19 @@ impl Part {
                 input = Some(value);
             }
         }
-        let mut predecessors: Vec<Predecessor> = Vec::new();
-        for value in keys {
+        let resolve = async |value: &Value| {
             let key = crate::services::assistant_workspaces::operations::Search::normalized(
                 value.as_str().ok_or_else(invalid)?,
             );
-            let part = Box::pin(predecessor(access, run, &key)).await?;
+            Box::pin(predecessor(access, run, &key)).await
+        };
+        let checks = match args.get("checks") {
+            Some(value) => Some(resolve(value).await?),
+            None => None,
+        };
+        let mut predecessors: Vec<Sibling> = Vec::new();
+        for value in keys {
+            let part = resolve(value).await?;
             if predecessors.iter().any(|other| other.id == part.id) {
                 return Err(AppError::ValidationError(
                     "Choose each predecessor only once.".into(),
@@ -129,6 +142,7 @@ impl Part {
         }
         Ok(Self {
             department,
+            checks,
             predecessors,
             input,
             not_before,
@@ -167,6 +181,10 @@ impl Part {
         }
         if let Some(n) = self.limits.max_returns {
             summary.push_str(&format!(" Returns: {n}."));
+        }
+        if let Some(part) = &self.checks {
+            let key = goals::facts::text(&part.key, 100);
+            summary.push_str(&format!(" It checks the result of {key}."));
         }
         if !self.predecessors.is_empty() {
             let keys = self
