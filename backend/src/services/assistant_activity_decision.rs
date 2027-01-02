@@ -1,5 +1,5 @@
 //! Metadata-only links between a gated step, its decision and the exact effect.
-//! These records are presentation evidence, never authority or retry inputs.
+//! Decision state informs the action report and Retry, but never grants permission.
 use super::assistant_acknowledgement_service::ChatAuthority;
 use crate::{
     errors::AppResult,
@@ -379,8 +379,23 @@ fn authored_save_failure(proposal: &Document) -> Option<ToolFailure> {
     }
 }
 
-/// ID-batched presentation reads only for new linked activities. Legacy rows
-/// cause no extra queries. Never load/decrypt provider results or draft bodies.
+pub(crate) async fn refresh_open(
+    db: &Database,
+    user: &str,
+    conversation: &str,
+    mut activities: Vec<&mut TurnActivity>,
+) -> AppResult<()> {
+    activities.retain(|a| {
+        a.decision
+            .as_ref()
+            .is_some_and(|d| matches!(d.state.as_str(), "waiting" | "allowed"))
+    });
+    if activities.is_empty() {
+        return Ok(());
+    }
+    refresh(db, user, conversation, activities).await
+}
+
 pub async fn refresh(
     db: &Database,
     user: &str,
@@ -743,7 +758,7 @@ pub async fn proxy_response(
         }
         use super::assistant_nyxagent::ActivityResult;
         let result = if redirected_failure {
-            ActivityResult::Tool { ok: false, outcome: None }
+            ActivityResult::Tool { ok: false, outcome: None, action_class: None }
         } else {
             ActivityResult::ProxyResponse(status)
         };

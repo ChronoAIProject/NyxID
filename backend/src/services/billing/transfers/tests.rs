@@ -2145,3 +2145,45 @@ async fn transfer_completion_or_refusal_cannot_hide_a_raw_refund_from_partial_re
         db.drop().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn credit_refill_legacy_reader_cannot_transfer_or_count_a_refill_as_scheduled() {
+    let (db, actor, org, grant) = fixture().await;
+    let raw = db.collection::<Document>(GRANTS);
+    raw.update_one(doc! {"_id":&grant},doc! {"$set":{
+        "allow_org_transfer":false, "refill_seq":1_i64,
+        "refill_origin":{"base_grant_id":Uuid::new_v4().to_string(),"refill_id":Uuid::new_v4().to_string()}
+    }}).await.unwrap();
+    let mut old = raw.find_one(doc! {"_id":&grant}).await.unwrap().unwrap();
+    let active = super::super::grants::list_active_for_user(&db, &actor, None)
+        .await
+        .unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, grant);
+    old.remove("refill_seq");
+    old.remove("refill_origin");
+    let decoded: CreditGrant = bson::from_document(old).unwrap();
+    assert_eq!(
+        super::super::grants::available_grant(&decoded).unwrap(),
+        Credits::from_whole(10)
+    );
+    assert!(decoded.schedule_origin.is_none());
+    assert!(!grant_eligible(&decoded, Utc::now(), &org));
+    assert!(
+        submit_grant(
+            &db,
+            &actor,
+            input(&org, &grant, "1", "refill-rejected"),
+            true
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        raw.count_documents(doc! {"schedule_origin.schedule_id":{"$exists":true}})
+            .await
+            .unwrap(),
+        0
+    );
+    db.drop().await.unwrap();
+}

@@ -568,6 +568,8 @@ fn valid_nyxbot_property(field: &str, value: &Value) -> bool {
                     "model_not_configured",
                     "model_unavailable",
                     "model_interrupted",
+                    "model_silent",
+                    "model_connection_lost",
                     "session_busy",
                     "queue_timeout",
                     "capacity_exceeded",

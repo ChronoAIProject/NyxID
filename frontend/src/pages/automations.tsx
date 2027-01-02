@@ -9,7 +9,7 @@ import { translateErrorMessage } from "@/lib/error-messages";
 import { Label } from "@/components/ui/label";
 import { describeChanges, labelValue } from "@/lib/grouped-form-changes";
 import { formatCapacityWait } from "@/lib/assistant/capacity-wait";
-import { storedError } from "@/lib/assistant/nyxagent-transport";
+import { modelFailureMessage, storedError } from "@/lib/assistant/nyxagent-transport";
 import { Link, useSearch } from "@tanstack/react-router";
 import { parseAutomationSearch } from "@/lib/automation-search";
 import { browserTimezone, formatAutomationTime } from "@/lib/automation-time";
@@ -1481,13 +1481,13 @@ function AutomationRuns({
                       <p>{translateUi("NyxID restarted during this run. Check completed actions before starting another run.")}</p>
                     ) : run.failure_reason && (run.failure_reason.stage !== "scheduler" || !run.reason) ? (
                       <p>
-                        {run.failure_reason.stage === "stream" && run.failure_reason.code === "turn_failed"
+                        {modelFailureMessage(run.failure_reason.code) ?? (run.failure_reason.stage === "stream" && run.failure_reason.code === "turn_failed"
                           ? translateUi("The reply was interrupted. The exact cause is unknown.")
                           : run.failure_reason.code === "api_key_scope_forbidden"
                             ? translateUi("The access key lacks permission for this model request.")
                             : run.failure_reason.stage === "model_proxy"
                               ? translateUi("Model request failed")
-                              : translateUi("Assistant request failed")}
+                              : translateUi("Assistant request failed"))}
                         {run.failure_reason.http_status != null &&
                           ` (HTTP ${run.failure_reason.http_status})`}
                         {run.thread_id && run.failure_reason.stage === "stream" && (
@@ -1499,7 +1499,7 @@ function AutomationRuns({
                         ? translateUi("Coordinator deadline expired (coordinator_timeout).")
                         : run.outcome === "waiting" && run.wait_kind === "coordinator"
                           ? translateUi("Waiting for delegated work to finish")
-                          : run.reason.replaceAll("_", " ")}</p>
+                          : modelFailureMessage(run.reason) ?? run.reason.replaceAll("_", " ")}</p>
                     )}
                     {run.duration_ms !== null && (
                       <p>{(run.duration_ms / 1000).toFixed(1)}{translateUi(" seconds")}</p>

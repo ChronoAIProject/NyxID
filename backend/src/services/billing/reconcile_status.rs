@@ -26,6 +26,7 @@ const STEPS: &[&str] = &[
     "funding_releases",
     "grant_expiry",
     "credit_offers",
+    "credit_refills",
     "schedules",
     "grant_ledger",
     "ledger_anchor",
@@ -132,6 +133,7 @@ fn decode(value: Option<Bson>) -> Checkpoint {
 pub(super) struct Pass {
     previous: Checkpoint,
     wallet_after: Option<String>,
+    refill_after: Option<String>,
     // Only attempted steps appear. Drain/config skips cannot clear a failure or
     // count as another failure; a successful attempt resets its streak.
     outcomes: BTreeMap<&'static str, Option<(u32, Option<u64>)>>,
@@ -145,12 +147,21 @@ impl Pass {
             Checkpoint::Current(state) => state.raw.get_str("wallet_after").ok().map(str::to_owned),
             _ => None,
         };
+        let refill_after = match &previous {
+            Checkpoint::Current(state) => state.raw.get_str("refill_after").ok().map(str::to_owned),
+            _ => None,
+        };
         Self {
+            refill_after,
             previous,
             wallet_after,
             outcomes: BTreeMap::new(),
             usage_warming: false,
         }
+    }
+
+    pub(super) fn refill_after_mut(&mut self) -> &mut Option<String> {
+        &mut self.refill_after
     }
 
     pub(super) fn wallet_after(&mut self) -> &mut Option<String> {
@@ -267,6 +278,11 @@ impl Pass {
             fresh.insert("wallet_after", after.as_str());
         } else {
             fresh.remove("wallet_after");
+        }
+        if let Some(after) = &self.refill_after {
+            fresh.insert("refill_after", after.as_str());
+        } else {
+            fresh.remove("refill_after");
         }
         let mut failures = fresh.get_document("failures").cloned().unwrap_or_default();
         // Work from the complete prior map, so unrecognized names and additive

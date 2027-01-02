@@ -79,6 +79,8 @@ jobs:
           shared-key: backend-build
           incremental: 'false'
       - name: Prepare backend memory reserve
+        env:
+          NYXID_BACKEND_SWAP_GIB: '56'
         run: bash .github/scripts/prepare-backend-runner.sh
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
@@ -128,6 +130,8 @@ jobs:
           shared-key: coverage-backend-build
           incremental: 'false'
       - name: Prepare backend memory reserve
+        env:
+          NYXID_BACKEND_SWAP_GIB: '56'
         run: bash .github/scripts/prepare-backend-runner.sh
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:

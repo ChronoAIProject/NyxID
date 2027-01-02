@@ -28,7 +28,9 @@ async fn parallel_confirms_share_the_last_place() {
     let mut body = form();
     body["review"] = t.place().await["choices"][0]["review"].clone();
     let q = serde_json::from_value(json!({"workspace":other,"sandbox":"box"})).unwrap();
-    let choices = Box::pin(options(&t.state, t.p, q, true)).await.unwrap();
+    let choices = Box::pin(options(&t.state, t.p, q, true, true))
+        .await
+        .unwrap();
     let mut second = body.clone();
     second["workspace"] = json!(other);
     second["review"] = choices["choices"][0]["review"].clone();

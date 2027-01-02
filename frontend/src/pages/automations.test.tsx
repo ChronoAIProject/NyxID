@@ -979,6 +979,18 @@ it.each([401, 403, 404])("hides cached history and owner controls after HTTP %s"
 });
 
 
+it("shows model failures in run history without exposing raw codes", async () => {
+  mocks.triggers.mockReturnValue({ data: { triggers: [trigger] } });
+  mocks.history.mockReturnValue({ data: { pages: [{ runs: [
+    { id: "silent", duration_ms: null, outcome: "failed", failure_reason: { source: "nyxagent", stage: "stream", code: "model_silent" } },
+    { id: "lost", duration_ms: null, outcome: "failed", reason: "model_connection_lost" },
+  ] }] } });
+  render(<AutomationsPage />);
+  await userEvent.click(screen.getAllByRole("button", { name: "Morning summary" })[0]!);
+  expect(screen.getByText("The AI model stopped answering.")).toBeVisible();
+  expect(screen.getByText("The connection to the AI model was lost.")).toBeVisible();
+});
+
 it.each([
   ["en", "The reply was interrupted. The exact cause is unknown.", "Open the thread to see diagnostic details."],
   ["zh-CN", "生成回复时中断，具体原因未知。", "打开对话可查看诊断详情。"],

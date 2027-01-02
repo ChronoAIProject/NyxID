@@ -1,6 +1,6 @@
 //! An app grant is independent of the workspace launch permission.
 use super::*;
-pub(super) use crate::services::oauth_app_consent::cma::Plan;
+pub(super) use crate::services::oauth_app_consent::cma::{Lookup, Plan};
 use crate::services::{
     assistant_cma_gateway::workspace::Links,
     audit_service::AuditActor,
@@ -42,8 +42,7 @@ async fn app(state: &AppState, owner: &str, links: &Links<'_>) -> Result<Option<
 }
 
 async fn resolve(
-    state: &AppState,
-    owner: &str,
+    lookup: Lookup<'_>,
     links: &Links<'_>,
     catalog: String,
     client: String,
@@ -51,10 +50,10 @@ async fn resolve(
     let raw = links.quota().await?;
     links
         .gateway
-        .verify_creation_deployment(owner, &catalog, &links.deployment)
+        .verify_creation_deployment(&lookup.owner(), &catalog, &links.deployment)
         .await
         .map_err(|_| Error::Unavailable)?;
-    let plan = Plan::resolve(&state.db, owner, catalog, client, &links.deployment, &raw)
+    let plan = Plan::resolve(lookup, catalog, client, &links.deployment, &raw)
         .await
         .map_err(error)?;
     Ok((raw, plan))
@@ -62,15 +61,15 @@ async fn resolve(
 
 pub(super) async fn requirements(
     state: &AppState,
-    p: Person,
+    lookup: Lookup<'_>,
     links: &Links<'_>,
     include_quota: bool,
 ) -> Result<(Value, Option<Plan>)> {
-    let owner = p.user.to_string();
+    let owner = lookup.owner();
     if let Some((catalog, client)) = app(state, &owner, links).await?
         && !cma::unrestricted(&state.db, &owner, &client).await?
     {
-        let (raw, plan) = resolve(state, &owner, links, catalog, client).await?;
+        let (raw, plan) = resolve(lookup, links, catalog, client).await?;
         return Ok((raw, Some(plan)));
     }
     let raw = if include_quota {
@@ -110,7 +109,7 @@ pub(super) async fn dispatch(
         return Ok(CallerEnabled);
     }
     let ready = if let Some(stamp) = &c.consent_stamp {
-        match resolve(state, &owner, links, catalog, client).await {
+        match resolve(Lookup::Existing(&state.db, &owner), links, catalog, client).await {
             Ok((_, plan)) => *stamp == plan.stamp && plan.covered(&state.db, &owner).await?,
             Err(Error::Changed) => false,
             Err(e) => return Err(e),
@@ -121,7 +120,12 @@ pub(super) async fn dispatch(
     Ok(if ready { CallerEnabled } else { Wait })
 }
 
-async fn waiting(state: &AppState, p: Person, h: &Proposal) -> Result<Option<(Plan, String)>> {
+async fn waiting(
+    state: &AppState,
+    p: Person,
+    h: &Proposal,
+    preparing: bool,
+) -> Result<Option<(Plan, String)>> {
     let (run, c) = parts(h)?;
     if run.complete || run.stopped || c.action.as_deref() != Some("sign_in") {
         return Err(Error::Conflict);
@@ -135,7 +139,12 @@ async fn waiting(state: &AppState, p: Person, h: &Proposal) -> Result<Option<(Pl
     let Some((catalog, client)) = app(state, &owner, &links).await? else {
         return Ok(None);
     };
-    let (_, plan) = resolve(state, &owner, &links, catalog, client).await?;
+    let lookup = if preparing {
+        Lookup::Review(state, browser(p))
+    } else {
+        Lookup::Existing(&state.db, &owner)
+    };
+    let (_, plan) = resolve(lookup, &links, catalog, client).await?;
     Ok(Some((
         plan,
         canonical_digest(&json!([
@@ -176,7 +185,12 @@ pub(crate) async fn sandbox_sign_in_allowed(
     Ok(job.is_none_or(|job| offers_sign_in(&job.cma)))
 }
 
-pub(super) async fn present(state: &AppState, p: Person, h: &Proposal) -> Result<Value> {
+pub(super) async fn present(
+    state: &AppState,
+    p: Person,
+    h: &Proposal,
+    preparing: bool,
+) -> Result<Value> {
     let mut view = progress(state, h).await?;
     if view["status"] == "waiting" && view["action"] == "sign_in" {
         // Once approved, keep polling the same job even if registration
@@ -185,7 +199,7 @@ pub(super) async fn present(state: &AppState, p: Person, h: &Proposal) -> Result
             view["login_url"] = Value::Null;
             view["action"] = json!("allow");
         }
-        if let Ok(Some((plan, parent))) = waiting(state, p, h).await
+        if let Ok(Some((plan, parent))) = waiting(state, p, h, preparing).await
             && let Ok(review) = plan.review(state, browser(p), &parent).await
         {
             view["consent"] = json!(review);
@@ -209,7 +223,7 @@ pub(crate) async fn allow(
 ) -> Result<(Value, Press)> {
     gate(state, p).await?;
     let h = load(state, p, id).await?;
-    let (plan, parent) = waiting(state, p, &h).await?.ok_or(Error::Changed)?;
+    let (plan, parent) = waiting(state, p, &h, false).await?.ok_or(Error::Changed)?;
     let approval = plan
         .verify(state, browser(p), &parent, &body.review)
         .map_err(error)?;

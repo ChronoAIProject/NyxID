@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::{
     AppState,
-    mw::auth::AuthUser,
+    mw::auth::{AuthMethod, AuthUser},
     services::assistant_workspaces::{
         self, Person, ShareReturn,
         operations::{self, Change, Error, Read},
@@ -241,7 +241,8 @@ pub async fn creation_options(
     let Ok(Query(q)) = q else {
         return reply(Err(Error::Invalid));
     };
-    reply(Box::pin(creation::options(&state, p, q, false)).await)
+    let interactive = auth.auth_method == AuthMethod::Session;
+    reply(Box::pin(creation::options(&state, p, q, false, interactive)).await)
 }
 pub async fn creation_places(
     State(state): State<AppState>,
@@ -254,7 +255,8 @@ pub async fn creation_places(
     let Ok(Query(q)) = q else {
         return reply(Err(Error::Invalid));
     };
-    reply(Box::pin(creation::options(&state, p, q, true)).await)
+    let interactive = auth.auth_method == AuthMethod::Session;
+    reply(Box::pin(creation::options(&state, p, q, true, interactive)).await)
 }
 pub async fn creation_jobs(
     State(state): State<AppState>,
@@ -277,6 +279,9 @@ pub async fn creation_get(
     let Ok(p) = Person::authenticated(&auth) else {
         return reply(Err(Error::Refused));
     };
+    if auth.auth_method == AuthMethod::Session {
+        return reply(Box::pin(creation::open_review(&state, p, &id)).await);
+    }
     reply(Box::pin(creation::get(&state, p, &id, false)).await)
 }
 pub async fn creation_cancel(

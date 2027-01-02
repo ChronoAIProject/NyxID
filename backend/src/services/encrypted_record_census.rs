@@ -415,7 +415,7 @@ enum Change {
 }
 
 #[cfg(test)]
-pub(super) mod tests;
+pub(crate) mod tests;
 
 impl Census<'_> {
     /// Read one bounded page starting at the durable token. Discard the local

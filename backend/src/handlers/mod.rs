@@ -54,6 +54,7 @@ pub mod billing_funding_links;
 pub mod billing_offers;
 #[cfg(test)]
 mod billing_offers_tests;
+pub mod billing_refills;
 pub mod billing_transfers;
 pub(crate) mod body_limit;
 pub mod brand_icons;

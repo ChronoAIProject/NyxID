@@ -190,7 +190,7 @@ fn reviewed(c: &CmaSetup, facts: &Value, original: &Value) -> bool {
 
 async fn choices(
     state: &AppState,
-    p: Person,
+    lookup: consent::Lookup<'_>,
     ctx: &Context<'_>,
     facts: &Value,
     connects: bool,
@@ -199,7 +199,7 @@ async fn choices(
 ) -> Result<(Value, Option<consent::Plan>)> {
     let mut out = json!({"workspace":facts["workspace"],"workspace_name":facts["name"],"payer":"self","connects":connects});
     let (raw, plan) = if own_key.is_none() {
-        consent::requirements(state, p, &ctx.links, sandbox.is_none()).await?
+        consent::requirements(state, lookup, &ctx.links, sandbox.is_none()).await?
     } else if sandbox.is_none() {
         (ctx.links.quota().await.unwrap_or_default(), None)
     } else {
@@ -231,7 +231,7 @@ async fn choices(
         }
         out["choices"] = json!(places);
     } else {
-        let owner = p.user.to_string();
+        let owner = lookup.owner();
         let occupied = slot(&state.db, &owner, own_key, None).await?;
         let enabled = flags::personal_flag_enabled(
             &state.db,
@@ -275,7 +275,9 @@ async fn current_choice(
         Parent::Workspace { sandbox_id, .. } => Some(sandbox_id.as_str()),
         _ => None,
     };
-    let (out, plan) = choices(state, p, ctx, facts, form.connects, sandbox, key).await?;
+    let owner = p.user.to_string();
+    let lookup = consent::Lookup::Existing(&state.db, &owner);
+    let (out, plan) = choices(state, lookup, ctx, facts, form.connects, sandbox, key).await?;
     let mut matches = out["choices"]
         .as_array()
         .ok_or(Error::Unavailable)?
@@ -303,14 +305,34 @@ async fn current_choice(
     Ok((selected.clone(), plan))
 }
 
-pub(crate) async fn options(state: &AppState, p: Person, q: Query, places: bool) -> Result<Value> {
+pub(crate) async fn options(
+    state: &AppState,
+    p: Person,
+    q: Query,
+    places: bool,
+    interactive: bool,
+) -> Result<Value> {
     if places != q.sandbox.is_some() || places && q.cursor.is_some() {
         return Err(Error::Invalid);
     }
     gate(state, p).await?;
     let (ctx, facts, connects) = Context::destination(state, &Session(p), &q.workspace).await?;
-    let (mut out, plan) =
-        choices(state, p, &ctx, &facts, connects, q.sandbox.as_deref(), None).await?;
+    let owner = p.user.to_string();
+    let lookup = if interactive {
+        consent::Lookup::Review(state, consent::browser(p))
+    } else {
+        consent::Lookup::Existing(&state.db, &owner)
+    };
+    let (mut out, plan) = choices(
+        state,
+        lookup,
+        &ctx,
+        &facts,
+        connects,
+        q.sandbox.as_deref(),
+        None,
+    )
+    .await?;
     if let Some(plan) = plan {
         plan.offer(
             state,
@@ -347,7 +369,11 @@ pub(crate) async fn confirm(
     if accepted {
         apply::kick(state, &job.id);
     }
-    Ok((accepted, consent::present(state, p, &job).await?, press))
+    Ok((
+        accepted,
+        consent::present(state, p, &job, false).await?,
+        press,
+    ))
 }
 
 async fn record_confirmation(
@@ -665,11 +691,16 @@ pub(crate) async fn jobs(state: &AppState, p: Person, q: Jobs) -> Result<Value> 
     Ok(json!({"jobs":items,"next_cursor":(rows.len()>20).then(||&rows[19].id)}))
 }
 
+pub(crate) async fn open_review(state: &AppState, p: Person, id: &str) -> Result<Value> {
+    let h = load(state, p, id).await?;
+    consent::present(state, p, &h, true).await
+}
+
 pub(crate) async fn get(state: &AppState, p: Person, id: &str, cancel: bool) -> Result<Value> {
     let mut h = load(state, p, id).await?;
     if cancel {
         worker::cancel(state, p, &h).await?;
         h = load(state, p, id).await?;
     }
-    consent::present(state, p, &h).await
+    consent::present(state, p, &h, false).await
 }

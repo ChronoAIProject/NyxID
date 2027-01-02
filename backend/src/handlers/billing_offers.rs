@@ -59,6 +59,7 @@ pub fn admin_routes() -> Router<AppState> {
             "/credits/offers",
             get(admin_list_credit_offers).post(create_credit_offer),
         )
+        .merge(super::billing_refills::routes())
         .route("/credits/offers/{id}", patch(edit_credit_offer))
         .route("/credits/offers/{id}/claims", get(list_credit_offer_claims))
         .layer(axum::middleware::map_response(private))
@@ -100,7 +101,7 @@ fn browser(auth: &AuthUser, headers: &HeaderMap) -> AppResult<()> {
     Ok(())
 }
 
-pub(crate) struct Admin(AuditActor);
+pub(crate) struct Admin(pub(super) AuditActor);
 impl FromRequestParts<AppState> for Admin {
     type Rejection = AppError;
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> AppResult<Self> {
@@ -233,7 +234,10 @@ pub(crate) async fn list_credit_offers(
     }
     Ok(Json(CreditOffers {
         enabled,
-        refills: false,
+        refills: enabled
+            && crate::services::billing::refills::require_ready(&state.db)
+                .await
+                .is_ok(),
         items,
     }))
 }

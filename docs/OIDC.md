@@ -576,7 +576,14 @@ The limit is 40 entries, counting duplicates. The page refuses a longer
 link in full. It [prepares a review](API.md#post-apiv1usersmeapp-consentprepare)
 for the signed-in person. NyxID checks an exact connection ID first,
 then a personal slug, a shared organization slug and finally a catalog
-slug with one matching connection. A disabled direct match blocks fallback.
+slug with one matching connection. A disabled connection stays disabled.
+If a name is missing during review, NyxID connects eligible personal platform
+services for the signed-in person and checks the list once more.
+If a disabled custom connection has the platform service's slug and the
+person has no connection to that catalog entry yet, NyxID can create a
+separate platform connection with the same slug, as on the Services page.
+The review shows the new connection before approval. A link naming the
+disabled connection by ID still fails.
 For an unknown or inaccessible service, the page links to Services and says
 “This link names a service that is not available to you.”
 

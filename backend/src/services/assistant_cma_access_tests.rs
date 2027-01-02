@@ -494,8 +494,17 @@ async fn creation_card_sends_access_only_on_browser_approval_of_the_current_serv
         )
         .await
         .unwrap();
-    let model = connected(db, &f.owner, "model", &server.uri()).await;
-    connected(db, &f.owner, "tools", &server.uri()).await;
+    let catalogs = db
+        .collection::<crate::models::downstream_service::DownstreamService>("downstream_services");
+    let platform = |slug: &str| {
+        let mut service = crate::test_utils::test_auto_connected_catalog_service();
+        service.slug = slug.into();
+        service
+    };
+    catalogs
+        .insert_many([platform("chrono-llm-public"), platform("ornn-api")])
+        .await
+        .unwrap();
     db.collection::<bson::Document>("api_keys")
         .update_one(
             doc! {"_id":&f.chat.api_key_id},
@@ -629,7 +638,8 @@ async fn creation_card_sends_access_only_on_browser_approval_of_the_current_serv
         )
         .await
         .unwrap();
-    let services = std::sync::Arc::new(std::sync::Mutex::new(json!(["model"])));
+    let defaults = json!(["chrono-llm-public", "cma", "ornn-api"]);
+    let services = std::sync::Arc::new(std::sync::Mutex::new(defaults.clone()));
     let current = services.clone();
     Mock::given(method("GET"))
         .and(path("/api/v1/account/quota"))
@@ -680,6 +690,14 @@ async fn creation_card_sends_access_only_on_browser_approval_of_the_current_serv
         "conversations/{}/acknowledgements/{id}/cma-consent",
         f.row.id
     );
+    let connections = db.collection::<bson::Document>(user_service::COLLECTION_NAME);
+    // The action itself needs its original CMA connection. The two other
+    // services must only be connected when the owner opens the card.
+    let personal = doc! {"user_id":&f.owner,"slug":{"$in":["chrono-llm-public","ornn-api"]}};
+    assert_eq!(
+        connections.count_documents(personal.clone()).await.unwrap(),
+        0
+    );
     let view = post_cma_consent(
         &f.state,
         &login.session_token,
@@ -689,16 +707,33 @@ async fn creation_card_sends_access_only_on_browser_approval_of_the_current_serv
         None,
     )
     .await;
-    assert_eq!(view["services"][0]["id"], model);
+    assert_eq!(connections.count_documents(personal).await.unwrap(), 2);
+    let mut ids = vec![connection.clone()];
+    for slug in ["chrono-llm-public", "ornn-api"] {
+        let row = connections
+            .find_one(doc! {"user_id":&f.owner,"slug":slug,"is_active":true})
+            .await
+            .unwrap()
+            .unwrap();
+        ids.push(row.get_str("_id").unwrap().to_owned());
+    }
+    ids.sort();
+    let shown: Vec<_> = view["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(shown, ids);
     let proof = view["review"].as_str().unwrap();
-    *services.lock().unwrap() = json!(["model", "storage"]);
+    *services.lock().unwrap() = json!(["cma", "storage"]);
     let Err(missing) = card::prepare_card(&f.state, browser, &f.row.id, id).await else {
         panic!("the review needs every connection");
     };
     let details = missing.response_body().details.unwrap();
     assert_eq!(details["reason"], "cma_connection_required");
     assert_eq!(details["target"], "storage");
-    *services.lock().unwrap() = json!(["model", "tools"]);
+    catalogs.insert_one(platform("storage")).await.unwrap();
     assert!(
         Box::pin(card::allow_card(
             &f.state, browser, &f.row.id, id, proof, &actor
@@ -707,6 +742,20 @@ async fn creation_card_sends_access_only_on_browser_approval_of_the_current_serv
         .is_err()
     );
     assert_eq!(cards(&f).await[0].status, "pending");
+    let storage = doc! {"user_id":&f.owner,"slug":"storage"};
+    assert_eq!(
+        connections.count_documents(storage.clone()).await.unwrap(),
+        0
+    );
+    connected(db, &f.owner, "tools", &server.uri()).await;
+    *services.lock().unwrap() = json!(["cma", "tools"]);
+    assert!(
+        Box::pin(card::allow_card(
+            &f.state, browser, &f.row.id, id, proof, &actor
+        ))
+        .await
+        .is_err()
+    );
     let grants = db.collection::<consent::Consent>(consent::COLLECTION_NAME);
     assert_eq!(
         grants
@@ -715,7 +764,7 @@ async fn creation_card_sends_access_only_on_browser_approval_of_the_current_serv
             .unwrap(),
         0
     );
-    *services.lock().unwrap() = json!(["model"]);
+    *services.lock().unwrap() = defaults;
     assert!(
         server
             .received_requests()
@@ -746,7 +795,7 @@ async fn creation_card_sends_access_only_on_browser_approval_of_the_current_serv
             .unwrap()
             .unwrap()
             .allowed_service_ids,
-        Some(vec![model])
+        Some(ids)
     );
     assert!(
         card::marker(
@@ -785,7 +834,7 @@ async fn creation_card_sends_access_only_on_browser_approval_of_the_current_serv
         .unwrap()
         .is_none()
     );
-    *services.lock().unwrap() = json!(["model", "storage"]);
+    *services.lock().unwrap() = json!(["cma", "storage"]);
     let decision = execution::check_mcp(
         db,
         &f.state.node_ws_manager,
@@ -805,6 +854,7 @@ async fn creation_card_sends_access_only_on_browser_approval_of_the_current_serv
     .await
     .unwrap();
     assert!(decision.admission.is_none());
+    assert_eq!(connections.count_documents(storage).await.unwrap(), 0);
     let details = decision.refusal.unwrap();
     assert_eq!(details["reason"], "cma_connection_required");
     assert_eq!(details["target"], "storage");

@@ -1,6 +1,7 @@
 import { findTurnReply } from "../../../../shared/assistantReplyIdentity";
 import allowedCardContinuation from "../../../../shared/allowed-card-continuation.json";
 import { translateApp } from "../../i18n/appTranslation";
+import { modelFailureMessage } from "./assistantTurnPresentation";
 import type {
   AssistantAcknowledgement,
   AssistantHistory,
@@ -104,6 +105,15 @@ export function acknowledgementDecisionLabel(
     : translateApp("{{status}} by {{by}}", { status: status, by: by});
 }
 
+/** The server's record proves that the failed reply changed nothing. */
+export function provenHarmless(reply: AssistantMessage): boolean {
+  return (
+    reply.recovery?.status === "available" &&
+    reply.action_outcome?.complete === true &&
+    !reply.action_outcome.retry_warning
+  );
+}
+
 export function retryInput(
   history: AssistantHistory | undefined,
   reply: AssistantMessage,
@@ -111,9 +121,10 @@ export function retryInput(
   if (
     reply.role !== "assistant" ||
     reply.status !== "failed" ||
-    reply.error_code === "cancelled" ||
-    reply.error_code === "outcome_unknown"
+    reply.error_code === "cancelled"
   )
+    return undefined;
+  if (reply.error_code === "outcome_unknown" && !provenHarmless(reply))
     return undefined;
   if (reply.recovery)
     return reply.recovery.status === "available"
@@ -191,6 +202,8 @@ function continuationInstruction(row: AssistantAcknowledgement): string {
 }
 
 export function storedAssistantError(code: string | null): string {
+  const modelFailure = modelFailureMessage(code);
+  if (modelFailure) return modelFailure;
   switch (code) {
     case "cancelled":
       return translateApp(

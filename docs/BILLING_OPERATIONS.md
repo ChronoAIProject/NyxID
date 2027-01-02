@@ -737,7 +737,27 @@ and database-time first/last failure; a successful attempt clears that step,
 while a drain/configuration skip preserves it. The `credit_offers` step keeps
 its last failure while offers are disabled, readiness is missing or accounting
 cutover is pending. A successful expiry update clears it even if no offers
-are due. Status publication uses the existing
+are due.
+
+The `credit_refills` step resumes from stored cursors. Preview
+filters by audience before paging and continues in pages of 50 in the
+same pass, including beyond the ordinary 5,000-person schedule budget.
+The default 300-second reconcile interval can consume MongoDB's entire
+default 300-second snapshot window before work starts. No audience size
+is guaranteed at every point in that interval. An immediate pass covers
+5,001 people in the group preview test with default snapshot retention.
+Allow for the queue and the full preview time when sizing history or
+shortening the interval. If MongoDB loses the snapshot, the job becomes
+`stale` and stores `snapshot_expired` in `credit_refills.stale_reason`.
+
+Unconfirmed jobs set `cleanup_pending` when they end. The worker removes
+up to 50 items per job per pass and clears the marker after the last
+page. Confirmed items remain available as financial evidence. Disabling
+allocations or the shared flag, missing either capability or pending
+exact readiness skips the step, including cleanup, and preserves its last
+failure. A restart resumes unfinished work. Stop jobs before rollback. A stale
+or failed job needs a new preview. Check grant ledger recovery for pending
+issuance. Status publication uses the existing
 fenced release of the `billing:reconcile` lease and adds no database commands.
 Holders that predate reconcile status retain the checkpoint and keep their earlier
 stop-on-error behavior. Counts cover passes observed by holders that publish status.

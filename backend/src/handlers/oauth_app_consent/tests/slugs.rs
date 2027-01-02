@@ -4,6 +4,8 @@ use crate::{
     test_utils::{test_membership, test_user_endpoint},
 };
 
+mod provisioning;
+
 impl Fixture {
     async fn connection(&self, owner: &str, slug: &str, catalog: Option<&str>) -> String {
         let id = Uuid::new_v4().to_string();
@@ -203,6 +205,19 @@ async fn unknown_and_foreign_names_and_ids_return_the_same_complete_refusal() {
     let f = Fixture::new().await;
     let owner = f.another_owner(user::UserType::Person).await;
     let other = f.connection(&owner, "private-connection", None).await;
+    let org = f.another_owner(user::UserType::Org).await;
+    let shared = f.connection(&org, "team-private", None).await;
+    f.state
+        .db
+        .collection::<org_membership::OrgMembership>(org_membership::COLLECTION_NAME)
+        .insert_one(test_membership(
+            &org,
+            &f.owner,
+            org_membership::OrgRole::Member,
+            Some(vec![]),
+        ))
+        .await
+        .unwrap();
     let missing = f.propose(&["my-connection", "unknown-name"]).await;
     assert_eq!(missing.0, StatusCode::CONFLICT);
     assert_eq!(
@@ -213,7 +228,13 @@ async fn unknown_and_foreign_names_and_ids_return_the_same_complete_refusal() {
     assert!(!missing.1.to_string().contains("unknown-name"));
     assert!(missing.1.get("services").is_none() && missing.1.get("review").is_none());
     let absent_id = Uuid::new_v4().to_string();
-    for name in ["private-connection", other.as_str(), absent_id.as_str()] {
+    for name in [
+        "private-connection",
+        other.as_str(),
+        "team-private",
+        shared.as_str(),
+        absent_id.as_str(),
+    ] {
         assert_eq!(f.propose(&["my-connection", name]).await, missing);
     }
     assert!(f.grant().await.is_none());

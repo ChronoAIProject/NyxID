@@ -346,11 +346,20 @@ pub struct ServiceToolOutcome {
     pub connection_id: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityClass {
+    Read,
+    Change,
+}
+
 /// One tool call made with the chat's key during a live turn. Metadata only:
 /// the label is a tool identifier, never arguments, results, or secrets.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TurnActivity {
-    /// Trusted decision linkage, presentation only; never execution authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_class: Option<ActivityClass>,
+    /// Trusted decision linkage, never execution authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<ActivityDecision>,
     #[serde(default)]
@@ -377,6 +386,18 @@ pub struct TurnActivity {
     pub started_at: DateTime<Utc>,
     #[serde(default, with = "crate::models::bson_datetime::optional")]
     pub ended_at: Option<DateTime<Utc>>,
+}
+
+impl TurnActivity {
+    pub fn completed(&self) -> bool {
+        self.decision
+            .as_ref()
+            .map_or(self.status == "completed", |d| d.state == "completed")
+    }
+
+    pub fn unfinished(&self) -> bool {
+        self.status == "running" || self.ended_at.is_none()
+    }
 }
 
 /// Content-free linkage between a rejected memory write and one recovery part.
@@ -486,6 +507,8 @@ pub struct ToolProgress {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RetryMatch {
     pub identities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads: Vec<String>,
     pub historical_digests: Vec<String>,
     pub historical_provider_tools: Vec<String>,
     #[serde(default)]

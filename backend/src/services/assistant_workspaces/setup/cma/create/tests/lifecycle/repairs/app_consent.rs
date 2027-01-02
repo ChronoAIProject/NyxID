@@ -7,7 +7,7 @@ use crate::{
 mod routes;
 
 impl Case {
-    async fn enable_consent(&self) -> (String, Vec<String>) {
+    async fn register_caller(&self) -> String {
         let db = &self.state.db;
         let user = self.p.user.to_string();
         crate::services::security_readiness_service::ready_test_replica(db).await;
@@ -40,6 +40,13 @@ impl Case {
             )
             .await
             .unwrap();
+        client.id
+    }
+
+    async fn enable_consent(&self) -> (String, Vec<String>) {
+        let client = self.register_caller().await;
+        let db = &self.state.db;
+        let user = self.p.user.to_string();
         let mut ids = Vec::new();
         for slug in ["model", "tools"] {
             let id = Uuid::new_v4().to_string();
@@ -57,12 +64,12 @@ impl Case {
             ids.push(id);
         }
         ids.sort();
-        (client.id, ids)
+        (client, ids)
     }
 
     async fn choice_result(&self) -> Result<Value> {
         let q = serde_json::from_value(json!({"workspace":WS,"sandbox":"box"})).unwrap();
-        Box::pin(options(&self.state, self.p, q, true)).await
+        Box::pin(options(&self.state, self.p, q, true, true)).await
     }
     fn require(&self, services: Value) {
         self.remote.lock().unwrap().requirements = Some(services);
@@ -96,6 +103,94 @@ impl Case {
             0
         );
     }
+}
+
+#[tokio::test]
+async fn workspace_review_connects_defaults_but_confirmation_and_dispatch_only_read() {
+    let t = Box::pin(Case::new()).await;
+    let client = t.register_caller().await;
+    let db = &t.state.db;
+    let owner = t.p.user.to_string();
+    let rows = db.collection::<Document>(user_service::COLLECTION_NAME);
+    let catalog = db.collection::<DownstreamService>(downstream_service::COLLECTION_NAME);
+    for slug in ["chrono-llm-public", "ornn-api"] {
+        let mut service = test_auto_connected_catalog_service();
+        service.slug = slug.into();
+        catalog.insert_one(service).await.unwrap();
+    }
+    let defaults = json!(["chrono-llm-public", "cma", "ornn-api"]);
+    t.require(defaults.clone());
+    let q = serde_json::from_value(json!({"workspace":WS,"sandbox":"box"})).unwrap();
+    assert!(matches!(
+        Box::pin(options(&t.state, t.p, q, true, false)).await,
+        Err(Error::Changed)
+    ));
+    assert_eq!(
+        rows.count_documents(doc! {"user_id":&owner}).await.unwrap(),
+        0
+    );
+    let body = t.choice_body().await;
+    let mut ids = Vec::new();
+    for slug in ["chrono-llm-public", "cma", "ornn-api"] {
+        let row = rows
+            .find_one(doc! {"user_id":&owner,"slug":slug,"is_active":true})
+            .await
+            .unwrap()
+            .unwrap();
+        ids.push(row.get_str("_id").unwrap().to_owned());
+    }
+    ids.sort();
+    assert_eq!(
+        rows.count_documents(doc! {"user_id":&owner}).await.unwrap(),
+        3
+    );
+
+    let mut later = test_auto_connected_catalog_service();
+    later.slug = "later".into();
+    catalog.insert_one(later).await.unwrap();
+    t.require(json!(["later"]));
+    t.rejected(body.clone()).await;
+    assert_eq!(
+        rows.count_documents(doc! {"user_id":&owner,"slug":"later"})
+            .await
+            .unwrap(),
+        0
+    );
+    t.require(defaults);
+    let (_, job, press) = Box::pin(record_confirmation(
+        &t.state,
+        t.p,
+        &Uuid::new_v4().to_string(),
+        serde_json::from_value(body).unwrap(),
+    ))
+    .await
+    .unwrap();
+    assert!(press.is_some());
+    let grant = db
+        .collection::<grants::Consent>(grants::COLLECTION_NAME)
+        .find_one(doc! {"user_id":&owner,"client_id":client})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(grant.allowed_service_ids, Some(ids));
+    t.require(json!(["later"]));
+    let links =
+        crate::services::assistant_cma_gateway::workspace::Links::setup(&t.state, &Session(t.p))
+            .await
+            .unwrap();
+    assert_eq!(
+        consent::dispatch(&t.state, t.p, &links, job.cma.as_ref().unwrap())
+            .await
+            .unwrap(),
+        consent::Dispatch::Wait
+    );
+    assert_eq!(
+        rows.count_documents(doc! {"user_id":&owner,"slug":"later"})
+            .await
+            .unwrap(),
+        0
+    );
+    db.drop().await.unwrap();
 }
 
 #[tokio::test]

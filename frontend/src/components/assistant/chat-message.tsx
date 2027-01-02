@@ -1003,11 +1003,19 @@ export function ChatMessageBubble({
         ) : null}
         {message.status === "error" && message.actionOutcome ? (
           <div role="note" className="mt-2 space-y-1 text-13 text-muted-foreground">
-            <p>{message.actionOutcome.summary}</p>
+            <p>{message.actionOutcome.summary === "Nothing was changed. You can try again."
+              ? translateUi("Nothing was changed. You can try again.")
+              : message.actionOutcome.summary}</p>
             {message.actionOutcome.actions.length > 0 ? (
               <ul className="list-disc space-y-1 pl-5">
                 {message.actionOutcome.actions.map((action) => (
-                  <li key={action.activity_id}>{action.summary}</li>
+                  <li key={action.activity_id}>
+                    {action.status === "refused"
+                      ? translateUi("Refused: {{label}}", { label: action.label })
+                      : action.status === "failed"
+                        ? translateUi("Failed: {{label}}", { label: action.label })
+                        : action.summary}
+                  </li>
                 ))}
               </ul>
             ) : null}

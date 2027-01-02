@@ -2174,6 +2174,8 @@ mod tests {
                 id: grant_id.to_string(),
                 batch_id: "batch-1".to_string(),
                 offer_id: None,
+                refill_seq: 0,
+                refill_origin: None,
                 schedule_origin: None,
                 recipient_user_id: owner_id.to_string(),
                 target_kind: BillingTargetKind::SelectedUsers,

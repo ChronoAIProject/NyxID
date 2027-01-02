@@ -275,7 +275,7 @@ impl Case {
 
     async fn place(&self) -> Value {
         let query = serde_json::from_value(json!({"workspace":WS,"sandbox":"box"})).unwrap();
-        Box::pin(options(&self.state, self.p, query, true))
+        Box::pin(options(&self.state, self.p, query, true, true))
             .await
             .unwrap()
     }
@@ -408,6 +408,7 @@ async fn occupied_slot_and_unknown_quota_still_offer_existing_places() {
             t.p,
             serde_json::from_value(json!({"workspace":WS})).unwrap(),
             false,
+            true,
         ))
     };
     let view = first().await.unwrap();
@@ -659,7 +660,9 @@ async fn new_sandbox_pins_journal_before_permission() {
     let t = Box::pin(Case::new()).await;
     t.remote.lock().unwrap().quota = Some(json!({"used":0,"limit":8,"available":8}));
     let q = serde_json::from_value(json!({"workspace":WS})).unwrap();
-    let initial = Box::pin(options(&t.state, t.p, q, false)).await.unwrap();
+    let initial = Box::pin(options(&t.state, t.p, q, false, true))
+        .await
+        .unwrap();
     let mut body = form();
     body["parent"] = initial["choices"][0]["parent"].clone();
     body["review"] = initial["choices"][0]["review"].clone();

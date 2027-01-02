@@ -4826,6 +4826,18 @@ impl PreparedProxyCall {
         )
     }
 
+    pub(crate) fn activity_class(&self) -> crate::models::assistant_conversation::ActivityClass {
+        if self
+            .operation
+            .image_publication
+            .as_ref()
+            .is_some_and(|p| p.action == "cancel")
+        {
+            return crate::models::assistant_conversation::ActivityClass::Change;
+        }
+        self.action_facts().class.into()
+    }
+
     pub(crate) fn action_facts(&self) -> super::assistant_acknowledgement_service::ActionFacts {
         use super::assistant_acknowledgement_service as acks;
         let effects = self.effects();
@@ -6455,6 +6467,9 @@ impl ToolResponse {
     pub(crate) fn response_body_error_code(&self) -> Option<&'static str> {
         if self.is_policy_refusal() {
             return None;
+        }
+        if matches!(self.origin, ToolResponseOrigin::PublicationUnconfirmed) {
+            return Some("response_validation_failed");
         }
         if let Some(code) = self.receipt_body_error_code {
             return Some(code);

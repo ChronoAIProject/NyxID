@@ -27,7 +27,7 @@ impl Case {
 
     async fn initial(&self) -> Value {
         let q = serde_json::from_value(json!({"workspace":WS})).unwrap();
-        Box::pin(options(&self.state, self.p, q, false))
+        Box::pin(options(&self.state, self.p, q, false, true))
             .await
             .unwrap()
     }

@@ -95,8 +95,7 @@ pub(crate) async fn marker(
         let gateway = CatalogCmaGateway::from_parts(db, keys, config, &live.id);
         let quota = gateway.creation_quota(owner).await?;
         let plan = cma::Plan::resolve_with(
-            db,
-            owner,
+            cma::Lookup::Existing(db, owner),
             live.id.clone(),
             client,
             &deployment,
@@ -142,6 +141,7 @@ async fn context(
     browser: Browser,
     conversation: &str,
     id: &str,
+    preparing: bool,
 ) -> AppResult<(cma::Plan, String)> {
     let db = &state.db;
     let owner = browser.user.to_string();
@@ -209,10 +209,14 @@ async fn context(
         row.arguments_digest
     ]));
     let quota = gateway.creation_quota(&owner).await?;
+    let lookup = if preparing {
+        cma::Lookup::Review(state, browser)
+    } else {
+        cma::Lookup::Existing(db, &owner)
+    };
     Ok((
         cma::Plan::resolve_with(
-            db,
-            &owner,
+            lookup,
             catalog.into(),
             client,
             &deployment,
@@ -230,7 +234,7 @@ pub(crate) async fn prepare_card(
     conversation: &str,
     id: &str,
 ) -> AppResult<Review> {
-    let (plan, parent) = context(state, browser, conversation, id).await?;
+    let (plan, parent) = context(state, browser, conversation, id, true).await?;
     plan.review(state, browser, &parent).await
 }
 
@@ -242,7 +246,7 @@ pub(crate) async fn allow_card(
     review: &str,
     actor: &AuditActor,
 ) -> AppResult<(AssistantAcknowledgement, after_press::Press)> {
-    let (plan, parent) = context(state, browser, conversation, id).await?;
+    let (plan, parent) = context(state, browser, conversation, id, false).await?;
     let approval = plan.verify(state, browser, &parent, review)?;
     let row = acks::approve_cma_creation(&state.db, actor, conversation, id, &approval).await?;
     Ok((row, approval.after_press()))

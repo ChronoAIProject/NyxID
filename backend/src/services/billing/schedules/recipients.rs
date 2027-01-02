@@ -451,6 +451,42 @@ pub(super) async fn load_member(
     Ok(row.filter(|row| schedule.is_active && row.is_eligible && row.next_due_at <= now))
 }
 
+pub(in crate::services::billing) async fn record_renewal(
+    db: &mongodb::Database,
+    schedule_id: &str,
+    user: &str,
+    window: SchedulePeriod,
+    now: DateTime<Utc>,
+    session: Option<&mut mongodb::ClientSession>,
+) -> AppResult<()> {
+    let rows = db.collection::<CreditScheduleRecipient>(RECIPIENTS);
+    let mut update = doc! {
+        "$max":{"next_due_at":bson::DateTime::from_chrono(window.end)},
+        "$set":{"updated_at":bson::DateTime::from_chrono(now)}
+    };
+    let filter = recipient_filter(schedule_id, user);
+    if let Some(tx) = session {
+        let enrollment = doc! {
+            "_id":Uuid::new_v4().to_string(),
+            "anchor_at":bson::DateTime::from_chrono(window.start),
+            "created_at":bson::DateTime::from_chrono(now)
+        };
+        update.insert("$setOnInsert", enrollment);
+        update.insert(
+            "$set",
+            doc! {"is_eligible":true,"updated_at":bson::DateTime::from_chrono(now)},
+        );
+        update.insert("$inc", doc! {"eligibility_version":1_i64});
+        rows.update_one(filter, update)
+            .upsert(true)
+            .session(tx)
+            .await?;
+    } else {
+        rows.update_one(filter, update).await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn issue_recipient_window(
     db: &mongodb::Database,
     schedule: &CreditSchedule,
@@ -459,8 +495,8 @@ pub(super) async fn issue_recipient_window(
     stats: &mut DisbursementStats,
 ) -> AppResult<()> {
     let window = recipient_period(schedule.recurrence, recipient.anchor_at, now)?;
-    let expires_at = resolve_expiry(&schedule.expiry, &window, window.start);
-    if expires_at.is_some_and(|expiry| expiry <= now) {
+    let period = frozen_period(schedule, window, window.start);
+    if period.expires_at.is_some_and(|expiry| expiry <= now) {
         // A short expiry can elapse before a delayed worker runs. Do not
         // mint already-expired money; resume at this recipient's next cycle.
         db.collection::<CreditScheduleRecipient>(RECIPIENTS)
@@ -471,29 +507,6 @@ pub(super) async fn issue_recipient_window(
             .await?;
         return Ok(());
     }
-    let period = CreditSchedulePeriod {
-        allow_org_transfer: schedule.allow_org_transfer,
-        id: period_id(&schedule.id, window.start),
-        schedule_id: schedule.id.clone(),
-        period_start: window.start,
-        period_end: window.end,
-        status: SchedulePeriodStatus::Disbursing,
-        amount: schedule.amount,
-        expires_at,
-        target_kind: schedule.target_kind,
-        target_user_ids: vec![],
-        target_org_ids: schedule.target_org_ids.clone(),
-        target_group_ids: schedule.target_group_ids.clone(),
-        scope: schedule.scope.clone(),
-        service_limits: schedule.service_limits.clone(),
-        reason: schedule.reason.clone(),
-        cursor_user_id: None,
-        disbursed_count: 0,
-        lease_expires_at: None,
-        created_at: now,
-        updated_at: now,
-        completed_at: None,
-    };
     let mut grants = grants_for_recipients(
         schedule,
         &period,
@@ -533,14 +546,15 @@ pub(super) async fn issue_recipient_window(
         super::super::grants::mark_issued_ledgered(db, &grant.id, now).await?;
         stats.grants_ledgered += 1;
     }
-    // A stale worker cannot move next_due backwards after a newer renewal.
-    db.collection::<CreditScheduleRecipient>(RECIPIENTS)
-        .update_one(
-            doc! { "_id": &recipient.id },
-            doc! { "$max": { "next_due_at": bson::DateTime::from_chrono(window.end) },
-            "$set": { "updated_at": bson::DateTime::from_chrono(now) } },
-        )
-        .await?;
+    record_renewal(
+        db,
+        &schedule.id,
+        &recipient.recipient_user_id,
+        window,
+        now,
+        None,
+    )
+    .await?;
     db.collection::<CreditSchedule>(CREDIT_SCHEDULES)
         .update_one(
             doc! { "_id": &schedule.id },

@@ -56,6 +56,7 @@ pub struct Output {
 // Decode metadata independently so user data cannot change delivery checks.
 #[derive(serde::Deserialize)]
 struct Metadata {
+    changes: Option<u32>,
     run: Option<String>,
     status: String,
     error: Option<String>,
@@ -68,6 +69,9 @@ impl Output {
     pub fn unknown(&self) -> bool {
         serde_json::from_str::<Metadata>(&self.text)
             .is_ok_and(|meta| meta.error.as_deref() == Some("outcome_unknown"))
+    }
+    pub fn changes(&self) -> Option<u32> {
+        serde_json::from_str::<Metadata>(&self.text).ok()?.changes
     }
     pub fn waiting(&self) -> bool {
         serde_json::from_str::<Metadata>(&self.text).is_ok_and(|meta| meta.status == "waiting")

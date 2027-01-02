@@ -492,6 +492,40 @@ impl CatalogCmaGateway {
         }
     }
 
+    // Inventory release needs the exact CMA problem before map_status folds
+    // missing routes, resources and operations into the same NotFound error.
+    pub(super) async fn lifecycle_operation_absent(
+        &self,
+        owner: &str,
+        operation: &str,
+    ) -> CmaResult<bool> {
+        let (response, _) = self
+            .exchange(
+                owner,
+                reqwest::Method::GET,
+                &["api", "v1", "agent-lifecycle", operation],
+                None,
+                &[],
+                None,
+                None,
+                &super::identity_service::PrincipalClaims::delegated(),
+            )
+            .await?;
+        if response.status() != reqwest::StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        let problem = bounded_body(response).await?;
+        Ok(
+            problem.get("code").and_then(Value::as_str) == Some("not_found")
+                && problem
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| {
+                        kind.ends_with("/problems/agent-lifecycle-operation-not-found")
+                    }),
+        )
+    }
+
     pub(super) async fn sandbox_inventory_page(
         &self,
         owner: &str,

@@ -130,6 +130,10 @@ export const recoverySchema = z.object({
   text: z.string().nullable(),
   attachments: z.array(z.string()),
 });
+const actionOutcomeSchema = z.object({
+  complete: z.boolean(),
+  retry_warning: z.string().nullish(),
+});
 const failureReasonSchema = z.object({
   source: z.string(),
   stage: z.string(),
@@ -202,6 +206,7 @@ export const messageSchema = z.object({
     .nullish(),
   continuation_of: z.string().nullish(),
   recovery: recoverySchema.nullish(),
+  action_outcome: actionOutcomeSchema.nullish(),
   upstream_error_code: z.string().nullish(),
   activity_total: z.number().int().nonnegative().nullish(),
   continued_after_restart: z.boolean().optional(),

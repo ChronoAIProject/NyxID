@@ -331,7 +331,7 @@ async fn grant_current_period(
     if inserted {
         #[cfg(test)]
         tests::after_calendar_insert().await;
-        progress::refresh_count(db, period).await?;
+        progress::refresh_count(db, period, None).await?;
         db.collection::<CreditSchedule>(CREDIT_SCHEDULES)
             .update_one(
                 doc! { "_id": &schedule.id },
