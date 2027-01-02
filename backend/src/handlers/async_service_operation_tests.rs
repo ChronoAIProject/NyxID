@@ -3138,7 +3138,14 @@ async fn sandbox_page_approves_the_held_creation_in_the_owner_session() {
         .unwrap();
     assert_eq!(grant.allowed_service_ids, Some(ids));
     assert_eq!(a.watch().await.operation_id.as_deref(), Some("lifecycle-1"));
-    assert_eq!(a.mutations.load(Ordering::SeqCst), 1);
+    // One creation, and one message that the app can pick up its access.
+    let calls = a.calls.lock().unwrap().clone();
+    let told = calls
+        .iter()
+        .filter(|path| path.ends_with("/api/v1/nyxid-access"))
+        .count();
+    assert_eq!(told, 1);
+    assert_eq!(a.mutations.load(Ordering::SeqCst) - told, 1);
     db.drop().await.unwrap();
 }
 
