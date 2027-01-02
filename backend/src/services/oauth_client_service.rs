@@ -1311,6 +1311,57 @@ pub async fn get_client_for_creator(
         .ok_or_else(|| AppError::NotFound("OAuth client not found".to_string()))
 }
 
+// Serialize concurrent assignments on the same service, including activation
+// of a client which kept its service while disabled.
+async fn check_caller_assignment(
+    db: &mongodb::Database,
+    session: &mut mongodb::ClientSession,
+    client_id: &str,
+) -> AppResult<()> {
+    let clients = db.collection::<Document>(OAUTH_CLIENTS);
+    let row = clients
+        .find_one(doc! {"_id":client_id, "is_active":true})
+        .projection(doc! {"caller_service_id":1})
+        .session(&mut *session)
+        .await?;
+    let Some(service) = row
+        .as_ref()
+        .and_then(|r| r.get_str("caller_service_id").ok())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    let mut filter = super::retired_service_service::exclusion_filter();
+    filter.extend(doc! {"_id":service,"is_active":true});
+    if db
+        .collection::<Document>(crate::models::downstream_service::COLLECTION_NAME)
+        .update_one(
+            filter,
+            doc! {"$set":{"oauth_caller_fence":Uuid::new_v4().to_string()}},
+        )
+        .session(&mut *session)
+        .await?
+        .matched_count
+        != 1
+    {
+        return Err(AppError::ValidationError(
+            "Select an active catalog service".into(),
+        ));
+    }
+    if clients
+        .find_one(doc! {"_id":{"$ne":client_id},"is_active":true,"caller_service_id":service})
+        .projection(doc! {"_id":1})
+        .session(&mut *session)
+        .await?
+        .is_some()
+    {
+        return Err(AppError::ValidationError(
+            "Another active app already uses this caller service".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Security changes increment a durable source epoch even if bounded grant
 /// invalidation needs additional batches. Re-enabling cannot restore old grants.
 async fn apply_client_update(
@@ -1357,6 +1408,10 @@ async fn apply_client_update(
                     .get_document("$unset")
                     .is_ok_and(|u| u.contains_key("caller_service_id"));
                 let replacement = set.and_then(|s| s.get_str("caller_service_id").ok());
+                if replacement.is_some() || set.is_some_and(|s| s.get_bool("is_active") == Ok(true))
+                {
+                    check_caller_assignment(db, session, &client_id).await?;
+                }
                 if cleared
                     || replacement.is_some()
                     || set.is_some_and(|s| s.get_bool("is_active").ok() == Some(false))

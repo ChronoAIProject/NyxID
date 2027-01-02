@@ -486,7 +486,9 @@ bound the session or revalidation interval to the acceptable delay.
 Only a platform admin in a first-party session can [configure caller bindings](API.md#patch-apiv1adminoauth-clientsclient_id)
 for an active confidential app with a secret. Select one active catalog service
 by ID in `caller_service_id`. It identifies the service whose callers the app
-acts for. An absent or empty selection disables new exchanges. The idle
+acts for. Only one active app can name a given service. Saving the setting
+or reactivating the app checks this in the same transaction. An absent or
+empty selection disables new exchanges. The idle
 limit `binding_idle_days` counts from the last exchange and defaults to 7
 days. Choose a whole number from 1 through 90. A shorter limit applies
 immediately, measured from the last exchange. A longer limit can extend the

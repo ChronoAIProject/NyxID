@@ -613,3 +613,109 @@ async fn machine_warning_tracks_the_live_app_grant_and_its_replacement() {
     );
     db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn one_active_app_per_caller_service_including_concurrent_saves_and_reactivation() {
+    use crate::services::{
+        audit_service::required,
+        oauth_client_service::{AdminSettings, AdminUpdateClient, admin_update_client},
+    };
+    fn service(id: &str) -> AdminUpdateClient<'_> {
+        AdminUpdateClient {
+            settings: Some(AdminSettings {
+                caller_service_id: Some(id),
+                binding_idle_days: None,
+                first_party_management: None,
+                organization_directory_enabled: None,
+                client_key_renewal_enabled: None,
+                receiver: None,
+                intent: required::intent(None, "admin_oauth_client_updated", None).unwrap(),
+            }),
+            ..Default::default()
+        }
+    }
+    let f = Fixture::new().await;
+    let db = &f.state.db;
+    let (second, _) = oauth_client_service::create_client(
+        db,
+        "Second",
+        &[],
+        "confidential",
+        &f.owner,
+        "",
+        "openid profile email roles proxy",
+        oauth_client::ScopeProvenance::Explicit,
+        false,
+        None,
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    let id = oauth_client_service::get_client(db, &f.client)
+        .await
+        .unwrap()
+        .caller_service_id
+        .unwrap();
+    admin_update_client(db, &f.client, service(""))
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(
+        admin_update_client(db, &f.client, service(&id)),
+        admin_update_client(db, &second.id, service(&id))
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    let (first, other) = if a.is_ok() {
+        (&f.client, &second.id)
+    } else {
+        (&second.id, &f.client)
+    };
+    assert!(
+        oauth_client_service::get_client(db, other)
+            .await
+            .unwrap()
+            .caller_service_id
+            .is_none()
+    );
+    admin_update_client(
+        db,
+        first,
+        AdminUpdateClient {
+            is_active: Some(false),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    admin_update_client(db, other, service(&id)).await.unwrap();
+    assert!(
+        admin_update_client(
+            db,
+            first,
+            AdminUpdateClient {
+                is_active: Some(true),
+                ..Default::default()
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        !oauth_client_service::get_client(db, first)
+            .await
+            .unwrap()
+            .is_active
+    );
+    admin_update_client(db, other, service("")).await.unwrap();
+    admin_update_client(
+        db,
+        first,
+        AdminUpdateClient {
+            is_active: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    db.drop().await.unwrap();
+}
