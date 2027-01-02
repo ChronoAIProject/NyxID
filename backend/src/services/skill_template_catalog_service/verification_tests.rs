@@ -448,12 +448,12 @@ async fn worker_pages_due_entries_and_refuses_writes_after_lease_loss_or_shutdow
     .unwrap();
     let runtime = shutdown::Runtime::default();
     sweep_with_shutdown(&db, &runtime).await.unwrap();
-    assert_eq!(rows.count_documents(doc! {}).await.unwrap(), 47);
+    assert_eq!(rows.count_documents(doc! {}).await.unwrap(), 54);
     assert_eq!(
         rows.count_documents(doc! {"reconcile.reconcile_due_at":{"$gt":bson::DateTime::now()}})
             .await
             .unwrap(),
-        47,
+        54,
         "Both 32-row pages must settle"
     );
     let before: Vec<bson::Document> = db
@@ -494,7 +494,7 @@ async fn worker_pages_due_entries_and_refuses_writes_after_lease_loss_or_shutdow
         rows.count_documents(doc! {"reconcile.reconcile_due_at":{"$lte":bson::DateTime::now()}})
             .await
             .unwrap(),
-        47,
+        54,
         "One mismatch makes every entry due, including future-scheduled unbound drafts"
     );
     db.collection::<bson::Document>(COLLECTION_NAME)

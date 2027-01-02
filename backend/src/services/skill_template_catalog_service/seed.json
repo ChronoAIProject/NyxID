@@ -361,5 +361,613 @@
         }
       }
     }
+  },
+  {
+    "slug": "ai-front-desk",
+    "source": {
+      "kind": "skill",
+      "skill_id": "754ef331-9564-4410-842d-c83db612a74c",
+      "name": "metacortex-employee-front-desk",
+      "version": "1.10",
+      "sha256": "681de972d2f531a1a6f21fd2305e0f05271ed66dcfc3b419a2d55a59e1f3e1c7"
+    },
+    "unbound_reason": null,
+    "curated": {
+      "category": "operations",
+      "rank": 7,
+      "featured": false,
+      "locales": {
+        "en": {
+          "title": "Hire an AI front desk",
+          "summary": "Give guests a warm welcome with confirmed bookings, booking codes, and help with changes and cancellations.",
+          "inputs": [
+            {
+              "label": "Company information",
+              "help": "Share your business introduction, services, and approved customer guidance."
+            },
+            {
+              "label": "Booking details",
+              "help": "Share your sessions, capacity, and booking rules."
+            },
+            {
+              "label": "Report preferences",
+              "help": "Choose when and where to receive reports, or choose no reports."
+            }
+          ],
+          "output": "Confirmed bookings, booking codes, and up-to-date records of changes and cancellations.",
+          "override_reason": "Use concise customer-facing setup guidance and outcome-focused input prompts."
+        },
+        "zh-CN": {
+          "title": "请一位 AI 前台",
+          "summary": "让来宾安心赴约，获得预约确认、预约码，以及改约和取消结果。",
+          "inputs": [
+            {
+              "label": "公司资料",
+              "help": "请提供业务介绍、服务内容和已确认的对客说明。"
+            },
+            {
+              "label": "预约安排",
+              "help": "请提供可预约场次、容量和预约规则。"
+            },
+            {
+              "label": "汇报偏好",
+              "help": "请选择接收汇报的时间和位置，也可以选择不接收汇报。"
+            }
+          ],
+          "output": "预约确认、预约码，以及及时更新的改约和取消记录。"
+        },
+        "zh-TW": {
+          "title": "請一位 AI 櫃檯接待",
+          "summary": "讓來賓安心赴約，取得預約確認、預約碼，以及改約和取消結果。",
+          "inputs": [
+            {
+              "label": "公司資料",
+              "help": "請提供業務介紹、服務內容和已確認的對客說明。"
+            },
+            {
+              "label": "預約安排",
+              "help": "請提供可預約場次、容量和預約規則。"
+            },
+            {
+              "label": "回報偏好",
+              "help": "請選擇接收回報的時間和位置，也可以選擇不接收回報。"
+            }
+          ],
+          "output": "預約確認、預約碼，以及即時更新的改約和取消紀錄。"
+        }
+      }
+    }
+  },
+  {
+    "slug": "ai-community-manager",
+    "source": {
+      "kind": "skill",
+      "skill_id": "5c0facff-e93a-4fc1-8e0c-2b43d47cce40",
+      "name": "metacortex-employee-community-support",
+      "version": "1.10",
+      "sha256": "fc13802c49a74b79468ba7dbf06445dcf6950696c04519ad0ce20c9b5554eacc"
+    },
+    "unbound_reason": null,
+    "curated": {
+      "category": "communications",
+      "rank": 8,
+      "featured": false,
+      "locales": {
+        "en": {
+          "title": "Hire an AI community manager",
+          "summary": "Give your community helpful answers to everyday questions and a clear list of issues that need follow-up.",
+          "inputs": [
+            {
+              "label": "Company information",
+              "help": "Share your business introduction, services, and approved customer guidance."
+            },
+            {
+              "label": "Community and questions",
+              "help": "Name the Telegram group and the questions you want covered."
+            },
+            {
+              "label": "Report preferences",
+              "help": "Choose when and where to receive reports, or choose no reports."
+            }
+          ],
+          "output": "Helpful community replies, unresolved questions, and a follow-up list.",
+          "override_reason": "Use concise customer-facing setup guidance and outcome-focused input prompts."
+        },
+        "zh-CN": {
+          "title": "请一位 AI 社群管家",
+          "summary": "让社群成员及时获得日常问题的答复，并让待跟进事项清晰可见。",
+          "inputs": [
+            {
+              "label": "公司资料",
+              "help": "请提供业务介绍、服务内容和已确认的对客说明。"
+            },
+            {
+              "label": "社群与问题",
+              "help": "请说明要服务的 Telegram 群和需要回答的问题。"
+            },
+            {
+              "label": "汇报偏好",
+              "help": "请选择接收汇报的时间和位置，也可以选择不接收汇报。"
+            }
+          ],
+          "output": "实用的社群答复、未解决的问题和跟进清单。"
+        },
+        "zh-TW": {
+          "title": "請一位 AI 社群管家",
+          "summary": "讓社群成員即時取得日常問題的答覆，並讓待跟進事項清晰可見。",
+          "inputs": [
+            {
+              "label": "公司資料",
+              "help": "請提供業務介紹、服務內容和已確認的對客說明。"
+            },
+            {
+              "label": "社群與問題",
+              "help": "請說明要服務的 Telegram 群和需要回答的問題。"
+            },
+            {
+              "label": "回報偏好",
+              "help": "請選擇接收回報的時間和位置，也可以選擇不接收回報。"
+            }
+          ],
+          "output": "實用的社群答覆、未解決的問題和跟進清單。"
+        }
+      }
+    }
+  },
+  {
+    "slug": "ai-business-analyst",
+    "source": {
+      "kind": "skill",
+      "skill_id": "5f26740f-95ee-4af2-a7f4-603c7917c8b1",
+      "name": "metacortex-employee-data-analyst",
+      "version": "1.7",
+      "sha256": "9318cd0f5484f561d2eafa7e70b9827c6b9f700a9a8fbf29e07d685313bb95d8"
+    },
+    "unbound_reason": null,
+    "curated": {
+      "category": "operations",
+      "rank": 9,
+      "featured": false,
+      "locales": {
+        "en": {
+          "title": "Hire an AI business analyst",
+          "summary": "Understand how your business is doing with verifiable metrics, meaningful changes, and practical recommendations.",
+          "inputs": [
+            {
+              "label": "Company information",
+              "help": "Share your business introduction, services, and approved customer guidance."
+            },
+            {
+              "label": "Business data and period",
+              "help": "Share an existing business table, the reporting period, and the questions you want answered."
+            },
+            {
+              "label": "Report preferences",
+              "help": "Choose when and where to receive reports, or choose no reports."
+            }
+          ],
+          "output": "A business report with verifiable metrics, notable differences, and recommendations.",
+          "override_reason": "Use concise customer-facing setup guidance and outcome-focused input prompts."
+        },
+        "zh-CN": {
+          "title": "请一位 AI 经营分析师",
+          "summary": "用可复核的指标看清经营表现，了解关键变化并获得实用建议。",
+          "inputs": [
+            {
+              "label": "公司资料",
+              "help": "请提供业务介绍、服务内容和已确认的对客说明。"
+            },
+            {
+              "label": "经营数据与期间",
+              "help": "请提供已有经营表、分析期间和希望解答的问题。"
+            },
+            {
+              "label": "汇报偏好",
+              "help": "请选择接收汇报的时间和位置，也可以选择不接收汇报。"
+            }
+          ],
+          "output": "包含可复核指标、重要差异和建议的经营报告。"
+        },
+        "zh-TW": {
+          "title": "請一位 AI 經營分析師",
+          "summary": "用可複核的指標看清經營表現，了解關鍵變化並取得實用建議。",
+          "inputs": [
+            {
+              "label": "公司資料",
+              "help": "請提供業務介紹、服務內容和已確認的對客說明。"
+            },
+            {
+              "label": "經營資料與期間",
+              "help": "請提供既有經營表、分析期間和希望解答的問題。"
+            },
+            {
+              "label": "回報偏好",
+              "help": "請選擇接收回報的時間和位置，也可以選擇不接收回報。"
+            }
+          ],
+          "output": "包含可複核指標、重要差異和建議的經營報告。"
+        }
+      }
+    }
+  },
+  {
+    "slug": "ai-brand-listening",
+    "source": {
+      "kind": "skill",
+      "skill_id": "28c452d6-1e93-41f5-a82d-17e0b83b6f89",
+      "name": "metacortex-employee-brand-watch",
+      "version": "1.7",
+      "sha256": "d0ab91d26d1ce4bc273bef2f4ae7f32999a2952b9780ea5af600814726262946"
+    },
+    "unbound_reason": null,
+    "curated": {
+      "category": "research",
+      "rank": 10,
+      "featured": false,
+      "locales": {
+        "en": {
+          "title": "Hire an AI brand listening analyst",
+          "summary": "Stay informed about public discussion of your brand, with source links, priority issues, and clear follow-ups.",
+          "inputs": [
+            {
+              "label": "Company information",
+              "help": "Share your business introduction, services, and approved customer guidance."
+            },
+            {
+              "label": "Listening scope",
+              "help": "Share the names, keywords, and time period you want covered."
+            },
+            {
+              "label": "Report preferences",
+              "help": "Choose when and where to receive reports, or choose no reports."
+            }
+          ],
+          "output": "A sourced discussion brief, prioritized follow-ups, and any gaps in coverage.",
+          "override_reason": "Use concise customer-facing setup guidance and outcome-focused input prompts."
+        },
+        "zh-CN": {
+          "title": "请一位 AI 舆情分析师",
+          "summary": "及时了解品牌的公开讨论，获得来源链接、重点问题和明确的跟进事项。",
+          "inputs": [
+            {
+              "label": "公司资料",
+              "help": "请提供业务介绍、服务内容和已确认的对客说明。"
+            },
+            {
+              "label": "监测范围",
+              "help": "请提供要关注的名称、关键词和时间范围。"
+            },
+            {
+              "label": "汇报偏好",
+              "help": "请选择接收汇报的时间和位置，也可以选择不接收汇报。"
+            }
+          ],
+          "output": "附来源的舆情简报、按优先级排列的跟进事项和监测覆盖缺口。"
+        },
+        "zh-TW": {
+          "title": "請一位 AI 輿情分析師",
+          "summary": "即時了解品牌的公開討論，取得來源連結、重點問題和明確的跟進事項。",
+          "inputs": [
+            {
+              "label": "公司資料",
+              "help": "請提供業務介紹、服務內容和已確認的對客說明。"
+            },
+            {
+              "label": "監測範圍",
+              "help": "請提供要關注的名稱、關鍵字和時間範圍。"
+            },
+            {
+              "label": "回報偏好",
+              "help": "請選擇接收回報的時間和位置，也可以選擇不接收回報。"
+            }
+          ],
+          "output": "附來源的輿情簡報、按優先順序排列的跟進事項和監測涵蓋缺口。"
+        }
+      }
+    }
+  },
+  {
+    "slug": "business-checkup-team",
+    "source": {
+      "kind": "skill",
+      "skill_id": "8efdd55d-3011-4562-a9ce-b09d19caf550",
+      "name": "metacortex-team-business-checkup",
+      "version": "1.7",
+      "sha256": "b53094d3766680a319789a49a3cbd387839d88463a608c1579ba85c2803a497c"
+    },
+    "unbound_reason": null,
+    "curated": {
+      "category": "operations",
+      "rank": 11,
+      "featured": false,
+      "locales": {
+        "en": {
+          "title": "Hire an AI business checkup advisor",
+          "summary": "Get a clear business checkup with key metrics, unusual changes, and recommendations you can act on.",
+          "inputs": [
+            {
+              "label": "Company information",
+              "help": "Share your business introduction, services, and approved customer guidance."
+            },
+            {
+              "label": "Checkup focus",
+              "help": "Share existing business tables, the period to review, and your main concerns."
+            },
+            {
+              "label": "Report preferences",
+              "help": "Choose when and where to receive reports, or choose no reports."
+            }
+          ],
+          "output": "A business checkup report with verifiable metrics, unusual changes, and next actions.",
+          "override_reason": "Use concise customer-facing setup guidance and outcome-focused input prompts."
+        },
+        "zh-CN": {
+          "title": "请一位 AI 经营体检顾问",
+          "summary": "获得清晰的经营体检结果，掌握关键指标、异常变化和可执行建议。",
+          "inputs": [
+            {
+              "label": "公司资料",
+              "help": "请提供业务介绍、服务内容和已确认的对客说明。"
+            },
+            {
+              "label": "体检重点",
+              "help": "请提供已有经营表、体检期间和最关心的问题。"
+            },
+            {
+              "label": "汇报偏好",
+              "help": "请选择接收汇报的时间和位置，也可以选择不接收汇报。"
+            }
+          ],
+          "output": "包含可复核指标、异常变化和后续行动建议的经营体检报告。"
+        },
+        "zh-TW": {
+          "title": "請一位 AI 經營健檢顧問",
+          "summary": "取得清晰的經營健檢結果，掌握關鍵指標、異常變化和可執行建議。",
+          "inputs": [
+            {
+              "label": "公司資料",
+              "help": "請提供業務介紹、服務內容和已確認的對客說明。"
+            },
+            {
+              "label": "健檢重點",
+              "help": "請提供既有經營表、健檢期間和最關心的問題。"
+            },
+            {
+              "label": "回報偏好",
+              "help": "請選擇接收回報的時間和位置，也可以選擇不接收回報。"
+            }
+          ],
+          "output": "包含可複核指標、異常變化和後續行動建議的經營健檢報告。"
+        }
+      }
+    }
+  },
+  {
+    "slug": "content-team-full",
+    "source": {
+      "kind": "skill",
+      "skill_id": "2c453e30-3cc3-4274-9e3b-0cf94a20e121",
+      "name": "metacortex-team-content-full",
+      "version": "1.40",
+      "sha256": "8723e7861cd0c9f2b3b92713026e083adecce4ed2288556685d40140aafebe63"
+    },
+    "unbound_reason": null,
+    "curated": {
+      "category": "communications",
+      "rank": 12,
+      "featured": false,
+      "locales": {
+        "en": {
+          "title": "Hire a full AI content team",
+          "summary": "Rehearse internally with placeholder images; publishing with final images awaits the platform image service.",
+          "inputs": [
+            {
+              "label": "Company information",
+              "help": "Share your business introduction, services, and approved customer guidance."
+            },
+            {
+              "label": "Content goals",
+              "help": "Share your audience, topics, brand voice, and publishing channels."
+            },
+            {
+              "label": "Report preferences",
+              "help": "Choose when and where to receive reports, or choose no reports."
+            }
+          ],
+          "output": "An internally rehearsed content package with reviewed copy, placeholder visuals, and a publishing record.",
+          "override_reason": "Use concise customer-facing setup guidance; the content team summary also explains placeholder rehearsal and image-service availability."
+        },
+        "zh-CN": {
+          "title": "请一支完整 AI 内容团队",
+          "summary": "分工协作完成内容与独立审核。先用占位图内部彩排，正式带图发布需等平台配图服务可用。",
+          "inputs": [
+            {
+              "label": "公司资料",
+              "help": "请提供业务介绍、服务内容和已确认的对客说明。"
+            },
+            {
+              "label": "内容目标",
+              "help": "请提供目标受众、选题方向、品牌语气和发布渠道。"
+            },
+            {
+              "label": "汇报偏好",
+              "help": "请选择接收汇报的时间和位置，也可以选择不接收汇报。"
+            }
+          ],
+          "output": "经过内部彩排的内容成果，包含审核后的文案、占位配图和发布记录。"
+        },
+        "zh-TW": {
+          "title": "請一支完整 AI 內容團隊",
+          "summary": "分工協作完成內容與獨立審核。先用佔位圖內部彩排，正式附圖發布需等平台配圖服務可用。",
+          "inputs": [
+            {
+              "label": "公司資料",
+              "help": "請提供業務介紹、服務內容和已確認的對客說明。"
+            },
+            {
+              "label": "內容目標",
+              "help": "請提供目標受眾、選題方向、品牌語氣和發布管道。"
+            },
+            {
+              "label": "回報偏好",
+              "help": "請選擇接收回報的時間和位置，也可以選擇不接收回報。"
+            }
+          ],
+          "output": "經過內部彩排的內容成果，包含審核後的文案、佔位配圖和發布記錄。"
+        }
+      }
+    }
+  },
+  {
+    "slug": "content-team-lite",
+    "source": {
+      "kind": "skill",
+      "skill_id": "9be894db-152e-445a-9cfb-a8d1c007e33f",
+      "name": "metacortex-team-content-lite",
+      "version": "1.40",
+      "sha256": "fc0505b887557a6dcfdfa1dbf8adb937c90429387bf334e2241630e01b5a54df"
+    },
+    "unbound_reason": null,
+    "curated": {
+      "category": "communications",
+      "rank": 13,
+      "featured": false,
+      "locales": {
+        "en": {
+          "title": "Hire a lite AI content team",
+          "summary": "Rehearse internally with placeholder images; publishing with final images awaits the platform image service.",
+          "inputs": [
+            {
+              "label": "Company information",
+              "help": "Share your business introduction, services, and approved customer guidance."
+            },
+            {
+              "label": "Content goals",
+              "help": "Share your audience, topics, brand voice, and publishing channels."
+            },
+            {
+              "label": "Report preferences",
+              "help": "Choose when and where to receive reports, or choose no reports."
+            }
+          ],
+          "output": "An internally rehearsed content package with reviewed copy, placeholder visuals, and a publishing record.",
+          "override_reason": "Use concise customer-facing setup guidance; the content team summary also explains placeholder rehearsal and image-service availability."
+        },
+        "zh-CN": {
+          "title": "请一支精简 AI 内容团队",
+          "summary": "精简分工完成内容与综合审核。先用占位图内部彩排，正式带图发布需等平台配图服务可用。",
+          "inputs": [
+            {
+              "label": "公司资料",
+              "help": "请提供业务介绍、服务内容和已确认的对客说明。"
+            },
+            {
+              "label": "内容目标",
+              "help": "请提供目标受众、选题方向、品牌语气和发布渠道。"
+            },
+            {
+              "label": "汇报偏好",
+              "help": "请选择接收汇报的时间和位置，也可以选择不接收汇报。"
+            }
+          ],
+          "output": "经过内部彩排的内容成果，包含审核后的文案、占位配图和发布记录。"
+        },
+        "zh-TW": {
+          "title": "請一支精簡 AI 內容團隊",
+          "summary": "精簡分工完成內容與綜合審核。先用佔位圖內部彩排，正式附圖發布需等平台配圖服務可用。",
+          "inputs": [
+            {
+              "label": "公司資料",
+              "help": "請提供業務介紹、服務內容和已確認的對客說明。"
+            },
+            {
+              "label": "內容目標",
+              "help": "請提供目標受眾、選題方向、品牌語氣和發布管道。"
+            },
+            {
+              "label": "回報偏好",
+              "help": "請選擇接收回報的時間和位置，也可以選擇不接收回報。"
+            }
+          ],
+          "output": "經過內部彩排的內容成果，包含審核後的文案、佔位配圖和發布記錄。"
+        }
+      }
+    }
+  },
+  {
+    "slug": "ai-finance-lead",
+    "source": {
+      "kind": "skill",
+      "skill_id": "aaf5c451-7fc8-4abb-9a9c-1bd93151d65b",
+      "name": "metacortex-employee-finance-lead",
+      "version": "0.3",
+      "sha256": "b2b9fd9e0e206e6443a456c4a29dd3c7e8c677995ba3d733ba02de9893f7f8c5"
+    },
+    "unbound_reason": null,
+    "curated": {
+      "category": "operations",
+      "rank": 14,
+      "featured": false,
+      "locales": {
+        "en": {
+          "title": "Hire an AI finance lead",
+          "summary": "Keep your books up to date, track payments, and get daily to-dos. It drafts payments; you make them.",
+          "inputs": [
+            {
+              "label": "Business details",
+              "help": "Share your business name and city."
+            },
+            {
+              "label": "Google account and receipts",
+              "help": "Connect the Google account for your ledger and share receipts or invoices."
+            },
+            {
+              "label": "Daily to-do preferences",
+              "help": "Choose when and where to receive daily to-dos, or choose no reminders."
+            }
+          ],
+          "output": "An up-to-date ledger, payment drafts, due-date reminders, and daily to-dos. You make all payments.",
+          "override_reason": "Use concise customer-facing setup guidance and state clearly that payments remain drafts for the owner to make."
+        },
+        "zh-CN": {
+          "title": "请一位 AI 财务主管",
+          "summary": "帮你记账、盯付款和整理每日待办。付款只出草稿，核对和付款由你完成。",
+          "inputs": [
+            {
+              "label": "店铺资料",
+              "help": "请提供店名和所在城市。"
+            },
+            {
+              "label": "Google 账号与单据",
+              "help": "请连接用于账本的 Google 账号，并提供收据或发票。"
+            },
+            {
+              "label": "每日待办偏好",
+              "help": "请选择接收每日待办的时间和位置，也可以选择不接收提醒。"
+            }
+          ],
+          "output": "及时更新的账本、付款草稿、到期提醒和每日待办；所有付款均由你完成。"
+        },
+        "zh-TW": {
+          "title": "請一位 AI 財務主管",
+          "summary": "幫你記帳、追蹤付款和整理每日待辦。付款只出草稿，核對和付款由你完成。",
+          "inputs": [
+            {
+              "label": "店鋪資料",
+              "help": "請提供店名和所在城市。"
+            },
+            {
+              "label": "Google 帳號與單據",
+              "help": "請連接用於帳本的 Google 帳號，並提供收據或發票。"
+            },
+            {
+              "label": "每日待辦偏好",
+              "help": "請選擇接收每日待辦的時間和位置，也可以選擇不接收提醒。"
+            }
+          ],
+          "output": "即時更新的帳本、付款草稿、到期提醒和每日待辦；所有付款均由你完成。"
+        }
+      }
+    }
   }
 ]
