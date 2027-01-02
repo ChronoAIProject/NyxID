@@ -265,9 +265,9 @@ test("all tool failures and channel delivery outcomes have precise web copy", ()
   );
 });
 
-test("unknown outcome copy defers to available recovery and warns without it", () => {
-  assert.equal(storedError("outcome_unknown", null, "available"), "The assistant could not complete this turn.");
-  assert.match(storedError("outcome_unknown", null, "review"), /may have taken effect/);
+test("unknown outcome copy warns unless the reply is proven harmless", () => {
+  assert.equal(storedError("outcome_unknown", null, true), "The assistant could not complete this turn.");
+  assert.match(storedError("outcome_unknown", null, false), /may have taken effect/);
   assert.match(storedError("outcome_unknown"), /may have taken effect/);
 });
 

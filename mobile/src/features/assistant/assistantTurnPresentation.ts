@@ -220,7 +220,7 @@ export function modelFailureMessage(code: string | null) {
 export function storedError(
   code: string | null,
   capacityWaitMs?: number | null,
-  recoveryStatus?: NonNullable<AssistantMessage["recovery"]>["status"],
+  harmless?: boolean,
 ): string {
   const modelFailure = modelFailureMessage(code);
   if (modelFailure) return modelFailure;
@@ -239,7 +239,7 @@ export function storedError(
       "The assistant stopped responding. Check what it already did before asking it to continue.",
     );
   if (code === "outcome_unknown") {
-    if (recoveryStatus === "available")
+    if (harmless)
       return translateApp("The assistant could not complete this turn.");
     return translateApp(
       "The previous operation may have taken effect. Check its result before trying again.",
