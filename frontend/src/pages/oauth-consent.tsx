@@ -337,7 +337,7 @@ function AppConsent({ owner, search }: {
           />
           {extras.length > 0 && (
             <fieldset className="space-y-3">
-              <legend className="type-card-title">{translateUi("This link also asks for:")}</legend>
+              <Label asChild><legend>{translateUi("This link also asks for:")}</legend></Label>
               {extras.map((s) => (
                 <div key={s.id} className="flex items-start gap-3 break-words">
                   <Checkbox id={`extra-${s.id}`} checked={choices.includes(s.id)}
