@@ -2754,6 +2754,15 @@ async fn raw_attachment_inherited_default_hosted_catalog_spec_allows_upload_whil
             tool["inputSchema"]["properties"]["attachment_id"]["type"], "string",
             "{op} must expose attachment_id on default inherited hosted catalog spec: {tool}"
         );
+        let row =
+            chat_authority_tests::signature_row(&f, &format!("api-google-workspace__{op}")).await;
+        assert!(
+            row["signature"]
+                .as_str()
+                .unwrap()
+                .ends_with("Promise<Record<string, unknown>>"),
+            "{row}"
+        );
     }
 
     let pending = rpc(

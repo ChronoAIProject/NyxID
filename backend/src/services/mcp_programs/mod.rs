@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, time::Duration};
 use bson::{DateTime, Document, doc};
 use futures::future::BoxFuture;
 use mongodb::{ClientSession, Database, IndexModel, options::IndexOptions};
-use program_engine::{CodeId, Data, Entry, Limits, Program, Replay};
+use program_engine::{CodeId, Data, Entry, Program, Replay};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -41,10 +41,10 @@ pub(crate) use tests::{assert_access_change, shared_quota_access};
 
 const ENGINE_REVISION: &str = "a97cb20a0bac81224a3ffb53968be21c48101b5a";
 const MAX_BSON: usize = 12_582_912;
-const MAX_CALLS: usize = nyxid_programs::limits::CALLS;
+const MAX_CALLS: usize = nyxid_programs::limits::DEFAULT.calls;
 const LEASE_MS: i64 = 30_000;
-const REPEAT_MS: i64 = nyxid_programs::limits::REPEAT_MS as i64;
-const DAY_MS: i64 = nyxid_programs::limits::RUN_MS as i64;
+const REPEAT_MS: i64 = nyxid_programs::limits::DEFAULT.repeat_ms as i64;
+const DAY_MS: i64 = nyxid_programs::limits::DEFAULT.run_ms as i64;
 
 #[derive(Debug)]
 pub enum Error {

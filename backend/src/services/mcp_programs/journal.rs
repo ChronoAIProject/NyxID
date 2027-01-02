@@ -1,8 +1,8 @@
 use super::*;
 
-const MAX_ANSWER: usize = Limits::CODE.answer as usize;
-const MAX_ANSWERS: i64 = nyxid_programs::limits::ANSWERS as i64;
-const MAX_FUEL: i64 = nyxid_programs::limits::FUEL as i64;
+const MAX_ANSWER: usize = nyxid_programs::limits::DEFAULT.answer;
+const MAX_ANSWERS: i64 = nyxid_programs::limits::DEFAULT.answers as i64;
+const MAX_FUEL: i64 = nyxid_programs::limits::DEFAULT.fuel as i64;
 // Allow a full Data value, a rotated DEK, the answer event and terminal dates.
 pub(super) const RESERVE: usize = MAX_ANSWER + crate::crypto::aes::MAX_WRAPPED_DEK_SIZE + 1024;
 // Markers also leave room for a sealed decision and a replacement lease.
@@ -813,6 +813,54 @@ impl Store<'_> {
             );
         }
         Ok(())
+    }
+
+    pub(super) async fn finish_read_timeout(
+        &self,
+        lease: &Lease,
+        position: i32,
+        answer: &nyxid_programs::answer::Output,
+    ) -> Result<()> {
+        self.edit(
+            lease,
+            (position, answer),
+            |store, run, &(position, answer)| {
+                Box::pin(async move {
+                    let i = index(run, position)?;
+                    let p = &run.journal[i];
+                    // A confirmed answer can consume the last active time.
+                    // Keep it intact and close only before any further replay.
+                    let current = match p.state {
+                        PositionState::Prepared => at_frontier(run, i),
+                        PositionState::Answered => {
+                            at_frontier(run, i + 1)
+                                && matches!(run.history.last(), Some(Event::Answer(n)) if *n == position)
+                                && run.replays.len() == i + 1
+                        }
+                        _ => false,
+                    };
+                    if run.operation_digest.is_some()
+                        || p.effect != Effect::Read
+                        || p.attempt < 2
+                        || !current
+                        || !store
+                            .payload(run, i)
+                            .await?
+                            .decision
+                            .is_some_and(|d| d.background)
+                    {
+                        return Err(Error::InvalidTransition);
+                    }
+                    store.terminal(run, RunState::Error, answer).await?;
+                    if run.changes == 0 {
+                        run.final_answer =
+                            Some(store.seal(run, "final_answer", 0, 1, answer).await?);
+                    }
+                    Ok(())
+                })
+            },
+        )
+        .await
     }
 
     pub async fn finish(

@@ -702,7 +702,15 @@ the separate reconciliation of catalog-owned automatic destinations.
 A valid instance-mounted `openapi_spec_url` (set via `nyxid service update --openapi-spec-url`) **overrides** the catalog template's registered endpoint rows for that instance -- the per-instance spec is a deliberate user decision. A broken or empty instance spec falls back to the template rows when they exist (so a bad override never takes a working catalog service offline); with no rows either, it degrades to the generic proxy tool like a custom endpoint.
 
 MCP keeps parsed operations with the fetched document. Replacing or evicting
-the document also discards its parsed operations. Each request still applies
+the document also discards its parsed operations. For [program signatures](NYX_PROGRAMS.md#6-discovery-and-signatures),
+MCP derives a display type from success responses in that document. For a
+stored catalog operation it uses the compiled overlay only on a match of
+operation name, method and path. When a published row replaces the same
+operation from an inherited catalog, the signature keeps its declared
+result type. A custom mount uses its own document. A binary response
+contract takes precedence over a text schema, including for SVG.
+Binary, missing or conflicting response types give `unknown`. This requires
+no extra document fetch and leaves the endpoint digest unchanged. Each request still applies
 live service grants, publication, operation scopes and catalog bindings.
 Outside the [shared public cache](#catalog-endpoint-discovery), concurrent
 MCP loads for the same owner and mounted URL share a fetch. A non-2xx

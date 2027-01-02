@@ -96,6 +96,7 @@ fn official_base(slug: &str, base: &str) -> bool {
     official
 }
 
+#[cfg(test)]
 fn trusted(catalog: Option<&DownstreamService>, endpoint: &McpToolEndpoint) -> bool {
     matches_overlay(
         lark_attachment_tool::StoredOverlay::load(catalog).as_ref(),
@@ -175,9 +176,11 @@ pub(crate) fn append_catalog_operation<'a>(
         return None;
     }
     let mut endpoint = mcp_service::service_endpoints_to_mcp(&[row]).pop()?;
-    if !trusted(Some(catalog), &endpoint) {
+    let overlay = lark_attachment_tool::StoredOverlay::load(Some(catalog))?;
+    if !matches_overlay(Some(&overlay), &endpoint) {
         return None;
     }
+    endpoint.result_type = super::mcp_signatures::catalog_result_type(&overlay.spec, &endpoint);
     endpoint.attachment_input = Some(Projection::BaseAttachmentRead);
     published.push(endpoint);
     Some(row)
