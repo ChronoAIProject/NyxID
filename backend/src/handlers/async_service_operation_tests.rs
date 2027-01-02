@@ -2929,6 +2929,107 @@ async fn waiting_creation(a: &AsyncFixture) {
     a.due().await;
 }
 
+async fn create_caller_app(a: &AsyncFixture) -> String {
+    use crate::{
+        models::oauth_client,
+        services::{oauth_broker_service::caller, oauth_client_service},
+    };
+    let db = &a.f.state.db;
+    let (client, _) = oauth_client_service::create_client(
+        db,
+        "CMA",
+        &[],
+        "confidential",
+        &a.f.owner,
+        "",
+        caller::SCOPE,
+        oauth_client::ScopeProvenance::Explicit,
+        false,
+        None,
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    client.id
+}
+
+async fn assign_caller_service(a: &AsyncFixture, app: &str, catalog: &str) {
+    use crate::services::{
+        audit_service::required,
+        oauth_client_service::{AdminSettings, AdminUpdateClient, admin_update_client},
+    };
+    let settings = AdminSettings {
+        caller_service_id: Some(catalog),
+        binding_idle_days: None,
+        first_party_management: None,
+        organization_directory_enabled: None,
+        client_key_renewal_enabled: None,
+        receiver: None,
+        intent: required::intent(None, "admin_oauth_client_updated", None).unwrap(),
+    };
+    let updated = admin_update_client(
+        &a.f.state.db,
+        app,
+        AdminUpdateClient {
+            settings: Some(settings),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated.caller_service_id.as_deref(), Some(catalog));
+}
+
+#[tokio::test]
+async fn cma_creation_tracks_the_same_operation_across_caller_service_saves() {
+    use crate::models::downstream_service::{COLLECTION_NAME, DownstreamService};
+    for same in [true, false] {
+        let a = Box::pin(cma_fixture()).await;
+        let db = &a.f.state.db;
+        let app = create_caller_app(&a).await;
+        let rows = db.collection::<bson::Document>(COLLECTION_NAME);
+        let catalog = rows.find_one(doc! {"slug":"cma"}).await.unwrap().unwrap();
+        let id = catalog.get_str("_id").unwrap();
+        if same {
+            assign_caller_service(&a, &app, id).await;
+        } else {
+            let other = crate::test_utils::test_auto_connected_catalog_service();
+            db.collection::<DownstreamService>(COLLECTION_NAME)
+                .insert_one(&other)
+                .await
+                .unwrap();
+            assign_caller_service(&a, &app, &other.id).await;
+        }
+        Box::pin(waiting_creation(&a)).await;
+        let watch = a.watch().await;
+        assert!(watch.execution_binding.is_some());
+        assert_eq!(watch.operation_id.as_deref(), Some("lifecycle-1"));
+        let before = rows.find_one(doc! {"_id":id}).await.unwrap().unwrap();
+        assign_caller_service(&a, &app, id).await;
+        let after = rows.find_one(doc! {"_id":id}).await.unwrap().unwrap();
+        if same {
+            assert_eq!(after, before);
+        } else {
+            assert_eq!(
+                after.get_i64("execution_dispatch_fence").unwrap(),
+                before
+                    .get_i64("execution_dispatch_fence")
+                    .unwrap_or_default()
+                    + 1
+            );
+        }
+        *a.phase.lock().unwrap() = "succeeded".into();
+        Box::pin(complete(&a)).await;
+        let completed = a.watch().await;
+        assert_eq!(completed.id, watch.id);
+        assert_eq!(completed.operation_id, watch.operation_id);
+        assert_eq!(completed.reason.as_deref(), Some("completed"));
+        assert_eq!(a.mutations.load(Ordering::SeqCst), 1);
+        db.drop().await.unwrap();
+    }
+}
+
 async fn register_consent_app(db: &mongodb::Database) {
     crate::services::security_readiness_service::ready_test_replica(db).await;
     let catalog = db

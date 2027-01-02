@@ -1317,28 +1317,30 @@ async fn check_caller_assignment(
     db: &mongodb::Database,
     session: &mut mongodb::ClientSession,
     client_id: &str,
+    selector: &Document,
+    replacement: Option<&str>,
 ) -> AppResult<()> {
     let clients = db.collection::<Document>(OAUTH_CLIENTS);
-    let row = clients
-        .find_one(doc! {"_id":client_id, "is_active":true})
-        .projection(doc! {"caller_service_id":1})
+    let Some(row) = clients
+        .find_one(selector.clone())
+        .projection(doc! {"caller_service_id":1, "is_active":1})
         .session(&mut *session)
-        .await?;
-    let Some(service) = row
-        .as_ref()
-        .and_then(|r| r.get_str("caller_service_id").ok())
-        .filter(|s| !s.is_empty())
+        .await?
     else {
         return Ok(());
     };
+    let previous = row.get_str("caller_service_id").ok();
+    let Some(service) = replacement.or(previous).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if previous == Some(service) && row.get_bool("is_active") == Ok(true) {
+        return Ok(());
+    }
     let mut filter = super::retired_service_service::exclusion_filter();
     filter.extend(doc! {"_id":service,"is_active":true});
     if db
         .collection::<Document>(crate::models::downstream_service::COLLECTION_NAME)
-        .update_one(
-            filter,
-            doc! {"$set":{"oauth_caller_fence":Uuid::new_v4().to_string()}},
-        )
+        .update_one(filter, doc! {"$inc":{"execution_dispatch_fence":1_i64}})
         .session(&mut *session)
         .await?
         .matched_count
@@ -1389,6 +1391,15 @@ async fn apply_client_update(
         .and_run2(async move |session| {
             let db = &db;
             let result: AppResult<mongodb::results::UpdateResult> = async {
+                let set = mutation.get_document("$set").ok();
+                let cleared = mutation
+                    .get_document("$unset")
+                    .is_ok_and(|u| u.contains_key("caller_service_id"));
+                let replacement = set.and_then(|s| s.get_str("caller_service_id").ok());
+                let activating = set.is_some_and(|s| s.get_bool("is_active") == Ok(true));
+                if !cleared && (replacement.is_some() || activating) {
+                    check_caller_assignment(db, session, &client_id, &filter, replacement).await?;
+                }
                 let mut update = mutation.clone();
                 if security {
                     update.insert("$inc", doc! { "machine_external_security_revision": 1_i64 });
@@ -1403,15 +1414,6 @@ async fn apply_client_update(
                 }
                 // Revocation and the setting share one transaction. Returning
                 // to a previous service cannot restore the old proof keys.
-                let set = mutation.get_document("$set").ok();
-                let cleared = mutation
-                    .get_document("$unset")
-                    .is_ok_and(|u| u.contains_key("caller_service_id"));
-                let replacement = set.and_then(|s| s.get_str("caller_service_id").ok());
-                if replacement.is_some() || set.is_some_and(|s| s.get_bool("is_active") == Ok(true))
-                {
-                    check_caller_assignment(db, session, &client_id).await?;
-                }
                 if cleared
                     || replacement.is_some()
                     || set.is_some_and(|s| s.get_bool("is_active").ok() == Some(false))
