@@ -232,7 +232,7 @@ async fn replacement_ends_an_earlier_caller_handle_and_a_new_exchange_gets_only_
     );
     let fresh = t.create().await;
     assert_eq!(fresh["services"], json!([next]));
-    t.check(&fresh, &[next]);
+    t.check_named(&fresh, &[next], "replacement");
     t.f.db.drop().await.unwrap();
 }
 
