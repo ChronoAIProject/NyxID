@@ -649,6 +649,14 @@ need a fresh approval. An older server can restore the previous fields on
 startup. Check the advertised fields before requesting media during a rolling
 upgrade and run startup sync on the new version after the last old server.
 
+Manually registered endpoint names are case-sensitive and accept
+`^[a-z][a-zA-Z0-9_]*$`, with a maximum of 100 ASCII characters. NyxID preserves
+the supplied name when listing and resolving MCP tools. For example, a manual
+`readEventContext` endpoint under service slug `cmaeg` is exposed as
+`cmaeg__readEventContext`; its lowercase spelling is a different tool name.
+OpenAPI endpoint discovery keeps its existing name normalization. Services with
+protocol-defined mixed-case tool names should register those endpoints manually.
+
 ### Rich catalog metadata
 
 Catalog entries can include metadata to help AI agents understand what a service is and how it works:
