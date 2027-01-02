@@ -62,7 +62,7 @@ macro_rules! llm_billing_routes {
                 "handlers::llm_gateway::gateway_request",
                 // Personal subscriptions reach the direct proxy through this gateway.
                 // Start the scope before the AuthUser extractor runs.
-                axum::routing::any(handlers::llm_gateway::gateway_request).layer(
+                axum::routing::any(handlers::llm_gateway::gateway_request).layer::<_, std::convert::Infallible>(
                     middleware::from_fn(|request, next: middleware::Next| {
                         crate::mw::request_trace::proxy_phases(next.run(request))
                     }),
