@@ -45,8 +45,12 @@ pub(crate) fn spawn(db: &Database, config: &AppConfig) -> Option<tokio::task::Jo
                     match process(&db, &issuer).await {
                         Ok(true) => {}
                         Ok(false) => break,
-                        Err(_) => {
+                        // Every server takes the oldest item. The one that loses
+                        // leaves it to the other and looks again on its next tick.
+                        Err(error) if error.is_write_conflict() => break,
+                        Err(error) => {
                             tracing::warn!(
+                                %error,
                                 "Sandbox usage validation will retry after a storage or state error"
                             );
                             break;
