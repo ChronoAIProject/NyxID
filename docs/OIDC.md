@@ -493,6 +493,8 @@ limit `binding_idle_days` counts from the last exchange and defaults to 7
 days. Choose a whole number from 1 through 90. A shorter limit applies
 immediately, measured from the last exchange. A longer limit can extend the
 next window only after a successful exchange within the stored deadline.
+If the limit is lowered and later raised again, an access can become usable
+again as long as its own stored deadline has not passed.
 The initial one-hour deadline never changes. Introspection, open binding
 lists, key issuance and exchange use the same deadlines.
 

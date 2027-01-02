@@ -1267,6 +1267,32 @@ async fn exchanges_track_available_personal_and_organization_connections() {
         &read(t.rotate(handle, Some(&t.key)).await, 200).await,
         std::slice::from_ref(&t.f.service),
     );
+    // Both connections now belong to one catalog service. The direct one stays
+    // although the other one still names a node that does not exist.
+    let mut shared = t.service.clone();
+    shared.id = Uuid::new_v4().to_string();
+    shared.slug = "shared".to_string();
+    db.collection::<DownstreamService>(downstream_service::COLLECTION_NAME)
+        .insert_one(&shared)
+        .await
+        .unwrap();
+    connections
+        .update_many(
+            doc! {"_id":{"$in":[&t.f.service, &extra]}},
+            doc! {"$set":{"catalog_service_id":&shared.id}},
+        )
+        .await
+        .unwrap();
+    let direct = read(t.rotate(handle, Some(&t.key)).await, 200).await;
+    t.check(&direct, std::slice::from_ref(&t.f.service));
+    let claims = jwt::verify_token(
+        &t.state.jwt_keys,
+        &t.state.config,
+        direct["access_token"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(claims.allow_all_nodes, Some(false));
+    assert_eq!(claims.allowed_node_ids, Some(vec![]));
     members.insert_one(&member).await.unwrap();
     connections
         .update_one(doc! {"_id":&extra}, doc! {"$unset":{"node_id":""}})
