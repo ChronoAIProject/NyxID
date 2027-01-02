@@ -135,10 +135,10 @@ pub(super) async fn load_in_session(
         displays.insert(
             service.id,
             ServiceDisplay {
+                has_endpoint: endpoint.is_some(),
                 owner_id: service.user_id,
                 label,
                 slug,
-                has_endpoint: endpoint.is_some(),
                 catalog_service_id: service.catalog_service_id,
                 disabled: !service.is_active,
             },
