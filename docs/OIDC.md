@@ -528,8 +528,8 @@ shared, scheduled and webhook turns cannot create access. Neither can an
 Agent Key or a service account.
 
 NyxID checks the client, its rate limit, its settings and serving support
-before it reads the request body. An app can therefore send an empty JSON
-object without a proof to learn whether the exchange is offered to it.
+before it reports errors in the request body. An app can therefore send an
+empty JSON object without a proof to learn whether the exchange is offered to it.
 `400 invalid_request` means it is offered, and `403 exchange_not_allowed`
 means it is not offered at this moment. The request writes no binding. Keep
 the second answer for a few minutes at most, because it also applies while
@@ -627,9 +627,10 @@ The `oauth_consent_granted` activity records whether this was a replacement.
 Approval returns to the originating NyxID screen when the browser supplies a known
 local referrer. After the approval response, return as soon as the app
 confirms delivery or ten seconds have elapsed since the press, whichever
-comes first. If delivery is still unconfirmed at return, the destination
-explains that the app can pick up access on the person's next call with
-their own NyxID sign-in. Without a known referrer the page shows completion in place. It never
+comes first. If delivery is still unconfirmed at return, show the explanation
+once on the destination screen. The app can pick up access on the person's
+next call with their own NyxID sign-in. Without a known referrer the consent
+page shows completion and any pickup explanation in place. It never
 redirects to the app or issues an authorization code or token.
 
 [Workspace creation](chat/14-guild.md#personal-cma-agents) and the
@@ -687,7 +688,8 @@ Failure leaves the approval intact. The open page can
 [retry](API.md#post-apiv1usersmeapp-consentretry) up to five times
 within two minutes, with a fresh signed identity each time. A 204 ends
 the attempts. Leaving the page ends retries, even if the approval response
-is still on its way. No background job signs this
+is still on its way. Switching accounts, including in another tab, stops
+retries and clears the approving person's pickup notice. No background job signs this
 request. If the app hasn't confirmed access, the page explains that the
 app can pick it up on the person's next call.
 
