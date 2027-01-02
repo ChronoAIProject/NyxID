@@ -34,6 +34,14 @@ pub(crate) struct Subject {
 }
 
 impl Subject {
+    pub(super) fn activity_source(&self) -> &'static str {
+        match &self.source {
+            Source::Identity { .. } => "signed_identity",
+            Source::SignIn(_) => "sign_in",
+            Source::App(_) => "app_token",
+        }
+    }
+
     pub(crate) async fn read(
         state: &AppState,
         client: &OauthClient,

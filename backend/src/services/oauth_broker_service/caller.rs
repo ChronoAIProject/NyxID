@@ -16,8 +16,13 @@ use crate::{
         user::{self, User},
     },
     services::{
-        consent_service, oauth_resource_service::user_service_resource_uri,
-        security_readiness_service as readiness, transaction_service,
+        audit_service::{
+            AuditActor,
+            required::{self, TextField},
+        },
+        consent_service,
+        oauth_resource_service::user_service_resource_uri,
+        security_effect_service, security_readiness_service as readiness, transaction_service,
     },
 };
 use chrono::{DateTime, Duration, Utc};
@@ -326,11 +331,33 @@ impl<'a> Request<'a> {
                 return Err(Unavailable.into());
             }
         } else {
+            let source = self.subject.as_ref().ok_or(Unavailable)?.activity_source();
             let scopes: Vec<_> = SCOPE.split_whitespace().collect();
             bindings.insert_one(doc!{"_id":&hash,"binding_kind":KIND,"caller_service_id":catalog,
                 "client_id":app,"user_id":user,"refresh_token_jti":&backing.jti,"scopes":scopes,
                 "cnf":{"jkt":&self.proof},"created_at":bson::DateTime::from_chrono(now),"revoked":false,
                 "rotation_version":0,"grant_version":0}).session(&mut *tx).await?;
+            // Commit the activity with the handle and the identity claim.
+            // The activity contains only the prefix of the lookup hash.
+            let actor = AuditActor {
+                user_id: user.into(),
+                ip_address: None,
+                user_agent: None,
+                api_key_id: None,
+                api_key_name: None,
+            };
+            let issue = required::intent(
+                Some(&actor),
+                "oauth_broker_binding_issued",
+                Some(serde_json::json!({
+                    "client_id": required::text(TextField::Identifier, app),
+                    "binding_hash": super::binding_hash_prefix(&hash),
+                    "scope": SCOPE,
+                    "sender_constraint": "dpop",
+                    "source": source,
+                })),
+            )?;
+            security_effect_service::enqueue_in_session(db, tx, &[issue]).await?;
         }
         tokens.insert_one(&backing).session(&mut *tx).await?;
         // Carry only nodes configured for the exact consent. A key request

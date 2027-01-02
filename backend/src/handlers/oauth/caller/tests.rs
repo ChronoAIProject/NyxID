@@ -153,6 +153,18 @@ impl Case {
         );
         self.send("POST", path, h, body).await
     }
+    async fn issued_activity(&self) -> Vec<Document> {
+        use futures::TryStreamExt;
+        self.f
+            .db
+            .collection::<Document>(crate::models::security_effect_intent::COLLECTION_NAME)
+            .find(doc! {"kind":"audit","event.event_type":"oauth_broker_binding_issued"})
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap()
+    }
     async fn counts(&self) -> (u64, u64) {
         let mut tx = crate::services::transaction_service::begin_journaled(&self.f.db)
             .await
@@ -268,6 +280,46 @@ async fn one_signed_identity_commits_once_and_parallel_rotations_keep_the_live_g
             .unwrap();
     assert_eq!(row.expires_at - row.created_at, chrono::Duration::days(7));
     assert!(row.protected_consent.is_some());
+    t.f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn creation_records_one_redacted_activity_and_refusal_and_exchange_record_none() {
+    let t = Box::pin(Case::new()).await;
+    let identity = t.identity(PrincipalClaims::Person).await;
+    t.withdraw().await;
+    assert_eq!(
+        read(t.post(IDENTITY, &identity).await, 409).await["error"],
+        "consent_required"
+    );
+    assert!(t.issued_activity().await.is_empty());
+
+    t.grant(vec![]).await;
+    let first = read(t.post(IDENTITY, &identity).await, 201).await;
+    let handle = first["binding_id"].as_str().unwrap();
+    assert_eq!(t.issued_activity().await.len(), 1);
+    assert_eq!(
+        read(t.post(IDENTITY, &identity).await, 409).await["error"],
+        "proof_used"
+    );
+    assert_eq!(
+        t.rotate(handle, Some(&t.key)).await.status(),
+        StatusCode::OK
+    );
+    let rows = t.issued_activity().await;
+    assert_eq!(rows.len(), 1);
+    let event = rows[0].get_document("event").unwrap();
+    assert_eq!(event.get_str("user_id").unwrap(), t.f.user);
+    assert_eq!(
+        serde_json::to_value(event.get_document("event_data").unwrap()).unwrap(),
+        json!({
+            "client_id":&t.f.client.id,
+            "binding_hash":oauth_broker_service::binding_hash_prefix(&bindings::hash_binding_id(handle)),
+            "scope":caller::SCOPE,
+            "sender_constraint":"dpop",
+            "source":"signed_identity",
+        })
+    );
     t.f.db.drop().await.unwrap();
 }
 
@@ -527,6 +579,20 @@ async fn a_live_sign_in_and_this_clients_token_are_personal_but_another_app_and_
         read(t.post(ACCESS, &sign("other")).await, 400).await["error"],
         "invalid_proof"
     );
+    let events = t.issued_activity().await;
+    let mut sources = events
+        .iter()
+        .map(|row| {
+            row.get_document("event")
+                .unwrap()
+                .get_document("event_data")
+                .unwrap()
+                .get_str("source")
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    sources.sort_unstable();
+    assert_eq!(sources, ["app_token", "sign_in"]);
     let res = crate::services::oauth_token_authority_service::with_unavailable_user_read(
         t.post(ACCESS, &sign_in),
     )

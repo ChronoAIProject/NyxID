@@ -504,7 +504,11 @@ a fresh DPoP proof. Present the signed identity issued for a call to this
 service, the person's own sign-in access token, or a personal access token
 issued to this same app. The service must receive a signed principal for
 the identity option. Each signed identity can create one binding. NyxID
-records its use atomically with the binding. A private NyxBot conversation
+records its use atomically with the binding. Creation also records
+`oauth_broker_binding_issued` in the person's activity with the client ID,
+binding hash prefix, scope, sender constraint and source (`signed_identity`,
+`sign_in` or `app_token`). Refusals and later exchanges add no issuance
+event. A private NyxBot conversation
 qualifies only during the exact running turn started by its owner. Guest,
 shared, scheduled and webhook turns cannot create access. Neither can an
 Agent Key or a service account.
