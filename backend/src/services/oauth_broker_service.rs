@@ -26,6 +26,7 @@ use crate::models::oauth_broker_binding::{
 #[cfg(test)]
 use crate::models::oauth_client::COLLECTION_NAME as OAUTH_CLIENTS;
 use crate::models::refresh_token::{COLLECTION_NAME as REFRESH_TOKENS, RefreshToken};
+pub(crate) mod caller;
 mod revocation;
 pub(crate) use revocation::revoke_user_client_in_session;
 #[cfg(test)]
@@ -133,7 +134,7 @@ pub async fn resolve_binding_grant_for_subject(
     let binding = db
         .collection::<OauthBrokerBinding>(OAUTH_BROKER_BINDINGS)
         .find_one(doc! {
-            "_id": binding_hash,
+            "_id": binding_hash, "binding_kind": null,
             "client_id": client_id,
             "user_id": user_id,
             "revoked": false,
@@ -424,7 +425,7 @@ pub async fn update_binding_grant_with_version(
                 ).session(&mut *session).await?;
                 if fenced.matched_count != 1 { return Err(crate::services::consent_service::grant_changed()); }
                 let binding = db.collection::<OauthBrokerBinding>(OAUTH_BROKER_BINDINGS)
-                    .find_one(doc! { "_id": binding_hash, "client_id": client_id,
+                    .find_one(doc! { "_id": binding_hash, "binding_kind": null, "client_id": client_id,
                         "user_id": user_id, "revoked": false, "grant_version": version_condition.clone() })
                     .session(&mut *session).await?
                     .ok_or_else(crate::services::consent_service::grant_changed)?;
@@ -440,7 +441,7 @@ pub async fn update_binding_grant_with_version(
                 ).session(&mut *session).await?;
                 if previous.matched_count != 1 { return Err(crate::services::consent_service::grant_changed()); }
                 let updated = db.collection::<OauthBrokerBinding>(OAUTH_BROKER_BINDINGS).update_one(
-                    doc! { "_id": binding_hash, "revoked": false, "grant_version": version_condition.clone(),
+                    doc! { "_id": binding_hash, "binding_kind": null, "revoked": false, "grant_version": version_condition.clone(),
                         "rotation_version": binding.rotation_version,
                         "refresh_token_jti": &binding.refresh_token_jti },
                     doc! { "$set": { "secret_context_versions":storage_versions.clone(), "refresh_token_encrypted": Binary {
@@ -460,7 +461,7 @@ pub async fn update_binding_grant_with_version(
         let binding = db
             .collection::<OauthBrokerBinding>(OAUTH_BROKER_BINDINGS)
             .find_one(doc! {
-                "_id": binding_hash,
+                "_id": binding_hash, "binding_kind": null,
                 "client_id": client_id,
                 "user_id": user_id,
                 "revoked": false,
@@ -485,7 +486,7 @@ pub async fn update_binding_grant_with_version(
             .collection::<OauthBrokerBinding>(OAUTH_BROKER_BINDINGS)
             .find_one_and_update(
                 doc! {
-                    "_id": binding_hash,
+                    "_id": binding_hash, "binding_kind": null,
                     "client_id": client_id,
                     "user_id": user_id,
                     "revoked": false,
@@ -543,18 +544,15 @@ pub async fn get_binding_for_client(
     client_id: &str,
     raw_binding_id: &str,
 ) -> AppResult<OauthBrokerBinding> {
-    let binding_hash = hash_binding_id(raw_binding_id);
-    let binding = db
-        .collection::<OauthBrokerBinding>(OAUTH_BROKER_BINDINGS)
-        .find_one(doc! { "_id": &binding_hash })
+    let filter = doc! {"_id":hash_binding_id(raw_binding_id),"client_id":client_id};
+    let row = db
+        .collection::<bson::Document>(OAUTH_BROKER_BINDINGS)
+        .aggregate(caller::visible_pipeline(filter, Utc::now()))
         .await?
-        .ok_or_else(|| AppError::NotFound("binding not found".to_string()))?;
-
-    if binding.client_id != client_id {
-        return Err(AppError::NotFound("binding not found".to_string()));
-    }
-
-    Ok(binding)
+        .try_next()
+        .await?
+        .ok_or_else(|| AppError::NotFound("binding not found".into()))?;
+    bson::from_document(row).map_err(|_| AppError::OAuthAuthorityUnavailable)
 }
 
 /// Find active (non-revoked) bindings owned by `client_id` matching the
@@ -671,7 +669,7 @@ async fn try_exchange_once(ctx: &BrokerExchangeContext<'_>) -> AppResult<Exchang
     let binding_hash = ctx.binding_hash;
     let binding = db
         .collection::<OauthBrokerBinding>(OAUTH_BROKER_BINDINGS)
-        .find_one(doc! { "_id": binding_hash })
+        .find_one(doc! { "_id": binding_hash, "binding_kind": null })
         .await?
         .ok_or_else(invalid_grant)?;
 
@@ -1131,12 +1129,20 @@ pub async fn list_user_bindings(
     db: &mongodb::Database,
     user_id: &str,
 ) -> AppResult<Vec<BindingListItem>> {
-    let cursor = db
-        .collection::<OauthBrokerBinding>(OAUTH_BROKER_BINDINGS)
-        .find(doc! { "user_id": user_id, "revoked": false })
-        .sort(doc! { "created_at": -1 })
+    let mut pipeline =
+        caller::visible_pipeline(doc! {"user_id":user_id,"revoked":false}, Utc::now());
+    pipeline.push(doc! {"$sort":{"created_at":-1}});
+    let rows: Vec<_> = db
+        .collection::<bson::Document>(OAUTH_BROKER_BINDINGS)
+        .aggregate(pipeline)
+        .await?
+        .try_collect()
         .await?;
-    let bindings: Vec<OauthBrokerBinding> = cursor.try_collect().await?;
+    let bindings: Vec<OauthBrokerBinding> = rows
+        .into_iter()
+        .map(bson::from_document)
+        .collect::<Result<_, _>>()
+        .map_err(|_| AppError::OAuthAuthorityUnavailable)?;
 
     Ok(bindings
         .into_iter()
@@ -1215,6 +1221,8 @@ mod tests {
             first_party_management: false,
             organization_directory_enabled: false,
             client_key_renewal_enabled: false,
+            caller_service_id: None,
+            binding_idle_days: crate::models::oauth_client::DEFAULT_BINDING_IDLE_DAYS,
             identity_event_url: None,
             identity_event_secret_encrypted: None,
             identity_event_generation: None,
@@ -1527,6 +1535,8 @@ mod tests {
             first_party_management: false,
             organization_directory_enabled: false,
             client_key_renewal_enabled: false,
+            caller_service_id: None,
+            binding_idle_days: crate::models::oauth_client::DEFAULT_BINDING_IDLE_DAYS,
             identity_event_url: None,
             identity_event_secret_encrypted: None,
             identity_event_generation: None,

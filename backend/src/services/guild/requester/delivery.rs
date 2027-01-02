@@ -304,6 +304,7 @@ async fn complete(
     row: &Link,
     d: &Delivery,
     taken: bool,
+    revisions: bool,
 ) -> AppResult<()> {
     let admitted = d.turn.is_some() && !d.steering;
     let mut set = doc! {"due_at":DateTime::now()};
@@ -314,6 +315,11 @@ async fn complete(
     }
     if d.kind == "terminal" {
         set.insert("terminal", true);
+        if d.steering && revisions {
+            // A definite refusal clears steering before we get here. An
+            // uncertain dispatch must not be offered to another turn either.
+            set.insert("presented_revision", d.revision.ok_or_else(invalid)?);
+        }
     }
     let mut update = doc! {"$set":set,"$inc":{"waits":i32::from(d.kind=="wait" && !notice_only(row,d) && (admitted || d.steering || taken))}};
     if !admitted {
@@ -403,15 +409,24 @@ pub(crate) async fn settled(
         &row,
         row.in_flight.as_ref().ok_or_else(invalid)?,
         allowed && success,
+        false,
     )
     .await?;
     Ok(allowed)
 }
 
-async fn finish(db: &Database, row: &Link, d: &Delivery, taken: bool) -> AppResult<()> {
-    transaction_service::run_db_only(db, &(db, row, d, taken), |tx, (db, row, d, taken)| {
-        Box::pin(complete(db, tx, row, d, *taken))
-    })
+async fn finish(
+    db: &Database,
+    row: &Link,
+    d: &Delivery,
+    taken: bool,
+    revisions: bool,
+) -> AppResult<()> {
+    transaction_service::run_db_only(
+        db,
+        &(db, row, d, taken, revisions),
+        |tx, (db, row, d, taken, revisions)| Box::pin(complete(db, tx, row, d, *taken, *revisions)),
+    )
     .await
 }
 
@@ -449,7 +464,7 @@ async fn write_notice(
     }
     let idle = !(part_question(row, d) || d.kind == "question" && row.parent.is_none());
     append_notice(db, tx, row, &text.text, idle, text.metadata()).await?;
-    complete(db, tx, row, d, true).await
+    complete(db, tx, row, d, true, false).await
 }
 
 pub(super) async fn append_notice(
@@ -492,7 +507,12 @@ pub(super) async fn append_notice(
     Ok(())
 }
 
-async fn resolve_steering(db: &Database, row: &Link, d: &Delivery) -> AppResult<()> {
+async fn resolve_steering(
+    db: &Database,
+    row: &Link,
+    d: &Delivery,
+    revisions: bool,
+) -> AppResult<()> {
     let ledger = db
         .collection::<Document>(assistant_message::COLLECTION_NAME)
         .find_one(
@@ -509,18 +529,35 @@ async fn resolve_steering(db: &Database, row: &Link, d: &Delivery) -> AppResult<
         // A definite refusal may be presented once at the next boundary.
         let mut filter = owned(row);
         filter.insert("pending.0.receipt", &d.receipt);
+        let mut fields = doc! {"lease_until":null,"due_at":DateTime::now()};
+        if revisions {
+            // If the queue changed during the ledger read, the new signal
+            // leaves this same reservation due for another resolution.
+            let receipts: Vec<_> = row.pending.iter().map(|p| &p.receipt).collect();
+            filter.insert(
+                "$and",
+                vec![doc! {"$expr":{"$eq":["$pending.receipt",receipts]}}],
+            );
+            let mut pending = row.pending.clone();
+            pending[0].turn = None;
+            pending[0].steering = false;
+            pending[0].boundary_only = true;
+            revisions::prioritize(&mut pending);
+            fields.insert("pending", bson::to_bson(&pending).map_err(|_| invalid())?);
+        } else {
+            fields.extend(doc! {"pending.0.boundary_only":true,"pending.0.turn":null,
+            "pending.0.steering":false});
+        }
         links(db)
             .update_one(
                 filter,
-                doc! {"$set":{"pending.0.boundary_only":true,"pending.0.turn":null,
-                "pending.0.steering":false,"lease_until":null,"due_at":DateTime::now()},
-                "$addToSet":{"consumed":&d.receipt}},
+                doc! {"$set":fields,"$addToSet":{"consumed":&d.receipt}},
             )
             .await?;
         return Ok(());
     }
     // Never turn an ambiguous send into another model dispatch.
-    finish(db, row, d, outcome == Some("applied")).await
+    finish(db, row, d, outcome == Some("applied"), revisions).await
 }
 
 // An ask and the move to waiting can be delivered in either order.
@@ -613,9 +650,13 @@ pub(super) async fn process(
     db: &Database,
     row: &Link,
     engine: &dyn worker::Engine,
+    revisions: bool,
 ) -> AppResult<Option<Duration>> {
     let thread = access::thread(db, row).await?;
     access::local_for(db, row, &thread, access::Usage::delivery(row)).await?;
+    if revisions && revisions::restore_order(db, row, true).await? {
+        return Ok(None);
+    }
     if let Some(id) = row.ack.first() {
         render::acknowledge(&Access::delivery(state, row, false).await?, row, id).await?;
         links(db)
@@ -630,7 +671,7 @@ pub(super) async fn process(
         return Ok(None);
     };
     if d.steering {
-        resolve_steering(db, row, d).await?;
+        resolve_steering(db, row, d, revisions).await?;
         return Ok(None);
     }
     if d.turn.is_some() {
@@ -660,7 +701,7 @@ pub(super) async fn process(
         let Some((mut text, ask, url)) =
             Box::pin(render::owner_question(state, &a, row, d, language)).await?
         else {
-            finish(db, row, d, false).await?;
+            finish(db, row, d, false, revisions).await?;
             return Ok(None);
         };
         // A specialist that no longer coordinates cannot send the answer.
@@ -702,7 +743,7 @@ pub(super) async fn process(
         return Ok(None);
     }
     if stale(row, d) {
-        finish(db, row, d, false).await?;
+        finish(db, row, d, false, revisions).await?;
         return Ok(None);
     }
     let active = thread.active_turn.as_ref();
@@ -721,7 +762,7 @@ pub(super) async fn process(
     // A claim or edit wakes the worker and advances the receipt. It has
     // nothing for the person and must not steer a live chat onto this item.
     if !child && d.kind == "update" {
-        finish(db, row, d, false).await?;
+        finish(db, row, d, false, revisions).await?;
         return Ok(None);
     }
     if target.is_none() && active.is_some() && !(child && d.kind == "terminal") {
@@ -729,16 +770,32 @@ pub(super) async fn process(
     }
     let a = Access::delivery(state, row, true).await?;
     if d.kind == "answer" && d.revision != Some(row.revision) {
-        finish(db, row, d, false).await?;
+        finish(db, row, d, false, revisions).await?;
         return Ok(None);
     }
-    let Some(update) = Box::pin(render::update(&a, row, d)).await? else {
+    let update =
+        if revisions && matches!(d.kind.as_str(), "update" | "wait" | "terminal" | "message") {
+            let w = a.read(row).await?;
+            let revision = revisions::revision(&w)?;
+            let newest = revisions::newest(row, w.id.as_str());
+            if revision < newest {
+                return Err(deferred());
+            }
+            if revision > newest {
+                revisions::snapshot(db, row, &w, false).await?;
+                return Ok(None);
+            }
+            Box::pin(render::work_update(&a, row, d, w)).await?
+        } else {
+            Box::pin(render::update(&a, row, d)).await?
+        };
+    let Some(update) = update else {
         if d.kind == "terminal" {
             // A contradictory snapshot cannot spend the single terminal slot.
             // Reconcile the saved reference on the next authorized read.
             return Err(deferred());
         }
-        finish(db, row, d, false).await?;
+        finish(db, row, d, false, revisions).await?;
         return Ok(None);
     };
     let language = if update.localized() {
@@ -753,6 +810,11 @@ pub(super) async fn process(
         return Ok(None);
     }
     if let Some(turn) = target {
+        if revisions && d.kind == "terminal" && update.withheld() {
+            // Synthesis has a separate budget for quoting and shortening.
+            finish(db, row, d, false, revisions).await?;
+            return Ok(None);
+        }
         let admission = Admission {
             input: input(row, d),
             epoch: row.epoch,
@@ -773,9 +835,9 @@ pub(super) async fn process(
             .filter(|p| p.steering && p.receipt == d.receipt)
         {
             if matches!(result, Ok(true)) {
-                finish(db, &updated, first, true).await?;
+                finish(db, &updated, first, true, revisions).await?;
             } else {
-                resolve_steering(db, &updated, first).await?;
+                resolve_steering(db, &updated, first, revisions).await?;
             }
             return Ok(None);
         }
@@ -789,7 +851,7 @@ pub(super) async fn process(
         return Ok(Some(limits::RETURN_RETRY));
     }
     if child && !matches!(d.kind.as_str(), "answer" | "limit") {
-        finish(db, row, d, false).await?;
+        finish(db, row, d, false, revisions).await?;
         return Ok(None);
     }
     if !wakes || at_limit(db, &thread).await? {

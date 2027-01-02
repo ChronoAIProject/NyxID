@@ -291,6 +291,12 @@ pub(super) fn delivery(row: &Run) -> Document {
     }
 }
 
+// The first wait can precede an open-parts refusal, including at upgrade.
+pub(super) fn delivery_deadline() -> Document {
+    doc! {"$ifNull":["$delivery_deadline",
+    {"$add":[{"$ifNull":["$delivery_wait_at","$$NOW"]},limits::CHILD_WAIT.num_milliseconds()]}]}
+}
+
 // Give back the replica worker. Reacquisition heartbeats this same claim.
 pub(super) async fn wait_to_deliver(db: &Database, row: &Run) -> AppResult<()> {
     let mut filter = delivery(row);
@@ -302,13 +308,18 @@ pub(super) async fn wait_to_deliver(db: &Database, row: &Run) -> AppResult<()> {
     }
     let delay = limits::HEARTBEAT_SECONDS as i64 * 1000;
     let half_lease = doc! {"$divide":[{"$subtract":["$remote_until","$$NOW"]},2]};
-    let update = doc! {"$set":{
+    let mut fields = doc! {
         "delivery_wait_at":{"$ifNull":["$delivery_wait_at","$$NOW"]},
         "wait_signal":"$workspace_id","lease_until":null,
         "due_at":{"$add":["$$NOW",{"$min":[delay,half_lease]}]}
-    }};
+    };
+    if row.delivery_deadline.is_none()
+        && registration::capability_ready(db, super::super::PART_REVISIONS_READINESS).await?
+    {
+        fields.insert("delivery_deadline", delivery_deadline());
+    }
     if jobs(db)
-        .update_one(filter, vec![update, schedule()])
+        .update_one(filter, vec![doc! {"$set":fields}, schedule()])
         .await?
         .matched_count
         != 1

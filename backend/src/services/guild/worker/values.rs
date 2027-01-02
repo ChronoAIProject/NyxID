@@ -194,8 +194,13 @@ pub(super) async fn correct(
         );
         set.insert("tool_check_round", row.round + 1);
     }
+    if row.phase == "finishing" {
+        set.extend(doc!{"has_children":{"$ifNull":["$parts_during_finish",false]},"parts_during_finish":"$$REMOVE"});
+    } else {
+        filter.insert("has_children", doc! {"$ne":true});
+    }
     let saved = jobs(db)
-        .find_one_and_update(filter, doc! {"$set":set})
+        .find_one_and_update(filter, vec![doc! {"$set":set}])
         .return_document(mongodb::options::ReturnDocument::After)
         .await?
         .ok_or_else(invalid)?;
@@ -294,6 +299,7 @@ pub(super) async fn start(
         checkpoint: None,
         decision: None,
         arguments: None,
+        communication_revision: row.communication_revision,
         children: vec![],
         directed: vec![],
         guidance: row.delivered.clone(),

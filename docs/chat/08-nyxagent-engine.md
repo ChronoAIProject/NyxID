@@ -1596,7 +1596,10 @@ replicas; changed text or turn under the same ID returns
 `409 idempotency_conflict`. Concurrent retries wait for the durable outcome,
 without forwarding again. A process crash after reservation conservatively
 leaves `may_not_have_applied`; it never becomes a new request after restart or
-continuation. Receipts are removed with the conversation's ordinary transcript.
+continuation. For a workspace return, a failed conversation read after
+reservation and before the steering request records a definite refusal.
+The parent can then take the result at its next synthesis.
+Receipts are removed with the conversation's ordinary transcript.
 
 Only a validated upstream `200 accepted` records `applied`. Upstream 400/404,
 409 `no_active_turn`/`response_mismatch`/`idempotency_conflict`, and 429

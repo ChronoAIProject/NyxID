@@ -1566,7 +1566,12 @@ async fn workspace_sharing_draft_is_private_replaceable_and_never_consent() {
             panic!("{field}")
         };
         assert_eq!((path.as_str(), reason), (field, "organization_agents_only"));
-        assert!(hint.is_some());
+        assert_eq!(
+            hint.as_deref(),
+            Some(
+                "Leave this out for a personal agent. Its owner chooses it in the sharing dialog."
+            )
+        );
     }
     flag(&f, flags::ASSISTANT_GUILD_FLAG_KEY, false).await;
     assert!(

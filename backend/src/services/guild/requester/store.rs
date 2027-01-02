@@ -1,5 +1,6 @@
 use super::*;
 use mongodb::{Collection, IndexModel, options::IndexOptions};
+use revisions::receipt;
 
 pub(super) fn links(db: &Database) -> Collection<Link> {
     db.collection(guild_link::COLLECTION_NAME)
@@ -135,6 +136,47 @@ pub(in crate::services::guild) async fn signal(
     {
         return Ok(());
     }
+    if row.parent.is_some()
+        && row.communication.is_none()
+        && matches!(
+            id.event_type.as_str(),
+            "work_item.moved" | "work_item.updated"
+        )
+    {
+        let Some(revision) = r.revision else {
+            return Ok(());
+        };
+        if revision <= revisions::newest(&row, &r.item) {
+            return Ok(());
+        }
+        // Ordinary moves retain the original one lookup and one write.
+        // Replacement and priority over a reserved queue need fleet support.
+        let replaces = revisions::pending_end(&row, &r.item);
+        let priority = revisions::terminal(r.status.as_deref())
+            && (kind == "update"
+                || (row.pending.len() > 1
+                    && row
+                        .pending
+                        .first()
+                        .is_some_and(|p| p.turn.is_some() || p.queued)));
+        if !(replaces || priority)
+            || registration::capability_ready(db, super::super::PART_REVISIONS_READINESS).await?
+        {
+            if let Some(set) = revisions::observe(
+                &row,
+                &r.item,
+                revision,
+                r.status.as_deref(),
+                revisions::Source::Push(&id.event_id),
+            )? {
+                revisions::apply(db, tx, &row, set).await?;
+            }
+            return Ok(());
+        }
+        if replaces {
+            return Ok(());
+        }
+    }
     if row.terminal
         || row.in_flight.as_ref().is_some_and(|d| {
             d.kind == "terminal" || (d.kind == "wait" && kind == "wait" && d.revision >= r.revision)
@@ -143,7 +185,7 @@ pub(in crate::services::guild) async fn signal(
         return Ok(());
     }
     let key = match kind {
-        "terminal" => "terminal".to_owned(),
+        "terminal" => kind.to_owned(),
         "wait" => format!("wait-{}", r.revision.ok_or_else(invalid)?),
         _ => r
             .guidance
@@ -152,7 +194,7 @@ pub(in crate::services::guild) async fn signal(
             .unwrap_or(&id.event_id)
             .clone(),
     };
-    let receipt = digest(&format!("{}:{}:{key}", row.id, r.item));
+    let receipt = receipt(&row.id, &r.item, &key);
     if row.consumed.contains(&receipt)
         || row.in_flight.as_ref().is_some_and(|p| p.receipt == receipt)
         || row.pending.iter().any(|p| p.receipt == receipt)

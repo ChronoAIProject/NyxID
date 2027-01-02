@@ -89,7 +89,9 @@ pub async fn exchange_token_with_authority(
 
     // Step 3: Validate the subject token (user's access token)
     let subject_claims = jwt::verify_token(jwt_keys, config, subject_token)?;
-    if subject_claims.token_type != "access" {
+    if subject_claims.token_type != "access"
+        || super::oauth_broker_service::caller::binding_hash(&subject_claims.jti).is_some()
+    {
         return Err(AppError::BadRequest(
             "subject_token must be an access token".to_string(),
         ));
@@ -943,6 +945,8 @@ mod tests {
                 first_party_management: false,
                 organization_directory_enabled: false,
                 client_key_renewal_enabled: false,
+                caller_service_id: None,
+                binding_idle_days: crate::models::oauth_client::DEFAULT_BINDING_IDLE_DAYS,
                 identity_event_url: None,
                 identity_event_secret_encrypted: None,
                 identity_event_generation: None,
@@ -1175,6 +1179,8 @@ mod tests {
                 first_party_management: false,
                 organization_directory_enabled: false,
                 client_key_renewal_enabled: false,
+                caller_service_id: None,
+                binding_idle_days: crate::models::oauth_client::DEFAULT_BINDING_IDLE_DAYS,
                 identity_event_url: None,
                 identity_event_secret_encrypted: None,
                 identity_event_generation: None,
@@ -1305,6 +1311,8 @@ mod tests {
                 first_party_management: false,
                 organization_directory_enabled: false,
                 client_key_renewal_enabled: false,
+                caller_service_id: None,
+                binding_idle_days: crate::models::oauth_client::DEFAULT_BINDING_IDLE_DAYS,
                 identity_event_url: None,
                 identity_event_secret_encrypted: None,
                 identity_event_generation: None,

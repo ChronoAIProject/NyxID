@@ -1144,7 +1144,6 @@ impl CatalogCmaGateway {
                 Some(&chat.api_key_id),
                 Some(chat),
                 None,
-                None,
             )
         } else if let Some((watch, _)) = &self.watch_authority {
             PrincipalClaims::key(&watch.api_key_id, owner_id, None, Some(&watch.agent_id))

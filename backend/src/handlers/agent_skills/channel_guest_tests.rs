@@ -40,7 +40,6 @@ async fn assert_guest_assertion(
             key,
             Some(chat),
             access,
-            None,
         );
         let claims = identity_service::signed_test_claims(state, &row.user_id, &caller).await;
         assert_eq!(claims["principal_kind"], "agent");
@@ -61,7 +60,6 @@ async fn assert_guest_assertion(
             Some(&row.credential_api_key_id),
             Some(chat),
             access,
-            None,
         ),
     ] {
         let claims = identity_service::signed_test_claims(state, &row.user_id, &caller).await;

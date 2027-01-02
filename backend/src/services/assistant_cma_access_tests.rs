@@ -33,6 +33,132 @@ async fn owner(name: &str) -> Fixture {
 }
 
 #[tokio::test]
+async fn exchange_spends_only_the_exact_running_owner_turn() {
+    use crate::{
+        models::{downstream_service, oauth_client, user},
+        services::{
+            consent_service,
+            identity_service::{self, Principal, PrincipalClaims},
+            oauth_broker_service::caller as access_grant,
+            oauth_client_service, security_readiness_service,
+        },
+    };
+    let f = owner("caller_owner_turn").await;
+    let db = &f.state.db;
+    security_readiness_service::ready_test_replica(db).await;
+    let mut catalog = crate::test_utils::test_auto_connected_catalog_service();
+    catalog.slug = "cma".into();
+    catalog.identity_propagation_mode = "jwt".into();
+    catalog.identity_include_principal = true;
+    db.collection::<downstream_service::DownstreamService>(downstream_service::COLLECTION_NAME)
+        .insert_one(&catalog)
+        .await
+        .unwrap();
+    let (mut app, _) = oauth_client_service::create_client(
+        db,
+        "App",
+        &[],
+        "confidential",
+        &f.owner,
+        "",
+        access_grant::SCOPE,
+        oauth_client::ScopeProvenance::Explicit,
+        false,
+        None,
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    app.client_key_renewal_enabled = true;
+    app.caller_service_id = Some(catalog.id.clone());
+    db.collection::<oauth_client::OauthClient>(oauth_client::COLLECTION_NAME)
+        .replace_one(doc! {"_id":&app.id}, &app)
+        .await
+        .unwrap();
+    consent_service::grant_consent_with_services(
+        db,
+        &f.owner,
+        &app.id,
+        access_grant::SCOPE,
+        Some(vec![]),
+    )
+    .await
+    .unwrap();
+    let principal = Principal::from(&crate::test_utils::test_user(
+        &f.owner,
+        user::UserType::Person,
+    ));
+    let caller = PrincipalClaims::authenticated(
+        &crate::mw::auth::AuthMethod::ApiKey,
+        &f.owner,
+        Some(&f.chat.api_key_id),
+        Some(&f.chat),
+        None,
+    );
+    let prepare = async || {
+        let token = identity_service::generate_identity_assertion(
+            &f.state.jwt_keys,
+            &f.state.config,
+            &principal,
+            &caller,
+            &catalog,
+            db,
+        )
+        .await
+        .unwrap();
+        let subject = Box::pin(access_grant::Subject::read(
+            &f.state,
+            &app,
+            "urn:nyxid:params:oauth:token-type:identity-assertion",
+            &token,
+        ))
+        .await
+        .unwrap();
+        access_grant::Request::new(&f.state, &app, "test-proof".into(), subject)
+    };
+    let req = prepare().await;
+    assert!(Box::pin(req.issue()).await.is_ok());
+    let rows =
+        db.collection::<bson::Document>(crate::models::assistant_conversation::COLLECTION_NAME);
+    for (field, blocked, restored) in [
+        ("guest_turn", true, false),
+        ("shared_agent_thread", true, false),
+        ("automation_thread", true, false),
+        ("active_turn.first_party_owner", false, true),
+    ] {
+        let req = prepare().await;
+        rows.update_one(doc! {"_id":&f.row.id}, doc! {"$set":{(field):blocked}})
+            .await
+            .unwrap();
+        assert!(matches!(
+            Box::pin(req.issue()).await,
+            Err(access_grant::Refusal::Person)
+        ));
+        rows.update_one(doc! {"_id":&f.row.id}, doc! {"$set":{(field):restored}})
+            .await
+            .unwrap();
+    }
+    let req = prepare().await;
+    rows.update_one(
+        doc! {"_id":&f.row.id},
+        doc! {"$set":{"active_turn.trigger_run_id":"webhook"}},
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        Box::pin(req.issue()).await,
+        Err(access_grant::Refusal::Person)
+    ));
+    f.finish_turn(&f.row).await;
+    assert!(matches!(
+        Box::pin(req.issue()).await,
+        Err(access_grant::Refusal::Person)
+    ));
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn full_access_still_requires_a_live_personal_owner_turn_for_both_decisions() {
     use crate::models::assistant_agent::AgentKind;
     let f = owner("cma_personal_turn").await;

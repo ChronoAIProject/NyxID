@@ -277,6 +277,80 @@ async fn mcp_identity_names_the_app_only_with_both_settings() {
 }
 
 #[tokio::test]
+async fn rest_and_mcp_keep_app_identity_separate_from_owner_session() {
+    use crate::models::oauth_client;
+    use crate::services::{
+        identity_service, oauth_broker_service::caller, oauth_client_service,
+        security_readiness_service, token_service,
+    };
+
+    let f = Box::pin(Fixture::new()).await;
+    let db = &f.state.db;
+    security_readiness_service::ready_test_replica(db).await;
+    let (mut receiver, _) = oauth_client_service::create_client(
+        db,
+        "Receiving app",
+        &[],
+        "confidential",
+        &f.owner,
+        "",
+        caller::SCOPE,
+        oauth_client::ScopeProvenance::Explicit,
+        false,
+        None,
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    receiver.client_key_renewal_enabled = true;
+    receiver.caller_service_id = Some(f.catalog.clone());
+    db.collection::<oauth_client::OauthClient>(oauth_client::COLLECTION_NAME)
+        .replace_one(doc! {"_id": &receiver.id}, &receiver)
+        .await
+        .unwrap();
+    caller::enabled(db, &receiver).await.unwrap();
+
+    let (client, app) = f.app_headers().await;
+    let login = token_service::create_session_and_issue_tokens(
+        db,
+        &f.state.config,
+        &f.state.jwt_keys,
+        &f.owner,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    for (headers, through_app) in [(bearer(&login.access_token), false), (app, true)] {
+        let headers = session_headers(&f, &f.owner, &f.service, false, headers).await;
+        for (principal, include_client) in [(true, true), (true, false), (false, false)] {
+            f.signed_identity(principal, include_client).await;
+            for mcp in [false, true] {
+                Box::pin(f.call(mcp, false, &headers)).await;
+                let sent = f.headers.lock().unwrap().pop().unwrap();
+                let claims = identity_service::verified_assertion(&f.state, &sent, AUDIENCE);
+                if !principal || (through_app && !include_client) {
+                    f.assert_legacy_identity(&sent, &claims, principal);
+                    continue;
+                }
+                assert_eq!(claims["principal_kind"], "person");
+                assert!(claims.get("owner_turn").is_none());
+                if through_app {
+                    assert_eq!(claims["client_id"], client);
+                    assert!(claims.get("owner_session").is_none());
+                } else {
+                    assert_eq!(claims["owner_session"].as_str().unwrap().len(), 64);
+                    assert!(claims.get("client_id").is_none());
+                }
+            }
+        }
+    }
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn login_child_assertions_keep_parent_and_legacy_claim_bytes() {
     use crate::models::api_key_credential::{
         ApiKeyCredential, ApiKeyCredentialKind, COLLECTION_NAME,

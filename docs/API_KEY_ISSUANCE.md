@@ -174,3 +174,27 @@ defaults to 20,000). Rotation keeps its existing child/binding transaction and
 has a separate ignored `key_authority_thousand_children_probe` for 1,000 children.
 Both probes print timings without speed assertions. Deterministic small-fixture
 rollback tests remain in the default suite.
+
+## Caller access
+
+A personal key created at `POST /api/v1/api-keys` with a
+[caller access token](OIDC.md#acting-for-a-caller) belongs to the issuing
+app. It starts in its own slot at attempt 1. The usual one-time key
+response, platform, callback URL, rate limits and scope plan precondition
+apply. Supply the current plan digest when requesting nodes.
+
+Both this route and `POST /oauth/client-keys` use the same client key
+issuance policy. Request only individual services and nodes covered by
+the token and live authority, and services covered by the app consent.
+Empty lists give no access to those resources. Wildcard and automatic
+service grants, wildcard nodes and scheduled invocation grants are
+unavailable. Scopes are `proxy`, `read` or both. The lifetime is 30 days.
+The personal key route also accepts an earlier explicit expiry. A longer
+or unlimited lifetime or a broader grant fails the request. The person
+can delete the key and the owning client can end it without a person's
+session. Withdrawal applies to every key of this app for this person.
+
+An explicit `target_org_id` still requires the organization's admin and
+creates an ordinary organization key with no client ownership. Planning,
+creating, reading and deleting organization keys follow the same app
+management policy as other OAuth access tokens from that client.

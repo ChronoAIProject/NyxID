@@ -98,6 +98,8 @@ pub enum PrincipalClaims {
     Person {
         #[serde(skip_serializing_if = "Option::is_none")]
         client_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_session: Option<String>,
     },
     ServiceAccount,
     Agent {
@@ -109,23 +111,83 @@ pub enum PrincipalClaims {
         org_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         agent_id: Option<String>,
+        // An ordinary key has no invocation context. Only a verified chat
+        // may name a turn, which the issuer checks again at exchange.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        owner_turn: Option<String>,
     },
+}
+
+pub(crate) struct RequestToken<'a> {
+    pub jti: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub oauth_client_id: Option<&'a str>,
+    pub acting_client_id: Option<&'a str>,
+}
+
+pub(super) fn session_reference(sid: &str) -> Option<String> {
+    super::audit_service::keyed_fingerprint(
+        super::audit_service::audit_chain_hmac_key(),
+        b"caller-owner-session-v1",
+        sid.as_bytes(),
+    )
 }
 
 impl PrincipalClaims {
     pub fn person() -> Self {
-        Self::Person { client_id: None }
+        Self::Person {
+            client_id: None,
+            owner_session: None,
+        }
     }
 
     pub fn from_auth(auth: &AuthUser) -> Self {
-        Self::authenticated(
+        Self::for_request(
             &auth.auth_method,
             &auth.user_id.to_string(),
             auth.api_key_id.as_deref(),
             auth.assistant_chat.as_deref(),
             auth.org_agent_access.as_deref(),
-            auth.oauth_client_id.as_deref(),
+            RequestToken {
+                jti: auth.token_jti.as_deref(),
+                session_id: auth.session_id.map(|id| id.to_string()).as_deref(),
+                oauth_client_id: auth.oauth_client_id.as_deref(),
+                acting_client_id: auth.acting_client_id.as_deref(),
+            },
         )
+    }
+
+    pub(crate) fn for_request(
+        method: &AuthMethod,
+        subject: &str,
+        key_id: Option<&str>,
+        chat: Option<&ChatAuthority>,
+        access: Option<&RequestAccess>,
+        token: RequestToken<'_>,
+    ) -> Self {
+        if token
+            .jti
+            .and_then(super::oauth_broker_service::caller::binding_hash)
+            .is_some()
+        {
+            return Self::delegated();
+        }
+        let mut principal = Self::authenticated(method, subject, key_id, chat, access);
+        if let Self::Person {
+            client_id,
+            owner_session,
+        } = &mut principal
+            && token.acting_client_id.is_none()
+        {
+            match token.oauth_client_id {
+                Some(id) if *method == AuthMethod::AccessToken && !id.trim().is_empty() => {
+                    *client_id = Some(id.to_owned());
+                }
+                None => *owner_session = token.session_id.and_then(session_reference),
+                _ => {}
+            }
+        }
+        principal
     }
 
     pub fn authenticated(
@@ -134,7 +196,6 @@ impl PrincipalClaims {
         key_id: Option<&str>,
         chat: Option<&ChatAuthority>,
         access: Option<&RequestAccess>,
-        oauth_client_id: Option<&str>,
     ) -> Self {
         match method {
             AuthMethod::ServiceAccount => Self::ServiceAccount,
@@ -142,11 +203,7 @@ impl PrincipalClaims {
             AuthMethod::Session | AuthMethod::AccessToken
                 if chat.is_none() && key_id.is_none() && access.is_none() =>
             {
-                Self::Person {
-                    client_id: oauth_client_id
-                        .filter(|id| *method == AuthMethod::AccessToken && !id.trim().is_empty())
-                        .map(str::to_owned),
-                }
+                Self::person()
             }
             _ => {
                 let Some(key_id) = key_id.filter(|id| !id.is_empty()) else {
@@ -161,14 +218,22 @@ impl PrincipalClaims {
                 }
                 // A shared personal specialist also has an access snapshot.
                 // Its owner is a person even when membership grants the share.
-                Self::key(
+                let mut principal = Self::key(
                     key_id,
                     binding.map_or(subject, RequestAccess::owner),
                     binding
                         .filter(|a| a.shared().is_none())
                         .map(RequestAccess::owner),
                     chat.map(|c| c.agent_id.as_str()),
-                )
+                );
+                if matches!(method, AuthMethod::ApiKey)
+                    && let Self::Agent { owner_turn, .. } = &mut principal
+                    && let Some(chat) =
+                        chat.filter(|c| super::assistant_workspaces::setup::private_owner(c))
+                {
+                    owner_turn.clone_from(&chat.turn_id);
+                }
+                principal
             }
         }
     }
@@ -197,6 +262,7 @@ impl PrincipalClaims {
             owner_sub: None,
             org_id: None,
             agent_id: None,
+            owner_turn: None,
         }
     }
 
@@ -209,12 +275,20 @@ impl PrincipalClaims {
             owner_sub: Some(owner.into()),
             org_id: org.map(Into::into),
             agent_id: agent.filter(|id| !id.is_empty()).map(Into::into),
+            owner_turn: None,
         }
     }
 
     fn for_subject(&self, subject: &Principal, include_client: bool) -> Box<Self> {
-        if !include_client && matches!(self, Self::Person { .. }) {
-            return Box::new(Self::person());
+        if let Self::Person {
+            client_id: Some(id),
+            ..
+        } = self
+        {
+            return Box::new(Self::Person {
+                client_id: include_client.then(|| id.clone()),
+                owner_session: None,
+            });
         }
         let mut claims = self.clone();
         if subject.is_org
@@ -368,7 +442,7 @@ pub async fn generate_identity_assertion(
     .await
 }
 
-fn effective_audience(service: &DownstreamService) -> &str {
+pub(super) fn effective_audience(service: &DownstreamService) -> &str {
     service
         .identity_jwt_audience
         .as_deref()
@@ -536,6 +610,32 @@ async fn sign_identity_assertion(
         super::rbac_helpers::resolve_rbac_from_ids(db, &principal.role_ids, &principal.group_ids)
             .await?;
 
+    let mut signed_principal = (service.identity_include_principal && service_id == service.id)
+        .then(|| caller.for_subject(principal, service.identity_include_client));
+    // Only the selected destination receives live caller evidence.
+    if let Some(
+        PrincipalClaims::Agent {
+            owner_turn: evidence,
+            ..
+        }
+        | PrincipalClaims::Person {
+            owner_session: evidence,
+            ..
+        },
+    ) = signed_principal.as_deref_mut()
+        && evidence.is_some()
+        && db
+            .collection::<Document>(OAUTH_CLIENTS)
+            .find_one(
+                doc! {"caller_service_id":service_id,"client_key_renewal_enabled":true,
+                "client_type":"confidential","is_active":true},
+            )
+            .projection(doc! {"_id":1})
+            .await?
+            .is_none()
+    {
+        *evidence = None;
+    }
     let claims = IdentityAssertionClaims {
         sub: principal.id.clone(),
         iss: config
@@ -563,8 +663,7 @@ async fn sign_identity_assertion(
         roles: Some(rbac.role_slugs),
         groups: Some(rbac.group_slugs),
         permissions: Some(rbac.permissions),
-        principal: (service.identity_include_principal && service_id == service.id)
-            .then(|| caller.for_subject(principal, service.identity_include_client)),
+        principal: signed_principal,
     };
 
     let mut header = Header::new(Algorithm::RS256);
