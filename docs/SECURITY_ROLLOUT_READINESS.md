@@ -342,7 +342,8 @@ enables the new identity fields immediately.
 The app consent page, CMA confirmation cards and workspace creation stamps
 also require `oauth:app-consent-v1` on every serving replica. Until then,
 CMA uses the existing creation format and sign-in link. Clearing the caller
-service or disabling client key renewal restores that flow for waiting jobs.
+service or disabling client key renewal restores sign-in only for waiting
+jobs without recorded approval. Approved jobs keep polling without a sign-in link.
 Before rolling back, drain creations and chats that use the new format or
 keep compatible readers available.
 
