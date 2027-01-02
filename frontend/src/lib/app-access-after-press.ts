@@ -1,4 +1,5 @@
 import { useAuthStore } from "@/stores/auth-store";
+import { watchAssistantOwner } from "./assistant/account-session";
 
 const header = "X-NyxID-App-Access";
 const ticket = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
@@ -21,16 +22,14 @@ export async function afterPress(
   active.add(controller);
   const stop = () => controller.abort();
   const limit = window.setTimeout(stop, 120_000);
-  const unsubscribe = useAuthStore.subscribe(state => {
-    if (state.user?.id !== owner) stop();
+  const left = new Promise<undefined>(resolve => {
+    controller.signal.addEventListener("abort", () => resolve(undefined), { once: true });
   });
+  const unsubscribe = watchAssistantOwner(owner, stop);
   signal?.addEventListener("abort", stop);
   window.addEventListener("pagehide", stop);
   window.addEventListener("popstate", stop);
   try {
-    const left = new Promise<undefined>(resolve => {
-      controller.signal.addEventListener("abort", () => resolve(undefined), { once: true });
-    });
     if (signal?.aborted || !owner) stop();
     const response = await Promise.race([approval, left]);
     if (!response?.ok || controller.signal.aborted || page !== window.location.href) return false;

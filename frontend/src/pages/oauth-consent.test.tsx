@@ -332,6 +332,60 @@ describe("App consent inside NyxID", () => {
     }
   });
 
+  function announceAccount(newValue = "other") {
+    window.dispatchEvent(new StorageEvent("storage", {
+      key: "nyxid:assistant-account", newValue,
+    }));
+  }
+
+  it.each(["this tab", "another tab"])("removes the pickup notice when the account changes in %s", async source => {
+    const { button, history, send } = await openFromChat();
+    vi.useFakeTimers();
+    try {
+      send.mockResolvedValueOnce(new Response(null, { status: 204 }));
+      await act(async () => { fireEvent.click(button); });
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expect(history.location.href).toBe("/assistant?c=thread");
+      await act(() => vi.advanceTimersByTimeAsync(1000));
+      act(() => announceAccount("viewer"));
+      expect(screen.getByText(/Review app will pick up your access/)).toBeVisible();
+      await act(async () => {
+        if (source === "this tab") useAuthStore.getState().setUser({ ...useAuthStore.getState().user!, id: "other" });
+        else announceAccount();
+      });
+      expect(screen.queryByText(/Review app will pick up your access/)).toBeNull();
+    } finally {
+      await act(() => vi.advanceTimersByTimeAsync(11_000));
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops standalone access retries when another tab switches accounts", async () => {
+    const send = mockDisclosureForApp(false, false, "defaults", false, "1de80dbc-c973-46e9-bad4-fe607fa0ad48");
+    setSearch({ app: "app-id", service: ["one", "two"] });
+    render(<OAuthConsentPage />);
+    const button = await screen.findByRole("button", { name: "Allow access" });
+    vi.useFakeTimers();
+    try {
+      await act(async () => { fireEvent.click(button); });
+      await act(() => vi.advanceTimersByTimeAsync(1000));
+      expect(screen.getByText(/Access granted/)).toBeVisible();
+      send.mockImplementationOnce(async () => {
+        await new Promise(resolve => window.setTimeout(resolve, 2000));
+        return Response.json({ ...useAuthStore.getState().user, id: "other" });
+      });
+      act(() => announceAccount());
+      await act(() => vi.advanceTimersByTimeAsync(1000));
+      expect(useAuthStore.getState().user?.id).toBe("viewer");
+      await act(() => vi.advanceTimersByTimeAsync(120_000));
+      expect(send.mock.calls.filter(([url]) => String(url).endsWith("/retry"))).toHaveLength(0);
+      expect(useAuthStore.getState().user?.id).toBe("other");
+      expect(screen.queryByText(/on your next call/)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps the approval while the open page repeats only the access call", async () => {
     const id = "1de80dbc-c973-46e9-bad4-fe607fa0ad48";
     const send = mockDisclosureForApp(false, false, "defaults", false, id);
@@ -343,6 +397,7 @@ describe("App consent inside NyxID", () => {
       await act(async () => { fireEvent.click(button); });
       expect(screen.getByText(/Access granted/)).toBeVisible();
       expect(screen.queryByText(/on your next call/)).toBeNull();
+      act(() => announceAccount("viewer"));
       await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
       expect(screen.queryByText(/on your next call/)).toBeNull();
       expect(send.mock.calls.filter(([url]) => String(url).endsWith("/allow"))).toHaveLength(1);
