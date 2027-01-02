@@ -19,7 +19,8 @@ async fn scrape(jobs: &Arc<Jobs>, runtime: &Runtime) -> String {
         "text/plain; version=0.0.4; charset=utf-8"
     );
     let text = String::from_utf8(
-        to_bytes(response.into_body(), 128 * 1024)
+        // Fixed phase families alone exceed the previous fixture body budget.
+        to_bytes(response.into_body(), 512 * 1024)
             .await
             .unwrap()
             .to_vec(),
@@ -1042,13 +1043,18 @@ async fn mongo_admission_excludes_auth_and_forwarding_and_includes_nested_phases
 #[tokio::test(start_paused = true)]
 async fn model_details_accumulate_hops_and_skip_unreached_phases() {
     use crate::mw::request_trace::{
-        model::{self, Billing, SendPhase},
+        model::{self, Admission as Billing, SendPhase},
         proxy_phases,
     };
     let jobs = Jobs::new(&test_app_config());
     let wait = |ms| tokio::time::sleep(Duration::from_millis(ms));
     proxy_phases(async {
+        let exchange = crate::mw::request_trace::start_exchange();
+        jobs.mongodb
+            .command(Some("users"), "find", false, Duration::from_millis(1));
         model::begin(true);
+        model::resolved(exchange);
+        Billing::Approval.measure(wait(2)).await;
         for _ in 0..2 {
             Billing::Meter
                 .measure(async {
@@ -1136,6 +1142,20 @@ async fn model_details_accumulate_hops_and_skip_unreached_phases() {
             2.
         );
     }
+    assert_eq!(
+        sample(
+            &text,
+            r#"nyxid_assistant_phase_mongodb_commands_sum{phase="model_route"}"#
+        ),
+        1.
+    );
+    assert_eq!(
+        sample(
+            &text,
+            r#"nyxid_assistant_phase_seconds_sum{phase="model_approval"}"#
+        ),
+        0.002
+    );
     for phase in ["billing_wallet", "model_dispatch_permit"] {
         assert_eq!(
             sample(

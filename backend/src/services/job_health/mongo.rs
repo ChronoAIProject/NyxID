@@ -1,7 +1,7 @@
 //! MongoDB client observations. Only constants below reach the private listener.
 mod background;
 use super::histogram::Histogram;
-pub(crate) use background::{DbJob, inherit};
+pub(crate) use background::{DbJob, current_worker, inherit};
 use std::{
     cell::Cell,
     fmt::Write,
@@ -121,6 +121,15 @@ macro_rules! phases {
     };
 }
 phases!(
+    turn_queue,
+    engine_attempt,
+    engine_outcome,
+    model_route,
+    model_request_prepare,
+    model_approval,
+    model_identity,
+    model_dispatch_prepare,
+    model_mark_forwarded,
     turn_auth,
     turn_request,
     turn_policy,

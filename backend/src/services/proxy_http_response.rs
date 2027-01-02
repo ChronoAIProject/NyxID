@@ -137,6 +137,11 @@ async fn relay_response_inner(
                 let _relay = jobs
                     .as_ref()
                     .map(|jobs| super::job_health::assistant::interval!(jobs, model_relay));
+                let metered_relay = jobs.as_ref().filter(|_| stream_metered.is_enabled());
+                let settlement_timer = || {
+                    metered_relay
+                        .map(|jobs| super::job_health::assistant::interval!(jobs, model_settle))
+                };
                 let mut exchange_diagnostics = ProxyStreamDiagnostics::new(exchange_diagnostics);
                 let mut usage_accumulator =
                     llm_usage_service::ReportedLlmUsageAccumulator::default();
@@ -180,12 +185,7 @@ async fn relay_response_inner(
                                     request_len + response_len,
                                 )
                             });
-                            let _settle = jobs
-                                .as_ref()
-                                .filter(|_| stream_metered.is_enabled())
-                                .map(|jobs| {
-                                    super::job_health::assistant::interval!(jobs, model_settle)
-                                });
+                            let _settle = settlement_timer();
                             settle_meter_async(
                                 stream_billing,
                                 stream_metered,
@@ -263,12 +263,7 @@ async fn relay_response_inner(
                                         request_len + response_len,
                                     )
                                 });
-                                let _settle = jobs
-                                    .as_ref()
-                                    .filter(|_| stream_metered.is_enabled())
-                                    .map(|jobs| {
-                                        super::job_health::assistant::interval!(jobs, model_settle)
-                                    });
+                                let _settle = settlement_timer();
                                 settle_meter_async(
                                     stream_billing,
                                     stream_metered,
@@ -312,12 +307,7 @@ async fn relay_response_inner(
                                     request_len + response_len,
                                 )
                             });
-                            let _settle = jobs
-                                .as_ref()
-                                .filter(|_| stream_metered.is_enabled())
-                                .map(|jobs| {
-                                    super::job_health::assistant::interval!(jobs, model_settle)
-                                });
+                            let _settle = settlement_timer();
                             settle_meter_async(
                                 stream_billing,
                                 stream_metered,
@@ -360,12 +350,7 @@ async fn relay_response_inner(
                                     request_len + response_len,
                                 )
                             });
-                            let _settle = jobs
-                                .as_ref()
-                                .filter(|_| stream_metered.is_enabled())
-                                .map(|jobs| {
-                                    super::job_health::assistant::interval!(jobs, model_settle)
-                                });
+                            let _settle = settlement_timer();
                             settle_meter_async(
                                 stream_billing,
                                 stream_metered,
@@ -404,12 +389,7 @@ async fn relay_response_inner(
                                     request_len + response_len,
                                 )
                             });
-                            let _settle = jobs
-                                .as_ref()
-                                .filter(|_| stream_metered.is_enabled())
-                                .map(|jobs| {
-                                    super::job_health::assistant::interval!(jobs, model_settle)
-                                });
+                            let _settle = settlement_timer();
                             settle_meter_async(
                                 stream_billing,
                                 stream_metered,

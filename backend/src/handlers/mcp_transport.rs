@@ -2533,12 +2533,14 @@ async fn mcp_post_inner(
         }
 
         "tools/call" => {
+            let session = call.then(|| interval!(state.jobs, mcp_session));
             let sid = match resolve_session(&state, &headers, &user_id, &auth, request.id.clone())
                 .await
             {
                 Ok(s) => s,
                 Err(r) => return r,
             };
+            drop(session);
             let sse_capable = accepts_sse(&headers);
             let trace = crate::turn_trace::TurnContext::for_request(
                 &headers,

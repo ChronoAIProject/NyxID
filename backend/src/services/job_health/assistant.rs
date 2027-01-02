@@ -34,6 +34,15 @@ impl Timer {
 }
 
 phases!(
+    turn_queue,
+    engine_attempt,
+    engine_outcome,
+    model_route,
+    model_request_prepare,
+    model_approval,
+    model_identity,
+    model_dispatch_prepare,
+    model_mark_forwarded,
     turn_auth,
     turn_request,
     turn_policy,

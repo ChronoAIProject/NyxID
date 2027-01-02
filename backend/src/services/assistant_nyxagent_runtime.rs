@@ -1536,6 +1536,7 @@ async fn drive_owner_turn(
             "block": {"type": "text", "block_id": block_id, "text": ""},
         }),
     );
+    let queue_time = super::job_health::assistant::interval!(state.jobs, turn_queue);
     let queued = if let Some(error) = super::assistant_turn_restart::retained_recovery_error(&row) {
         Err(error)
     } else if let Some(error) = expired_handoff(&row) {
@@ -1560,6 +1561,7 @@ async fn drive_owner_turn(
     } else {
         Ok(())
     };
+    drop(queue_time);
     let mut partial = row.active_turn.as_ref().filter(|turn|turn.restart_offer.is_some()).and_then(|turn|super::assistant_stream_checkpoint::reply_for_snapshot(&row, turn)).map(|reply|reply.text.clone()).unwrap_or_default();
     let mut instruction_context = None;
     let mut recovered_binding = None;
@@ -2222,6 +2224,7 @@ pub(crate) async fn execute_owner_turn(
     instruction_context: &mut Option<crate::services::assistant_instruction_context::Prepared>,
     request_key_base: Option<&str>,
 ) -> Result<TurnResult, TurnError> {
+    let attempt_time = super::job_health::assistant::interval!(state.jobs, engine_attempt);
     let contract::NyxAgentExecutionContext::Owner {
         user_id,
         turn,
@@ -2306,6 +2309,7 @@ pub(crate) async fn execute_owner_turn(
         .await
         .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?;
     let mut tool_images = images::ToolImages::default();
+    drop(attempt_time);
     let outcome = Box::pin(execute_turn_inner(
         state,
         egress,
@@ -2323,6 +2327,7 @@ pub(crate) async fn execute_owner_turn(
         continuation.as_deref(),
     ))
     .await;
+    let _outcome_time = super::job_health::assistant::interval!(state.jobs, engine_outcome);
     if outcome_failure(&outcome)
         .is_some_and(|error| error.disposition != engine::TurnFailureDisposition::Ordinary)
     {

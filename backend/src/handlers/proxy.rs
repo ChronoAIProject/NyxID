@@ -4592,6 +4592,15 @@ async fn execute_resolved_proxy_inner<'a>(
         catalog_service_slug,
         credential_source,
     } = resolved;
+    use crate::mw::request_trace::model::{self, Admission};
+    model::begin(
+        !is_pool_attempt
+            && model_request
+                .as_ref()
+                .is_some_and(|request| !request.is_setup()),
+    );
+    model::resolved(exchange_started_at);
+    let request_time = Admission::RequestPrepare.start();
 
     if let Some(ingress) = &machine_ingress {
         let resolved_id = if let Some(authority) = &pool_authority {
@@ -5628,6 +5637,7 @@ async fn execute_resolved_proxy_inner<'a>(
     let assistant_ack = all_headers
         .remove(crate::services::assistant_service_execution::ACK_HEADER)
         .and_then(|value| value.to_str().ok().map(str::to_owned));
+    drop(request_time);
     let assistant_timer = PhaseTimer::start(Phase::AssistantAdmission);
     *assistant_decision_slot = Some(
         if let Some(job) = machine_ingress
@@ -5674,6 +5684,7 @@ async fn execute_resolved_proxy_inner<'a>(
         },
     );
     assistant_timer.finish();
+    let approval_time = Admission::Approval.start();
     let assistant_decision = assistant_decision_slot
         .as_mut()
         .expect("service decision was just installed");
@@ -6320,6 +6331,8 @@ async fn execute_resolved_proxy_inner<'a>(
         }
     }
 
+    drop(approval_time);
+    let identity_time = Admission::Identity.start();
     // Ornn's server-marked lookup supplies a membership capability. Node
     // WebSocket handshakes do not take a caller credential.
     let forward_bearer = if is_ws && node_route.is_some() {
@@ -6737,12 +6750,7 @@ async fn execute_resolved_proxy_inner<'a>(
     }
     // Billing and durable-grant admission carry their own database state.
     // Do not reserve it in every proxy poll, including early scope refusals.
-    crate::mw::request_trace::model::begin(
-        !is_pool_attempt
-            && model_request
-                .as_ref()
-                .is_some_and(|request| !request.is_setup()),
-    );
+    drop(identity_time);
     let billing_timer = PhaseTimer::start(Phase::BillingAdmission);
     let metered = match box_proxy_future(|| state.billing.open(&billing_ctx)).await {
         Ok(metered) => metered,
@@ -6758,6 +6766,7 @@ async fn execute_resolved_proxy_inner<'a>(
     };
 
     billing_timer.finish();
+    let dispatch_time = Admission::DispatchPrepare.start();
     let metered = if !is_ws {
         metered.with_hold_lease(&state.db)
     } else {
@@ -8618,6 +8627,7 @@ async fn execute_resolved_proxy_inner<'a>(
                     return Err(error);
                 }
             };
+            let mark_time = Admission::MarkForwarded.start();
             if let Err(error) = state.billing.mark_forwarded(&metered).await {
                 if let Some(reservation) = durable_reservation.as_ref() {
                     durable_operation_grant_service::mark_pre_dispatch_rejected(
@@ -8629,12 +8639,14 @@ async fn execute_resolved_proxy_inner<'a>(
                 }
                 return Err(error);
             }
+            drop(mark_time);
             if let Some(reservation) = durable_reservation.as_ref() {
                 durable_operation_grant_service::mark_dispatched(&state.db, reservation, None)
                     .await?;
             }
             mark_pool_attempt_dispatched(pool_dispatch_state.as_ref());
             destination_audit.dispatch();
+            drop(dispatch_time);
             let admission_usage = crate::mw::request_trace::admission_usage();
             let target_admission = ProxyTimings::snapshot(elapsed_ms(exchange_started_at));
             crate::mw::request_trace::model::start_forwarding();

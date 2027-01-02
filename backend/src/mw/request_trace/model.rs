@@ -22,6 +22,7 @@ macro_rules! details {
         #[derive(Default)]
         pub(super) struct Details {
             $( $name: Sample, )+
+            model_route: Sample,
             send: SendTimes,
             send_db: mongo::Usage,
             validation_db: mongo::Usage,
@@ -29,9 +30,9 @@ macro_rules! details {
         }
 
         #[derive(Clone, Copy)]
-        pub(crate) enum Billing { $( $variant, )+ }
+        pub(crate) enum Admission { $( $variant, )+ }
 
-        impl Billing {
+        impl Admission {
             pub(crate) fn start(self) -> Option<Timer> {
                 active().then(|| Timer(self, Instant::now(), mongo::Usage::current()))
             }
@@ -42,12 +43,12 @@ macro_rules! details {
             }
         }
 
-        pub(crate) struct Timer(Billing, Instant, mongo::Usage);
+        pub(crate) struct Timer(Admission, Instant, mongo::Usage);
 
         impl Drop for Timer {
             fn drop(&mut self) {
                 update(|d| {
-                    let sample = match self.0 { $(Billing::$variant => &mut d.$name,)+ };
+                    let sample = match self.0 { $(Admission::$variant => &mut d.$name,)+ };
                     sample.add(self.1.elapsed(), self.2);
                 });
             }
@@ -63,6 +64,10 @@ macro_rules! details {
                 )+
                 let m = &jobs.assistant;
                 let db = &jobs.mongodb.phases;
+                if let Some(elapsed) = self.model_route.elapsed {
+                    m.model_route.observe(elapsed);
+                    db.model_route.observe(self.model_route.db);
+                }
                 db.model_headers.observe(self.send_db.since());
                 if self.send.validation.is_some() {
                     db.model_final_revalidate.observe(self.validation_db);
@@ -91,6 +96,11 @@ macro_rules! details {
 }
 
 details! {
+    RequestPrepare => model_request_prepare,
+    Approval => model_approval,
+    Identity => model_identity,
+    DispatchPrepare => model_dispatch_prepare,
+    MarkForwarded => model_mark_forwarded,
     Rollout => billing_rollout,
     Wallet => billing_wallet,
     Meter => billing_meter,
@@ -113,6 +123,16 @@ pub(crate) struct SendTimes {
 
 pub(crate) fn begin(candidate: bool) {
     let _ = PHASES.try_with(|p| p.details.replace(candidate.then(Box::default)));
+}
+
+/// Resolve the first interval retroactively once the request is classified.
+/// Later intervals are measured inline and published at the same SSE gate.
+pub(crate) fn resolved(start: std::time::Instant) {
+    let _ = PHASES.try_with(|p| {
+        if let Some(d) = p.details.borrow_mut().as_deref_mut() {
+            d.model_route.add(start.elapsed(), p.exchange_start.get());
+        }
+    });
 }
 
 fn active() -> bool {
