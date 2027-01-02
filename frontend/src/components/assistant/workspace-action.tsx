@@ -21,6 +21,7 @@ import { id, agent, department, mayReceiveWork, member, memberId, workItem, work
 import { useAuthStore } from "@/stores/auth-store";
 import { CardLanguageContext, useCardTranslation } from "./card-language";
 import { DecisionCardInteractionBlocked } from "./decision-card-presentation";
+import { deliveryText } from "./workspace-edit";
 import { WorkspaceCosts } from "./workspace-costs";
 import { DirectoryStatus } from "./workspace-departments";
 import { offlineLabel } from "./workspace-map/model";
@@ -251,15 +252,25 @@ export function WorkspaceLifecycle({ board, workspace }: { board: Board; workspa
     operation={workspace.state === "archived" ? "restore" : "archive"} />;
 }
 
+function EditNotice({ board, item, result }: { board: Board; item: string; result: string }) {
+  const { t } = useCardTranslation();
+  const current = useWorkspaceRead({ ...board, view: "item", item }, workItem, { enabled: false });
+  const message = deliveryText(result, t, current.data);
+  return message ? <p role="status">{message}</p> : null;
+}
+
 function EditDelivery({ board, edit, editKey, result }: {
   board: Board; edit: NonNullable<Review["edit"]>; editKey: string; result: "cannot_hear" | "not_told";
 }) {
   const { t } = useCardTranslation();
   useEffect(() => subscribeAssistantIdentity(() => toast.dismiss(editKey)), [editKey]);
   const retry = useWorkspaceChange(board, { editKey, onConfirmed: outcome => {
-    if (outcome === "told" || outcome === "none") toast.dismiss(editKey);
+    const notice = deliveryText(outcome, t);
+    if (notice) toast.success(notice, { id: editKey });
+    else if (outcome === "told" || outcome === "none") toast.dismiss(editKey);
   } });
   const outcome = retry.data ?? result;
+  if (outcome.startsWith("effect:")) return <EditNotice board={board} item={edit.item} result={outcome} />;
   if (outcome === "told" || outcome === "none") return null;
   if (retry.error instanceof ApiError && retry.error.status === 412) return <Outcome error={retry.error} />;
   const restart = edit.restart || outcome === "cannot_hear" || (retry.variables?.kind === "edit_work" && retry.variables.restart);
@@ -278,8 +289,10 @@ function EditDelivery({ board, edit, editKey, result }: {
 function Done({ row, session, editKey, result }: { row: z.infer<typeof preview>; session: Session; editKey?: string; result?: string }) {
   const { t } = useCardTranslation();
   if (row.operation === "edit_work" && row.edit) {
-    return <>{editKey && (result === "cannot_hear" || result === "not_told") &&
-      <EditDelivery board={{ ...session, workspace: row.workspace }} edit={row.edit} editKey={editKey} result={result} />}
+    const board = { ...session, workspace: row.workspace };
+    return <>{result?.startsWith("effect:") && <EditNotice board={board} item={row.edit.item} result={result} />}
+      {editKey && (result === "cannot_hear" || result === "not_told") &&
+      <EditDelivery board={board} edit={row.edit} editKey={editKey} result={result} />}
       <Link to="/assistant/workspaces" search={{ workspace: row.workspace, item: row.edit.item }}>{t("Open work")}</Link>
     </>;
   }
@@ -300,6 +313,8 @@ function Decision({ session, proposal, conversation, disabled, deny, onResult }:
     if (!query.data) return;
     const done = <Done row={query.data} session={session} editKey={editKey} result={result} />;
     // A history refresh removes the approval card as soon as the person confirms it.
+    const notice = deliveryText(result, t);
+    if (deny && notice) toast.success(notice);
     if (deny && (result === "cannot_hear" || result === "not_told")) {
       toast.warning(<CardLanguageContext value={language}>{done}</CardLanguageContext>,
         { id: editKey, duration: Infinity, closeButton: true });

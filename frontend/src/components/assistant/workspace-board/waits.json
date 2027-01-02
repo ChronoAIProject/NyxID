@@ -1,0 +1,288 @@
+[
+  {
+    "name": "the oldest part is blocked by a scheduled task",
+    "items": [
+      {"status":"waiting","waiting_for":{"type":"children"}},
+      {"status":"queued","parent_id":"wrk_00000000000000000000000001","holds":["blocked"],"blocked_by":["wrk_00000000000000000000000004"]},
+      {"status":"backlog","parent_id":"wrk_00000000000000000000000001"},
+      {"status":"queued","holds":["not_before"],"not_before":"2099-06-20T08:30:00Z"}
+    ],
+    "expected": {"group":"work","reason":"scheduled","waiting_on":"T-4","until":"2099-06-20T08:30:00Z","stuck":null,"action":null}
+  },
+  {
+    "name": "backlog is open",
+    "items": [
+      {"status":"waiting","waiting_for":{"type":"children"}},
+      {"status":"backlog","parent_id":"wrk_00000000000000000000000001"}
+    ],
+    "expected": {"group":"work","reason":"backlog","waiting_on":"T-2","stuck":null}
+  },
+  {
+    "name": "no open part remains",
+    "items": [{"status":"waiting","waiting_for":{"type":"children"}}],
+    "expected": {"group":"stuck","reason":"children","stuck":"no_open_parts","action":"assign","basis":"minimum","since":"2020-01-01T00:00:00Z"}
+  },
+  {
+    "name": "the parent reports the stuck part without inheriting its mark",
+    "items": [
+      {"status":"waiting","waiting_for":{"type":"children"}},
+      {"status":"waiting","parent_id":"wrk_00000000000000000000000001","waiting_for":{"type":"children"}}
+    ],
+    "expected": {"group":"work","reason":"children","waiting_on":"T-2","waiting_on_stuck":"no_open_parts","stuck":null,"action":null},
+    "stuck_keys": ["T-2"]
+  },
+  {
+    "name": "an unfinished list cannot prove absence",
+    "partial": true,
+    "items": [{"status":"waiting","waiting_for":{"type":"children"}},{"status":"queued"}],
+    "expected": {"group":"work","reason":"children","stuck":null,"action":null}
+  },
+  {
+    "name": "a cycle stops at the original wait",
+    "items": [
+      {"status":"queued","holds":["blocked"],"blocked_by":["wrk_00000000000000000000000002"]},
+      {"status":"queued","holds":["blocked"],"blocked_by":["wrk_00000000000000000000000001"]}
+    ],
+    "expected": {"group":"work","reason":"blocked","waiting_on":null,"stuck":null}
+  },
+  {
+    "name": "only capacity holds count in creation order",
+    "busy": true,
+    "items": [
+      {"status":"queued","holds":["capacity"],"created_at":"2020-01-01T00:00:00Z"},
+      {"status":"queued","holds":["capacity"],"created_at":"2019-01-01T00:00:00Z"},
+      {"status":"queued","holds":["capacity","blocked"],"created_at":"2018-01-01T00:00:00Z"}
+    ],
+    "expected": {"group":"work","reason":"capacity","position":2,"basis":"queue","stuck":null}
+  },
+  {
+    "name": "a short service delay has no start to clear",
+    "items": [{"status":"queued","holds":["not_before"]}],
+    "expected": {"reason":"scheduled","until":null,"action":null,"stuck":null}
+  },
+  {
+    "name": "a scheduled start can be cleared",
+    "items": [{"status":"queued","not_before":"2099-01-01T00:00:00Z","can_continue_now":true}],
+    "expected": {"group":"time","reason":"scheduled","action":"continue_now","stuck":null}
+  },
+  {
+    "name": "a time pause without a paused run cannot be resumed",
+    "items": [{"status":"waiting","waiting_for":{"type":"time","until":"2099-06-20T08:30:00Z"},"can_continue_now":false}],
+    "expected": {"reason":"time","action":null,"by":null}
+  },
+  {
+    "name": "a time pause can be resumed",
+    "items": [{"status":"waiting","waiting_for":{"type":"time","until":"2099-06-20T08:30:00Z"},"paused_run_id":"run_00000000000000000000000001","can_continue_now":true}],
+    "expected": {"group":"time","reason":"time","action":"continue_now","stuck":null}
+  },
+  {
+    "name": "offline assignee during backlog",
+    "offline": true,
+    "items": [{"status":"backlog"}],
+    "expected": {"reason":"backlog","stuck":null,"action":null}
+  },
+  {
+    "name": "offline assignee during in_review",
+    "offline": true,
+    "items": [{"status":"in_review"}],
+    "expected": {"reason":"in_review","stuck":null,"action":null}
+  },
+  {
+    "name": "offline assignee during time",
+    "offline": true,
+    "items": [{"status":"waiting","waiting_for":{"type":"time","until":"2099-06-20T08:30:00Z"},"paused_run_id":"run_00000000000000000000000001","can_continue_now":true}],
+    "expected": {"reason":"time","stuck":null,"action":"continue_now"}
+  },
+  {
+    "name": "offline assignee during asks",
+    "offline": true,
+    "items": [{"status":"waiting","waiting_for":{"type":"asks","ask_ids":["ask_00000000000000000000000001"]}}],
+    "expected": {"reason":"asks","stuck":null,"action":null}
+  },
+  {
+    "name": "offline assignee during decision",
+    "offline": true,
+    "items": [{"status":"waiting","waiting_for":{"type":"decision","ask_id":"ask_00000000000000000000000001"}}],
+    "expected": {"reason":"decision","stuck":null,"action":null}
+  },
+  {
+    "name": "offline assignee during authorization",
+    "offline": true,
+    "items": [{"status":"waiting","waiting_for":{"type":"authorization","reason":"Confirm","url":"https://example.invalid/"}}],
+    "expected": {"reason":"authorization","stuck":null,"action":null}
+  },
+  {
+    "name": "offline assignee while a part is open",
+    "offline": true,
+    "items": [
+      {"status":"waiting","waiting_for":{"type":"children"}},
+      {"status":"backlog","parent_id":"wrk_00000000000000000000000001"}
+    ],
+    "expected": {"reason":"backlog","stuck":null,"action":null}
+  },
+  {
+    "name": "offline assignee before a scheduled start",
+    "offline": true,
+    "items": [{"status":"queued","not_before":"2099-06-20T08:30:00Z","can_continue_now":true}],
+    "expected": {"reason":"scheduled","stuck":null,"action":"continue_now"}
+  },
+  {
+    "name": "an unread question page can still explain the wait",
+    "offline": true,
+    "more_asks": true,
+    "items": [{"status":"queued"}],
+    "expected": {"reason":"queued","stuck":null,"action":null}
+  },
+  {
+    "name": "a provider retry does not need reassignment",
+    "offline": true,
+    "items": [{"status":"queued","local_wait":{"work":"start","reason":"provider_retry"}}],
+    "expected": {"reason":"queued","stuck":null,"action":null}
+  },
+  {
+    "name": "a department role can be filled below the named department",
+    "department": {"id":"dep_00000000000000000000000001","name":"Writing","person":false,"has_roles":false},
+    "items": [{"status":"queued","assignee":{"type":"department","id":"dep_00000000000000000000000001","role":"Editor"}}],
+    "expected": {"reason":"queued","stuck":null}
+  },
+  {
+    "name": "a department with roles needs more than a direct membership check",
+    "department": {"id":"dep_00000000000000000000000001","name":"Writing","person":false,"has_roles":true},
+    "items": [{"status":"queued","assignee":{"type":"department","id":"dep_00000000000000000000000001"}}],
+    "expected": {"reason":"queued","stuck":null}
+  },
+  {
+    "name": "a department without roles or members cannot take work",
+    "department": {"id":"dep_00000000000000000000000001","name":"Writing","person":false,"has_roles":false},
+    "items": [{"status":"queued","assignee":{"type":"department","id":"dep_00000000000000000000000001"}}],
+    "expected": {"stuck":"department_unavailable","action":"assign"}
+  },
+  {
+    "name": "a stuck workflow step cannot be reassigned",
+    "offline": true,
+    "items": [{"status":"queued","step":{"run_item_id":"wrk_00000000000000000000000002","number":1,"kind":"work","name":"Draft"}}],
+    "expected": {"stuck":"agent_unavailable","action":null,"by":null}
+  },
+  {
+    "name": "a different working position keeps an offline assignment marked",
+    "working_as_of": "0000000000000000002",
+    "offline": true,
+    "items": [{"status":"queued"}],
+    "expected": {"group":"stuck","stuck":"agent_unavailable"}
+  },
+  {
+    "name": "a moving child can fall between status reads",
+    "working_as_of": "0000000000000000002",
+    "items": [{"status":"waiting","waiting_for":{"type":"children"}}],
+    "expected": {"reason":"children","stuck":null,"action":null}
+  },
+  {
+    "name": "a missing position cannot prove that a parent has no parts",
+    "working_as_of": null,
+    "items": [{"status":"waiting","waiting_for":{"type":"children"}}],
+    "expected": {"reason":"children","stuck":null}
+  },
+  {
+    "name": "the higher revision wins when a claim moves work between lists",
+    "working_as_of": "0000000000000000002",
+    "items": [
+      {"status":"queued","revision":1},
+      {"status":"working","revision":2,"id":"wrk_00000000000000000000000001","key":"T-1"}
+    ],
+    "expected": {"reason":"working","stuck":null}
+  },
+  {
+    "name": "one unfamiliar priority leaves the queue unnumbered",
+    "busy": true,
+    "items": [
+      {"status":"queued","holds":["capacity"]},
+      {"status":"queued","holds":["capacity"],"priority":"future_kind"}
+    ],
+    "expected": {"reason":"capacity","busy":"T-9","position":null}
+  },
+  {
+    "name": "the team sees a busy agent back online before the directory does",
+    "directory_offline": "agt_00000000000000000000000002",
+    "offline": false,
+    "busy": true,
+    "items": [{"status":"queued","assignee":{"type":"agent","id":"agt_00000000000000000000000002"},"holds":["capacity"]}],
+    "expected": {"reason":"capacity","stuck":null,"action":null,"busy":"T-9","position":1}
+  },
+  {
+    "name": "offline assignee can block a queued item",
+    "offline": true,
+    "items": [{"status":"queued"}],
+    "expected": {"stuck":"agent_unavailable","action":"assign"}
+  },
+  {
+    "name": "claim time does not date a wait for parts",
+    "items": [{"status":"working","waits_for_parts":true}],
+    "expected": {"reason":"children","stuck":null,"basis":null,"since":null,"action":null}
+  },
+  {
+    "name": "a free agent has no personal queue",
+    "items": [{"status":"queued","holds":["capacity"]}],
+    "expected": {"reason":"capacity","position":null}
+  },
+  {
+    "name": "a paused agent has no queue position",
+    "paused": true,
+    "busy": true,
+    "items": [{"status":"queued","holds":["capacity"]}],
+    "expected": {"reason":"capacity","position":null,"stuck":"agent_unavailable"}
+  },
+  {
+    "name": "an open question takes precedence over capacity",
+    "busy": true,
+    "question": "wrk_00000000000000000000000001",
+    "items": [{"status":"queued","holds":["capacity"]}],
+    "expected": {"reason":"answer","position":null}
+  },
+  {
+    "name": "high priority precedes an older normal item",
+    "busy": true,
+    "items": [
+      {"status":"queued","holds":["capacity"],"priority":"normal"},
+      {"status":"queued","holds":["capacity"],"priority":"high","created_at":"2021-01-01T00:00:00Z"}
+    ],
+    "expected": {"reason":"capacity","position":2}
+  },
+  {
+    "name": "a part stuck on a service also has an open question",
+    "question": "wrk_00000000000000000000000002",
+    "stuck_keys": ["T-2"],
+    "items": [
+      {"status":"waiting","waiting_for":{"type":"children"}},
+      {"status":"working","parent_id":"wrk_00000000000000000000000001","local_working":true,"service_wait":{"item":"wrk_00000000000000000000000002","agent":"agt_00000000000000000000000001","service":"Export","since":"2020-01-02T00:00:00Z"}}
+    ],
+    "expected": {"reason":"service","basis":"service","since":"2020-01-02T00:00:00Z","waiting_on_stuck":"service_wait","stuck":null}
+  },
+  {
+    "name": "equal creation times use the smaller id",
+    "items": [
+      {"status":"waiting","waiting_for":{"type":"children"}},
+      {"status":"backlog","parent_id":"wrk_00000000000000000000000001","id":"wrk_00000000000000000000000003"},
+      {"status":"backlog","parent_id":"wrk_00000000000000000000000001","id":"wrk_00000000000000000000000002"}
+    ],
+    "expected": {"waiting_on":"T-3"}
+  },
+  {
+    "name": "creation order preserves fractions below a millisecond",
+    "items": [
+      {"status":"waiting","waiting_for":{"type":"children"}},
+      {"status":"backlog","parent_id":"wrk_00000000000000000000000001","created_at":"2020-01-01T00:00:00.0002Z"},
+      {"status":"backlog","parent_id":"wrk_00000000000000000000000001","created_at":"2020-01-01T00:00:00.0001Z"}
+    ],
+    "expected": {"waiting_on":"T-3"}
+  },
+  {
+    "name": "unfamiliar wait",
+    "items": [{"status":"waiting","waiting_for":{"type":"future_kind"}}],
+    "expected": {"reason":"unknown"}
+  },
+  {
+    "name": "unfamiliar hold",
+    "items": [{"status":"queued","holds":["future_kind"]}],
+    "expected": {"reason":"unknown"}
+  }
+]

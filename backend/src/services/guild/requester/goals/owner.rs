@@ -125,7 +125,11 @@ pub(super) async fn read(
         ))
         .await
         .map_err(|error| match error {
-            AppError::ValidationError(ref reason) if reason == facts::DEPARTMENT_CHANGED => error,
+            AppError::ValidationError(ref reason)
+                if reason == facts::DEPARTMENT_CHANGED || reason == facts::OPEN_WORK_CHANGED =>
+            {
+                error
+            }
             _ => failed(),
         })?
     };

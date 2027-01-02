@@ -3,6 +3,7 @@ use super::*;
 use crate::services::assistant_workspaces::operations;
 pub(crate) mod inbox;
 mod monthly;
+mod waits;
 use crate::crypto::aes::RecordContext;
 use crate::services::guild::owners::Names;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -15,7 +16,7 @@ use guild_client::contract::{
     runtime::{Agent, AgentQuery, StartFor},
     usage::WorkStatsQuery,
     view::Team,
-    work::Hold,
+    work::{Hold, Priority},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -80,15 +81,55 @@ impl View<'_> {
             Self::Agent(a) => a.client.get_period_use(&a.workspace, q).await.ok(),
         }
     }
-    async fn work(&self, q: &WorkItemQuery) -> AppResult<Page<WorkItem>> {
-        match self {
-            Self::Agent(a) => a
-                .client
-                .list_work_items(&a.workspace, q)
-                .await
-                .map_err(|e| a.error(e)),
-            Self::Member(m, _) => m.work(q).await.map_err(|_| unavailable()),
+    async fn work(
+        &self,
+        state: &AppState,
+        q: &WorkItemQuery,
+    ) -> AppResult<(Page<WorkItem>, HashSet<AgentId>)> {
+        let page = match self {
+            Self::Agent(a) => match a.client.list_work_items(&a.workspace, q).await {
+                Ok(page) => return Ok((page, HashSet::new())),
+                Err(guild_client::Error::Unreadable { .. }) => {
+                    operations::agent_work_page(state, &a.workspace, &a.creator, q).await
+                }
+                Err(e) => return Err(a.error(e)),
+            },
+            Self::Member(m, _) => m.work(q).await,
         }
+        .map_err(|error| match error {
+            operations::Error::Refused | operations::Error::Missing => invalid(),
+            _ => unavailable(),
+        })?;
+        let mut unranked = HashSet::new();
+        let mut items = Vec::with_capacity(page.items.len());
+        for mut row in page.items {
+            let Some(fields) = row.as_object_mut() else {
+                return Err(unavailable());
+            };
+            let priority = fields.entry("priority").or_insert(Value::Null);
+            let unknown = Priority::deserialize(&*priority).is_err();
+            if unknown {
+                // WorkItem requires this field. Exclude the whole affected queue from ranking.
+                *priority = json!(Priority::default());
+            }
+            let item: WorkItem = serde_json::from_value(row).map_err(|_| unavailable())?;
+            if unknown
+                && item.status == Status::Queued
+                && item.holds == [Hold::Capacity]
+                && let Some(Assignee::Agent(id)) = &item.assignee
+            {
+                unranked.insert(id.clone());
+            }
+            items.push(item);
+        }
+        Ok((
+            Page {
+                items,
+                next_cursor: page.next_cursor,
+                as_of: page.as_of,
+            },
+            unranked,
+        ))
     }
     async fn agents(&self, q: &AgentQuery) -> AppResult<Page<Agent>> {
         match self {
@@ -177,6 +218,10 @@ const HISTORY_PAGES: usize = 5;
 struct Position {
     state: usize,
     cursor: Option<String>,
+    #[serde(default)]
+    open_offset: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open_scan: Option<String>,
     // An older cursor belongs to the open list.
     #[serde(default)]
     finished: bool,
@@ -210,6 +255,24 @@ fn weight(row: &Value) -> usize {
 }
 
 const ROW_BUDGET: usize = 8 * 1024;
+
+// Count the final rows, including waits and capacity notes. Always leave
+// one row for fit to shorten so that the cursor advances.
+fn limit_rows(rows: &mut Vec<Value>) -> bool {
+    let mut used = 0;
+    let count = rows.iter().position(|row| {
+        used += weight(row);
+        used > ROW_BUDGET
+    });
+    if let Some(count) = count.map(|n| n.max(1)).filter(|&n| n < rows.len()) {
+        rows.truncate(count);
+        return true;
+    }
+    false
+}
+
+pub(super) const OPEN_WORK_CHANGED: &str =
+    "Open work changed. Read the list again without a cursor.";
 pub(super) const DEPARTMENT_CHANGED: &str =
     "A department changed. Read the list again without a cursor.";
 
@@ -382,7 +445,7 @@ async fn department_rows(
 
 /// Read a bounded part of the history from its new end and return what finished
 /// last first. The flag tells whether something was left out.
-async fn finished(view: &View<'_>) -> AppResult<(Vec<WorkItem>, bool)> {
+async fn finished(state: &AppState, view: &View<'_>) -> AppResult<(Vec<WorkItem>, bool)> {
     let history = async |status: Status| -> AppResult<(Vec<WorkItem>, bool)> {
         let mut query = WorkItemQuery {
             status: Some(status),
@@ -393,7 +456,7 @@ async fn finished(view: &View<'_>) -> AppResult<(Vec<WorkItem>, bool)> {
         };
         let mut items: Vec<WorkItem> = Vec::new();
         for _ in 0..FINISHED_PAGES {
-            let page = view.work(&query).await?;
+            let (page, _) = view.work(state, &query).await?;
             if page
                 .items
                 .iter()
@@ -891,6 +954,7 @@ pub(super) async fn read(
             View::Agent(_) => {
                 more |= candidates.next().is_some();
                 if departments.is_none() {
+                    more |= limit_rows(&mut rows);
                     pos.state += rows.len();
                 }
             }
@@ -913,18 +977,11 @@ pub(super) async fn read(
                 &mut data,
             ))
             .await?;
-            // Count the final rows, including capacity notes. Resume on the
-            // same service page in its original order before sorting for display.
+            // Resume on the same service page before sorting for display.
             let rows = data["agents"].as_array_mut().ok_or_else(invalid)?;
-            let mut used = 0;
-            let count = rows.iter().position(|row| {
-                used += weight(row);
-                used > ROW_BUDGET
-            });
-            if let Some(count) = count.map(|n| n.max(1)).filter(|&n| n < rows.len()) {
-                rows.truncate(count);
+            if limit_rows(rows) {
                 pos.cursor = page_start;
-                pos.state += count;
+                pos.state += rows.len();
                 more = true;
             } else {
                 pos.state = 0;
@@ -934,6 +991,11 @@ pub(super) async fn read(
         data
     } else {
         let detail = name == "guild_get_work";
+        let whole_workspace = !detail && !closed && search.is_none() && view.involves().is_none();
+        let start = (pos.state, pos.cursor.clone());
+        let mut interrupted = false;
+        let mut as_of = None;
+        let mut unranked = HashSet::new();
         let mut held = None;
         let items = if detail {
             let normalized =
@@ -995,7 +1057,7 @@ pub(super) async fn read(
                 .map_err(|_| invalid())?;
             let mut rows = Vec::new();
             loop {
-                let page = view.work(scan.query()).await?;
+                let (page, _) = view.work(state, scan.query()).await?;
                 if page.items.iter().any(|w| w.workspace_id != view.info().id) {
                     return Err(unavailable());
                 }
@@ -1011,7 +1073,7 @@ pub(super) async fn read(
             more = pos.cursor.is_some();
             rows
         } else if closed {
-            let (all, older) = Box::pin(finished(&view)).await?;
+            let (all, older) = Box::pin(finished(state, &view)).await?;
             left_out = older;
             let items: Vec<_> = all
                 .iter()
@@ -1024,28 +1086,58 @@ pub(super) async fn read(
             items
         } else {
             let mut items = Vec::new();
-            // Short or empty service pages can have a continuation. Keep
-            // the same upper bound of five reads and return any remainder.
-            for _ in 0..OPEN.len() {
+            // A workspace-wide answer needs evidence beyond the displayed rows.
+            // Keep the five-read bound even across short or empty service pages.
+            for read in 0..OPEN.len() {
                 let Some(status) = OPEN.get(pos.state) else {
                     break;
                 };
                 let query = WorkItemQuery {
                     status: Some(*status),
-                    limit: Some(limit - items.len() as u32),
-                    cursor: pos.cursor.take(),
+                    limit: Some(if whole_workspace {
+                        200
+                    } else {
+                        limit - items.len() as u32
+                    }),
+                    cursor: pos.cursor.clone(),
                     involves_id: view.involves(),
                     ..Default::default()
                 };
-                let page = view.work(&query).await?;
+                let (page, unknown) = match view.work(state, &query).await {
+                    Ok(page) => page,
+                    Err(error) => {
+                        if !whole_workspace
+                            || items.len() <= pos.open_offset
+                            || matches!(error, AppError::AssistantTurnRequired)
+                        {
+                            return Err(error);
+                        }
+                        // Resume at the failed read, including its service cursor.
+                        interrupted = true;
+                        break;
+                    }
+                };
+                unranked.extend(unknown);
+                if read == 0 {
+                    as_of = page.as_of;
+                } else if page.as_of != as_of {
+                    as_of = None;
+                }
+                if page.items.len() > 200 {
+                    return Err(unavailable());
+                }
                 for w in page.items {
                     if w.workspace_id != view.info().id
                         || &w.status != status
-                        || items.len() >= limit as usize
+                        || (!whole_workspace && items.len() >= limit as usize)
                     {
                         return Err(unavailable());
                     }
-                    if !items.iter().any(|old: &WorkItem| old.id == w.id) {
+                    if let Some(i) = items.iter().position(|old: &WorkItem| old.id == w.id) {
+                        if w.revision.0 > items[i].revision.0 {
+                            items[i] = w;
+                        }
+                    } else {
                         items.push(w);
                     }
                 }
@@ -1053,14 +1145,21 @@ pub(super) async fn read(
                 if pos.cursor.is_none() {
                     pos.state += 1;
                 }
-                if items.len() >= limit as usize {
+                if !whole_workspace && items.len() >= limit as usize {
                     break;
                 }
             }
             more = pos.state < OPEN.len();
             items
         };
-        let mut page = Box::pin(describe(
+        let scan = || {
+            let ids: Vec<_> = items.iter().map(|w| (&w.id, w.revision)).collect();
+            digest(&json!(ids).to_string())
+        };
+        if pos.open_offset > 0 && pos.open_scan.as_ref() != Some(&scan()) {
+            return Err(AppError::ValidationError(OPEN_WORK_CHANGED.into()));
+        }
+        let (mut page, sources) = Box::pin(describe(
             &view,
             &items,
             held.as_ref(),
@@ -1097,6 +1196,36 @@ pub(super) async fn read(
             &mut page,
         ))
         .await?;
+        if !detail && !closed {
+            let visible = whole_workspace && start == (0, None);
+            let offset = pos.open_offset.min(items.len());
+            let end = (offset + limit as usize).min(items.len());
+            sources.annotate(
+                &mut page,
+                &items,
+                if visible { &OPEN[..pos.state] } else { &[] },
+                as_of.is_some(),
+                &unranked,
+                offset..end,
+            );
+            if interrupted {
+                page["details_incomplete"] = json!(true);
+            }
+            let rows = page["items"].as_array_mut().ok_or_else(invalid)?;
+            limit_rows(rows);
+            let end = offset + rows.len();
+            if end < items.len() {
+                if offset == 0 {
+                    pos.open_scan = Some(scan());
+                }
+                (pos.state, pos.cursor) = start;
+                pos.open_offset = end;
+                more = true;
+            } else {
+                pos.open_offset = 0;
+                pos.open_scan = None;
+            }
+        }
         page
     };
     if more {
@@ -1117,10 +1246,19 @@ pub(super) async fn read(
     Ok(data)
 }
 
-// Preserve item identity, status, assignee and pagination. The detail read
+// Preserve item identity, status and pagination. The detail read
 // can recover omitted notes without losing rows between page requests.
 fn fit(data: &mut Value) -> AppResult<()> {
-    const BUDGET: usize = MAX_BYTES - 256;
+    // The caller adds a trust notice before quoting the result.
+    const BUDGET: usize = 10_000 - 256;
+    if weight(data) <= BUDGET {
+        return Ok(());
+    }
+    data["details_incomplete"] = json!(true);
+    data["partial"] = json!(true);
+    if let Some(keys) = data.get_mut("stuck_keys").and_then(Value::as_array_mut) {
+        keys.truncate(25);
+    }
     for keys in [
         &[
             "description",
@@ -1134,12 +1272,11 @@ fn fit(data: &mut Value) -> AppResult<()> {
         &["title", "asks", "dependencies", "waiting_for"][..],
         &["assigned_to", "not_before", "review"][..],
         &["belongs_to", "limits_reached"][..],
+        &["availability"][..],
     ] {
-        if data.to_string().len() <= BUDGET {
+        if weight(data) <= BUDGET {
             return Ok(());
         }
-        data["details_incomplete"] = json!(true);
-        data["partial"] = json!(true);
         for group in ["agents", "items"] {
             if let Some(rows) = data.get_mut(group).and_then(Value::as_array_mut) {
                 for row in rows {
@@ -1153,7 +1290,7 @@ fn fit(data: &mut Value) -> AppResult<()> {
         }
     }
     // Keep at least the most urgent action even when its work is on another page.
-    while data.to_string().len() > BUDGET {
+    while weight(data) > BUDGET {
         let Some(entries) = data
             .get_mut("waiting_for_you")
             .and_then(Value::as_array_mut)
@@ -1335,10 +1472,13 @@ async fn describe(
     detail: bool,
     closed: bool,
     frontend: &str,
-) -> AppResult<Value> {
+) -> AppResult<(Value, waits::Sources)> {
     let inbox = matches!(view, View::Member(..)) && !detail && !closed;
     if items.is_empty() && !inbox {
-        return Ok(json!({"items":[],"visibility":view.visibility()}));
+        return Ok((
+            json!({"items":[],"visibility":view.visibility()}),
+            waits::Sources::default(),
+        ));
     }
     let query = AskQuery {
         state: Some(AskState::Open),
@@ -1346,8 +1486,14 @@ async fn describe(
         limit: Some(200),
         ..Default::default()
     };
+    let check_start = match view {
+        View::Member(..) => true,
+        View::Agent(a) => {
+            a.giver != AgentOwner::Workspace && !detail && !closed && view.involves().is_none()
+        }
+    };
     let page = AgentQuery {
-        may_start_for: matches!(view, View::Member(..)).then_some(StartFor::New),
+        may_start_for: check_start.then_some(StartFor::New),
         limit: Some(200),
         ..Default::default()
     };
@@ -1446,9 +1592,19 @@ async fn describe(
     }
     // Team snapshots identify participants but do not necessarily include
     // their owners. Join just the visible IDs against one bounded roster.
-    if !items.is_empty()
-        && let Ok(page) = view.agents(&page).await
-    {
+    let agents = if items.is_empty() {
+        None
+    } else {
+        view.agents(&page).await.ok()
+    };
+    let sources = waits::Sources {
+        stopped: view.info().stopped.is_some(),
+        team,
+        agents,
+        asks: asks.items,
+        asks_complete: asks.next_cursor.is_none(),
+    };
+    if let Some(page) = &sources.agents {
         if matches!(view, View::Member(..)) {
             incomplete |= page.next_cursor.is_some();
         }
@@ -1462,7 +1618,7 @@ async fn describe(
                 view.attach(actor, &agent.owner);
             }
         };
-        for row in &mut rows {
+        for (row, item) in rows.iter_mut().zip(items) {
             if let Some(reviewer) = row
                 .get_mut("review")
                 .and_then(|review| review.get_mut("reviewer"))
@@ -1474,20 +1630,20 @@ async fn describe(
                 && let Some(agent) = row["assigned_to"]["agent"]
                     .as_str()
                     .and_then(|id| roster.get(id))
-                && agent.may_start.as_ref().is_some_and(|d| {
-                    d.obstacles
-                        .contains(&guild_client::contract::runtime::StartObstacle::Offline)
-                })
+                && sources.availability(&agent.id).offline
             {
                 row["assigned_to"]["offline"] = json!(true);
                 row["assigned_to"]["last_seen_at"] = json!(agent.last_seen_at);
-                row["availability"] = if row["unclaimed_until"].is_string() {
-                    json!(
-                        "The agent's computer is offline. If still unclaimed at unclaimed_until, the department lead or coordinator chooses another agent. If neither can, the person who started the work decides."
-                    )
-                } else {
-                    json!(crate::services::guild::assignment::OFFLINE)
-                };
+                // Nothing moves while the workspace is stopped, so only the fact stays.
+                if item.step.is_none() && item.contract.is_none() && !sources.stopped {
+                    row["availability"] = if row["unclaimed_until"].is_string() {
+                        json!(
+                            "The agent's computer is offline. If still unclaimed at unclaimed_until, the department lead or coordinator chooses another agent. If neither can, the person who started the work decides."
+                        )
+                    } else {
+                        json!(crate::services::guild::assignment::OFFLINE)
+                    };
+                }
             }
             for ask in row["asks"].as_array_mut().into_iter().flatten() {
                 qualify(&mut ask["waiting_for"]);
@@ -1502,7 +1658,7 @@ async fn describe(
         // Even an empty page may have a continuation. Keep the same
         // bounded inbox and flag incomplete details if there is more.
         let mut extra = Vec::new();
-        let candidates = if asks.next_cursor.is_some() {
+        let candidates = if !sources.asks_complete {
             let mut targeted = AskQuery {
                 to_id: Some(view.member().to_owned()),
                 ..query
@@ -1517,7 +1673,7 @@ async fn describe(
             }
             &extra
         } else {
-            &asks.items
+            &sources.asks
         };
         let mut mine: Vec<_> = candidates
             .iter()
@@ -1540,7 +1696,7 @@ async fn describe(
         data["waiting_for_you"] = json!(pending);
     }
     data["details_incomplete"] = json!(incomplete);
-    Ok(data)
+    Ok((data, sources))
 }
 
 // A hold can also be due to a parent or a root budget. Only name exhausted

@@ -57,9 +57,10 @@ export function agentAskLine(ask: Pick<Wait, "kind" | "created_at" | "escalates_
   return parts.join(" · ");
 }
 
-export function useAskTime(asks: TimedAsk[]) {
+export function useAskTime(asks: TimedAsk[], start?: string | null) {
   const [now, update] = useState(Date.now);
-  let next = Infinity;
+  const scheduled = Date.parse(start ?? "");
+  let next = scheduled > now ? scheduled : Infinity;
   for (const ask of asks) {
     if (!ask.created_at || !ask.escalates_at) continue;
     const show = Date.parse(ask.created_at) + showAfter + 1;
