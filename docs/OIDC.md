@@ -541,7 +541,9 @@ token.
 
 Exchange the handle within one hour of creation. Receiving or using the
 first token does not start the idle window. Subsequent exchanges reset
-the idle window. Return the handle with DELETE when finished. Withdrawing
+the idle window. Return the handle with DELETE when finished.
+`POST /oauth/revoke` rejects caller handles with `400 unsupported_token_type`.
+Withdrawing
 consent ends the person's bindings and all their keys for this app.
 Disabling the account ends its caller bindings. See the
 [rollback checks](SECURITY_ROLLOUT_READINESS.md#caller-binding-settings)

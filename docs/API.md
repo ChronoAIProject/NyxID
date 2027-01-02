@@ -5658,7 +5658,7 @@ Token revocation endpoint per [RFC 7009](https://tools.ietf.org/html/rfc7009). R
 | `client_id`       | string | Yes      | OAuth client ID                          |
 | `client_secret`   | string | No       | OAuth client secret (required for confidential clients) |
 
-**Response:** Always returns `200 OK` with an empty body, per RFC 7009. This applies even if the token is invalid, already revoked, or client authentication fails.
+**Response** is `200 OK` with an empty body for supported types, including unknown or already revoked tokens and failed client authentication. An authenticated request with a `bnd_c_` caller handle returns `400` with `{"error":"unsupported_token_type"}` regardless of the hint. Return that handle through `DELETE /oauth/bindings/{binding_id}` with a fresh proof from the original key.
 
 Refresh tokens are revoked in the database. Access JWT authentication also checks the live active user, with additional session and token-class fences. First-party session revocation applies immediately to NyxID requests. Ordinary OAuth client access tokens currently have a consent-revocation window until expiry (default 15 minutes plus configured verification leeway); external relying parties validating offline cannot observe immediate database revocation. Token expiry and supported remote-provider revocation are separate lifecycle effects.
 

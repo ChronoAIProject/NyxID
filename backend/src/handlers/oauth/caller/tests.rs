@@ -120,7 +120,7 @@ impl Case {
     async fn send(&self, method: &str, path: &str, h: HeaderMap, data: Value) -> Response {
         let mut builder = HttpRequest::builder().method(method).uri(path);
         *builder.headers_mut().unwrap() = h;
-        let (content, body) = if matches!(path, TOKEN | "/oauth/introspect") {
+        let (content, body) = if matches!(path, TOKEN | "/oauth/introspect" | "/oauth/revoke") {
             let mut form = url::form_urlencoded::Serializer::new(String::new());
             for (k, v) in data.as_object().unwrap() {
                 form.append_pair(k, v.as_str().unwrap());
@@ -1566,4 +1566,37 @@ async fn twenty_people_can_start_access_for_the_same_client_together() {
     assert_eq!(handles.len(), 20);
     assert_eq!(t.counts().await.0, 20);
     db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn caller_handles_use_the_proof_bound_return_route_with_or_without_a_hint() {
+    let t = Box::pin(Case::new()).await;
+    let first = t.create().await;
+    let raw = first["binding_id"].as_str().unwrap();
+    let path = "/oauth/revoke";
+    for data in [
+        json!({"token":raw}),
+        json!({"token":raw,"token_type_hint":oauth_broker_service::BROKER_SUBJECT_TOKEN_TYPE}),
+    ] {
+        let result = read(
+            t.send("POST", path, t.headers(None, "POST", path), data)
+                .await,
+            400,
+        )
+        .await;
+        assert_eq!(result, json!({"error":"unsupported_token_type"}));
+    }
+    read(t.rotate(raw, Some(&t.key)).await, 200).await;
+    let path = format!("{CREATE}/{raw}");
+    let closed = t
+        .send(
+            "DELETE",
+            &path,
+            t.headers(Some(&t.key), "DELETE", &path),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(closed.status(), StatusCode::NO_CONTENT);
+    t.assert_open(raw, false).await;
+    t.f.db.drop().await.unwrap();
 }
