@@ -14,6 +14,17 @@ use tower::ServiceExt;
 const SANDBOXES: &str = "/api/v1/sandboxes";
 const AGENTS: &str = "/api/v1/agents";
 const LIFECYCLE: &str = "/api/v1/agent-lifecycle/op_1";
+const OPERATION_NOT_FOUND: &str = r#"{
+    "type":"https://spec.chrono-ai.fun/cma/1.0/problems/agent-lifecycle-operation-not-found",
+    "title":"agent lifecycle operation not found",
+    "status":404,
+    "detail":"the Agent lifecycle operation does not exist",
+    "code":"not_found"
+}"#;
+
+fn missing_operation() -> ResponseTemplate {
+    ResponseTemplate::new(404).set_body_raw(OPERATION_NOT_FOUND, "application/problem+json")
+}
 
 async fn admin_token(f: &Fixture) -> (String, String) {
     let id = uuid::Uuid::new_v4();
@@ -88,7 +99,7 @@ impl ReleaseRoute {
             .unwrap();
         }
         let mut row = parent(f, &route.creation).await;
-        let old = Utc::now() - chrono::Duration::days(3);
+        let old = Utc::now() - chrono::Duration::days(4);
         row.created_at = old;
         row.updated_at = old;
         route.creation.created_at = old;
@@ -178,7 +189,7 @@ async fn cleared_missing_operation_releases_once_after_failed_recovery() {
         .refused_without_timestamp("cma_inventory_release_ineligible")
         .await;
     let before = parent(&f, &route.creation).await;
-    lifecycle(&f, ResponseTemplate::new(404)).await;
+    lifecycle(&f, missing_operation()).await;
     assert!(matches!(
         recovery::recover_one(&f.db, &f.gateway(), &before).await,
         Err(AppError::NotFound(_))
@@ -191,7 +202,7 @@ async fn cleared_missing_operation_releases_once_after_failed_recovery() {
     route.body["revision"] = json!(after.agent_reference_version);
     route.body["creation_revision"] = json!(route.creation.revision);
     f.server.reset().await;
-    lifecycle(&f, ResponseTemplate::new(404)).await;
+    lifecycle(&f, missing_operation()).await;
     check_concurrent_release(f, route).await;
 }
 
@@ -524,7 +535,19 @@ async fn cleared_direct_creation_allows_changed_fingerprint_only_on_the_same_act
 async fn cleared_operation_requires_an_exact_not_found_before_inventory() {
     let f = Fixture::with_management(false).await;
     let route = ReleaseRoute::cleared(&f, AGENTS).await;
+    let problem =
+        |body: &str| ResponseTemplate::new(404).set_body_raw(body, "application/problem+json");
     for response in [
+        problem(&OPERATION_NOT_FOUND.replace("agent-lifecycle-operation-not-found", "not-found")),
+        problem(
+            &OPERATION_NOT_FOUND
+                .replace("agent-lifecycle-operation-not-found", "resource-not-found"),
+        ),
+        ResponseTemplate::new(404),
+        ResponseTemplate::new(404).set_body_raw("<html>Not Found</html>", "text/html"),
+        problem(&OPERATION_NOT_FOUND[..OPERATION_NOT_FOUND.len() - 1]),
+        problem(&OPERATION_NOT_FOUND.replace("not_found", "unknown")),
+        problem(r#"{"type":404,"code":"not_found"}"#),
         ResponseTemplate::new(200).set_body_json(json!({"id":"op_1","status":"queued"})),
         ResponseTemplate::new(200).set_body_json(json!({"id":"op_1","status":"failed"})),
         ResponseTemplate::new(200)
@@ -532,7 +555,7 @@ async fn cleared_operation_requires_an_exact_not_found_before_inventory() {
         ResponseTemplate::new(200).set_body_json(json!({"id":"other","status":"failed"})),
         ResponseTemplate::new(403),
         ResponseTemplate::new(500),
-        ResponseTemplate::new(404).set_delay(Duration::from_secs(25)),
+        missing_operation().set_delay(Duration::from_secs(25)),
     ] {
         f.server.reset().await;
         lifecycle(&f, response).await;
@@ -611,7 +634,7 @@ async fn cleared_operation_still_requires_complete_linked_inventory_and_erasure_
                 .await
                 .unwrap();
         }
-        lifecycle(&f, ResponseTemplate::new(404)).await;
+        lifecycle(&f, missing_operation()).await;
         inventory(&f, ResponseTemplate::new(200).set_body_json(page)).await;
         route.refused(&f, reason).await;
         let requests = f.server.received_requests().await.unwrap();
@@ -709,6 +732,55 @@ async fn cleared_release_checks_authority_fences_and_times_before_cma() {
 }
 
 #[tokio::test]
+async fn cleared_release_requires_a_full_day_before_the_loss() {
+    for (path, collection, field) in [
+        (AGENTS, PARENTS, "updated_at"),
+        (AGENTS, COLLECTION_NAME, "first_dispatched_at"),
+        (SANDBOXES, COLLECTION_NAME, "updated_at"),
+        (SANDBOXES, COLLECTION_NAME, "created_at"),
+    ] {
+        let f = Fixture::with_management(false).await;
+        let mut route = ReleaseRoute::cleared(&f, path).await;
+        let loss = Utc::now() - chrono::Duration::days(2);
+        route.body["cma_data_cleared_at"] = json!(loss);
+        let rows = f.db.collection::<Document>(collection);
+        let id = if collection == PARENTS {
+            &route.creation.sandbox_ref_id
+        } else {
+            &route.creation.id
+        };
+        if field == "created_at" {
+            rows.update_one(doc! {"_id":id}, doc! {"$unset":{"first_dispatched_at":""}})
+                .await
+                .unwrap();
+        }
+        if path == AGENTS {
+            lifecycle(&f, missing_operation()).await;
+        }
+        inventory(
+            &f,
+            ResponseTemplate::new(200).set_body_json(json!({"items":[]})),
+        )
+        .await;
+
+        let before = |hours| bson::DateTime::from_chrono(loss - chrono::Duration::hours(hours));
+        rows.update_one(doc! {"_id":id}, doc! {"$set":{field:before(23)}})
+            .await
+            .unwrap();
+        route.refused(&f, "cma_inventory_release_ineligible").await;
+        assert!(f.server.received_requests().await.unwrap().is_empty());
+
+        rows.update_one(doc! {"_id":id}, doc! {"$set":{field:before(25)}})
+            .await
+            .unwrap();
+        let (status, body) = route.send(&route.token, &route.body).await;
+        assert_eq!(status, StatusCode::OK, "{collection}.{field}: {body}");
+        assert_eq!(body["reservation"]["occupies_account_slot"], false);
+        f.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn cleared_operation_uses_the_parent_time_across_repeated_recovery_checks() {
     let f = Fixture::with_management(false).await;
     let mut route = ReleaseRoute::cleared(&f, AGENTS).await;
@@ -721,7 +793,7 @@ async fn cleared_operation_uses_the_parent_time_across_repeated_recovery_checks(
         .update_one(doc! {"_id":&route.creation.id}, doc! {"$set":{
             "revision":route.creation.revision,"updated_at":checked,"recovery_checked_at":checked
         }}).await.unwrap();
-    lifecycle(&f, ResponseTemplate::new(404)).await;
+    lifecycle(&f, missing_operation()).await;
     inventory(
         &f,
         ResponseTemplate::new(200).set_body_json(json!({"items":[]})),

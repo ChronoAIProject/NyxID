@@ -531,6 +531,11 @@ pub struct InventoryReleaseRequest {
     pub cma_data_cleared_at: Option<DateTime<Utc>>,
 }
 
+// Proxy creates have no overall deadline, so this is a generous margin.
+// The admin attests that CMA's servers were stopped when the records were
+// lost, ending all open requests.
+const CMA_CLEARANCE_MARGIN: chrono::Duration = chrono::Duration::hours(24);
+
 pub(super) fn require_inventory_release_candidate<'a>(
     parent: &'a AssistantCmaSandbox,
     creation: &'a AssistantCmaCreation,
@@ -545,14 +550,16 @@ pub(super) fn require_inventory_release_candidate<'a>(
         Some(at) => {
             // Dispatch and receipt stamp the unbound parent, including on replay.
             // Operation checks stamp the journal even when the GET fails.
+            let old_enough =
+                |time: DateTime<Utc>| at.signed_duration_since(time) >= CMA_CLEARANCE_MARGIN;
             matches!(
                 creation.path.as_str(),
                 "/api/v1/sandboxes" | "/api/v1/agents"
-            ) && Utc::now().signed_duration_since(at) >= chrono::Duration::hours(24)
-                && creation.first_dispatched_at.unwrap_or(creation.created_at) < at
+            ) && Utc::now().signed_duration_since(at) >= CMA_CLEARANCE_MARGIN
+                && old_enough(creation.first_dispatched_at.unwrap_or(creation.created_at))
                 && parent.last_observed.is_none_or(|observed| observed < at)
-                && parent.updated_at < at
-                && (operation.is_some() || creation.updated_at < at)
+                && old_enough(parent.updated_at)
+                && (operation.is_some() || old_enough(creation.updated_at))
                 && parent
                     .operation_id
                     .as_deref()
@@ -659,10 +666,10 @@ pub async fn release_empty_inventory(
     // deployment. Pin all fresh reads to the reservation's active service instead.
     verify(gateway, parent, cleared_at.is_none().then_some(&creation)).await?;
     if let Some(id) = operation
-        && !matches!(
-            gateway.get_lifecycle(&parent.user_id, id).await,
-            Err(CmaGatewayError::NotFound)
-        )
+        && !gateway
+            .lifecycle_operation_absent(&parent.user_id, id)
+            .await
+            .unwrap_or(false)
     {
         return Err(AppError::Conflict(
             "cma_inventory_operation_not_absent".into(),

@@ -12461,17 +12461,24 @@ By default, only a direct Sandbox creation without a receipt qualifies. Its
 first dispatch must be known and at least 23 hours old, and the saved execution
 fingerprint must match the active catalog service.
 
-The optional RFC 3339 timestamp `cma_data_cleared_at` attests that the CMA
-deployment lost all its data at that time, at least 24 hours ago. This also
-allows an Agent request that reserves a new Sandbox. The first dispatch must
-precede the loss. If its time is unknown, NyxID uses the creation journal's
-`created_at`. The reservation's `updated_at` and any `last_observed` must
-predate the loss. Without a saved operation, the journal's `updated_at`
-must also predate the loss. With an operation, recovery checks can advance
-the journal timestamp even on failure, so NyxID ignores that timestamp.
+By supplying `cma_data_cleared_at` (RFC 3339), the administrator attests that
+at that moment CMA's servers were stopped, all open requests had ended and
+all CMA records were gone. NyxID cannot verify this statement. Release is
+available at least 24 hours after that time. This option also allows an Agent
+request that reserves a new Sandbox.
+
+The request must have been first sent at least 24 hours before that time.
+Without a recorded send time, the journal must have been created at least
+24 hours before it. The same 24-hour margin applies to the reservation's
+`updated_at` and, without a saved operation, the journal's `updated_at`.
+With an operation, NyxID ignores the journal's `updated_at` because even
+failed recovery checks advance it. Any `last_observed` must predate the loss.
+
 The same catalog service must be active. Its execution fingerprint may differ.
 If both records have an operation ID, they must agree. For any saved ID,
-NyxID reads the exact operation as the owner and proceeds only on HTTP 404.
+NyxID reads the exact operation as the owner and requires HTTP 404 with a
+complete JSON problem whose `type` ends in
+`/problems/agent-lifecycle-operation-not-found` and whose `code` is `not_found`.
 All other outcomes return HTTP 409 (`cma_inventory_operation_not_absent`).
 The audit includes `cma_data_cleared_at` and, for a checked operation,
 `"operation": "not_found"`.

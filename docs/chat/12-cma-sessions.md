@@ -487,26 +487,36 @@ or edit MongoDB to investigate a held reservation.
    failed read keeps the slot held. Agent lifecycle creates normally use the
    permanent ledger and stay on the receipt-recovery path.
 
-   If the deployment loses **all** its data, a platform administrator can
-   include `cma_data_cleared_at` (RFC 3339) to attest to a loss at least 24
-   hours ago. This applies to uncovered requests for a new Sandbox, including
+   After complete data loss, a platform administrator can include
+   `cma_data_cleared_at` (RFC 3339). The administrator attests that at that
+   moment CMA's servers were stopped, all open requests had ended and all
+   CMA records were gone. NyxID cannot verify this statement. Creation
+   through the proxy has no overall deadline. Wait at least 24 hours after
+   the attested time before requesting release.
+
+   This option applies to uncovered requests for a new Sandbox, including
    requests that also create an Agent. The slot must be in `creation_unknown`
-   or `creation_in_progress` with no known Sandbox or Agent. The first dispatch
-   must predate the loss. If its time is unknown, NyxID uses the creation
-   journal's `created_at`. The reservation's `updated_at` and any
-   `last_observed` must predate the loss. Dispatch, including a replay, and
-   receipt storage update the unassociated reservation's `updated_at`.
-   Without a saved operation, the journal's `updated_at` must also predate
-   the loss. With an operation, NyxID ignores the journal's `updated_at`.
-   The worker advances that timestamp, `recovery_checked_at` and both
-   revisions before reading CMA, even when the read fails.
+   or `creation_in_progress` with no known Sandbox or Agent. The request must
+   have been first sent at least 24 hours before the attested time. If no
+   send time was recorded, the journal must have been created at least 24
+   hours before it (`created_at`). The same margin applies to the reservation's
+   `updated_at`, which advances on dispatch, replay and receipt storage.
+   Any `last_observed` must predate the loss.
+
+   Without a saved operation, the journal's `updated_at` must also be at
+   least 24 hours before the loss. With an operation, NyxID ignores the
+   journal's `updated_at`. The worker advances that timestamp,
+   `recovery_checked_at` and both revisions before reading CMA, even when
+   the read fails.
 
    NyxID checks the same active catalog service without comparing its current
    execution fingerprint to the one saved before the loss. If either record
    has an operation ID, NyxID first reads that exact lifecycle operation as
-   the owner. Conflicting IDs, any returned operation (including a failed one),
-   or any error other than HTTP 404 keeps the slot held. The complete inventory
-   check still applies. The transaction clears the saved operation and audits
+   the owner. The IDs must agree. Only HTTP 404 with a complete JSON problem
+   whose `type` ends in `/problems/agent-lifecycle-operation-not-found` and
+   whose `code` is `not_found` allows the inventory check to proceed. A missing
+   route, a missing Sandbox or any returned operation keeps the slot held.
+   The transaction clears the saved operation and audits
    the loss time and, when applicable, `"operation": "not_found"`.
 
    The release relies on present capacity. The inventory cannot establish
