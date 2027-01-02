@@ -312,7 +312,11 @@ async fn dispatch(
         Admission::Dispatch(message) => message,
     };
     let receipt = message.steering.as_ref().unwrap();
-    let current = engine::get(&state.db, &owner, id).await?;
+    let current = if requester {
+        steering::requester_before_dispatch(&state.db, &message).await?
+    } else {
+        engine::get(&state.db, &owner, id).await?
+    };
     let local_refusal =
         steering::unavailable_for(&current, &body.turn_id, requester).or_else(|| {
             (current.credential_api_key_id != credential.api_key_id

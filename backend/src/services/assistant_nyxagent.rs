@@ -4398,6 +4398,9 @@ async fn begin_owner_turn_with_handoff(
         ),
     )
     .await?;
+    if let Some(claim) = worker {
+        super::guild::requester::carry(db, session, claim, &row, &credential.api_key_id).await?;
+    }
     if workspace_rotation
         && let Some(claim) = worker
         && claim.checkpoint.is_some()

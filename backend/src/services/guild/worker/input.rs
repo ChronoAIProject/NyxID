@@ -22,6 +22,7 @@ pub(crate) struct ClaimInput {
     pub guidance: Vec<String>,
     pub directed: Vec<(String, String)>,
     pub events: Vec<String>,
+    pub communication_revision: i64,
     pub children: Vec<requester::Batch>,
     pub comment_heads: Vec<CommentHead>,
 }
@@ -897,6 +898,7 @@ pub(super) async fn start(
             share_generation: row.generation,
             owner_kind: row.owner_kind,
         },
+        communication_revision: row.communication_revision,
         children: vec![],
         directed,
         guidance,
