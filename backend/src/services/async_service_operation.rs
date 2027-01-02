@@ -369,13 +369,13 @@ pub async fn submitted(
         )
         | Err(_) => None,
     };
-    // A policy card precedes dispatch. A CMA consent wait can follow a
-    // dispatch but still have no operation. Only the admission guard can
-    // establish that outcome. Neither needs an asynchronous failure event.
-    if response.is_some_and(|r| {
-        r.is_policy_refusal() || (watch.cma.is_some() && r.cma_wait_without_operation())
-    }) {
-        return Box::pin(discard_without_operation(db, watch)).await;
+    if response.is_some_and(super::mcp_service::ToolResponse::is_policy_refusal) {
+        return Box::pin(discard_without_operation(db, watch, None)).await;
+    }
+    if watch.cma.is_some()
+        && let Some(binding) = response.and_then(|r| r.refused_cma_binding(&watch.id))
+    {
+        return Box::pin(discard_without_operation(db, watch, Some(binding))).await;
     }
     let parsed = response
         .filter(|r| (200..300).contains(&r.status))
@@ -501,7 +501,20 @@ pub async fn submitted(
     }
 }
 
-async fn discard_without_operation(db: &Database, watch: &AsyncServiceOperation) -> AppResult<()> {
+async fn discard_without_operation(
+    db: &Database,
+    watch: &AsyncServiceOperation,
+    binding: Option<&str>,
+) -> AppResult<()> {
+    // A policy card has no dispatch. For a dispatched submission use the
+    // binding captured at admission, even if authority has since changed.
+    let mut filter = doc! {"_id": &watch.id, "user_id": &watch.user_id,
+    "conversation_id": &watch.conversation_id, "api_key_id": &watch.api_key_id,
+    "state": {"$in": ["submitting", "cancelling"]},
+    "operation_id": null, "execution_binding": binding};
+    if binding.is_some() {
+        filter.extend(doc! {"turn_id": &watch.turn_id, "service_id": &watch.service_id});
+    }
     let mut session = db.client().start_session().await?;
     let db = db.clone();
     let watch = watch.clone();
@@ -511,10 +524,7 @@ async fn discard_without_operation(db: &Database, watch: &AsyncServiceOperation)
             let result: AppResult<()> = Box::pin(async {
                 let removed = db
                     .collection::<bson::Document>(WATCHES)
-                    .delete_one(doc! {"_id": &watch.id, "user_id": &watch.user_id,
-                    "conversation_id": &watch.conversation_id, "api_key_id": &watch.api_key_id,
-                    "state": {"$in": ["submitting", "cancelling"]},
-                    "operation_id": null, "execution_binding": null})
+                    .delete_one(filter.clone())
                     .session(&mut *session)
                     .await?
                     .deleted_count;

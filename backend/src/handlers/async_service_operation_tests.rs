@@ -183,7 +183,7 @@ impl AsyncFixture {
                         };
                     }
                     let _submission_permit = if method == axum::http::Method::POST
-                        && uri.path() == "/api/v2/agents/agt_coffee/responses"
+                        && matches!(uri.path(), "/api/v2/agents/agt_coffee/responses" | "/api/v1/agents")
                     {
                         Some(submit_gate.acquire().await.unwrap())
                     } else {
@@ -1790,6 +1790,7 @@ async fn assert_unreadable_cma_creation_receipt(status: u16, body: &str, reason:
         let value: Value = serde_json::from_slice(&bytes).unwrap();
         let watch = a.watch().await;
         assert!(watch.operation_id.is_none());
+        assert!(watch.execution_binding.is_some());
         assert_eq!(
             watch.cma.as_ref().unwrap().idempotency_key.as_deref(),
             Some(key.as_str())
@@ -1863,6 +1864,17 @@ async fn async_submission_empty_cma_creation_receipt_remains_uncertain() {
 #[tokio::test]
 async fn async_submission_unreadable_cma_rejection_remains_failed() {
     assert_unreadable_cma_creation_receipt(502, "{not-json", "submission_failed").await;
+}
+
+#[tokio::test]
+async fn cma_submission_tracks_unconfirmed_access_responses() {
+    assert_unreadable_cma_creation_receipt(409, "{not-json", "submission_failed").await;
+    assert_unreadable_cma_creation_receipt(
+        503,
+        r#"{"error":"consent_required"}"#,
+        "submission_failed",
+    )
+    .await;
 }
 
 async fn lost_creation_fixture(path: &str) -> (AsyncFixture, wiremock::MockServer, Vec<u8>) {
@@ -2930,10 +2942,16 @@ async fn register_consent_app(db: &mongodb::Database) {
         .await.unwrap();
 }
 
-#[tokio::test]
-async fn cma_chat_points_to_the_review_and_can_retry_the_original_creation() {
+async fn cma_review_fixture() -> AsyncFixture {
     let a = Box::pin(cma_fixture()).await;
     let db = &a.f.state.db;
+    db.collection::<bson::Document>(crate::models::downstream_service::COLLECTION_NAME)
+        .update_one(
+            doc! {"slug":"cma"},
+            doc! {"$set":{"identity_include_principal":true}},
+        )
+        .await
+        .unwrap();
     register_consent_app(db).await;
     crate::services::consent_service::grant_consent_with_services(
         db,
@@ -2946,6 +2964,13 @@ async fn cma_chat_points_to_the_review_and_can_retry_the_original_creation() {
     .unwrap();
     a.cma_sandbox_exists.store(false, Ordering::SeqCst);
     *a.phase.lock().unwrap() = "consent_required".into();
+    a
+}
+
+#[tokio::test]
+async fn cma_chat_points_to_the_review_and_can_retry_the_original_creation() {
+    let a = Box::pin(cma_review_fixture()).await;
+    let db = &a.f.state.db;
     let auth = authenticate(&a.f).await;
     let body = json!({"Idempotency-Key":"consent-sandbox","name":"Coffee"});
     let response = Box::pin(call(
@@ -2987,6 +3012,78 @@ async fn cma_chat_points_to_the_review_and_can_retry_the_original_creation() {
     let envelope: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(envelope["result"]["isError"], false);
     assert_eq!(a.watch().await.operation_id.as_deref(), Some("lifecycle-1"));
+}
+
+#[tokio::test]
+async fn cma_review_settles_only_the_submitting_watch() {
+    for replaced in [false, true] {
+        let a = Box::pin(cma_review_fixture()).await;
+        let db = &a.f.state.db;
+        let auth = authenticate(&a.f).await;
+        let held = a.submission_gate.acquire().await.unwrap();
+        let submit = Box::pin(call(
+            &a.f,
+            &auth,
+            "sandbox__post_api_v1_agents",
+            json!({"Idempotency-Key":"watch-review","name":"Coffee"}),
+        ));
+        let observe = async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while a.mutations.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let watch = a.watch().await;
+            assert!(watch.execution_binding.is_some());
+            if replaced {
+                let changed = db
+                    .collection::<bson::Document>(WATCHES)
+                    .update_one(
+                        doc! {"_id":&watch.id,"execution_binding":&watch.execution_binding},
+                        doc! {"$set":{"execution_binding":"another-binding"}},
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(changed.modified_count, 1);
+            }
+            drop(held);
+            watch.id
+        };
+        let (response, id) = tokio::join!(submit, observe);
+        let bytes = axum::body::to_bytes(response.into_body(), 100_000)
+            .await
+            .unwrap();
+        assert!(
+            std::str::from_utf8(&bytes)
+                .unwrap()
+                .contains("/oauth-consent?app=app")
+        );
+        if replaced {
+            let retained = a.watch().await;
+            assert_eq!(retained.id, id);
+            assert_eq!(
+                retained.execution_binding.as_deref(),
+                Some("another-binding")
+            );
+            assert_eq!(retained.state, "submitting");
+            assert!(retained.reason.is_none());
+        } else {
+            finish(&a, &a.f.row, "review access").await;
+            a.due().await;
+            Box::pin(async_operations::sweep(&a.f.state)).await.unwrap();
+            assert_eq!(
+                db.collection::<bson::Document>(WATCHES)
+                    .count_documents(doc! {"_id":id})
+                    .await
+                    .unwrap(),
+                0
+            );
+            let row = engine::get(db, &a.f.owner, &a.f.row.id).await.unwrap();
+            assert!(row.pending_events.is_empty());
+        }
+    }
 }
 
 #[tokio::test]
