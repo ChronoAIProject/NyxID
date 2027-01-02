@@ -536,7 +536,8 @@ async fn open_work_keeps_waiting_rows_when_a_later_status_fails() {
         };
         assert_eq!(
             statuses(&server.received_requests().await.unwrap()),
-            ["waiting", "queued", "in_review", "working"]
+            // A read that the service cannot answer is repeated once.
+            ["waiting", "queued", "in_review", "working", "working"]
         );
         assert!(!failed, "a failed extra read discarded the available rows");
         assert_eq!(page["items"][0]["key"], "T-2");
@@ -550,7 +551,7 @@ async fn open_work_keeps_waiting_rows_when_a_later_status_fails() {
         assert_eq!(rest["items"][0]["key"], "T-1");
         assert!(rest["next_cursor"].is_null());
         assert_eq!(
-            &statuses(&server.received_requests().await.unwrap())[4..],
+            &statuses(&server.received_requests().await.unwrap())[5..],
             ["working", "backlog"]
         );
 

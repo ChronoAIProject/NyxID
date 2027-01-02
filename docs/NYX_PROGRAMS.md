@@ -87,9 +87,12 @@ A wait returns the earliest pending position and original UTC expiry
 without a partial result or log. Both `waiting` and `done` have
 `isError: false`. Only `done` means completion. A cut value still returns
 `done` with `truncated: true` and `full_bytes` as defined in section 9.
-Errors use `isError: true`. Before admission return `status` and `error`
-plus any applicable validation or source diagnostics. After admission
-include the run ID, counters, `repeated` and, for a numbered failed request, `call`.
+Errors use `isError: true`. Before admission the response includes `status`,
+`error` and any applicable validation or source diagnostics. After admission
+a run error includes the run ID, counters, `repeated` and, for a numbered
+failed request, `call`. If the journal cannot confirm a resumed read timeout,
+the response contains only `status: error` and `error: storage_unavailable`.
+The caller can repeat the same request.
 Both `syntax_error` and `uncaught` include `message` (the first 500 UTF-8
 bytes ending on a character boundary) and 1-based `line` and `column` in
 the original source. Report an unhandled tool rejection as `tool_error`
@@ -143,7 +146,7 @@ revision. Use database time and a monotonic admission sequence.
 |---|---|
 | Active | A live lease on this run gives `run_busy`. Recover a stale lease under section 5. |
 | Waiting | Return the same wait until a decision exists. Resume once on a valid decision. A poll never creates a card or renews expiry. |
-| Terminal with `changes > 0` and `0 <= now - finished_at < 600 seconds` | Return the stored answer, including any failure, with `repeated: true`. Never execute, bill or save again. |
+| Terminal with a change or a resumed read receipt timeout, and `0 <= now - finished_at < 600 seconds` | Return the stored answer, including any failure, with `repeated: true`. Never execute, bill or save again. |
 | Unresolved change after the repeat window | Return `outcome_unknown` for this run. Keep the operation blocked. |
 | Other terminal | Without a selector start fresh, including completed reads and at exactly 600 seconds. An explicit closed UUID gives `run_closed`. |
 
@@ -358,6 +361,18 @@ approval.
   Assistant proposals (v1, v3, v4 and v5) use the bound chat receipt.
   Concurrent polls can read the same receipt, but only the poll that
   acquires the resume lease can attach its image to the turn.
+  Renewal starts at lease acquisition. A pending poll costs no active
+  time. For the winning poll, the lookup that reads the completed result,
+  lease acquisition, projection and settlement share the remaining active time.
+  A read can exhaust that time up to and including the answer write.
+  The runner returns a numbered `time_limit` only when the journal confirms
+  an exhaustion checkpoint or the terminal result. These writes share a
+  two-second deadline. If neither is confirmed, the runner returns
+  `storage_unavailable` and the next lease uses the stored state.
+  Recovery preserves a committed answer and closes a checkpointed timeout
+  without replaying the read or starting another call. A lost read with
+  time left rejects with `call_failed`. An unsettled change stays blocked
+  under [section 5](#5-dispatch-interruption-and-recovery) even if the deadline expires.
   If the server stops after acquiring the lease and before attaching
   the image, the turn loses that image.
   Private programs consume the complete business body through the same
@@ -410,8 +425,9 @@ Use the scheduled read group in the ordinary checkpoint for recovery.
 Persist each arriving result immediately. A sealed read answer can have
 no answer event yet. Only append the next answer after the replay has
 recorded its new requests, one answer per boundary. Count bytes in
-position order, including replies held beyond a pending decision. A lost
-answer for a scheduled read becomes a durable `call_failed` rejection.
+position order, including replies held beyond a pending decision. With
+active time left, a lost answer for a scheduled read becomes a durable
+`call_failed` rejection.
 Replay that rejection at the same position. The program may catch it
 and issue another read, subject to the same limits and charges. Preserve
 a recorded decision wait at its original position.
@@ -455,9 +471,15 @@ as a second change. Different operations do not contend for this claim.
 | Handler disposition | Durable transition before replay or return |
 |---|---|
 | Typed wait | Release the marker and record `waiting` with the original decision. Resume only as in section 4. A background owner retains exclusive authority over that occurrence. |
-| Proven refusal before sending | Release the marker. Record `not_sent` and the public refusal. No effect counts. Apply the ordinary refusal or rejection without a speculative retry. |
+| Proven refusal before sending | Release the marker. Record `not_sent` and the public refusal. The change count excludes the refusal even if its answer exceeds either byte limit. Apply the ordinary refusal or rejection without a speculative retry. |
 | Known answer, including a business failure | Settle the marker and record `answered` with the value, rejection or size failure. Count the change once. |
 | Anything else, including loss of the disposition before durable settlement | Keep the operation blocked as `unknown`. End the run with `outcome_unknown` and the affected `call`. Send nothing further. |
+
+The conditional write that records an unknown change uses the remaining
+active time. If that time has already expired when the write starts, it
+has two seconds to finish. On timeout, return `outcome_unknown` with
+the affected `call`. Recovery settles any remaining dispatch marker and
+preserves any committed answer. It never sends the change again.
 
 Commit a wait or refusal and marker release together. A still-live
 asynchronous owner remains bound by its existing occurrence until a
@@ -504,8 +526,8 @@ charges, duplicate log lines or repeated effects.
 complete scoped catalog before query filtering, ranking, activation or
 pagination. Compute aliases there before selecting the names used in
 source. When programs are available, `nyx__search_tools` accepts an optional
-`detail` argument. `names` lists tool names. `signatures` adds the argument
-type in `signature` and the first sentence or line of the description, up
+`detail` argument. `names` lists tool names. `signatures` shows argument and
+result types in `signature` and the first sentence or line of the description, up
 to 160 characters. A separate `hint` explains that publishing an image
 always requires human approval, even with Full access. For Lark and Feishu
 image uploads, the hint gives the 10 MiB limit. `full` is the default and
@@ -513,8 +535,11 @@ returns the existing schemas and connection details without a signature.
 For native `nyxid__` tools with a maximum on `limit`, the signatures hint
 includes that maximum from the input schema. Only tools offered to the
 caller give field guidance. A native argument error identifies a single
-invalid field or array element and its schema rule when possible. It omits
-submitted values and internal errors. Multiple invalid fields or elements
+invalid field or array element and its schema rule when possible. For a
+`oneOf` item, the message names the nested field when the supplied keys
+or discriminator identify one form. For a fixed field it gives the value
+required by the schema. If the form is ambiguous it names the item position.
+It omits submitted values and internal errors. Multiple invalid fields or elements
 keep the general message. Within 300 characters, a long list of choices
 shows whole values and points to the tool schema for the rest.
 The appendix defines program rows and their precedence. Preserve
@@ -526,6 +551,10 @@ result fits 10,000 UTF-8 bytes including escaping. In `names` and
 `full`, reserve space for [previews of related tools](chat/09-nyxbot-orchestrator.md#7-native-tools).
 A single oversized full match can omit its schema. Mark `truncated` when
 the byte limit cuts the result. The 25-row cap alone sets no mark.
+
+The program catalog excludes every complete tool name starting with
+`nyx__` or `nyxid__`, including names whose service slug contains `__`.
+These tools remain available through their ordinary direct calls.
 
 Split the exact name at the first `__`. In each component retain JavaScript
 IdentifierStart characters in position 1 and IdentifierPart characters
@@ -553,13 +582,24 @@ nyx.call("task_board__list_items", { limit?: number; state: "open" | "closed" })
 
 The model supplies concrete values in JavaScript or TypeScript, for example
 `await nyx.call("task-board__list_items", {state:"open"})`. Signatures are
-display text. Derive them from `McpToolDefinition.input_schema`. Required
+display text. The argument type comes from `McpToolDefinition.input_schema`.
+A service call shows `Promise<T>` when the [loaded operation](API_DISCOVERY.md#hosted-catalog-overlay-specs)
+has a known success schema and a nonbinary response. Binary artifacts
+such as SVG and responses without a known schema show `Promise<unknown>`.
+For example, a response with a required array of string IDs gives
+`Promise<{ ids: string[] }>`. The result type is guidance only. The runner
+does no runtime validation against it. A program must handle missing fields.
+
+The same rendering and quoting rules apply to both types. Required
 properties stay required, other keys get `?`, strings use JSON quoting, enums
 use literal unions, integers and numbers map to `number`, arrays to `T[]`
 and nested objects to object types. Sort keys by UTF-8 bytes. Unsupported
-or recursive fragments and unverified results use `unknown`. At depth 4
-or above 512 bytes use `Record<string, unknown>` for the argument object.
-The limit applies to the whole argument. Never drop individual fields to fit.
+or recursive fragments use `unknown`. Each type has a separate limit of
+512 UTF-8 bytes and four levels. At depth 4 or above the byte limit the
+whole argument becomes `Record<string, unknown>`. For a result that exceeds
+either bound, the renderer replaces deeper types with `unknown` until all
+outer fields fit. If even the outer fields exceed the limit the result is
+`unknown`. It never drops individual fields to fit.
 
 - An empty schema (`{}` or `true`) means `Record<string, unknown>` for the
   whole argument and `unknown` inside it. For example, an array with
@@ -570,7 +610,7 @@ The limit applies to the whole argument. Never drop individual fields to fit.
   deprecation annotations also leave it intact. A reference, `allOf`,
   a standalone `not`, a condition, `patternProperties`, a schema for
   `additionalProperties` or an array of types makes that part `unknown`.
-- Only the outer argument implies an object when `properties` or `required`
+- Only the outer schema implies an object when `properties` or `required`
   appears without `type`. Nested schemas of that form accept other values
   too and render as `unknown`.
 - In an object, each `oneOf` or `anyOf` choice may contain a `required` list,
@@ -595,7 +635,7 @@ no catalog code, generated declarations or tool descriptions to the engine.
 
 Advertise `nyx__run_code` with `readOnlyHint: false`, `destructiveHint: true`,
 `idempotentHint: false` and `openWorldHint: true`. The
-[description and input schema](../crates/nyxid-programs/src/discovery.rs)
+[description and input schema](../backend/src/handlers/mcp_transport/programs.rs)
 are published together. Both the runner and search keep their description
 and schema below 4,500 UTF-8 bytes each. The system prompt is unchanged.
 
@@ -622,6 +662,38 @@ NyxID pins one commit of `crates/program-engine` in
 or NyxID dependency. It owns the interpreter, fixed prelude, deterministic
 execution, limits and public error locations. Hosts own tool policy,
 dispatch, history, storage and delivery.
+
+### Another host
+
+Another host pins `nyxid-programs` and its direct `program-engine` dependency
+to the same engine revision. It supplies [Journal, Tools and Clock](../crates/nyxid-programs/src/ports.rs),
+the caller's authority, the runner name and discovery text. It builds a
+[Host](../crates/nyxid-programs/src/names.rs) with one or more named objects,
+a scoped catalog per object and optional guidance for direct calls. Each
+object has a distinct JavaScript identifier outside the reserved words and
+runtime names. Each exact tool name belongs to one object. Construction
+fails if a catalog name starts with any prefix reserved for direct calls.
+The host keeps these bindings and its limits stable for the life of a run.
+
+For a receipt-only wait, the runner charges `Tools::decision` to the poll
+that acquires the lease for a completed result. The host defers projection
+and any delivery effects to the receipt future. A journal that selectively
+retains answers implements `Journal::finish_read_timeout` for both a pending
+read and a read whose confirmed answer write consumes the last active time.
+It closes the run before further replay, preserves the settled answer and
+retains the numbered error even with zero changes.
+
+The host can lower the [defaults](../crates/nyxid-programs/src/limits.rs).
+Every limit is positive. One byte of source can hold an empty statement.
+Arguments need at least two bytes for `{}` and diagnostics need four for
+one UTF-8 character. Both the single and total answer limits need at least
+173 bytes for the largest built-in rejection. Each wire budget needs at
+least 512 bytes for the envelope. Only service and active time can increase,
+up to 120 and 600 seconds respectively. Service time cannot exceed active time. The
+connected wait reserve is service time plus five seconds. The adapters
+enforce retention, quotas, rate and wait admission. The engine profile,
+[verified bounds](NYX_PROGRAMS_PROOFS.md), replay checks and order of
+effects stay fixed.
 
 ### Interface and limits
 
@@ -721,8 +793,10 @@ before taking a shared place. Only the first request for that owner can
 wait in the 32-place shared queue or hold a permit. The two waits together
 take at most 5 seconds. A full queue or elapsed wait gives `capacity_limit`.
 Remove timed-out and cancelled waiters. A cancelled running job holds
-its permit until the blocking work really ends. Release it on every
-return or trap, before service I/O or approval waits. Each new replay
+its permit until the blocking work really ends. Every return or trap
+releases the worker before the caller's lane, so the next job for that
+caller can take the freed worker. Both permits return before service
+I/O or approval waits. Each new replay
 competes on the same terms. Fuel and memory bound the instance.
 
 Measure the longest observed run on one CPU core at the Code limits.
@@ -886,9 +960,12 @@ Use `EncryptionKeys` record encryption bound to collection, row, owner,
 field, run, position and revision. Seal source, input, name mappings,
 decision references, arguments, history payloads, logs and final results.
 Use keyed lookup digests. Remove replay payloads at terminal settlement.
-Retain the sealed terminal answer for 600 seconds only when `changes > 0`.
+The journal retains the sealed terminal answer for 600 seconds when
+`changes > 0` or the run ends with a confirmed resumed read timeout.
+This includes time spent fetching, projecting and storing the receipt.
+A successful read-only run with no save retains no answer.
 Keep terminal metadata for 30 days, then remove it except for the minimal
-unresolved claim. A read-only completion with no save retains no answer.
+unresolved claim.
 Use synthetic or still-authorized retained histories for compatibility
 checks. Never extend personal retention to test an engine.
 
