@@ -1192,6 +1192,45 @@ fn agent(team: Option<&Team>, id: &AgentId, owner: Option<&str>, partial: &mut b
     value
 }
 
+pub(super) fn review_notes(
+    notes: &[Note],
+    named: Option<&AgentId>,
+    names: &HashMap<String, String>,
+) -> Vec<Value> {
+    let mut result = Vec::new();
+    for note in notes {
+        if note.detail.trim().is_empty() {
+            continue;
+        }
+        let mut row = json!({"code":note.code,"detail":note.detail});
+        let reviewer = match note.code {
+            NoteCode::ReviewByItself => named.map(AgentId::as_str),
+            NoteCode::ReviewOpen => {
+                if let Some(item) = &note.work_item_id {
+                    row["item"] = json!(item);
+                }
+                note.review.as_ref().and_then(|review| {
+                    row["since"] = json!(review.since);
+                    Some(match review.reviewer.as_ref()? {
+                        Assignee::Agent(id) => id.as_str(),
+                        Assignee::Member(id) => id.as_str(),
+                        Assignee::Department { id, .. } => id.as_str(),
+                    })
+                })
+            }
+            NoteCode::Unknown => continue,
+        };
+        if let Some(id) = reviewer {
+            row["reviewer"] = json!({"id":id});
+            if let Some(name) = names.get(id) {
+                row["reviewer"]["name"] = json!(name);
+            }
+        }
+        result.push(row);
+    }
+    result
+}
+
 fn participant(
     team: Option<&Team>,
     owner: Option<&str>,

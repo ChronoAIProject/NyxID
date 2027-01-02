@@ -8,9 +8,10 @@ tools are separate from the tools available during a workspace assignment.
 
 ## Availability
 
-The server pins the workspace client and contract in
-[`backend/Cargo.toml`](../../backend/Cargo.toml). Upgrade the receiver before
-NyxID. It must support member handover with `new_owner`, agent switches with
+The server pins `guild-client` at `7c332b8d` (workspace contract 1.2.0) in
+[`backend/Cargo.toml`](../../backend/Cargo.toml). Upgrade the workspace service
+to support `checks_id` and create response `notes` before deploying NyxID.
+The receiver must support member handover with `new_owner`, agent switches with
 `switched_off` and `may_start_for` on `getAgent` as well
 as on agent lists. An older receiver can refuse the query or return an
 agent without a decision. The receiver and all
@@ -3516,8 +3517,8 @@ does not acknowledge later comments.
 Include the reviewer and limit in the approval summary and the exact create
 request. For a pending work approval the private card also shows the one-line
 title, full goal, acceptance criteria, whether the part copies input, dates,
-run limits and predecessor keys. Questions show the recipient and full
-question, including whether work waits for a reply.
+run limits, predecessor keys and the key of the part it checks. Questions
+show the recipient and full question, including whether work waits for a reply.
 Keep request bodies separate from the summary and the message continuation
 marker. The original private channel gets the title where applicable, the
 first 300 characters of the goal or question and a link to the exact card.
@@ -3820,11 +3821,36 @@ Only a worker holding the parent can set these options on a part with
   Guild waits for all to succeed. Failure, rejection or cancellation prevents
   an automatic start. Completed results reach the next briefing and the
   direct blocker read. An uncertain send replays the sealed request unchanged.
+- A named `reviewer` is asked automatically, so create no separate part for
+  that review. For a separate review part, set `checks` to the part it reviews,
+  so the service can warn about duplicate work. `predecessor` waits until the
+  other part is completed, including approval if it has a named reviewer,
+  and shares its result. `checks` alone does neither. It accepts one key or
+  ID of a direct part of this assignment, with or without `predecessor` or
+  `predecessors`. Apply the same eligibility checks, show its key on the
+  approval and recheck its ID before first dispatch. Seal the ID in
+  `checks_id` and omit the field when unused. If the service refuses
+  `checks_id`, tell the agent. Never drop it and retry.
 
-A missing, inaccessible or unrelated predecessor gets the same validation
-message. If a predecessor becomes ineligible or a limit tightens before
-first dispatch, refuse only that part. Return the specific validation
+A missing, inaccessible or unrelated part gets the same validation
+message. If a referenced part becomes ineligible or a limit tightens before
+first dispatch, refuse only the new part. Return the specific validation
 message to the caller and store `create_refused` for the parent.
+For `not_independent`, both the tool error and the parent's later outcome
+explain why the agent cannot do this part and ask for another agent.
+
+Review hints never prevent creation. When `notes` are present, the tool
+returns `created: true` and asks the caller to read them before assigning
+another review. Each note keeps its `code` and unchanged `detail`.
+`review_by_itself` identifies the requested reviewer. `review_open` identifies
+the `item`, its `reviewer` and when the review began (`since`). It can refer
+to a predecessor even without `checks`. Keep
+all notes in service order, including separate notes for different items.
+Include the reviewer's ID and add a name only for the assignee or named
+reviewer already looked up for approval. Omit notes with unknown codes or
+blank details. Omit `notes` if none remain. If the create reply is lost, NyxID returns a
+pending receipt without notes and replays the sealed request in the background.
+It does not store the notes.
 
 Copying input, setting dates or run limits, and waiting for an active
 sibling or several siblings require [fleet support](../SECURITY_ROLLOUT_READINESS.md)
@@ -3925,7 +3951,7 @@ overrides. Do not publish different agent names to the workspace.
 | `nyxid__guild_list_agents` | Read eligible public agent labels, capabilities and availability. Set `include_unavailable` to explain exclusions. In private owner chat, use `view: "departments"` before creating a goal or explaining a department. Follow `next_cursor` with the same view and limit. Private agent and department cursors are separate. Held work always returns the combined list with the same cursor, even with `view: "departments"`. Follow `next_cursor` for public descriptions, active departments, their guidance and eligible agents. Page held agents by ID after the last ID shown, independently of live availability. Fill each page with up to 8 KiB of rows, counted as the quoted text that NyxAgent passes to its model, which cuts a result at 10,000 bytes. Shorten a department part or an agent description that alone exceeds a page, and set `details_incomplete` for the description. Join continued text in order by department ID. Restart the read if its revision changes between fragments. Never return private resources or key references. |
 | `nyxid__guild_list_open_work` | Read waiting, queued, in-review, working and backlog items with assignments, holds, dependencies and visible open decisions. Show who must act when known. With `finished`, read completed, failed, canceled and rejected items instead, latest first, with the time and up to 300 characters of the result or failure. This list reads the newest 1,000 items per state at most and reports `older_work_left_out` beyond that. With `q`, search all states by title words or exact key and state what was searched. Normalize keys to uppercase. Both board and chat fill a page across up to five service reads, keeping the cursor even on empty pages. Use `month` for costs or `timing` for [finished task counts and times](#activity-and-costs). Keep the same filters for every cursor. |
 | `nyxid__guild_get_work` | Read one authorized ID or key, including the goal, result or failure, and separate item and parts costs in private. Missing and inaccessible work look alike. During a held run use `assignment_offset` starting at zero on your own item to read its current title, goal and criteria. Join `assignment_json` pages using `next_assignment_offset` until null. Start over if the revision changes. Use `result_offset` starting at zero for the full result of a direct blocker or child. Follow `next_result_offset` in characters until null. Concatenate `result_json` as data. |
-| `nyxid__guild_create_work` | Change. Supply the workspace selection, title up to 200 characters, sent as one line, goal up to 8,000 and up to ten criteria of 1,000 characters each. Only a worker supplies a child agent ID, optional `department_id` and the input, scheduling, run limit and predecessor options described above. Show the department on the approval. Verify active membership including the lead before first dispatch. Keep both IDs on the exact request through replay. For a root or a part, optional `reviewer` names another eligible workspace agent. Optional `max_revisions` (0–10, default 3) sets the change-request limit, subject to tighter inherited limits. Ordinary mode and one-use confirmation rules apply. |
+| `nyxid__guild_create_work` | Change. Supply the workspace selection, title up to 200 characters, sent as one line, goal up to 8,000 and up to ten criteria of 1,000 characters each. Only a worker supplies a child agent ID, optional `department_id`, `checks` and the input, scheduling, run limit and predecessor options described above. Show the department on the approval. Verify active membership including the lead before first dispatch. Keep both IDs on the exact request through replay. For a root or a part, optional `reviewer` names another eligible workspace agent. Optional `max_revisions` (0–10, default 3) sets the change-request limit, subject to tighter inherited limits. A confirmed creation can include advisory `notes` about automatic or open reviews. Ordinary mode and one-use confirmation rules apply. |
 | `nyxid__guild_list_contacts` | Read opaque contacts for current delegated work, the requester and neighbouring parts from the briefing. |
 | `nyxid__guild_send_message` | Send text to one listed contact. During held work this needs no card in any mode. In private chat and a W19 return this is a Change. Auto and Full access send directly. Ask every time shows the recipient, workspace and exact message on one owner card. A message cannot restart work or change access. |
 | `nyxid__guild_ask_person` | Change. The agent holding the root can ask its active originator for a missing fact and pause the goal. Supply the question text and any required one-use approval. The held run selects the workspace. An explicit selection must match it. |
