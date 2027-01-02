@@ -214,8 +214,16 @@ pub(super) async fn agents(
                 }
             }
         }
+        let supports: Vec<_> = row
+            .agent
+            .supports
+            .iter()
+            .filter(|s| matches!(s.as_str(), "commands" | "expected_values" | "check_reports"))
+            .collect();
+        if !supports.is_empty() {
+            output["items"][i]["supports"] = json!(supports);
+        }
         if assignment::runs_commands(&row.agent.supports) {
-            output["items"][i]["supports"] = json!(["commands"]);
             output["items"][i]["capabilities"] = json!(
                 row.capabilities
                     .iter()

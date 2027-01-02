@@ -38,7 +38,10 @@ impl Request {
                 None,
                 None,
             ) if !note.trim().is_empty() && n <= 20000 && (!closed || choices.contains(&note)) => {
-                Ok(Answer::Question { text: note })
+                Ok(Answer::Question {
+                    text: note,
+                    note: None,
+                })
             }
             ("review", AskBody::Review { .. }, Some(verdict), None, None)
                 if n <= 20000
@@ -266,7 +269,7 @@ async fn display(
         _ => return Err(Error::Invalid),
     };
     let mut response = match answer {
-        Answer::Question { text } => quote(text),
+        Answer::Question { text, .. } => quote(text),
         Answer::Review { verdict, feedback } => format!(
             "{} {}",
             if *verdict == Verdict::Approve {

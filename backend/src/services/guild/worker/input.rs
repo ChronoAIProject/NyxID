@@ -244,7 +244,7 @@ pub(super) fn answer(a: &Ask) -> Option<Value> {
             json!({"kind":"review","round":round,"verdict":verdict}),
             feedback,
         ),
-        (AskBody::Question { text, .. }, Answer::Question { text: reply }) => (
+        (AskBody::Question { text, .. }, Answer::Question { text: reply, .. }) => (
             json!({"kind":"question","question":engine::excerpt(text, 1000)}),
             reply,
         ),

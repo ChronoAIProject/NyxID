@@ -141,7 +141,9 @@ impl Error {
         if matches!(status.as_u16(), 400 | 422)
             && let Some(field) = problem.errors.iter().find(|e| match context {
                 Some(ResponseContext::Workflow) => workflows::field(&e.field),
-                Some(ResponseContext::Answer) => e.field == "/answer/text",
+                Some(ResponseContext::Answer) => {
+                    matches!(e.field.as_str(), "/answer/text" | "/answer/note")
+                }
                 _ => false,
             })
         {
@@ -451,6 +453,7 @@ enum Action {
     Answer {
         ask: AskId,
         text: String,
+        note: Option<String>,
     },
     Review {
         ask: AskId,
@@ -2243,6 +2246,14 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
                 .ok();
             }
             let mut row = value(&detail)?;
+            if detail.contract.as_ref().is_some_and(|c| {
+                c.state == guild_client::contract::contracts::ContractRunState::Stopped
+            }) && detail.result.is_some()
+                && workflows::require_access(state, person).await.is_ok()
+            {
+                let raw: Value = parse(&bytes)?;
+                workflows::stopped_result(&mut row["result"], &raw["result"]["output"]);
+            }
             row["edit_work"] = json!(edit_work);
             if contract::available(state).await {
                 row["can_mention_agents"] = json!(true);
@@ -2978,15 +2989,29 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 })?,
             )
         }
-        Action::Answer { ask, text: message } => (
-            call(state, "answerAsk", ws, Some(Resource::Ask(&ask)))?,
-            value(AnswerAsk {
-                answer: Answer::Question {
-                    text: text(message, 20000)?,
-                },
-                usage: None,
-            })?,
-        ),
+        Action::Answer {
+            ask,
+            text: message,
+            note,
+        } => {
+            let note = note
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| text(s, 2000))
+                .transpose()?;
+            if note.is_some() {
+                workflows::require_access(state, person).await?;
+            }
+            (
+                call(state, "answerAsk", ws, Some(Resource::Ask(&ask)))?,
+                value(AnswerAsk {
+                    answer: Answer::Question {
+                        text: text(message, 20000)?,
+                        note,
+                    },
+                    usage: None,
+                })?,
+            )
+        }
         Action::Review {
             ask,
             approve,

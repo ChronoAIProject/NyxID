@@ -218,6 +218,7 @@ async fn an_expired_code_links_to_its_question_until_the_row_is_gone_and_never_s
             draft: draft.then(|| "Use main".into()),
             body: draft.then(|| {
                 bytes(Answer::Question {
+                    note: None,
                     text: "main".into(),
                 })
                 .unwrap()
@@ -420,6 +421,7 @@ async fn chat_answers_require_the_person_in_every_mode_and_retry_only_the_same_b
             &WorkspaceId::try_from(WS.to_owned()).unwrap(),
             &serde_json::from_value(ask()).unwrap(),
             Answer::Question {
+                note: None,
                 text: args["text"].as_str().unwrap().into(),
             },
         );
