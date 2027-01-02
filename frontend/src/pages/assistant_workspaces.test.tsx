@@ -79,6 +79,7 @@ const secret = "b".repeat(43);
 let refusal: string;
 let response: number;
 let failing: Partial<Record<string, number>>;
+let effect: string | undefined;
 let delivery: "none" | "told" | "not_told" | "cannot_hear";
 let stream: ReadableStreamDefaultController<Uint8Array>;
 let signal: AbortSignal | null | undefined;
@@ -148,6 +149,7 @@ beforeEach(() => {
   response = 200;
   failing = {};
   delivery = "none";
+  effect = undefined;
   refusal = "already_answered";
   globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
     seen.push(endpoint);
@@ -176,7 +178,7 @@ beforeEach(() => {
       if (sent.action.kind === "edit_work") {
         if (response !== 200) return Response.json({ error: refusal }, { status: response });
         return Response.json(delivery === "cannot_hear"
-          ? { ok: true, agent: "not_told", reason: "cannot_hear" } : { ok: true, agent: delivery });
+          ? { ok: true, agent: "not_told", reason: "cannot_hear" } : { ok: true, agent: delivery, effect });
       }
       if (sent.action.kind === "set_review" || (sent.action.kind === "copy" && response !== 200))
         return Response.json(response === 200 ? { ok: true } : { error: refusal }, { status: response });
@@ -186,6 +188,10 @@ beforeEach(() => {
       if (["archive", "restore", "leave", "change_role", "remove_agent", "restore_agent"].includes(sent.action.kind) && response === 200) return Response.json({ ok: true });
       if (sent.action.kind === "switch_agent" && response === 200) {
         return Response.json({ ...agent, revision: sent.action.revision + 1, enabled: sent.action.enabled });
+      }
+      if (sent.action.kind === "continue_now" && response === 200) {
+        return Response.json({ ok: true, item: { ...entry, id: sent.action.item, revision: sent.action.revision + 1,
+          originator: member, holds: ["capacity"], can_continue_now: false } });
       }
       if (sent.action.kind === "preview_invitation") return Response.json({ ...link, workspace_name: "Team North" });
       if (response !== 200 && ["create_invitation", "accept_invitation"].includes(sent.action.kind))
@@ -1000,11 +1006,11 @@ it("shows the new text beside the entire draft after a stale edit", async () => 
     title: "Prepare notes now", goal: "Draft updated", acceptance_criteria: ["Keep me"], restart: true }));
 });
 
-it("explains that a paused agent gets the edit on its next run", async () => {
+it("warns that a restart may wake a paused agent before saving", async () => {
   status = "waiting";
   planning = { edit_work: "paused" };
   const dialog = await openEdit();
-  expect(dialog.getByText("The work stays paused. The agent gets the new text on its next run.")).toBeVisible();
+  expect(dialog.getByText("A restart may wake the agent. Otherwise, it gets the new text on its next run.")).toBeVisible();
   expect(dialog.queryByRole("checkbox")).toBeNull();
   await userEvent.click(dialog.getByRole("button", { name: "Remove criterion 1" }));
   await userEvent.click(dialog.getByRole("button", { name: "Save" }));
@@ -6643,6 +6649,24 @@ it("searches every state by title words or key and resets the cursor when cleare
   expect(calls).toEqual([["FIX-32", ""], ["FIX-32", "older"]]);
 });
 
+for (const view of ["list", "item"]) {
+  it.each(["work", "review", "check", "decide"])(`keeps the offline status without reassignment for a named %s step on the ${view}`, async kind => {
+    role = "admin";
+    if (view === "item") location.item = item;
+    planning = { assignee: editor, step: { run_item_id: boardWork(1).id, kind, number: 1, name: "Step" } };
+    mapResponses(name => {
+      if (name === "agents") return { items: [{ ...agent, may_start: { allowed: false, obstacles: ["offline"] } }] };
+      if (name === "work") return { items: [{ ...entry, ...planning }], as_of: position };
+    });
+    show();
+    await screen.findByText(view === "item" ? "Goal" : entry.title);
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    expect(screen.getAllByText("Offline").length).toBeGreaterThan(0);
+    expect(screen.queryAllByRole("button", { name: "Reassign work" })).toHaveLength(0);
+    expect(screen.queryAllByText(/department lead or coordinator/)).toHaveLength(0);
+  });
+}
+
 it("labels an offline computer on the list and offers reassignment beside its queued work", async () => {
   role = "owner";
   computerPage();
@@ -7631,9 +7655,10 @@ it("shows a goal as waiting while its agent only waits for the open parts", asyn
   boardResponses(() => rows);
   await showBoard(true);
   expect(await lane("Waiting").findByRole("link", { name: "Task 1" })).toBeVisible();
-  expect(lane("Waiting").getByText(/^Waiting for PR-2 \(.+\), PR-3 \(.+\), PR-4 \(.+\), \+1$/)).toBeVisible();
-  // Its parts are not loaded, so the card says only what it waits for.
-  expect(within(lane("Waiting").getByRole("link", { name: "Task 7" }).closest("li")!).getByText("Waiting for plan parts")).toBeVisible();
+  expect(await lane("Waiting").findByText(/^Waits for PR-2 .*in the queue/)).toBeVisible();
+  const goal = within(lane("Waiting").getByRole("link", { name: "Task 7" }).closest("li")!);
+  expect(goal.getByText("Waiting for plan parts")).toBeVisible();
+  expect(goal.queryByText(/No open parts|Paused for at least|Stuck/)).toBeNull();
   expect(lane("In progress").getByRole("link", { name: "Task 8" })).toBeVisible();
   expect(lane("In progress").queryByRole("link", { name: "Task 1" })).toBeNull();
 
@@ -7664,7 +7689,7 @@ it("shows on the board who claimed what, what waits and what needs this person, 
   expect(await lane("In progress").findByText(/^Editor of /)).toBeVisible();
   expect(lane("In progress").getByText("Editorial")).toBeVisible();
   expect(lane("In progress").getByText("PR-2 · Part of PR-1")).toBeVisible();
-  expect(lane("Waiting").getByText(/^Waiting for PR-2 \(Editor of .+\)$/)).toBeVisible();
+  expect(lane("Waiting").getByText(/^Waits for PR-2 .*Editor of .*in progress/)).toBeVisible();
   expect(lane("Waiting").queryByRole("link", { name: "Task 3" })).toBeNull();
   expect(lane("Needs you").getByRole("link", { name: "Task 3" })).toBeVisible();
   expect(lane("Needs you").getByText(/Waiting for you · A person needs to decide\. · Question/)).toBeVisible();
@@ -8707,4 +8732,284 @@ it.each([
     cleanup();
     await appI18n.changeLanguage("en");
   }
+});
+
+it.each([
+  ["woken", "The agent can continue now with the new text."],
+  ["told", "The agent was sent the new text."],
+  ["restarted", "The agent started again with the new text."],
+  ["next_start", "The new text was saved."],
+])("reports the confirmed edit effect %s", async (code, message) => {
+  status = "working";
+  delivery = "told";
+  effect = code;
+  const dialog = await openEdit();
+  await userEvent.type(dialog.getByLabelText("Goal"), " again");
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  expect(await screen.findByText(message)).toBeVisible();
+});
+
+it("uses the live team when the directory still shows a returning agent offline", async () => {
+  let offline = true;
+  boardResponses(() => [boardWork(3, { assignee: editor, holds: ["capacity"], priority: "normal" }),
+    boardWork(4, { assignee: editor })], view => {
+    if (view === "agents") return { items: [{ ...agent, may_start: { allowed: false, obstacles: ["offline"] } }] };
+    if (view === "team" && offline) return { ...mapTeam, agents: [{ ...mapAgent, offline }] };
+  });
+  await showBoard(true);
+  await waitFor(() => expect(lane("To do").getAllByText("Stuck")).toHaveLength(2));
+  offline = false;
+  seen.length = 0;
+  changed([moved]);
+  expect(await lane("To do").findByText(/Number 1 in line at Editor .*working on PR-2/)).toBeVisible();
+  expect(lane("To do").queryAllByText(/Stuck|Offline|administrator to reassign/)).toHaveLength(0);
+  expect(views()).toEqual(["queued", "team", "waits", "working"]);
+});
+
+it("keeps an unavailable agent marked when another task moves on the live board", async () => {
+  let movedTask = false;
+  boardResponses(() => [], (view, params) => {
+    if (view === "agents") return { items: [{ ...agent, enabled: false }] };
+    if (view === "work") {
+      const rows = [boardWork(1, { status: movedTask ? "working" : "queued" }), boardWork(3, { assignee: editor })];
+      return { as_of: movedTask ? next : position, items: rows.filter(row => row.status === params.get("status")) };
+    }
+  });
+  await showBoard(true);
+  expect(await lane("To do").findByText("Stuck")).toBeVisible();
+  movedTask = true;
+  changed([moved]);
+  expect(await lane("In progress").findByText("Task 1")).toBeVisible();
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(lane("To do").queryByText("Stuck")).toBeVisible();
+  expect(lane("To do").getByText("The assigned agent is unavailable.")).toBeVisible();
+});
+
+it("keeps a stuck card without reassignment or advice in a stopped workspace", async () => {
+  role = "admin";
+  boardResponses(() => [boardWork(8, { status: "waiting", waiting_for: { type: "children" }, assignee: editor })],
+    view => view === "workspace" ? { ...place, stopped } : undefined);
+  await showBoard(true);
+  const waiting = lane("Waiting");
+  expect(await waiting.findByText("Stuck")).toBeVisible();
+  expect(waiting.queryByRole("button", { name: "Give it to somebody else" })).toBeNull();
+  expect(waiting.queryByText(/administrator to reassign/)).toBeNull();
+});
+
+it("hides Continue now on the board for a pause without a run and a schedule from an older server", async () => {
+  role = "admin";
+  boardResponses(() => [
+    boardWork(1, { status: "waiting", waiting_for: { type: "time", until: "2099-01-01T08:00:00Z" }, can_continue_now: false }),
+    boardWork(2, { not_before: "2099-01-01T08:00:00Z" }),
+  ]);
+  await showBoard(true);
+  expect(await lane("Waiting").findByText(/Waits until .*2099/)).toBeVisible();
+  expect(await lane("To do").findByText(/can start no earlier than .*2099/)).toBeVisible();
+  expect(screen.queryAllByRole("button", { name: "Continue now" })).toHaveLength(0);
+});
+
+it.each([false, undefined])("hides Continue now on the item page when the server reports %s", async allowed => {
+  location.item = item;
+  status = "waiting";
+  planning = { originator: member, revision: 7, can_continue_now: allowed,
+    waiting_for: { type: "time", until: "2099-01-01T08:00:00Z" } };
+  show();
+  expect(await screen.findByText("Goal")).toBeVisible();
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(screen.queryByRole("button", { name: "Continue now" })).toBeNull();
+});
+
+it("explains the deepest wait, groups waiting work and offers only guarded repairs", async () => {
+  role = "admin";
+  const rows = [
+    boardWork(1, { status: "waiting", waiting_for: { type: "children" } }),
+    boardWork(2, { parent_id: boardWork(1).id, holds: ["blocked"], blocked_by: [boardWork(3).id] }),
+    boardWork(3, { assignee: editor, can_continue_now: true, holds: ["not_before", "blocked"], not_before: "2099-06-20T08:30:00Z" }),
+    boardWork(4, { holds: ["not_before"] }),
+    boardWork(5, { status: "waiting", can_continue_now: true, waiting_for: { type: "time", until: "2099-06-20T08:30:00Z" } }),
+    boardWork(6, { status: "waiting", waiting_for: { type: "children" }, assignee: editor }),
+    boardWork(7, { status: "waiting", waiting_for: { type: "asks" } }),
+    boardWork(8, { status: "working", ...ownJob, service_wait: { ...ownJob.service_wait, since: daysAgo(1), item: boardWork(8).id } }),
+    boardWork(9, { holds: ["blocked"], blocked_by: [boardWork(6).id] }),
+  ];
+  boardResponses(() => rows);
+  await showBoard(true);
+  const waiting = lane("Waiting");
+  expect(await waiting.findByText(/Waits for PR-3 .*Editor.*can start no earlier than .*2099/)).toBeVisible();
+  expect(lane("To do").getByText(/Work can start no earlier than .*2099/)).toBeVisible();
+  expect(waiting.getByText(/at least 6 min/)).toBeVisible();
+  expect(waiting.getByText("Stuck")).toBeVisible();
+  expect(lane("To do").getByText(/Waits for PR-6 .*No open parts remain/)).toBeVisible();
+  expect(lane("To do").queryByText("Stuck")).toBeNull();
+  expect(lane("In progress").getByText("Stuck")).toBeVisible();
+  expect(lane("To do").getAllByRole("button", { name: "Continue now" })).toHaveLength(1);
+  expect(views().filter(view => view === "team" || view === "waits")).toEqual(["team", "waits"]);
+  expect(views()).not.toContain("item");
+  for (const status of ["backlog", "queued", "working", "waiting", "in_review", "completed", "failed", "canceled", "rejected"]) {
+    expect(views().filter(view => view === status)).toHaveLength(1);
+  }
+  expect(seen.filter(url => new URL(url, "http://localhost").searchParams.get("may_start_for")?.startsWith("wrk_"))).toHaveLength(0);
+  await userEvent.click(waiting.getByRole("button", { name: "Group by reason" }));
+  expect(waiting.getAllByRole("heading", { level: 3 }).map(x => x.textContent))
+    .toEqual(["Needs somebody", "Stuck", "Waits for other work", "Waits for a time"]);
+  await userEvent.click(waiting.getByRole("button", { name: "Give it to somebody else" }));
+  expect(await screen.findByRole("dialog")).toHaveTextContent("Reassign work");
+  await userEvent.keyboard("{Escape}");
+  await userEvent.click(waiting.getByRole("button", { name: "Continue now" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "continue_now", item: rows[4]!.id, revision: 1 }]));
+});
+
+it.each(["work", "review", "check", "run"])("offers no reassignment or advice for stuck workflow work (%s)", async kind => {
+  role = "admin";
+  const { info } = workflowExamples(workspace).runs[0]!;
+  boardResponses(() => [boardWork(8, { status: "waiting", waiting_for: { type: "children" }, assignee: editor,
+    ...kind === "run" ? { contract: { ...info, head: info.head.number } }
+      : { step: { run_item_id: item, kind, number: 1, name: "Step" } } })]);
+  await showBoard(true);
+  const waiting = lane("Waiting");
+  expect(await waiting.findByText("Stuck")).toBeVisible();
+  expect(waiting.queryByRole("button", { name: "Give it to somebody else" })).toBeNull();
+  expect(waiting.queryByText(/administrator to reassign/)).toBeNull();
+});
+
+it.each([null, "0000000000000000002"])("requires a common position across all open pages, including working at %s", async as_of => {
+  boardResponses(() => [boardWork(8, { status: "waiting", waiting_for: { type: "children" } })], (_, params) => {
+    if (params.get("status") === "working") return params.has("cursor")
+      ? { items: [], as_of } : { items: [], as_of: position, next_cursor: "more" };
+  });
+  await showBoard(true);
+  expect(await lane("Waiting").findByText("Task 8")).toBeVisible();
+  await waitFor(() => expect(views().filter(view => view === "working")).toHaveLength(2));
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(lane("Waiting").queryByText(/No open parts|Stuck/)).toBeNull();
+});
+
+it("keeps a partial list from proving no parts and uses an ask’s actual age", async () => {
+  boardResponses(() => [boardWork(9, { status: "waiting", waiting_for: { type: "children" } }),
+    boardWork(10, { status: "waiting", waiting_for: { type: "asks" } })], (name, params) => {
+    if (params.get("status") === "backlog") return { items: [], next_cursor: "again" };
+    if (name === "waits") return { items: [{ item: boardWork(10).id, kind: "question", to: person, created_at: new Date(Date.now() - 86_410_000).toISOString() }] };
+  });
+  await showBoard(true);
+  expect(await lane("Needs you").findByText(/Waiting for you.*1 d/)).toBeVisible();
+  expect(lane("Waiting").queryByText("Stuck")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Give it to somebody else" })).toBeNull();
+});
+
+it("uses the full queue before filtering and names the team’s current work", async () => {
+  const queued = { assignee: editor, holds: ["capacity"], priority: "normal" };
+  boardResponses(() => [boardWork(4, queued), boardWork(1, queued),
+    boardWork(3, { ...queued, holds: ["blocked", "capacity"] })]);
+  await showBoard(true);
+  expect(await lane("To do").findByText(/Number 2 in line at Editor .*working on PR-2/)).toBeVisible();
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Goal" }), boardWork(4).id);
+  expect(lane("To do").queryByText("Task 1")).toBeNull();
+  expect(lane("To do").getByText(/Number 2 in line at Editor .*working on PR-2/)).toBeVisible();
+});
+
+it.each([
+  ["zh-CN", /工作最早可于.*2099.*开始/, "智能体现在可以按新内容继续工作。"],
+  ["zh-TW", /工作最早可於.*2099.*開始/, "代理程式現在可以依新內容繼續工作。"],
+] as const)("uses workspace copy for scheduled work in %s", async (language, start, woken) => {
+  await appI18n.changeLanguage(language);
+  try {
+    location.item = item;
+    planning = { not_before: "2099-01-01T08:00:00Z" };
+    show();
+    expect(await screen.findByText(start)).toBeVisible();
+    expect(appI18n.t("The agent can continue now with the new text.", { ns: "app" })).toBe(woken);
+  } finally {
+    cleanup();
+    await appI18n.changeLanguage("en");
+  }
+});
+
+it("hides Continue now at each planned start while the board stays open", async () => {
+  role = "admin";
+  await liveBoard();
+  const rows = [1, 2].map(n => boardWork(n, { can_continue_now: true,
+    not_before: new Date(Date.now() + n * 2000).toISOString() }));
+  mapResponses((view, params) => view === "work" && params.get("status") === "queued"
+    ? { as_of: next, items: rows } : undefined);
+  changed([moved]);
+  const buttons = () => screen.queryAllByRole("button", { name: "Continue now" });
+  await tickWorkspace(1000);
+  expect(buttons()).toHaveLength(2);
+  await tickWorkspace(1000);
+  expect(buttons()).toHaveLength(1);
+  await tickWorkspace(2000);
+  expect(buttons()).toHaveLength(0);
+});
+
+it.each(["board", "item"])("shows the confirmed hold on the %s if the refresh after Continue now fails", async view => {
+  role = "admin";
+  planning = { originator: member, revision: 7, can_continue_now: true, not_before: "2099-01-01T08:00:00Z" };
+  if (view === "board") {
+    boardResponses(() => [boardWork(1, planning)]);
+    await showBoard(true);
+  } else {
+    location.item = item;
+    show();
+  }
+  const button = await screen.findByRole("button", { name: "Continue now" });
+  const key = ["assistant-workspaces", "first", getAssistantIdentityRevision(), workspace];
+  const id = view === "board" ? boardWork(1).id : item;
+  const search = [...key, "work", undefined, { q: "notes" }];
+  const newer = { ...entry, id, revision: 9, status: "working" };
+  const sibling = boardWork(2);
+  client.setQueryData(search, { pages: [{ items: [newer, sibling] }, { items: [{ ...entry, id, revision: 7 }] }] });
+  const detail = [...key, "item", id, undefined];
+  if (view === "board") client.setQueryData(detail, newer);
+  const read = view === "board" ? "work" : "item";
+  mapResponses(name => name === read ? Response.json({}, { status: 503 }) : undefined);
+  await userEvent.click(button);
+  await waitFor(() => expect(actions).toHaveLength(1));
+  await waitFor(() => expect(client.isMutating()).toBe(0), { timeout: 3000 });
+  expect(screen.queryByRole("button", { name: "Continue now" })).toBeNull();
+  expect(screen.queryByText(/Work can start no earlier/)).toBeNull();
+  expect(screen.getByText(/Waiting for capacity/)).toBeVisible();
+  expect(client.getQueryData(search)).toMatchObject({ pages: [
+    { items: [newer, sibling] }, { items: [{ id, revision: 8, holds: ["capacity"] }] },
+  ] });
+  if (view === "board") expect(client.getQueryData(detail)).toEqual(newer);
+});
+
+it.each([
+  ["queued", { not_before: "2099-01-01T08:00:00Z" }],
+  ["waiting", { waiting_for: { type: "time", until: "2099-01-01T08:00:00Z" } }],
+] as const)("continues %s work from its item page at the displayed revision", async (state, fields) => {
+  location.item = item;
+  status = state;
+  planning = { ...fields, originator: member, revision: 7, can_continue_now: true };
+  show();
+  await userEvent.click(await screen.findByRole("button", { name: "Continue now" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "continue_now", item, revision: 7 }]));
+});
+
+it.each([
+  [403, "refused", "You don’t have access to this workspace or action."],
+  [409, "invalid_state", "This action is unavailable at the current stage of work."],
+] as const)("keeps the %i refusal when refresh removes the scheduled card", async (code, reason, message) => {
+  role = "admin";
+  response = code;
+  refusal = reason;
+  boardResponses(() => actions.length ? [] : [boardWork(1, { not_before: "2099-01-01T08:00:00Z", can_continue_now: true })]);
+  await showBoard(true);
+  await userEvent.click(await screen.findByRole("button", { name: "Continue now" }));
+  await waitFor(() => expect(screen.queryByText("Task 1")).toBeNull());
+  expect(screen.getByText(message)).toBeVisible();
+});
+
+it.each(["failed", "decision"])("clears the saved edit notice after refresh to %s", async state => {
+  status = "working";
+  delivery = "told";
+  effect = "next_start";
+  const dialog = await openEdit();
+  await userEvent.type(dialog.getByLabelText("Goal"), " again");
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  status = state === "decision" ? "waiting" : "failed";
+  planning = { ...planning, revision: 8, waiting_for: state === "decision" ? { type: "decision" } : undefined };
+  await act(() => client.invalidateQueries());
+  await waitFor(() => expect(screen.queryByText(/The new text was saved|The agent will get the new text/)).toBeNull());
 });

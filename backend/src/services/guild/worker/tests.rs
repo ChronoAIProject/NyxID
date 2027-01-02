@@ -112,6 +112,7 @@ pub(in crate::services::guild) struct Remote {
     earlier: Mutex<Vec<Value>>,
     reporter: std::sync::atomic::AtomicBool,
     related: Mutex<Vec<Value>>,
+    claim_goal: Mutex<Option<String>>,
     briefing: Mutex<Vec<Value>>,
     briefing_asks: Mutex<Vec<Value>>,
     live: Mutex<Vec<Value>>,
@@ -191,6 +192,14 @@ fn workspace_briefing_uses_shared_repository_names_only() {
 }
 
 impl Remote {
+    fn wake_with_edit(&self) {
+        *self.claim_goal.lock().unwrap() = Some("Compare the new totals".into());
+        *self.briefing.lock().unwrap() = vec![json!({
+            "id":id("gdn"),"work_item_id":id("wrk"),"from":{"type":"member","id":id("mem")},
+            "text":"Include the adjustment","state":"pending","created_at":Utc::now().to_rfc3339()
+        })];
+    }
+
     pub(in crate::services::guild) fn owner_member(&self) -> String {
         if self.new_member.load(SeqCst) {
             format!("mem_{:026}", 3)
@@ -293,6 +302,20 @@ impl Remote {
             .uri()
             .query()
             .is_some_and(|q| q.contains("may_start_for="));
+        if (path.ends_with("/team") || path.ends_with("/agents"))
+            && self.organization_owner.load(SeqCst)
+            && req
+                .uri()
+                .query()
+                .is_some_and(|q| q.contains("may_start_for=new"))
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"code":"invalid_argument",
+                "message":"originator_subject is required"})),
+            )
+                .into_response();
+        }
         let target_query = path.contains("/agents/") && eligibility;
         if path.ends_with("/agents") && !eligibility {
             // Work status joins a single directory page without asking for assignment rights.
@@ -828,6 +851,9 @@ impl Remote {
             if self.discussion.linked.load(SeqCst) {
                 item["input"] = json!({"topic_id":discussion::topic()});
             }
+            if let Some(goal) = self.claim_goal.lock().unwrap().as_ref() {
+                item["goal"] = json!(goal);
+            }
             item["expected_values"] = json!(*self.expected.lock().unwrap());
             item["run_id"] = json!(run_id);
             item["fence"] = json!(fence);
@@ -1038,6 +1064,20 @@ pub(in crate::services::guild) struct Driver {
     steered: tokio::sync::Notify,
 }
 impl Driver {
+    fn assert_edited_turn(&self) {
+        let reports = self.reports.lock().unwrap();
+        let (_, data) = reports.last().unwrap().split_once('\n').unwrap();
+        let turn: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(turn["work"]["goal"], "Compare the new totals");
+        assert!(
+            turn["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["message"] == "Include the adjustment")
+        );
+    }
+
     pub(in crate::services::guild) fn paired(modern: bool, comment: String) -> Self {
         Self {
             check_discussion: Some((modern, comment)),
@@ -1133,7 +1173,6 @@ impl Engine for Driver {
         start.origin = assistant_conversation::TurnOrigin::Trigger;
         start.conversation_id = row.conversation_id.clone();
         start.agent_id = Some(row.agent_id.clone());
-        self.reports.lock().unwrap().push(text.clone());
         start.note = claim
             .decision
             .clone()
@@ -1150,10 +1189,14 @@ impl Engine for Driver {
         let thread = Box::pin(engine::begin_turn(
             &state.db,
             &row.user_id,
-            start,
+            &start,
             &state.encryption_keys,
         ))
         .await?;
+        self.reports
+            .lock()
+            .unwrap()
+            .push(engine::turn_input(&thread, &start));
         if let Some((modern, comment)) = &self.check_discussion {
             let directory = Directory::connect(state).await.ok().unwrap();
             let data = Box::pin(comments::older(

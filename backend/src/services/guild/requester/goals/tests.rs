@@ -104,6 +104,31 @@ impl Case {
         );
         data
     }
+    async fn quoted_pages(&self, name: &str, mut args: Value, field: &str) -> Vec<Value> {
+        let total = args["limit"].as_u64().unwrap() as usize;
+        let mut rows = vec![];
+        loop {
+            let page = self.ok(name, &args).await;
+            let size = json!(page.to_string()).to_string().len();
+            assert!(size < 10_000, "{name} returned {size} quoted bytes");
+            let chunk = page[field].as_array().unwrap();
+            assert!(!chunk.is_empty());
+            if chunk
+                .iter()
+                .any(|row| row["capabilities_incomplete"] == true)
+            {
+                assert_eq!(page["details_incomplete"], true);
+            }
+            rows.extend_from_slice(chunk);
+            if page["next_cursor"].is_null() {
+                assert!(args["cursor"].is_string());
+                return rows;
+            }
+            assert!(rows.len() < total);
+            assert_eq!(page["partial"], true);
+            args["cursor"] = page["next_cursor"].clone();
+        }
+    }
     async fn goal(&self) -> Value {
         let listed = self.ok(LIST, &json!({})).await;
         assert_eq!(listed["partial"], false);
@@ -191,11 +216,25 @@ impl Case {
             .await
             .unwrap();
     }
-    fn team(&self) {
-        let agent = json!({"id":id("agt"),"name":"Ada","revision":1,"runtime_id":self.state.guild.as_ref().unwrap().runtime_id,
+    fn open_work(&self, items: &[Value], working_as_of: Option<&Value>) {
+        for status in ["waiting", "queued", "working", "backlog", "in_review"] {
+            let rows: Vec<_> = items.iter().filter(|w| w["status"] == status).collect();
+            let mut page = json!({"items":rows,"as_of":"0000000000000000001"});
+            if status == "working"
+                && let Some(position) = working_as_of
+            {
+                page["as_of"] = position.clone();
+            }
+            self.set(&format!("work-items/{status}"), page);
+        }
+    }
+    fn team_agent(&self) -> Value {
+        json!({"id":id("agt"),"name":"Ada","revision":1,"runtime_id":self.state.guild.as_ref().unwrap().runtime_id,
             "runtime_name":"local","external_id":"private","state":"active","enabled":true,"connected":true,
-            "department_count":0,"department_ids":[],"capabilities":["Research"],"active_runs":1,"max_concurrent_runs":1});
-        self.set("team",json!({"coordinator":self.remote.coordinator.lock().unwrap().clone(),"agents":[agent],"departments":[],
+            "department_count":0,"department_ids":[],"capabilities":["Research"],"active_runs":1,"max_concurrent_runs":1})
+    }
+    fn team(&self) {
+        self.set("team",json!({"coordinator":self.remote.coordinator.lock().unwrap().clone(),"agents":[self.team_agent()],"departments":[],
             "as_of":"0000000000000000001","partial":false}));
         self.set("asks",json!({"items":[{"id":id("ask"),"work_item_id":id("wrk"),"revision":1,"state":"open","from":party(),
             "to":{"type":"member","id":id("mem")},"pass_reason":"not_independent","pass_note":"Ask a colleague","body":{"kind":"question","text":"Which option?","choices":[]},"created_at":Utc::now().to_rfc3339()}]}));
@@ -2048,17 +2087,15 @@ async fn roster_redacts_capabilities_and_a_guessed_unrelated_key_fails_closed() 
         })).collect();
         c.set("agents",json!({"items":agents}));
         c.remote.disconnected_target.store(true,SeqCst);
-        let roster=c.ok("guild_list_agents",&json!({"workspace":args["workspace"],"limit":25,"include_unavailable":true})).await;
-        assert!(roster.to_string().len()<=MAX_BYTES);
-        assert_eq!(roster["details_incomplete"],true);
-        assert_eq!(roster["agents"].as_array().unwrap().len(),25);
-        assert_eq!(roster["agents"][0]["eligible"],false);
-        assert_eq!(roster["agents"][1]["eligible"],true);
-        assert_eq!(roster["agents"][1]["connected"],true);
-        assert_eq!(roster["agents"][24]["id"],other());
-        assert_eq!(roster["agents"][24]["eligible"],true);
-        assert_eq!(roster["agents"][24]["connected"],false);
-        assert!(!roster.to_string().contains("private-reference"));
+        let roster=c.quoted_pages("guild_list_agents",json!({"workspace":args["workspace"],"limit":25,"include_unavailable":true}),"agents").await;
+        assert_eq!(roster.len(),25);
+        assert_eq!(roster[0]["eligible"],false);
+        assert_eq!(roster[1]["eligible"],true);
+        assert_eq!(roster[1]["connected"],true);
+        assert_eq!(roster[24]["id"],other());
+        assert_eq!(roster[24]["eligible"],true);
+        assert_eq!(roster[24]["connected"],false);
+        assert!(!json!(roster).to_string().contains("private-reference"));
         let mut unseen=work();
         unseen["assignee"]["id"]=json!(other());
         c.set("work-items/T-1",unseen);
@@ -2886,6 +2923,416 @@ async fn follow_up_goal_uses_only_the_source_of_the_continued_chat_until_the_lim
             *c.remote.returned.lock().unwrap() = Some(new_item);
         }
         assert_eq!(driver.starts.load(SeqCst), limits::FOLLOW_UPS as usize + 1);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn open_work_wait_facts_match_the_board() {
+    scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(id("agt"));
+        let args = c.goal().await;
+        let cases: Vec<Value> = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../frontend/src/components/assistant/workspace-board/waits.json"
+        )))
+        .unwrap();
+        let mut mismatches = Vec::new();
+        for case in cases {
+            let mut agent = c.team_agent();
+            c.remote.offline_target.store(case["directory_offline"].is_string(), SeqCst);
+            if case["directory_offline"].is_string() {
+                agent["id"] = case["directory_offline"].clone();
+            }
+            if let Some(offline) = case["offline"].as_bool() {
+                agent["may_start"] = json!({"allowed":!offline,"obstacles":if offline {vec!["offline"]} else {vec![]}});
+            }
+            if case["paused"] == true {
+                agent["state"] = json!("paused");
+                agent["enabled"] = json!(false);
+            }
+            if case["busy"] == true {
+                agent["works_on"] = json!([{"work_item_id":format!("wrk_{:026}",9),"root_id":id("wrk"),
+                    "run_id":id("run"),"key":"T-9","title":"Other"}]);
+            }
+            let departments = case["department"].as_object().map(|d| {
+                let roles = if d["has_roles"] == true { json!([{"name":"Editor"}]) } else { json!([]) };
+                json!({"id":d["id"],"name":d["name"],"revision":1,"person":false,"roles":roles,
+                    "member_count":0,"max_concurrent_runs":1})
+            }).into_iter().collect::<Vec<_>>();
+            c.set("team", json!({"coordinator":id("agt"),"agents":[agent],"departments":departments,"as_of":"0000000000000000001","partial":false}));
+            let asks = case["question"].as_str().map(|target| json!({"id":id("ask"),"revision":1,"state":"open","work_item_id":target,
+                "from":party(),"to":{"type":"member","id":id("mem")},"body":{"kind":"question","text":"Which?","choices":[]},
+                "created_at":"2020-01-03T00:00:00Z"})).into_iter().collect::<Vec<_>>();
+            let mut questions = json!({"items":asks});
+            if case["more_asks"] == true {
+                questions["next_cursor"] = json!("more");
+            }
+            c.set("asks", questions);
+            let mut items = vec![];
+            for (i, fields) in case["items"].as_array().unwrap().iter().enumerate() {
+                let mut item = work();
+                item["id"] = json!(format!("wrk_{:026}", i + 1));
+                item["key"] = json!(format!("T-{}", i + 1));
+                item["created_at"] = json!("2019-01-01T00:00:00Z");
+                item["updated_at"] = json!("2020-01-01T00:00:00Z");
+                item.as_object_mut()
+                    .unwrap()
+                    .extend(fields.as_object().unwrap().clone());
+                if fields["local_wait"]["reason"] == "provider_retry" {
+                    c.state.db.collection::<Document>(crate::models::guild_run::COLLECTION_NAME).insert_one(doc!{
+                        "_id":"local","workspace_id":id("wsp"),"remote_id":id("agt"),"item":item["id"].as_str().unwrap(),
+                        "runtime_id":&c.state.guild.as_ref().unwrap().runtime_id,"user_id":&c.chat.user_id,
+                        "owner_kind":"organization","phase":"waiting","credit_wait":true,"credit_reason":"provider_retry"
+                    }).await.unwrap();
+                }
+                if fields["waits_for_parts"] == true || fields["local_working"] == true {
+                    let until = DateTime::from_chrono(Utc::now()+chrono::Duration::hours(1));
+                    c.state.db.collection::<Document>(crate::models::guild_run::COLLECTION_NAME).insert_one(doc!{
+                        "_id":"local","workspace_id":id("wsp"),"remote_id":id("agt"),"item":item["id"].as_str().unwrap(),
+                        "runtime_id":&c.state.guild.as_ref().unwrap().runtime_id,"user_id":&c.chat.user_id,
+                        "agent_id":"editor","conversation_id":"thread","active":true,"phase":"settled","has_children":true,
+                        "deadline":until,"remote_until":until,"lease_until":until,"service_jobs":["export"]
+                    }).await.unwrap();
+                    if let Some(since) = fields["service_wait"]["since"].as_str() {
+                        c.state.db.collection::<Document>(crate::models::async_service_operation::COLLECTION_NAME).insert_one(doc!{
+                            "_id":"export","workspace_run_id":"local","user_id":&c.chat.user_id,"agent_id":"editor",
+                            "conversation_id":"thread","state":"waiting","deadline":until,"expires_at":until,
+                            "created_at":DateTime::parse_rfc3339_str(since).unwrap(),"workspace_service":"Export"
+                        }).await.unwrap();
+                    }
+                }
+                items.push(item);
+            }
+            c.open_work(&items, case.get("working_as_of"));
+            if case["partial"] == true {
+                c.set(
+                    "work-items/backlog",
+                    json!({"items":[], "next_cursor":"more"}),
+                );
+            }
+            let (page, error) = c
+                .call(
+                    "guild_list_open_work",
+                    &json!({"workspace":args["workspace"],"limit":1}),
+                )
+                .await;
+            if error {
+                mismatches.push(format!("{} failed: {}",case["name"],page["error"]));
+                continue;
+            }
+            c.state.db.collection::<Document>(crate::models::guild_run::COLLECTION_NAME)
+                .delete_one(doc! {"_id":"local"}).await.unwrap();
+            if !case["items"][0]["local_wait"].is_null() {
+                assert_eq!(page["items"][0]["local_wait"]["reason"], case["items"][0]["local_wait"]["reason"]);
+            }
+            let facts = &page["items"][0]["wait"];
+            if case["directory_offline"].is_string() {
+                assert!(page["items"][0]["assigned_to"]["offline"].is_null());
+                assert!(page["items"][0]["availability"].is_null());
+            }
+            for (key, expected) in case["expected"].as_object().unwrap() {
+                if &facts[key] != expected {
+                    mismatches.push(format!("{} {key}: {} != {expected}",case["name"],facts[key]));
+                }
+            }
+            if case["expected"]["action"].is_string() {
+                assert_eq!(facts["by"], json!(["originator", "leader", "admin"]));
+            }
+            let stuck = if case["stuck_keys"].is_array() {
+                case["stuck_keys"].clone()
+            } else if case["expected"]["stuck"].is_string() {
+                json!(["T-1"])
+            } else {
+                json!([])
+            };
+            if page["stuck_keys"] != stuck {
+                mismatches.push(format!("{} stuck_keys: {} != {stuck}",case["name"],page["stuck_keys"]));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn open_work_does_not_advise_reassigning_offline_workflow_steps() {
+    scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(id("agt"));
+        let query = json!({"workspace":c.goal().await["workspace"]});
+        c.team();
+        c.set("asks", json!({"items":[]}));
+        c.remote.offline_target.store(true, SeqCst);
+        let mut item = work();
+        item["status"] = json!("queued");
+        item["assignee"] = json!({"type":"agent","id":other()});
+        for kind in ["work", "review", "check"] {
+            item["step"] = json!({"run_item_id":format!("wrk_{:026}", 2),"number":1,"kind":kind,"name":"Step"});
+            c.open_work(std::slice::from_ref(&item), None);
+            let page = c.ok("guild_list_open_work", &query).await;
+            let row = &page["items"][0];
+            assert_eq!(row["assigned_to"]["offline"], true);
+            assert!(row["availability"].is_null(), "{kind}: {}", row["availability"]);
+            assert!(row["wait"]["action"].is_null() && row["wait"]["by"].is_null());
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn open_work_cursor_detects_a_closed_row_between_pages() {
+    scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(id("agt"));
+        let args = c.goal().await;
+        c.team();
+        c.set("asks", json!({"items":[]}));
+        let mut waiting = work();
+        waiting["status"] = json!("waiting");
+        waiting["waiting_for"] = json!({"type":"children"});
+        waiting["updated_at"] = json!("2020-01-01T00:00:00Z");
+        let mut queued = work();
+        queued["status"] = json!("queued");
+        queued["id"] = json!(format!("wrk_{:026}", 2));
+        queued["key"] = json!("T-2");
+        queued["assignee"] = json!({"type":"agent","id":other()});
+        c.remote.offline_target.store(true, SeqCst);
+        c.open_work(&[waiting, queued], None);
+        let mut query = json!({"workspace":args["workspace"], "limit":1});
+        let page = c.ok("guild_list_open_work", &query).await;
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        assert_eq!(page["stuck_keys"], json!(["T-1", "T-2"]));
+        query["cursor"] = page["next_cursor"].clone();
+        let next = c.ok("guild_list_open_work", &query).await;
+        assert_eq!(next["items"][0]["key"], "T-2");
+        assert_eq!(next["items"][0]["wait"]["stuck"], "agent_unavailable");
+        assert!(next["next_cursor"].is_null());
+
+        c.set(
+            "work-items/waiting",
+            json!({"items":[],"as_of":"0000000000000000002"}),
+        );
+        let (changed, error) = c.call("guild_list_open_work", &query).await;
+        assert!(error, "expected a fresh read, got {}", changed["items"]);
+        assert!(
+            changed["message"]
+                .as_str()
+                .unwrap()
+                .contains("without a cursor")
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn open_work_organization_coordinator_needs_no_originator() {
+    scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(id("agt"));
+        let scope = scope(&c.state.db, &c.chat, None).await.unwrap();
+        let mut access = Access::for_share(&c.state, &scope.shares[0]).await.unwrap();
+        access.info.owner = Owner::Organization("organization".into());
+        access.giver = AgentOwner::Workspace;
+        c.remote.organization_owner.store(true, SeqCst);
+        c.team();
+        c.set("work-items/working", json!({"items":[work()]}));
+        let report = Box::pin(facts::read(
+            &c.state,
+            &c.chat,
+            &c.thread,
+            facts::View::Agent(&access),
+            "guild_list_open_work",
+            &json!({"workspace":selection(chat_of(&c.chat), &access)}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(report["items"][0]["key"], "T-1");
+        assert!(c.remote.start_queries.lock().unwrap().is_empty());
+    })
+    .await
+}
+
+#[tokio::test]
+async fn open_work_pages_scheduled_rows_with_their_wait_reasons() {
+    scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(id("agt"));
+        c.team();
+        c.set("asks", json!({"items":[]}));
+        let query = json!({"workspace":c.goal().await["workspace"],"limit":18});
+        let items: Vec<_> = (1..=18)
+            .map(|i| {
+                let mut w = work();
+                w["id"] = json!(format!("wrk_{i:026}"));
+                w["key"] = json!(format!("T-{i}"));
+                w["status"] = json!("queued");
+                w["not_before"] = json!("2099-01-01T00:00:00Z");
+                w
+            })
+            .collect();
+        c.open_work(&items, None);
+        let rows = c.quoted_pages("guild_list_open_work", query, "items").await;
+        assert_eq!(rows.len(), items.len());
+        for (row, item) in rows.iter().zip(items) {
+            assert_eq!(row["key"], item["key"]);
+            assert_eq!(row["status"], "queued");
+            assert_eq!(row["wait"]["reason"], "scheduled");
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn open_work_pages_long_names_without_losing_waits() {
+    scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(id("agt"));
+        c.set("asks", json!({"items":[]}));
+        c.remote.offline_target.store(true, SeqCst);
+        let mut agent = c.team_agent();
+        agent["id"] = json!(other());
+        agent["name"] = json!("📚".repeat(80));
+        c.set("team", json!({"coordinator":id("agt"),"agents":[agent],"departments":[],"as_of":"0000000000000000001","partial":false}));
+        let query = json!({"workspace":c.goal().await["workspace"],"limit":25});
+        let items: Vec<_> = (1..=25).map(|i| {
+            let mut w = work();
+            w["id"] = json!(format!("wrk_{i:026}"));
+            w["key"] = json!(format!("T-{i}"));
+            w["status"] = json!("queued");
+            w["holds"] = json!(["capacity"]);
+            w["assignee"] = json!({"type":"agent","id":other()});
+            w["title"] = json!("文".repeat(180));
+            w
+        }).collect();
+        c.set("work-items/queued", json!({"items":items}));
+        let rows = c.quoted_pages("guild_list_open_work", query, "items").await;
+        assert_eq!(rows.len(), items.len());
+        for (row, item) in rows.iter().zip(items) {
+            assert_eq!(row["key"], item["key"]);
+            assert_eq!(row["wait"]["reason"], "capacity");
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn open_work_omits_excess_stuck_keys_before_row_details() {
+    scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(id("agt"));
+        c.team();
+        c.set("asks", json!({"items":[]}));
+        let query = json!({"workspace":c.goal().await["workspace"],"limit":1});
+        let items: Vec<_> = (1..=200)
+            .map(|i| {
+                let mut w = work();
+                w["id"] = json!(format!("wrk_{i:026}"));
+                w["key"] = json!(format!("{}-{i}", "T".repeat(80)));
+                w["status"] = json!("waiting");
+                w["updated_at"] = json!("2020-01-01T00:00:00Z");
+                w["waiting_for"] = json!({"type":"children"});
+                w
+            })
+            .collect();
+        c.open_work(&items, None);
+        let report = c.ok("guild_list_open_work", &query).await;
+        assert_eq!(report["items"][0]["title"], "Example");
+        assert_eq!(report["details_incomplete"], true);
+        assert_eq!(report["partial"], true);
+        assert!(report["stuck_keys"].as_array().unwrap().len() < 200);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn open_work_omits_actions_for_stopped_or_managed_work() {
+    scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(id("agt"));
+        c.team();
+        c.set("asks", json!({"items":[]}));
+        let query = json!({"workspace":c.goal().await["workspace"]});
+        let mut unexpected = vec![];
+        for extra in [
+            json!({"contract":{"contract_id":id("ctr"),"version":1,"hash":"ab".repeat(32),"head":1,"state":"running"}}),
+            json!({"step":{"run_item_id":id("wrk"),"number":1,"kind":"decision","name":"Choose"}}),
+            json!({}),
+        ] {
+            c.remote.stopped.store(extra == json!({}), SeqCst);
+            let mut w = work();
+            w["status"] = json!("queued");
+            w["not_before"] = json!("2099-01-01T00:00:00Z");
+            w.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            c.set("work-items/queued", json!({"items":[w]}));
+            let page = c.ok("guild_list_open_work", &query).await;
+            let wait = &page["items"][0]["wait"];
+            assert_eq!(wait["reason"], "scheduled");
+            if wait.get("action").is_some() || wait.get("by").is_some() {
+                unexpected.push((extra.as_object().unwrap().keys().next().cloned().unwrap_or_else(|| "stopped".into()),wait["action"].clone()));
+            }
+        }
+        assert!(unexpected.is_empty(), "{unexpected:?}");
+    })
+    .await
+}
+
+#[tokio::test]
+async fn open_work_gives_no_advice_about_an_offline_agent_while_stopped() {
+    scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(id("agt"));
+        c.team();
+        c.set("asks", json!({"items":[]}));
+        c.remote.offline_target.store(true, SeqCst);
+        let query = json!({"workspace":c.goal().await["workspace"]});
+        for deadline in [None, Some("2099-01-01T00:00:00Z")] {
+            let mut w = work();
+            w["status"] = json!("queued");
+            w["assignee"] = json!({"type":"agent","id":other()});
+            if let Some(at) = deadline {
+                w["unclaimed_until"] = json!(at);
+            }
+            c.set("work-items/queued", json!({"items":[w]}));
+            for stopped in [false, true] {
+                c.remote.stopped.store(stopped, SeqCst);
+                let page = c.ok("guild_list_open_work", &query).await;
+                let row = &page["items"][0];
+                assert_eq!(
+                    row["assigned_to"]["offline"], true,
+                    "{deadline:?} {stopped}"
+                );
+                assert_eq!(
+                    row["availability"].is_null(),
+                    stopped,
+                    "{deadline:?}: {}",
+                    row["availability"]
+                );
+            }
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn open_work_bounds_dependency_busy_and_stuck_keys() {
+    scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(id("agt"));
+        let mut agent = c.team_agent();
+        agent["works_on"] = json!([{"work_item_id":format!("wrk_{:026}",9),"root_id":id("wrk"),
+            "run_id":id("run"),"key":"T-\n9","title":"Other"}]);
+        c.set("team", json!({"coordinator":id("agt"),"agents":[agent],"departments":[],"as_of":"0000000000000000001","partial":false}));
+        c.set("asks", json!({"items":[]}));
+        let mut parent = work();
+        parent["status"] = json!("waiting");
+        parent["waiting_for"] = json!({"type":"children"});
+        let mut child = work();
+        child["parent_id"] = parent["id"].clone();
+        child["id"] = json!(format!("wrk_{:026}",2));
+        child["key"] = json!("T-\n2");
+        child["status"] = json!("queued");
+        child["holds"] = json!(["capacity"]);
+        let mut stuck = parent.clone();
+        stuck["id"] = json!(format!("wrk_{:026}",3));
+        stuck["key"] = json!("T-\n3");
+        stuck["updated_at"] = json!("2020-01-01T00:00:00Z");
+        c.open_work(&[parent, stuck, child], None);
+        let query = json!({"workspace":c.goal().await["workspace"],"limit":1});
+        let page = c.ok("guild_list_open_work", &query).await;
+        let wait = &page["items"][0]["wait"];
+        assert_eq!(json!([wait["waiting_on"], wait["busy"], page["stuck_keys"]]),json!(["T-2","T-9",["T-3"]]));
     })
     .await
 }

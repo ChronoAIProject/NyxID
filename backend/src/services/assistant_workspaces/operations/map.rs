@@ -217,7 +217,7 @@ pub(super) async fn snapshot(
         let departments: Vec<_> = page
             .departments
             .iter()
-            .map(|d| json!({"id":d.id,"name":d.name,"leader":crate::services::guild::team_leader(d).as_ref().and_then(|l| l.agent()),"unknown_leader":matches!(d.led_by,Some(Leader::Unknown)),"person":d.person}))
+            .map(|d| json!({"id":d.id,"name":d.name,"leader":crate::services::guild::team_leader(d).as_ref().and_then(|l| l.agent()),"unknown_leader":matches!(d.led_by,Some(Leader::Unknown)),"person":d.person,"has_roles":!d.roles.is_empty()}))
             .collect();
         let agents:Vec<_> = page.agents.iter().map(|a| {
             let work = a.works_on.as_ref().map(|rows|rows.iter().map(|w|json!({"id":w.work_item_id,"root_id":w.root_id,"key":w.key,"title":w.title})).collect::<Vec<_>>());
