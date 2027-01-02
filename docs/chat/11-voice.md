@@ -2226,9 +2226,14 @@ not sent to chat; URLs omitted from copied task replies' speech contexts are
 already visible in those chat replies. Neither may be read aloud. One-time links
 never receive handles. Speech input/fallback and initial history still redact
 raw URLs, and every omission includes explicit presentation facts.
-Client bare-link boundaries share [autolinkPunctuation.ts](../../shared/autolinkPunctuation.ts):
-interior Unicode paths/query values and balanced brackets stay in URLs; trailing
-sentence punctuation and unmatched closing delimiters stay visible as text.
+Client bare-link boundaries use [autolinkPunctuation.ts](../../shared/autolinkPunctuation.ts).
+CJK sentence punctuation immediately after an ASCII URL starts the surrounding
+text, as does a closing curly quote before Chinese or Japanese text. An opening
+bracket after a letter or digit starts a label, while a bracket after `/` or
+`=` can start a path segment or query value. Once a URL contains non-ASCII
+text, interior punctuation stays in the URL. The characters 々 and 〇 count as
+text. Trailing sentence punctuation and unmatched closers remain visible
+outside the link. One-time connect links still end at the ASCII token boundary.
 Schemeless links retain the same allow/deny outcome as without CJK suffixes.
 
 Admission onward runs in a detached task through `runtime.rs::deliver_start`,
@@ -2343,5 +2348,5 @@ handles inside service-operation `nyx__call_tool.arguments_json` values resolve;
 native `nyx__*`/`nyxid__*` tools and discovery arguments never resolve handles.
 Unknown or foreign handles pass literally, with an explicit tool-result fact.
 Handles remain reusable during the call and are cleared when it closes.
-Bare-link punctuation handling trims trailing CJK punctuation/unbalanced closers,
-preserves interior Unicode and retains each client's existing ASCII parser rules.
+Bare links follow the [client boundary rules](#voice-link-startup-and-mobile-lifecycle-contracts)
+and retain each client's existing ASCII parser rules.

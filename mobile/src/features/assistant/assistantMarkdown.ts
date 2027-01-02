@@ -1,6 +1,7 @@
 import {
   assistantLinkifier,
   bareAutolinkTarget,
+  isInlineLinkCandidate,
   splitBareAutolinks,
 } from "./autolinkPunctuation";
 import { translateApp } from "../../i18n/appTranslation";
@@ -161,10 +162,24 @@ export function configureAssistantMarkdown(parser: MarkdownIt): MarkdownIt {
         token.block = token.type !== "footnote_anchor";
       }
       footnoteLink(token);
+      const children = token.children;
+      if (!children) continue;
       let insideLink = false;
-      for (const child of token.children ?? []) {
+      for (let i = 0; i < children.length; i++) {
+        const child = children[i]!;
         if (child.type === "link_open") insideLink = true;
         if (child.type === "link_close") insideLink = false;
+        if (!insideLink && child.type === "code_inline" && isInlineLinkCandidate(child.content)) {
+          const target = assistantLinkTarget(child.content, firstPartyFrontendUrls());
+          if (!target) continue;
+          const open = new state.Token("link_open", "a", 1);
+          open.attrSet("href", target.href);
+          const label = new state.Token("text", "", 0);
+          label.content = target.kind === "account" ? child.content : target.href;
+          children.splice(i, 1, open, label, new state.Token("link_close", "a", -1));
+          i += 2;
+          continue;
+        }
         if (child.type === "image" && insideLink) {
           child.type = "text";
           child.content =

@@ -114,15 +114,12 @@
     "hrefs": [
       "https://nyxid.ai/connect/bot/nyx_bcl_example",
       "https://nyxid.ai/connect/nyx_clk_example",
-      "https://x.y/z%EF%BC%89%E7%BB%93%E6%9D%9F"
+      "https://x.y/z"
     ]
   },
   {
     "text": "https://x.y/one，https://x.y/two，然后继续。",
-    "hrefs": [
-      "https://x.y/one",
-      "https://x.y/two%EF%BC%8C%E7%84%B6%E5%90%8E%E7%BB%A7%E7%BB%AD"
-    ]
+    "hrefs": ["https://x.y/one", "https://x.y/two"]
   },
   {
     "text": "https://x.y/one。http://example.com/unsafe，然后https://x.y/two。",
@@ -248,5 +245,29 @@
     "hrefs": ["https://example.com/a)b"],
     "mobileHrefs": ["https://example.com/a"],
     "golden": "origin/main parser extent; shared boundary does not trim the interior closer"
+  },
+  {
+    "text": "打开 https://nyxid.ai/channel-bots，把设置保存好。",
+    "hrefs": ["https://nyxid.ai/channel-bots"]
+  },
+  {
+    "text": "https://nyxid.ai/channel-bots（机器人页面）",
+    "hrefs": ["https://nyxid.ai/channel-bots"]
+  },
+  {
+    "text": "“https://nyxid.ai/channel-bots”里",
+    "hrefs": ["https://nyxid.ai/channel-bots"]
+  },
+  {
+    "text": "https://example.com/s?q=（説明）",
+    "hrefs": ["https://example.com/s?q=%EF%BC%88%E8%AA%AC%E6%98%8E%EF%BC%89"]
+  },
+  {
+    "text": "https://example.com/a々",
+    "hrefs": ["https://example.com/a%E3%80%85"]
+  },
+  {
+    "text": "https://example.com/a〇",
+    "hrefs": ["https://example.com/a%E3%80%87"]
   }
 ]
