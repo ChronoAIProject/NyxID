@@ -287,6 +287,7 @@ fn projection_for_service<'a>(
                 None,
             ),
         };
+        crate::services::key_service::client_keys::require_current(db, &key).await?;
         if key.expires_at.is_some_and(|at| at <= Utc::now()) {
             return Err(AppError::Forbidden("Assistant credential expired".into()));
         }
@@ -444,11 +445,41 @@ pub(super) async fn admission_bindings(
     consent: &ModelConsent,
     instruction_covered: bool,
 ) -> AppResult<(String, String)> {
+    admission_projection(
+        db,
+        chat,
+        id,
+        consent,
+        instruction_covered,
+        Projection::Execution,
+    )
+    .await
+}
+
+/// The first model grant needs the confirmation mode. The action reader
+/// joins key and thread but, unlike comparison, preserves that mode.
+pub(super) async fn model_admission_bindings(
+    db: &Database,
+    chat: &acks::ChatAuthority,
+    id: &str,
+    consent: &ModelConsent,
+) -> AppResult<(String, String)> {
+    admission_projection(db, chat, id, consent, false, Projection::Action(chat)).await
+}
+
+async fn admission_projection(
+    db: &Database,
+    chat: &acks::ChatAuthority,
+    id: &str,
+    consent: &ModelConsent,
+    instruction_covered: bool,
+    purpose: Projection<'_>,
+) -> AppResult<(String, String)> {
     let workspace = chat
         .org_agent_access
         .as_ref()
         .is_some_and(|a| a.workspace().is_some());
-    let projection = connection_projection(db, id, &chat.api_key_id, Projection::Execution).await?;
+    let projection = connection_projection(db, id, &chat.api_key_id, purpose).await?;
     let binding = if let ModelConsent::Stored(expected) = consent {
         let current = digest(projection.clone());
         if current != *expected

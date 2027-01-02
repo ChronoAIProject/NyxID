@@ -1,5 +1,6 @@
 use super::*;
 use crate::services::assistant_team_service::workspace_credential;
+use futures::TryStreamExt;
 use guild_client::contract::runtime::{Agent, AgentState};
 use tokio::time::Instant;
 
@@ -659,6 +660,10 @@ pub(super) async fn settle(
         turn::cleanup(db, row).await?;
         row
     };
+    if reason.is_none() && row.has_children {
+        // A return won after settlement. Hand the updated wait back to the keeper.
+        return defer(db, row, Duration::ZERO).await;
+    }
     if reason == Some(authorization::WAIT) {
         service_jobs::require_support(db, row).await?;
     }
@@ -803,22 +808,45 @@ pub(super) async fn settle(
     filter.insert("phase", &row.phase);
     if reason.is_none() {
         filter.extend(store::delivery(row));
+        filter.extend(doc! {"has_children":{"$ne":true},"sealed":null,"turn_id":&row.turn_id});
     }
     let mut fields = doc! {"phase":"finishing","sealed":sealed,"submit_fixed":submit_fixed,"restart_pause":stop.is_some()};
     if row.question_pending {
         filter.insert("question_pending", true);
         fields.extend(doc! {"question_pending":false,"question_id":question_id});
     }
-    let stored = jobs(db)
+    let Some(stored) = jobs(db)
         .find_one_and_update(filter, doc! {"$set":fields})
         .return_document(mongodb::options::ReturnDocument::After)
         .await?
-        .ok_or_else(invalid)?;
+    else {
+        if reason.is_none() && store::owned(db, row).await?.has_children {
+            return defer(db, row, Duration::ZERO).await;
+        }
+        return Err(invalid());
+    };
     send_finish(state, db, &stored, true).await
 }
 
 pub(super) async fn finish(state: &AppState, db: &Database, row: &Run) -> AppResult<()> {
     send_finish(state, db, row, false).await
+}
+
+// A sealed POST can be abandoned only before dispatch or on a definite
+// refusal. Merge any restart that committed during the sealed interval.
+async fn unseal(db: &Database, row: &Run, mut fields: Document) -> AppResult<Run> {
+    let mut filter = store::local(row);
+    filter.extend(doc! {"phase":"finishing","revoked":{"$ne":true},"reason":null});
+    fields.extend(
+        doc! {"phase":"settled","sealed":null,"parts_during_finish":"$$REMOVE",
+        "has_children":{"$ifNull":["$parts_during_finish",false]},
+        "parked":{"$cond":["$parts_during_finish","$_id","$parked"]}},
+    );
+    jobs(db)
+        .find_one_and_update(filter, vec![doc! {"$set":fields}])
+        .return_document(mongodb::options::ReturnDocument::After)
+        .await?
+        .ok_or_else(invalid)
 }
 
 async fn send_finish(state: &AppState, db: &Database, row: &Run, first: bool) -> AppResult<()> {
@@ -857,7 +885,10 @@ async fn send_finish(state: &AppState, db: &Database, row: &Run, first: bool) ->
             let Some(share) = share.filter(|s| s.status == guild_share::Status::Active) else {
                 if organization && first {
                     // Nothing was sent. Return the result to normal delivery.
-                    let waiting = change(db, row, doc! {"phase":"settled","sealed":null}).await?;
+                    let waiting = unseal(db, row, doc! {}).await?;
+                    if waiting.has_children {
+                        return defer(db, &waiting, Duration::ZERO).await;
+                    }
                     return store::wait_to_deliver(db, &waiting).await;
                 }
                 // No background heartbeat on a sealed retry. Preserve the
@@ -955,16 +986,16 @@ async fn send_finish(state: &AppState, db: &Database, row: &Run, first: bool) ->
             {
                 // This key is definitively refused. Return to the held lease,
                 // without restarting the model or repeating that submission.
-                // Someone else added the open part, so this turn has no children
-                // of its own. Waiting for that part gets the same time as theirs.
-                let refused = change(
-                    db,
-                    row,
-                    doc! {"phase":"settled","sealed":null,
-                    "open_children":null,"delivery_wait_at":null,"finish_attempt":i64::from(row.finish_attempt)+1,
-                    "deadline":DateTime::from_chrono(Utc::now()+limits::CHILD_WAIT)},
-                )
-                .await?;
+                let mut fields = doc! {"open_children":null,"child_ends":[],"open_revisions":"$$REMOVE",
+                "delivery_wait_at":null,"finish_attempt":i64::from(row.finish_attempt)+1,
+                "deadline":{"$add":["$$NOW",limits::CHILD_WAIT.num_milliseconds()]}};
+                if !row.owner_kind.is_person()
+                    && registration::capability_ready(db, super::super::PART_REVISIONS_READINESS)
+                        .await?
+                {
+                    fields.insert("delivery_deadline", store::delivery_deadline());
+                }
+                let refused = unseal(db, row, fields).await?;
                 return defer(db, &refused, Duration::ZERO).await;
             }
             end(db, row, "finish_refused").await
@@ -976,18 +1007,18 @@ async fn send_finish(state: &AppState, db: &Database, row: &Run, first: bool) ->
 /// A definitive refusal may reveal a child created outside this runtime.
 /// Reconcile once per refusal. Save only a complete scan for subsequent wakes.
 /// An empty page with a cursor proves nothing.
-async fn open_parts(
+async fn list_parts(
     session: &Session,
     parent: &WorkItemId,
     root: &str,
-) -> AppResult<Option<Vec<String>>> {
+) -> AppResult<Option<Vec<WorkItem>>> {
     let mut query = WorkItemQuery {
         parent_id: Some(parent.clone()),
         limit: Some(200),
         ..Default::default()
     };
     let mut seen = std::collections::HashSet::new();
-    let mut open = Vec::new();
+    let mut parts = Vec::new();
     let mut positions = std::collections::HashSet::new();
     loop {
         let page = session
@@ -1007,12 +1038,10 @@ async fn open_parts(
             {
                 return Ok(None);
             }
-            if !crate::services::guild::work_over(&item) {
-                open.push(item.id.to_string());
-            }
+            parts.push(item);
         }
         let Some(next) = page.next_cursor else {
-            return Ok((!seen.is_empty()).then_some(open));
+            return Ok((!seen.is_empty()).then_some(parts));
         };
         if next.is_empty() || next.len() > 512 || !positions.insert(next.clone()) {
             return Ok(None);
@@ -1030,13 +1059,38 @@ pub(super) async fn children_closed(
         turn::latch(db, row, "child_unavailable").await?;
         return Ok(false);
     }
-    let ids = if let Some(ids) = &row.open_children {
-        ids.clone()
+    let revisions =
+        registration::capability_ready(db, super::super::PART_REVISIONS_READINESS).await?;
+    if revisions && !row.owner_kind.is_person() && row.delivery_deadline.is_none() {
+        // A wait already in progress at upgrade gets its first absolute bound.
+        let mut filter = store::local(row);
+        filter.insert("delivery_deadline", bson::Bson::Null);
+        jobs(db)
+            .update_one(
+                filter,
+                vec![doc! {"$set":{"delivery_deadline":store::delivery_deadline()}}],
+            )
+            .await?;
+    }
+    // A legacy list of IDs cannot vouch for parts that ended and restarted.
+    let refresh = revisions && row.open_revisions.is_none();
+    let mut floors = row.open_revisions.clone().unwrap_or_default();
+    let ids = if let Some(ids) = &row.open_children
+        && !refresh
+    {
+        let mut tracked = ids.clone();
+        // Older workers may have removed ids from the wait after an end.
+        for (id, _) in row.child_ends.iter().chain(&floors).filter(|_| revisions) {
+            if !tracked.contains(id) {
+                tracked.push(id.clone());
+            }
+        }
+        tracked
     } else {
         let parent = WorkItemId::try_from(row.item.clone()).map_err(|_| invalid())?;
-        let Some(ids) = tokio::time::timeout(
+        let Some(parts) = tokio::time::timeout(
             limits::DIRECTORY_TIMEOUT,
-            open_parts(session, &parent, &row.root),
+            list_parts(session, &parent, &row.root),
         )
         .await
         .map_err(|_| AppError::Internal("Workspace reconciliation deferred".into()))??
@@ -1044,34 +1098,104 @@ pub(super) async fn children_closed(
             turn::latch(db, row, "child_unavailable").await?;
             return Ok(false);
         };
-        change(db, row, doc! {"open_children":&ids}).await?;
+        floors.clear();
+        let mut ids = vec![];
+        for w in &parts {
+            if !crate::services::guild::work_over(w) {
+                ids.push(w.id.to_string());
+                if revisions {
+                    floors.push((
+                        w.id.to_string(),
+                        i64::try_from(w.revision.0).map_err(|_| invalid())?,
+                    ));
+                }
+            }
+        }
+        let mut fields = doc! {"open_children":&ids};
+        if revisions {
+            requester::reconcile_list(db, row, &parts).await?;
+            fields.extend(doc!{"open_revisions":bson::to_bson(&floors).map_err(|_|invalid())?,"child_ends":[]});
+        }
+        if change(db, row, fields).await?.has_children {
+            return Ok(false);
+        }
         ids
     };
     if ids.is_empty() {
         return Ok(true);
     }
-    let closed = db
-        .collection::<Document>(guild_event::COLLECTION_NAME)
-        .distinct(
-            "route.item",
-            doc! {"runtime_id":&row.runtime_id,"workspace_id":&row.workspace_id,
-            "route.item":{"$in":&ids},"event_type":"work_item.moved",
-            "route.status":{"$in":["completed","failed","canceled","rejected","closed"]}},
-        )
-        .await?;
-    if !row.owner_kind.is_person() && !closed.is_empty() {
-        // Persist the remaining set so the same receipt cannot restart the clock.
-        let remaining: Vec<_> = ids
-            .iter()
-            .filter(|id| !closed.iter().any(|v| v.as_str() == Some(id.as_str())))
-            .collect();
-        if remaining.len() < ids.len() {
+    if !revisions {
+        let closed = db
+            .collection::<Document>(guild_event::COLLECTION_NAME)
+            .distinct(
+                "route.item",
+                doc! {"runtime_id":&row.runtime_id,"workspace_id":&row.workspace_id,
+                "route.item":{"$in":&ids},"event_type":"work_item.moved",
+                "route.status":{"$in":["completed","failed","canceled","rejected","closed"]}},
+            )
+            .await?;
+        if !row.owner_kind.is_person() && !closed.is_empty() {
+            let remaining: Vec<_> = ids
+                .iter()
+                .filter(|id| !closed.iter().any(|v| v.as_str() == Some(id.as_str())))
+                .collect();
             change(
                 db,
                 row,
                 doc! {"open_children":remaining,"delivery_wait_at":null},
             )
             .await?;
+        }
+        return Ok(closed.len() == ids.len());
+    }
+    // A part that ended can be started again. Only its last move counts.
+    let mut closed: Vec<Document> = db
+        .collection::<Document>(guild_event::COLLECTION_NAME)
+        .aggregate([
+            doc! {"$match":{"runtime_id":&row.runtime_id,"workspace_id":&row.workspace_id,
+            "route.item":{"$in":&ids},"event_type":{"$in":["work_item.moved","work_item.updated"]},"route.revision":{"$type":"long"}}},
+            // A local recheck can see and present an end before its push.
+            doc! {"$unionWith":{"coll":crate::models::guild_link::COLLECTION_NAME,"pipeline":[
+                {"$match":{"parent.run":&row.id,"parent.item":&row.item,"workspace_id":&row.workspace_id,
+                    "user_id":&row.user_id,"runtime_id":&row.runtime_id,"communication":null,
+                    "phase":"linked","terminal":true,"item":{"$in":&ids},
+                    "$expr":{"$eq":["$revision","$presented_revision"]}}},
+                {"$project":{"route":{"item":"$item","revision":"$revision","status":"closed"}}}
+            ]}},
+            doc! {"$group":{"_id":"$route.item","latest":{"$top":{
+                "sortBy":{"route.revision":-1,"sequence":-1},"output":"$route"}}}},
+            doc! {"$match":{"latest.status":{"$in":["completed","failed","canceled","rejected","closed"]}}},
+            doc! {"$project":{"revision":"$latest.revision"}},
+        ])
+        .await?
+        .try_collect()
+        .await?;
+    closed.retain(|part| {
+        floors.iter().all(|(id, min)| {
+            part.get_str("_id").ok() != Some(id.as_str())
+                || part.get_i64("revision").is_ok_and(|rev| rev > *min)
+        })
+    });
+    if !row.owner_kind.is_person() && !closed.is_empty() {
+        // Each distinct end advances the delivery window at most once.
+        // Reopening a part does not erase its previous progress.
+        let mut ends = if row.open_children.is_none() || refresh {
+            Vec::new()
+        } else {
+            row.child_ends.clone()
+        };
+        for part in &closed {
+            let id = part.get_str("_id").map_err(|_| invalid())?;
+            let revision = part.get_i64("revision").map_err(|_| invalid())?;
+            if let Some((_, prior)) = ends.iter_mut().find(|(item, _)| item == id) {
+                *prior = (*prior).max(revision);
+            } else {
+                ends.push((id.to_owned(), revision));
+            }
+        }
+        if ends != row.child_ends {
+            let counted = bson::to_bson(&ends).map_err(|_| invalid())?;
+            change(db, row, doc! {"child_ends":counted,"delivery_wait_at":null}).await?;
         }
     }
     Ok(closed.len() == ids.len())

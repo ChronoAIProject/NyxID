@@ -869,3 +869,274 @@ it("keeps a custom run name in the header and back button even for a library has
     expect(button(/起草文本/)).toBeVisible();
   } finally { await appI18n.changeLanguage("en"); }
 });
+
+function preparedVersion() {
+  const data = { ...sample(), recent: [] };
+  const id = data.contracts[1]!.id;
+  data.versions[1] = { ...harness.version, contract_id: id };
+  const [, lead, writer, editor, runner, builder, , team] = data.people;
+  const roles = { planner: writer!, builder: builder!, reviewer: team!, approver: lead!, merger: builder!, tester: editor! };
+  const checks = { test: runner!.id, safe: runner!.id, deployed: runner!.id };
+  const assign = [...Object.entries(roles).map(([name, p]) => name + "." + p.id),
+    ...Object.entries(checks).map(([name, id]) => "check-" + name + "." + id)].join(",");
+  const source = { ...service(), data };
+  const open = vi.fn();
+  const page = { id, version: harness.version.number };
+  const ui = (link?: string, manage = true) => <WorkflowPages {...props} open={open} service={source}
+    page={{ ...page, assign: link }} access={{ manage, write: true }} />;
+  return { page, source, open, ui, roles, checks, assign };
+}
+
+it("waits for the last check agents and submits all nine prepared choices only on approval", async () => {
+  const { source, open, ui, roles, checks, assign, page } = preparedVersion();
+  const people = source.data.people;
+  source.data.people = people.filter(p => !p.supports);
+  const retry = vi.fn();
+  source.roster = { loading: true, error: "error", retry };
+  const { rerender } = render(ui(assign));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText(/prepared these choices/)).toBeVisible();
+  const check = dialog.getByRole("combobox", { name: "Automated check (test)" });
+  expect(check).toHaveAccessibleDescription(/Loading/);
+  const approve = button("Approve version");
+  expect(approve).toBeDisabled();
+  expect(dialog.queryByText(/No shared agent/)).toBeNull();
+  source.roster = { loading: false, error: "incomplete", retry };
+  rerender(ui(assign));
+  expect(dialog.getByRole("alert")).toHaveTextContent(/incomplete/);
+  expect(dialog.queryByText(/No shared agent/)).toBeNull();
+  expect(approve).toBeDisabled();
+  fireEvent.submit(approve.closest("form")!);
+  await userEvent.click(dialog.getByRole("button", { name: "Retry" }));
+  expect(retry).toHaveBeenCalledOnce();
+  source.data.people = people;
+  source.roster = undefined;
+  rerender(ui(assign));
+  expect(check).toHaveValue(checks.test);
+  expect(approve).toBeEnabled();
+  expect(source.change).not.toHaveBeenCalled();
+  await userEvent.click(approve);
+  expect(source.change).toHaveBeenCalledExactlyOnceWith({ kind: "approve", id: page.id, number: page.version,
+    binding: { hash: harness.version.hash, checks,
+      roles: Object.fromEntries(Object.entries(roles).map(([key, { type, id }]) => [key, { type, id }])) } });
+  expect(open).toHaveBeenCalledWith({ ...page, assign: undefined });
+});
+
+it("marks unknown, ineligible and conflicting choices, and ignores links without permission", async () => {
+  const { source, ui, roles, assign } = preparedVersion();
+  const { rerender } = render(ui(assign, false));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  for (const bad of [assign + ",bad", assign + ",planner." + roles.builder.id, assign + ",unknown." + roles.builder.id,
+    assign + ",check-unknown." + roles.builder.id, assign + " ".repeat(2000)]) {
+    rerender(ui(bad));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  }
+  rerender(ui(assign.replace(roles.planner.id, "agt_00000000000000000000000099")
+    .replace(roles.approver.id, roles.builder.id).replace(roles.reviewer.id, roles.builder.id)));
+  const fields = within(screen.getByRole("dialog")).getAllByRole("combobox");
+  for (const index of [0, 3]) {
+    expect(fields[index]).toHaveValue("");
+    expect(fields[index]).toHaveAttribute("aria-invalid", "true");
+  }
+  expect(fields[2]).toHaveAccessibleDescription(/Cannot be the same assignee/);
+  await userEvent.click(button("Approve version"));
+  expect(source.change).not.toHaveBeenCalled();
+});
+
+it("keeps a whole edited draft only for the same link and removes assign on close", async () => {
+  const { ui, open, page, roles, assign } = preparedVersion();
+  const { rerender } = render(ui());
+  const planner = () => within(screen.getByRole("dialog")).getAllByRole("combobox")[0]!;
+  await userEvent.click(button("Approve"));
+  await userEvent.selectOptions(planner(), roles.builder.id);
+  await userEvent.click(button("Back"));
+  rerender(ui(assign));
+  expect(planner()).toHaveValue(roles.planner.id);
+  await userEvent.selectOptions(planner(), roles.tester.id);
+  await userEvent.keyboard("{Escape}");
+  expect(open).toHaveBeenCalledWith({ ...page, assign: undefined });
+  rerender(ui());
+  rerender(ui(assign));
+  expect(planner()).toHaveValue(roles.tester.id);
+  rerender(ui("builder." + roles.builder.id));
+  expect(planner()).toHaveValue("");
+});
+
+it("groups each agent once and describes the agent, department and person as text", async () => {
+  const { ui, source, roles, assign } = preparedVersion();
+  const department = { id: roles.reviewer.id, name: roles.reviewer.name };
+  const description = "<img src=x> Writes the plan";
+  const agent = (id: string) => ({ type: "agent" as const, id });
+  source.data.people = source.data.people.map(p => {
+    if (p === roles.planner) return { ...p, description, departments: [department, { id: "other", name: "Editorial" }] };
+    if (p === roles.approver) return { ...p, role: "Administrator" };
+    if (p === roles.reviewer) return { ...p, leader: agent(roles.builder.id), members: [agent(roles.planner.id), agent(roles.tester.id)] };
+    return p;
+  });
+  render(ui(assign));
+  const dialog = within(screen.getByRole("dialog"));
+  const fields = dialog.getAllByRole("combobox");
+  expect(within(fields[0]!).getAllByRole("group").map(el => el.getAttribute("label"))).toEqual([
+    "People", department.name, "Agents without a department", "Departments",
+  ]);
+  expect(within(fields[0]!).getAllByRole("option", { name: /Writer/ })).toHaveLength(1);
+  expect(within(fields[0]!).getByRole("group", { name: department.name })).toHaveTextContent("Writer");
+  expect(fields[0]).toHaveAccessibleDescription(/Review team.*Editorial/);
+  expect(dialog.getByText(description)).toHaveClass("line-clamp-2");
+  expect(dialog.queryByRole("img")).toBeNull();
+  expect(fields[2]).toHaveAccessibleDescription(/Lead.*Builder.*Members.*Writer.*Editor/);
+  expect(fields[3]).toHaveAccessibleDescription(/Administrator/);
+});
+
+it.each([false, true])("never restores a prepared draft by hand (approved %s)", async approved => {
+  const { source, ui, roles, assign } = preparedVersion();
+  const v = source.data.versions[1]!;
+  if (approved) {
+    source.data.contracts[1]!.approved_version = v.number;
+    v.approval = { ...source.data.versions[0]!.approval!, hash: v.hash,
+      roles: { planner: { type: "agent", id: roles.builder.id } } };
+  }
+  const { rerender } = render(ui(assign));
+  const fields = () => within(screen.getByRole("dialog")).getAllByRole("combobox");
+  await userEvent.selectOptions(fields()[0]!, roles.tester.id);
+  await userEvent.click(button("Back"));
+  rerender(ui());
+  await userEvent.click(button(approved ? "Change assignments" : "Approve"));
+  expect(fields()[0]).toHaveValue(approved ? roles.builder.id : "");
+  expect(fields()[1]).toHaveValue("");
+  expect(fields().at(-1)).toHaveValue("");
+});
+
+function holdChange(source: WorkflowService) {
+  let finish!: (target?: string) => void;
+  let fail!: (error: Error) => void;
+  const pending = new Promise<string | undefined>((resolve, reject) => { finish = resolve; fail = reject; });
+  source.change = vi.fn(() => pending);
+  return { finish, fail };
+}
+
+it.each(["success", "failure"])("keeps one approval busy through a live revision and delivers its %s", async outcome => {
+  const { source, ui, assign, open, page } = preparedVersion();
+  const { finish, fail } = holdChange(source);
+  const { rerender } = render(ui(assign));
+  await userEvent.click(button("Approve version"));
+  const v = source.data.versions[1]!;
+  v.approval = { ...source.data.versions[0]!.approval!, hash: v.hash };
+  source.data.contracts[1]!.approved_version = v.number;
+  rerender(ui(assign));
+  const approve = button("Approve version");
+  expect(approve).toBeDisabled();
+  expect(button("Back")).toBeDisabled();
+  await act(async () => { fireEvent.submit(approve.closest("form")!); });
+  expect(source.change).toHaveBeenCalledOnce();
+  if (outcome === "failure") {
+    await act(async () => fail(new Error()));
+    expect(screen.getByRole("alert")).toHaveTextContent(/Couldn’t save/);
+    expect(button("Approve version")).toBeEnabled();
+    expect(open).not.toHaveBeenCalled();
+  } else {
+    await act(async () => finish());
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(open).toHaveBeenCalledWith({ ...page, assign: undefined });
+  }
+});
+
+it.each(["workspace", "workflow", "version", "link"])("ignores a late approval after changing the %s", async change => {
+  const { source, ui, assign, open, page, roles } = preparedVersion();
+  const { finish } = holdChange(source);
+  const { rerender } = render(ui(assign));
+  await userEvent.click(button("Approve version"));
+  expect(source.change).toHaveBeenCalledOnce();
+  const next = { ...page, assign };
+  if (change === "workflow") next.id = source.data.contracts[0]!.id;
+  if (change === "link") next.assign = assign.replace(roles.planner.id, roles.tester.id);
+  if (change === "version") {
+    next.version++;
+    source.data.versions.push({ ...source.data.versions[1]!, number: next.version });
+  }
+  rerender(<WorkflowPages {...props} workspace={change === "workspace" ? "other" : workspace}
+    service={source} page={next} open={open} access={{ manage: true, write: true }} />);
+  await act(async () => finish());
+  expect(open).not.toHaveBeenCalled();
+});
+
+it("keeps an approval locked after a visit to the list", async () => {
+  const { source, ui, assign, open } = preparedVersion();
+  const { finish } = holdChange(source);
+  const { rerender } = render(ui(assign));
+  await userEvent.click(button("Approve version"));
+  rerender(<WorkflowPages {...props} service={source} open={open} page={{}} access={{ manage: true, write: true }} />);
+  rerender(ui());
+  await userEvent.click(button("Approve"));
+  expect(button("Approve version")).toBeDisabled();
+  await act(async () => { fireEvent.submit(button("Approve version").closest("form")!); });
+  rerender(ui(assign));
+  expect(button("Approve version")).toBeDisabled();
+  expect(source.change).toHaveBeenCalledOnce();
+  await act(async () => finish());
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("closes a start form once its version is no longer approved", async () => {
+  const { source, open } = preparedVersion();
+  const v = source.data.versions[0]!;
+  v.outline.needs = [];
+  const { fail } = holdChange(source);
+  const ui = () => <WorkflowPages {...props} open={open} service={source}
+    page={{ id: v.contract_id, version: v.number }} access={{ manage: true, write: true }} />;
+  const { rerender } = render(ui());
+  await userEvent.click(button("Start workflow"));
+  await userEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Start workflow" }));
+  source.data.contracts[0]!.approved_version = v.number + 1;
+  rerender(ui());
+  expect(screen.getByRole("dialog")).toBeVisible();
+  await act(async () => fail(new Error()));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Start workflow" })).toBeNull();
+});
+
+it("forgets what was sent after the person opened another version", async () => {
+  const { source, open } = preparedVersion();
+  const v = source.data.versions[0]!;
+  v.outline.needs = [{ name: "goal", type: "text", required: true }];
+  source.data.versions.push({ ...v, number: v.number + 1 });
+  const { finish } = holdChange(source);
+  const ui = (version: number) => <WorkflowPages {...props} open={open} service={source}
+    page={{ id: v.contract_id, version }} access={{ manage: true, write: true }} />;
+  const field = () => within(screen.getByRole("dialog")).getByRole("textbox", { name: "goal" });
+  const { rerender } = render(ui(v.number));
+  await userEvent.click(button("Start workflow"));
+  await userEvent.type(field(), "Sent once");
+  await userEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Start workflow" }));
+  expect(source.change).toHaveBeenCalledOnce();
+  rerender(ui(v.number + 1));
+  await act(async () => finish(source.data.runs[0]!.info.work_item_id));
+  expect(open).not.toHaveBeenCalled();
+  rerender(ui(v.number));
+  await userEvent.click(button("Start workflow"));
+  expect(field()).toHaveValue("");
+});
+
+it.each(["add", "start"])("only opens the %s result on the page that sent the request", async action => {
+  const { source, open } = preparedVersion();
+  const v = source.data.versions[0]!;
+  v.outline.needs = [];
+  const start = action === "start";
+  const page = start ? { id: v.contract_id, version: v.number } : { builtin: source.data.library[0]!.key };
+  const ui = (workspace: string) => <WorkflowPages {...props} workspace={workspace} open={open}
+    service={source} page={page} access={{ manage: true, write: true }} />;
+  const name = start ? "Start workflow" : "Add to workspace";
+  const target = start ? source.data.runs[0]!.info.work_item_id : source.data.contracts[1]!.id;
+  for (const leave of [true, false]) {
+    const { finish } = holdChange(source);
+    const { rerender, unmount } = render(ui(workspace));
+    await userEvent.click(button(name));
+    await userEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name }));
+    expect(source.change).toHaveBeenCalledOnce();
+    if (leave) rerender(ui("other"));
+    await act(async () => finish(target));
+    if (leave) expect(open).not.toHaveBeenCalled();
+    else expect(open).toHaveBeenCalledExactlyOnceWith(start ? { ...page, run: target } : { id: target });
+    unmount();
+  }
+});

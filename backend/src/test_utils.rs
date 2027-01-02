@@ -89,6 +89,9 @@ pub(crate) async fn traced_turn_post(
     (body, receiver.recv().await.unwrap())
 }
 
+/// Bounds a test waiting for successful completion, independent of product deadlines.
+pub(crate) const TEST_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
+
 // MongoDB uses real sockets. Suppress Tokio's automatic clock jumps while I/O
 // is pending so fixtures can advance their timers at known protocol boundaries.
 pub(crate) async fn with_manual_clock<T>(future: impl std::future::Future<Output = T>) -> T {

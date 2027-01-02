@@ -7,6 +7,24 @@ import type {
   ServiceApprovalConfigItem,
 } from "@/types/approvals";
 
+// A renewal adds a second ID to the rule. Only a selected pair shares a place.
+export function canAddApprovalKey(
+  ids: readonly string[],
+  candidate: string,
+  keys: readonly {
+    readonly id: string;
+    readonly created_by_app?: { readonly predecessor_id?: string };
+  }[],
+): boolean {
+  if (ids.length < 20) return true;
+  const selected = new Set([...ids, candidate]);
+  const overlaps = keys.filter(({ id, created_by_app }) =>
+    selected.has(id) && created_by_app?.predecessor_id &&
+    selected.has(created_by_app.predecessor_id),
+  ).length;
+  return selected.size - overlaps <= 20;
+}
+
 export const approvalVerbs = ["read", "write", "destructive"] as const;
 
 export const approvalVerbLabels: Record<ApprovalVerb, string> = {

@@ -229,3 +229,28 @@ it("implies only same-owner platform services and retains explicit selections", 
   expect(personal).toBeEnabled();
   expect(personal).toBeChecked();
 });
+
+it("keeps individual platform services selectable without a blanket grant", async () => {
+  mockUseKeys.mockReturnValue({ data: [{ ...mockUseKeys().data[0], auto_connected: true }] });
+  render(
+    <ServiceScopeCard keyId="app" exactOnly allowAllServices={false}
+      allowedServiceIds={[]} allowedServices={[]} />,
+    { wrapper: createWrapper() },
+  );
+  await userEvent.click(editButton());
+  expect(screen.queryByText(/Allow all/)).not.toBeInTheDocument();
+  const service = screen.getByRole("checkbox", { name: /Personal Service/ });
+  await userEvent.click(service);
+  expect(service).toBeChecked();
+});
+
+it("offers only individual nodes for an app key", async () => {
+  render(
+    <NodeScopeCard keyId="app" exactOnly allowAllNodes={false}
+      allowedNodeIds={[]} allowedNodes={[]} />,
+    { wrapper: createWrapper() },
+  );
+  await userEvent.click(editButton());
+  expect(screen.queryByText("Allow all nodes")).not.toBeInTheDocument();
+  expect(screen.getByText("Personal Node")).toBeVisible();
+});

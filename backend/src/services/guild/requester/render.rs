@@ -325,7 +325,15 @@ pub(super) async fn update(a: &Access, row: &Link, d: &Delivery) -> AppResult<Op
             Box::pin(answers::result(a, row)).await?,
         )));
     }
-    let w = a.read(row).await?;
+    work_update(a, row, d, a.read(row).await?).await
+}
+
+pub(super) async fn work_update(
+    a: &Access,
+    row: &Link,
+    d: &Delivery,
+    w: WorkItem,
+) -> AppResult<Option<Update>> {
     let data = if let Some(id) = &d.guidance {
         message(a, &w, id).await?
     } else if let Some(id) = &d.ask {
@@ -378,6 +386,10 @@ impl Update {
             Self::Answer(reply) => Some(&reply.data),
             Self::Limit(_) | Self::Paused(_) | Self::RunEnded => None,
         }
+    }
+
+    pub(super) fn withheld(&self) -> bool {
+        self.data().is_some_and(|data| !safe(&data.to_string()))
     }
 
     pub(super) fn attributed(&self, a: &Access, row: &Link, follow_up: bool) -> String {

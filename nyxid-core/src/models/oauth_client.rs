@@ -60,6 +60,8 @@ pub struct OauthClient {
     pub first_party_management: bool,
     #[serde(default)]
     pub organization_directory_enabled: bool,
+    #[serde(default)]
+    pub client_key_renewal_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_event_url: Option<String>,
     #[serde(default, with = "crate::models::bson_bytes::optional")]
@@ -179,6 +181,7 @@ mod tests {
             broker_capability_enabled: true,
             first_party_management: false,
             organization_directory_enabled: false,
+            client_key_renewal_enabled: false,
             identity_event_url: None,
             identity_event_secret_encrypted: None,
             identity_event_generation: None,
@@ -245,6 +248,7 @@ mod tests {
         assert!(!restored.broker_capability_enabled);
         assert!(!restored.first_party_management);
         assert!(!restored.organization_directory_enabled);
+        assert!(!restored.client_key_renewal_enabled);
         assert!(restored.identity_event_url.is_none());
         assert!(restored.identity_event_secret_encrypted.is_none());
         assert!(restored.org_ids.is_empty());
@@ -271,6 +275,7 @@ mod tests {
             broker_capability_enabled: false,
             first_party_management: false,
             organization_directory_enabled: false,
+            client_key_renewal_enabled: false,
             identity_event_url: None,
             identity_event_secret_encrypted: None,
             identity_event_generation: None,
@@ -316,6 +321,7 @@ mod tests {
             broker_capability_enabled: true,
             first_party_management: false,
             organization_directory_enabled: false,
+            client_key_renewal_enabled: false,
             identity_event_url: None,
             identity_event_secret_encrypted: None,
             identity_event_generation: None,
@@ -355,6 +361,7 @@ mod tests {
             broker_capability_enabled: false,
             first_party_management: false,
             organization_directory_enabled: false,
+            client_key_renewal_enabled: false,
             identity_event_url: None,
             identity_event_secret_encrypted: None,
             identity_event_generation: None,

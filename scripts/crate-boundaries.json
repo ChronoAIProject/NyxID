@@ -1,0 +1,70 @@
+{
+  "schema": "openchrono-backend-gates/v1",
+  "boundaries": {
+    "packages": {
+      "nyxid": {
+        "allowed_dependencies": [
+          "nyxid-cloud-auth",
+          "nyxid-core",
+          "nyxid-machine",
+          "nyxid-machine-updater",
+          "nyxid-permissions",
+          "nyxid-programs",
+          "nyxid-service-adapters"
+        ],
+        "allowed_dev_dependencies": [
+          "nyxid-core",
+          "nyxid-cli",
+          "nyxid-service-adapters"
+        ]
+      },
+      "nyxid-cli": {
+        "allowed_dependencies": [
+          "nyxid-cloud-auth",
+          "nyxid-crypto",
+          "nyxid-machine",
+          "nyxid-service-adapters"
+        ],
+        "allowed_dev_dependencies": [
+          "nyxid-service-adapters"
+        ]
+      },
+      "nyxid-cloud-auth": {},
+      "nyxid-core": {
+        "allowed_dependencies": [
+          "nyxid-machine",
+          "nyxid-permissions"
+        ],
+        "allowed_dev_dependencies": [
+          "nyxid-service-adapters"
+        ]
+      },
+      "nyxid-crypto": {},
+      "nyxid-machine": {},
+      "nyxid-machine-updater": {
+        "allowed_dependencies": [
+          "nyxid-machine"
+        ]
+      },
+      "nyxid-mcp-demo": {},
+      "nyxid-permissions": {},
+      "nyxid-programs": {
+        "allowed_external_dependencies": [
+          "async-trait",
+          "chrono",
+          "futures",
+          "program-engine",
+          "regex",
+          "ryu-js",
+          "serde",
+          "serde_json",
+          "tokio",
+          "tree-sitter",
+          "tree-sitter-typescript",
+          "uuid"
+        ]
+      },
+      "nyxid-service-adapters": {}
+    }
+  }
+}

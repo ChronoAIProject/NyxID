@@ -638,18 +638,10 @@ impl Access {
     pub fn check(&self, row: &Link, item: &WorkItem) -> AppResult<()> {
         if item.workspace_id != self.workspace
             || item.created_by != Actor::Agent(self.creator.clone())
-            || item.creator_ref.as_ref() != Some(&row.creator_ref)
-            || item.originator.as_str() != row.originator.as_deref().unwrap_or(&row.member_id)
-            || row.item.as_ref().is_some_and(|i| i != item.id.as_str())
-            || item.parent_id.as_ref().map(|i| i.as_str())
-                != row.parent.as_ref().map(|p| p.item.as_str())
-            || item.depth != row.parent.as_ref().map_or(0, |p| p.depth + 1)
-            || item.root_id.as_str() != row.root.as_deref().unwrap_or(item.id.as_str())
-            || item.follows_id.as_ref().map(|w| w.as_str()) != row.follows_id.as_deref()
         {
             return Err(invalid());
         }
-        Ok(())
+        check_item(row, item)
     }
 
     pub async fn read(&self, row: &Link) -> AppResult<WorkItem> {
@@ -661,6 +653,23 @@ impl Access {
         self.check(row, &w)?;
         Ok(w)
     }
+}
+
+pub(super) fn check_item(row: &Link, item: &WorkItem) -> AppResult<()> {
+    if item.workspace_id.as_str() != row.workspace_id
+        || !matches!(&item.created_by,Actor::Agent(agent) if agent.as_str()==row.remote_id)
+        || item.creator_ref.as_ref() != Some(&row.creator_ref)
+        || item.originator.as_str() != row.originator.as_deref().unwrap_or(&row.member_id)
+        || row.item.as_ref().is_some_and(|i| i != item.id.as_str())
+        || item.parent_id.as_ref().map(|i| i.as_str())
+            != row.parent.as_ref().map(|p| p.item.as_str())
+        || item.depth != row.parent.as_ref().map_or(0, |p| p.depth + 1)
+        || item.root_id.as_str() != row.root.as_deref().unwrap_or(item.id.as_str())
+        || item.follows_id.as_ref().map(|w| w.as_str()) != row.follows_id.as_deref()
+    {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 /// W20. A steering receipt belongs to this turn too. Never let a model

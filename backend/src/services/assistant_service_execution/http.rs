@@ -716,47 +716,35 @@ async fn check_http_projected_inner(
             .as_object_mut()
             .expect("operation object")
             .remove("body");
-        let mut selected_filter = scope(chat)?;
-        selected_filter.insert("kind", "selection");
-        let selected = state
+        // A resumed choice can carry the original input. Read both sources
+        // in the same live scope, preserving that choice's precedence. Later
+        // selection and consent checks still read their own current rows.
+        let mut filter = scope(chat)?;
+        filter.insert("kind", doc! {"$in":["selection","input_admission"]});
+        let evidence: Vec<Document> = state
             .db
             .collection::<Document>(COLLECTION)
-            .find_one(selected_filter)
+            .find(filter)
+            .projection(doc! {"kind":1,"operation.kind":1,
+            "operation.input_admission":1,"input_admission":1})
+            .limit(3)
+            .await?
+            .try_collect()
             .await?;
-        let inherited = selected
-            .as_ref()
-            .and_then(|row| row.get_document("operation").ok())
-            .filter(|op| op.get_str("kind") == Ok("raw_inference"))
-            .and_then(|op| op.get_str("input_admission").ok())
-            .map(str::to_owned);
-        let input_admission = if let Some(inherited) = inherited {
-            inherited
+        let input_admission = if let Some(input) = model_input(&evidence)? {
+            input.to_owned()
         } else {
-            let mut filter = scope(chat)?;
-            filter.insert("kind", "input_admission");
-            if let Some(input) = state
-                .db
-                .collection::<Document>(COLLECTION)
-                .find_one(filter)
-                .await?
-            {
-                input
-                    .get_str("input_admission")
-                    .map_err(|_| AppError::Forbidden("Invalid input admission".into()))?
-                    .to_owned()
-            } else {
-                // Rolling compatibility for turns admitted before this version.
-                // Only the first server-stored initiating message is eligible.
-                let input = state.db.collection::<Document>("assistant_messages").find_one(doc! {
+            // Rolling compatibility for turns admitted before this version.
+            // Only the first server-stored initiating message is eligible.
+            let input = state.db.collection::<Document>("assistant_messages").find_one(doc! {
                     "user_id": &chat.user_id, "conversation_id": &chat.conversation_id, "turn_id": &chat.turn_id,
                     "role": {"$in": ["user", "event", "orchestrator", "group", "trigger"]},
                 }).sort(doc! {"seq": 1}).await?
                     .ok_or_else(|| AppError::Forbidden("Model use needs a server-admitted turn input".into()))?;
-                digest(
-                    json!({"id": input.get_str("_id").ok(), "turn_id": &chat.turn_id,
+            digest(
+                json!({"id": input.get_str("_id").ok(), "turn_id": &chat.turn_id,
                     "origin": input.get("origin"), "text": input.get_str("text").ok()}),
-                )
-            }
+            )
         };
         operation["input_admission"] = json!(input_admission);
         let mut grant_filter = scope(chat)?;
@@ -935,5 +923,57 @@ impl Admission {
         self.execution_credential = true;
         self.revalidate(db, &self.connection, Some(target)).await?;
         Ok(())
+    }
+}
+
+/// A resumed selection can supply the original input, but cannot legitimize
+/// duplicate evidence. The query asks for one row beyond the valid pair.
+fn model_input(evidence: &[Document]) -> AppResult<Option<&str>> {
+    if evidence.len() > 2 {
+        return Err(AppError::AssistantModelAuthorityChanged);
+    }
+    let mut selection = None;
+    let mut input = None;
+    for row in evidence {
+        match row.get_str("kind") {
+            Ok("selection") if selection.is_none() => selection = Some(row),
+            Ok("input_admission") if input.is_none() => input = Some(row),
+            _ => return Err(AppError::AssistantModelAuthorityChanged),
+        }
+    }
+    if let Some(inherited) = selection
+        .and_then(|row| row.get_document("operation").ok())
+        .filter(|op| op.get_str("kind") == Ok("raw_inference"))
+        .and_then(|op| op.get_str("input_admission").ok())
+    {
+        return Ok(Some(inherited));
+    }
+    input
+        .map(|row| {
+            row.get_str("input_admission")
+                .map_err(|_| AppError::Forbidden("Invalid input admission".into()))
+        })
+        .transpose()
+}
+
+#[test]
+fn model_input_refuses_duplicate_evidence_even_with_inherited_input() {
+    let selection =
+        doc! {"kind":"selection","operation":{"kind":"raw_inference","input_admission":"original"}};
+    let input = doc! {"kind":"input_admission","input_admission":"resumed"};
+    assert_eq!(
+        model_input(&[input.clone(), selection.clone()]).unwrap(),
+        Some("original")
+    );
+    for rows in [
+        vec![selection.clone(), input.clone(), input.clone()],
+        vec![input.clone(), selection.clone(), selection.clone()],
+        vec![input.clone(), input],
+        vec![selection.clone(), selection],
+    ] {
+        assert!(matches!(
+            model_input(&rows),
+            Err(AppError::AssistantModelAuthorityChanged)
+        ));
     }
 }

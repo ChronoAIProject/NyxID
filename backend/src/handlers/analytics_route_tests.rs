@@ -16,7 +16,10 @@ use crate::{
     models::user::{COLLECTION_NAME, User, UserType},
     services::{analytics_consent_service as consent, job_health, role_service, token_service},
     telemetry::TelemetryClient,
-    test_utils::{connect_transaction_test_database, test_app_state, test_user},
+    test_utils::{
+        TEST_WAIT_TIMEOUT, await_responsive_majority_io, connect_transaction_test_database,
+        test_app_state, test_user, with_manual_clock,
+    },
 };
 
 const PREFERENCE: &str = "/api/v1/users/me/preferences/analytics";
@@ -276,9 +279,11 @@ async fn pageview_relay_delivers_only_current_cookie_offer_with_device_permissio
     assert_eq!(stage(&state, "rejected"), 5);
     assert_eq!(stage(&state, "queued"), 0);
 
-    // Keep the real admission deadline. A busy test replica set may drop a
-    // permitted event before queueing it, so retry only while no job exists.
-    tokio::time::timeout(Duration::from_secs(20), async {
+    // The server still enforces its linearizable read limit. Hold Tokio time
+    // through the worker's consent check and dispatch transaction, since a
+    // timeout there drops an already queued job without sending a capture.
+    await_responsive_majority_io(&state.db).await;
+    let delivery = with_manual_clock(async {
         loop {
             assert_eq!(
                 send(&app, post(), event(proof)).await.status(),
@@ -287,16 +292,19 @@ async fn pageview_relay_delivers_only_current_cookie_offer_with_device_permissio
             if stage(&state, "queued") != 0 {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            // Only an admission drop can be retried. Never submit a second job.
+            futures_timer::Delay::new(Duration::from_millis(200)).await;
         }
-    })
-    .await
-    .expect("permitted pageview never reached the queue");
-    assert_eq!(stage(&state, "queued"), 1);
-    let delivered = tokio::time::timeout(Duration::from_secs(5), captures.recv())
-        .await
-        .unwrap()
-        .unwrap();
+        assert_eq!(stage(&state, "queued"), 1);
+        captures.recv().await.expect("capture server closed")
+    });
+    let delivered = tokio::select! {
+        body = delivery => body,
+        () = futures_timer::Delay::new(TEST_WAIT_TIMEOUT) => panic!(
+            "pageview not delivered: queued={}, dispatch_dropped={}",
+            stage(&state, "queued"), stage(&state, "dispatch_dropped")
+        ),
+    };
     assert_eq!(delivered["event"], "$pageview");
     assert_eq!(delivered["distinct_id"], owner);
     assert_eq!(delivered["properties"]["$pathname"], "/assistant");

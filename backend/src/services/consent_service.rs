@@ -907,15 +907,18 @@ async fn revoke_consent_in_session(
     // Retain the revocation generation after deleting consent so
     // older browser decisions cannot resurrect the revoked grant.
     // Explicit ownership also allows personal-account erasure.
+    let at = super::key_service::client_keys::cutoff(db, session, client_id, Some(user_id)).await?;
     db.collection::<bson::Document>(REVOCATION_FENCES)
         .update_one(
             doc! {"_id": format!("{user_id}:{client_id}")},
             doc! {"$set": {
                 "user_id": user_id,
                 "client_id": client_id,
+                // Browser requests compare their issuance time to the withdrawal
+                // itself, even if a key was stamped by a faster clock.
                 "revoked_at": bson::DateTime::now(),
                 "version": Uuid::new_v4().to_string(),
-            }},
+            }, "$max":{"client_keys_revoked_at":at}},
         )
         .upsert(true)
         .session(&mut *session)
@@ -2005,6 +2008,7 @@ mod tests {
                 broker_capability_enabled: false,
                 first_party_management: false,
                 organization_directory_enabled: false,
+                client_key_renewal_enabled: false,
                 identity_event_url: None,
                 identity_event_secret_encrypted: None,
                 identity_event_generation: None,

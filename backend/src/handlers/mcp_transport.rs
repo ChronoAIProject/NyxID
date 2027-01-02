@@ -656,7 +656,7 @@ fn execution_error_service_outcome(
             ))
         }
         Err(error) => {
-            let (stage, code) = sto::classify_app_error(error);
+            let (stage, code) = sto::classify_call_error(error);
             Some(sto::build(
                 stage,
                 None,
@@ -3978,11 +3978,28 @@ async fn handle_tools_call_inner(
     }
     lark_diagnostics::decorate_current(&mut response);
     if let Some((chat, id)) = activity {
+        use crate::services::service_tool_outcome as sto;
         let failure = activity_failure(&response);
+        let ok = tool_succeeded(&response);
         let service_outcome = response
             .extensions()
             .get::<crate::models::assistant_conversation::ServiceToolOutcome>()
-            .cloned();
+            .cloned()
+            .or_else(|| {
+                // Early RPC refusals (for example a changed binding) can
+                // leave before there is any service metadata to attach.
+                (!ok && !pending.load(std::sync::atomic::Ordering::Relaxed)
+                    && sto::program_unsent())
+                .then(|| {
+                    sto::build(
+                        sto::ServiceToolStage::TransportUnreachable,
+                        None,
+                        Some("execution_failed"),
+                        None,
+                        None,
+                    )
+                })
+            });
         let _ = crate::services::assistant_nyxagent::activity_finished_for_turn_with_outcome(
             &state.db,
             &chat.user_id,
@@ -3990,7 +4007,7 @@ async fn handle_tools_call_inner(
             chat.turn_id.as_deref().unwrap_or_default(),
             &id,
             crate::services::assistant_nyxagent::ActivityResult::Tool {
-                ok: tool_succeeded(&response),
+                ok,
                 outcome: service_outcome.as_ref(),
             },
             failure,
@@ -4373,14 +4390,25 @@ fn guest_native_tool<'a>(
             .await
             {
                 Ok(value) => tool_result(id, &value.to_string(), false),
-                Err(error) => tool_result(
-                    id,
-                    &serde_json::json!({
+                Err(error) => {
+                    let mut reply = serde_json::json!({
                         "error": error.error_key(), "error_code": error.error_code()
-                    })
-                    .to_string(),
-                    true,
-                ),
+                    });
+                    // Use only the fields offered under this guest's policy.
+                    if matches!(error, crate::errors::AppError::BadRequest(_))
+                        && let Ok(tools) = guest_tools::definitions(&state.db, chat, &owner).await
+                        && let Some(tool) = tools.iter().find(|t| t.name == tool_name)
+                        && let Some(message) =
+                            crate::services::assistant_team_tools::argument_message(
+                                "Invalid personal record arguments",
+                                arguments,
+                                &tool.input_schema,
+                            )
+                    {
+                        reply["message"] = message.into();
+                    }
+                    tool_result(id, &reply.to_string(), true)
+                }
             },
         )
     })
@@ -7287,7 +7315,7 @@ async fn handle_meta_call_tool(
             } else {
                 tracing::error!("Failed to load tools for call_tool: {e}");
             }
-            let (stage, code) = crate::services::service_tool_outcome::classify_app_error(&e);
+            let (stage, code) = crate::services::service_tool_outcome::classify_call_error(&e);
             return chat_tool_result_with_outcome(
                 auth,
                 request_id,
@@ -7447,7 +7475,7 @@ async fn handle_meta_call_tool(
             if crate::services::lark_attachment_tool::is_attachment_operation(endpoint) {
                 crate::services::lark_attachment_tool::diagnostics::error(&e);
             }
-            let (stage, code) = crate::services::service_tool_outcome::classify_app_error(&e);
+            let (stage, code) = crate::services::service_tool_outcome::classify_call_error(&e);
             let response = chat_tool_result_with_outcome(
                 auth,
                 request_id,
@@ -7541,7 +7569,7 @@ async fn handle_meta_call_tool(
         }
         .await;
         if let Err(error) = result {
-            let (stage, code) = crate::services::service_tool_outcome::classify_app_error(&error);
+            let (stage, code) = crate::services::service_tool_outcome::classify_call_error(&error);
             program::prepared(&prepared);
             if matches!(error, crate::errors::AppError::ClientDisconnected) {
                 program::connected_stop(&error);
@@ -7698,7 +7726,7 @@ async fn handle_meta_call_tool(
                 Ok(watch) => Some(watch),
                 Err(error) => {
                     let (stage, code) =
-                        crate::services::service_tool_outcome::classify_app_error(&error);
+                        crate::services::service_tool_outcome::classify_call_error(&error);
                     return chat_tool_result_with_outcome(
                         auth,
                         request_id.clone(),
@@ -8083,6 +8111,17 @@ impl SearchDetail {
         }
         if let Some(hint) = tool.get("hint") {
             row["hint"] = hint.clone();
+        }
+        if self == Self::Signatures
+            && tool["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("nyxid__"))
+            && let Some(max) = tool["inputSchema"]["properties"]["limit"]["maximum"].as_i64()
+        {
+            let direct = tool["hint"]
+                .as_str()
+                .unwrap_or("Call this native tool directly by name.");
+            row["hint"] = json!(format!("{direct} limit: at most {max}."));
         }
         row
     }

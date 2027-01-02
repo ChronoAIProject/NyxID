@@ -1,15 +1,15 @@
-import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
-import { getFormattingLocale } from "@/lib/formatting-locale";
 import { useState } from "react";
+import type { useApiKeyRenewal } from "@/hooks/use-api-key-renewal";
+import type { ApiKey } from "@/types/api";
 import { useUpdateApiKey } from "@/hooks/use-api-keys";
 import { ApiError } from "@/lib/api-client";
 import {
   maskApiKey,
   formatDate,
   formatRelativeTime,
-  isPastTimestamp,
+  formatDateTime,
 } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -27,28 +27,23 @@ import { toast } from "sonner";
 
 const AVAILABLE_SCOPES = ["proxy", "read", "write", "admin"];
 
-export function DetailsCard({
-  name,
-  description,
-  keyPrefix,
-  scopes,
-  isActive,
-  createdAt,
-  lastUsedAt,
-  expiresAt,
-  keyId,
-}: {
-  readonly name: string;
-  readonly description: string | null;
-  readonly keyPrefix: string;
-  readonly scopes: string;
-  readonly isActive: boolean;
-  readonly createdAt: string;
-  readonly lastUsedAt: string | null;
-  readonly expiresAt: string | null;
-  readonly keyId: string;
+export function DetailsCard({ apiKey, status }: {
+  readonly apiKey: ApiKey;
+  readonly status: ReturnType<typeof useApiKeyRenewal>;
 }) {
-  useUiTranslation();
+  const {
+    id: keyId,
+    name,
+    description,
+    key_prefix: keyPrefix,
+    scopes,
+    is_active: isActive,
+    created_at: createdAt,
+    last_used_at: lastUsedAt,
+    expires_at: expiresAt,
+  } = apiKey;
+  const { creator, expired: isExpired, renewal } = status;
+  const availableScopes = apiKey.created_by_app ? ["proxy", "read"] : AVAILABLE_SCOPES;
   const [editingName, setEditingName] = useState(false);
   const [editName, setEditName] = useState(name);
   const [editDesc, setEditDesc] = useState(description ?? "");
@@ -82,7 +77,6 @@ export function DetailsCard({
 
   const scopesList = scopes.trim().split(/\s+/).filter(Boolean);
 
-  const isExpired = isPastTimestamp(expiresAt);
   const effectiveStatus: "active" | "expired" | "inactive" = isExpired
     ? "expired"
     : isActive
@@ -90,10 +84,10 @@ export function DetailsCard({
       : "inactive";
   const statusLabel =
     effectiveStatus === "active"
-      ? "Active"
+      ? translateUi("Active")
       : effectiveStatus === "expired"
-        ? "Expired"
-        : "Inactive";
+        ? translateUi("Expired")
+        : translateUi("Inactive");
   const statusVariant: "success" | "secondary" | "destructive" =
     effectiveStatus === "active"
       ? "success"
@@ -151,8 +145,11 @@ export function DetailsCard({
           </div>
         ) : (
           <div className="flex items-start justify-between">
-            <div>
+            <div className="min-w-0">
               <p className="type-row-title">{name}</p>
+              {creator && (
+                <p className="type-secondary text-text-tertiary [overflow-wrap:anywhere]">{creator}</p>
+              )}
               {description && (
                 <p className="text-13 text-muted-foreground">{description}</p>
               )}
@@ -177,11 +174,15 @@ export function DetailsCard({
           </div>
           <div className="space-y-1">
             <p className="text-muted-foreground">{translateUi("Status")}</p>
-            <div>
-              <Badge variant={statusVariant} className="text-12">
-                {statusLabel}
-              </Badge>
-            </div>
+            {renewal ? (
+              <p className="text-destructive [overflow-wrap:anywhere]">{renewal}</p>
+            ) : (
+              <div>
+                <Badge variant={statusVariant} className="text-12">
+                  {statusLabel}
+                </Badge>
+              </div>
+            )}
           </div>
           <div className="space-y-1">
             <p className="text-muted-foreground">{translateUi("Created")}</p>
@@ -194,7 +195,9 @@ export function DetailsCard({
           {expiresAt && (
             <div className="col-span-2 space-y-1">
               <p className="text-muted-foreground">{translateUi("Expires")}</p>
-              <p className="text-foreground">{new Date(expiresAt).toLocaleString(getFormattingLocale())}</p>
+              <p className="text-foreground">
+                {formatDateTime(expiresAt)}
+              </p>
             </div>
           )}
         </div>
@@ -207,6 +210,7 @@ export function DetailsCard({
                 size="icon"
                 variant="ghost"
                 className="h-6 w-6"
+                aria-label={translateUi("Edit")}
                 onClick={() => {
                   setEditScopes(scopesList);
                   setEditingScopes(true);
@@ -219,7 +223,7 @@ export function DetailsCard({
           {editingScopes ? (
             <div className="mt-1 space-y-2">
               <div className="flex flex-wrap gap-2">
-                {AVAILABLE_SCOPES.map((s) => (
+                {availableScopes.map((s) => (
                   <div key={s} className="flex items-center gap-1.5">
                     <Checkbox
                       id={`scope-${s}`}
@@ -241,7 +245,8 @@ export function DetailsCard({
                   size="icon"
                   variant="ghost"
                   className="h-6 w-6"
-                  disabled={updateApiKey.isPending}
+                  aria-label={translateUi("Save")}
+                  disabled={updateApiKey.isPending || (!!apiKey.created_by_app && !editScopes.length)}
                   onClick={() => {
                     updateApiKey.mutate(
                       { keyId, scopes: editScopes.join(" ") },

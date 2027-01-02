@@ -885,7 +885,7 @@ pub(crate) fn description(name: &str) -> &'static str {
         }
         "draft_workspace" => concat!(
             "Draft a private card to create a new team, add an agent or department, or change the coordinator.\n",
-            "With workspace_id use new_specialist, department_id, name, ref and job. Propose access and tools only as requested. To appoint or replace a coordinator set coordinator to one ref without department_id, access or tools (new_specialist with name or specialist with personal inventory id). For a new workspace limit services with {id,endpoint_ids:[exact unique names or IDs]}. Omit endpoint_ids only for all operations. Use inventory IDs, local refs, jobs and short unique names for new specialists. Omit mode on existing agents. Departments include their leads. Nothing is created. Briefly say what the draft does."
+            "With workspace_id use new_specialist, department_id, name, ref and job for department hires. Propose access and tools only as requested. To appoint or replace a coordinator set coordinator to one ref without department_id, access or tools. Use new_specialist with name, specialist with personal inventory id, or workspace_agent with only ref, kind, the exact id from nyxid__guild_list_agents and job. An appointment fills an open template coordinator role with the same ref and job. For a new workspace limit services with {id,endpoint_ids:[exact unique names or IDs]}. Omit endpoint_ids only for all operations. Use inventory IDs, local refs, jobs and short unique names for new specialists. Omit mode on existing agents. Departments include their leads. Nothing is created. Briefly say what the draft does."
         ),
         "revise_workspace" => {
             "Replace this chat's draft with a complete plan using the current proposal ID, version and digest. Use exact unique operation names or IDs in endpoint_ids. Keep the goal unless the owner changes it. Revisions reset confirmations. Briefly say what changed."
@@ -1363,15 +1363,60 @@ fn settings_properties() -> Value {
 /// Strict validation mirroring the schemas: unknown keys, wrong types and
 /// out-of-range values are rejected before any state is read.
 pub fn validate(name: &str, args: &Value) -> AppResult<()> {
-    if let Some(spec) = setup::templates::validation(name, args) {
-        return validate_against(name, args, &spec);
+    validate_against(name, args, &validation_schema(name, args))
+}
+
+pub(crate) fn validation_schema(name: &str, args: &Value) -> Value {
+    setup::templates::validation(name, args).unwrap_or_else(|| schema(name))
+}
+
+pub(crate) const VALIDATION_MESSAGE_CHARS: usize = 300;
+
+/// Keep the generic error until the caller's own tool catalog is known.
+/// Domain errors already have their own public codes and messages.
+#[derive(Debug)]
+pub(crate) enum ArgumentError {
+    Shape(String),
+    Specific(AppError),
+}
+
+impl From<AppError> for ArgumentError {
+    fn from(error: AppError) -> Self {
+        Self::Specific(error)
     }
-    validate_against(name, args, &schema(name))
+}
+
+impl ArgumentError {
+    pub(crate) fn explain(self, args: &Value, schema: Option<&Value>) -> AppError {
+        match self {
+            Self::Specific(error) => error,
+            Self::Shape(general) => AppError::ValidationError(
+                schema
+                    .and_then(|s| argument_message(&general, args, s))
+                    .unwrap_or(general),
+            ),
+        }
+    }
+}
+
+pub(crate) fn offered_schema(
+    catalog: super::mcp_service::McpToolService,
+    name: &str,
+) -> Option<Value> {
+    catalog
+        .endpoints
+        .into_iter()
+        .find(|tool| tool.name == name)
+        .and_then(|tool| tool.request_body_schema)
 }
 
 /// [`validate`] against an already-extended schema, such as the skill tools'
 /// outline arguments (`skill_outline::extend_schema`).
 pub fn validate_against(name: &str, args: &Value, schema: &Value) -> AppResult<()> {
+    check_against(name, args, schema).map_err(|error| error.explain(args, Some(schema)))
+}
+
+pub(crate) fn check_against(name: &str, args: &Value, schema: &Value) -> Result<(), ArgumentError> {
     let invalid = || {
         if matches!(name, "set_agent_operations" | "request_agent_operations") {
             let selection = &args["selection"];
@@ -1381,7 +1426,8 @@ pub fn validate_against(name: &str, args: &Value, schema: &Value) -> AppResult<(
                     .is_none_or(|revision| revision < 0)
             {
                 return ScopeReason::RevisionInvalid
-                    .invalid(ScopeReason::RevisionInvalid.to_string());
+                    .invalid(ScopeReason::RevisionInvalid.to_string())
+                    .into();
             }
             if let Some(fields) = schema["properties"]["selection"]["properties"].as_object() {
                 for (key, spec) in fields {
@@ -1389,16 +1435,19 @@ pub fn validate_against(name: &str, args: &Value, schema: &Value) -> AppResult<(
                         .get(key)
                         .is_some_and(|value| !matches_spec(value, spec))
                     {
-                        return ScopeReason::ArgumentsInvalid.invalid(format!(
-                            "selection.{key} does not match its advertised type or limits."
-                        ));
+                        return ScopeReason::ArgumentsInvalid
+                            .invalid(format!(
+                                "selection.{key} does not match its advertised type or limits."
+                            ))
+                            .into();
                     }
                 }
             }
             return ScopeReason::ArgumentsInvalid
-                .invalid(ScopeReason::ArgumentsInvalid.to_string());
+                .invalid(ScopeReason::ArgumentsInvalid.to_string())
+                .into();
         }
-        AppError::ValidationError(format!("Invalid arguments for nyxid__{name}"))
+        ArgumentError::Shape(format!("Invalid arguments for nyxid__{name}"))
     };
     let object = args.as_object().ok_or_else(invalid)?;
     let properties = schema["properties"].as_object().ok_or_else(invalid)?;
@@ -1413,7 +1462,8 @@ pub fn validate_against(name: &str, args: &Value, schema: &Value) -> AppResult<(
     {
         return Err(AppError::ValidationError(
             "A standing personal employee cannot include a task or organization.".into(),
-        ));
+        )
+        .into());
     }
     if name == "remember"
         && let Some(text) = object.get("text").and_then(Value::as_str)
@@ -1421,7 +1471,8 @@ pub fn validate_against(name: &str, args: &Value, schema: &Value) -> AppResult<(
         if text.chars().count() > crate::models::assistant_agent::MAX_MEMORY_NOTE_CHARS {
             return Err(AppError::MemoryWrite(
                 crate::errors::memory_write::MemoryWriteReason::NoteTooLong,
-            ));
+            )
+            .into());
         }
         super::assistant_team_service::validate_memory_text(text)?;
     }
@@ -1465,6 +1516,156 @@ pub fn validate_against(name: &str, args: &Value, schema: &Value) -> AppResult<(
         }
     }
     Ok(())
+}
+
+// Explain only a unique schema failure. Never interpolate a submitted value
+// or decoder error. An unknown property name is itself untrusted.
+pub(crate) fn argument_message(general: &str, args: &Value, schema: &Value) -> Option<String> {
+    let message = argument_issue(&format!("{general}: "), args, schema)?;
+    (message.chars().count() <= VALIDATION_MESSAGE_CHARS).then_some(message)
+}
+
+fn argument_issue(prefix: &str, args: &Value, schema: &Value) -> Option<String> {
+    let object = args.as_object()?;
+    let properties = schema["properties"].as_object()?;
+    let missing = schema["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|key| !object.contains_key(*key));
+    let wrong = object
+        .iter()
+        .filter(|(key, value)| {
+            !properties
+                .get(*key)
+                .is_some_and(|spec| matches_spec(value, spec))
+        })
+        .map(|(key, _)| key.as_str());
+    let mut issues = missing.chain(wrong);
+    let field = issues.next()?;
+    if issues.next().is_some() {
+        return None;
+    }
+    let Some(value) = object.get(field) else {
+        return Some(format!("{prefix}{field}: required"));
+    };
+    let Some(spec) = properties.get(field) else {
+        if schema
+            .get("additionalProperties")
+            .is_some_and(|rule| rule != false)
+        {
+            return None;
+        }
+        return (field.len() <= 64
+            && !field.is_empty()
+            && field
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            && !super::assistant_skill_authoring::credential_shaped(field))
+        .then(|| format!("{prefix}{field}: unknown field"));
+    };
+    value_issue(&format!("{prefix}{field}"), value, spec)
+}
+
+fn value_issue(field: &str, value: &Value, spec: &Value) -> Option<String> {
+    if spec.get("oneOf").is_some() || spec.get("const").is_some() {
+        return None;
+    }
+    let kind = &spec["type"];
+    let kind = if let Some(types) = kind.as_array() {
+        // Nullable account fields retain the bounds of the non-null type.
+        let mut non_null = types
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|t| *t != "null");
+        let kind = non_null.next()?;
+        if non_null.next().is_some() {
+            return None;
+        }
+        kind
+    } else {
+        kind.as_str()?
+    };
+    let rule = match kind {
+        "integer" if value.is_i64() => {
+            let n = value.as_i64()?;
+            if let Some(max) = spec["maximum"].as_i64().filter(|max| n > *max) {
+                format!("at most {max}")
+            } else {
+                format!(
+                    "at least {}",
+                    spec["minimum"].as_i64().filter(|min| n < *min)?
+                )
+            }
+        }
+        "string" if value.is_string() => {
+            let len = value.as_str()?.chars().count() as u64;
+            if let Some(choices) = spec["enum"].as_array().filter(|v| !v.contains(value)) {
+                return choice_message(field, choices);
+            } else if let Some(max) = spec["maxLength"].as_u64().filter(|max| len > *max) {
+                format!("at most {max} characters")
+            } else if let Some(min) = spec["minLength"].as_u64().filter(|min| len < *min) {
+                format!("at least {min} characters")
+            } else {
+                format!("must match {}", spec["pattern"].as_str()?)
+            }
+        }
+        "array" if value.is_array() => {
+            let items = value.as_array()?;
+            let mut wrong = items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| !matches_spec(item, &spec["items"]));
+            let first = wrong.next();
+            if wrong.next().is_some() {
+                return None;
+            }
+            if let Some(max) = spec["maxItems"]
+                .as_u64()
+                .filter(|max| items.len() as u64 > *max)
+            {
+                if first.is_some() {
+                    return None;
+                }
+                format!("at most {max} items")
+            } else {
+                let (index, item) = first?;
+                return value_issue(&format!("{field}[{index}]"), item, &spec["items"]);
+            }
+        }
+        "object" if value.is_object() => {
+            return argument_issue(&format!("{field}."), value, spec);
+        }
+        kind => format!("expected {kind}"),
+    };
+    Some(format!("{field}: {rule}"))
+}
+
+fn choice_message(field: &str, choices: &[Value]) -> Option<String> {
+    const MORE: &str = ". See the tool schema for the rest.";
+    let names = choices
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<Vec<_>>>()?;
+    let prefix = format!("{field}: one of ");
+    let full = format!("{prefix}{}", names.join(", "));
+    if full.chars().count() <= VALIDATION_MESSAGE_CHARS {
+        return Some(full);
+    }
+    let mut used = prefix.chars().count() + MORE.chars().count();
+    let mut count = 0;
+    for name in &names {
+        used += name.chars().count() + if count == 0 { 0 } else { 2 };
+        if used > VALIDATION_MESSAGE_CHARS {
+            break;
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return Some(format!("{field}: see the tool schema for allowed values."));
+    }
+    Some(format!("{prefix}{}{MORE}", names[..count].join(", ")))
 }
 
 /// Validate the shape of the advertised per-operation input dictionary before
@@ -2136,6 +2337,98 @@ mod tests {
         );
         assert!(validate("settings_link", &json!({"area": "security"})).is_ok());
         assert!(validate("settings_link", &json!({"area": "root_shell"})).is_err());
+    }
+
+    #[test]
+    fn native_argument_errors_explain_only_one_field_without_its_value() {
+        let workspace = "a".repeat(64);
+        for (name, args, detail) in [
+            (
+                "guild_list_agents",
+                json!({"workspace": workspace, "limit": 50}),
+                ": limit: at most 25",
+            ),
+            (
+                "guild_get_work",
+                json!({"workspace": workspace}),
+                ": item: required",
+            ),
+            (
+                "guild_list_agents",
+                json!({"workspace": workspace, "view": "private"}),
+                ": view: one of departments",
+            ),
+            (
+                "guild_list_agents",
+                json!({"workspace": workspace, "extra": "private"}),
+                ": extra: unknown field",
+            ),
+            (
+                "guild_list_agents",
+                json!({"workspace": workspace, "limit": 50, "view": "private"}),
+                "",
+            ),
+            ("guild_list_agents", json!({"view": "private"}), ""),
+            (
+                "guild_list_agents",
+                json!({"workspace":workspace, "unsafe\nfield": "private"}),
+                "",
+            ),
+            (
+                "list_schedules",
+                json!({"limit": "private"}),
+                ": limit: expected integer",
+            ),
+        ] {
+            let AppError::ValidationError(message) = validate(name, &args).unwrap_err() else {
+                panic!("expected a public validation error")
+            };
+            assert_eq!(
+                message,
+                format!("Invalid arguments for nyxid__{name}{detail}")
+            );
+        }
+    }
+
+    #[test]
+    fn native_array_arguments_identify_exactly_one_invalid_element() {
+        let name = "machine_setup_link";
+        for (items, detail) in [
+            (
+                json!(["private"]),
+                ": capabilities[0]: one of shell, files, browser, computer",
+            ),
+            (
+                json!(["shell", "private"]),
+                ": capabilities[1]: one of shell, files, browser, computer",
+            ),
+            (json!(["private", "other"]), ""),
+        ] {
+            let args = json!({"where":"vm", "capabilities":items});
+            let error = validate(name, &args).unwrap_err();
+            let reply = super::super::assistant_account_tools::error_result(error);
+            assert_eq!(
+                reply.value["message"],
+                format!("Invalid arguments for nyxid__{name}{detail}")
+            );
+        }
+    }
+
+    #[test]
+    fn native_long_choices_end_at_a_complete_value_with_schema_guidance() {
+        let error = validate("settings_link", &json!({"area":"private"})).unwrap_err();
+        let reply = super::super::assistant_account_tools::error_result(error);
+        let message = reply.value["message"].as_str().unwrap();
+        assert!(message.chars().count() <= 300);
+        let suffix = ". See the tool schema for the rest.";
+        let choices = message
+            .strip_prefix("Invalid arguments for nyxid__settings_link: area: one of ")
+            .unwrap()
+            .strip_suffix(suffix)
+            .unwrap();
+        let shown: Vec<_> = choices.split(", ").collect();
+        assert_eq!(shown, &SETTINGS_AREAS[..shown.len()]);
+        assert!(message.chars().count() + 2 + SETTINGS_AREAS[shown.len()].chars().count() > 300);
     }
 
     #[test]

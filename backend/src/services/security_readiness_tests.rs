@@ -522,6 +522,82 @@ fn each_advisory_keeps_legacy_ready_false_but_allows_recorded_serving() {
 }
 
 #[test]
+fn sandbox_finance_follows_the_declaration_or_needs_separate_names() {
+    let now = Utc::now();
+    let v5 = crate::services::billing::sandbox_usage::fleet::CAPABILITY;
+    let server = |name: &str, generation: &str, roster: &[&str], drained| {
+        let mut server = local(name, generation, roster, false);
+        server.config.drained = drained;
+        server
+    };
+    let assessed = |local: &Runtime, rows: &[SecurityReplica], capability, active| {
+        assess(rows, local, capability, false, now).with_activation(active)
+    };
+    let open = |local: &Runtime, rows: &[SecurityReplica]| {
+        assessed(local, rows, v5, Some(now)).raw_finance_ready()
+    };
+
+    let a = server("a", "a1", &[], false);
+    let b = server("b", "b1", &[], false);
+    let plain = vec![row(&a, now), row(&b, now)];
+    assert!(open(&a, &plain));
+    assert!(!assessed(&a, &plain, v5, None).raw_finance_ready());
+    let mut expired = plain.clone();
+    expired.push(row(&server("old", "old1", &[], false), now));
+    expired[2].capabilities.clear();
+    assert!(!open(&a, &expired));
+    expired[2].observed_at = now - Duration::seconds(MAX_AGE_SECS + 1);
+    assert!(open(&a, &expired));
+    for change in 0..7 {
+        let mut rows = plain.clone();
+        match change {
+            0 => rows[1].capabilities.retain(|held| held != v5),
+            1 => rows[1].protocol = 2,
+            2 => {
+                rows.remove(0);
+            }
+            3 => rows[1].observed_at = now + Duration::seconds(6),
+            4 => rows.push(row(&server("b", "b2", &[], false), now)),
+            5 => rows[1].expected_replicas = vec!["a".into(), "b".into()],
+            _ => rows[1].drained = true,
+        }
+        assert!(!open(&a, &rows), "undeclared case {change}");
+    }
+
+    let names = ["a", "b"];
+    let a = server("a", "a1", &names, true);
+    let b = server("b", "b1", &names, true);
+    let listed = vec![row(&a, now), row(&b, now)];
+    assert!(open(&a, &listed));
+    assert!(!assessed(&a, &listed, v5, None).raw_finance_ready());
+    for change in 0..5 {
+        let mut rows = listed.clone();
+        match change {
+            0 => {
+                rows.remove(1);
+            }
+            1 => rows.push(row(&server("b", "b2", &names, true), now)),
+            2 => rows.push(row(&server("c", "c1", &names, true), now)),
+            3 => rows[1].expected_replicas.clear(),
+            _ => rows[1].drained = false,
+        }
+        assert!(!open(&a, &rows), "declared case {change}");
+    }
+    assert!(!open(&server("a", "a1", &names, false), &plain));
+    assert!(!open(&server("a", "a1", &names, true), &plain));
+    assert!(!open(&server("a", "a1", &[], true), &plain));
+
+    let shared = [plain[0].clone(), row(&server("a", "a2", &[], false), now)];
+    let a = server("a", "a1", &[], false);
+    let warning = "missing_or_duplicate_replica:a".to_owned();
+    for (capability, shown) in [(v5, true), (CAPABILITIES[0], false)] {
+        let report = assessed(&a, &shared, capability, Some(now));
+        assert!(report.serving_ready);
+        assert_eq!(report.roster_warnings.contains(&warning), shown);
+    }
+}
+
+#[test]
 fn every_live_generation_must_support_capability_even_with_activation() {
     let now = Utc::now();
     for (name, roster) in [("a", vec!["a"]), ("b", vec!["a"]), ("b", vec!["a", "b"])] {
