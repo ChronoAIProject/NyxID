@@ -7,7 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { workflowMessage, type Section, type WorkflowAction } from "@/hooks/use-workflows";
-import { binding, provenPromises, knownInput, type Candidate, type Inputs, type Need, type Version } from "@/schemas/workspace-contracts";
+import { binding, provenPromises, knownInput, safeWorkflowUrl, type Candidate, type Inputs, type Need, type Version } from "@/schemas/workspace-contracts";
 import { AssistantButton as Button } from "../ui/button";
 import { SectionState } from "./section";
 import { candidateName, isolate, labels, nameOf } from "./words";
@@ -52,11 +52,7 @@ function inputValue(need: Need, raw: string) {
       return /^-?\d+$/.test(value.trim()) && Number.isSafeInteger(number) ? number : undefined;
     }
     case "commit": return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value) ? value : undefined;
-    case "url": {
-      if (!/^https:\/\/[^/\s\\?#]+/i.test(value) || value.length > 2048 || /[\s\\]/.test(value) ||
-          value.split(/[/?#]/)[2]?.includes("@") || !URL.canParse(value)) return undefined;
-      return value;
-    }
+    case "url": return safeWorkflowUrl(value) ? value : undefined;
     default: return value;
   }
 }
@@ -83,14 +79,18 @@ export function StartForm({ version: v, template, submit, field, draft, onEdit, 
   return <form onChange={() => onEdit?.({ start: form.getValues() })} className="space-y-4" onSubmit={event => void start(event)} noValidate>
     <Label className="block space-y-2"><span>{t("Run title (optional)")}</span><Input maxLength={200} {...form.register("title")} /></Label>
     {needs.map((need, i) => {
+      const about = label(need.about || need.name);
+      const split = need.type === "yes_no" ? about.search(/[?？]/) + 1 : 0;
+      const help = split ? about.slice(split).trim() : "";
       const refused = field === "/needs/" + need.name;
       const id = group + i;
       const value = form.watch(`inputs.${i}`) ?? "";
       const invalid = refused || (attempted && (need.required || !!value.trim()) && inputValue(need, value) === undefined);
       const input = { ...form.register(`inputs.${i}`), id, required: need.required, "aria-invalid": invalid,
-        "aria-describedby": invalid ? id + "-error" : undefined };
+        "aria-describedby": [help && id + "-help", invalid && id + "-error"].filter(Boolean).join(" ") || undefined };
       return <div key={need.name} className="space-y-2">
-        <Label htmlFor={id}><bdi>{label(need.about || need.name)}</bdi>{!need.required && <> · {t("Optional")}</>}</Label>
+        <Label htmlFor={id}><bdi>{split ? about.slice(0, split) : about}</bdi>{!need.required && <> · {t("Optional")}</>}</Label>
+        {help && <FieldHelp className="block" id={id + "-help"}>{help}</FieldHelp>}
         {need.type === "choice" || need.type === "yes_no" ? <NativeSelect {...input}>
           <option value="">{t("Choose an option")}</option>
           {need.type === "choice" ? need.choices?.map(c => <option key={c} value={c}>{label(c)}</option>) :
@@ -166,27 +166,49 @@ export function ApproveForm({ version: v, template, people, roster, prepared, su
   const group = useId();
   const [attempted, setAttempted] = useState(!!prepared);
   const available = people.filter(p => p.eligible);
+  const judging = new Set(v.outline.reviewed ? v.outline.states
+    .filter(state => (state.phase ?? state.name) === "Judging").flatMap(state => state.steps) : []);
   const fields = [
-    ...roles.map((role, i) => ({
-      name: ("roles." + i) as `roles.${number}`, title: label(role.name), help: label(role.about),
-      options: available.filter(p => role.person ? p.type === "member" : !p.supports?.includes("commands")),
-    })),
-    ...commands.map((cmd, i) => ({
-      name: ("checks." + i) as `checks.${number}`, title: t("Automated check ({{command}})", { command: cmd }),
-      help: t("Choose an agent allowed to run {{command}}.", { command: cmd }),
-      options: available.filter(p => p.type === "agent" && p.supports?.includes("commands") && p.capabilities?.includes("command:" + cmd)),
-    })),
+    ...roles.map((role, i) => {
+      const steps = v.outline.steps.filter(s => s.role === role.name);
+      const person = role.person || steps.some(s => s.kind === "decide");
+      const judge = steps.some(s => s.kind === "review" && judging.has(s.number));
+      const values = steps.some(s => s.kind === "review" || (s.kind === "work" && s.gives?.some(g => g.required)));
+      return {
+        name: ("roles." + i) as `roles.${number}`, title: label(role.name), help: label(role.about), judge,
+        options: available.filter(p => {
+          if (person) return p.type === "member";
+          if (p.type !== "agent") return !judge;
+          return !p.supports?.includes("commands") && (!values || p.supports?.includes("expected_values"));
+        }),
+        missing: person ? t("No active workspace member is available for this role.")
+          : judge ? t("Choose a connected agent who can return the required values and runs no checks.")
+          : values ? t("Choose a member, a department or a connected agent who can return the required values.")
+          : t("Nobody available for this assignment."),
+      };
+    }),
+    ...commands.map((cmd, i) => {
+      const report = v.outline.steps.some(step => step.kind === "check" && step.run === cmd && step.report);
+      return {
+        name: ("checks." + i) as `checks.${number}`, title: t("Automated check ({{command}})", { command: cmd }), judge: false,
+        help: t("Choose an agent allowed to run {{command}}.", { command: cmd }),
+        options: available.filter(p => p.type === "agent" && p.supports?.includes("commands") &&
+          p.supports.includes("expected_values") && (!report || p.supports.includes("check_reports")) &&
+          p.capabilities?.includes("command:" + cmd)),
+        missing: report ? t("No connected agent can run {{command}} and return values and a report.", { command: cmd })
+          : t("No connected agent can run {{command}} and return values.", { command: cmd }),
+      };
+    }),
   ];
   const assignments = (ids: string[]) => {
     const picked = fields.map((f, i) => f.options.find(p => p.id === ids[i]));
     const errors = picked.map((person, i) => {
       const role = roles[i];
-      const command = commands[i - roles.length];
       if (roster) return;
-      if (!fields[i]!.options.length) {
-        if (command) return t("No shared agent in this workspace can run {{command}}.", { command });
-        return role?.person ? t("No active workspace member is available for this role.") : t("Nobody available for this assignment.");
+      if (fields[i]!.judge && ids[i] && ids.slice(roles.length).includes(ids[i]!)) {
+        return t("The judge cannot run any of the checks.");
       }
+      if (!fields[i]!.options.length) return fields[i]!.missing;
       if (!person) return t("Choose an option");
       const conflicts = role?.never?.filter(other => {
         const q = picked[roles.findIndex(r => r.name === other)];

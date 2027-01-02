@@ -103,7 +103,17 @@ type DepartmentFields = {
   routing: "leader" | "open";
 };
 export const connection = z.object({ computer: z.boolean().optional(), runtime_id: id("rtm"), delivery_state: z.string(), scopes: z.array(z.string()).default([]) });
-const result = z.object({ summary: z.string(), values: z.record(z.string(), z.unknown()).optional() }).nullish();
+const pointText = z.string().optional().catch(undefined);
+const point = z.object({
+  step: pointText, order: z.int().nonnegative().optional().catch(undefined),
+  key: pointText, work_item_id: itemId.optional().catch(undefined), reason: pointText,
+  findings: pointText, cut: z.boolean().optional().catch(undefined), report: pointText, commit: pointText,
+}).catch({});
+const result = z.object({
+  summary: z.string(), values: z.record(z.string(), z.unknown()).optional(),
+  open_points: point.array().optional().catch(undefined), merges: point.array().optional().catch(undefined),
+  partial: z.boolean().optional().catch(undefined), omitted: z.int().nonnegative().optional().catch(undefined),
+}).nullish();
 export const approvalFields = {
   approval_owner: z.string().optional(),
   approval_review: z.union([
@@ -304,7 +314,7 @@ export type Action =
   | { kind: "decide"; ask: string; choice: Decision; assignee?: string }
   | { kind: "resume"; item: string; run: string; revision?: number }
   | { kind: "cancel"; item: string; reason: string; revision?: number }
-  | { kind: "answer"; ask: string; text: string }
+  | { kind: "answer"; ask: string; text: string; note?: string }
   | { kind: "edit_work"; item: string; revision: number; title?: string; goal?: string; acceptance_criteria?: string[]; restart?: boolean }
   | { kind: "set_review"; item: string; revision: number; reviewer: { type: "agent"; id: string } | { type: "me" } | { type: "none" } }
   | { kind: "review"; ask: string; approve: boolean; feedback: string };

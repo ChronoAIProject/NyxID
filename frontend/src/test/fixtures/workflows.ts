@@ -13,11 +13,11 @@ const commit = "0123456789abcdef0123456789abcdef01234567";
 const people: Candidate[] = [
   { ...member, name: "Workspace owner", eligible: true },
   { type: "member", id: id("mem", 2), name: "Project lead", eligible: true },
-  { ...agent(1), name: "Writer", owner: "Workspace owner", ownerId: member.id, eligible: true },
-  { ...agent(2), name: "Editor", owner: "Project lead", ownerId: id("mem", 2), eligible: true },
+  { ...agent(1), supports: ["expected_values"], name: "Writer", owner: "Workspace owner", ownerId: member.id, eligible: true },
+  { ...agent(2), supports: ["expected_values"], name: "Editor", owner: "Project lead", ownerId: id("mem", 2), eligible: true },
   { ...agent(3), name: "Test runner", owner: "Project lead", ownerId: id("mem", 2), eligible: true,
-    supports: ["commands"], capabilities: ["command:test", "command:safe", "command:deployed"] },
-  { ...agent(4), name: "Builder", owner: "Workspace owner", ownerId: member.id, eligible: true },
+    supports: ["commands", "expected_values"], capabilities: ["command:test", "command:safe", "command:deployed"] },
+  { ...agent(4), supports: ["expected_values"], name: "Builder", owner: "Workspace owner", ownerId: member.id, eligible: true },
   { type: "member", id: id("mem", 3), name: "Second reader", eligible: true },
   { type: "department", id: id("dep", 1), name: "Review team", eligible: true },
 ];

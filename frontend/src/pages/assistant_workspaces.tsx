@@ -40,7 +40,7 @@ import { PersonalWorkspaceAgents, WorkspaceShareActions, WorkspaceAgentPicker, W
 import { toast } from "sonner";
 import { LimitHold } from "@/components/assistant/workspace-activity/room";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
-import { Columns3, GitBranch, History, List, Network, ArrowLeft, Bot, Building2, CheckCircle2, ChevronRight, Circle, CircleDashed, CircleDot, Clock3, Layers3, Plus, UserRound } from "lucide-react";
+import { Columns3, GitBranch, History, List, Network, ArrowLeft, Bot, Building2, CheckCircle2, ChevronRight, Circle, CircleAlert, CircleDashed, CircleDot, Clock3, Layers3, Plus, UserRound } from "lucide-react";
 import { RecurringWork, RecurringReview } from "@/components/assistant/workspace-recurring";
 import { AgentSwitch } from "@/components/assistant/workspace-switch";
 import { PeopleRoles } from "@/components/assistant/workspace-roles";
@@ -54,6 +54,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useAppForm } from "@/components/ui/form";
 import { useVisualViewportBounds } from "@/lib/form-viewport";
 import { choiceLabel, words } from "@/components/assistant/workspace-workflows/words";
+import { StoppedItem } from "@/components/assistant/workspace-workflows/stopped";
 import { useDecisionRelease } from "@/hooks/use-workflows";
 import { useFeature } from "@/hooks/use-feature-flag";
 import {
@@ -160,7 +161,7 @@ function label(code: string): string {
 function problem(error: unknown, command?: Command | "new_workspace" | "reviewer") {
   if (error instanceof ApiError) {
     if (command === "answer" && "problems" in error.errorResponse && Array.isArray(error.errorResponse.problems) &&
-        error.errorResponse.problems.some(p => p?.path === "/answer/text")) return translateUi("Check your answer and try again.");
+        error.errorResponse.problems.some(p => p?.path === "/answer/text" || p?.path === "/answer/note")) return translateUi("Check your answer and try again.");
     const limit = workspaceLimit(error.errorResponse.error);
     if (limit) return limit;
     switch (error.errorResponse.error) {
@@ -1193,6 +1194,7 @@ function Detail({ board, id, picker, writable, identity }: { board: Board; id: s
             ? translateUi("The agent couldn’t complete this work") : translateUi("Result")}</h2>
           <WorkspaceText text={item.failure ? failureMessage(item.failure) : item.result!.summary} />
         </section>}
+        {workflows && item.contract?.state === "stopped" && item.result && <StoppedItem item={item} board={board} />}
         <ReportedFacts item={item} />
         {ask && <Feedback question query={selected} />}
         <Section title={translateUi("Questions and reviews")} query={questions} empty={translateUi("No questions yet.")}>
@@ -1239,8 +1241,18 @@ function Detail({ board, id, picker, writable, identity }: { board: Board; id: s
 
 type AskDialog = { open: boolean; onOpen: (value: boolean) => void };
 
-function Ask({ board, question: q, picker, answerable, unknownReview, linked, dialog, itemKey, now, release, template }: {
-  release?: string; template?: boolean; itemKey?: string; now?: number; dialog?: AskDialog; linked?: boolean; unknownReview?: boolean; board: Board; question: Question; picker: Picker; answerable: boolean }) {
+function QuestionText({ text, failed, template }: { text: string; failed?: string[]; template?: boolean }) {
+  return <>
+    {failed?.map((name, index) => <p key={index} className="mb-2 flex items-center gap-2 type-body-strong text-stop [overflow-wrap:anywhere]">
+      <CircleAlert className="size-4 shrink-0" aria-hidden />
+      {translateUi("Check failed: {{name}}", { name: choiceLabel(name, template) })}
+    </p>)}
+    <WorkspaceText text={text} className="type-body [&_p]:whitespace-pre-line [&_li]:whitespace-pre-line" />
+  </>;
+}
+
+function Ask({ board, question: q, picker, answerable, unknownReview, linked, dialog, itemKey, now, release, template, replan, failed }: {
+  release?: string; template?: boolean; replan?: string; failed?: string[]; itemKey?: string; now?: number; dialog?: AskDialog; linked?: boolean; unknownReview?: boolean; board: Board; question: Question; picker: Picker; answerable: boolean }) {
   const { who } = picker;
   const reason = passReason(q.pass_reason);
   const question = template && q.body.text ? words(q.body.text) : q.body.text;
@@ -1272,7 +1284,8 @@ function Ask({ board, question: q, picker, answerable, unknownReview, linked, di
     {q.pass_note && <p className={prose}>{translateUi("Agent note")} · <bdi>{q.pass_note}</bdi></p>}
     {q.body.kind === "decision" && q.body.reason && <p className="type-secondary-emphasis">{stopReason(q.body.reason)}</p>}
     {q.body.kind === "routing" && q.body.unclaimed && <p className="type-secondary-emphasis">{stopReason("unclaimed")}</p>}
-    <WorkspaceText text={question ?? q.body.detail ?? q.body.declined_reason ?? label(q.body.kind)} />
+    {q.body.kind === "question" && question ? <QuestionText text={question} failed={failed} template={template} />
+      : <WorkspaceText text={question ?? q.body.detail ?? q.body.declined_reason ?? label(q.body.kind)} />}
     {q.answer && <>
       <p className={prose}>{[q.answer.verdict && label(q.answer.verdict), q.answer.choice && label(q.answer.choice),
         q.answer.assignee && who(q.answer.assignee)].filter(Boolean).join(" · ")}</p>
@@ -1283,7 +1296,7 @@ function Ask({ board, question: q, picker, answerable, unknownReview, linked, di
     {answerable && q.body.kind === "decision" && !!options?.length && <Change board={board} kind="decide" target={q.id} picker={picker} options={options}
       initialOpen={linked} dialog={dialog} question={[q.body.reason && stopReason(q.body.reason), q.body.detail].filter(Boolean).join("\n")} />}
     {release && <p className="type-body-strong">{translateUi("Continues with {{choice}}", { choice: choiceLabel(release, template) })}</p>}
-    {answerable && q.body.kind === "question" && <Change board={board} kind="answer" target={q.id} choices={q.body.choices} closed={q.body.closed} template={template} release={release} initialOpen={linked} dialog={dialog} question={question} />}
+    {answerable && q.body.kind === "question" && <Change board={board} kind="answer" target={q.id} choices={q.body.choices} closed={q.body.closed} replan={replan} failed={failed} template={template} release={release} initialOpen={linked} dialog={dialog} question={question} />}
     {answerable && !unknownReview && q.body.kind === "review" && <div className="flex flex-wrap gap-2">
       <Change board={board} kind="accept" target={q.id} />
       <Change board={board} kind="revise" target={q.id} />
@@ -1350,10 +1363,10 @@ function decisionLabel(choice: Decision) {
   return label(choice);
 }
 
-function Change({ board, kind, item, target = "", picker: directory, choices = [], closed, release, template, options = [], restart, current, working, initialOpen, question, dialog }: {
+function Change({ board, kind, item, target = "", picker: directory, choices = [], closed, release, template, replan, failed, options = [], restart, current, working, initialOpen, question, dialog }: {
   dialog?: AskDialog;
   initialOpen?: boolean; question?: string; item?: Item;
-  board: Board; kind: Command; target?: string; picker?: Picker; choices?: string[]; closed?: boolean; release?: string; template?: boolean;
+  board: Board; kind: Command; target?: string; picker?: Picker; choices?: string[]; closed?: boolean; release?: string; template?: boolean; replan?: string; failed?: string[];
   options?: Decision[]; restart?: boolean; current?: Actor | null; working?: boolean;
 }) {
   const navigate = useNavigate();
@@ -1369,7 +1382,7 @@ function Change({ board, kind, item, target = "", picker: directory, choices = [
   const [checks, setChecks] = useState(0);
   const submit = useWorkspaceChange(board, { onWorkChanged: directory?.onWorkChanged });
   const formId = useId();
-  const form = useAppForm({ defaultValues: { title: "", text: "", assignee: "", choice: "" } });
+  const form = useAppForm({ defaultValues: { title: "", text: "", assignee: "", choice: "", note: "" } });
   const requested = form.watch("choice");
   const choice = options.find((v) => v === requested);
   const pick = kind === "create" || kind === "assign" || kind === "route" || choice === "reassign";
@@ -1391,7 +1404,9 @@ function Change({ board, kind, item, target = "", picker: directory, choices = [
   const selected = agent ?? department;
   const missing = pick && !!assignee && !selected;
   const reply = form.watch("text");
-  const blocked = (closed && (!reply || !choices.includes(reply))) || checks > 0 || missing || (pick && kind !== "create" && !selected) || (kind === "decide" && !choice)
+  const planning = kind === "answer" && closed && replan && reply === replan;
+  const tooLong = planning && Array.from(form.watch("note")).length > 2000;
+  const blocked = tooLong || (closed && (!reply || !choices.includes(reply))) || checks > 0 || missing || (pick && kind !== "create" && !selected) || (kind === "decide" && !choice)
     || (startingAgent && !agent);
   const title = {
     start: restart ? translateUi("Start again") : translateUi("Start work"),
@@ -1416,7 +1431,9 @@ function Change({ board, kind, item, target = "", picker: directory, choices = [
       case "decide": action = { kind, ask: target, choice: choice!, assignee: selected?.id }; break;
       case "create": action = { kind, title: values.title.trim(), goal: text, assignee: selected?.id }; break;
       case "cancel": action = { kind, item: target, reason: text, revision }; break;
-      case "answer": action = { kind, ask: target, text }; break;
+      case "answer":
+        action = { kind, ask: target, text, ...(planning && values.note.trim() ? { note: values.note } : {}) };
+        break;
       default: action = { kind: "review", ask: target, approve: kind === "accept", feedback: text };
     }
     submit.mutate(action, { onError: (error) => {
@@ -1447,7 +1464,7 @@ function Change({ board, kind, item, target = "", picker: directory, choices = [
         </DialogHeader>
         {question && <DialogBody role="region" tabIndex={0} aria-label={translateUi("Question")}
           className="max-h-[61dvh] flex-none border-b border-hairline pb-3 pr-2">
-          <WorkspaceText text={question} />
+          {kind === "answer" ? <QuestionText text={question} failed={failed} template={template} /> : <WorkspaceText text={question} />}
         </DialogBody>}
         {pick && picker && !agents.length && !departments.length && !picker.agents.hasNextPage &&
           !picker.agents.isPending && !picker.agents.isError && <div className="min-h-0 space-y-2 overflow-y-auto rounded-lg bg-overlay p-3">
@@ -1515,6 +1532,11 @@ function Change({ board, kind, item, target = "", picker: directory, choices = [
                   className="h-auto whitespace-pre-wrap [overflow-wrap:anywhere]" aria-pressed={reply === option}
                   onClick={() => form.setValue("text", option)}><bdi>{template ? words(option) : option}</bdi></Button>)}</div>
             </fieldset>}
+            {planning && <Label className="block space-y-2">
+              <span>{translateUi("Note to the planner")} · {translateUi("Optional")}</span>
+              <Textarea {...form.register("note")} aria-invalid={!!tooLong} aria-describedby={formId + "-note"} />
+              <span id={formId + "-note"} className={tooLong ? "text-stop" : undefined}>{translateUi("Use up to 2,000 characters.")}</span>
+            </Label>}
             {!closed && <Label className="block space-y-2"><span>{field}</span>
               <Textarea required={kind !== "accept"} maxLength={kind === "cancel" ? 2000 : 20000} {...form.register("text")} />
             </Label>}
