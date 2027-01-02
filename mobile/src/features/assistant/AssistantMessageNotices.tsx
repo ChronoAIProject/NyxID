@@ -9,6 +9,7 @@ import { FirstLineIcon } from "../../components/workspace/FirstLineIcon";
 import { useTheme } from "../../theme/ThemeContext";
 import { TOUCH_TARGET, fonts } from "../../theme/designTokens";
 import type { AssistantMessage } from "./assistantTypes";
+import { provenHarmless } from "./assistantState";
 import {
   diagnosticId,
   formatCapacityWait,
@@ -78,7 +79,7 @@ export function AssistantMessageNotices({
             maxFontSizeMultiplier={1.4}
             style={[styles.errorText, { color: colors.danger }]}
           >
-            {storedError(message.error_code, detail?.capacity_wait_ms, message.recovery?.status)}
+            {storedError(message.error_code, detail?.capacity_wait_ms, provenHarmless(message))}
           </Label>
         </View>
       ) : null}

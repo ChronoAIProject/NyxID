@@ -330,6 +330,27 @@ test("2345 unknown CMA kind stays generic instead of claiming an agent is ready"
 });
 
 
+test("an unknown outcome warns on the phone unless the server proves that nothing changed", () => {
+  const show = (actionOutcome: unknown) => {
+    const x = setup("./AssistantMessageNotices.tsx", "AssistantMessageNotices", {
+      message: messageSchema.parse({
+        id: "a", seq: 2, turn_id: "t", role: "assistant", text: "", status: "failed", error_code: "outcome_unknown", created_at: at,
+        recovery: { status: "available", reason: "available", text: "Original", attachments: [] },
+        action_outcome: actionOutcome,
+      }),
+      onOpenBilling: () => {},
+    });
+    const text = x.text();
+    x.h.unmount();
+    return text;
+  };
+  const outcome = { summary: "", complete: true, actions: [], retry_warning: null };
+  assert.match(show(outcome), /could not complete this turn/);
+  assert.match(show({ ...outcome, retry_warning: "This request already sent the mail." }), /may have taken effect/);
+  assert.match(show({ ...outcome, complete: false }), /may have taken effect/);
+  assert.match(show(undefined), /may have taken effect/);
+});
+
 test("model approval failure renders settings guidance rather than a generic failure", () => {
   const message = messageSchema.parse({ id: "approval-refusal", seq: 2, turn_id: "turn", role: "assistant",
     text: "Review Approval settings. https://example.test/approvals/settings", status: "failed",

@@ -105,6 +105,15 @@ export function acknowledgementDecisionLabel(
     : translateApp("{{status}} by {{by}}", { status: status, by: by});
 }
 
+/** The server's record proves that the failed reply changed nothing. */
+export function provenHarmless(reply: AssistantMessage): boolean {
+  return (
+    reply.recovery?.status === "available" &&
+    reply.action_outcome?.complete === true &&
+    !reply.action_outcome.retry_warning
+  );
+}
+
 export function retryInput(
   history: AssistantHistory | undefined,
   reply: AssistantMessage,
@@ -115,11 +124,12 @@ export function retryInput(
     reply.error_code === "cancelled"
   )
     return undefined;
+  if (reply.error_code === "outcome_unknown" && !provenHarmless(reply))
+    return undefined;
   if (reply.recovery)
     return reply.recovery.status === "available"
       ? (reply.recovery.text ?? undefined)
       : undefined;
-  if (reply.error_code === "outcome_unknown") return undefined;
   return history?.messages.find(
     (message) =>
       message.turn_id === reply.turn_id &&

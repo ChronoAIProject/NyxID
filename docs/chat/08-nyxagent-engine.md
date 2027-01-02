@@ -240,9 +240,10 @@ unavailable or stale read offers a non-executing status check and request review
 History, focused recovery and admission refresh open decisions before
 assessing the same evidence, including earlier replies in a retry chain.
 A call that requested a decision can run in another turn. Only a confirmed
-completion resolves its effect. On mobile, an explicit recovery decision
-controls Retry even for `outcome_unknown`. Without that decision the phone
-keeps the warning and withholds Retry for this error.
+completion resolves its effect. For `outcome_unknown` the phone drops its
+warning and offers Retry only when the decision is `available` and
+`action_outcome` is complete without a `retry_warning`. Otherwise, also
+without these fields, it keeps the warning and withholds Retry.
 
 Admission rechecks the evidence in its claim transaction and consumes the
 failed reply once. It restores only original, still-bound uploads. Missing or

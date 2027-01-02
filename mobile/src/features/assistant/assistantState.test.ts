@@ -7,6 +7,7 @@ import {
   acknowledgementDecisionLabel,
   mergeAssistantHistory,
   needsClientContinuation,
+  provenHarmless,
   retryInput,
 } from "./assistantState";
 import {
@@ -191,11 +192,20 @@ test("an unknown outcome respects the server retry decision", () => {
     status: "failed" as const,
     error_code: "outcome_unknown",
     recovery: { status: "available" as const, reason: "available", text: "Original", attachments: [] },
+    action_outcome: { complete: true, retry_warning: null },
   };
+  assert.equal(provenHarmless(failed), true);
   assert.equal(retryInput(undefined, failed), "Original");
-  assert.equal(retryInput(history([1]), {
-    ...failed, recovery: { ...failed.recovery, status: "review" },
-  }), undefined);
+  for (const reply of [
+    { ...failed, recovery: { ...failed.recovery, status: "review" as const } },
+    // A completed change: the server allows Retry and still names what was done.
+    { ...failed, action_outcome: { complete: true, retry_warning: "This request already sent the mail." } },
+    { ...failed, action_outcome: { complete: false, retry_warning: null } },
+    { ...failed, action_outcome: undefined },
+  ]) {
+    assert.equal(provenHarmless(reply), false);
+    assert.equal(retryInput(history([1]), reply), undefined);
+  }
 });
 
 test("server-owned specialist, automation, and trigger confirmations never duplicate a continuation", () => {
