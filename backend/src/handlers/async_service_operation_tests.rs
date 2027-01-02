@@ -3030,6 +3030,118 @@ async fn cma_creation_tracks_the_same_operation_across_caller_service_saves() {
     }
 }
 
+#[tokio::test]
+async fn sandbox_page_approves_the_held_creation_in_the_owner_session() {
+    use crate::{
+        models::{downstream_service, oauth_client},
+        services::{consent_service, feature_flag_service as flags, token_service},
+    };
+    use axum::http::{Request, header};
+    use tower::ServiceExt;
+    let a = Box::pin(cma_fixture()).await;
+    let db = &a.f.state.db;
+    let owner = &a.f.owner;
+    flags::set_platform_override(
+        db,
+        flags::ASSISTANT_CMA_SANDBOXES_FLAG_KEY,
+        &flags::FlagTarget::User(a.f.owner.clone()),
+        true,
+        owner,
+    )
+    .await
+    .unwrap();
+    let catalog = db
+        .collection::<bson::Document>(downstream_service::COLLECTION_NAME)
+        .find_one_and_update(
+            doc! {"slug":"cma"},
+            doc! {"$set":{"identity_include_principal":true}},
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let mut ids = Vec::new();
+    for slug in ["model", "tools"] {
+        ids.push(connected(db, owner, slug, "https://example.com").await);
+    }
+    ids.sort();
+    Box::pin(waiting_creation(&a)).await;
+    let client = create_caller_app(&a).await;
+    assign_caller_service(&a, &client, catalog.get_str("_id").unwrap()).await;
+    db.collection::<bson::Document>(oauth_client::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&client},
+            doc! {"$set":{"client_key_renewal_enabled":true}},
+        )
+        .await
+        .unwrap();
+    Box::pin(async_operations::sweep(&a.f.state)).await.unwrap();
+    let history = a.history().await;
+    let requirement = &history["cma_operations"][0]["setup_requirement"];
+    assert_eq!(requirement["kind"], "cma_consent");
+    let id = requirement["sandbox_id"].as_str().unwrap();
+    let generation = requirement["generation"].as_i64().unwrap();
+    let session = token_service::create_session(db, owner, None, None)
+        .await
+        .unwrap();
+    let origin = url::Url::parse(&a.f.state.config.frontend_url)
+        .unwrap()
+        .origin()
+        .ascii_serialization();
+    let (public, private) = crate::routes::build_router_with_state(a.f.state.clone());
+    let router: Router = public.merge(private).with_state(a.f.state.clone());
+    let request = |body: Value| {
+        Request::post(format!("/api/v1/assistant/nyxagent/sandboxes/{id}/consent"))
+            .header(header::ORIGIN, origin.as_str())
+            .header(
+                header::COOKIE,
+                format!("nyx_session={}", session.session_token),
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let response = Box::pin(
+        router
+            .clone()
+            .oneshot(request(json!({"generation":generation}))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let bytes = axum::body::to_bytes(response.into_body(), 100_000)
+        .await
+        .unwrap();
+    let review: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(review["services"].as_array().unwrap().len(), 2);
+    assert!(review["review"].is_string());
+    assert_eq!(review["scopes"], "email openid profile proxy roles");
+    for (service, expected) in review["services"].as_array().unwrap().iter().zip(&ids) {
+        assert_eq!(service["id"].as_str(), Some(expected.as_str()));
+        assert_eq!(service["preselected"], true);
+    }
+    assert!(
+        consent_service::check_consent(db, owner, &client, "")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let response = Box::pin(router.oneshot(request(
+        json!({"generation":generation,"review":review["review"]}),
+    )))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let grant = consent_service::check_consent(db, owner, &client, "")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(grant.allowed_service_ids, Some(ids));
+    assert_eq!(a.watch().await.operation_id.as_deref(), Some("lifecycle-1"));
+    assert_eq!(a.mutations.load(Ordering::SeqCst), 1);
+    db.drop().await.unwrap();
+}
+
 async fn register_consent_app(db: &mongodb::Database) {
     crate::services::security_readiness_service::ready_test_replica(db).await;
     let catalog = db
