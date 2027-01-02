@@ -1437,6 +1437,14 @@ impl McpAuthContext {
             && self.allow_all_nodes
     }
 
+    fn calling_app(&self) -> Option<&str> {
+        crate::services::catalog_app_access::calling_app(
+            &self.auth_method,
+            self.oauth_client_id.as_deref(),
+            self.acting_client_id.as_deref(),
+        )
+    }
+
     fn approval_requester_type(&self) -> Option<&'static str> {
         match &self.auth_method {
             AuthMethod::ApiKey => Some("api_key"),
@@ -2179,6 +2187,7 @@ fn mcp_service_scope(auth: &McpAuthContext) -> mcp_service::ServiceScope<'_> {
         auth.allow_all_services,
         auth.allowed_service_ids.as_slice(),
     )
+    .with_app(auth.calling_app())
 }
 
 #[cfg(test)]
@@ -2275,7 +2284,7 @@ pub(super) async fn assert_oauth_service_scope(
     assert_eq!(auth.allowed_service_ids, expected_ids);
     assert!(matches!(
         mcp_service_scope(&auth),
-        mcp_service::ServiceScope::Allowed(ids) if ids == expected_ids
+        mcp_service::ServiceScope::App {selection:Some(ids), client} if ids == expected_ids && Some(client)==auth.oauth_client_id.as_deref()
     ));
 }
 
@@ -5549,6 +5558,7 @@ fn mcp_exec_context<'a>(auth: &'a McpAuthContext) -> mcp_service::McpExecContext
     );
     restrictions.oauth_lineage = auth.oauth_lineage.clone();
     mcp_service::McpExecContext {
+        calling_app: auth.calling_app(),
         principal: Box::new(
             crate::services::identity_service::PrincipalClaims::authenticated(
                 &auth.auth_method,
@@ -5928,6 +5938,14 @@ async fn wait_for_mcp_approval(
         target.is_auto_connected,
         auth.api_key_id.as_deref(),
         &approval_request.approval_mode,
+    )
+    .await
+    .map_err(|error| approval_wait_error("", error))?;
+    crate::services::catalog_app_access::recheck_after_approval(
+        &state.db,
+        &auth.user_id,
+        &target.service_id,
+        auth.calling_app(),
     )
     .await
     .map_err(|error| approval_wait_error("", error))?;
@@ -15812,3 +15830,7 @@ mod image_publication_tests;
 #[cfg(test)]
 #[path = "mcp_service_tool_outcome_tests.rs"]
 pub(crate) mod service_tool_outcome_tests;
+
+#[cfg(test)]
+#[path = "catalog_app_access_tests.rs"]
+mod catalog_app_access_tests;

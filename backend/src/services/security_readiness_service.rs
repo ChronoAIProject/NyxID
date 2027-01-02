@@ -188,6 +188,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::guild::CARD_READINESS,
     super::guild::REPLAY_READINESS,
     super::guild::MULTI_SHARE_READINESS,
+    super::catalog_app_access::READINESS,
     super::assistant_workspaces::setup::READINESS,
     super::assistant_workspaces::setup::COMPUTER_READY,
     super::assistant_workspaces::setup::plans::READY,

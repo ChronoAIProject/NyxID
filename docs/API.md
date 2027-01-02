@@ -1809,6 +1809,11 @@ curl "http://localhost:3001/api/v1/services?category=connection" \
 
 #### POST /api/v1/services
 
+Only administrators can configure [app access](SECURITY.md#app-access-to-private-services)
+on private catalog rows. Both create and update accept `app_access` and
+`refused_app_ids`. An app access setting and a platform key cannot coexist,
+including a disabled key. Clear the setting and refusals before making a row public.
+
 Register a new downstream service. The credential is encrypted with AES-256-GCM before storage.
 
 Set `service_type` to `"http"` for the existing HTTP/API flow or `"ssh"` for first-class SSH services. HTTP services use `base_url`, `auth_type`, and optional spec URLs; SSH services use an embedded `ssh_config` object instead.
@@ -1821,6 +1826,8 @@ When `auth_type` (or `auth_method`) is set to `"oidc"`, NyxID automatically prov
 
 | Field              | Type   | Required | Description                                                                           |
 |--------------------|--------|----------|---------------------------------------------------------------------------------------|
+| `app_access` | string | No | `people_choose` or `closed`. Omit for the original rules. |
+| `refused_app_ids` | string[] | No | Up to 50 active OAuth client IDs. Defaults to empty. Applies only with `app_access`. |
 | `name`             | string | Yes      | Service display name (max 200 chars)                                                  |
 | `slug`             | string | No       | URL-safe identifier (max 100 chars, unique). Auto-derived from `name` if omitted.     |
 | `description`      | string | No       | Service description                                                                   |
@@ -2030,6 +2037,10 @@ Service reads include the optional `identity_token_issuer`, `available_issuers`
 starts with the recommended issuer.
 Use `nyxid service update <catalog-id> --identity-token-issuer <issuer>` or
 `--clear-identity-token-issuer` to edit the catalog setting.
+
+Omit `app_access` and `refused_app_ids` to preserve them. Administrators can
+set `app_access` to `people_choose` or `closed`, or send `null` to remove it.
+Send `[]` to clear refused apps. Removing the setting leaves saved answers intact.
 
 Update a downstream service. Only the provided fields are updated (partial update). HTTP services accept the existing `base_url`, docs, and identity propagation fields; SSH services accept a replacement `ssh_config` object. If the service is an OIDC service and `base_url` is changed, the default redirect URI on the associated OAuth client is automatically updated.
 
@@ -2669,6 +2680,7 @@ Contract guarantees for `contract_version: "1.0"`:
 - `is_generic_proxy: true` means the service exposes only NyxID's generic HTTP request operation. It is not a declared OpenAPI operation and must not be admitted as one.
 - Only currently executable operations are in `services`. Credential-unavailable services are counted in diagnostics but omitted. Service and node scope restrictions are applied before publication.
 - `service_scope_restricted` and `node_scope_restricted` report that caller scope is active. `node_scope_exclusions_present` may explain an omission only after service authorization has established that the service is caller-visible; it is a boolean and never enumerates excluded nodes or services. Diagnostics never include excluded-resource counts, IDs, node topology, credential material, tokens, or internal routing details.
+- [App access](SECURITY.md#app-access-to-private-services) filters private services before publication. Both MCP tool discovery and invocation check the acting app and its token selection.
 - REST `/mcp/config` and stateless MCP `tools/list` use the same scoped catalog loader, including auto-connected service expansion. Assistant chat keys discover services before acknowledgement on both surfaces; platform grants and account acknowledgement gate execution, not discovery. MCP adds its protocol-specific account/meta-tools separately. Stateful MCP sessions may show only the subset activated for that session.
 - Service selection applies authority before same-slug collision resolution. Organization specialist catalogs contain only connections from the bound organization that the live member ACL permits; an ungranted row may be listed with `chat_access: acknowledgement_required` and is then handled by the existing service gate. `nyx__list_connected_services` rows for user services include `owner_kind` (`personal` or `organization`), and `nyx__search_tools` accepts an exact connection ID query and includes `service_id` in each full service match.
 
@@ -4805,9 +4817,15 @@ checks leave the connection available for retry. See
 
 #### ANY /api/v1/proxy/{service_id}/{*path}
 
-Forward any HTTP request to a registered downstream service. NyxID resolves the service, verifies the user has an active connection, decrypts the appropriate credential, and injects it into the outbound request using the configured auth method.
+NyxID resolves the target and checks the caller's authority before forwarding the request.
+Services that require personal credentials need an active connection. An eligible
+catalog service can also handle requests directly with its configured authentication.
+Provider services cannot be proxied.
 
-**Connection enforcement:** An active `UserServiceConnection` is always required before proxying. For `connection` category services, the per-user encrypted credential is used. For `internal` category services, the service-level master credential is used. `provider` services are not proxyable.
+[App access](SECURITY.md#app-access-to-private-services) applies to both paths.
+A restricted token must include the connection ID for a personal connection or
+the catalog ID for a direct request. Approval cannot replace a missing service
+grant or an app decision.
 
 **Path validation:** Proxy paths allow colons in path segments and percent-encoded valid UTF-8 text, and reject raw or nested percent-encoded traversal (`.`, `..`), `//`, `%2f`, backslashes, `?`, `#`, NUL/control characters, invalid UTF-8 sequences, and scheme/host injection (see [Path Traversal Prevention](SECURITY.md#path-traversal-prevention)).
 

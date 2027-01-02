@@ -32,6 +32,24 @@ fn revocation_version(row: Option<&bson::Document>) -> AppResult<String> {
     }
 }
 
+fn review_version(fence: Option<&bson::Document>, consent: Option<&Consent>) -> AppResult<String> {
+    let version = revocation_version(fence)?;
+    let Some(grant) = consent.filter(|grant| !grant.service_answers.is_empty()) else {
+        return Ok(version);
+    };
+    let versions: Vec<_> = grant
+        .service_answers
+        .iter()
+        .map(|answer| (&answer.catalog_service_id, &answer.version))
+        .collect();
+    let answers =
+        serde_json::to_string(&versions).map_err(|error| AppError::Internal(error.to_string()))?;
+    Ok(format!(
+        "{version}:{}",
+        crate::crypto::token::hash_token(&answers)
+    ))
+}
+
 pub async fn consent_request_fence(
     db: &mongodb::Database,
     user_id: &str,
@@ -41,7 +59,8 @@ pub async fn consent_request_fence(
         .collection::<bson::Document>(REVOCATION_FENCES)
         .find_one(doc! {"_id":format!("{user_id}:{client_id}")})
         .await?;
-    revocation_version(row.as_ref())
+    let consent = check_consent(db, user_id, client_id, "").await?;
+    review_version(row.as_ref(), consent.as_ref())
 }
 
 /// Grant consent for a user to a client with specific scopes.
@@ -156,6 +175,7 @@ pub async fn grant_consent_with_machine(
                     None,
                     machine,
                     regranted,
+                    None,
                     session,
                 )
                 .await
@@ -204,10 +224,19 @@ pub async fn grant_consent_union_with_machine(
                     .find_one(doc! {"_id": format!("{user_id}:{client_id}")})
                     .session(&mut *session)
                     .await?;
+                let live_existing = existing.as_ref().filter(|consent| {
+                    consent
+                        .expires_at
+                        .is_none_or(|expires_at| expires_at > Utc::now())
+                });
                 if let Some(expected) = consent_request_fence.as_deref() {
-                    if revocation_version(revocation_fence.as_ref())? != expected {
+                    if review_version(revocation_fence.as_ref(), live_existing)? != expected {
                         return Err(grant_changed());
                     }
+                } else if consent_request_iat.is_some()
+                    && live_existing.is_some_and(|c| !c.service_answers.is_empty())
+                {
+                    return Err(grant_changed());
                 } else if let Some(request_iat) = consent_request_iat
                     && let Some(fence) = revocation_fence.as_ref()
                 {
@@ -220,11 +249,6 @@ pub async fn grant_consent_union_with_machine(
                         return Err(grant_changed());
                     }
                 }
-                let live_existing = existing.as_ref().filter(|consent| {
-                    consent
-                        .expires_at
-                        .is_none_or(|expires_at| expires_at > Utc::now())
-                });
                 let merged_scopes = live_existing
                     .as_ref()
                     .map(|consent| {
@@ -262,6 +286,7 @@ pub async fn grant_consent_union_with_machine(
                     merged_expires_at,
                     machine.as_ref(),
                     existing.is_none() && revocation_fence.is_some(),
+                    None,
                     session,
                 )
                 .await
@@ -285,20 +310,24 @@ async fn write_consent_in_session(
     expires_at: Option<chrono::DateTime<Utc>>,
     machine: Option<&super::machine_oauth_consent_service::MachineConsentApproval>,
     regranted: bool,
+    answer: Option<(&str, bool)>,
     session: &mut mongodb::ClientSession,
 ) -> AppResult<Consent> {
     let normalized_scopes = normalize_scope_string(scopes);
     let normalized_allowed_service_ids = allowed_service_ids.map(|ids| normalize_service_ids(&ids));
-    if let Some(existing) = existing
-        && effective_authority_equal(
-            existing,
-            &normalized_scopes,
-            allow_all_services,
-            normalized_allowed_service_ids.as_ref(),
-            expires_at,
-        )
-        && machine.is_none()
-    {
+    let now = Utc::now();
+    let live = existing.filter(|grant| grant.expires_at.is_none_or(|at| at > now));
+    let unchanged = machine.is_none()
+        && live.is_some_and(|grant| {
+            effective_authority_equal(
+                grant,
+                &normalized_scopes,
+                allow_all_services,
+                normalized_allowed_service_ids.as_ref(),
+                expires_at,
+            )
+        });
+    if let Some(existing) = existing.filter(|_| unchanged && answer.is_none()) {
         if db
             .collection::<Consent>(CONSENTS)
             .find_one(version_filter(existing))
@@ -315,48 +344,48 @@ async fn write_consent_in_session(
         );
         return Ok(existing.clone());
     }
-    let pure_broadening = existing.is_some_and(|current| {
-        let old_scopes = normalize_scope_set(&current.scopes);
-        let new_scopes = normalize_scope_set(&normalized_scopes);
-        let old_services = normalize_service_set(current.allowed_service_ids.as_deref());
-        let new_services = normalize_service_set(normalized_allowed_service_ids.as_deref());
-        let expiry_broadened = match (current.expires_at, expires_at) {
-            (None, None) | (Some(_), None) => true,
-            (Some(previous), Some(next)) => next >= previous,
-            (None, Some(_)) => false,
-        };
-        expiry_broadened
-            && current.expires_at.is_none_or(|expiry| expiry > Utc::now())
-            && machine.is_none()
-            && new_scopes.is_superset(&old_scopes)
-            && (allow_all_services
-                || (!current.allow_all_services && new_services.is_superset(&old_services)))
-            && !effective_authority_equal(
-                current,
-                &normalized_scopes,
-                allow_all_services,
-                normalized_allowed_service_ids.as_ref(),
-                expires_at,
-            )
-    });
+    let mut service_answers = live
+        .map(|grant| grant.service_answers.clone())
+        .unwrap_or_default();
+    if let Some((catalog_service_id, allowed)) = answer {
+        service_answers.retain(|previous| previous.catalog_service_id != catalog_service_id);
+        service_answers.push(crate::models::consent::ServiceAnswer {
+            catalog_service_id: catalog_service_id.into(),
+            allowed,
+            version: Uuid::new_v4().to_string(),
+            answered_at: now,
+        });
+    }
+    let pure_broadening = !unchanged
+        && live.is_some_and(|current| {
+            let old_scopes = normalize_scope_set(&current.scopes);
+            let new_scopes = normalize_scope_set(&normalized_scopes);
+            let old_services = normalize_service_set(current.allowed_service_ids.as_deref());
+            let new_services = normalize_service_set(normalized_allowed_service_ids.as_deref());
+            let expiry_broadened = match (current.expires_at, expires_at) {
+                (None, None) | (Some(_), None) => true,
+                (Some(previous), Some(next)) => next >= previous,
+                (None, Some(_)) => false,
+            };
+            expiry_broadened
+                && machine.is_none()
+                && new_scopes.is_superset(&old_scopes)
+                && (allow_all_services
+                    || (!current.allow_all_services && new_services.is_superset(&old_services)))
+        });
     let outcome = if existing.is_none() {
         if regranted { "regranted" } else { "created" }
-    } else if machine.is_some()
-        || existing.is_some_and(|current| {
-            current
-                .expires_at
-                .is_some_and(|expiry| expiry <= Utc::now())
-        })
-    {
+    } else if machine.is_some() || live.is_none() {
         "regranted"
+    } else if unchanged {
+        "answer_changed"
     } else if pure_broadening {
         "broadened"
-    } else if existing.is_some() {
-        "narrowed"
     } else {
-        "created"
+        "narrowed"
     };
-    let revision = if pure_broadening {
+    let preserve_authority = unchanged || pure_broadening;
+    let revision = if preserve_authority {
         existing.and_then(|consent| consent.revision.clone())
     } else {
         Some(Uuid::new_v4().to_string())
@@ -370,17 +399,22 @@ async fn write_consent_in_session(
         scopes: normalized_scopes,
         revision,
         write_version: Some(Uuid::new_v4().to_string()),
-        reviewed_redirect_hash: None,
-        issuance_fence: pure_broadening
+        reviewed_redirect_hash: existing
+            .filter(|_| unchanged)
+            .and_then(|grant| grant.reviewed_redirect_hash.clone()),
+        issuance_fence: preserve_authority
             .then(|| existing.and_then(|consent| consent.issuance_fence.clone()))
             .flatten(),
         allow_all_services,
         allowed_service_ids: normalized_allowed_service_ids,
+        service_answers,
         // Keep the legacy-refresh upgrade cutoff anchored to the broadening
         // event. Bound tokens remain valid because their revision and
         // issuance fence are preserved, while unbound legacy rows created
         // before this new authority cannot acquire it on a later refresh.
-        granted_at: Utc::now(),
+        granted_at: existing
+            .filter(|_| unchanged)
+            .map_or(now, |grant| grant.granted_at),
         expires_at,
     };
     if let Some(existing) = existing {
@@ -398,7 +432,7 @@ async fn write_consent_in_session(
             .session(&mut *session)
             .await?;
     }
-    if !pure_broadening {
+    if !preserve_authority {
         if existing.is_some() {
             identity::emit(
                 db,
@@ -762,6 +796,7 @@ pub async fn replace_incremental_consent_with_machine(
                     existing.expires_at,
                     machine,
                     false,
+                    None,
                     session,
                 )
                 .await
@@ -1168,6 +1203,151 @@ mod tests {
     use crate::models::oauth_client::{COLLECTION_NAME as OAUTH_CLIENTS, OauthClient};
     use crate::test_utils::*;
     use chrono::Duration;
+
+    #[test]
+    fn catalog_app_access_preserves_legacy_bson_bytes() {
+        let mut row = bson::to_document(&test_auto_connected_catalog_service()).unwrap();
+        row.remove("app_access");
+        row.remove("refused_app_ids");
+        let stored: crate::models::downstream_service::DownstreamService =
+            bson::from_document(row.clone()).unwrap();
+        assert_eq!(bson::to_vec(&stored).unwrap(), bson::to_vec(&row).unwrap());
+        let grant = doc! {"_id":"grant","user_id":"person","client_id":"app","scopes":"openid",
+        "revision":"revision","write_version":"first","issuance_fence":null,"allow_all_services":true,
+        "granted_at":bson::DateTime::now(),"expires_at":null};
+        let stored: Consent = bson::from_document(grant.clone()).unwrap();
+        assert_eq!(
+            bson::to_vec(&stored).unwrap(),
+            bson::to_vec(&grant).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_app_access_keeps_answers_on_replacement_but_discards_them_on_expiry() {
+        let db = connect_transaction_test_database("catalog_consent").await;
+        insert_catalog_app(&db, "person", "app", Some(("row", true))).await;
+        let rows = db.collection::<bson::Document>(CONSENTS);
+        let initial = rows.find_one(doc! {}).await.unwrap().unwrap();
+        let grant = grant_consent_union_with_machine(
+            &db,
+            "person",
+            "app",
+            "profile",
+            false,
+            Some(vec![]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let next = replace_incremental_consent(&db, &grant, "openid profile proxy email", vec![])
+            .await
+            .unwrap();
+        assert_eq!(next.revision, grant.revision);
+        let after = rows.find_one(doc! {}).await.unwrap().unwrap();
+        assert_eq!(after.get("service_answers"), initial.get("service_answers"));
+        rows.update_one(
+            doc! {},
+            doc! {"$set":{"expires_at":bson::DateTime::from_millis(1)}},
+        )
+        .await
+        .unwrap();
+        let renewed = grant_consent_with_services(&db, "person", "app", "openid", None)
+            .await
+            .unwrap();
+        assert_ne!(renewed.revision, next.revision);
+        assert!(
+            !rows
+                .find_one(doc! {})
+                .await
+                .unwrap()
+                .unwrap()
+                .contains_key("service_answers")
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_app_access_answer_alone_advances_versions_and_keeps_authority() {
+        let db = connect_transaction_test_database("answer_only").await;
+        insert_catalog_app(&db, "person", "app", Some(("row", true))).await;
+        let mut current = check_consent(&db, "person", "app", "openid")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut session = db.client().start_session().await.unwrap();
+        for allowed in [false, true] {
+            session.start_transaction().await.unwrap();
+            let updated = write_consent_in_session(
+                &db,
+                "person",
+                "app",
+                Some(&current),
+                &current.scopes,
+                true,
+                None,
+                None,
+                None,
+                false,
+                Some(("row", allowed)),
+                &mut session,
+            )
+            .await
+            .unwrap();
+            session.commit_transaction().await.unwrap();
+            assert_eq!(updated.revision, current.revision);
+            assert_ne!(updated.write_version, current.write_version);
+            assert_eq!(updated.service_answers.len(), 1);
+            assert_eq!(updated.service_answers[0].allowed, allowed);
+            assert_ne!(
+                updated.service_answers[0].version,
+                current.service_answers[0].version
+            );
+            assert_ne!(
+                fingerprint(&updated).unwrap(),
+                fingerprint(&current).unwrap()
+            );
+            assert!(
+                replace_incremental_consent(&db, &current, "openid proxy email", vec![])
+                    .await
+                    .is_err()
+            );
+            current = updated;
+        }
+        let stored = check_consent(&db, "person", "app", "openid")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.service_answers[0].version,
+            current.service_answers[0].version
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_app_access_answer_only_change_invalidates_pending_writes_and_browser_decisions()
+     {
+        let db = connect_transaction_test_database("catalog_consent_cas").await;
+        insert_catalog_app(&db, "person", "app", Some(("row", true))).await;
+        let stale = check_consent(&db, "person", "app", "openid")
+            .await
+            .unwrap()
+            .unwrap();
+        db.collection::<bson::Document>(CONSENTS).update_one(doc!{},doc!{"$set":{
+            "service_answers.0.allowed":false,"service_answers.0.version":"second","write_version":"second"
+        }}).await.unwrap();
+        let current = check_consent(&db, "person", "app", "openid")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.revision, stale.revision);
+        assert_ne!(fingerprint(&current).unwrap(), fingerprint(&stale).unwrap());
+        assert!(
+            replace_incremental_consent(&db, &stale, "openid proxy email", vec![])
+                .await
+                .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn test_grant_consent_creates_new() {

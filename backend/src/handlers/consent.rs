@@ -279,6 +279,7 @@ mod tests {
     fn consent_service_access_flags_cover_explicit_and_legacy_rows() {
         let now = Utc::now();
         let mut consent = Consent {
+            service_answers: Vec::new(),
             revision: None,
             write_version: None,
             reviewed_redirect_hash: None,

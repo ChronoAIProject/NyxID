@@ -264,6 +264,7 @@ async fn private_auto_connection_rechecks_consent_expiry_and_client_status() {
         .await;
     f.refused().await;
     let consent = Consent {
+        service_answers: Vec::new(),
         id: Uuid::new_v4().to_string(),
         user_id: f.owner.clone(),
         client_id: f.client.id.clone(),
@@ -437,5 +438,16 @@ async fn global_approval_is_live_and_auto_connection_exemption_is_preserved() {
         )
         .await
         .unwrap();
+    assert!(f.evidence().await.is_ok());
+}
+
+#[tokio::test]
+async fn catalog_app_access_introspection_ignores_answers_without_a_setting() {
+    let f = Fixture::new().await.unwrap();
+    f.catalog_change(doc! {"visibility":"private","developer_app_ids":["listed"]})
+        .await;
+    crate::test_utils::insert_catalog_app(&f.db, &f.owner, "other", Some((&f.service, true))).await;
+    f.refused().await;
+    crate::test_utils::insert_catalog_app(&f.db, &f.owner, "listed", None).await;
     assert!(f.evidence().await.is_ok());
 }

@@ -177,6 +177,8 @@ fn authority_projection(service: &DownstreamService) -> AppResult<Document> {
         "credential_encrypted",
         "secret_context_versions",
         "platform_key",
+        "app_access",
+        "refused_app_ids",
         "tools_credential_frozen",
         "destination_targets",
         "identity_propagation_mode",
@@ -208,13 +210,15 @@ pub async fn commit_update(
     commit_update_with_intents(db, observed, authority, fields, filter, audit_key, &[]).await
 }
 
-/// A cleared issuer returns to the omitted legacy representation on either
-/// catalog update path, including updates that also revise skill metadata.
 pub(crate) fn catalog_update(mut fields: Document) -> Document {
     let mut unset = doc! {"api_spec_url": ""};
-    if matches!(fields.get("identity_token_issuer"), Some(bson::Bson::Null)) {
-        fields.remove("identity_token_issuer");
-        unset.insert("identity_token_issuer", "");
+    for field in ["identity_token_issuer", "app_access", "refused_app_ids"] {
+        if matches!(fields.get(field), Some(bson::Bson::Null))
+            || fields.get_array(field).is_ok_and(Vec::is_empty)
+        {
+            fields.remove(field);
+            unset.insert(field, "");
+        }
     }
     doc! {"$set": fields, "$unset": unset}
 }

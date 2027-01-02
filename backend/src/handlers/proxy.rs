@@ -4269,6 +4269,16 @@ async fn resolve_proxy_execution_inner(
         )
     };
 
+    box_proxy_future(|| {
+        crate::services::catalog_app_access::require_call(
+            &state.db,
+            &user_id_str,
+            &target.service,
+            auth_user.calling_app(),
+        )
+    })
+    .await?;
+
     if request
         .extensions()
         .get::<crate::services::machine_gateway_service::MachineUsageAttribution>()
@@ -6132,6 +6142,15 @@ async fn execute_resolved_proxy_inner<'a>(
                     is_auto_connected_for_approval,
                     auth_user.api_key_id.as_deref(),
                     &approval_request.approval_mode,
+                )
+            })
+            .await?;
+            box_proxy_future(|| {
+                crate::services::catalog_app_access::recheck_after_approval(
+                    &state.db,
+                    &user_id_str,
+                    &target.service.id,
+                    auth_user.calling_app(),
                 )
             })
             .await?;

@@ -7033,6 +7033,8 @@ pub async fn seed_default_services(
             default_request_headers,
             ws_frame_injections: Vec::new(),
             developer_app_ids: None,
+            app_access: None,
+            refused_app_ids: Vec::new(),
             introspection_client_ids: None,
             token_exchange_config,
             anonymous_endpoints: Vec::new(),

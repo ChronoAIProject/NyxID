@@ -19,6 +19,7 @@ async fn setup_approval(
         actor_user_id: owner.into(),
         proxy_resolution_user_id: owner.into(),
         approval_owner_user_id: owner.into(),
+        calling_app: Some("test-client".into()),
         requester_type: "delegated".into(),
         requester_id: "test-client".into(),
         requester_label: None,
@@ -400,4 +401,58 @@ async fn google_corrected_contracts_drift_pending_exact_approvals_then_reapprove
         }
         assert_eq!(echo.calls.lock().unwrap().len(), before + 6);
     }
+}
+
+#[tokio::test]
+async fn catalog_app_access_redeems_only_while_the_requesting_app_still_has_a_yes() {
+    let db = connect_transaction_test_database("catalog_app_approval").await;
+    let state = test_app_state(db.clone());
+    let owner = uuid::Uuid::new_v4().to_string();
+    db.collection("users")
+        .insert_one(test_user(&owner, crate::models::user::UserType::Person))
+        .await
+        .unwrap();
+    let mut row = test_auto_connected_catalog_service();
+    row.base_url = "http://127.0.0.1:1".into();
+    row.visibility = "private".into();
+    row.developer_app_ids = Some(vec!["listed".into()]);
+    let mut stored = mongodb::bson::to_document(&row).unwrap();
+    stored.insert("app_access", "people_choose");
+    db.collection("downstream_services")
+        .insert_one(stored)
+        .await
+        .unwrap();
+    db.collection(crate::models::service_endpoint::COLLECTION_NAME)
+        .insert_one(test_service_endpoint(&row.id, "probe", "GET", "/probe"))
+        .await
+        .unwrap();
+    insert_catalog_app(&db, &owner, "listed", None).await;
+    insert_catalog_app(&db, &owner, "test-client", Some((&row.id, true))).await;
+    crate::services::unified_key_service::auto_provision_no_auth_services(&db, &owner)
+        .await
+        .unwrap();
+    let service = db
+        .collection::<crate::models::user_service::UserService>("user_services")
+        .find_one(doc! {"catalog_service_id":&row.id})
+        .await
+        .unwrap()
+        .unwrap();
+    let (caller, pending) = setup_approval(&state, &owner, &service, "probe").await;
+    approve(&state, &pending).await;
+    assert_eq!(
+        observe_request(&state, &caller, &pending.request_id)
+            .await
+            .unwrap()
+            .state,
+        ExactServiceApprovalState::Approved
+    );
+    db.collection::<mongodb::bson::Document>("consents")
+        .update_one(
+            doc! {"client_id":"test-client"},
+            doc! {"$unset":{"service_answers":""}},
+        )
+        .await
+        .unwrap();
+    let result = redeem(&state, &caller, &pending).await;
+    assert_eq!(result.state, ExactServiceApprovalState::Revoked);
 }

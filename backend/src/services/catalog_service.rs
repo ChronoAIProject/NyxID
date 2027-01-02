@@ -909,14 +909,12 @@ pub(crate) fn require_catalog_use<'a>(
                 Err(error) => return Err(error),
             }
         }
-        if let Some(apps) = &service.developer_app_ids {
-            let ids: Vec<_> = apps.iter().map(String::as_str).collect();
-            if !super::unified_key_service::load_valid_app_consents(db, actor, &ids)
-                .await?
-                .is_empty()
-            {
-                return Ok(());
-            }
+        if super::catalog_app_access::AppConsents::for_person(db, actor, [service])
+            .await?
+            .person(service)
+            .is_some()
+        {
+            return Ok(());
         }
         Err(missing())
     })

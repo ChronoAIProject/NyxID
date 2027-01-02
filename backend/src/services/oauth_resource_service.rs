@@ -1,5 +1,7 @@
 use crate::config::AppConfig;
 use crate::errors::{AppError, AppResult};
+use crate::models::consent::Consent;
+use crate::models::downstream_service::COLLECTION_NAME as CATALOG;
 use crate::models::org_membership::OrgMembership;
 use crate::models::user_service::UserService;
 use crate::services::{catalog_service, org_role_scope_service, org_service, user_service_service};
@@ -119,7 +121,9 @@ pub async fn resolve_requested_resources(
             mcp_resource = Some(mcp_resource_uri(config));
             continue;
         }
-        let service = resolve_single_resource(db, config, actor_user_id, resource).await?;
+        let service = resolve_single_resource(db, config, actor_user_id, resource, None)
+            .await?
+            .ok_or_else(|| AppError::InvalidTarget("Missing service".into()))?;
         let canonical = user_service_resource_uri(config, &service.slug);
         if !resource_uris.iter().any(|existing| existing == &canonical) {
             resource_uris.push(canonical);
@@ -215,6 +219,7 @@ pub async fn validate_grantable_service_ids(
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn resolve_token_resource_scope(
     db: &mongodb::Database,
     config: &AppConfig,
@@ -223,6 +228,7 @@ pub async fn resolve_token_resource_scope(
     grant_resource_uris: &[String],
     grant_allowed_service_ids: &[String],
     grant_allow_all_services: bool,
+    refresh_consent: Option<&Consent>,
 ) -> AppResult<OAuthTokenResourceScope> {
     let Some(resources) = requested_resources.filter(|resources| !resources.is_empty()) else {
         if !grant_allow_all_services && !grant_resource_uris.is_empty() {
@@ -232,6 +238,7 @@ pub async fn resolve_token_resource_scope(
                 actor_user_id,
                 grant_resource_uris,
                 grant_allowed_service_ids,
+                refresh_consent,
             )
             .await;
         }
@@ -276,6 +283,7 @@ pub async fn resolve_token_resource_scope(
             actor_user_id,
             &resource_uris,
             grant_allowed_service_ids,
+            refresh_consent,
         )
         .await;
     }
@@ -323,6 +331,7 @@ async fn scope_from_granted_resources(
     actor_user_id: &str,
     resources: &[String],
     grant_service_ids: &[String],
+    refresh_consent: Option<&Consent>,
 ) -> AppResult<OAuthTokenResourceScope> {
     let mut resource_uris = Vec::new();
     let mut allowed_service_ids = Vec::new();
@@ -336,7 +345,12 @@ async fn scope_from_granted_resources(
             continue;
         }
         service_count += 1;
-        let service = resolve_single_resource(db, config, actor_user_id, resource).await?;
+        let Some(service) =
+            resolve_single_resource(db, config, actor_user_id, resource, refresh_consent).await?
+        else {
+            dropped_count += 1;
+            continue;
+        };
         if !grant_service_ids.contains(&service.id) {
             dropped_count += 1;
             continue;
@@ -373,7 +387,8 @@ async fn resolve_single_resource(
     config: &AppConfig,
     actor_user_id: &str,
     resource: &str,
-) -> AppResult<UserService> {
+    refresh_consent: Option<&Consent>,
+) -> AppResult<Option<UserService>> {
     let resource = config.canonical_base_url(resource);
     let base = config.base_url.trim_end_matches('/');
     let prefix = format!("{base}/api/v1/proxy/s/");
@@ -392,12 +407,23 @@ async fn resolve_single_resource(
     }
 
     if let Some(service) = user_service_service::find_by_slug(db, actor_user_id, slug).await? {
-        return Ok(service);
+        return Ok(Some(service));
     }
 
     match resolve_org_service_by_slug(db, actor_user_id, slug).await {
-        Ok(service) => Ok(service),
+        Ok(service) => Ok(Some(service)),
         Err(AppError::InvalidTarget(_)) => {
+            if let Some(consent) = refresh_consent
+                && (!consent.service_answers.is_empty()
+                    || db
+                        .collection::<mongodb::bson::Document>(CATALOG)
+                        .find_one(mongodb::bson::doc! {"slug": slug, "app_access": {"$ne": null}})
+                        .projection(mongodb::bson::doc! {"_id": 1})
+                        .await?
+                        .is_some())
+            {
+                return Ok(None);
+            }
             match catalog_service::get_downstream_service_by_slug(db, slug, actor_user_id).await {
                 Ok(catalog_service) => Err(AppError::RequiredServiceNotConnected {
                     service_slug: catalog_service.slug,
@@ -486,9 +512,10 @@ mod tests {
             resolved.mcp_resource_uri.as_deref(),
             Some("https://new.example/mcp")
         );
-        let scope = resolve_token_resource_scope(&state.db, &config, &actor, None, &old, &[], true)
-            .await
-            .unwrap();
+        let scope =
+            resolve_token_resource_scope(&state.db, &config, &actor, None, &old, &[], true, None)
+                .await
+                .unwrap();
         assert_eq!(scope.resource_uris, ["https://new.example/mcp"]);
         assert!(scope.allow_all_services);
     }
@@ -600,6 +627,7 @@ mod tests {
             std::slice::from_ref(&mcp),
             &[],
             true,
+            None,
         )
         .await
         .expect("mcp-only refresh must succeed");
@@ -625,6 +653,7 @@ mod tests {
                 std::slice::from_ref(&mcp),
                 &services,
                 false,
+                None,
             )
             .await
             .expect("restricted MCP grant resolves");
@@ -666,6 +695,7 @@ mod tests {
                 &grant,
                 &ids,
                 false,
+                None,
             )
             .await
             .unwrap();
@@ -701,6 +731,7 @@ mod tests {
                 &grant,
                 &ids,
                 false,
+                None,
             )
             .await
             .unwrap();
@@ -717,6 +748,7 @@ mod tests {
                 &replaced_grant,
                 std::slice::from_ref(&b),
                 false,
+                None,
             )
             .await
             .unwrap();
@@ -737,7 +769,8 @@ mod tests {
                     Some(&requested),
                     std::slice::from_ref(&mcp),
                     &ids,
-                    false
+                    false,
+                    None
                 )
                 .await,
                 Err(AppError::InvalidTarget(_))
@@ -752,6 +785,7 @@ mod tests {
                 std::slice::from_ref(&mcp),
                 &[],
                 false,
+                None,
             )
             .await
             .unwrap();

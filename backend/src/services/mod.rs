@@ -76,6 +76,7 @@ pub mod browser_sso_rp;
 pub mod cae_webhook_service;
 pub mod call_channels;
 pub mod caller_token_approval;
+pub(crate) mod catalog_app_access;
 pub mod catalog_auth_scheme;
 pub(crate) mod catalog_credential_record_service;
 pub mod catalog_deactivation_service;

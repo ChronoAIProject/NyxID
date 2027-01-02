@@ -3640,6 +3640,8 @@ mod tests {
             default_request_headers: None,
             ws_frame_injections: Vec::new(),
             developer_app_ids: None,
+            app_access: None,
+            refused_app_ids: Vec::new(),
             introspection_client_ids: None,
             token_exchange_config: None,
             anonymous_endpoints: Vec::new(),

@@ -6,6 +6,15 @@ use super::bson_datetime;
 pub const COLLECTION_NAME: &str = "consents";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceAnswer {
+    pub catalog_service_id: String,
+    pub allowed: bool,
+    pub version: String,
+    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
+    pub answered_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Consent {
     #[serde(rename = "_id")]
     pub id: String,
@@ -34,6 +43,8 @@ pub struct Consent {
     /// allowlist for this client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_service_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_answers: Vec<ServiceAnswer>,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
     pub granted_at: DateTime<Utc>,
     #[serde(default, with = "bson_datetime::optional")]
@@ -85,6 +96,7 @@ mod tests {
 
     fn make_consent() -> Consent {
         Consent {
+            service_answers: Vec::new(),
             id: "550e8400-e29b-41d4-a716-446655440002".to_string(),
             user_id: "user-1".to_string(),
             client_id: "client-1".to_string(),

@@ -513,6 +513,8 @@ pub async fn service_to_response_with_viewer(
         proxy_operation_policy: s.proxy_operation_policy,
         destination_targets: s.destination_targets,
         developer_app_ids: s.developer_app_ids,
+        app_access: s.app_access,
+        refused_app_ids: (!s.refused_app_ids.is_empty()).then_some(s.refused_app_ids),
         introspection_client_ids: s.introspection_client_ids,
         owner_user_id: s
             .owner_user_id
@@ -528,20 +530,12 @@ pub async fn service_to_response_with_viewer(
     }
 }
 
-/// Validate that `developer_app_ids` reference active OAuth clients.
-///
-/// Any mutation of `developer_app_ids` is admin-only because it affects
-/// cross-user auto-provisioning -- both setting and clearing the field.
-/// Each referenced OAuth client must exist and be active; deleted or
-/// unknown IDs are rejected. An empty list is a valid admin-authorized
-/// clear operation.
 pub async fn validate_developer_app_ids(
     state: &AppState,
     auth_user: &AuthUser,
+    field: &str,
     app_ids: &[String],
 ) -> AppResult<()> {
-    // Any mutation (set or clear) requires admin -- clearing also has
-    // cross-user impact (stops auto-provisioning for consented users).
     require_admin(state, auth_user).await?;
 
     if app_ids.is_empty() {
@@ -549,9 +543,9 @@ pub async fn validate_developer_app_ids(
     }
 
     if app_ids.len() > 50 {
-        return Err(AppError::ValidationError(
-            "developer_app_ids must not exceed 50 entries".to_string(),
-        ));
+        return Err(AppError::ValidationError(format!(
+            "{field} must not exceed 50 entries"
+        )));
     }
 
     let id_refs: Vec<&str> = app_ids.iter().map(|s| s.as_str()).collect();
@@ -572,7 +566,7 @@ pub async fn validate_developer_app_ids(
     for id in app_ids {
         if !found_ids.contains(id.as_str()) {
             return Err(AppError::ValidationError(format!(
-                "developer_app_ids references unknown or inactive OAuth client: {id}"
+                "{field} references unknown or inactive OAuth client: {id}"
             )));
         }
     }

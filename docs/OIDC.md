@@ -341,10 +341,16 @@ that originally listed only `mcp`. Service URIs are resolved against live access
 and intersected with the originally consented service IDs: deleting a service
 and creating another under its slug never transfers the old grant. If the live
 service URIs resolve but no original service ID survives that intersection, the
-access token stays restricted to zero services. If a service resource no longer
-resolves because the service is missing or inactive, the token request fails;
-a refresh rejected for this reason neither rotates nor changes the stored grant.
-Restoring the original service can make the refresh grant usable again.
+access token stays restricted to zero services.
+
+When a named service has no active connection, authorization and code exchange
+fail. Refresh also fails unless the app's live consent holds any service answer
+(yes or no), or the missing slug identifies a catalog row with
+[`app_access`](SECURITY.md#app-access-to-private-services) set. Refresh then
+drops that resource from the access token and keeps the surviving original
+services. The answer covers renamed connections whose slug no longer identifies
+a catalog row. Invalid resource syntax and requests outside the grant still fail.
+A failed refresh leaves the stored grant unchanged.
 MCP-only grants retain the original IDs; the proxy checks live service access.
 
 Resource narrowing applies to the access token for that request. Code exchange

@@ -834,11 +834,43 @@ Consent endpoints use the authenticated user's ID from the `AuthUser` middleware
 - `GET /api/v1/users/me/consents` returns only consents belonging to the authenticated user
 - `DELETE /api/v1/users/me/consents/{client_id}` deletes only the consent matching both the authenticated user's ID and the specified client ID
 
+### App access to private services
+
+A private service can use a person's sign-in decision about whether an app may
+access their workspaces. The server reads saved answers. The sign-in screen
+does not collect them yet. No service enables this policy by default.
+
+For a private service, a live consent for a listed client in `developer_app_ids`
+qualifies the person for automatic connection. With `app_access` set, a yes for
+that catalog row from an active client outside `refused_app_ids` also qualifies.
+Expired consents and inactive clients do not qualify. Reconciliation removes
+the automatic connection when the last qualifying grant goes away. A new
+connection can have a different ID without changing the person's answer.
+
+REST proxy and MCP discovery and execution also check the calling app.
+A delegated token uses the acting client. The token must already permit the
+target. A refused client cannot call even if listed. Other listed clients
+need no answer. The setting determines how the server treats other apps.
+
+| `app_access` | Effect |
+|---|---|
+| Absent | Ignore answers and refusals. Keep the original connection and token checks. |
+| `people_choose` | Require a live yes for this person, app and catalog row. |
+| `closed` | Deny unlisted apps. Preserve answers and connection eligibility so reopening restores access. |
+
+Sessions, keys and service accounts retain their own checks. A call that waits
+for approval must pass the app check again before dispatch. Removing the
+setting restores the original rules and can remove connections supported
+only by answers. Use `closed` to suspend unlisted apps.
+
 ### Consent Lifecycle
 
 - Consents are created or updated (upserted) during the OAuth authorization flow
 - Revoking consent removes its live authority and revokes refresh records. NyxID online admission rejects ordinary OAuth tokens bound to that revision; later regrant cannot resurrect them. Offline signature verification retains its expiry/cache limitation
-- Consent records include the granted scopes and optional expiration for audit purposes
+- Consent records include the granted scopes and optional expiration for audit purposes.
+- Each `service_answers` entry holds a `catalog_service_id`, an `allowed` boolean, a separate `version` and a BSON timestamp `answered_at`. A named or unrestricted service grant alone supplies no answer.
+- Consent updates retain answers. Changing an answer alone changes its version, the consent write version and the browser decision fingerprint. The authority revision and other token grants stay valid. Pending decisions must restart. Regrant after expiry discards old answers. Revocation deletes them with the consent.
+- Empty answers and unset catalog policy fields stay absent from storage. Enable writers only after [all replicas support these fields](SECURITY_ROLLOUT_READINESS.md).
 
 ---
 
