@@ -1,3 +1,5 @@
+import { RefillDialog } from "@/components/admin-credits/refill-dialog";
+import { useAdminCreditAccess } from "@/hooks/use-admin-credit-offers";
 import { ModelPolicyEditor } from "@/components/assistant/model-policy-editor";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
@@ -141,6 +143,8 @@ function AdminUserDetailPageEditor({ userId }: { readonly userId: string }) {
 
   const isSelf = currentUser?.id === userId;
   const canWrite = canAdminWrite(currentUser);
+  const { showRefills } = useAdminCreditAccess(canWrite);
+  const [refillOpen, setRefillOpen] = useState(false);
   const sessions = sessionsData?.sessions ?? [];
 
   useBreadcrumbLabel(user?.display_name ?? user?.email);
@@ -329,6 +333,11 @@ function AdminUserDetailPageEditor({ userId }: { readonly userId: string }) {
         actions={
           canWrite ? (
             <>
+              {showRefills && (
+                <Button variant="outline" onClick={() => setRefillOpen(true)}>
+                  {translateUi("Refill credits")}
+                </Button>
+              )}
               <Button variant="outline" onClick={openEditDialog}>
                 <ButtonIcon>
                   <Pencil className="h-3 w-3" />
@@ -346,6 +355,17 @@ function AdminUserDetailPageEditor({ userId }: { readonly userId: string }) {
           ) : null
         }
       />
+
+      {showRefills && refillOpen && (
+        <RefillDialog
+          key={currentUser?.id}
+          start={{ choices: user.slug
+            ? { target_kind: "org_members", target_org_ids: [user.id] }
+            : { target_kind: "selected_users", target_user_ids: [user.id] }
+          }}
+          onClose={() => setRefillOpen(false)}
+        />
+      )}
 
       <DetailSection title={translateUi("User Information")}>
         <DetailRow label={translateUi("ID")} value={user.id} copyable />

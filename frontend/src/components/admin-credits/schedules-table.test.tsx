@@ -49,10 +49,13 @@ describe("SchedulesTable", () => {
       />,
     );
     expect(
-      screen.getAllByRole("button", { name: "Grant missing credits" }),
+      screen.getAllByRole("button", { name: "Schedule actions" }),
     ).toHaveLength(1);
     await userEvent.click(
-      screen.getByRole("button", { name: "Grant missing credits" }),
+      screen.getByRole("button", { name: "Schedule actions" }),
+    );
+    await userEvent.click(
+      screen.getByRole("menuitem", { name: "Grant missing credits" }),
     );
     expect(onSeed).toHaveBeenCalledWith(
       expect.objectContaining({ id: "schedule-1" }),

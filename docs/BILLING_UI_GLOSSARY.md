@@ -275,6 +275,16 @@ Only **Claim** submits the displayed version. Opening the page, returning from s
 
 Administrators save a draft, then start, pause or end it. Ending is final and preserves issued credits. **Maximum cost** multiplies the exact credits per claim by the claim limit. The limit cannot fall below the number of claims. The first claim fixes the amount and expiry. Credits expire on a fixed date or after a whole number of 24-hour days from each claim. The account creation cutoff defaults to the start time. The later group includes accounts created exactly at the cutoff. Service limits follow the same shared ceilings as allocations.
 
+### Credit schedule refills
+
+Platform administrators see **Refill** in the actions menu of each active schedule under **Admin Credits** → **Schedules**. Both `enabled` and `refills` must be true in `GET /api/v1/billing/offers`. A missing route or an unavailable feature hides the controls and prevents refill requests. The administrator’s account detail page opens **Refill credits** with the person or the organization's members selected. Choose an active schedule there.
+
+**Everyone**, **Selected people**, **Organization members** and **Group members** include only active people eligible for the schedule. Credits go to personal wallets. **Fill up to the full amount** tops up the current period's remaining credits. **Add the full amount again** gives another full grant. In either mode, people who have yet to receive this period's first grant receive just that grant.
+
+**Preview** shows how many people qualify, how many receive their first credits this period, how many need nothing and the highest possible total, including first grants. Retrying the same preview uses the same request ID. Only its creator can **Confirm** before the displayed deadline. An expired or out-of-date preview needs a new preview with a new ID.
+
+**Refills** lists jobs page by page. **View refill** reopens a job after a reload. The processed count includes skipped people. Credits given so far include pending entries. **Stop** ends an unfinished job and leaves credits already given in place.
+
 ### Credit-benefit recipients
 
 The admin grant, credit schedule, and allowance dialogs share four choices:
