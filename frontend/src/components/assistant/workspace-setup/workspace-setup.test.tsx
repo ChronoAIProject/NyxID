@@ -1421,7 +1421,7 @@ it("previews all ten specialists and their exact permissions before any individu
     expect(lead.getByText(text)).toBeVisible();
   }
   const posts = within(rows[2]!);
-  for (const text of ["Publish the announcement", /cannot create work for others/, "People with an agent in the same department",
+  for (const text of ["Publish the announcement", /cannot create work for others/, "The owner, department members and people who own an agent in the same department",
     /Director \(coordinator\).*Editor \(lead\)/, /Permission mode · Auto/, /Who pays · You · Personal credits/, /Model · Mini/,
     "Posts", "launch", "Create post", "create_tweet", "POST /tweets", "No other operations on this connection."]) {
     expect(posts.getByText(text)).toBeVisible();
@@ -1543,7 +1543,7 @@ it("confirms the revised assignment and tools only after a fresh review", async 
   await u.click(click("Refresh review"));
   const create = await screen.findByRole("button", { name: "Create and share" });
   expect(writes[0]?.data.plan).toMatchObject({ agents: [{ access: "department", tools: "read_and_create" }] });
-  expect(screen.getByText("People with an agent in the same department")).toBeVisible();
+  expect(screen.getByText("The owner, department members and people who own an agent in the same department")).toBeVisible();
   expect(screen.getByText("Read and create work")).toBeVisible();
   await u.click(create);
   expect(writes[1]?.data).toMatchObject({ version: 2, digest: "server-2", confirm_team: true, confirm_hire_access: true });
@@ -1568,7 +1568,7 @@ it("offers Only me even when the department choice is unavailable", async () => 
   current = hiring();
   const u = mount();
   await u.click(await screen.findByRole("button", { name: "Edit access" }));
-  expect(screen.queryByRole("option", { name: "People with an agent in the same department" })).toBeNull();
+  expect(screen.queryByRole("option", { name: "The owner, department members and people who own an agent in the same department" })).toBeNull();
   await u.selectOptions(screen.getByRole("combobox", { name: "Who can assign work" }), "owner");
   await u.click(click("Refresh review"));
   expect(await screen.findByText("Only me")).toBeVisible();
