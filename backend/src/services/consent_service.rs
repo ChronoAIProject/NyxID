@@ -32,6 +32,24 @@ fn revocation_version(row: Option<&bson::Document>) -> AppResult<String> {
     }
 }
 
+fn review_version(fence: Option<&bson::Document>, consent: Option<&Consent>) -> AppResult<String> {
+    let version = revocation_version(fence)?;
+    let Some(grant) = consent.filter(|grant| !grant.service_answers.is_empty()) else {
+        return Ok(version);
+    };
+    let versions: Vec<_> = grant
+        .service_answers
+        .iter()
+        .map(|answer| (&answer.catalog_service_id, &answer.version))
+        .collect();
+    let answers =
+        serde_json::to_string(&versions).map_err(|error| AppError::Internal(error.to_string()))?;
+    Ok(format!(
+        "{version}:{}",
+        crate::crypto::token::hash_token(&answers)
+    ))
+}
+
 pub async fn consent_request_fence(
     db: &mongodb::Database,
     user_id: &str,
@@ -41,7 +59,8 @@ pub async fn consent_request_fence(
         .collection::<bson::Document>(REVOCATION_FENCES)
         .find_one(doc! {"_id":format!("{user_id}:{client_id}")})
         .await?;
-    revocation_version(row.as_ref())
+    let consent = check_consent(db, user_id, client_id, "").await?;
+    review_version(row.as_ref(), consent.as_ref())
 }
 
 /// Grant consent for a user to a client with specific scopes.
@@ -205,10 +224,19 @@ pub async fn grant_consent_union_with_machine(
                     .find_one(doc! {"_id": format!("{user_id}:{client_id}")})
                     .session(&mut *session)
                     .await?;
+                let live_existing = existing.as_ref().filter(|consent| {
+                    consent
+                        .expires_at
+                        .is_none_or(|expires_at| expires_at > Utc::now())
+                });
                 if let Some(expected) = consent_request_fence.as_deref() {
-                    if revocation_version(revocation_fence.as_ref())? != expected {
+                    if review_version(revocation_fence.as_ref(), live_existing)? != expected {
                         return Err(grant_changed());
                     }
+                } else if consent_request_iat.is_some()
+                    && live_existing.is_some_and(|c| !c.service_answers.is_empty())
+                {
+                    return Err(grant_changed());
                 } else if let Some(request_iat) = consent_request_iat
                     && let Some(fence) = revocation_fence.as_ref()
                 {
@@ -221,11 +249,6 @@ pub async fn grant_consent_union_with_machine(
                         return Err(grant_changed());
                     }
                 }
-                let live_existing = existing.as_ref().filter(|consent| {
-                    consent
-                        .expires_at
-                        .is_none_or(|expires_at| expires_at > Utc::now())
-                });
                 let merged_scopes = live_existing
                     .as_ref()
                     .map(|consent| {
