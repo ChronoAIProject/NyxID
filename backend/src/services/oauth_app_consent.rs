@@ -19,7 +19,7 @@ use super::{
 use crate::{
     AppState,
     errors::{AppError, AppResult},
-    models::{downstream_service, oauth_client, session, user},
+    models::{consent::Consent, downstream_service, oauth_client, session, user},
     mw::auth::{AuthMethod, AuthUser, require_first_party_human},
 };
 
@@ -95,6 +95,8 @@ struct Selection {
     services: Vec<Service>,
     withdrawal: String,
     grant: Option<String>,
+    #[serde(default)]
+    replaces_all: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -105,11 +107,14 @@ struct Claims {
     sid: Uuid,
     exp: i64,
     purpose: String,
+    // A replacement can be retried only while its own write is still current.
+    replacement_version: Option<Uuid>,
     selection: Selection,
 }
 
 #[derive(Serialize)]
 pub(crate) struct Review {
+    replaces_all: bool,
     client_name: String,
     scopes: String,
     services: Vec<Service>,
@@ -128,7 +133,7 @@ async fn selection(
     browser: Browser,
     client_id: &str,
     ids: &[String],
-) -> AppResult<Selection> {
+) -> AppResult<(Selection, Option<Consent>)> {
     browser.check(db, tx).await?;
     let owner = browser.user.to_string();
     let client = db
@@ -183,29 +188,25 @@ async fn selection(
         .session(&mut *tx)
         .await?;
     let grant = db
-        .collection::<crate::models::consent::Consent>(crate::models::consent::COLLECTION_NAME)
+        .collection::<Consent>(crate::models::consent::COLLECTION_NAME)
         .find_one(doc! {"user_id":&owner,"client_id":client_id})
         .session(&mut *tx)
         .await?
         .filter(|grant| grant.expires_at.is_none_or(|at| at > Utc::now()));
-    // A union with unrestricted authority could never produce an explicit
-    // list without narrowing the prior grant. Require a separate withdrawal.
-    if grant.as_ref().is_some_and(|g| g.allow_all_services) {
-        return Err(grant_changed());
-    }
-    let grant = grant
-        .as_ref()
-        .map(consent_service::fingerprint)
-        .transpose()?;
-    Ok(Selection {
-        grant,
+    let selected = Selection {
+        replaces_all: grant.as_ref().is_some_and(|g| g.allow_all_services),
+        grant: grant
+            .as_ref()
+            .map(consent_service::fingerprint)
+            .transpose()?,
         client_id: client.id,
         client_name: client.client_name,
         caller_service_id,
         scopes,
         services,
         withdrawal: consent_service::revocation_version(fence.as_ref())?,
-    })
+    };
+    Ok((selected, grant))
 }
 
 pub(crate) async fn prepare(
@@ -241,7 +242,7 @@ async fn read_selection(
     tx.start_transaction()
         .read_concern(mongodb::options::ReadConcern::snapshot())
         .await?;
-    let selection = selection(&state.db, &mut tx, browser, client, &ids).await?;
+    let (selection, _) = selection(&state.db, &mut tx, browser, client, &ids).await?;
     tx.abort_transaction().await?;
     Ok(selection)
 }
@@ -259,6 +260,7 @@ fn sign(
         sid: browser.sid,
         exp: Utc::now().timestamp() + TTL,
         purpose: purpose.into(),
+        replacement_version: selection.replaces_all.then(Uuid::new_v4),
         selection,
     };
     let mut header = Header::new(Algorithm::RS256);
@@ -266,12 +268,14 @@ fn sign(
     let review = encode(&header, &claims, &state.jwt_keys.encoding)
         .map_err(|_| AppError::OAuthAuthorityUnavailable)?;
     let Selection {
+        replaces_all,
         client_name,
         scopes,
         services,
         ..
     } = claims.selection;
     Ok(Review {
+        replaces_all,
         client_name,
         scopes,
         services,
@@ -351,12 +355,62 @@ impl Approval {
         {
             return Err(grant_changed());
         }
-        let mut current = selection(db, tx, browser, client, &ids).await?;
-        let grant_changed_since_review = current.grant != reviewed.grant;
-        current.grant.clone_from(&reviewed.grant);
-        if current != *reviewed {
-            return Err(grant_changed());
+        let (mut current, live) = selection(db, tx, browser, client, &ids).await?;
+        let changed = if reviewed.replaces_all {
+            let version = claims.replacement_version.ok_or_else(grant_changed)?;
+            let grant = live.as_ref().ok_or_else(grant_changed)?;
+            if !current.replaces_all && !self.require_unchanged_grant {
+                // Only the page can replay a completed replacement. An
+                // independent edit to the same list has a different version.
+                current.replaces_all = true;
+                current.grant.clone_from(&reviewed.grant);
+                if current == *reviewed
+                    && grant.write_version == Some(version.to_string())
+                    && grant.allowed_service_ids.as_ref() == Some(&ids)
+                {
+                    return Ok(());
+                }
+                return Err(grant_changed());
+            }
+            if current != *reviewed {
+                return Err(grant_changed());
+            }
+            consent_service::replace_all_in_session(db, tx, grant, ids.clone(), version).await?;
+            true
+        } else {
+            // A plain Allow can never authorize narrowing an unrestricted grant.
+            let grant_changed_since_review = current.grant != reviewed.grant;
+            current.grant.clone_from(&reviewed.grant);
+            if current != *reviewed {
+                return Err(grant_changed());
+            }
+            self.extend(db, tx, &ids, grant_changed_since_review)
+                .await?
+        };
+        if changed {
+            let intent = required::intent(
+                Some(actor),
+                "oauth_consent_granted",
+                Some(serde_json::json!({
+                    "client_id":client, "scope":reviewed.scopes,"allowed_service_ids_count":ids.len(),
+                    "allow_all_services":false, "replaces_all":reviewed.replaces_all
+                })),
+            )?;
+            security_effect_service::enqueue_in_session(db, tx, &[intent]).await?;
         }
+        Ok(())
+    }
+
+    async fn extend(
+        &self,
+        db: &Database,
+        tx: &mut ClientSession,
+        ids: &[String],
+        grant_changed_since_review: bool,
+    ) -> AppResult<bool> {
+        let reviewed = &self.claims.selection;
+        let owner = &self.claims.sub;
+        let client = &reviewed.client_id;
         let (grant, changed) = consent_service::union_in_session(
             db,
             tx,
@@ -364,7 +418,7 @@ impl Approval {
             client,
             &reviewed.scopes,
             false,
-            Some(&ids),
+            Some(ids),
             None,
             None,
             Some(&reviewed.withdrawal),
@@ -401,18 +455,7 @@ impl Approval {
         if (changed || self.require_unchanged_grant) && grant_changed_since_review {
             return Err(grant_changed());
         }
-        if changed {
-            let intent = required::intent(
-                Some(actor),
-                "oauth_consent_granted",
-                Some(serde_json::json!({
-                    "client_id":client, "scope":reviewed.scopes,"allowed_service_ids_count":ids.len(),
-                    "allow_all_services":false
-                })),
-            )?;
-            security_effect_service::enqueue_in_session(db, tx, &[intent]).await?;
-        }
-        Ok(())
+        Ok(changed)
     }
 
     pub(crate) async fn allow(&self, db: &Database, actor: &AuditActor) -> AppResult<()> {

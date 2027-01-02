@@ -1,3 +1,4 @@
+import { ServiceReplacementNotice } from "@/components/shared/service-replacement-notice";
 import { Button } from "@/components/ui/button";
 import { useEffect, useState } from "react";
 import { assistantJson } from "@/lib/assistant/assistant-http";
@@ -7,6 +8,7 @@ import { translateUi as t } from "@/i18n/use-ui-translation";
 
 export const cmaConsent = z.strictObject({
   client_name: z.string().min(1),
+  replaces_all: z.boolean().optional(),
   scopes: z.string().min(1),
   review: z.string().min(1).max(60000),
   services: z.array(z.strictObject({
@@ -23,6 +25,7 @@ export function CmaConsentTerms({ consent }: { consent: z.infer<typeof cmaConsen
         {service.name !== service.slug && <span className="text-muted-foreground"> · <bdi>{service.slug}</bdi></span>}
       </li>)}
     </ul>
+    {consent.replaces_all && <ServiceReplacementNotice app={consent.client_name} />}
     <p className="type-secondary text-muted-foreground">
       {t("Connected app")} · <bdi>{consent.client_name}</bdi>
     </p>
@@ -86,6 +89,8 @@ function WaitingApproval({ endpoint, generation }: { endpoint: string; generatio
   if (!access.consent) return <p role="status">{t("Loading…")}</p>;
   return <div className="space-y-2">
     <CmaConsentTerms consent={access.consent} />
-    <Button variant="primary" disabled={state === "busy"} onClick={() => void allow()}>{t("Allow")}</Button>
+    <Button variant="primary" disabled={state === "busy"} onClick={() => void allow()}>
+      {access.consent.replaces_all ? t("Allow only these") : t("Allow")}
+    </Button>
   </div>;
 }

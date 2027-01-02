@@ -1220,15 +1220,20 @@ it("shows both services for the selected place and sends only its signed proof",
   expect(writes[0]?.body).not.toHaveProperty("services");
 });
 
-it("allows access on the waiting job without a CMA link or a second creation", async () => {
-  current = { ...running, status: "waiting", action: "allow", consent, poll_after_seconds: null };
+it.each([false, true])("allows access on the waiting job without a CMA link or a second creation (replacement = %s)", async replaces_all => {
+  current = { ...running, status: "waiting", action: "allow", consent: { ...consent, replaces_all }, poll_after_seconds: null };
   await fill();
   fireEvent.click(radio(/New Sandbox/));
   fireEvent.click(create());
   await screen.findByText("Model connection");
   expect(screen.queryByRole("link", { name: "Sign in to CMA" })).toBeNull();
   current = ready;
-  fireEvent.click(button("Allow"));
+  expect(writes[0]?.body).not.toHaveProperty("consent_review");
+  if (replaces_all) {
+    expect(screen.getByText(/You allowed CMA to use all your services before/)).toBeVisible();
+    expect(screen.getByText("You may have to sign in to CMA again.")).toBeVisible();
+  }
+  fireEvent.click(button(replaces_all ? "Allow only these" : "Allow"));
   await screen.findByText("Your agent is ready to take work.");
   expect(writes.map(w => w.path)).toEqual([base, base + "/job/consent"]);
   expect(writes[1]?.body).toEqual({ review: "signed" });

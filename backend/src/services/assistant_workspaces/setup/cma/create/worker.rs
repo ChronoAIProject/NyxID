@@ -240,11 +240,22 @@ pub(super) async fn create(
         .operation
         .as_deref()
         .or_else(|| row.as_ref()?.operation_id.as_deref());
-    // Poll accepted operations as before. No creation bytes go out while
-    // consent is missing, withdrawn or bound to a different service set.
-    if op.is_none() && c.agent.is_none() && !consent::dispatchable(state, p, &links, c).await? {
-        set.extend(doc! {"cma.action":"sign_in","creation.steps.1.reason":SIGN_IN});
-        return Ok(None);
+    // Accepted operations continue polling. Only a new submission can
+    // receive a synchronous request for consent.
+    let caller_enabled = if op.is_none() && c.agent.is_none() {
+        match consent::dispatch(state, p, &links, c).await? {
+            consent::Dispatch::Wait => {
+                set.extend(doc! {"cma.action":"sign_in","creation.steps.1.reason":SIGN_IN});
+                return Ok(None);
+            }
+            consent::Dispatch::Ordinary => false,
+            consent::Dispatch::CallerEnabled => true,
+        }
+    } else {
+        false
+    };
+    if c.action.as_deref() == Some("sign_in") {
+        set.extend(doc! {"cma.action":null,"creation.steps.1.reason":null});
     }
     // Mutable details can require a new permission review, but they cannot
     // change the identity, bytes or key of an already dispatched creation.
@@ -278,9 +289,8 @@ pub(super) async fn create(
         Box::pin(ctx.links.submit(key, wire, &ticket)).await?
     };
     let earlier_unknown = ticket.earlier_creation_uncertain;
-    let outcome = if c.consent_stamp.is_some()
+    let outcome = if caller_enabled
         && status == 409
-        && op.is_none()
         && (value["code"] == "consent_required" || value["error"] == "consent_required")
         && ["id", "operation_id", "agent_id", "sandbox_id"]
             .iter()
@@ -620,6 +630,11 @@ pub(in crate::services::assistant_workspaces::setup) async fn drive(
     let db = &transaction_service::durable_database(&state.db);
     let mut set =
         doc! {"cma.action":null,format!("{prefix}.reason"):null,format!("{prefix}.retry"):null};
+    // Keep an unanswered wait on a transient lookup failure. Only clear it
+    // after finding an accepted operation or authorizing a real submission.
+    if slot == 1 && c.operation.is_none() && c.action.as_deref() == Some("sign_in") {
+        set.extend(doc! {"cma.action":"sign_in","creation.steps.1.reason":SIGN_IN});
+    }
     let p = Person {
         user: h.user_id.parse().map_err(|_| Error::Invalid)?,
         sid: run.session_id.parse().map_err(|_| Error::Invalid)?,

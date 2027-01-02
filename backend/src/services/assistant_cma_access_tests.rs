@@ -552,6 +552,24 @@ async fn creation_in_full_access_needs_the_browser_card_and_the_exact_current_se
         )
         .await
         .unwrap();
+    crate::services::consent_service::grant_consent_with_services(
+        db,
+        &f.owner,
+        &client.id,
+        crate::services::oauth_broker_service::caller::SCOPE,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        card::marker(db, &f.chat, Some(&target), &f.owner, Some(&catalog.id), &op)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    crate::services::consent_service::revoke_consent(db, &f.owner, &client.id)
+        .await
+        .unwrap();
     let services = std::sync::Arc::new(std::sync::Mutex::new(json!(["model"])));
     let current = services.clone();
     Mock::given(method("GET"))

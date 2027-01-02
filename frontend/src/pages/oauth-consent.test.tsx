@@ -208,6 +208,21 @@ describe("App consent inside NyxID", () => {
     expect(await screen.findByText("Now make one call with your own NyxID sign-in, or press Create in a workspace. After that your agents can use it too.")).toBeVisible();
   });
 
+  it.each([false, true])("explains replacement before narrowing unrestricted access (empty = %s)", async (empty) => {
+    const fetch = mockDisclosureForApp(empty, true);
+    setSearch(empty ? { app: "app-id" } : { app: "app-id", service: ["one", "two"] });
+    render(<OAuthConsentPage />);
+    expect(await screen.findByText("You allowed Review app to use all your services before. If you continue, it can use only the services listed here.")).toBeVisible();
+    expect(screen.getByText("You may have to sign in to Review app again.")).toBeVisible();
+    expect(screen.queryByText("Earlier authorization stays in effect.")).toBeNull();
+    if (empty) expect(screen.getByText("No services are included in this request.")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Allow only these" }));
+    await screen.findByText(/Access granted/);
+    const allows = fetch.mock.calls.filter(([url]) => String(url).endsWith("/allow"));
+    expect(allows).toHaveLength(1);
+    expect(JSON.parse(String(allows[0]?.[1]?.body))).toEqual({ review: "prepared" });
+  });
+
   it("rejects an empty service parameter", () => {
     const fetch = mockDisclosureForApp();
     setSearch({ app: "app-id", service: "" });
@@ -234,7 +249,7 @@ describe("App consent inside NyxID", () => {
   });
 });
 
-function mockDisclosureForApp(empty = false) {
+function mockDisclosureForApp(empty = false, replaces_all = false) {
   useAuthStore.setState({ user: {
     id: "viewer", email: "person@example.com", display_name: null, avatar_url: null,
     email_verified: true, mfa_enabled: false, is_admin: false, is_active: true,
@@ -242,7 +257,7 @@ function mockDisclosureForApp(empty = false) {
   } });
   return vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
     if (String(input).endsWith("/prepare")) return Response.json({
-      client_name: "Review app", scopes: "openid proxy", review: "prepared",
+      client_name: "Review app", scopes: "openid proxy", review: "prepared", replaces_all,
       services: empty ? [] : [{ id: "one", name: "First connection", slug: "first" },
                  { id: "two", name: "Second connection", slug: "second" }],
     });

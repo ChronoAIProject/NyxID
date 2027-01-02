@@ -156,6 +156,7 @@ pub async fn grant_consent_with_machine(
                     None,
                     machine,
                     regranted,
+                    Uuid::new_v4(),
                     session,
                 )
                 .await
@@ -293,6 +294,7 @@ pub(super) async fn union_in_session(
         merged_expires_at,
         machine,
         existing.is_none() && revocation_fence.is_some(),
+        Uuid::new_v4(),
         session,
     )
     .await?;
@@ -300,6 +302,36 @@ pub(super) async fn union_in_session(
         .as_ref()
         .is_none_or(|c| c.write_version != consent.write_version);
     Ok((consent, changed))
+}
+
+/// Narrow only the service list on the live, reviewed grant. The ordinary
+/// writer rotates authority and compares the entire snapshot on replacement.
+pub(super) async fn replace_all_in_session(
+    db: &mongodb::Database,
+    session: &mut mongodb::ClientSession,
+    existing: &Consent,
+    ids: Vec<String>,
+    write_version: Uuid,
+) -> AppResult<()> {
+    if !existing.allow_all_services || existing.expires_at.is_some_and(|at| at <= Utc::now()) {
+        return Err(grant_changed());
+    }
+    write_consent_in_session(
+        db,
+        &existing.user_id,
+        &existing.client_id,
+        Some(existing),
+        &existing.scopes,
+        false,
+        Some(ids),
+        existing.expires_at,
+        None,
+        false,
+        write_version,
+        session,
+    )
+    .await?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -314,6 +346,7 @@ async fn write_consent_in_session(
     expires_at: Option<chrono::DateTime<Utc>>,
     machine: Option<&super::machine_oauth_consent_service::MachineConsentApproval>,
     regranted: bool,
+    write_version: Uuid,
     session: &mut mongodb::ClientSession,
 ) -> AppResult<Consent> {
     let normalized_scopes = normalize_scope_string(scopes);
@@ -398,7 +431,7 @@ async fn write_consent_in_session(
         client_id: client_id.to_owned(),
         scopes: normalized_scopes,
         revision,
-        write_version: Some(Uuid::new_v4().to_string()),
+        write_version: Some(write_version.to_string()),
         reviewed_redirect_hash: None,
         issuance_fence: pure_broadening
             .then(|| existing.and_then(|consent| consent.issuance_fence.clone()))
@@ -791,6 +824,7 @@ pub async fn replace_incremental_consent_with_machine(
                     existing.expires_at,
                     machine,
                     false,
+                    Uuid::new_v4(),
                     session,
                 )
                 .await

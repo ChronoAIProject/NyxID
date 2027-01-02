@@ -1,3 +1,4 @@
+import { ServiceReplacementNotice } from "@/components/shared/service-replacement-notice";
 import { apiClient } from "@/lib/api-client";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
@@ -195,6 +196,7 @@ export function appConsentReturn(referrer: string) {
 }
 
 type AppReview = {
+  readonly replaces_all?: boolean;
   readonly review: string;
   readonly client_name: string;
   readonly scopes: string;
@@ -290,11 +292,15 @@ function AppConsent({ owner, search }: {
             provenance={() => ["required"]}
           />
           <p className="text-14">{translateUi("Your own agents can use this access too.")}</p>
-          <p className="text-14">{translateUi("Earlier authorization stays in effect.")}</p>
+          {review.replaces_all
+            ? <ServiceReplacementNotice app={review.client_name} />
+            : <p className="text-14">{translateUi("Earlier authorization stays in effect.")}</p>}
           <ConsentDuration disclosure={data} offline={scopes.includes("offline_access")} broker={scopes.includes("urn:nyxid:scope:broker_binding")} />
           <div className="flex flex-wrap justify-end gap-2">
             <Button disabled={status === "saving"} onClick={() => setStatus("declined")}>{translateUi("Decline")}</Button>
-            <Button variant="primary" isLoading={status === "saving"} onClick={() => void allow()}>{translateUi("Allow access")}</Button>
+            <Button variant="primary" isLoading={status === "saving"} onClick={() => void allow()}>
+              {review.replaces_all ? translateUi("Allow only these") : translateUi("Allow access")}
+            </Button>
           </div>
         </div>
       )}

@@ -53,12 +53,12 @@ describe("CMA submission card", () => {
     setup_requirement: { kind: "cma_credentials", login_url: login },
   };
 
-  it("reviews the accepted Sandbox in place and only approves that generation", async () => {
+  it.each([false, true])("approves only the accepted Sandbox generation (replacement = %s)", async replaces_all => {
     vi.useRealTimers();
     const original = useAuthStore.getState().user;
     useAuthStore.setState({ user: { id: "owner" } as never });
     const send = vi.spyOn(assistantClient, "assistantJson").mockResolvedValueOnce({
-      client_name: "CMA", scopes: "proxy", review: "approved-selection",
+      client_name: "CMA", scopes: "proxy", review: "approved-selection", replaces_all,
       services: [{ id: "one", name: "Model service", slug: "model" }],
     }).mockResolvedValueOnce(undefined);
     try {
@@ -67,7 +67,8 @@ describe("CMA submission card", () => {
       })} />);
       await screen.findByText("Model service");
       expect(screen.queryByText("Sign in to CMA")).toBeNull();
-      fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+      if (replaces_all) expect(screen.getByText("You may have to sign in to CMA again.")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: replaces_all ? "Allow only these" : "Allow" }));
       await screen.findByText(/Access granted/);
       expect(send).toHaveBeenLastCalledWith("/assistant/nyxagent/sandboxes/box/consent",
         expect.objectContaining({ method: "POST", body: { generation: 4, review: "approved-selection" } }));

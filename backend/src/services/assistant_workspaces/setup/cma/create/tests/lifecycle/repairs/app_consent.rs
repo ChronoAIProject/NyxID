@@ -208,10 +208,11 @@ async fn creation_commits_the_explicit_union_and_only_replays_the_job_after_with
         crate::services::assistant_cma_gateway::workspace::Links::setup(&t.state, &Session(t.p))
             .await
             .unwrap();
-    assert!(
-        !consent::dispatchable(&t.state, t.p, &links, h.cma.as_ref().unwrap())
+    assert_eq!(
+        consent::dispatch(&t.state, t.p, &links, h.cma.as_ref().unwrap())
             .await
-            .unwrap()
+            .unwrap(),
+        consent::Dispatch::Wait
     );
     assert_eq!(
         rows.count_documents(doc! {"client_id":client})
@@ -272,5 +273,160 @@ async fn an_existing_sign_in_wait_can_only_resume_the_reviewed_job_and_service_s
         posts[1].headers["idempotency-key"]
     );
     assert_eq!(posts[0].body, posts[1].body);
+    t.state.db.drop().await.unwrap();
+}
+
+impl Case {
+    async fn unrestricted(&self) -> (String, Vec<String>, grants::Consent) {
+        let (client, ids) = self.enable_consent().await;
+        let grant = consent_service::grant_consent_with_services(
+            &self.state.db,
+            &self.p.user.to_string(),
+            &client,
+            crate::services::oauth_broker_service::caller::SCOPE,
+            None,
+        )
+        .await
+        .unwrap();
+        (client, ids, grant)
+    }
+}
+
+#[tokio::test]
+async fn existing_cma_sign_in_needs_no_review_stamp_or_published_requirements() {
+    let t = Box::pin(Case::new()).await;
+    let (client, _, grant) = t.unrestricted().await;
+    assert!(t.place().await["choices"][0].get("consent").is_none());
+    assert!(t.initial().await["choices"][0].get("consent").is_none());
+    let id = t.submit_existing().await;
+    let h = load(&t.state, t.p, &id).await.unwrap();
+    assert!(parts(&h).unwrap().1.consent_stamp.is_none());
+    assert_eq!(parts(&h).unwrap().1.operation.as_deref(), Some("job"));
+    t.tick(&id).await;
+    assert_eq!(t.settled(&id).await["status"], "ready");
+    assert_eq!(t.agent_posts().await.len(), 1);
+    let db = &t.state.db;
+    let grants = db.collection::<grants::Consent>(grants::COLLECTION_NAME);
+    let live = grants
+        .find_one(doc! {"client_id":&client})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(live.allow_all_services);
+    assert_eq!(live.write_version, grant.write_version);
+    grants
+        .update_one(
+            doc! {"client_id":client},
+            doc! {"$set":{"expires_at":apply::later(-60)}},
+        )
+        .await
+        .unwrap();
+    t.require(json!(["model"]));
+    let review = t.place().await;
+    assert_eq!(review["choices"][0]["consent"]["replaces_all"], false);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn unstamped_creation_waits_for_explicit_replacement_and_resumes_the_same_request() {
+    for existing in [true, false] {
+        let t = Box::pin(Case::new()).await;
+        let (client, ids, original) = t.unrestricted().await;
+        t.require(json!(["model", "tools"]));
+        Mock::given(path("/api/v1/agents"))
+            .respond_with(
+                ResponseTemplate::new(409).set_body_json(json!({"code":"consent_required"})),
+            )
+            .with_priority(1)
+            .up_to_n_times(1)
+            .mount(&t.server)
+            .await;
+        let id = if existing {
+            Box::pin(t.submit_existing()).await
+        } else {
+            Box::pin(t.new_box()).await
+        };
+        let before = load(&t.state, t.p, &id).await.unwrap();
+        let (run, c) = parts(&before).unwrap();
+        assert!(c.consent_stamp.is_none());
+        assert_eq!(c.action.as_deref(), Some("sign_in"));
+        let view = t.tick(&id).await;
+        assert_eq!(view["status"], "waiting");
+        assert_eq!(view["action"], "allow");
+        assert!(view["login_url"].is_null());
+        assert_eq!(view["consent"]["replaces_all"], true);
+        assert_eq!(t.agent_posts().await.len(), 1);
+        let grants = t
+            .state
+            .db
+            .collection::<grants::Consent>(grants::COLLECTION_NAME);
+        let current = || grants.find_one(doc! {"client_id":&client});
+        assert_eq!(
+            current().await.unwrap().unwrap().write_version,
+            original.write_version
+        );
+        let decision = serde_json::from_value(json!({"review":view["consent"]["review"]})).unwrap();
+        let response = Box::pin(allow(&t.state, t.p, &id, decision)).await.unwrap();
+        assert_eq!(response["job"], id);
+        let grant = current().await.unwrap().unwrap();
+        assert!(!grant.allow_all_services);
+        assert_eq!(grant.allowed_service_ids, Some(ids));
+        let after = t
+            .wait(&id, |h| {
+                let (run, c) = parts(h).unwrap();
+                run.complete || c.operation.is_some() || c.action.is_some()
+            })
+            .await;
+        let (resumed, c) = parts(&after).unwrap();
+        assert_eq!(resumed.steps[1].key, run.steps[1].key);
+        assert!(c.consent_stamp.is_some());
+        assert_eq!(c.operation.as_deref(), Some("job"));
+        t.tick(&id).await;
+        assert_eq!(t.settled(&id).await["status"], "ready");
+        let posts = t.agent_posts().await;
+        assert_eq!(posts.len(), 2);
+        assert_eq!(
+            posts[0].headers["idempotency-key"],
+            posts[1].headers["idempotency-key"]
+        );
+        assert_eq!(posts[0].body, posts[1].body);
+        t.state.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn replacing_all_on_an_accepted_operation_only_resumes_polling() {
+    let t = Box::pin(Case::new()).await;
+    t.unrestricted().await;
+    t.require(json!(["model"]));
+    let id = t.submit_existing().await;
+    t.remote.lock().unwrap().waiting = true;
+    let view = t.tick(&id).await;
+    assert_eq!(view["action"], "allow");
+    assert_eq!(view["consent"]["replaces_all"], true);
+    let decision = serde_json::from_value(json!({"review":view["consent"]["review"]})).unwrap();
+    t.remote.lock().unwrap().waiting = false;
+    Box::pin(allow(&t.state, t.p, &id, decision)).await.unwrap();
+    assert_eq!(t.settled(&id).await["status"], "ready");
+    let job = load(&t.state, t.p, &id).await.unwrap();
+    assert_eq!(parts(&job).unwrap().1.operation.as_deref(), Some("job"));
+    assert_eq!(t.agent_posts().await.len(), 1);
+    t.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn consent_required_without_a_caller_service_remains_a_refusal() {
+    let t = Box::pin(Case::new()).await;
+    Mock::given(path("/api/v1/agents"))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({"code":"consent_required"})))
+        .with_priority(1)
+        .mount(&t.server)
+        .await;
+    let id = t.submit_existing().await;
+    let view = get(&t.state, t.p, &id, false).await.unwrap();
+    assert_eq!(view["status"], "failed");
+    assert_eq!(view["reason"], "cma_refused");
+    assert!(view.get("consent").is_none());
+    assert_eq!(t.agent_posts().await.len(), 1);
     t.state.db.drop().await.unwrap();
 }

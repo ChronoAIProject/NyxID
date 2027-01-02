@@ -346,21 +346,111 @@ async fn only_a_first_party_cookie_and_frontend_fetch_can_decide() {
 #[tokio::test]
 async fn an_unrestricted_grant_cannot_be_silently_reused_or_shrunk() {
     let f = Fixture::new().await;
-    assert_eq!(
-        f.post(ALLOW, f.decision().await).await.0,
-        StatusCode::NO_CONTENT
-    );
-    f.state
-        .db
-        .collection::<Document>(consent::COLLECTION_NAME)
+    let unflagged = f.decision().await;
+    let grant = consent_service::grant_consent_with_services(
+        &f.state.db,
+        &f.owner,
+        &f.client,
+        "openid profile email roles proxy offline_access",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.post(ALLOW, unflagged).await.0, StatusCode::CONFLICT);
+    let (status, prepared) = f.post(PREPARE, f.request()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(prepared["replaces_all"], true);
+    let mut forged = f.request();
+    forged["replaces_all"] = json!(false);
+    assert!(f.post(PREPARE, forged).await.0.is_client_error());
+    let current = f.grant().await.unwrap();
+    assert!(current.allow_all_services);
+    assert_eq!(current.write_version, grant.write_version);
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn replacement_preserves_scopes_and_expiry_and_replays_only_its_own_write() {
+    let f = Fixture::new().await;
+    let db = &f.state.db;
+    consent_service::grant_consent_with_services(
+        db,
+        &f.owner,
+        &f.client,
+        "openid profile email roles proxy offline_access",
+        None,
+    )
+    .await
+    .unwrap();
+    let stale = f.decision().await;
+    let expires =
+        mongodb::bson::DateTime::from_chrono(chrono::Utc::now() + chrono::Duration::days(2));
+    db.collection::<Document>(consent::COLLECTION_NAME)
         .update_one(
             doc! {"client_id":&f.client},
-            doc! {"$set":{"allow_all_services":true},"$unset":{"allowed_service_ids":1}},
+            doc! {"$set":{"expires_at":expires}},
         )
         .await
         .unwrap();
-    assert_eq!(f.post(PREPARE, f.request()).await.0, StatusCode::CONFLICT);
-    assert!(f.grant().await.unwrap().allow_all_services);
+    assert_eq!(f.post(ALLOW, stale).await.0, StatusCode::CONFLICT);
+    let before = f.grant().await.unwrap();
+    assert!(before.allow_all_services);
+    let decision = f.decision().await;
+    let other = f.decision().await;
+    let (a, b) = tokio::join!(
+        f.post(ALLOW, decision.clone()),
+        f.post(ALLOW, decision.clone())
+    );
+    assert_eq!((a.0, b.0), (StatusCode::NO_CONTENT, StatusCode::NO_CONTENT));
+    let after = f.grant().await.unwrap();
+    assert!(!after.allow_all_services);
+    assert_eq!(after.allowed_service_ids, Some(vec![f.service.clone()]));
+    assert_eq!(after.id, before.id);
+    assert_ne!(after.revision, before.revision);
+    assert_eq!(after.scopes, before.scopes);
+    assert_eq!(after.expires_at, Some(expires.to_chrono()));
+    assert_eq!(
+        f.post(ALLOW, decision.clone()).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(f.post(ALLOW, other).await.0, StatusCode::CONFLICT);
+    assert_eq!(f.grant().await.unwrap(), after);
+    assert_eq!(db.collection::<Document>(security_effect_intent::COLLECTION_NAME)
+        .count_documents(doc!{"event.event_type":"oauth_consent_granted","event.event_data.client_id":&f.client,
+          "event.event_data.replaces_all":true}).await.unwrap(),1);
+    consent_service::revoke_consent(db, &f.owner, &f.client)
+        .await
+        .unwrap();
+    assert_eq!(f.post(ALLOW, decision).await.0, StatusCode::CONFLICT);
+    assert!(f.grant().await.is_none());
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn replacement_on_an_app_only_link_removes_all_service_access() {
+    let f = Fixture::new().await;
+    consent_service::grant_consent_with_services(
+        &f.state.db,
+        &f.owner,
+        &f.client,
+        "openid profile email roles proxy",
+        None,
+    )
+    .await
+    .unwrap();
+    let (status, review) = f
+        .post(PREPARE, json!({"client_id":f.client,"service_ids":[]}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(review["replaces_all"], true);
+    assert_eq!(review["services"], json!([]));
+    assert_eq!(
+        f.post(ALLOW, json!({"review":review["review"]})).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let grant = f.grant().await.unwrap();
+    assert!(!grant.allow_all_services);
+    assert_eq!(grant.allowed_service_ids, Some(vec![]));
     f.state.db.drop().await.unwrap();
 }
 

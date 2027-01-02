@@ -542,7 +542,9 @@ While a watch is submitting, waiting or cancelling, the selected
 thread refreshes history every five seconds, including after its assistant reply
 settles. A provisioning request waiting for CMA credentials shows the
 [reviewed connections](12-cma-sessions.md#owner-approval-for-cma-creation)
-and **Allow**. With caller bindings off, show one sign-in sentence and an
+and **Allow**. For a prior all-services grant, explain the narrower access
+and possible new sign-in and show **Allow only these** instead.
+With caller bindings off, show one sign-in sentence and an
 external button in place of the phase, including while minimised.
 The next history refresh without the requirement restores normal progress.
 Server polling continues independently of the page. Cards restore from

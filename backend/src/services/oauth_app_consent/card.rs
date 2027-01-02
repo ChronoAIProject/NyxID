@@ -51,6 +51,9 @@ pub(crate) async fn marker(
         return Ok(None);
     };
     origin(db, chat).await?;
+    if cma::unrestricted(db, owner, &client).await? {
+        return Ok(None);
+    }
     let live = crate::services::catalog_service::get_downstream_service_by_slug(
         db,
         gateway::CMA_SLUG,

@@ -183,7 +183,9 @@ export function CreationProgress({ board, view, back, existing, fromList, releas
         {row.consent ? <>
           <CmaConsentTerms consent={row.consent} />
           <Button variant="primary" disabled={busy || !!query.error}
-            onClick={() => row.consent && action.mutate(row.consent.review)}>{t("Allow")}</Button>
+            onClick={() => row.consent && action.mutate(row.consent.review)}>
+            {row.consent.replaces_all ? t("Allow only these") : t("Allow")}
+          </Button>
         </> : <div role="alert">
           <p>{t("We couldn’t verify the services for this Sandbox. Refresh to review access.")}</p>
           <Button disabled={busy} onClick={() => void query.refetch()}>{t("Refresh")}</Button>

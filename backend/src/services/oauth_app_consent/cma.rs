@@ -28,6 +28,15 @@ pub(crate) async fn registration(db: &Database, catalog: &str) -> AppResult<Opti
     }
 }
 
+/// CMA can use its existing browser sign-in until it explicitly asks for
+/// consent. This check never authorizes an exchange or a grant change.
+pub(crate) async fn unrestricted(db: &Database, owner: &str, client: &str) -> AppResult<bool> {
+    let db = transaction_service::durable_database(db);
+    Ok(consent_service::check_consent(&db, owner, client, "")
+        .await?
+        .is_some_and(|grant| grant.allow_all_services))
+}
+
 pub(crate) struct Plan {
     client: String,
     catalog: String,
@@ -130,7 +139,7 @@ impl Plan {
         choices: &mut [Value],
     ) -> AppResult<()> {
         let selection = read_selection(state, browser, &self.client, &self.ids).await?;
-        if selection.caller_service_id != self.catalog {
+        if selection.caller_service_id != self.catalog || selection.replaces_all {
             return Err(grant_changed());
         }
         for choice in choices {

@@ -248,7 +248,8 @@ export function NyxAgentAcknowledgementCard({
   // action first, then Deny, then the reassurance.
   const actions = <div className="flex flex-wrap items-center gap-2">
     <AssistantButton size="sm" disabled={deciding || (creation && !access.consent)} onClick={() => void decide("allow")}>
-      <Check aria-hidden />{translateUi("Allow")}</AssistantButton>
+      <Check aria-hidden />{access.consent?.replaces_all ? translateUi("Allow only these") : translateUi("Allow")}
+    </AssistantButton>
     <AssistantButton variant="deny" disabled={deciding} onClick={() => void decide("deny")}>
       <X aria-hidden />{translateUi("Deny")}</AssistantButton>
     <span className="type-body text-faint">{translateUi("Nothing happens until you decide.")}</span>

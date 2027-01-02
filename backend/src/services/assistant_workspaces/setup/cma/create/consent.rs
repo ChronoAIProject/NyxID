@@ -4,7 +4,7 @@ pub(super) use crate::services::oauth_app_consent::cma::Plan;
 use crate::services::{
     assistant_cma_gateway::workspace::Links,
     audit_service::AuditActor,
-    oauth_app_consent::{Browser, cma::registration},
+    oauth_app_consent::{Browser, cma},
 };
 
 pub(super) fn browser(p: Person) -> Browser {
@@ -29,6 +29,37 @@ pub(super) fn error(e: AppError) -> Error {
     }
 }
 
+async fn app(state: &AppState, owner: &str, links: &Links<'_>) -> Result<Option<(String, String)>> {
+    let catalog = links
+        .gateway
+        .service_id(owner)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    let client = cma::registration(&state.db, &catalog)
+        .await
+        .map_err(error)?;
+    Ok(client.map(|client| (catalog, client)))
+}
+
+async fn resolve(
+    state: &AppState,
+    owner: &str,
+    links: &Links<'_>,
+    catalog: String,
+    client: String,
+) -> Result<(Value, Plan)> {
+    let raw = links.quota().await?;
+    links
+        .gateway
+        .verify_creation_deployment(owner, &catalog, &links.deployment)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    let plan = Plan::resolve(&state.db, owner, catalog, client, &links.deployment, &raw)
+        .await
+        .map_err(error)?;
+    Ok((raw, plan))
+}
+
 pub(super) async fn requirements(
     state: &AppState,
     p: Person,
@@ -36,45 +67,57 @@ pub(super) async fn requirements(
     include_quota: bool,
 ) -> Result<(Value, Option<Plan>)> {
     let owner = p.user.to_string();
-    let catalog = links
-        .gateway
-        .service_id(&owner)
-        .await
-        .map_err(|_| Error::Unavailable)?;
-    let Some(client) = registration(&state.db, &catalog).await.map_err(error)? else {
-        let raw = if include_quota {
-            links.quota().await.unwrap_or_default()
-        } else {
-            Value::Null
-        };
-        return Ok((raw, None));
+    if let Some((catalog, client)) = app(state, &owner, links).await?
+        && !cma::unrestricted(&state.db, &owner, &client).await?
+    {
+        let (raw, plan) = resolve(state, &owner, links, catalog, client).await?;
+        return Ok((raw, Some(plan)));
+    }
+    let raw = if include_quota {
+        links.quota().await.unwrap_or_default()
+    } else {
+        Value::Null
     };
-    let raw = links.quota().await?;
-    links
-        .gateway
-        .verify_creation_deployment(&owner, &catalog, &links.deployment)
-        .await
-        .map_err(|_| Error::Unavailable)?;
-    let plan = Plan::resolve(&state.db, &owner, catalog, client, &links.deployment, &raw)
-        .await
-        .map_err(error)?;
-    Ok((raw, Some(plan)))
+    Ok((raw, None))
 }
 
-pub(super) async fn dispatchable(
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Dispatch {
+    Wait,
+    Ordinary,
+    CallerEnabled,
+}
+
+/// Use the same registration for dispatch and for interpreting a synchronous
+/// refusal. A second lookup after the POST could lose the wait on a read error.
+pub(super) async fn dispatch(
     state: &AppState,
     p: Person,
     links: &Links<'_>,
     c: &CmaSetup,
-) -> Result<bool> {
-    match requirements(state, p, links, false).await {
-        Ok((_, Some(plan))) => Ok(c.action.as_deref() != Some("sign_in")
-            && c.consent_stamp.as_ref() == Some(&plan.stamp)
-            && plan.covered(&state.db, &p.user.to_string()).await?),
-        Ok((_, None)) => Ok(c.consent_stamp.is_none()),
-        Err(Error::Changed) => Ok(false),
-        Err(e) => Err(e),
+) -> Result<Dispatch> {
+    use Dispatch::*;
+    let owner = p.user.to_string();
+    let (catalog, client) = match app(state, &owner, links).await {
+        Ok(Some(app)) => app,
+        Ok(None) if c.consent_stamp.is_none() => return Ok(Ordinary),
+        Ok(None) | Err(Error::Changed) => return Ok(Wait),
+        Err(e) => return Err(e),
+    };
+    // Only the owner's decision resumes a submission once CMA asks for consent.
+    if c.action.as_deref() == Some("sign_in") {
+        return Ok(Wait);
     }
+    let ready = if let Some(stamp) = &c.consent_stamp {
+        match resolve(state, &owner, links, catalog, client).await {
+            Ok((_, plan)) => *stamp == plan.stamp && plan.covered(&state.db, &owner).await?,
+            Err(Error::Changed) => false,
+            Err(e) => return Err(e),
+        }
+    } else {
+        cma::unrestricted(&state.db, &owner, &client).await?
+    };
+    Ok(if ready { CallerEnabled } else { Wait })
 }
 
 async fn waiting(state: &AppState, p: Person, h: &Proposal) -> Result<Option<(Plan, String)>> {
@@ -87,20 +130,22 @@ async fn waiting(state: &AppState, p: Person, h: &Proposal) -> Result<Option<(Pl
     if payload["facts"]["deployment"] != links.deployment {
         return Err(Error::Changed);
     }
-    let (_, plan) = requirements(state, p, &links, false).await?;
-    Ok(plan.map(|plan| {
-        (
-            plan,
-            canonical_digest(&json!([
-                "waiting",
-                h.id,
-                h.digest,
-                h.generation,
-                c.operation,
-                payload["form"]["parent"]
-            ])),
-        )
-    }))
+    let owner = p.user.to_string();
+    let Some((catalog, client)) = app(state, &owner, &links).await? else {
+        return Ok(None);
+    };
+    let (_, plan) = resolve(state, &owner, &links, catalog, client).await?;
+    Ok(Some((
+        plan,
+        canonical_digest(&json!([
+            "waiting",
+            h.id,
+            h.digest,
+            h.generation,
+            c.operation,
+            payload["form"]["parent"]
+        ])),
+    )))
 }
 
 pub(super) async fn present(state: &AppState, p: Person, h: &Proposal) -> Result<Value> {

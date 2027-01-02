@@ -554,10 +554,18 @@ access. Approval alone never issues credentials to an agent.
 
 The review lasts 15 minutes and belongs to the same personal browser session.
 Allow rechecks the app, the named connections, the session and the withdrawal
-version. It adds the reviewed permissions to the live grant, preserving any
-expiry. To replace an unrestricted grant with an explicit list, withdraw
-it first. The change records `oauth_consent_granted` in activity. Approval
-returns to the originating NyxID screen when the browser supplies a known
+version. For an existing explicit grant, it adds the reviewed permissions
+and preserves the expiry.
+
+For a live grant covering all services, the page explains the change and
+offers **Allow only these**. A signed `replaces_all` decision replaces the
+service list with exactly the connections shown, including an empty list
+for an app-only link. The grant must still match its reviewed fingerprint.
+Scopes and expiry stay the same. The consent revision changes, so the app
+may ask the person to sign in again. Ordinary API keys are unaffected.
+The `oauth_consent_granted` activity records whether this was a replacement.
+
+Approval returns to the originating NyxID screen when the browser supplies a known
 local referrer. Otherwise the page shows completion in place. It never
 redirects to the app or issues an authorization code or token.
 
