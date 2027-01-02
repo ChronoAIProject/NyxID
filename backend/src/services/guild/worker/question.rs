@@ -269,7 +269,7 @@ pub(super) async fn answer(
         || !matches_question(row, &ask)
         || ask.state != AskState::Answered
         || ask.answered_by.as_ref() != Some(&ask.to)
-        || !matches!(&ask.answer, Some(Answer::Question { text }) if !text.trim().is_empty()
+        || !matches!(&ask.answer, Some(Answer::Question { text, .. }) if !text.trim().is_empty()
             && crate::services::assistant_team_service::workspace_credential(text).is_none())
         || !live_member(&session.directory, workspace, person).await?
     {

@@ -78,7 +78,7 @@ pub(super) fn field(path: &str) -> bool {
     }
 }
 
-async fn send(state: &AppState, person: Person, request: Call) -> Result<Vec<u8>> {
+pub(super) async fn require_access(state: &AppState, person: Person) -> Result<()> {
     let enabled = flags::personal_flags_enabled(
         &state.db,
         &person.user.to_string(),
@@ -88,6 +88,11 @@ async fn send(state: &AppState, person: Person, request: Call) -> Result<Vec<u8>
     if enabled.is_empty() {
         return Err(Error::Missing);
     }
+    Ok(())
+}
+
+async fn send(state: &AppState, person: Person, request: Call) -> Result<Vec<u8>> {
+    require_access(state, person).await?;
     request
         .send_checked(
             person.bearer(state).await?,
@@ -268,7 +273,15 @@ pub(super) async fn read(
         View::ContractVerification => value(parse::<Verification>(&bytes)?),
     }?;
     if !matches!(view, View::ContractHistory | View::ContractVerification) {
-        label_unknown(&mut projected, &parse(&bytes)?);
+        let original: Value = parse(&bytes)?;
+        label_unknown(&mut projected, &original);
+        if matches!(view, View::ContractRun)
+            && projected["ended"]["reason"] == "work_limit"
+            && let Some(limit @ ("depth" | "children" | "descendants")) =
+                original["ended"]["limit"].as_str()
+        {
+            projected["ended"]["limit"] = json!(limit);
+        }
     }
     Ok(projected)
 }
@@ -423,5 +436,43 @@ pub(super) async fn change(
             }
             Ok(json!({"id":row.id}))
         }
+    }
+}
+
+pub(super) fn stopped_result(result: &mut Value, output: &Value) {
+    for key in ["open_points", "merges"] {
+        if let Some(rows) = output[key].as_array() {
+            result[key] = Value::Array(
+                rows.iter()
+                    .map(|row| {
+                        let mut point = json!({});
+                        for field in ["step", "key", "reason", "findings", "report", "commit"] {
+                            if let Some(text) = row[field].as_str() {
+                                point[field] = json!(text);
+                            }
+                        }
+                        if let Some(order) = row["order"].as_u64() {
+                            point["order"] = json!(order);
+                        }
+                        if let Some(cut) = row["cut"].as_bool() {
+                            point["cut"] = json!(cut);
+                        }
+                        if let Some(id) = row["work_item_id"]
+                            .as_str()
+                            .and_then(|id| WorkItemId::try_from(id.to_owned()).ok())
+                        {
+                            point["work_item_id"] = json!(id);
+                        }
+                        point
+                    })
+                    .collect(),
+            );
+        }
+    }
+    if let Some(partial) = output["partial"].as_bool() {
+        result["partial"] = json!(partial);
+    }
+    if let Some(omitted) = output["omitted"].as_u64() {
+        result["omitted"] = json!(omitted);
     }
 }

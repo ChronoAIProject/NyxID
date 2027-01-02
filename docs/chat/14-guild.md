@@ -104,6 +104,17 @@ and sends no acting run. Approval and revocation require a person with
 administrator access and are naturally idempotent. The service enforces the
 current rights. No source files cross the browser boundary.
 
+The library can link a template to its predecessor with `replaces`.
+Publishing a later built-in on the same workflow returns a new workspace
+version number. It leaves approval and running work in place. The page
+counts template versions separately, following the links from the first
+entry. The version hash identifies an exact template match.
+
+The directory reads approved check assignments and agent names for visible
+workflows. Recent runs omit check agents and a run names only those on its
+own graph. Workflow and run details reuse the directory to distinguish
+same-name copies by ID. The roster exposes support for expected values
+and check reports in `supports` only with the workflows flag.
 On a workflow version or run, the page loads the people, agents and
 departments for assignments, rules and the graph. It follows cursors one
 page at a time, up to ten pages per list. For a repeated ID the highest
@@ -145,10 +156,24 @@ A shared copy needs its own build in the destination workspace. Approval
 binds the exact version hash to roles and checks. Guild decides whether
 the assignments are independent. On a 409 `not_independent` the workspace
 route passes through a validated role pointer, omitting Guild’s message.
-People making a decision must be active members or higher. Command agents
-need both `commands` in `supports` and the exact `command:<name>` capability.
-They cannot fill ordinary roles or appear in routing choices or the
-coordinator’s roster. Closed questions require one exact choice.
+People making a decision must be active members or higher. A review or
+work step with required outputs needs an agent with `expected_values`
+when assigned to an agent. Every check needs that support, `commands`
+and the exact `command:<name>` capability. A check with `report: true`
+also requires `check_reports`. A disconnected agent or an agent refused by
+`may_start` cannot take the assignment. Approval requests `may_start_for=new`
+on every agent page. In a reviewed workflow, the review
+in the Judging phase requires one agent who runs none of the checks.
+Agents with command support can also fill workflow roles. Fixed reviewers
+and check runners cannot do the work. A department can supply independent roles
+because Guild checks workers when they claim each step. Command agents
+stay out of ordinary task routing and the coordinator’s roster.
+Closed questions require one exact choice.
+For a plan decision, only the exact `reviewed.replan_choice` offers an
+optional note to the planner. The workspace sends 1 to 2,000 characters
+in `answer.note`, omits blank notes and preserves the field path for a
+refusal. Other answer paths omit the field.
+Everyone who can read the answered question sees the note.
 When a question omits `closed` or sets it to false, the person can answer
 in their own words even if the question suggests choices.
 Private chat uses the existing confirmed answer path. A person-only
@@ -173,9 +198,19 @@ the original outcome and the replacement node ID in `replaced_by`.
 The outline preserves each state's optional library `phase` and each step's
 `gives`, including URL and commit fields. Check evidence can include
 `timed_out`, the command and arguments hash (`argv_sha256`) and the raw byte
-count (`output_bytes`) alongside the raw output hash. A mismatched graph
-or verification cannot describe the current run. History preserves unknown
-kind names and object bodies, including fields added by later services. Erasure leaves the hash and
+count (`output_bytes`) alongside the raw output hash. Check evidence also
+preserves a report or reason on failure. A run can identify its ending
+with `ended.reason`, `detail` and, for a work limit, `limit` (depth,
+children or descendants). For a stopped contract item, the detail read
+exposes `open_points`, earlier `merges`, `partial` and `omitted` beside
+the named result values when the workflows flag is enabled. Only step,
+order, key, work item ID, reason, findings, cut, report and commit can
+appear on a row. Invalid fields drop individually. Internal paths, run IDs
+and unrelated output stay hidden. A mismatched graph
+or verification cannot describe the current run.
+Run history includes step evidence and requires the same access as the run.
+History preserves unknown kind names and object bodies, including fields
+added by later services. Erasure leaves the hash and
 `erased` marker without the body. Verification comes from the service.
 The page checks coverage and the current head before reporting a match.
 

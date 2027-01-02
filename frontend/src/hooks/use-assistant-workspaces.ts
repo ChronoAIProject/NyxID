@@ -1,7 +1,7 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
+import { queryOptions, useInfiniteQuery, useMutation, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { z } from "zod";
 import { ApiError } from "@/lib/api-error";
 import { assistantHttp, assistantJson } from "@/lib/assistant/assistant-http";
@@ -111,8 +111,12 @@ export function useReadRefused(
   return isEnabled && hidden;
 }
 
+export function workspaceReadOptions<T>(request: Request, schema: z.ZodType<T>, config?: ReadOptions) {
+  return queryOptions({ ...options, ...config, queryKey: key(request), queryFn: ({ signal }) => read(request, schema, signal) });
+}
+
 export function useWorkspaceRead<T>(request: Request, schema: z.ZodType<T>, config?: ReadOptions) {
-  return useQuery({ ...options, ...config, queryKey: key(request), queryFn: ({ signal }) => read(request, schema, signal) });
+  return useQuery(workspaceReadOptions(request, schema, config));
 }
 
 export function useWorkspaceSnapshot<T extends { next_cursor?: string | null }>(
