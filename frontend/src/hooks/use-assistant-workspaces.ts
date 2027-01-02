@@ -371,14 +371,36 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
         const { item } = z.object({ ok: z.literal(true), item: workItem }).parse(response);
         const revision = item.revision;
         if (item.id !== action.item || !revision || revision < action.revision) throw new Error("Invalid continuation response");
-        const update = (row: Item) => row.id === item.id && (row.revision ?? 0) <= revision ? item : row;
-        for (const view of ["work", "parts"]) {
-          client.setQueriesData<InfiniteData<{ items: Item[] }>>(
-            { queryKey: [...accountKey(board), board.workspace, view] },
-            data => data && ({ ...data, pages: data.pages.map(page => ({ ...page, items: page.items.map(update) })) }),
-          );
+        type WorkPages = InfiniteData<{ items: Item[] }>;
+        const detail = key({ ...board, view: "item", item: item.id });
+        const lists = client.getQueriesData<WorkPages>({
+          queryKey: [...accountKey(board), board.workspace],
+          predicate: q => q.queryKey[4] === "work" || q.queryKey[4] === "parts",
+        });
+        // A live move can reach another list before the continuation reply.
+        if ((client.getQueryData<Item>(detail)?.revision ?? 0) > revision ||
+            lists.some(([, data]) => data?.pages.some(page =>
+              page.items.some(row => row.id === item.id && (row.revision ?? 0) > revision)))) return;
+
+        // Only the Board's loaded status list can take a missing row.
+        const contains = (data: WorkPages) => data.pages.some(page => page.items.some(row => row.id === item.id));
+        const destination = key({ ...board, view: "work", filters: { status: item.status } });
+        const loaded = client.getQueryData<WorkPages>(destination);
+        if (loaded?.pages[0] && !contains(loaded)) {
+          const first = loaded.pages[0];
+          client.setQueryData(destination, { ...loaded, pages: [{ ...first, items: [item, ...first.items] }, ...loaded.pages.slice(1)] });
         }
-        client.setQueryData<Item>(key({ ...board, view: "item", item: item.id }), row => row ? update(row) : item);
+        for (const [queryKey, data] of lists) {
+          if (!data || !contains(data)) continue;
+          const filters = queryKey[6] as Request["filters"];
+          const moved = loaded?.pages[0] && filters?.status && filters.status !== item.status;
+          client.setQueryData(queryKey, { ...data, pages: data.pages.map(page => ({
+            ...page, items: moved
+              ? page.items.filter(row => row.id !== item.id)
+              : page.items.map(row => row.id === item.id ? item : row),
+          })) });
+        }
+        client.setQueryData(detail, item);
       }
       return action.kind === "create" || action.kind === "copy" || (action.kind === "workspace_action" && action.expected === "copy") ? z.object({ id: itemId }).parse(response).id
         : action.kind === "new_workspace" ? z.object({ id: workspaceId }).parse(response).id : undefined;
